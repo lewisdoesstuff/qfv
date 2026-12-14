@@ -254,7 +254,8 @@ hashes in those comments identify the exact revisions.
   compile banner timing (`stats_draw/banner.rs`), guard-rest fault throttling
   (`VICTORY_VK_GUARD_REST_US`, `victory-mem/src/guard`), NaN scrubbing
   (`victory-shader/src/emit/lower/nan_scrub.rs`), pure-waterfall collapse
-  (`collapse.rs`), and lifecycle shutdown helpers (`lifecycle.rs`).
+  (`collapse.rs`), lifecycle shutdown helpers (`lifecycle.rs`), and the linear
+  gain-ramped `chad.dll` audio DSP convolution (`victory-hle/src/modules/dsp`).
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
   (GPL-3.0): the decoder and handler that emulate console-only CPU
   instructions (`victory-loader/src/console_insn*.rs`), ported from its

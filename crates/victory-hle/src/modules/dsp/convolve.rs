@@ -1,0 +1,392 @@
+//! Partitioned frequency-domain convolution for mono 1024-frame `chad.dll`
+//! audio DSP streams (phone calls, in-world TVs/speakers, and reverb).
+//!
+//! Ported from upstream GPL-3.0-or-later implementations (`81e97992e` by
+//! NotBalkanus / Yve / VKtory, gain ramping from `33742c55a` / capibawa and
+//! mothercore).
+//!
+//! Each impulse response passed to `XDspActivate` is a sequence of 2048-float
+//! blocks: the unscaled 2048-point FFT of a 2048-sample window of the response
+//! (window `k` covers samples `(k - 1) * 1024 .. (k + 1) * 1024`, zero-padded
+//! before 0), bins `0..1024` interleaved `(re, im)` with `im[0] == 0` (Nyquist
+//! omitted). A trailing block starting with `0xFFFF_ACE1` is the hardware
+//! schedule trailer and is ignored.
+//!
+//! Zero-padding a 1024-sample input block to 2048 samples and multiplying by
+//! window `k` yields that block's contribution `k` blocks later in the second
+//! half of the 2048-point inverse FFT (`IFFT(sum_k X[t-k] * H[k]) / 2048`).
+
+pub(super) const N: usize = 2048;
+pub(super) const B: usize = 1024;
+const TRAILER: u32 = 0xFFFF_ACE1;
+
+/// Precomputed radix-2 2048-point complex FFT tables.
+struct Fft {
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    rev: Vec<u16>,
+}
+
+fn fft() -> &'static Fft {
+    static FFT: std::sync::OnceLock<Fft> = std::sync::OnceLock::new();
+    FFT.get_or_init(|| {
+        let bits = N.trailing_zeros();
+        let rev = (0..N)
+            .map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16)
+            .collect();
+        let (cos, sin) = (0..N / 2)
+            .map(|k| {
+                let a = -2.0 * std::f64::consts::PI * k as f64 / N as f64;
+                (a.cos() as f32, a.sin() as f32)
+            })
+            .unzip();
+        Fft { cos, sin, rev }
+    })
+}
+
+impl Fft {
+    /// In-place unscaled complex radix-2 FFT (`inverse` flips the twiddle sign).
+    fn run(&self, re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
+        for i in 0..N {
+            let j = self.rev[i] as usize;
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        let sign = if inverse { -1.0 } else { 1.0 };
+        let mut len = 2;
+        while len <= N {
+            let half = len / 2;
+            let step = N / len;
+            for start in (0..N).step_by(len) {
+                for k in 0..half {
+                    let (wr, wi) = (self.cos[k * step], sign * self.sin[k * step]);
+                    let (a, b) = (start + k, start + k + half);
+                    let (br, bi) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
+                    re[b] = re[a] - br;
+                    im[b] = im[a] - bi;
+                    re[a] += br;
+                    im[a] += bi;
+                }
+            }
+            len *= 2;
+        }
+    }
+}
+
+/// One mono 1024-frame convolution stream's state.
+pub(super) struct Convolver {
+    /// Impulse response partitions: `parts` blocks of `B` bins, split re/im.
+    h_re: Vec<f32>,
+    h_im: Vec<f32>,
+    parts: usize,
+    /// Ring buffer of the last `parts` input spectra; `head` is the newest.
+    x_re: Vec<f32>,
+    x_im: Vec<f32>,
+    head: usize,
+    /// Consecutive silent input blocks; once `>= parts`, output is zero without
+    /// running any FFT or MAC.
+    quiet: usize,
+}
+
+impl Convolver {
+    /// Parses an impulse response in the console DSP layout. Returns `None` if
+    /// `ir` is empty or not a multiple of `N` floats.
+    pub(super) fn new(ir: &[f32]) -> Option<Self> {
+        if ir.is_empty() || !ir.len().is_multiple_of(N) {
+            return None;
+        }
+        let mut blocks = ir.len() / N;
+        if ir[(blocks - 1) * N].to_bits() == TRAILER {
+            blocks -= 1;
+        }
+        // Trailing all-zero windows contribute nothing.
+        while blocks > 0 && ir[(blocks - 1) * N..blocks * N].iter().all(|&v| v == 0.0) {
+            blocks -= 1;
+        }
+        let parts = blocks.max(1);
+        let mut h_re = vec![0f32; parts * B];
+        let mut h_im = vec![0f32; parts * B];
+        let mut bad = 0usize;
+        for k in 0..blocks {
+            let block = &ir[k * N..(k + 1) * N];
+            for bin in 0..B {
+                let (r, i) = (block[2 * bin], block[2 * bin + 1]);
+                h_re[k * B + bin] = if r.is_finite() {
+                    r
+                } else {
+                    bad += 1;
+                    0.0
+                };
+                h_im[k * B + bin] = if i.is_finite() {
+                    i
+                } else {
+                    bad += 1;
+                    0.0
+                };
+            }
+        }
+        if bad > 0 {
+            tracing::warn!(
+                bad,
+                total = ir.len(),
+                "audio DSP: zeroed non-finite words in convolution impulse response"
+            );
+        }
+        Some(Self {
+            h_re,
+            h_im,
+            parts,
+            x_re: vec![0f32; parts * B],
+            x_im: vec![0f32; parts * B],
+            head: 0,
+            quiet: usize::MAX,
+        })
+    }
+
+    /// Processes one 1024-sample block, ramping gain linearly from `gains[0]`
+    /// to `gains[1]` across the block.
+    pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        debug_assert_eq!(input.len(), B);
+        debug_assert_eq!(output.len(), B);
+
+        let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
+        self.quiet = if silent {
+            self.quiet.saturating_add(1)
+        } else {
+            0
+        };
+        self.head = (self.head + 1) % self.parts;
+        let slot = self.head * B;
+        if silent {
+            self.x_re[slot..slot + B].fill(0.0);
+            self.x_im[slot..slot + B].fill(0.0);
+            if self.quiet >= self.parts {
+                output.fill(0.0);
+                return;
+            }
+        } else {
+            let mut re = [0f32; N];
+            let mut im = [0f32; N];
+            for (r, &v) in re.iter_mut().zip(input) {
+                *r = if v.is_finite() { v } else { 0.0 };
+            }
+            fft().run(&mut re, &mut im, false);
+            self.x_re[slot..slot + B].copy_from_slice(&re[..B]);
+            self.x_im[slot..slot + B].copy_from_slice(&im[..B]);
+        }
+
+        // Accumulate sum_k X[t - k] * H[k] over lower half bins 0..B.
+        let mut yr = [0f32; N];
+        let mut yi = [0f32; N];
+        for k in 0..self.parts {
+            let x = ((self.head + self.parts - k) % self.parts) * B;
+            let h = k * B;
+            let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
+            let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
+            mac(&mut yr[..B], &mut yi[..B], xr, xi, hr, hi);
+        }
+
+        // Conjugate symmetry for a real time-domain output (Nyquist bin stays 0).
+        for bin in 1..B {
+            yr[N - bin] = yr[bin];
+            yi[N - bin] = -yi[bin];
+        }
+        yi[0] = 0.0;
+
+        fft().run(&mut yr, &mut yi, true);
+
+        let inv_n = 1.0 / (N as f32);
+        let g0 = if gains[0].is_finite() { gains[0] } else { 0.0 };
+        let g1 = if gains[1].is_finite() { gains[1] } else { g0 };
+        if g0 == g1 {
+            let scale = g0 * inv_n;
+            for (o, &v) in output.iter_mut().zip(&yr[B..]) {
+                *o = v * scale;
+            }
+        } else {
+            let step = (g1 - g0) / (B as f32);
+            for (i, (o, &v)) in output.iter_mut().zip(&yr[B..]).enumerate() {
+                *o = v * (g0 + i as f32 * step) * inv_n;
+            }
+        }
+    }
+}
+
+/// Complex multiply-accumulate over `B` bins:
+/// `yr += xr * hr - xi * hi`, `yi += xr * hi + xi * hr`.
+fn mac(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
+    debug_assert_eq!(yr.len(), B);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if avx2_fma() {
+        // SAFETY: `avx2_fma()` verified both AVX2 and FMA at runtime.
+        unsafe { mac_avx2(yr, yi, xr, xi, hr, hi) };
+        return;
+    }
+    mac_scalar(yr, yi, xr, xi, hr, hi);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn avx2_fma() -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    })
+}
+
+fn mac_scalar(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
+    for bin in 0..B {
+        yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
+        yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mac_avx2(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    for bin in (0..B).step_by(8) {
+        // SAFETY: `B` is 1024 (a multiple of 8) and every slice has length `B`.
+        unsafe {
+            let yri = _mm256_loadu_ps(yr.as_ptr().add(bin));
+            let yii = _mm256_loadu_ps(yi.as_ptr().add(bin));
+            let xri = _mm256_loadu_ps(xr.as_ptr().add(bin));
+            let xii = _mm256_loadu_ps(xi.as_ptr().add(bin));
+            let hri = _mm256_loadu_ps(hr.as_ptr().add(bin));
+            let hii = _mm256_loadu_ps(hi.as_ptr().add(bin));
+            _mm256_storeu_ps(
+                yr.as_mut_ptr().add(bin),
+                _mm256_fmadd_ps(xri, hri, _mm256_fnmadd_ps(xii, hii, yri)),
+            );
+            _mm256_storeu_ps(
+                yi.as_mut_ptr().add(bin),
+                _mm256_fmadd_ps(xri, hii, _mm256_fmadd_ps(xii, hri, yii)),
+            );
+        }
+    }
+}
+
+/// Builds an impulse response in the console DSP layout from time-domain samples.
+#[cfg(test)]
+pub(super) fn layout(ir: &[f32]) -> Vec<f32> {
+    let blocks = ir.len().div_ceil(B) + 1;
+    let mut out = vec![0f32; (blocks + 1) * N];
+    for k in 0..blocks {
+        let mut re = [0f32; N];
+        let mut im = [0f32; N];
+        for (i, r) in re.iter_mut().enumerate() {
+            let t = (k * B + i) as isize - B as isize;
+            if t >= 0 && (t as usize) < ir.len() {
+                *r = ir[t as usize];
+            }
+        }
+        fft().run(&mut re, &mut im, false);
+        for bin in 0..B {
+            out[k * N + 2 * bin] = re[bin];
+            out[k * N + 2 * bin + 1] = if bin == 0 { 0.0 } else { im[bin] };
+        }
+    }
+    out[blocks * N] = f32::from_bits(TRAILER);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_a_direct_convolution_across_blocks() {
+        let ir: Vec<f32> = (0..2500)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 400.0 * (-(i as f32) / 900.0).exp())
+            .collect();
+        let mut c = Convolver::new(&layout(&ir)).unwrap();
+        let input: Vec<f32> = (0..B * 5)
+            .map(|i| ((i * 13 % 29) as f32 - 14.0) / 20.0)
+            .collect();
+        let mut got = vec![0f32; B * 5];
+        for (i, o) in input.chunks(B).zip(got.chunks_mut(B)) {
+            c.process(i, o, [1.0, 1.0]);
+        }
+        for n in 0..B * 5 {
+            let want: f32 = (0..=n)
+                .filter(|&m| n - m < ir.len())
+                .map(|m| input[m] * ir[n - m])
+                .sum();
+            assert!(
+                (got[n] - want).abs() < 2e-3,
+                "sample {n}: {} vs {want}",
+                got[n]
+            );
+        }
+    }
+
+    #[test]
+    fn a_silent_ring_gives_silence() {
+        let mut c = Convolver::new(&layout(&[1.0, 0.5])).unwrap();
+        let mut out = vec![1f32; B];
+        for _ in 0..4 {
+            c.process(&[0.0; B], &mut out, [1.0, 1.0]);
+        }
+        assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn linear_gain_ramp_scales_from_begin_to_end() {
+        let mut c = Convolver::new(&layout(&[1.0])).unwrap();
+        let input = [1.0f32; B];
+        let mut out = [0.0f32; B];
+        c.process(&input, &mut out, [1.0, 0.0]);
+        assert!((out[0] - 1.0).abs() < 1e-3, "start {}", out[0]);
+        assert!((out[B / 2] - 0.5).abs() < 1e-3, "mid {}", out[B / 2]);
+        assert!(out[B - 1].abs() < 2e-3, "end {}", out[B - 1]);
+    }
+
+    #[test]
+    fn non_finite_inputs_and_ir_do_not_poison_output() {
+        let mut ir = layout(&[1.0]);
+        ir[0] = f32::NAN;
+        ir[3] = f32::INFINITY;
+        let mut c = Convolver::new(&ir).unwrap();
+        let mut input = [0.25f32; B];
+        input[7] = f32::NAN;
+        let mut out = [0.0f32; B];
+        c.process(&input, &mut out, [1.0, 1.0]);
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_mac_matches_scalar() {
+        if !avx2_fma() {
+            return;
+        }
+        let mut yr1 = [0f32; B];
+        let mut yi1 = [0f32; B];
+        let mut yr2 = [0f32; B];
+        let mut yi2 = [0f32; B];
+        for pass in 0..4 {
+            let xr: [f32; B] = std::array::from_fn(|i| ((i * 7 + pass * 13) % 97) as f32 * 0.01);
+            let xi: [f32; B] = std::array::from_fn(|i| ((i * 11 + pass * 5) % 89) as f32 * -0.01);
+            let hr: [f32; B] = std::array::from_fn(|i| ((i * 3 + pass * 17) % 83) as f32 * 0.02);
+            let hi: [f32; B] = std::array::from_fn(|i| ((i * 19 + pass * 2) % 79) as f32 * -0.02);
+            mac_scalar(&mut yr1, &mut yi1, &xr, &xi, &hr, &hi);
+            // SAFETY: checked `avx2_fma()` above.
+            unsafe { mac_avx2(&mut yr2, &mut yi2, &xr, &xi, &hr, &hi) };
+        }
+        for bin in 0..B {
+            assert!(
+                (yr1[bin] - yr2[bin]).abs() < 1e-4 * yr1[bin].abs().max(1.0),
+                "yr bin {bin}"
+            );
+            assert!(
+                (yi1[bin] - yi2[bin]).abs() < 1e-4 * yi1[bin].abs().max(1.0),
+                "yi bin {bin}"
+            );
+        }
+    }
+}
