@@ -616,6 +616,24 @@ const _: fn() = || {
     assert_send_sync::<ViewCache>();
 };
 
+/// One reverse-index update for [`ViewCache::apply_copy_ops`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexOp {
+    /// The slot names this image now.
+    Note(vk::Image, u32, NullKind),
+    /// The slot names no image.
+    Clear(u32),
+}
+
+impl IndexOp {
+    #[inline]
+    fn slot(self) -> u32 {
+        match self {
+            IndexOp::Note(_, slot, _) | IndexOp::Clear(slot) => slot,
+        }
+    }
+}
+
 impl ViewCache {
     pub fn new() -> ViewCache {
         ViewCache {
@@ -698,10 +716,7 @@ impl ViewCache {
     /// a level range a frame late. `None`: no such view.
     pub fn safe_alternative(&self, want: &ViewDesc) -> Option<(vk::ImageView, DescBytes)> {
         let safe = self.safe.load(Ordering::Acquire);
-        let s = self
-            .shard(want)
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let s = self.shard(want).read().unwrap_or_else(|e| e.into_inner());
         let keys = s.by_image.get(&want.image)?;
         let lo = want.base_mip;
         let hi = want.base_mip.saturating_add(want.mips);
@@ -720,12 +735,12 @@ impl ViewCache {
             .filter_map(|k| s.views.get(k).map(|e| (k, e)))
             .filter(|(_, e)| e.serial <= safe)
             .max_by_key(|(k, _)| {
-                let (a, b) = (k.base_mip.max(lo), k.base_mip.saturating_add(k.mips).min(hi));
+                let (a, b) = (
+                    k.base_mip.max(lo),
+                    k.base_mip.saturating_add(k.mips).min(hi),
+                );
                 // The widest overlap; then the nearest base level.
-                (
-                    b.saturating_sub(a),
-                    u32::MAX - k.base_mip.abs_diff(lo),
-                )
+                (b.saturating_sub(a), u32::MAX - k.base_mip.abs_diff(lo))
             })
             .map(|(_, e)| (e.view, e.bytes))
     }
@@ -940,6 +955,76 @@ impl ViewCache {
         ix.note(image, slot, kind);
         self.occupied.set(slot, true);
         true
+    }
+
+    /// Applies a sequence of [`IndexOp`]s (from `vkdesc::copy_views`, usually
+    /// monotonically ascending slots) locking each 128-slot index shard at
+    /// most once per contiguous same-shard run, and skipping the lock entirely
+    /// for pure-clear runs over unoccupied slots.
+    ///
+    /// When `w20a` is true and `slot` already holds `(image, kind)`, calls
+    /// `should_defer(slot, image, kind)`: if that returns `true`, the slot is
+    /// left untouched in the index and `on_note` is not called. Otherwise runs
+    /// the normal dying check / note and calls `on_note(slot, image, noted)`.
+    pub fn apply_copy_ops<D, F>(
+        &self,
+        checked: bool,
+        w20a: bool,
+        ops: &[IndexOp],
+        mut should_defer: D,
+        mut on_note: F,
+    ) where
+        D: FnMut(u32, vk::Image, NullKind) -> bool,
+        F: FnMut(u32, vk::Image, bool),
+    {
+        let mut i = 0;
+        while i < ops.len() {
+            let shard = index_shard(ops[i].slot());
+            let mut j = i + 1;
+            while j < ops.len() && index_shard(ops[j].slot()) == shard {
+                j += 1;
+            }
+            let run = &ops[i..j];
+            let need_lock = run.iter().any(|&op| match op {
+                IndexOp::Note(..) => true,
+                IndexOp::Clear(slot) => self.occupied.maybe(slot),
+            });
+            if need_lock {
+                let mut ix = self.index[shard]
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for &op in run {
+                    match op {
+                        IndexOp::Note(image, slot, kind) => {
+                            if w20a
+                                && ix.image_of(slot) == Some((image, kind))
+                                && should_defer(slot, image, kind)
+                            {
+                                on_note(slot, image, true);
+                                continue;
+                            }
+                            if checked && self.dying.is_dying(image) {
+                                ix.clear_slot(slot);
+                                self.occupied.set(slot, false);
+                                on_note(slot, image, false);
+                            } else {
+                                ix.note(image, slot, kind);
+                                self.occupied.set(slot, true);
+                                on_note(slot, image, true);
+                            }
+                        }
+                        IndexOp::Clear(slot) => {
+                            if self.occupied.maybe(slot) {
+                                ix.clear_slot(slot);
+                                self.occupied.set(slot, false);
+                            }
+                        }
+                    }
+                }
+            }
+            i = j;
+        }
     }
 
     /// How many retires have taken their images' slots so far (`SeqCst`).

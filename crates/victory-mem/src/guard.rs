@@ -462,17 +462,28 @@ struct HotRule {
     max: u64,
 }
 
+/// Keep-open's unchanged cooling step (`VICTORY_VK_KEEP_OPEN_COOL`, default 2
+/// in production -> 16 unchanged frames before probe re-arm, balancing
+/// hot-prejudge hashing vs SEH faults on 10-15 frame periodic buffers; 1 in
+/// tests).
+fn keep_open_cool_step() -> u16 {
+    static S: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_VK_KEEP_OPEN_COOL")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(if cfg!(test) { 1 } else { 2 })
+    })
+}
+
 impl HotRule {
     fn now(keep: bool) -> HotRule {
         if keep {
             HotRule {
                 keep,
                 recheck: keep_open_recheck(),
-                // Cool unchanged hot units at `unchanged_cool_step()` (default
-                // 4 in production -> 8 unchanged frames before probe re-arm,
-                // 1 in tests) so stale streaming pages stop getting hashed on
-                // every release while active pages still reset age every frame.
-                cool: unchanged_cool_step(),
+                cool: keep_open_cool_step(),
                 max: keep_open_max(),
             }
         } else {

@@ -1526,8 +1526,9 @@ pub(crate) fn sync_page_fast(
             m.hit(P_CARD);
             continue;
         }
-        // Wave 117: ultra-fast inline CBV overwrite path (handles ~55-60% of all
-        // changed slots when a ring-buffer CBV/empty slot is written with a CBV).
+        // Wave 117 + Wave D: ultra-fast inline CBV overwrite path (handles
+        // CBV writes over empty, Uniform, or plain Storage slots with zero
+        // image/accel/stride/title flags).
         if !samplers
             && !timed
             && is_claimed
@@ -1535,7 +1536,9 @@ pub(crate) fn sync_page_fast(
             && (words[2] >> 30) == 1
         {
             let before_raw = meta.kind.load(Relaxed);
-            if (before_raw == code(NullKind::Uniform) || before_raw == 0)
+            if (before_raw == code(NullKind::Uniform)
+                || before_raw == code(NullKind::Storage)
+                || before_raw == 0)
                 && let Some((address, size)) = crate::descriptor::constant_addr_size(words)
                 && size > 0
                 && let Some((card_addr, class)) = if w35_on {
@@ -1554,7 +1557,7 @@ pub(crate) fn sync_page_fast(
                 && b.heap
                     .write_cbv_ssbo_inline(index as u32, card_addr, u64::from(size))
             {
-                if before_raw == 0 {
+                if before_raw != code(NullKind::Uniform) {
                     meta.kind.store(
                         code(NullKind::Uniform),
                         std::sync::atomic::Ordering::Release,
@@ -5015,13 +5018,7 @@ impl Rev {
 }
 
 /// What a change of the reverse map asks of the view cache's index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IndexOp {
-    /// The slot names this image now.
-    Note(vk::Image, u32, NullKind),
-    /// The slot names no image.
-    Clear(u32),
-}
+use victory_vk::desc::cache::IndexOp;
 
 /// Lock-free per-key-bucket count of shards whose `by_key` currently holds a
 /// key hashing to that bucket. Lets `repoint` and `forget_key` skip locking all
@@ -7507,22 +7504,18 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     if let Some(shards) = texture_map.as_mut() {
         copy_sharded_into(shards, to, from, count_, sc);
         let noted_image = &mut sc.noted;
-        for op in sc.effects.drain(..) {
-            match op {
-                IndexOp::Note(image, slot, kind)
-                    if w20a
-                        && slot >= to
-                        && (slot - to) < count_
-                        && b.views.slot_image(slot) == Some((image, kind))
-                        && copy_young(b, from + (slot - to), slot) =>
-                {
+        b.views.apply_copy_ops(
+            fixed(FIX_COPY),
+            w20a,
+            &sc.effects,
+            |slot, _image, _kind| {
+                if slot >= to && (slot - to) < count_ && copy_young(b, from + (slot - to), slot) {
                     // The destination shows a live view of this image: it
                     // keeps it (its index entry is this image already), and
                     // the key's adopt writes the copied record's view once
                     // the lists in flight now are done (the reverse map took
                     // the record).
                     skip.push(slot - to);
-                    noted_image[(slot - to) as usize] = Some(image);
                     if let Some(n) = shards[rev_shard_of(slot)]
                         .as_deref()
                         .and_then(|r| r.by_slot.get(&slot))
@@ -7530,29 +7523,22 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
                         adopt_keys.push(n.key);
                     }
                     w20a_count(W20A_COPY_DEFERRED);
+                    true
+                } else {
+                    false
                 }
-                IndexOp::Note(image, slot, kind) => {
-                    // An image a retire has taken out of the index (the
-                    // reverse map never forgets a retired image: the slot
-                    // the copy reads may still name it) is refused: the
-                    // destination gets the image null below.
-                    let noted = if fixed(FIX_COPY) {
-                        b.views.note_slot_checked(image, slot, kind)
-                    } else {
-                        b.views.note_slot(image, slot, kind);
-                        true
-                    };
-                    if noted {
-                        if slot >= to && (slot - to) < count_ {
-                            noted_image[(slot - to) as usize] = Some(image);
-                        }
-                    } else {
-                        copy_dying(slot, image);
+            },
+            |slot, image, noted| {
+                if noted {
+                    if slot >= to && (slot - to) < count_ {
+                        noted_image[(slot - to) as usize] = Some(image);
                     }
+                } else {
+                    copy_dying(slot, image);
                 }
-                IndexOp::Clear(slot) => b.views.slot_cleared(slot),
-            }
-        }
+            },
+        );
+        sc.effects.clear();
     }
     skip.sort_unstable();
     let Ok(old) = b.heap.copy_slots_skip(to, from, count_, &skip) else {

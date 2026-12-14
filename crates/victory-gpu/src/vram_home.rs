@@ -86,6 +86,7 @@ pub fn ring_place(at: usize, size: usize) -> bool {
         }
         VK_RING[0].store(at, Relaxed);
         VK_RING[1].store(size, Relaxed);
+        victory_mem::committed::note_committed(at as u64, size as u64, PAGE_READWRITE);
         init_vk_ring_dirty_hub(at, size);
         crate::vk_arenas::global().on_ring_placed(at, size);
         return true;
@@ -131,6 +132,7 @@ pub fn ring_place_cached(at: usize, size: usize) -> bool {
         }
         VK_RING_CACHED[0].store(at, Relaxed);
         VK_RING_CACHED[1].store(size, Relaxed);
+        victory_mem::committed::note_committed(at as u64, size as u64, PAGE_READWRITE);
         crate::vk_arenas::global().on_ring_placed(at, size);
         return true;
     }
