@@ -1,48 +1,47 @@
 # QFV (quite-fast-victory)
 
-QFV (*quite-fast-victory*) runs an Xbox Series X|S title natively on Windows
-using files from your own copy of the game. It is a pure-Vulkan fork of
-[VIctory](https://github.com/Marvisak/VIctory) — the legacy Direct3D 12 host
-backend has been dropped in favor of a native Vulkan renderer, direct SPIR-V
-shader translation, hardware ray tracing, and a shared memory engine built for
-high frame rates and low stutter.
+QFV (*quite-fast-victory*) is a pure-Vulkan Windows runtime for Xbox Series X|S
+software, forked from [VIctory](https://github.com/Marvisak/VIctory). The
+legacy Direct3D 12 host backend has been dropped in favor of a native Vulkan
+renderer, direct SPIR-V shader translation, hardware ray tracing, and a shared
+memory engine built for high frame rates and low stutter.
 
-For everyday play, start **`victory-launcher.exe`** to point QFV at your game
+For everyday use, start **`victory-launcher.exe`** to select your content
 folder, pick a graphics preset (or enable NVIDIA DLSS Super Resolution), warm
-your shader cache, and launch the game without touching a command line.
-Internal binary names (`victory.exe`), config files (`victory.toml`), and
-environment variables (`VICTORY_*`) keep their upstream names for compatibility.
+your shader cache, and launch without touching a command line. Internal binary
+names (`victory.exe`), config files (`victory.toml`), and environment variables
+(`VICTORY_*`) keep their upstream names for compatibility.
 
-**This repository contains no game files, code, or assets.** You need your own
-copy of the game. The project is not affiliated with or endorsed by the game's
-developer or publisher. See [docs/asset-policy.md](docs/asset-policy.md).
+**This repository contains no proprietary software, code, or assets.** You must
+supply your own files. This project is not affiliated with or endorsed by any
+platform holder, developer, or publisher. See
+[docs/asset-policy.md](docs/asset-policy.md).
 
 ## Quick start (Launcher)
 
-1. Run **`victory-launcher.exe`** (beside `victory.exe`).
-2. Under **Setup**, select your game folder (containing `game_scarlett_master.exe`
-   and `shaders.rpf`). Cache and data folders can be left blank to use the
-   defaults under `%LOCALAPPDATA%\victory`.
+1. Run **`victory-launcher.exe`** (next to `victory.exe`).
+2. Under **Setup**, select your content folder. Cache and data folders can be
+   left blank to use the defaults under `%LOCALAPPDATA%\victory`.
 3. Under **Settings**, pick a graphics preset and display options. If you have
    an NVIDIA RTX GPU and want DLSS, select **NVIDIA DLSS Super Resolution**
    under **Display** and click **Download NVIDIA DLSS SDK** (see
    [docs/dlss.md](docs/dlss.md)).
-4. Click **Launch Game**. With **Warm shaders before launch** enabled, QFV
-   automatically precompiles shaders the first time (or after a driver or
-   settings change) before starting the game.
+4. Click **Launch**. With **Warm shaders before launch** enabled, QFV
+   automatically precompiles shaders on first run (or after a driver or
+   settings change) before starting.
 
 ## Status
 
-QFV is a work in progress targeting one title on Windows. Some code paths are
-marked `shortcut:` where they approximate console behavior.
+QFV is a work in progress on Windows. Some code paths are marked `shortcut:`
+where they approximate console behavior.
 
 | Area | State |
 |------|-------|
 | Graphics backend | **Vulkan only.** The Direct3D 12 host backend has been removed. Vulkan handles memory, descriptors, textures, submission, presentation, and ray tracing natively. |
-| Shaders | Console GFX10 shaders translate directly to SPIR-V and cache on disk. The launcher and `victory warm --vk` precompile pipelines ahead of time to avoid in-game stutter. |
+| Shaders | Console GFX10 shaders translate directly to SPIR-V and cache on disk. The launcher and `victory warm --vk` precompile pipelines ahead of time to avoid runtime stutter. |
 | Ray tracing | Hardware ray tracing (`VICTORY_VK_HW_RT=1`, enabled by default on supported GPUs) handles indirect lighting and shadows. See [docs/ray-tracing.md](docs/ray-tracing.md). |
 | Upscaling | Built-in TAAU works on all GPUs; optional NVIDIA DLSS Super Resolution (including DLAA) is available on RTX GPUs via NVIDIA's Streamline SDK. See [docs/dlss.md](docs/dlss.md). |
-| Loader, runtime services, saves, input, audio | Working. The title boots, runs menus, loads the world, and supports XInput, PlayStation/HID controllers, and keyboard + mouse. |
+| Loader, runtime services, saves, input, audio | Working: executable loading, saves, audio, XInput, PlayStation/HID controllers, and keyboard + mouse. |
 | Series S mode | Selectable in the launcher or with `--console series-s`. |
 
 Known notes:
@@ -70,7 +69,7 @@ Known notes:
 ```powershell
 cargo xtask install-hooks                # asset-policy check on every commit
 copy victory.example.toml victory.toml   # then set your paths (outside the repo)
-cargo test --workspace                   # needs no game data
+cargo test --workspace                   # needs no external data
 cargo run -p victory -- config           # check your paths
 ```
 
@@ -85,10 +84,10 @@ Vulkan is the sole backend and is enabled by default:
 ```powershell
 cargo build --release -p victory
 cargo build --release -p victory-launcher
-target\release\victory.exe run <game dir>\<the title's exe> --execute
+target\release\victory.exe run <dir>\<exe> --execute
 ```
 
-Precompile shaders from the command line while the title is not running:
+Precompile shaders from the command line while closed:
 
 ```powershell
 target\release\victory.exe warm --vk
@@ -107,7 +106,7 @@ XInput pads), Stadia controllers (`VICTORY_HID_PADS=0` off), and any other HID
 gamepad or joystick ("PC Controller", Switch Pro over Bluetooth; `victory
 pads` shows the button numbers a pad sends, `VICTORY_PAD_BUTTONS` sets its
 layout, `VICTORY_GENERIC_PADS=0` off). While no pad is connected, the keyboard
-acts as one when the title's window has focus:
+acts as one when the window has focus:
 
 | Keys | Pad |
 |------|-----|
@@ -122,10 +121,9 @@ A left click in the window captures the mouse for look (the right stick; left
 button = right trigger, right button = left trigger, middle = stick click);
 F10, Alt+Tab or Alt+Enter let go (`VICTORY_MNK=0` off). To bind your own keys,
 mouse buttons and the wheel, and set the look's sensitivity, copy
-[`bindings.ini`](bindings.ini) (`F` gets in a vehicle there) to
-`%LOCALAPPDATA%\victory\bindings.ini` (or beside the exe, or the working
-directory, or name it with `VICTORY_MNK_BINDINGS`) and edit it while the game
-is closed. Without the file nothing changes; a file that does not parse is
+[`bindings.ini`](bindings.ini) to
+`%LOCALAPPDATA%\victory\bindings.ini` (or next to the exe, or the working
+directory, or name it with `VICTORY_MNK_BINDINGS`) and edit it while closed. Without the file nothing changes; a file that does not parse is
 logged and left out.
 
 ## Commands
@@ -138,7 +136,7 @@ victory shader-info [paths...] [--verbose] [--disasm]
 victory translate [paths...] [--validate] [--pipelines] [--list] [--jobs N]
 victory dxilq [...]                     # DXIL quality of a sample
 victory run <exe> [--execute] [--unimplemented trap|zero] [--strict]
-            [--console series-x|series-s] [-- <title arguments>]
+            [--console series-x|series-s] [-- <arguments>]
 victory warm [--vk] [--out DIR] [--jobs N] [--dry-run] [...]
 victory library info|split|retire|bench
 victory config
@@ -163,9 +161,9 @@ Some of the switches it enables:
 |----------|--------|
 | `VICTORY_LOG=<target>=debug,...` | debug and trace output |
 | `VICTORY_STACKS=20,60` | every thread's stack at those seconds |
-| `VICTORY_WATCH=<rva>,...` | logs a title `u32` when it changes |
+| `VICTORY_WATCH=<rva>,...` | logs a `u32` at an RVA when it changes |
 | `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
-| `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
+| `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves guest memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
 | `VICTORY_SHOT=<dir>` | frame shot: every command of one frame, with timestamps and pictures of the textures |
@@ -173,10 +171,10 @@ Some of the switches it enables:
 | `VICTORY_GPU_TIMING=1` | each list of a submission runs and is timed on its own |
 | `VICTORY_SKIP_PIPELINES=<hash>,...` | omits draws and dispatches whose pipeline contains a listed 16-digit shader hash |
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane |
-| `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays |
+| `VICTORY_AUDIO_CAPTURE=<file.wav>` | records audio output |
 | `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
 | `VICTORY_RENDERDOC=<dll>` | loads RenderDoc into the process |
-| `VICTORY_BENCH=<route file>` | in-game benchmark: a scripted route and per-segment frame statistics |
+| `VICTORY_BENCH=<route file>` | benchmark: a scripted route and per-segment frame statistics |
 
 Most other switches are named and described where the code reads them. Search
 for the `VICTORY_` name.
@@ -191,7 +189,7 @@ cargo build --profile diag -p victory-shader-dll   # target\diag\victory_shader_
 $env:VICTORY_SHADER_DLL = "$PWD\target\diag\victory_shader_dll.dll"
 $env:VICTORY_CACHE_DIR = "D:\scratch\cache"      # not the shared cache: a changed translator's entries go here
 $env:VICTORY_CAPTURE = "D:\captures"
-target\diag\victory.exe run <game dir>\<the title's exe> --execute
+target\diag\victory.exe run <dir>\<exe> --execute
 # edit crates\victory-shader, then:
 cargo build --profile diag -p victory-shader-dll
 New-Item D:\captures\reload-shaders              # Git Bash: touch /d/captures/reload-shaders
@@ -211,8 +209,8 @@ set.
 - [docs/vulkan-backend.md](docs/vulkan-backend.md): the Vulkan backend and its
   memory engine.
 - [docs/dlss.md](docs/dlss.md): NVIDIA DLSS Super Resolution setup and switches.
-- [docs/ray-tracing.md](docs/ray-tracing.md): what the title does for ray
-  tracing and how this tree handles it.
+- [docs/ray-tracing.md](docs/ray-tracing.md): ray tracing architecture and how
+  this tree handles it.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be stored
   in the repository, and how that is enforced.
 
@@ -258,7 +256,7 @@ hashes in those comments identify the exact revisions.
   over every view of a memory page (commit `c6dc4d8`), which adapts pull request
   #115 here by Spexivus, its correction by joroyt and a part of VIctory #1122 by
   tightfall; and the table-buffer idea (`c3723f3`, by way of VItoriaBr
-  `8c0758dd`). Joshua Odom wrote the read-beside fix for kernel reads into title
+  `8c0758dd`). Joshua Odom wrote the read-beside fix for kernel reads into guest
   memory (commit `10ea38e` of the same fork family).
 - **avatarmanz/VIctory-7900XTX** by avatarmanz: the keep-awake clock helper
   (`5f86fa30`), the wide compare of bytes under shader writes (`b6202840`), the
