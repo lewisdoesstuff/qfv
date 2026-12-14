@@ -1716,19 +1716,47 @@ fn query_fault(device: &ash::Device, f: &ash::ext::device_fault::Device) -> Faul
         );
     }
     let binary = counts.vendor_binary_size;
-    // The vendor binary isn't kept (nothing of it is read here).
-    counts.vendor_binary_size = 0;
+    let dump_path =
+        std::env::var_os("VICTORY_VK_FAULT_DUMP").filter(|v| !v.is_empty() && binary > 0);
+    let mut bin_buf = if dump_path.is_some() {
+        vec![0u8; binary as usize]
+    } else {
+        counts.vendor_binary_size = 0;
+        Vec::new()
+    };
     let mut addr =
         vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
     let mut vend = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
     let mut info = vk::DeviceFaultInfoEXT {
         p_address_infos: addr.as_mut_ptr(),
         p_vendor_infos: vend.as_mut_ptr(),
+        p_vendor_binary_data: if bin_buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            bin_buf.as_mut_ptr().cast()
+        },
         ..Default::default()
     };
-    // SAFETY: the arrays have the counts' lengths and outlive the call; the
-    // binary size is 0, so no binary pointer is read.
+    // SAFETY: the arrays have the counts' lengths and outlive the call; when
+    // `bin_buf` is empty, `vendor_binary_size` is 0 and `p_vendor_binary_data`
+    // is null.
     let r = unsafe { get(device.handle(), &mut counts, &mut info) };
+    if let Some(path) = dump_path {
+        let len = (counts.vendor_binary_size as usize).min(bin_buf.len());
+        if len > 0 {
+            let p = std::path::PathBuf::from(path);
+            match std::fs::write(&p, &bin_buf[..len]) {
+                Ok(()) => eprintln!(
+                    "victory-vk: wrote vendor fault binary ({len} bytes) to {}",
+                    p.display()
+                ),
+                Err(e) => eprintln!(
+                    "victory-vk: failed writing vendor fault binary to {}: {e}",
+                    p.display()
+                ),
+            }
+        }
+    }
     if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
         return (
             format!("vkGetDeviceFaultInfoEXT: {r:?}"),

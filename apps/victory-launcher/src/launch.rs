@@ -14,8 +14,9 @@ use crate::graphics::DEFAULT_RENDER_SCALE_PCT;
 /// that becomes victory's own default is one line to delete.
 ///
 /// Not here: `VICTORY_SHADER_LOOP_LIMIT` (uncapped by default),
-/// `VICTORY_VK_GFX_WAIT_MS` / `VICTORY_VK_WAIT_BUDGET_S` (draws wait for
-/// compiling pipelines by default), and W30, W33 and W19C=3, which
+/// `VICTORY_VK_GFX_WAIT_MS` / `VICTORY_VK_WAIT_BUDGET_S` (async pipelines are
+/// on by default with a 50 ms graphics wait; `VICTORY_ASYNC_PIPELINES=0` or
+/// `WAIT_PIPELINES=1` forces unbounded waits), and W30, W33 and W19C=3, which
 /// `victory.exe` exports itself when unset (`vk_env`). Kept:
 /// `VICTORY_WAVE_SELECTIVE_SKIPS=1`, whose raw value keys the translation
 /// cache (removing it would translate every shader again).

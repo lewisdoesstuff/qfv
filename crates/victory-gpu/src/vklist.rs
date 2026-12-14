@@ -6218,12 +6218,13 @@ fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
 /// Whether draws and dispatches wait until their pipeline finishes compiling
 /// instead of skipping (`Skip::NotReady`).
 ///
-/// Default: **on** (`true`), so geometry and compute work are never skipped
-/// while pipelines compile. Explicit wait switches (`WAIT_PIPELINES`,
-/// `LARP_WAIT_PIPELINES`, `VICTORY_WAIT_PIPELINES`) take precedence when set
-/// (`0` opts into skipping, any other non-empty value waits); otherwise
-/// `VICTORY_ASYNC_PIPELINES` (`0` waits, any other non-empty value allows
-/// skipping within `VICTORY_VK_WAIT_BUDGET_S` / `VICTORY_VK_GFX_WAIT_MS`).
+/// Default: **off** (`false`), so normal play uses async pipeline compilation
+/// with `VICTORY_VK_GFX_WAIT_MS` (50 ms default) / `VICTORY_VK_WAIT_BUDGET_S`
+/// and loading screens do not freeze. Explicit wait switches
+/// (`WAIT_PIPELINES`, `LARP_WAIT_PIPELINES`, `VICTORY_WAIT_PIPELINES`) take
+/// precedence when set (`0` opts into skipping, any other non-empty value
+/// waits); otherwise `VICTORY_ASYNC_PIPELINES=0` enables unbounded waits (what
+/// the benchmark kit sets).
 fn wait_pipelines_from(get: impl Fn(&str) -> Option<String>) -> bool {
     const WAIT_NAMES: [&str; 3] = [
         "WAIT_PIPELINES",
@@ -6244,7 +6245,7 @@ fn wait_pipelines_from(get: impl Fn(&str) -> Option<String>) -> bool {
             return t == "0";
         }
     }
-    true
+    false
 }
 
 fn wait_pipelines_on() -> bool {
@@ -6252,16 +6253,15 @@ fn wait_pipelines_on() -> bool {
     *ON.get_or_init(|| wait_pipelines_from(|k| std::env::var(k).ok()))
 }
 
-/// `VICTORY_VK_GFX_WAIT_MS=n`: when pipeline waiting is explicitly disabled
-/// (`VICTORY_WAIT_PIPELINES=0` or `VICTORY_ASYNC_PIPELINES=1`), a draw waits
-/// at most `n` ms for its pipeline before skipping; unset or non-number means
-/// no per-draw cap beyond `VICTORY_VK_WAIT_BUDGET_S`.
+/// `VICTORY_VK_GFX_WAIT_MS=n` (main 12-03, run 1182): when async pipelines are
+/// active (`wait_pipelines_on() == false`), a graphics draw waits at most `n`
+/// ms for its pipeline before skipping; unset defaults to 50 ms (the
+/// production profile's value), and a non-number disables the per-draw cap.
 fn gfx_wait_limit() -> Option<Duration> {
     static L: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *L.get_or_init(|| {
         std::env::var("VICTORY_VK_GFX_WAIT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(Some(50), |v| v.trim().parse::<u64>().ok())
             .map(Duration::from_millis)
     })
 }
@@ -9801,8 +9801,8 @@ mod tests {
     fn vk_cpu_wait_pipelines_env_honors_standard_and_larp_switches() {
         let none = |_: &str| None;
         assert!(
-            wait_pipelines_from(none),
-            "default waits instead of skipping"
+            !wait_pipelines_from(none),
+            "default uses async pipelines (bounded wait) for normal play"
         );
         for key in [
             "WAIT_PIPELINES",

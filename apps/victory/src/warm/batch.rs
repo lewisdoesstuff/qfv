@@ -169,10 +169,9 @@ pub fn run(p: &Plan, say: &dyn Fn(&str), made: &dyn Fn(usize), core: &dyn Fn()) 
     check_core(from, &mut end);
     made(from);
     let exe = std::env::current_exe().context("finding this program")?;
-    let list = p
-        .dir
-        .join("vk")
-        .join(format!("warm-batch-{}.txt", std::process::id()));
+    let vk_dir = p.dir.join("vk");
+    std::fs::create_dir_all(&vk_dir).with_context(|| format!("creating {}", vk_dir.display()))?;
+    let list = vk_dir.join(format!("warm-batch-{}.txt", std::process::id()));
     let mut todo = batches(&p.queue.records, from, p.batch, p.book_batch);
     let n_batches = todo.len();
     let stop = || p.stop_file.is_some_and(Path::exists);
