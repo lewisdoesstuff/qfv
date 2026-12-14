@@ -92,6 +92,17 @@ pub const HOT_WINDOW: u32 = 6;
 /// A hot unit is re-armed once in this many submissions.
 pub const HOT_RECHECK: u32 = 64;
 
+/// W40-3: what [`GuardTable::prejudge_hot`] made of a hot run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prejudged {
+    /// Open hot units, unchanged: kept out of the pushes.
+    Kept,
+    /// Open hot units that changed: pushed (and judged at the release).
+    Changed,
+    /// Not hashed, or a unit not of the kind: pushed as before.
+    Other,
+}
+
 /// One push run's precomputed 4 KiB unit hashes (from [`GuardTable::hash_run`]).
 #[derive(Clone, Copy, Debug)]
 pub struct PrehashedRun {
@@ -1604,6 +1615,24 @@ impl GuardTable {
         backed: &[PhysPage],
         pushed: &[PhysRange],
     ) -> (Vec<GuardOp>, Vec<PhysRange>) {
+        let (ops, hot, _) = self.after_push_kept(backed, pushed, &[]);
+        (ops, hot)
+    }
+
+    /// W40-3 ([`crate::engine::hot_prejudge_on`]): [`after_push`](Self::after_push)
+    /// with `kept`, the hot runs the pre-judge left out of this submission's
+    /// pushes (unchanged): each goes through the push step as if pushed (after
+    /// `pushed`), so the table ends as it would have. The third list is the
+    /// kept runs that must be pushed after all: a unit of them is armed now
+    /// (the hot aging's re-check, a page backed again) or no longer hot, so
+    /// a store after the pre-judge's read would be lost; the release reads
+    /// their bytes after the protect, as any push's.
+    pub fn after_push_kept(
+        &self,
+        backed: &[PhysPage],
+        pushed: &[PhysRange],
+        kept: &[PhysRange],
+    ) -> (Vec<GuardOp>, Vec<PhysRange>, Vec<PhysRange>) {
         let mut raw: Vec<(PhysPage, u16)> = Vec::with_capacity(backed.len() + pushed.len());
         let mut hot_runs: Vec<PhysRange> = Vec::new();
         let mut inner = self.lock();
@@ -1844,6 +1873,14 @@ impl GuardTable {
                 push_run(g, r);
             }
         }
+        // W40-3: the kept runs, as pushed (their open hot units stay open;
+        // only a final-pending page's watched units change, as for a push).
+        for r in kept {
+            let Some(g) = pages.get_mut(&r.page) else {
+                continue;
+            };
+            push_run(g, r);
+        }
 
         // Resting units (card rest) go into the next submission, as the hot
         // ones do, until a push after their rest arms them. Every resting
@@ -1903,6 +1940,18 @@ impl GuardTable {
             }
         }
 
+        // W40-3: the kept runs that must be pushed after all.
+        let unkept: Vec<PhysRange> = kept
+            .iter()
+            .filter(|r| {
+                let mask = unit_mask(r.offset, r.len);
+                pages.get(&r.page).is_none_or(|g| {
+                    g.protect != Protect::WriteGuard || g.armed & mask != 0 || g.hot & mask != mask
+                })
+            })
+            .copied()
+            .collect();
+
         // Every arm above is the OS truth for a watched unit too.
         for &(p, m) in &raw {
             watch.rearmed(p, m);
@@ -1911,7 +1960,7 @@ impl GuardTable {
             *sub += 1;
         }
         drop(inner);
-        (merge_ops(raw, Protect::WriteGuard), hot_runs)
+        (merge_ops(raw, Protect::WriteGuard), hot_runs, unkept)
     }
 
     /// The card claimed these pages (`end_submission`): no access.
@@ -2067,6 +2116,65 @@ impl GuardTable {
             out.push(differs);
         }
         out
+    }
+
+    /// W40-3 ([`crate::engine::hot_prejudge_on`]): for each of the carry's
+    /// hot runs, hashed at the submission's start ([`hash_run`](Self::hash_run)),
+    /// whether it is kept out of this submission's pushes: every unit of it
+    /// is a whole, open hot unit (hot, not armed, not probing, not resting,
+    /// neither final nor final-pending, on a write-guarded page) whose hash
+    /// equals its last push's. A kept run's units count as same-value drops,
+    /// as the release's judge counts an unchanged run, and nothing else is
+    /// recorded (that judge records nothing else for one). Every other run
+    /// (`None`, changed, or with a unit not of that kind) is pushed and
+    /// judged at the release, as before: its hashes are not recorded here.
+    pub fn prejudge_hot(&self, runs: &[Option<PrehashedRun>]) -> Vec<Prejudged> {
+        let mut inner = self.lock();
+        let Inner { pages, c, .. } = &mut *inner;
+        runs.iter()
+            .map(|r| {
+                let Some(r) = r else {
+                    return Prejudged::Other;
+                };
+                if r.run.len == 0 || r.partial != 0 || r.first >= r.end {
+                    return Prejudged::Other;
+                }
+                let Some(g) = pages.get(&r.run.page) else {
+                    return Prejudged::Other;
+                };
+                let mask = unit_mask(r.run.offset, r.run.len);
+                let other = g.armed | g.probe | g.rest | g.fin.fin | g.fin.pending;
+                if g.protect != Protect::WriteGuard || g.hot & mask != mask || other & mask != 0 {
+                    return Prejudged::Other;
+                }
+                let same = (r.first as usize..r.end as usize)
+                    .all(|u| g.hashed & (1 << u) != 0 && g.hashes[u] == r.hashes[u]);
+                if same {
+                    c.same_value_drops += (r.end - r.first) as u64;
+                    Prejudged::Kept
+                } else {
+                    Prejudged::Changed
+                }
+            })
+            .collect()
+    }
+
+    /// W40-3 tests: a page's hot, probing and armed units, and its recorded
+    /// push hashes (which units have one, and the hashes).
+    #[cfg(test)]
+    pub(crate) fn hot_state(&self, page: PhysPage) -> Option<(u16, u16, u16, u16, [u64; N])> {
+        self.lock()
+            .pages
+            .get(&page)
+            .map(|g| (g.hot, g.probe, g.armed, g.hashed, g.hashes))
+    }
+
+    /// W40-3: `units` counted by [`prejudge_hot`](Self::prejudge_hot) as
+    /// same-value drops are not (their runs are pushed and judged after
+    /// all, or left the plan).
+    pub fn uncount_drops(&self, units: u64) {
+        let mut inner = self.lock();
+        inner.c.same_value_drops = inner.c.same_value_drops.saturating_sub(units);
     }
 
     /// Wave 33: zero-copy `judge_prehashed` over `Option<PrehashedRun>` slots

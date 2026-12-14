@@ -118,6 +118,11 @@ fn sync_switches() {
     if let Some(b) = *W28B.get_or_init(|| bit("VICTORY_VK_W28B_REL_OPT")) {
         victory_mem::w28b::set_on(on(b));
     }
+    // Wave 40-3: victory-mem's hot pre-judge (read per release).
+    static HOT_PREJUDGE: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *HOT_PREJUDGE.get_or_init(|| bit("VICTORY_VK_HOT_PREJUDGE")) {
+        victory_mem::engine::set_hot_prejudge(on(b));
+    }
     // Wave 22A: victory-vk's arena resets (read per reset).
     #[cfg(feature = "vk")]
     {

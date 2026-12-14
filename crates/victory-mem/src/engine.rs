@@ -101,10 +101,13 @@ mod census;
 mod claims_opt_tests;
 mod finals_hook;
 mod gpu_read;
+mod hot_prejudge;
 mod own_write;
 mod tex_bypass;
+
 pub use census::BackedCensus;
 pub use gpu_read::ClassCCounters;
+pub use hot_prejudge::{hot_prejudge_on, set_hot_prejudge, take_hot_prejudge_report};
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
@@ -145,6 +148,9 @@ struct Carry {
     /// Hot units left open by the last `arm`: pushed by the next
     /// `begin_submission` as `Producer::Guard` runs.
     hot: Vec<PhysRange>,
+    /// W40-3: kept hot runs the last arm found armed or no longer hot
+    /// (`GuardTable::after_push_kept`), for [`Engine::take_unkept`].
+    unkept: Vec<PhysRange>,
     /// Backing of dropped sections, handed to the backend by the next
     /// `begin_submission` (`SubmissionPlan::free`).
     free: Vec<(PhysPage, Backing)>,
@@ -265,6 +271,10 @@ pub struct SubmissionPlan {
     /// the last submission that could read it. This is the only path by
     /// which a dropped section's backing reaches the backend.
     pub free: Vec<(PhysPage, Backing)>,
+    /// W40-3 ([`hot_prejudge_on`]): the carry's hot runs found unchanged at
+    /// the start (kept out of `push`); the arm sees them as pushed, and those
+    /// it re-arms come back into `push` through [`Engine::take_unkept`].
+    pub hot_kept: Vec<PhysRange>,
 }
 
 /// Wave 28B: the protections an [`Engine::arm_split`] left to
@@ -1377,19 +1387,37 @@ impl Engine {
 
     // ---- the submission ---------------------------------------------------
 
-    /// Step 1 (module doc).
+    /// Step 1 (module doc). No hot pre-judge (W40-3): every hot unit is
+    /// pushed, as before.
     pub fn begin_submission(&self, frame: u32, named: &[Range]) -> SubmissionPlan {
-        self.begin_submission_opts(frame, named, false)
+        self.begin_submission_ex(frame, named, false, false)
     }
 
     /// Wave 50: `skip_hot` skips re-injecting `carry.hot` on back-to-back
     /// batches released inside the same `pump_batches` call on a queue whose
     /// hot units were already hashed and pushed microseconds earlier.
+    ///
+    /// W40-3: with [`hot_prejudge_on`], the carry's unchanged open hot units
+    /// are judged here and kept out of the pushes (`SubmissionPlan::hot_kept`).
+    /// The caller then calls [`take_unkept`](Self::take_unkept) right after
+    /// the arm, before any push run is read.
     pub fn begin_submission_opts(
         &self,
         frame: u32,
         named: &[Range],
         skip_hot: bool,
+    ) -> SubmissionPlan {
+        self.begin_submission_ex(frame, named, skip_hot, hot_prejudge_on())
+    }
+
+    /// [`begin_submission_opts`](Self::begin_submission_opts) with the
+    /// pre-judge given.
+    pub fn begin_submission_ex(
+        &self,
+        frame: u32,
+        named: &[Range],
+        skip_hot: bool,
+        prejudge: bool,
     ) -> SubmissionPlan {
         // Hot units judged per frame (guard.rs `Inner::frame`);
         // `VICTORY_VK_HOT_PER_FRAME=0` keeps the per-submission history.
@@ -1464,6 +1492,12 @@ impl Engine {
                 std::mem::take(&mut carry.hot)
             }
         };
+        // W40-3: the unchanged open hot runs stay out of the log.
+        let (hot, mut hot_kept, kept_textures) = if prejudge && !hot.is_empty() {
+            self.prejudge_hot(hot)
+        } else {
+            (hot, Vec::new(), Vec::new())
+        };
         if !hot.is_empty() {
             self.log.record_phys(&hot, Producer::Guard);
         }
@@ -1501,6 +1535,7 @@ impl Engine {
         let gave = self.give_back_parked();
         if !gave.is_empty() {
             push.runs.retain(|r| !gave.contains(&r.page));
+            self.drop_kept(&mut hot_kept, |p| gave.contains(&p));
         }
         let t_parked = t4.elapsed().as_nanos() as u64;
         BEGIN_SUB_NS[0].fetch_add(t_name, Ordering::Relaxed);
@@ -1517,8 +1552,9 @@ impl Engine {
         };
         marked.extend(class_c_marks);
         let mut dirty_textures = drained.dirty_textures;
-        if !marked.is_empty() {
+        if !marked.is_empty() || !kept_textures.is_empty() {
             dirty_textures.extend(marked);
+            dirty_textures.extend(kept_textures);
             merge_textures(&mut dirty_textures);
         }
         SubmissionPlan {
@@ -1529,6 +1565,7 @@ impl Engine {
             homeless: drained.homeless,
             unmapped_named,
             upto: drained.upto,
+            hot_kept,
         }
     }
 
@@ -1655,7 +1692,9 @@ impl Engine {
         let t0 = std::time::Instant::now();
         let _p = self.lock_protect_pages(&backed);
         let t1 = std::time::Instant::now();
-        let (ops, hot) = self.guards.after_push(&backed, &plan.push.runs);
+        let (ops, hot, unkept) =
+            self.guards
+                .after_push_kept(&backed, &plan.push.runs, &plan.hot_kept);
         let t2 = std::time::Instant::now();
         let os0 = os_protects_now();
         protector.protect_as(Vp::Arm, &ops);
@@ -1683,7 +1722,9 @@ impl Engine {
             add(k, A_TABLE_NS, (t2 - t1).as_nanos() as u64);
             add(k, A_VP_NS, (t3 - t2).as_nanos() as u64);
         }
-        locked(&self.carry).hot = hot;
+        let mut carry = locked(&self.carry);
+        carry.hot = hot;
+        carry.unkept = unkept;
     }
 
     /// Wave 28B ([`crate::w28b`]): [`arm`](Engine::arm)'s table step alone,
@@ -1706,7 +1747,9 @@ impl Engine {
         }
         self.protector.get()?;
         let t1 = std::time::Instant::now();
-        let (ops, hot) = self.guards.after_push(&[], &plan.push.runs);
+        let (ops, hot, unkept) = self
+            .guards
+            .after_push_kept(&[], &plan.push.runs, &plan.hot_kept);
         let t2 = std::time::Instant::now();
         {
             use crate::w23b::{A_CALLS, A_OPS, A_TABLE_NS, ARM, add, side};
@@ -1717,7 +1760,10 @@ impl Engine {
         }
         crate::w28b::add(on, crate::w28b::C_ARM_TABLE_NS, (t2 - t1).as_nanos() as u64);
         crate::w28b::add(on, crate::w28b::C_ARM_OPS, ops.len() as u64);
-        locked(&self.carry).hot = hot;
+        let mut carry = locked(&self.carry);
+        carry.hot = hot;
+        carry.unkept = unkept;
+        drop(carry);
         Some(ArmOps { ops, on })
     }
 

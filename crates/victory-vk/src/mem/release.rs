@@ -538,9 +538,10 @@ fn reclaim_cold(
             "vk card memory by allocator"
         );
         tracing::info!(
-            "vk w28b rel (10 s): {} {}",
+            "vk w28b rel (10 s): {} {} {}",
             victory_mem::w28b::report(),
-            take_w28b_pool_report()
+            take_w28b_pool_report(),
+            victory_mem::engine::take_hot_prejudge_report()
         );
     }
     let trigger = if cfg.reserve > 0 {
@@ -1650,6 +1651,12 @@ impl MemRelease {
         // protect runs on the `vk-arm` helper while the binds and the copy
         // plan are made below; `armed.wait()` comes before any byte is read.
         let mut armed = super::arm_async::arm(&self.engine, &plan, w28);
+        // W40-3 (`victory_mem::engine::hot_prejudge_on`): kept hot runs the
+        // arm re-armed are pushed after all (their bytes are read below,
+        // after the protect); the rest count as unchanged, as the judge
+        // would have counted them.
+        engine.take_unkept(&mut plan);
+        counters.unchanged_bytes += plan.hot_kept.iter().map(|r| u64::from(r.len)).sum::<u64>();
         REL_SUB_NS[0].fetch_add(t_arm.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // VICTORY_VK_FINAL_CHECK: the final class's verifier (victory-mem
         // `final_class.rs`), outside the arm's time.

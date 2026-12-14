@@ -128,10 +128,18 @@ impl Engine {
         frame: u32,
         frames: u32,
     ) -> Vec<(PhysPage, Backing)> {
-        if plan.push.runs.is_empty() || self.textures.is_empty() {
+        if (plan.push.runs.is_empty() && plan.hot_kept.is_empty()) || self.textures.is_empty() {
             return Vec::new();
         }
-        let mut pages: Vec<PhysPage> = plan.push.runs.iter().map(|r| r.page).collect();
+        // W40-3: a kept hot run's page is a pushed page, as before the
+        // pre-judge.
+        let mut pages: Vec<PhysPage> = plan
+            .push
+            .runs
+            .iter()
+            .chain(&plan.hot_kept)
+            .map(|r| r.page)
+            .collect();
         pages.sort_unstable();
         pages.dedup();
         let tb = &self.tex_bypass;
@@ -198,6 +206,13 @@ impl Engine {
             }
             !drop
         });
+        bytes += plan
+            .hot_kept
+            .iter()
+            .filter(|r| gone.contains(&r.page))
+            .map(|r| u64::from(r.len))
+            .sum::<u64>();
+        self.drop_kept(&mut plan.hot_kept, |p| gone.contains(&p));
         tb.add(1, list.len() as u64);
         tb.add(2, bytes);
         {
