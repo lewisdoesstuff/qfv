@@ -16,7 +16,8 @@ use crate::graphics::DEFAULT_RENDER_SCALE_PCT;
 /// Not here: `VICTORY_SHADER_LOOP_LIMIT` (uncapped by default),
 /// `VICTORY_VK_GFX_WAIT_MS` / `VICTORY_VK_WAIT_BUDGET_S` (async pipelines are
 /// on by default with a 50 ms graphics wait; `VICTORY_ASYNC_PIPELINES=0` or
-/// `WAIT_PIPELINES=1` forces unbounded waits), and W30, W33 and W19C=3, which
+/// `WAIT_PIPELINES=1` forces unbounded waits), `VICTORY_VK_ALIAS_EXCLUDE_HDR`
+/// (victory defaults to `10,26`), and W30, W33 and W19C=3, which
 /// `victory.exe` exports itself when unset (`vk_env`). Kept:
 /// `VICTORY_WAVE_SELECTIVE_SKIPS=1`, whose raw value keys the translation
 /// cache (removing it would translate every shader again).
@@ -32,7 +33,6 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_SMALL_BLOCK_MB", "4"),
     ("VICTORY_VK_ARENA_KEEP_EMPTY", "0"),
     ("VICTORY_VK_PIPE_EVICT_FRAMES", "18000"),
-    ("VICTORY_VK_ALIAS_EXCLUDE_HDR", "10"),
     ("VICTORY_VK_FETCH_BATCH", "1"),
     ("VICTORY_VK_SYNC_THREADS", "6"),
     ("VICTORY_VK_SWAPCHAIN_IMAGES", "3"),
@@ -1096,6 +1096,11 @@ mod tests {
             !VK_DEFAULTS
                 .iter()
                 .any(|(k, _)| *k == "VICTORY_VK_GFX_WAIT_MS")
+        );
+        assert!(
+            !VK_DEFAULTS
+                .iter()
+                .any(|(k, _)| *k == "VICTORY_VK_ALIAS_EXCLUDE_HDR")
         );
         assert!(VK_DEFAULTS.contains(&("VICTORY_WAVE_SELECTIVE_SKIPS", "1")));
     }
