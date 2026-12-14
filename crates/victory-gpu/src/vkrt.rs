@@ -655,6 +655,11 @@ pub(crate) const S_HIT: usize = 5;
 pub(crate) const S_EMPTY: usize = 6;
 pub(crate) const S_EVICT: usize = 7;
 
+/// Cumulative GPU remap miss counters harvested from completed TLAS builds:
+/// `[0]` non-zero console BLAS VA missed, `[1]` non-zero instance mask cleared,
+/// `[2]` null console BLAS VA (`0`), `[3]` active miss (non-zero VA and mask).
+pub(crate) static REMAP_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 pub(crate) static SKIP_WHY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 pub(crate) const W_BLAS_EMPTY: usize = 0;
 pub(crate) const W_BLAS_INACTIVE: usize = 1;
@@ -773,7 +778,12 @@ pub(crate) const R_TX_MISSING: usize = 49;
 /// stride) on an indexed geometry that is not a meshlet one (where only the
 /// meshlet decoder applies it).
 pub(crate) const R_FLIP_NON_MESHLET: usize = 50;
-const R_N: usize = 51;
+/// GPU remap miss counters harvested in the 10 s window (see [`REMAP_STATS`]).
+pub(crate) const R_REMAP_MISS: usize = 51;
+pub(crate) const R_MASK_CLEARED: usize = 52;
+pub(crate) const R_REMAP_NULL: usize = 53;
+pub(crate) const R_ACTIVE_MISS: usize = 54;
+const R_N: usize = 55;
 
 /// [`R_VB_CLASS`]'s slot of a vertex buffer's home class (`None`: it did
 /// not resolve).
@@ -1290,6 +1300,9 @@ mod host {
         /// once the command buffer finishes (in `Drop`, before `scratch` is
         /// reset/returned).
         liveness_tables: Mutex<Vec<(usize, usize)>>,
+        /// `mapped_u32_ptr` of 16-byte host-visible coherent GPU remap stats
+        /// blocks (`[u32; 4]`) inside `self.scratch`, harvested in `Drop`.
+        remap_stats: Mutex<Vec<usize>>,
         /// The kept decoded blocks this recording's builds read
         /// (`decode::DecodeCache`).
         decoded: Mutex<Vec<Arc<DecodedBlock>>>,
@@ -1310,6 +1323,7 @@ mod host {
                 held: Mutex::new(Vec::new()),
                 held_refs: Mutex::new(Vec::new()),
                 liveness_tables: Mutex::new(Vec::new()),
+                remap_stats: Mutex::new(Vec::new()),
                 decoded: Mutex::new(Vec::new()),
                 last_mark: Mutex::new(None),
             }
@@ -1349,6 +1363,11 @@ mod host {
                     .get_mut()
                     .unwrap_or_else(|e| e.into_inner()),
             );
+            let stats = std::mem::take(
+                self.remap_stats
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
             let s = self
                 .scratch
                 .get_mut()
@@ -1356,8 +1375,44 @@ mod host {
                 .take();
             if let Some(s) = s {
                 // The last holder of the recording: the card is done with it
-                // (or never saw it). Harvest GPU-stamped BLAS liveness while
-                // the scratch mapping is still intact, then return to pool.
+                // (or never saw it). Harvest GPU-stamped BLAS liveness and
+                // remap-miss stats while the scratch mapping is still intact,
+                // then return to pool.
+                for ptr_usize in stats {
+                    if ptr_usize == 0 {
+                        continue;
+                    }
+                    // SAFETY: `ptr_usize` points into `s`'s host-visible
+                    // coherent memory (16 bytes, 16-aligned), zeroed at record
+                    // time and complete before `RtKeep::drop`.
+                    let words = unsafe {
+                        std::slice::from_raw_parts(ptr_usize as *const u32, rt::remap::STATS_WORDS)
+                    };
+                    let (miss, cleared, null, active) = (
+                        u64::from(words[rt::remap::STAT_REMAP_MISS]),
+                        u64::from(words[rt::remap::STAT_MASK_CLEARED]),
+                        u64::from(words[rt::remap::STAT_REMAP_NULL]),
+                        u64::from(words[rt::remap::STAT_ACTIVE_MISS]),
+                    );
+                    if miss != 0 {
+                        REMAP_STATS[rt::remap::STAT_REMAP_MISS].fetch_add(miss, Ordering::Relaxed);
+                        rt10(R_REMAP_MISS, miss);
+                    }
+                    if cleared != 0 {
+                        REMAP_STATS[rt::remap::STAT_MASK_CLEARED]
+                            .fetch_add(cleared, Ordering::Relaxed);
+                        rt10(R_MASK_CLEARED, cleared);
+                    }
+                    if null != 0 {
+                        REMAP_STATS[rt::remap::STAT_REMAP_NULL].fetch_add(null, Ordering::Relaxed);
+                        rt10(R_REMAP_NULL, null);
+                    }
+                    if active != 0 {
+                        REMAP_STATS[rt::remap::STAT_ACTIVE_MISS]
+                            .fetch_add(active, Ordering::Relaxed);
+                        rt10(R_ACTIVE_MISS, active);
+                    }
+                }
                 if let Some(m) = manager() {
                     if !tables.is_empty() {
                         m.harvest_liveness(&tables);
@@ -1620,12 +1675,39 @@ mod host {
             }
         }
 
-        /// Periodically evicts BLASes that have not been referenced by any
-        /// TLAS for `BLAS_IDLE_FRAMES` frames (immune to sub-allocator offsets
-        /// and RDNA2-vs-Vulkan BVH size differences).
+        /// High-water cap (in MiB) above which idle BLASes (`>= 600` frames
+        /// unused by any TLAS) may be evicted to bound multi-hour VRAM growth.
+        /// Default: 1536 MiB (no idle eviction in normal play or benchmarks;
+        /// `VICTORY_VK_RT_LRU_EVICT=0` or `VICTORY_VK_RT_LRU_EVICT_MB=0`
+        /// disables idle eviction completely).
+        fn lru_evict_cap_mb() -> u64 {
+            static CAP: OnceLock<u64> = OnceLock::new();
+            *CAP.get_or_init(|| {
+                if std::env::var("VICTORY_VK_RT_LRU_EVICT")
+                    .ok()
+                    .is_some_and(|v| v.trim() == "0")
+                {
+                    return 0;
+                }
+                std::env::var("VICTORY_VK_RT_LRU_EVICT_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(1536)
+            })
+        }
+
+        /// Evicts idle BLASes (unreferenced by any TLAS for `BLAS_IDLE_FRAMES`
+        /// frames) only when total live BLAS storage exceeds
+        /// [`Self::lru_evict_cap_mb`], starting with the oldest entries until
+        /// storage is back under the cap.
         fn maybe_evict_idle(&self) {
             const SWEEP_INTERVAL: u64 = 120;
             const BLAS_IDLE_FRAMES: u64 = 600;
+            let cap_mb = Self::lru_evict_cap_mb();
+            if cap_mb == 0 {
+                return;
+            }
+            let cap_bytes = cap_mb << 20;
             let now = crate::frame::current();
             let last_harvest = self.last_harvest_frame.load(Ordering::Relaxed);
             if last_harvest == 0 || now.saturating_sub(last_harvest) > 120 {
@@ -1642,23 +1724,42 @@ mod host {
             {
                 return;
             }
-            let stale: Vec<u64> = {
+            let (mut total_bytes, mut stale): (u64, Vec<(u64, u64, u64)>) = {
                 let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-                map.iter()
-                    .filter(|(_, e)| {
-                        e.kind == AsKind::Blas
-                            && now.saturating_sub(e.last_used.load(Ordering::Relaxed))
-                                >= BLAS_IDLE_FRAMES
-                    })
-                    .map(|(&va, _)| va)
-                    .collect()
+                let mut total = 0u64;
+                let mut stale = Vec::new();
+                for (&va, e) in map.iter() {
+                    if e.kind != AsKind::Blas {
+                        continue;
+                    }
+                    let sz = e.accel.size();
+                    total += sz;
+                    let used = e.last_used.load(Ordering::Relaxed);
+                    if now.saturating_sub(used) >= BLAS_IDLE_FRAMES {
+                        stale.push((used, va, sz));
+                    }
+                }
+                (total, stale)
             };
-            if stale.is_empty() {
+            if total_bytes <= cap_bytes || stale.is_empty() {
+                return;
+            }
+            // Evict least-recently-used idle BLASes first until back under cap.
+            stale.sort_unstable_by_key(|&(used, _, _)| used);
+            let mut to_evict = Vec::new();
+            for (_, va, sz) in stale {
+                if total_bytes <= cap_bytes {
+                    break;
+                }
+                to_evict.push(va);
+                total_bytes = total_bytes.saturating_sub(sz);
+            }
+            if to_evict.is_empty() {
                 return;
             }
             let gone: Vec<Entry> = {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
-                let gone: Vec<Entry> = stale
+                let gone: Vec<Entry> = to_evict
                     .into_iter()
                     .filter_map(|va| {
                         // Re-check under write lock in case a concurrent build
@@ -1789,7 +1890,7 @@ mod host {
                 stock_n,
                 stock_dev_mb = stock_dev_b / (1024 * 1024),
                 stock_host_mb = stock_host_b / (1024 * 1024),
-                evicted = STATS[S_EVICT].load(Ordering::Relaxed),
+                title_freed = STATS[S_EVICT].load(Ordering::Relaxed),
                 lru_evicted = self.lru_evicted.load(Ordering::Relaxed),
                 blas_builds = STATS[S_BLAS].load(Ordering::Relaxed),
                 tlas_builds = STATS[S_TLAS].load(Ordering::Relaxed),
@@ -1942,6 +2043,17 @@ mod host {
                     skip_why[W_GEOM_IFMT53],
                     skip_why[W_GEOM_IFMT_OTHER],
                     skip_why[W_GEOM_RESOLVE],
+                ),
+                remap_misses = %format_args!(
+                    "10s=miss:{}/mask_cleared:{}/active_miss:{}/null:{} total=miss:{}/mask_cleared:{}/active_miss:{}/null:{}",
+                    c[R_REMAP_MISS],
+                    c[R_MASK_CLEARED],
+                    c[R_ACTIVE_MISS],
+                    c[R_REMAP_NULL],
+                    REMAP_STATS[rt::remap::STAT_REMAP_MISS].load(Ordering::Relaxed),
+                    REMAP_STATS[rt::remap::STAT_MASK_CLEARED].load(Ordering::Relaxed),
+                    REMAP_STATS[rt::remap::STAT_ACTIVE_MISS].load(Ordering::Relaxed),
+                    REMAP_STATS[rt::remap::STAT_REMAP_NULL].load(Ordering::Relaxed),
                 ),
                 "vk RT: 10 s"
             );
@@ -2819,7 +2931,20 @@ mod host {
                         &vk::DependencyInfo::default().memory_barriers(&pre),
                     );
                 }
-                if let Err(e) = rt::remap::remap_and_build_tlas(
+                let (stats_va, stats_at) = scratch
+                    .stage(dev, rt::remap::STATS_BYTES, 16)
+                    .map_err(|e| e.to_string())?;
+                // SAFETY: 16 bytes of host-visible coherent scratch memory.
+                unsafe {
+                    std::ptr::write_bytes(stats_at, 0, rt::remap::STATS_BYTES as usize);
+                }
+                if !stats_at.is_null() {
+                    keep.remap_stats
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(stats_at as usize);
+                }
+                if let Err(e) = rt::remap::remap_and_build_tlas_with_stats(
                     dev,
                     cb,
                     &self.remap,
@@ -2828,6 +2953,7 @@ mod host {
                     src.address,
                     dst_va,
                     table_va,
+                    stats_va,
                     table.mask(),
                     count_in,
                 ) {
@@ -3007,15 +3133,26 @@ mod host {
             if let Some(b) = bars.before_remaps() {
                 b.record(dev, cb);
             }
+            let (stats_va, stats_at) = match scratch.stage(dev, rt::remap::STATS_BYTES, 16) {
+                Ok((va, ptr)) => {
+                    // SAFETY: 16 bytes of host-visible coherent scratch memory.
+                    unsafe {
+                        std::ptr::write_bytes(ptr, 0, rt::remap::STATS_BYTES as usize);
+                    }
+                    (va, ptr)
+                }
+                Err(_) => (0, std::ptr::null_mut()),
+            };
             let mut i = 0;
             while i < pending.len() {
                 let p = &pending[i];
-                if let Err(e) = self.remap.record(
+                if let Err(e) = self.remap.record_with_stats(
                     dev,
                     cb,
                     p.src,
                     p.dst_va,
                     table_va,
+                    stats_va,
                     table.mask(),
                     p.b.num_descs,
                 ) {
@@ -3060,6 +3197,12 @@ mod host {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push((table_at as usize, table.words().len()));
+            }
+            if !stats_at.is_null() {
+                keep.remap_stats
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(stats_at as usize);
             }
             let mut slots: Vec<(u64, vk::DeviceAddress)> = Vec::with_capacity(pending.len());
             for p in pending {

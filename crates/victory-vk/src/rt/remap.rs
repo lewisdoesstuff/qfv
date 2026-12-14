@@ -265,12 +265,14 @@ const OP_I_MUL: u32 = 132;
 const OP_LOGICAL_AND: u32 = 167;
 const OP_SELECT: u32 = 169;
 const OP_I_EQUAL: u32 = 170;
+const OP_I_NOT_EQUAL: u32 = 171;
 const OP_U_GREATER_THAN_EQUAL: u32 = 174;
 const OP_U_LESS_THAN: u32 = 176;
 const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
 const OP_BITWISE_OR: u32 = 197;
 const OP_BITWISE_XOR: u32 = 198;
 const OP_BITWISE_AND: u32 = 199;
+const OP_ATOMIC_I_ADD: u32 = 234;
 const OP_LOOP_MERGE: u32 = 246;
 const OP_SELECTION_MERGE: u32 = 247;
 const OP_LABEL: u32 = 248;
@@ -377,6 +379,15 @@ impl Asm {
         self.stmt(OP_STORE, &[p, v, MEM_ALIGNED, 4]);
     }
 
+    fn atomic_add_word(&mut self, base: u32, k: u32, v: u32) {
+        let idx = self.c32(k);
+        let p = self.word_ptr(base, idx);
+        let scope_dev = self.c32(1); // Scope::Device
+        let sem_none = self.c32(0); // MemorySemantics::None (Relaxed)
+        let t = self.u32t;
+        let _ = self.op(OP_ATOMIC_I_ADD, t, &[p, scope_dev, sem_none, v]);
+    }
+
     fn iop(&mut self, op: u32, a: u32, b: u32) -> u32 {
         let t = self.u32t;
         self.op(op, t, &[a, b])
@@ -445,7 +456,7 @@ pub fn program() -> Vec<u32> {
     let v3 = a.ty(OP_TYPE_VECTOR, &[u32t, 3]);
     let in_v3 = a.ty(OP_TYPE_POINTER, &[SC_INPUT, v3]);
     let in_u32 = a.ty(OP_TYPE_POINTER, &[SC_INPUT, u32t]);
-    let pc_struct = a.ty(OP_TYPE_STRUCT, &[u64t, u64t, u64t, u32t, u32t]);
+    let pc_struct = a.ty(OP_TYPE_STRUCT, &[u64t, u64t, u64t, u64t, u32t, u32t]);
     let pc_ptr = a.ty(OP_TYPE_POINTER, &[SC_PUSH_CONSTANT, pc_struct]);
     let pc_u64 = a.ty(OP_TYPE_POINTER, &[SC_PUSH_CONSTANT, u64t]);
     let pc_u32 = a.ty(OP_TYPE_POINTER, &[SC_PUSH_CONSTANT, u32t]);
@@ -467,7 +478,7 @@ pub fn program() -> Vec<u32> {
         &[gid, DEC_BUILTIN, BUILTIN_GLOBAL_INVOCATION_ID],
     );
     emit(&mut a.annot, OP_DECORATE, &[pc_struct, DEC_BLOCK]);
-    for (m, off) in [0u32, 8, 16, 24, 28].into_iter().enumerate() {
+    for (m, off) in [0u32, 8, 16, 24, 32, 36].into_iter().enumerate() {
         emit(
             &mut a.annot,
             OP_MEMBER_DECORATE,
@@ -494,6 +505,8 @@ pub fn program() -> Vec<u32> {
     let l_b2 = a.id();
     let l_cont = a.id();
     let l_end = a.id();
+    let l_miss = a.id();
+    let l_done = a.id();
     emit(&mut a.code, OP_FUNCTION, &[void, f, 0, void_fn]);
     a.label(l_entry);
     let v_step = a.op(OP_VARIABLE, fn_u32, &[SC_FUNCTION]);
@@ -513,7 +526,7 @@ pub fn program() -> Vec<u32> {
         let p = a.op(OP_ACCESS_CHAIN, pc_u64, &[pc, m]);
         a.op(OP_LOAD, u64t, &[p])
     };
-    let count = ld32(&mut a, 4);
+    let count = ld32(&mut a, 5);
     let oob = a.op(OP_U_GREATER_THAN_EQUAL, boolt, &[i, count]);
     a.stmt(OP_SELECTION_MERGE, &[l_main, 0]);
     a.stmt(OP_BRANCH_CONDITIONAL, &[oob, l_ret, l_main]);
@@ -524,7 +537,8 @@ pub fn program() -> Vec<u32> {
     let src_va = ld64(&mut a, 0);
     let dst_va = ld64(&mut a, 1);
     let table_va = ld64(&mut a, 2);
-    let tmask = ld32(&mut a, 3);
+    let stats_va = ld64(&mut a, 3);
+    let tmask = ld32(&mut a, 4);
     let i64v = a.op(OP_U_CONVERT, u64t, &[i]);
     let c_rec = a.c64(RECORD);
     let off = a.lop(OP_I_MUL, u64t, i64v, c_rec);
@@ -638,6 +652,35 @@ pub fn program() -> Vec<u32> {
     a.store_word(dbase, 12, w12_out);
     a.store_word(dbase, 14, hl);
     a.store_word(dbase, 15, hh);
+    // Optional GPU miss telemetry (only runs on misses when `stats_va != 0`;
+    // hits never touch `stats_va`):
+    //   [0] = nonzero console BLAS VA missed the remap table
+    //   [1] = instance had a nonzero mask that got cleared
+    //   [2] = console BLAS VA was 0 (null/inactive slot)
+    //   [3] = active miss (nonzero console VA AND nonzero mask)
+    let c64_0 = a.c64(0);
+    let has_stats = a.lop(OP_I_NOT_EQUAL, boolt, stats_va, c64_0);
+    let log_miss = a.lop(OP_LOGICAL_AND, boolt, miss, has_stats);
+    a.stmt(OP_SELECTION_MERGE, &[l_done, 0]);
+    a.stmt(OP_BRANCH_CONDITIONAL, &[log_miss, l_miss, l_done]);
+    a.label(l_miss);
+    let sbase = a.op(OP_CONVERT_U_TO_PTR, psb_words, &[stats_va]);
+    let va_or = a.iop(OP_BITWISE_OR, lo, hi);
+    let has_va = a.lop(OP_I_NOT_EQUAL, boolt, va_or, c0);
+    let c_mask_bits = a.c32(0xFF00_0000);
+    let mask_bits = a.iop(OP_BITWISE_AND, w12, c_mask_bits);
+    let has_mask = a.lop(OP_I_NOT_EQUAL, boolt, mask_bits, c0);
+    let active_miss = a.lop(OP_LOGICAL_AND, boolt, has_va, has_mask);
+    let inc0 = a.op(OP_SELECT, u32t, &[has_va, c1, c0]);
+    let inc1 = a.op(OP_SELECT, u32t, &[has_mask, c1, c0]);
+    let inc2 = a.op(OP_SELECT, u32t, &[has_va, c0, c1]);
+    let inc3 = a.op(OP_SELECT, u32t, &[active_miss, c1, c0]);
+    a.atomic_add_word(sbase, STAT_REMAP_MISS as u32, inc0);
+    a.atomic_add_word(sbase, STAT_MASK_CLEARED as u32, inc1);
+    a.atomic_add_word(sbase, STAT_REMAP_NULL as u32, inc2);
+    a.atomic_add_word(sbase, STAT_ACTIVE_MISS as u32, inc3);
+    a.stmt(OP_BRANCH, &[l_done]);
+    a.label(l_done);
     a.stmt(OP_RETURN, &[]);
     emit(&mut a.code, OP_FUNCTION_END, &[]);
 
@@ -672,13 +715,27 @@ pub fn program() -> Vec<u32> {
 // ---------------------------------------------------------------------------
 // The pass
 
-/// The push block of the program (`P` above), 32 bytes.
+/// Number of `u32` counters in the optional remap stats buffer.
+pub const STATS_WORDS: usize = 4;
+/// Byte size of the optional remap stats buffer (4 × `u32`, 4-byte aligned).
+pub const STATS_BYTES: u64 = (STATS_WORDS * 4) as u64;
+/// Non-zero console BLAS address that missed the remap table.
+pub const STAT_REMAP_MISS: usize = 0;
+/// Unmapped instance whose non-zero instance mask (`w12 >> 24`) was cleared.
+pub const STAT_MASK_CLEARED: usize = 1;
+/// Null console BLAS address (`0`, inactive slot).
+pub const STAT_REMAP_NULL: usize = 2;
+/// Active miss: non-zero console BLAS address AND non-zero instance mask.
+pub const STAT_ACTIVE_MISS: usize = 3;
+
+/// The push block of the program (`P` above), 40 bytes.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Push {
     src_va: u64,
     dst_va: u64,
     table_va: u64,
+    stats_va: u64,
     table_mask: u32,
     count: u32,
 }
@@ -775,6 +832,23 @@ impl RemapPass {
         table_mask: u32,
         count: u32,
     ) -> Result<()> {
+        self.record_with_stats(dev, cb, src_va, dst_va, table_va, 0, table_mask, count)
+    }
+
+    /// Like [`Self::record`], plus optional 16-byte GPU miss counters at
+    /// `stats_va` (4-byte aligned, zeroed by the caller; `0` disables).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_stats(
+        &self,
+        dev: &Device,
+        cb: vk::CommandBuffer,
+        src_va: vk::DeviceAddress,
+        dst_va: vk::DeviceAddress,
+        table_va: vk::DeviceAddress,
+        stats_va: vk::DeviceAddress,
+        table_mask: u32,
+        count: u32,
+    ) -> Result<()> {
         if count == 0 {
             return Ok(());
         }
@@ -782,9 +856,13 @@ impl RemapPass {
         if groups > MAX_GROUPS {
             return Err(Error::Exhausted("TLAS remap dispatch (too many instances)"));
         }
-        if src_va & 3 != 0 || table_va & 3 != 0 || dst_va & 15 != 0 {
+        if src_va & 3 != 0
+            || table_va & 3 != 0
+            || dst_va & 15 != 0
+            || (stats_va != 0 && stats_va & 3 != 0)
+        {
             return Err(Error::Other(format!(
-                "tlas remap: misaligned address (src {src_va:#x}, dst {dst_va:#x}, table {table_va:#x})"
+                "tlas remap: misaligned address (src {src_va:#x}, dst {dst_va:#x}, table {table_va:#x}, stats {stats_va:#x})"
             )));
         }
         if table_mask & table_mask.wrapping_add(1) != 0 {
@@ -796,6 +874,7 @@ impl RemapPass {
             src_va,
             dst_va,
             table_va,
+            stats_va,
             table_mask,
             count,
         };
@@ -850,7 +929,29 @@ pub fn remap_and_build_tlas(
     table_mask: u32,
     count: u32,
 ) -> Result<()> {
-    pass.record(dev, cb, src_va, dst_va, table_va, table_mask, count)?;
+    remap_and_build_tlas_with_stats(
+        dev, cb, pass, scratch, tlas, src_va, dst_va, table_va, 0, table_mask, count,
+    )
+}
+
+/// Like [`remap_and_build_tlas`], with optional GPU remap miss stats at `stats_va`.
+#[allow(clippy::too_many_arguments)]
+pub fn remap_and_build_tlas_with_stats(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    pass: &RemapPass,
+    scratch: &mut super::BuildScratch,
+    tlas: &Accel,
+    src_va: vk::DeviceAddress,
+    dst_va: vk::DeviceAddress,
+    table_va: vk::DeviceAddress,
+    stats_va: vk::DeviceAddress,
+    table_mask: u32,
+    count: u32,
+) -> Result<()> {
+    pass.record_with_stats(
+        dev, cb, src_va, dst_va, table_va, stats_va, table_mask, count,
+    )?;
     RemapPass::barrier(dev, cb);
     super::build_tlas_from_buffer(dev, cb, scratch, tlas, dst_va, count)
 }
@@ -1053,7 +1154,8 @@ mod tests {
         let count = |op| ops.iter().filter(|(o, _)| *o == op).count();
         assert_eq!(count(OP_FUNCTION), 1);
         assert_eq!(count(OP_LOOP_MERGE), 1);
-        assert_eq!(count(OP_SELECTION_MERGE), 4);
+        assert_eq!(count(OP_SELECTION_MERGE), 5);
+        assert_eq!(count(OP_ATOMIC_I_ADD), 4);
         // Every block ends in exactly one terminator: labels == terminators.
         let terminators = count(OP_BRANCH) + count(OP_BRANCH_CONDITIONAL) + count(OP_RETURN);
         assert_eq!(count(OP_LABEL), terminators);
@@ -1080,8 +1182,8 @@ mod tests {
                 _ => {}
             }
         }
-        // The push block is 32 bytes, as `Push`.
-        assert_eq!(size_of::<Push>(), 32);
+        // The push block is 40 bytes, as `Push`.
+        assert_eq!(size_of::<Push>(), 40);
     }
 
     // -- the card ---------------------------------------------------------
@@ -1266,6 +1368,10 @@ mod tests {
         for (i, r) in records.iter().enumerate() {
             src.words()[i * 16..(i + 1) * 16].copy_from_slice(r);
         }
+        let stats = dev
+            .buffer(STATS_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER, host)
+            .unwrap();
+        stats.words().fill(0);
         let mut table_buf = None;
         let mut table = None;
         let mut built = None;
@@ -1285,7 +1391,7 @@ mod tests {
                     .buffer(t.bytes(), vk::BufferUsageFlags::STORAGE_BUFFER, host)
                     .map_err(Error::Other)?;
                 t.write_to(tb.words());
-                remap_and_build_tlas(
+                remap_and_build_tlas_with_stats(
                     dev,
                     cb,
                     &pass,
@@ -1294,6 +1400,7 @@ mod tests {
                     src.address,
                     dst.address,
                     tb.address,
+                    stats.address,
                     t.mask(),
                     N,
                 )?;
@@ -1305,6 +1412,11 @@ mod tests {
             })());
         })
         .unwrap();
+        let unmapped = (0..N).filter(|&i| !mapped(i)).count() as u32;
+        assert_eq!(stats.words()[STAT_REMAP_MISS], unmapped);
+        assert_eq!(stats.words()[STAT_MASK_CLEARED], unmapped);
+        assert_eq!(stats.words()[STAT_REMAP_NULL], 0);
+        assert_eq!(stats.words()[STAT_ACTIVE_MISS], unmapped);
         let blas = built.unwrap().unwrap();
         let table = table.unwrap();
         // The ray queries: instances 0, 1, 3 hit their triangle at t = 10,
@@ -1352,6 +1464,7 @@ mod tests {
             d.destroy_pipeline_layout(layout, None);
             d.destroy_shader_module(module, None);
         }
+        dev.free(&stats);
         dev.free(&table_buf.unwrap());
         dev.free(&out);
         dev.free(&dst);
