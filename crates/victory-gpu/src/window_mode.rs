@@ -31,11 +31,12 @@ const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
 const WM_SYSCHAR: u32 = 0x0106;
 const VK_RETURN: usize = 0x0D;
-/// `WM_KEYDOWN`, `WM_KEYUP` and `VK_F8` (also catches `SYS` variants when Alt
-/// is held).
+/// `WM_KEYDOWN`, `WM_KEYUP`, `VK_F8` and `VK_F9` (also catches `SYS` variants
+/// when Alt is held).
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
 const VK_F8: usize = 0x77;
+const VK_F9: usize = 0x78;
 /// `lparam` bits of a key message: Alt held (29), key already down (30).
 const ALT_HELD: isize = 1 << 29;
 const REPEAT: isize = 1 << 30;
@@ -95,6 +96,30 @@ pub fn osd_key(message: u32, wparam: usize, lparam: isize, shift: bool) -> OsdKe
         WM_SYSKEYDOWN | WM_KEYDOWN => OsdKey::Toggle,
         WM_SYSKEYUP | WM_KEYUP => OsdKey::Swallow,
         _ => OsdKey::Pass,
+    }
+}
+
+/// What a window procedure does with F9 when `VICTORY_BENCH_RECORD` is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordKey {
+    /// Not F9 (or recording is off): handle as usual.
+    Pass,
+    /// F9 pressed (not a repeat): toggle recording, and return 0.
+    Toggle,
+    /// F9 repeat or key up: return 0 so the title never sees it.
+    Swallow,
+}
+
+/// F9 as a window procedure sees it when `enabled` (`VICTORY_BENCH_RECORD` set).
+pub fn record_key(message: u32, wparam: usize, lparam: isize, enabled: bool) -> RecordKey {
+    if !enabled || wparam != VK_F9 {
+        return RecordKey::Pass;
+    }
+    match message {
+        WM_SYSKEYDOWN | WM_KEYDOWN if lparam & REPEAT != 0 => RecordKey::Swallow,
+        WM_SYSKEYDOWN | WM_KEYDOWN => RecordKey::Toggle,
+        WM_SYSKEYUP | WM_KEYUP => RecordKey::Swallow,
+        _ => RecordKey::Pass,
     }
 }
 
@@ -368,6 +393,14 @@ mod os {
             }
             OsdKey::Swallow => return Some(0),
         }
+        match record_key(message, wparam, lparam, crate::bench::recording_enabled()) {
+            RecordKey::Pass => {}
+            RecordKey::Toggle => {
+                crate::bench::toggle_record();
+                return Some(0);
+            }
+            RecordKey::Swallow => return Some(0),
+        }
         match alt_enter(message, wparam, lparam) {
             AltEnter::Toggle => {
                 // SAFETY: a plain query on the window of this call.
@@ -474,6 +507,18 @@ mod tests {
         assert_eq!(osd_key(WM_KEYDOWN, 0x76, 0, false), OsdKey::Pass); // F7
         assert_eq!(osd_key(WM_KEYDOWN, 0x78, 0, false), OsdKey::Pass); // F9
         assert_eq!(osd_key(WM_SYSKEYDOWN, 0x79, 0, false), OsdKey::Pass); // F10
+        assert_eq!(
+            record_key(WM_KEYDOWN, VK_F9, 0, false),
+            RecordKey::Pass,
+            "off without VICTORY_BENCH_RECORD"
+        );
+        assert_eq!(record_key(WM_KEYDOWN, VK_F9, 0, true), RecordKey::Toggle);
+        assert_eq!(
+            record_key(WM_KEYDOWN, VK_F9, REPEAT, true),
+            RecordKey::Swallow
+        );
+        assert_eq!(record_key(WM_KEYUP, VK_F9, 0, true), RecordKey::Swallow);
+        assert_eq!(record_key(WM_KEYDOWN, VK_F8, 0, true), RecordKey::Pass);
         assert_eq!(
             osd_key(WM_SYSKEYDOWN, VK_RETURN, ALT_HELD, false),
             OsdKey::Pass

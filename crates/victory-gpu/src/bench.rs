@@ -35,6 +35,7 @@ pub mod title;
 
 pub use route::{Pad, buttons};
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -93,21 +94,58 @@ fn bench() -> Option<&'static Bench> {
         .as_ref()
 }
 
-/// Whether the route holds the clock or the weather, keeps the player
-/// unhurt or sets off explosions (then run.rs puts [`title::after_script`]
-/// behind the title's script runs).
-pub fn wants_title() -> bool {
-    bench().is_some_and(|b| {
-        b.route.hold_clock.is_some()
-            || b.route.hold_weather.is_some()
-            || b.route.hold_invincible
-            || b.route.hold_wanted.is_some()
-            || b.route.segs.iter().any(|s| s.explode.is_some())
-            || b.route
-                .segs
-                .iter()
-                .any(|s| s.go.is_some() || s.cam.is_some() || s.fly.is_some())
+/// Route recorder output path (`VICTORY_BENCH_RECORD=<file.route>`, off when
+/// unset): press F9 in game to start/stop recording a driving/camera route.
+pub fn record_path() -> Option<&'static Path> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var_os("VICTORY_BENCH_RECORD")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
     })
+    .as_deref()
+}
+
+/// Whether `VICTORY_BENCH_RECORD` is set.
+pub fn recording_enabled() -> bool {
+    record_path().is_some()
+}
+
+/// Toggle live route recording (F9 hotkey when `VICTORY_BENCH_RECORD` is set).
+pub fn toggle_record() {
+    #[cfg(windows)]
+    title::toggle_record();
+}
+
+/// Current route recorder status for the stats overlay:
+/// `Some((is_recording, saved_segments, elapsed_seconds, waypoints))`.
+pub fn record_status() -> Option<(bool, usize, u32, usize)> {
+    #[cfg(windows)]
+    {
+        title::record_status()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Whether the route holds the clock or the weather, keeps the player
+/// unhurt, sets off explosions, or records a route (then run.rs puts
+/// [`title::after_script`] behind the title's script runs).
+pub fn wants_title() -> bool {
+    recording_enabled()
+        || bench().is_some_and(|b| {
+            b.route.hold_clock.is_some()
+                || b.route.hold_weather.is_some()
+                || b.route.hold_invincible
+                || b.route.hold_wanted.is_some()
+                || b.route.segs.iter().any(|s| s.explode.is_some())
+                || b.route
+                    .segs
+                    .iter()
+                    .any(|s| s.go.is_some() || s.cam.is_some() || s.fly.is_some())
+        })
 }
 
 /// Whether `VICTORY_BENCH` names a route that was read.

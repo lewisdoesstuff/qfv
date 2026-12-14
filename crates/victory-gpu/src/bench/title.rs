@@ -13,6 +13,8 @@
 //! Only the commands below; each is called only if its 64-bit number
 //! stands in its code (checked at start), so another build calls nothing.
 
+use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -885,11 +887,393 @@ fn step_camera(t: &Title) {
 
 const HOLD_EVERY: Duration = Duration::from_millis(500);
 const REPORT_EVERY: Duration = Duration::from_secs(5);
+const RECORD_SAMPLE_EVERY: Duration = Duration::from_millis(250);
+const RECORD_MIN_MOVE_M: f64 = 1.5;
+const RECORD_MIN_TURN_DEG: f32 = 8.0;
+
+#[derive(Clone, Copy, Debug)]
+struct RecordedSample {
+    t_s: f64,
+    at: [f32; 3],
+    towards: [f32; 3],
+    wide: f32,
+}
+
+#[derive(Clone, Debug)]
+struct RecordedSeg {
+    place: [f32; 3],
+    heading: f32,
+    samples: Vec<RecordedSample>,
+    duration_s: f64,
+}
+
+struct Recorder {
+    active: bool,
+    started: Option<Instant>,
+    last_sample: Option<Instant>,
+    clock: Option<(u8, u8)>,
+    weather: Option<String>,
+    cur_place: [f32; 3],
+    cur_heading: f32,
+    cur_samples: Vec<RecordedSample>,
+    segs: Vec<RecordedSeg>,
+}
+
+static RECORDER: Mutex<Recorder> = Mutex::new(Recorder {
+    active: false,
+    started: None,
+    last_sample: None,
+    clock: None,
+    weather: None,
+    cur_place: [0.0; 3],
+    cur_heading: 0.0,
+    cur_samples: Vec::new(),
+    segs: Vec::new(),
+});
+
+/// Number of F9 toggle requests queued from the window thread.
+static RECORD_TOGGLES: AtomicUsize = AtomicUsize::new(0);
+/// Snapshot for the stats overlay: recording flag, saved seg count, elapsed s, wp count.
+static RECORD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RECORD_SEGS: AtomicUsize = AtomicUsize::new(0);
+static RECORD_SECS: AtomicU32 = AtomicU32::new(0);
+static RECORD_WPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Queues a start/stop toggle from the F9 hotkey on the window thread.
+pub fn toggle_record() {
+    RECORD_TOGGLES.fetch_add(1, Relaxed);
+}
+
+/// Current route recorder status for the stats overlay:
+/// `Some((is_recording, saved_segments, elapsed_seconds, waypoints))`.
+pub fn record_status() -> Option<(bool, usize, u32, usize)> {
+    super::record_path()?;
+    Some((
+        RECORD_ACTIVE.load(Relaxed),
+        RECORD_SEGS.load(Relaxed),
+        RECORD_SECS.load(Relaxed),
+        RECORD_WPS.load(Relaxed),
+    ))
+}
+
+fn dist3(a: [f32; 3], b: [f32; 3]) -> f64 {
+    (0..3)
+        .map(|k| (f64::from(b[k]) - f64::from(a[k])).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+fn angle_diff_deg(a: f32, b: f32) -> f32 {
+    let d = (b - a).rem_euclid(360.0);
+    if d > 180.0 { 360.0 - d } else { d }
+}
+
+fn turn_deg(a: [f32; 3], b: [f32; 3]) -> f32 {
+    angle_diff_deg(a[0], b[0])
+        .max(angle_diff_deg(a[1], b[1]))
+        .max(angle_diff_deg(a[2], b[2]))
+}
+
+fn route_name_from_path(path: &Path) -> String {
+    let raw = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("recorded-route");
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "recorded-route".into()
+    } else {
+        clean
+    }
+}
+
+fn render_recorded_route(
+    name: &str,
+    clock: Option<(u8, u8)>,
+    weather: Option<&str>,
+    segs: &[RecordedSeg],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# Recorded in-game via VICTORY_BENCH_RECORD (F9).");
+    let _ = writeln!(out, "route {name}");
+    let _ = writeln!(out, "save m1-save1");
+    let _ = writeln!(out, "start world+10 steady max=45");
+    let _ = writeln!(out, "clock sim");
+    let _ = writeln!(out, "keepalive dpad 20");
+    let _ = writeln!(out, "trim 1.0");
+    let _ = writeln!(out, "laps 2");
+    if let Some(c) = clock {
+        let _ = writeln!(out, "hold-clock {}", hhmm(c));
+    } else {
+        let _ = writeln!(out, "hold-clock keep");
+    }
+    if let Some(w) = weather {
+        let _ = writeln!(out, "hold-weather {w}");
+    } else {
+        let _ = writeln!(out, "hold-weather keep");
+    }
+    let _ = writeln!(out, "hold-invincible");
+    let _ = writeln!(out);
+
+    for (idx, seg) in segs.iter().enumerate() {
+        let n = idx + 1;
+        let _ = writeln!(
+            out,
+            "place p{n} {:.2} {:.2} {:.2} {:.1}",
+            seg.place[0], seg.place[1], seg.place[2], seg.heading
+        );
+    }
+    let _ = writeln!(out);
+
+    let mut seg_lines = Vec::with_capacity(segs.len());
+    for (idx, seg) in segs.iter().enumerate() {
+        let n = idx + 1;
+        if seg.samples.len() < 2 {
+            let s = seg.samples.first().copied().unwrap_or(RecordedSample {
+                t_s: 0.0,
+                at: [seg.place[0], seg.place[1], seg.place[2] + 2.0],
+                towards: [0.0, 0.0, seg.heading],
+                wide: 55.0,
+            });
+            let _ = writeln!(
+                out,
+                "view v{n} {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {:.1}",
+                s.at[0], s.at[1], s.at[2], s.towards[0], s.towards[1], s.towards[2], s.wide
+            );
+            seg_lines.push(format!("seg seg{n} 10.0 go=p{n} settle=6 cam=v{n}"));
+            continue;
+        }
+
+        let total_m: f64 = seg
+            .samples
+            .windows(2)
+            .map(|w| dist3(w[0].at, w[1].at))
+            .sum();
+        let path_name = format!("seg{n}-fly");
+        let _ = writeln!(out, "path {path_name}");
+
+        if total_m >= 1.0 {
+            let mut kept: Vec<RecordedSample> = Vec::with_capacity(seg.samples.len());
+            kept.push(seg.samples[0]);
+            for &s in &seg.samples[1..seg.samples.len() - 1] {
+                if dist3(kept.last().unwrap().at, s.at) >= RECORD_MIN_MOVE_M {
+                    kept.push(s);
+                }
+            }
+            let last = *seg.samples.last().unwrap();
+            if dist3(kept.last().unwrap().at, last.at) >= 0.25 || kept.len() < 2 {
+                kept.push(last);
+            }
+            let mut dur = 0.0f64;
+            for i in 0..kept.len() {
+                let s = kept[i];
+                if i + 1 < kept.len() {
+                    let next = kept[i + 1];
+                    let d = dist3(s.at, next.at);
+                    let dt = (next.t_s - s.t_s).max(0.05);
+                    let spd = (d / dt).clamp(0.5, 120.0);
+                    dur += d / spd;
+                    let _ = writeln!(
+                        out,
+                        "wp {path_name} {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {:.1} speed={spd:.2}",
+                        s.at[0], s.at[1], s.at[2], s.towards[0], s.towards[1], s.towards[2], s.wide
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "wp {path_name} {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {:.1}",
+                        s.at[0], s.at[1], s.at[2], s.towards[0], s.towards[1], s.towards[2], s.wide
+                    );
+                }
+            }
+            let dur = dur.max(1.0);
+            seg_lines.push(format!(
+                "seg seg{n} {dur:.1} go=p{n} settle=6 fly={path_name}"
+            ));
+        } else {
+            // Stationary pan (e.g. looking around indoors): omit `speed=` so
+            // `Path::sample` spreads the segment's seconds across the legs.
+            for &s in &seg.samples {
+                let _ = writeln!(
+                    out,
+                    "wp {path_name} {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {:.1}",
+                    s.at[0], s.at[1], s.at[2], s.towards[0], s.towards[1], s.towards[2], s.wide
+                );
+            }
+            let dur = seg.duration_s.max(2.0);
+            seg_lines.push(format!(
+                "seg seg{n} {dur:.1} go=p{n} settle=6 fly={path_name}"
+            ));
+        }
+        let _ = writeln!(out);
+    }
+
+    for line in seg_lines {
+        let _ = writeln!(out, "{line}");
+    }
+    out
+}
+
+fn write_recorded_route(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("route.part");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn weather_label(t: &Title, hash_val: u32) -> String {
+    for n in WEATHER_NAMES {
+        if t.weather_meant(hash(n)) == Some(hash_val) {
+            return n.to_owned();
+        }
+    }
+    format!("{hash_val:#010x}")
+}
+
+fn step_record(t: &Title) {
+    let Some(out_path) = super::record_path() else {
+        return;
+    };
+    let Ok(mut r) = RECORDER.try_lock() else {
+        return;
+    };
+    let toggles = RECORD_TOGGLES.swap(0, Relaxed);
+    let now = Instant::now();
+
+    if toggles % 2 == 1 {
+        if !r.active {
+            let Some(p) = t.player() else { return };
+            let place = t.place(p);
+            let heading = t.heading(p);
+            let (at, towards, wide) = t.view();
+            if r.clock.is_none() {
+                r.clock = Some(t.clock());
+                let (_, to_w) = t.weather();
+                r.weather = Some(weather_label(t, to_w));
+            }
+            r.active = true;
+            r.started = Some(now);
+            r.last_sample = Some(now);
+            r.cur_place = place;
+            r.cur_heading = heading;
+            r.cur_samples.clear();
+            r.cur_samples.push(RecordedSample {
+                t_s: 0.0,
+                at,
+                towards,
+                wide,
+            });
+            RECORD_ACTIVE.store(true, Relaxed);
+            RECORD_SECS.store(0, Relaxed);
+            RECORD_WPS.store(1, Relaxed);
+            tracing::info!(
+                "BENCH_RECORD state=start seg={} place={} heading={heading:.1} view_from={} view_towards={} wide={wide:.1} out={}",
+                r.segs.len() + 1,
+                v3(place),
+                v3(at),
+                v3(towards),
+                out_path.display()
+            );
+            return;
+        } else {
+            let (at, towards, wide) = t.view();
+            let dur = r
+                .started
+                .map_or(0.0, |s| now.saturating_duration_since(s).as_secs_f64());
+            if r.cur_samples.last().is_none_or(|prev| {
+                dist3(prev.at, at) >= 0.25 || turn_deg(prev.towards, towards) >= 2.0
+            }) {
+                r.cur_samples.push(RecordedSample {
+                    t_s: dur,
+                    at,
+                    towards,
+                    wide,
+                });
+            }
+            let seg = RecordedSeg {
+                place: r.cur_place,
+                heading: r.cur_heading,
+                samples: std::mem::take(&mut r.cur_samples),
+                duration_s: dur,
+            };
+            let wps = seg.samples.len();
+            r.segs.push(seg);
+            r.active = false;
+            r.started = None;
+            r.last_sample = None;
+            RECORD_ACTIVE.store(false, Relaxed);
+            RECORD_SEGS.store(r.segs.len(), Relaxed);
+            RECORD_SECS.store(0, Relaxed);
+            RECORD_WPS.store(0, Relaxed);
+            let name = route_name_from_path(out_path);
+            let text = render_recorded_route(&name, r.clock, r.weather.as_deref(), &r.segs);
+            match write_recorded_route(out_path, &text) {
+                Ok(()) => tracing::info!(
+                    "BENCH_RECORD state=saved seg={} waypoints={wps} secs={dur:.1} total_segs={} out={}",
+                    r.segs.len(),
+                    r.segs.len(),
+                    out_path.display()
+                ),
+                Err(e) => tracing::warn!(
+                    "BENCH_RECORD state=FAILED seg={} err={e:?} out={}",
+                    r.segs.len(),
+                    out_path.display()
+                ),
+            }
+            return;
+        }
+    }
+
+    if !r.active {
+        return;
+    }
+    let elapsed = r
+        .started
+        .map_or(0.0, |s| now.saturating_duration_since(s).as_secs_f64());
+    RECORD_SECS.store(elapsed as u32, Relaxed);
+    if r.last_sample
+        .is_some_and(|l| now.saturating_duration_since(l) < RECORD_SAMPLE_EVERY)
+    {
+        return;
+    }
+    r.last_sample = Some(now);
+    let (at, towards, wide) = t.view();
+    let keep = match r.cur_samples.last() {
+        None => true,
+        Some(prev) => {
+            dist3(prev.at, at) >= RECORD_MIN_MOVE_M
+                || (elapsed - prev.t_s >= 0.5
+                    && turn_deg(prev.towards, towards) >= RECORD_MIN_TURN_DEG)
+        }
+    };
+    if keep {
+        r.cur_samples.push(RecordedSample {
+            t_s: elapsed,
+            at,
+            towards,
+            wide,
+        });
+        RECORD_WPS.store(r.cur_samples.len(), Relaxed);
+    }
+}
 
 /// On a title thread, after its outermost script run.
 pub fn after_script() {
     let base = BASE.load(Relaxed);
-    if base == 0 || super::WORLD_US.load(Relaxed) == 0 {
+    if base == 0 || (super::WORLD_US.load(Relaxed) == 0 && !super::recording_enabled()) {
         return;
     }
     let t = Title { base };
@@ -903,6 +1287,7 @@ pub fn after_script() {
         step_camera(&t);
         hold(&t);
         explode_bursts(&t);
+        step_record(&t);
     }));
 }
 
@@ -1079,5 +1464,91 @@ mod tests {
     #[test]
     fn nothing_holds_without_a_checked_image() {
         after_script();
+    }
+
+    #[test]
+    fn recorded_route_renders_and_parses_moving_stationary_and_static_segs() {
+        let drive = RecordedSeg {
+            place: [-100.0, 200.0, 4.5],
+            heading: 90.0,
+            duration_s: 3.0,
+            samples: vec![
+                RecordedSample {
+                    t_s: 0.0,
+                    at: [-100.0, 200.0, 6.0],
+                    towards: [-8.0, 0.0, 90.0],
+                    wide: 55.0,
+                },
+                RecordedSample {
+                    t_s: 1.0,
+                    at: [-115.0, 200.0, 6.0],
+                    towards: [-8.0, 0.0, 92.0],
+                    wide: 55.0,
+                },
+                RecordedSample {
+                    t_s: 3.0,
+                    at: [-155.0, 205.0, 6.2],
+                    towards: [-6.0, 0.0, 85.0],
+                    wide: 55.0,
+                },
+            ],
+        };
+        let indoor_pan = RecordedSeg {
+            place: [10.0, 20.0, 3.0],
+            heading: 0.0,
+            duration_s: 8.0,
+            samples: vec![
+                RecordedSample {
+                    t_s: 0.0,
+                    at: [10.0, 20.0, 4.5],
+                    towards: [-5.0, 0.0, 0.0],
+                    wide: 50.0,
+                },
+                RecordedSample {
+                    t_s: 4.0,
+                    at: [10.0, 20.0, 4.5],
+                    towards: [-5.0, 0.0, 60.0],
+                    wide: 50.0,
+                },
+                RecordedSample {
+                    t_s: 8.0,
+                    at: [10.0, 20.0, 4.5],
+                    towards: [-5.0, 0.0, -40.0],
+                    wide: 50.0,
+                },
+            ],
+        };
+        let single_shot = RecordedSeg {
+            place: [50.0, 60.0, 5.0],
+            heading: 180.0,
+            duration_s: 0.2,
+            samples: vec![RecordedSample {
+                t_s: 0.0,
+                at: [50.0, 60.0, 6.5],
+                towards: [-10.0, 0.0, 180.0],
+                wide: 50.0,
+            }],
+        };
+
+        let text = render_recorded_route(
+            "city-drive",
+            Some((14, 30)),
+            Some("CLEAR"),
+            &[drive, indoor_pan, single_shot],
+        );
+        let parsed = super::super::route::parse(&text).expect("recorded route must parse");
+        assert_eq!(parsed.name, "city-drive");
+        assert_eq!(parsed.places.len(), 3);
+        assert_eq!(parsed.paths.len(), 2);
+        assert_eq!(parsed.views.len(), 1);
+        assert_eq!(parsed.segs.len(), 3);
+        // Driving segment has per-leg speeds matching ~3 s travel time.
+        assert!(parsed.paths[0].waypoints[0].speed.is_some());
+        assert!((parsed.segs[0].seconds - 3.0).abs() < 0.2);
+        // Stationary pan omits speed= so Path::sample spreads 8 s evenly.
+        assert!(parsed.paths[1].waypoints.iter().all(|w| w.speed.is_none()));
+        assert!((parsed.segs[1].seconds - 8.0).abs() < 0.1);
+        // Single-point tap becomes a fixed view camera.
+        assert!(parsed.segs[2].cam.is_some());
     }
 }

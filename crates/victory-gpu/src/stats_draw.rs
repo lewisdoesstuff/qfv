@@ -269,7 +269,16 @@ const FULL: &[Item] = &[
     Hint,
 ];
 const MEDIUM_AB: &[Item] = &[
-    Headline, GraphHead, Graph, Rule, MedGpu, MedCpu, Res, Rule, Ab(0), Ab(1),
+    Headline,
+    GraphHead,
+    Graph,
+    Rule,
+    MedGpu,
+    MedCpu,
+    Res,
+    Rule,
+    Ab(0),
+    Ab(1),
 ];
 const FULL_AB: &[Item] = &[
     Headline,
@@ -457,12 +466,14 @@ impl Layout {
         if self.pill() {
             return None;
         }
-        self.rows().find(|&(item, _)| item == Graph).map(|(_, y)| Rect {
-            x: self.left(),
-            y,
-            w: INNER_D * self.scale,
-            h: GRAPH_D * self.scale,
-        })
+        self.rows()
+            .find(|&(item, _)| item == Graph)
+            .map(|(_, y)| Rect {
+                x: self.left(),
+                y,
+                w: INNER_D * self.scale,
+                h: GRAPH_D * self.scale,
+            })
     }
 
     /// Pixels between the card and the frame's edge.
@@ -522,8 +533,14 @@ struct Canvas<'a> {
 
 impl Canvas<'_> {
     fn rect(&mut self, x: i64, y: i64, w: u32, h: u32, c: Px) {
-        let (x0, x1) = (x.max(0), x.saturating_add(i64::from(w)).min(i64::from(self.w)));
-        let (y0, y1) = (y.max(0), y.saturating_add(i64::from(h)).min(i64::from(self.h)));
+        let (x0, x1) = (
+            x.max(0),
+            x.saturating_add(i64::from(w)).min(i64::from(self.w)),
+        );
+        let (y0, y1) = (
+            y.max(0),
+            y.saturating_add(i64::from(h)).min(i64::from(self.h)),
+        );
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -619,7 +636,13 @@ pub(crate) const SPIKE_US: u32 = 100_000;
 /// right edge): each one's height in pixels of a graph `graph_h` high whose
 /// top is `max_us`, and its class: normal, [`SLOW`] over 50 ms, [`SPIKE`] over
 /// 100 ms. Columns left of the first frame are 0 high.
-pub(crate) fn bars(lengths: &[u32], max_us: u32, graph_h: u32, heights: &mut [u16], class: &mut [u8]) {
+pub(crate) fn bars(
+    lengths: &[u32],
+    max_us: u32,
+    graph_h: u32,
+    heights: &mut [u16],
+    class: &mut [u8],
+) {
     let columns = heights.len().min(class.len());
     let first = columns - lengths.len().min(columns);
     heights[..first].fill(0);
@@ -778,13 +801,25 @@ fn draw_frame(c: &mut Canvas, sh: &Shape, accent: Option<Px>) {
         let near = y.min(h - 1 - y);
         let a = sh.inset_at(y);
         if near == 0 {
-            c.rect(i64::from(a), i64::from(y), w.saturating_sub(2 * a), 1, colour::BORDER);
+            c.rect(
+                i64::from(a),
+                i64::from(y),
+                w.saturating_sub(2 * a),
+                1,
+                colour::BORDER,
+            );
             continue;
         }
         let toward = if y == near { y - 1 } else { y + 1 };
         let b = sh.inset_at(toward).max(a);
         c.rect(i64::from(a), i64::from(y), b - a + 1, 1, colour::BORDER);
-        c.rect(i64::from(w - 1 - b), i64::from(y), b - a + 1, 1, colour::BORDER);
+        c.rect(
+            i64::from(w - 1 - b),
+            i64::from(y),
+            b - a + 1,
+            1,
+            colour::BORDER,
+        );
     }
 }
 
@@ -796,9 +831,20 @@ fn draw_pill(c: &mut Canvas, sh: &Shape, snap: &Snap) {
     let known = g(F::Ms) > 0.0;
     draw_frame(c, sh, None);
     let (x, y) = (i64::from(l.left()), i64::from(l.top()));
-    let dot = if known { health(g(F::Fps)) } else { colour::LABEL };
+    let dot = if known {
+        health(g(F::Fps))
+    } else {
+        colour::LABEL
+    };
     for (row, bits) in DOT.into_iter().enumerate() {
-        c.dots(x, y + (row as i64 + 1) * i64::from(t), u32::from(bits), 5, t, dot);
+        c.dots(
+            x,
+            y + (row as i64 + 1) * i64::from(t),
+            u32::from(bits),
+            5,
+            t,
+            dot,
+        );
     }
     let text_x = x + 8 * i64::from(t);
     let cell = |col: u32| text_x + i64::from(col * CELL_D * t);
@@ -810,20 +856,38 @@ fn draw_pill(c: &mut Canvas, sh: &Shape, snap: &Snap) {
     // Nine characters of room for each: the number and its unit.
     let (fps, ms) = (clip(&fps, 5), clip(&ms, 6));
     let n = fps.chars().count() as u32;
-    c.text(cell(0), y, fps, t, if known { colour::VALUE } else { colour::LABEL });
+    c.text(
+        cell(0),
+        y,
+        fps,
+        t,
+        if known { colour::VALUE } else { colour::LABEL },
+    );
     c.text(cell(n + 1), y, "FPS", t, colour::LABEL);
     // The rule between them.
     let rule = (t / 2).max(1);
     c.rect(cell(10) + i64::from(2 * t), y, rule, 7 * t, colour::HINT);
     let n = ms.chars().count() as u32;
-    c.text(cell(12), y, ms, t, if known { colour::VALUE } else { colour::LABEL });
+    c.text(
+        cell(12),
+        y,
+        ms,
+        t,
+        if known { colour::VALUE } else { colour::LABEL },
+    );
     c.text(cell(12 + n + 1), y, "MS", t, colour::LABEL);
     // The pipelines compiling, after the text, while there are any (the
     // pill is as wide as that needs: `Layout::pipes`).
     if l.pipes > 0
         && let Some(n) = pipes_count(g(F::PipesBusy))
     {
-        c.text(cell(PILL_CELLS + PIPES_GAP_CELLS), y, "PIPES", t, colour::LABEL);
+        c.text(
+            cell(PILL_CELLS + PIPES_GAP_CELLS),
+            y,
+            "PIPES",
+            t,
+            colour::LABEL,
+        );
         let at = PILL_CELLS + PIPES_GAP_CELLS + PIPES_LABEL_CELLS;
         c.text(cell(at), y, &n.to_string(), t, colour::AMBER);
     }
@@ -899,7 +963,13 @@ fn chip_w(text: &str, t: u32) -> u32 {
 fn chip(c: &mut Canvas, x: i64, y: i64, text: &str, t: u32, fg: Px) -> i64 {
     let (w, h) = (chip_w(text, t), CHIP_D * t);
     c.rect(x, y, w, h, mix(colour::CARD, fg, 96));
-    c.rect(x + 1, y + 1, w.saturating_sub(2), h - 2, mix(colour::CARD, fg, 34));
+    c.rect(
+        x + 1,
+        y + 1,
+        w.saturating_sub(2),
+        h - 2,
+        mix(colour::CARD, fg, 34),
+    );
     c.glyphs(x + i64::from(3 * t), y + i64::from(t), text, t, fg);
     x + i64::from(w)
 }
@@ -915,7 +985,11 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
     let t = l.scale;
     let g = |f: F| snap[f as usize];
     let known = g(F::Ms) > 0.0;
-    let hc = if known { health(g(F::Fps)) } else { colour::LABEL };
+    let hc = if known {
+        health(g(F::Fps))
+    } else {
+        colour::LABEL
+    };
     draw_frame(c, sh, Some(hc));
     for (item, y) in l.rows() {
         match item {
@@ -929,8 +1003,18 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
                 let fps = clip(&fps, 5);
                 let end = c.text(i64::from(l.left()), i64::from(y), fps, 2 * t, hc);
                 // The unit sits on the number's baseline.
-                c.text(end + i64::from(3 * t), i64::from(y + 7 * t), "FPS", t, colour::LABEL);
-                let ms = if known { format!("{:.1}", g(F::Ms)) } else { "--".into() };
+                c.text(
+                    end + i64::from(3 * t),
+                    i64::from(y + 7 * t),
+                    "FPS",
+                    t,
+                    colour::LABEL,
+                );
+                let ms = if known {
+                    format!("{:.1}", g(F::Ms))
+                } else {
+                    "--".into()
+                };
                 let low = if g(F::P99Ms) > 0.0 {
                     format!("{:.1}", 1000.0 / g(F::P99Ms))
                 } else {
@@ -957,9 +1041,23 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
                 let tone = |n: f64, hot: Px| if n > 0.0 { hot } else { colour::VALUE };
                 put(c, l, y, 0, "HITCH", colour::LABEL);
                 put(c, l, y, 6, ">50MS", colour::LABEL);
-                put_num(c, l, y, 14, &format!("{slow:.0}"), tone(slow, colour::AMBER));
+                put_num(
+                    c,
+                    l,
+                    y,
+                    14,
+                    &format!("{slow:.0}"),
+                    tone(slow, colour::AMBER),
+                );
                 put(c, l, y, R_LABEL, ">100MS", colour::LABEL);
-                put_num(c, l, y, R_END, &format!("{spike:.0}"), tone(spike, colour::CORAL));
+                put_num(
+                    c,
+                    l,
+                    y,
+                    R_END,
+                    &format!("{spike:.0}"),
+                    tone(spike, colour::CORAL),
+                );
             }
             Rule => c.rect(
                 i64::from(l.left()),
@@ -977,7 +1075,11 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
             Badges => {
                 // The console and ray tracing, as chips.
                 let (y, gap) = (i64::from(y), i64::from(3 * t));
-                let console = if g(F::SeriesS) > 0.5 { "SERIES S" } else { "SERIES X" };
+                let console = if g(F::SeriesS) > 0.5 {
+                    "SERIES S"
+                } else {
+                    "SERIES X"
+                };
                 let x = chip(c, i64::from(l.left()), y, console, t, colour::SKY) + gap;
                 let (rt, tone) = if g(F::RtOn) > 0.5 {
                     ("RT ON", colour::GOOD)
@@ -1015,7 +1117,13 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
                 let from = end + i64::from(4 * t);
                 let right = i64::from(l.left() + INNER_D * t);
                 if right > from {
-                    c.rect(from, i64::from(y + 3 * t), (right - from) as u32, 1, colour::RULE);
+                    c.rect(
+                        from,
+                        i64::from(y + 3 * t),
+                        (right - from) as u32,
+                        1,
+                        colour::RULE,
+                    );
                 }
             }
             Gpu => pair(
@@ -1062,7 +1170,11 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
             ),
             Pipes => {
                 let busy = g(F::PipesBusy);
-                let tone = if busy > 0.5 { colour::AMBER } else { colour::VALUE };
+                let tone = if busy > 0.5 {
+                    colour::AMBER
+                } else {
+                    colour::VALUE
+                };
                 pair(
                     c,
                     l,
@@ -1074,7 +1186,14 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
             }
             Io => {
                 put(c, l, y, 0, "IO", colour::LABEL);
-                put_num(c, l, y, L_END, &format!("{:.1}", g(F::IoMbs)), colour::VALUE);
+                put_num(
+                    c,
+                    l,
+                    y,
+                    L_END,
+                    &format!("{:.1}", g(F::IoMbs)),
+                    colour::VALUE,
+                );
                 put(c, l, y, L_UNIT, "MB/S", colour::LABEL);
                 put(c, l, y, R_LABEL, "TEX", colour::LABEL);
                 put_num(c, l, y, 26, &format!("{:.1}", g(F::TexMbs)), colour::VALUE);
@@ -1099,15 +1218,30 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
             Vram => {
                 let full = vram_full(snap);
                 let tone = vram_tone(full);
-                let used = format!("{}/{}", stats::gb(g(F::VramUsedMb)), stats::gb(g(F::VramBudgetMb)));
+                let used = format!(
+                    "{}/{}",
+                    stats::gb(g(F::VramUsedMb)),
+                    stats::gb(g(F::VramBudgetMb))
+                );
                 put(c, l, y, 0, "VRAM", colour::LABEL);
                 put(c, l, y, L_TEXT, &used, tone);
-                put(c, l, y, L_TEXT + used.chars().count() as u32 + 1, "GB", colour::LABEL);
+                put(
+                    c,
+                    l,
+                    y,
+                    L_TEXT + used.chars().count() as u32 + 1,
+                    "GB",
+                    colour::LABEL,
+                );
                 // How full it is, as a bar over the right group's columns.
                 let x = cell_x(l, R_LABEL);
                 let w = ((stats::COLS - R_LABEL) * CELL_D - 1) * t;
                 let fill = (full * f64::from(w)).round() as u32;
-                let bar = if tone == colour::VALUE { colour::SKY } else { tone };
+                let bar = if tone == colour::VALUE {
+                    colour::SKY
+                } else {
+                    tone
+                };
                 c.rect(x, i64::from(y + 2 * t), w, 3 * t, colour::RULE);
                 c.rect(x, i64::from(y + 2 * t), fill, 3 * t, bar);
             }
@@ -1115,7 +1249,11 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
                 put(c, l, y, 0, "GPU", colour::LABEL);
                 put_num(c, l, y, 8, &format!("{:.0}%", g(F::GpuBusy)), colour::VALUE);
                 put(c, l, y, 9, "BUSY", colour::LABEL);
-                let used = format!("{}/{}", stats::gb(g(F::VramUsedMb)), stats::gb(g(F::VramBudgetMb)));
+                let used = format!(
+                    "{}/{}",
+                    stats::gb(g(F::VramUsedMb)),
+                    stats::gb(g(F::VramBudgetMb))
+                );
                 put(c, l, y, M_LABEL, "VRAM", colour::LABEL);
                 put_num(c, l, y, R_END, &used, vram_tone(vram_full(snap)));
                 put(c, l, y, R_UNIT, "GB", colour::LABEL);
@@ -1138,7 +1276,33 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
                     put(c, l, y, 0, &line.text, tone);
                 }
             }
-            Hint => put(c, l, y, 0, "F8 HIDE  SHIFT+F8 DETAIL", colour::HINT),
+            Hint => {
+                if let Some((rec, segs, secs, wps)) = crate::bench::record_status() {
+                    if rec {
+                        put(
+                            c,
+                            l,
+                            y,
+                            0,
+                            &format!("F9 STOP  REC {secs}S {wps}WP"),
+                            colour::CORAL,
+                        );
+                    } else if segs > 0 {
+                        put(
+                            c,
+                            l,
+                            y,
+                            0,
+                            &format!("F9 REC  {segs} SEG SAVED"),
+                            colour::GOOD,
+                        );
+                    } else {
+                        put(c, l, y, 0, "F9 REC ROUTE  F8 HIDE", colour::SKY);
+                    }
+                } else {
+                    put(c, l, y, 0, "F8 HIDE  SHIFT+F8 DETAIL", colour::HINT);
+                }
+            }
         }
     }
 }
@@ -1151,7 +1315,10 @@ fn draw_graph_back(c: &mut Canvas, sh: &Shape, y: u32, max_us: u32) {
     let (x, w, h) = (i64::from(l.left()), INNER_D * t, GRAPH_D * t);
     let base = y + h - 1;
     c.rect(x, i64::from(base), w, 1, colour::RULE);
-    for (us, col) in [(GUIDE_60_US, colour::GUIDE_60), (GUIDE_30_US, colour::GUIDE_30)] {
+    for (us, col) in [
+        (GUIDE_60_US, colour::GUIDE_60),
+        (GUIDE_30_US, colour::GUIDE_30),
+    ] {
         let Some(up) = guide_height(us, max_us, h - 1) else {
             continue;
         };
@@ -1398,7 +1565,10 @@ impl Overlay {
         }
         if let Some(g) = shape.layout.graph() {
             if !whole {
-                let (from, to) = (g.y as usize * shape.pitch, (g.y + g.h) as usize * shape.pitch);
+                let (from, to) = (
+                    g.y as usize * shape.pitch,
+                    (g.y + g.h) as usize * shape.pitch,
+                );
                 out[from..to].copy_from_slice(&static_px[from..to]);
             }
             let n = source
@@ -1550,7 +1720,10 @@ mod tests {
                     assert_eq!(h, y + item_h(last, scale) + PAD_Y_D * scale + 1);
                     // The graph is inside, as wide as the text.
                     let g = l.graph().unwrap();
-                    assert_eq!((g.x, g.w, g.h), (l.left(), INNER_D * scale, GRAPH_D * scale));
+                    assert_eq!(
+                        (g.x, g.w, g.h),
+                        (l.left(), INNER_D * scale, GRAPH_D * scale)
+                    );
                     assert!(g.x + g.w + PAD_X_D * scale + 1 == w);
                     assert!(g.y + g.h < h);
                 }
@@ -1608,8 +1781,14 @@ mod tests {
         }
         // Exactly fitting, and one pixel short.
         assert!(l.origin(Corner::TopLeft, w + 2 * m, h + 2 * m).is_some());
-        assert!(l.origin(Corner::TopLeft, w + 2 * m - 1, h + 2 * m).is_none());
-        assert!(l.origin(Corner::TopLeft, w + 2 * m, h + 2 * m - 1).is_none());
+        assert!(
+            l.origin(Corner::TopLeft, w + 2 * m - 1, h + 2 * m)
+                .is_none()
+        );
+        assert!(
+            l.origin(Corner::TopLeft, w + 2 * m, h + 2 * m - 1)
+                .is_none()
+        );
         assert!(l.origin(Corner::TopLeft, 320, 200).is_none());
         assert!(l.origin(Corner::TopLeft, 0, 0).is_none());
     }
@@ -1679,7 +1858,13 @@ mod tests {
         assert_eq!(c, [NORMAL; 6], "no frame there: normal, never drawn");
         // Over the scale: the full height. 50 ms is not slow, over it is;
         // 100 ms is not a spike, over it is.
-        bars(&[50_000, 50_001, 100_000, 100_001], 20_000, 24, &mut h, &mut c);
+        bars(
+            &[50_000, 50_001, 100_000, 100_001],
+            20_000,
+            24,
+            &mut h,
+            &mut c,
+        );
         assert_eq!(h[2..], [24, 24, 24, 24]);
         assert_eq!(c[2..], [NORMAL, SLOW, SLOW, SPIKE]);
         // A frame of any length shows at least a pixel; none, none.
@@ -1715,7 +1900,11 @@ mod tests {
         assert_eq!(guide_height(GUIDE_30_US, 16_700, 40), None);
         assert_eq!(guide_height(GUIDE_60_US, 10_000, 40), None);
         assert_eq!(guide_height(GUIDE_60_US, 0, 40), None);
-        assert_eq!(guide_height(GUIDE_60_US, 5_000_000, 40), Some(1), "a pixel up at least");
+        assert_eq!(
+            guide_height(GUIDE_60_US, 5_000_000, 40),
+            Some(1),
+            "a pixel up at least"
+        );
     }
 
     #[test]
@@ -1729,7 +1918,11 @@ mod tests {
         assert_eq!(health(19.9), colour::CORAL);
         assert_eq!(health(0.1), colour::CORAL);
         assert_eq!(health(0.0), colour::LABEL, "not known");
-        assert_eq!(health(f64::NAN), colour::CORAL, "not a number: not a good one");
+        assert_eq!(
+            health(f64::NAN),
+            colour::CORAL,
+            "not a number: not a good one"
+        );
     }
 
     // ---- drawing
@@ -1780,10 +1973,18 @@ mod tests {
         let end = c.text(10, 5, "1.", 2, colour::VALUE);
         drop(c);
         // "1" row 0 is 00100: dot 2 of the glyph at x = 10, 2 pixels a dot.
-        let at = |x: u32, y: u32| -> Px { buf[y as usize * 256 + x as usize * 4..][..4].try_into().unwrap() };
+        let at = |x: u32, y: u32| -> Px {
+            buf[y as usize * 256 + x as usize * 4..][..4]
+                .try_into()
+                .unwrap()
+        };
         assert_eq!(at(14, 5), colour::VALUE);
         assert_eq!(at(15, 6), colour::VALUE);
-        assert_eq!(at(16, 6), colour::SHADOW, "the shadow of the dot, a pixel over");
+        assert_eq!(
+            at(16, 6),
+            colour::SHADOW,
+            "the shadow of the dot, a pixel over"
+        );
         assert_eq!(at(16, 7), colour::SHADOW);
         assert_eq!(at(13, 5), [0; 4]);
         // The text ends where its last dot cell does: 2 cells of 6 dots, less the gap.
@@ -1861,11 +2062,21 @@ mod tests {
         // The border is one connected curve round each corner: every row of the
         // corner has a border pixel at its inset.
         for y in 0..u32::from(p.inset.iter().filter(|&&i| i > 0).count() as u8) {
-            assert_eq!(pixel(&p, &data, u32::from(p.inset[y as usize]), y), colour::BORDER);
-            assert_eq!(pixel(&p, &data, w - 1 - u32::from(p.inset[y as usize]), y), colour::BORDER);
+            assert_eq!(
+                pixel(&p, &data, u32::from(p.inset[y as usize]), y),
+                colour::BORDER
+            );
+            assert_eq!(
+                pixel(&p, &data, w - 1 - u32::from(p.inset[y as usize]), y),
+                colour::BORDER
+            );
         }
         // The accent follows the frame rate: 60, 25, 10 fps.
-        for (fps, want) in [(60.0, colour::GOOD), (25.0, colour::AMBER), (10.0, colour::CORAL)] {
+        for (fps, want) in [
+            (60.0, colour::GOOD),
+            (25.0, colour::AMBER),
+            (10.0, colour::CORAL),
+        ] {
             let mut s = snap();
             s[F::Fps as usize] = fps;
             let (p, data, _) = render(3, 2, &source_with(&[], &s));
@@ -1926,8 +2137,16 @@ mod tests {
         // developer numbers.
         let m = Layout::new(2, 2);
         let items: Vec<Item> = m.rows().map(|(i, _)| i).collect();
-        assert_eq!(items.iter().filter(|&&i| matches!(i, MedGpu | MedCpu | Res)).count(), 3);
-        for dev in [Peak, Hitch, Badges, Gpu, Cpu, Queue, Work, Pipes, Io, Mem, Free, Vram, Hint] {
+        assert_eq!(
+            items
+                .iter()
+                .filter(|&&i| matches!(i, MedGpu | MedCpu | Res))
+                .count(),
+            3
+        );
+        for dev in [
+            Peak, Hitch, Badges, Gpu, Cpu, Queue, Work, Pipes, Io, Mem, Free, Vram, Hint,
+        ] {
             assert!(!items.contains(&dev), "{dev:?} is for the full card");
         }
         assert!(items.contains(&Headline) && items.contains(&Graph));
@@ -1935,11 +2154,15 @@ mod tests {
         let f = Layout::new(3, 2);
         let items: Vec<Item> = f.rows().map(|(i, _)| i).collect();
         for want in [
-            Headline, Peak, Hitch, Graph, Badges, Res, Gpu, Cpu, Queue, Work, Pipes, Io, Mem, Free, Vram, Hint,
+            Headline, Peak, Hitch, Graph, Badges, Res, Gpu, Cpu, Queue, Work, Pipes, Io, Mem, Free,
+            Vram, Hint,
         ] {
             assert!(items.contains(&want), "{want:?}");
         }
-        assert_eq!(items.iter().filter(|i| matches!(i, Section(_))).count(), SECTIONS.len());
+        assert_eq!(
+            items.iter().filter(|i| matches!(i, Section(_))).count(),
+            SECTIONS.len()
+        );
         // The A/B run's two lines go on both.
         for level in [2, 3] {
             let ab = Layout::with_ab(level, 2, true);
@@ -2043,11 +2266,17 @@ mod tests {
         let mut overlay = Overlay::default();
         s[F::PipesBusy as usize] = 5.0;
         source.snap.publish(&s);
-        let busy = overlay.place(&source, &cfg(Some(3)), 1, (1920, 1080)).unwrap().placed;
+        let busy = overlay
+            .place(&source, &cfg(Some(3)), 1, (1920, 1080))
+            .unwrap()
+            .placed;
         let v = overlay.version();
         s[F::PipesBusy as usize] = 0.0;
         source.snap.publish(&s);
-        let idle = overlay.place(&source, &cfg(Some(3)), 1, (1920, 1080)).unwrap().placed;
+        let idle = overlay
+            .place(&source, &cfg(Some(3)), 1, (1920, 1080))
+            .unwrap()
+            .placed;
         assert!(busy.width > idle.width);
         assert_ne!(overlay.version(), v);
         let mut out = vec![0u8; idle.size];
@@ -2129,7 +2358,12 @@ mod tests {
                 .map(|&c| ink_of(3, s, Vram, c))
                 .sum::<u32>()
         };
-        assert!(bar(&hi) > 3 * bar(&lo) / 2, "{} against {}", bar(&hi), bar(&lo));
+        assert!(
+            bar(&hi) > 3 * bar(&lo) / 2,
+            "{} against {}",
+            bar(&hi),
+            bar(&lo)
+        );
         // A card idler than busy is amber (the CPU is the limit).
         let mut s = snap();
         s[F::GpuBusy as usize] = 30.0;
@@ -2201,7 +2435,10 @@ mod tests {
         let mut b = vec![0xEEu8; p.size];
         overlay.fill(&source, &mut a, None);
         let v = overlay.version();
-        let writes = |s: &Source| s.overlay_text_writes.load(std::sync::atomic::Ordering::Relaxed);
+        let writes = |s: &Source| {
+            s.overlay_text_writes
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
         assert_eq!(writes(&source), 1);
         // b is new (None): written whole. Then it holds the version.
         overlay.fill(&source, &mut b, None);
@@ -2229,7 +2466,9 @@ mod tests {
         let mut s = snap();
         s[F::Fps as usize] = 61.0;
         source.snap.publish(&s);
-        let frame = overlay.place(&source, &cfg(Some(2)), 3, (1920, 1080)).unwrap();
+        let frame = overlay
+            .place(&source, &cfg(Some(2)), 3, (1920, 1080))
+            .unwrap();
         assert_ne!(overlay.version(), v, "a new snapshot is a new version");
         let mut e = a.clone();
         overlay.fill(&source, &mut e, Some(v));
@@ -2237,7 +2476,9 @@ mod tests {
         assert_eq!(frame.placed, p);
         // Without a new snapshot the version stays: place again changes nothing.
         let v2 = overlay.version();
-        overlay.place(&source, &cfg(Some(2)), 3, (1920, 1080)).unwrap();
+        overlay
+            .place(&source, &cfg(Some(2)), 3, (1920, 1080))
+            .unwrap();
         assert_eq!(overlay.version(), v2);
     }
 
@@ -2246,7 +2487,9 @@ mod tests {
         let source = source_with(&game_frames(100), &snap());
         let mut overlay = Overlay::default();
         let place = |o: &mut Overlay, level, scale| {
-            o.place(&source, &cfg(Some(scale)), level, (1920, 1080)).unwrap().placed
+            o.place(&source, &cfg(Some(scale)), level, (1920, 1080))
+                .unwrap()
+                .placed
         };
         let p3 = place(&mut overlay, 3, 2);
         let v3 = overlay.version();
@@ -2271,7 +2514,11 @@ mod tests {
     fn hidden_draws_nothing_and_costs_nothing() {
         let source = source_with(&game_frames(100), &snap());
         let mut overlay = Overlay::default();
-        assert!(overlay.place(&source, &cfg(Some(2)), 0, (1920, 1080)).is_none());
+        assert!(
+            overlay
+                .place(&source, &cfg(Some(2)), 0, (1920, 1080))
+                .is_none()
+        );
         assert!(overlay.shape.is_none(), "no shape, no buffers made for it");
         assert!(overlay.static_px.is_empty());
         // Filling an overlay that was never placed writes nothing.
@@ -2279,13 +2526,24 @@ mod tests {
         assert_eq!(overlay.fill(&source, &mut buf, None), 0);
         assert!(buf.iter().all(|&b| b == 0xAA));
         // Shown, then hidden again: place says none, and nothing is counted.
-        assert!(overlay.place(&source, &cfg(Some(2)), 2, (1920, 1080)).is_some());
-        assert!(overlay.place(&source, &cfg(Some(2)), 0, (1920, 1080)).is_none());
+        assert!(
+            overlay
+                .place(&source, &cfg(Some(2)), 2, (1920, 1080))
+                .is_some()
+        );
+        assert!(
+            overlay
+                .place(&source, &cfg(Some(2)), 0, (1920, 1080))
+                .is_none()
+        );
         use std::sync::atomic::Ordering::Relaxed;
         assert_eq!(source.overlay_frames.load(Relaxed), 0);
         assert_eq!(source.overlay_ns.load(Relaxed), 0);
         // The switch is read as the state: hidden is level 0 (`stats::Osd`).
-        assert_eq!(stats::Osd::from_startup(stats::parse_level(Some("0"))).level, 0);
+        assert_eq!(
+            stats::Osd::from_startup(stats::parse_level(Some("0"))).level,
+            0
+        );
     }
 
     #[test]
@@ -2293,7 +2551,15 @@ mod tests {
         let source = source_with(&game_frames(100), &snap());
         let mut overlay = Overlay::default();
         for level in 1..=3u8 {
-            for (w, h) in [(0, 0), (1, 1), (50, 30), (320, 200), (640, 360), (800, 100), (100, 800)] {
+            for (w, h) in [
+                (0, 0),
+                (1, 1),
+                (50, 30),
+                (320, 200),
+                (640, 360),
+                (800, 100),
+                (100, 800),
+            ] {
                 let placed = overlay.place(&source, &cfg(None), level, (w, h));
                 if let Some(f) = placed {
                     let p = f.placed;
@@ -2308,7 +2574,9 @@ mod tests {
         assert!(pill.is_some());
         assert!(overlay.place(&source, &cfg(None), 3, (640, 240)).is_none());
         // A big frame and the biggest dot.
-        let big = overlay.place(&source, &cfg(Some(8)), 3, (7680, 4320)).unwrap();
+        let big = overlay
+            .place(&source, &cfg(Some(8)), 3, (7680, 4320))
+            .unwrap();
         assert!(big.placed.x + big.placed.width <= 7680);
         // A buffer too short for the card is left alone.
         let mut short = vec![0x77u8; big.placed.size - 1];
@@ -2351,7 +2619,11 @@ mod tests {
                 );
             }
         }
-        assert_eq!(pixel(&p, &data, g.x + 5, g.y + g.h - 1), colour::RULE, "the baseline");
+        assert_eq!(
+            pixel(&p, &data, g.x + 5, g.y + g.h - 1),
+            colour::RULE,
+            "the baseline"
+        );
     }
 
     #[test]
@@ -2367,13 +2639,25 @@ mod tests {
         let base = g.y + g.h - 1;
         // The newest bar is the last column: 100 ms scale, a 120 ms frame is full height.
         let last = col(SAMPLES as u32 - 1);
-        assert_eq!(pixel(&p, &data, last, base - (g.h - 1)), colour::CORAL, "bright top");
-        assert_eq!(pixel(&p, &data, last, base - 1), mix(colour::CORAL, colour::CARD, 100), "dim body");
+        assert_eq!(
+            pixel(&p, &data, last, base - (g.h - 1)),
+            colour::CORAL,
+            "bright top"
+        );
+        assert_eq!(
+            pixel(&p, &data, last, base - 1),
+            mix(colour::CORAL, colour::CARD, 100),
+            "dim body"
+        );
         // The one before: 70 ms of 100 is 70 per cent, amber.
         let prev = col(SAMPLES as u32 - 2);
         let top = base - (f64::from(70_000u32) * f64::from(g.h - 1) / 100_000.0).round() as u32;
         assert_eq!(pixel(&p, &data, prev, top), colour::AMBER);
-        assert_eq!(pixel(&p, &data, prev, top - 1), colour::CARD, "nothing above it");
+        assert_eq!(
+            pixel(&p, &data, prev, top - 1),
+            colour::CARD,
+            "nothing above it"
+        );
         // A normal 16.7 ms frame is blue, a sixth of the height.
         let steady = col(100);
         let top = base - (16_700.0 * f64::from(g.h - 1) / 100_000.0).round() as u32;
@@ -2406,8 +2690,17 @@ mod tests {
         overlay.note(&source, 1);
         assert_eq!(source.ring.count(), 3);
         let mut out = [0u32; 8];
-        assert_eq!(source.ring.last_since(&mut out, source.fresh_from.load(Relaxed)), 1);
-        assert!(out[0] < 15_000, "a real frame's length, not the 20 ms gap: {}", out[0]);
+        assert_eq!(
+            source
+                .ring
+                .last_since(&mut out, source.fresh_from.load(Relaxed)),
+            1
+        );
+        assert!(
+            out[0] < 15_000,
+            "a real frame's length, not the 20 ms gap: {}",
+            out[0]
+        );
     }
 
     #[test]
@@ -2420,7 +2713,10 @@ mod tests {
         // Waiting (no run in a test): two lines, dim.
         assert_eq!(overlay.ab.len(), 2);
         assert!(overlay.ab.iter().all(|l| l.tone == Tone::Dim));
-        assert!(f.placed.height > Layout::new(3, 2).height(), "two lines more");
+        assert!(
+            f.placed.height > Layout::new(3, 2).height(),
+            "two lines more"
+        );
         let mut buf = vec![0u8; f.placed.size];
         overlay.fill(&source, &mut buf, None);
         // Level 2 gets them too, and level 1 (the pill) has no room for them.
@@ -2472,13 +2768,18 @@ mod tests {
             let began = Instant::now();
             let n = 200;
             for _ in 0..n {
-                let f = overlay.place(&source, &cfg(None), level, (1920, 1080)).unwrap();
+                let f = overlay
+                    .place(&source, &cfg(None), level, (1920, 1080))
+                    .unwrap();
                 overlay.fill(&source, &mut buf, held);
                 Overlay::count(&source, &f, 0);
             }
             let per_frame = began.elapsed() / n;
             eprintln!("level {level}: {per_frame:?} a frame");
-            assert!(per_frame < std::time::Duration::from_millis(5), "{per_frame:?}");
+            assert!(
+                per_frame < std::time::Duration::from_millis(5),
+                "{per_frame:?}"
+            );
             // The frame that has a new snapshot (four times a second): the
             // text of the whole card made again, into a buffer of its own.
             let mut snap = snap();
@@ -2486,13 +2787,18 @@ mod tests {
             for i in 0..n {
                 snap[F::Fps as usize] = 30.0 + f64::from(i);
                 source.snap.publish(&snap);
-                let f = overlay.place(&source, &cfg(None), level, (1920, 1080)).unwrap();
+                let f = overlay
+                    .place(&source, &cfg(None), level, (1920, 1080))
+                    .unwrap();
                 overlay.fill(&source, &mut buf, held);
                 Overlay::count(&source, &f, 0);
             }
             let per_new = began.elapsed() / n;
             eprintln!("level {level}: {per_new:?} a frame with a new snapshot");
-            assert!(per_new < std::time::Duration::from_millis(20), "{per_new:?}");
+            assert!(
+                per_new < std::time::Duration::from_millis(20),
+                "{per_new:?}"
+            );
         }
     }
 
@@ -2505,7 +2811,11 @@ mod tests {
             for &b in bytes {
                 c ^= u32::from(b);
                 for _ in 0..8 {
-                    c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                    c = if c & 1 != 0 {
+                        0xEDB8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
                 }
             }
             !c
@@ -2550,7 +2860,10 @@ mod tests {
     #[test]
     fn the_test_png_writer_makes_a_valid_png() {
         let bytes = png(2, 2, &[255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9]);
-        assert_eq!(&bytes[..8], [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(
+            &bytes[..8],
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        );
         assert_eq!(&bytes[12..16], b"IHDR");
         assert_eq!(&bytes[bytes.len() - 8..bytes.len() - 4], b"IEND");
         // The CRC of IEND is the well known one.
@@ -2567,10 +2880,18 @@ mod tests {
                 let check = (x / 12 + y / 12) % 2 == 0;
                 if y < h / 3 {
                     let v = 200 + (x * 55 / w) as u8;
-                    if check { [v - 60, v - 20, v] } else { [v, v, v] }
+                    if check {
+                        [v - 60, v - 20, v]
+                    } else {
+                        [v, v, v]
+                    }
                 } else {
                     let v = 20 + (y * 40 / h) as u8;
-                    if check { [v + 30, v + 10, v] } else { [v, v + 4, v + 12] }
+                    if check {
+                        [v + 30, v + 10, v]
+                    } else {
+                        [v, v + 4, v + 12]
+                    }
                 }
             })
             .collect()
@@ -2626,7 +2947,10 @@ mod tests {
             composite(&mut back, fw, &frame.placed, &data);
             // The card and its margin, from the frame's corner.
             let m = Layout::with_ab(level, Layout::scale_for(&config, fh), false).margin();
-            let (cw, ch) = (frame.placed.x + frame.placed.width + m, frame.placed.y + frame.placed.height + m);
+            let (cw, ch) = (
+                frame.placed.x + frame.placed.width + m,
+                frame.placed.y + frame.placed.height + m,
+            );
             let mut rgb = Vec::new();
             for y in 0..ch {
                 for x in 0..cw {
@@ -2640,11 +2964,18 @@ mod tests {
                     big.extend_from_slice(&back[((y / 2) * fw + x / 2) as usize]);
                 }
             }
-            std::fs::write(dir.join(format!("{name}_2x.png")), png(cw * 2, ch * 2, &big)).unwrap();
+            std::fs::write(
+                dir.join(format!("{name}_2x.png")),
+                png(cw * 2, ch * 2, &big),
+            )
+            .unwrap();
             if level >= 2 {
                 pair.push((cw * 2, ch * 2, big));
             }
-            eprintln!("wrote {name}: {}x{} at ({}, {})", frame.placed.width, frame.placed.height, frame.placed.x, frame.placed.y);
+            eprintln!(
+                "wrote {name}: {}x{} at ({}, {})",
+                frame.placed.width, frame.placed.height, frame.placed.x, frame.placed.y
+            );
         }
         // Medium (left) and full (right), side by side on a plain ground.
         pair.reverse();
@@ -2656,7 +2987,8 @@ mod tests {
         for (cw, ch, img) in &pair {
             for y in 0..*ch {
                 let (from, to) = (((y * w + x0) * 3) as usize, (y * cw * 3) as usize);
-                rgb[from..from + (*cw * 3) as usize].copy_from_slice(&img[to..to + (*cw * 3) as usize]);
+                rgb[from..from + (*cw * 3) as usize]
+                    .copy_from_slice(&img[to..to + (*cw * 3) as usize]);
             }
             x0 += cw + gap;
         }
