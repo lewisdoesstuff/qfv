@@ -822,14 +822,17 @@ pub(crate) const PRIV_CAPPED: usize = 2;
 
 /// Float HDR colour targets off the pool ([`exclude_hdr_format`],
 /// `VICTORY_VK_ALIAS_EXCLUDE_HDR` at launch): unset = R16G16B16A16_FLOAT (10)
-/// only ([`HDR_DEFAULT`], the default since run 1664: no magenta in 36
-/// segments, 482 MB less than all seven), `=1` all the formats of
-/// [`hdr_float`] (the default from run 1653), `=0` none, or a comma-separated list of DXGI
-/// numbers or names (`=26`, `=r11g11b10`, `=26,10`; names in
-/// [`HDR_FORMATS`]) for only those. Since the start, their title footprints
-/// made on the pool and left off it are counted either way, in total
-/// ([`HDR_BYTES`]) and per format ([`HDR_FORMAT_BYTES`]), so a run says
-/// what each format costs.
+/// and R11G11B10_FLOAT (26) ([`HDR_DEFAULT`]: run 1664 excluded 10 for roof
+/// magenta blocks, and runs 2363/2364 excluded 26 because pooled half-res RT
+/// reflection targets carried stale non-zero bytes from aliased transient
+/// targets, causing neon red/green/magenta water-edge fringes in
+/// `CS_TemporalResolve2_Water`'s 3x3 variance clamp and cyan bands in opaque
+/// RT reflections), `=1` all the formats of [`hdr_float`] (the default from
+/// run 1653), `=0` none, or a comma-separated list of DXGI numbers or names
+/// (`=26`, `=r11g11b10`, `=26,10`; names in [`HDR_FORMATS`]) for only those.
+/// Since the start, their title footprints made on the pool and left off it
+/// are counted either way, in total ([`HDR_BYTES`]) and per format
+/// ([`HDR_FORMAT_BYTES`]), so a run says what each format costs.
 /// Whether `VICTORY_VK_ALIAS_EXCLUDE_HDR` leaves float HDR format `dxgi` off the pool.
 pub(crate) fn exclude_hdr_format(dxgi: u32) -> bool {
     hdr_index(dxgi).is_some_and(|i| exclude_hdr_mask() & (1 << i) != 0)
@@ -855,9 +858,11 @@ fn exclude_hdr_mask() -> u8 {
 /// All [`HDR_FORMATS`].
 const HDR_ALL: u8 = (1 << HDR_FORMATS.len()) - 1;
 
-/// The unset default: R16G16B16A16_FLOAT (DXGI 10) only (run 1664).
-const HDR_DEFAULT: u8 = 1 << 2;
+/// The unset default: R16G16B16A16_FLOAT (DXGI 10, run 1664) and
+/// R11G11B10_FLOAT (DXGI 26, runs 2363/2364).
+const HDR_DEFAULT: u8 = (1 << 2) | (1 << 4);
 const _: () = assert!(HDR_FORMATS[2].0 == 10);
+const _: () = assert!(HDR_FORMATS[4].0 == 26);
 
 /// `VICTORY_VK_ALIAS_EXCLUDE_HDR` as a mask of [`HDR_FORMATS`], and the
 /// tokens it did not know. Unset: [`HDR_DEFAULT`]; `1` or nothing known: all.
@@ -2088,11 +2093,12 @@ mod tests {
     fn vk_cpu_alias_exclude_hdr_values() {
         let p = |v: Option<&str>| parse_exclude_hdr(v).0;
         let bit = |d: u32| 1u8 << hdr_index(d).unwrap();
-        // Unset: RGBA16F only (run 1664).
-        assert_eq!(p(None), bit(10));
+        // Unset: RGBA16F (run 1664) and R11G11B10F (runs 2363/2364).
+        assert_eq!(p(None), bit(10) | bit(26));
         assert_eq!(p(None), HDR_DEFAULT);
         assert_eq!(p(Some("1")), HDR_ALL);
-        assert_eq!(p(Some("10")), HDR_DEFAULT);
+        assert_eq!(p(Some("10")), bit(10));
+        assert_eq!(p(Some("10,26")), HDR_DEFAULT);
         assert_eq!(p(Some("0")), 0);
         assert_eq!(p(Some("26")), bit(26));
         assert_eq!(p(Some("r11g11b10")), bit(26));
