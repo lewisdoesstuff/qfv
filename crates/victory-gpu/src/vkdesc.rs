@@ -5806,6 +5806,20 @@ pub(crate) fn take_live_to_null() -> u64 {
     LIVE_TO_NULL.swap(0, Relaxed)
 }
 
+/// W40-1: [`LIVE_TO_NULL`] of the title's writes, by what the slot named:
+/// the same mip handle (its texture went), another handle or none (a slot
+/// reused, or a handle's first write), or no mip handle at all.
+static LIVE_TO_NULL_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const LTN_SAME_TEX: usize = 0;
+const LTN_REUSE_OR_FIRST: usize = 1;
+const LTN_NON_MIP: usize = 2;
+
+/// [`LIVE_TO_NULL_SPLIT`] taken (and zeroed): same_tex, reuse_or_first,
+/// non_mip.
+pub(crate) fn take_live_to_null_split() -> [u64; 3] {
+    std::array::from_fn(|i| LIVE_TO_NULL_SPLIT[i].swap(0, Relaxed))
+}
+
 /// [`fill`]; vk-w20a: `young` says what to do when the view to write is
 /// young ([`Young`]); `deferred` is set when it was not written (the caller
 /// queues the key's adopt).
@@ -6148,6 +6162,22 @@ fn texture_view_fast(
                 } else {
                     Young::Write
                 };
+                // W40-1: a slot that showed an image becomes a null
+                // ([`LIVE_TO_NULL`]): split by what it named before.
+                if texture.is_none() && b.views.slot_image(slot).is_some() {
+                    let key = source.as_ref().map(|s| s.key);
+                    let class = match key {
+                        Some(k @ TexKey::Handle(_)) => {
+                            if rev.by_slot.get(&slot).is_some_and(|n| n.key == k) {
+                                LTN_SAME_TEX
+                            } else {
+                                LTN_REUSE_OR_FIRST
+                            }
+                        }
+                        _ => LTN_NON_MIP,
+                    };
+                    LIVE_TO_NULL_SPLIT[class].fetch_add(1, Relaxed);
+                }
                 fill_young(
                     b,
                     slot,
@@ -6857,6 +6887,108 @@ pub(crate) fn forget_key(key: TexKey) {
         }
     }
     count_tex(T_PRUNED, dropped as u64);
+}
+
+/// W40-1: [`forget_key`] of `old`, a mip handle the title's texture moved
+/// away from to `new` (`mips::succeed`), whose texture is `t`: each slot
+/// that still names `old` is written against `t` and kept under `new`
+/// instead of nulled. A `late_view` class moves its view only at the
+/// release (`front::swap_levels`), so the title's slots can still name the
+/// old handle when it goes (run 2340: the one-frame nulls of
+/// `live_to_null`). As [`repoint`] for each slot (no young view written,
+/// the key's adopt queued for one that waits), under the shards of `old`'s
+/// bucket; `new`'s bucket is held in each before its texture is looked at
+/// ([`KEY_SHARDS`]). If `new` no longer has `t` (released meanwhile: its own
+/// `forget_key` may have run), the slots are nulled as `forget_key` does.
+/// Returns the slots handed on and the slots nulled.
+pub(crate) fn forget_key_to(old: TexKey, new: TexKey, t: &std::sync::Arc<VkTexture>) -> (u64, u64) {
+    let Some(mut all_shards) = lock_key_shards(key_ref_bucket(&old)) else {
+        return (0, 0);
+    };
+    let b = active();
+    let w20a = w20a_on();
+    let table = crate::vk_tex::global();
+    let (mut handed, mut nulled) = (0u64, 0u64);
+    let (mut requeue, mut first) = (false, false);
+    let mut unpin = Vec::new();
+    for rev in all_shards.iter_mut().flatten() {
+        let slots = rev.slots_of(&old);
+        if slots.is_empty() {
+            continue;
+        }
+        let named: Vec<(u32, Named)> = slots
+            .iter()
+            .filter_map(|&s| rev.by_slot.named(&s).map(|n| (s, n)))
+            .collect();
+        rev.drop_key_slots(&old);
+        let held = rev.hold(&new);
+        let live = table.lookup(&new).is_some_and(|a| a.id() == t.id());
+        for (slot, n) in named {
+            let Some(b) = b else {
+                nulled += 1;
+                continue;
+            };
+            if !live {
+                if let Ok(Some(o)) = b.heap.write_null(slot, image_kind(n.unordered)) {
+                    unpin.push(o);
+                }
+                b.views.slot_cleared(slot);
+                nulled += 1;
+                continue;
+            }
+            let mut o = None;
+            let mut kept = false;
+            let filled = fill_young(
+                b,
+                slot,
+                &n.view,
+                n.unordered,
+                Some(t),
+                &mut o,
+                if w20a { Young::Repoint } else { Young::Write },
+                &mut kept,
+            );
+            requeue |= kept;
+            unpin.extend(o);
+            first |= rev.set(
+                slot,
+                Named::new(
+                    new,
+                    n.view.clone(),
+                    n.unordered,
+                    t.id(),
+                    match filled {
+                        Fill::Image(i) => Some(i),
+                        _ => None,
+                    },
+                ),
+            );
+            match filled {
+                Fill::Image(_) => count_tex(T_VIEWS, 1),
+                _ => count_tex(T_UNSUPPORTED, 1),
+            }
+            handed += 1;
+        }
+        rev.unhold(held);
+    }
+    drop(all_shards);
+    if requeue {
+        w20a_count(W20A_REPOINT_REQUEUED);
+        if let Some(arc) = table.lookup(&new).filter(|a| a.id() == t.id()) {
+            crate::vk_tex::queue_adopt(new, &arc);
+        }
+    }
+    // WP-M28: after the reverse map's lock.
+    if first {
+        crate::vk_tex::on_named(new, t.id());
+    }
+    if let Some(b) = b {
+        for r in unpin {
+            b.engine.unpin(r);
+        }
+    }
+    count_tex(T_PRUNED, nulled);
+    (handed, nulled)
 }
 
 /// Sweeps one shard of the reverse map of slots of released textures.

@@ -212,7 +212,8 @@ pub struct CpuImage {
 pub(crate) struct Memory {
     at: usize,
     len: usize,
-    /// The allocation's size: `len`'s size class ([`class_size`]).
+    /// The allocation's size: `len`'s size class ([`class_size`]), or the
+    /// larger class of the block a fit took ([`Pool::take`]).
     cap: usize,
 }
 
@@ -225,15 +226,196 @@ pub(crate) struct Memory {
 /// buffers, which its allocator reuses; ours must be above the page window
 /// ([`Memory::new`]), so they are reused here. The bytes are not zeroed
 /// again: a level is uploaded or read only once landed whole.
+///
+/// W40-1 (run 2339: `residency_update` 1,542 ms/10 s on the title's thread,
+/// single calls to 351 ms, +222 misses at 6.3 ms each once the pool was full
+/// of early classes): a miss takes a block of a slightly larger class
+/// ([`pool_fit_on`]); a full pool lets its oldest blocks of its largest class
+/// go to the worker to free instead of freeing the new one here
+/// ([`pool_evict_on`]); and the worker makes blocks ahead for the classes
+/// that missed ([`pool_prefill_on`]). Every block still comes from
+/// [`os_alloc`] (above the page window).
+#[derive(Default)]
 struct Pool {
-    free: HashMap<usize, Vec<usize>>,
+    /// Per size class, its blocks, oldest first.
+    free: HashMap<usize, VecDeque<usize>>,
     bytes: u64,
+    /// Blocks let go to make room, `(at, class)`, for the worker to free.
+    evicted: Vec<(usize, usize)>,
+    evicted_bytes: u64,
+    /// The size classes that missed since the worker last looked, and how
+    /// often (at most [`MISSED_MAX`] classes).
+    missed: Vec<(usize, u32)>,
+}
+
+/// Classes [`Pool::note_miss`] keeps.
+const MISSED_MAX: usize = 16;
+/// The most bytes the evicted list holds: past it a give is refused (and
+/// its block freed where it was let go, as before).
+const EVICTED_MAX: u64 = 256 << 20;
+/// The classes above an exact class a fit looks at (each at most twice the
+/// size asked for).
+const FIT_CLASSES: usize = 4;
+/// The most blocks the prefill makes for a class at a look, and in all.
+const PREFILL_PER_CLASS: u32 = 4;
+const PREFILL_MAX_BYTES: u64 = 64 << 20;
+
+impl Pool {
+    /// A block of class `cap`; on a miss, with `fit`, the smallest block of
+    /// the next [`FIT_CLASSES`] classes up to twice `cap`. `(at, its class,
+    /// whether it was fitted)`.
+    fn take(&mut self, cap: usize, fit: bool) -> Option<(usize, usize, bool)> {
+        if let Some(at) = self.free.get_mut(&cap).and_then(VecDeque::pop_back) {
+            self.bytes -= cap as u64;
+            return Some((at, cap, false));
+        }
+        if !fit {
+            return None;
+        }
+        let mut c = cap;
+        for _ in 0..FIT_CLASSES {
+            c = class_size(c + 1);
+            if c > cap.saturating_mul(2) {
+                break;
+            }
+            if let Some(at) = self.free.get_mut(&c).and_then(VecDeque::pop_back) {
+                self.bytes -= c as u64;
+                return Some((at, c, true));
+            }
+        }
+        None
+    }
+
+    /// The oldest block of the class holding the most bytes (not `spare`),
+    /// moved to the evicted list; false: none.
+    fn evict_one(&mut self, spare: Option<usize>) -> bool {
+        let Some(class) = self
+            .free
+            .iter()
+            .filter(|&(&c, q)| !q.is_empty() && Some(c) != spare)
+            .max_by_key(|&(&c, q)| (c as u64 * q.len() as u64, c))
+            .map(|(&c, _)| c)
+        else {
+            return false;
+        };
+        let Some(at) = self.free.get_mut(&class).and_then(VecDeque::pop_front) else {
+            return false;
+        };
+        self.bytes -= class as u64;
+        self.evicted.push((at, class));
+        self.evicted_bytes += class as u64;
+        true
+    }
+
+    /// Keeps `[at, at + cap)` for reuse. Past `limit`, with `evict`, the
+    /// oldest blocks of the fullest classes go to the evicted list first;
+    /// [`Given::Full`]: refused (the caller frees it).
+    fn give(&mut self, at: usize, cap: usize, limit: u64, evict: bool) -> Given {
+        let need = cap as u64;
+        if self.bytes + need > limit {
+            if !evict || need > limit || self.evicted_bytes >= EVICTED_MAX {
+                return Given::Full;
+            }
+            while self.bytes + need > limit {
+                if !self.evict_one(None) {
+                    return Given::Full;
+                }
+            }
+        }
+        self.bytes += need;
+        self.free.entry(cap).or_default().push_back(at);
+        Given::Kept
+    }
+
+    /// The evicted blocks, to free.
+    fn take_evicted(&mut self) -> Vec<(usize, usize)> {
+        self.evicted_bytes = 0;
+        std::mem::take(&mut self.evicted)
+    }
+
+    /// Class `cap` missed.
+    fn note_miss(&mut self, cap: usize) {
+        if let Some(e) = self.missed.iter_mut().find(|e| e.0 == cap) {
+            e.1 = e.1.saturating_add(1);
+        } else if self.missed.len() < MISSED_MAX {
+            self.missed.push((cap, 1));
+        }
+    }
+
+    /// The blocks the prefill makes now, one class each, for the classes
+    /// that missed (as often as each missed, at most [`PREFILL_PER_CLASS`],
+    /// less the blocks it holds; at most [`PREFILL_MAX_BYTES`] in all).
+    /// Room under `limit` is made by evicting other classes' oldest blocks;
+    /// a class there is no room for is skipped. The missed list empties.
+    fn prefill_plan(&mut self, limit: u64) -> Vec<usize> {
+        let missed = std::mem::take(&mut self.missed);
+        let mut plan = Vec::new();
+        let mut planned = 0u64;
+        for (class, n) in missed {
+            let held = self.free.get(&class).map_or(0, VecDeque::len) as u32;
+            let want = n.min(PREFILL_PER_CLASS).saturating_sub(held);
+            for _ in 0..want {
+                let c = class as u64;
+                if planned + c > PREFILL_MAX_BYTES || c > limit {
+                    return plan;
+                }
+                while self.bytes + planned + c > limit {
+                    if !self.evict_one(Some(class)) {
+                        return plan;
+                    }
+                }
+                planned += c;
+                plan.push(class);
+            }
+        }
+        plan
+    }
+}
+
+/// What [`Pool::give`] did with a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Given {
+    Kept,
+    Full,
 }
 
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 /// Allocations taken from the pool, and made new.
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+/// W40-1 totals: hits a fit served, blocks evicted, blocks the prefill made.
+static POOL_FIT_HITS: AtomicU64 = AtomicU64::new(0);
+static POOL_EVICTED: AtomicU64 = AtomicU64::new(0);
+static POOL_PREFILLED: AtomicU64 = AtomicU64::new(0);
+/// W40-1, per 10 s line ([`pool_times`]): misses (count, ns of their
+/// allocation, the longest), frees where a region was let go (count, ns),
+/// and the worker's frees and allocations (count, ns each).
+static POOL_WINDOW: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const PW_MISS: usize = 0;
+const PW_MISS_NS: usize = 1;
+const PW_MISS_MAX: usize = 2;
+const PW_FREE: usize = 3;
+const PW_FREE_NS: usize = 4;
+const PW_WORKER_FREE: usize = 5;
+const PW_WORKER_FREE_NS: usize = 6;
+const PW_PREFILL: usize = 7;
+const PW_PREFILL_NS: usize = 8;
+
+/// `VICTORY_VK_MIPS_POOL_FIT` (on; `=0`: exact classes only, as before).
+fn pool_fit_on() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_POOL_FIT", on)
+}
+
+/// `VICTORY_VK_MIPS_POOL_EVICT` (on; `=0`: a full pool refuses the block
+/// and it is freed where it was let go, as before).
+fn pool_evict_on() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_POOL_EVICT", on)
+}
+
+/// `VICTORY_VK_MIPS_POOL_PREFILL` (on; `=0`: no blocks made ahead).
+fn pool_prefill_on() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_POOL_PREFILL", on)
+}
 
 /// The most the pool keeps (`VICTORY_VK_MIPS_POOL_MB`, default 1024).
 fn pool_cap() -> u64 {
@@ -260,103 +442,209 @@ fn class_size(len: usize) -> usize {
     base + (len - base).div_ceil(quarter) * quarter
 }
 
-fn pool_take(cap: usize) -> Option<usize> {
-    let mut g = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let p = g.as_mut()?;
-    let at = p.free.get_mut(&cap)?.pop()?;
-    p.bytes -= cap as u64;
-    Some(at)
+fn lock_pool() -> MutexGuard<'static, Option<Pool>> {
+    POOL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Keeps `[at, at + cap)` for reuse; false: the pool is full.
-fn pool_give(at: usize, cap: usize) -> bool {
-    let mut g = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let p = g.get_or_insert_with(|| Pool {
-        free: HashMap::new(),
-        bytes: 0,
-    });
-    if p.bytes + cap as u64 > pool_cap() {
-        return false;
+/// [`Pool::take`] of the pool; a miss is noted for the prefill (which is
+/// woken).
+fn pool_take(cap: usize) -> Option<(usize, usize, bool)> {
+    let prefill = pool_prefill_on();
+    let got = {
+        let mut g = lock_pool();
+        let p = g.get_or_insert_with(Pool::default);
+        let got = p.take(cap, pool_fit_on());
+        if got.is_none() && prefill {
+            p.note_miss(cap);
+        }
+        got
+    };
+    if got.is_none() && prefill {
+        wake();
     }
-    p.bytes += cap as u64;
-    p.free.entry(cap).or_default().push(at);
-    true
+    got
+}
+
+/// Keeps `[at, at + cap)` for reuse; false: the pool is full (the caller
+/// frees it).
+fn pool_give(at: usize, cap: usize) -> bool {
+    let (given, evicted) = {
+        let mut g = lock_pool();
+        let p = g.get_or_insert_with(Pool::default);
+        let before = p.evicted.len();
+        let given = p.give(at, cap, pool_cap(), pool_evict_on());
+        (given, p.evicted.len() - before)
+    };
+    if evicted > 0 {
+        POOL_EVICTED.fetch_add(evicted as u64, Relaxed);
+        wake();
+    }
+    given == Given::Kept
 }
 
 fn pooled_bytes() -> u64 {
-    POOL.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(0, |p| p.bytes)
+    lock_pool().as_ref().map_or(0, |p| p.bytes)
+}
+
+/// The worker's part of the pool (each round, off the title's threads): the
+/// evicted blocks are freed, and blocks made ahead for the classes that
+/// missed ([`pool_prefill_on`]).
+fn pool_service() {
+    let (plan, evicted) = {
+        let mut g = lock_pool();
+        let Some(p) = g.as_mut() else { return };
+        let plan = if pool_prefill_on() {
+            p.prefill_plan(pool_cap())
+        } else {
+            p.missed.clear();
+            Vec::new()
+        };
+        (plan, p.take_evicted())
+    };
+    if !evicted.is_empty() {
+        let t = Instant::now();
+        for &(at, cap) in &evicted {
+            os_free(at, cap);
+        }
+        POOL_WINDOW[PW_WORKER_FREE].fetch_add(evicted.len() as u64, Relaxed);
+        POOL_WINDOW[PW_WORKER_FREE_NS].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+    }
+    if plan.is_empty() {
+        return;
+    }
+    let t = Instant::now();
+    let made: Vec<(usize, usize)> = plan
+        .into_iter()
+        .filter_map(|cap| {
+            let at = os_alloc(cap)?;
+            // The pages committed here, not at the first read's landing: a
+            // block of the pool was written once already.
+            for page in (0..cap).step_by(4096) {
+                // SAFETY: ours, `cap` bytes, zeroed; nothing else has it.
+                unsafe { std::ptr::write_volatile((at + page) as *mut u8, 0) };
+            }
+            Some((at, cap))
+        })
+        .collect();
+    POOL_WINDOW[PW_PREFILL].fetch_add(made.len() as u64, Relaxed);
+    POOL_WINDOW[PW_PREFILL_NS].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+    POOL_PREFILLED.fetch_add(made.len() as u64, Relaxed);
+    let refused: Vec<(usize, usize)> = {
+        let mut g = lock_pool();
+        let p = g.get_or_insert_with(Pool::default);
+        // No eviction for a block made ahead: room was made for it.
+        made.into_iter()
+            .filter(|&(at, cap)| p.give(at, cap, pool_cap(), false) == Given::Full)
+            .collect()
+    };
+    for (at, cap) in refused {
+        os_free(at, cap);
+    }
+}
+
+/// The pool's 10 s figures (and zeroed), for [`times_line`].
+fn pool_times() -> String {
+    let w: [u64; 9] = std::array::from_fn(|i| POOL_WINDOW[i].swap(0, Relaxed));
+    format!(
+        "pool_miss={}/{:.1}/{:.2} pool_free_here={}/{:.1} pool_worker_free={}/{:.1} pool_prefill={}/{:.1}",
+        w[PW_MISS],
+        w[PW_MISS_NS] as f64 / 1e6,
+        w[PW_MISS_MAX] as f64 / 1e6,
+        w[PW_FREE],
+        w[PW_FREE_NS] as f64 / 1e6,
+        w[PW_WORKER_FREE],
+        w[PW_WORKER_FREE_NS] as f64 / 1e6,
+        w[PW_PREFILL],
+        w[PW_PREFILL_NS] as f64 / 1e6,
+    )
+}
+
+/// A fresh block of `cap` bytes, zeroed, above the memory engine's page
+/// window.
+fn os_alloc(cap: usize) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory as mem;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // Above the memory engine's page window: an address inside it
+        // that no home names is "homeless" to the upload path, which
+        // leaves every subresource not done (run 1997: 316903 homeless
+        // uploads, no level of any handle ever uploaded). Outside it a
+        // source is read in place.
+        let lowest = victory_vk::mem::sparse::POOL_BASE + victory_vk::mem::sparse::POOL_SIZE;
+        let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: lowest as *mut std::ffi::c_void,
+            HighestEndingAddress: std::ptr::null_mut(),
+            Alignment: 0,
+        };
+        let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: a fresh allocation of ours at an address of the OS's
+        // choice; the parameter points at `requirements`, which outlives
+        // the call.
+        let p = unsafe {
+            mem::VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                cap,
+                mem::MEM_COMMIT | mem::MEM_RESERVE,
+                mem::PAGE_READWRITE,
+                &mut parameter,
+                1,
+            )
+        };
+        (!p.is_null()).then_some(p as usize)
+    }
+    #[cfg(not(windows))]
+    {
+        let layout = std::alloc::Layout::from_size_align(cap, 4096).ok()?;
+        // SAFETY: a non-zero size.
+        let p = unsafe { std::alloc::alloc_zeroed(layout) };
+        (!p.is_null()).then_some(p as usize)
+    }
+}
+
+/// Frees [`os_alloc`]'s block.
+fn os_free(at: usize, cap: usize) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        let _ = cap;
+        // SAFETY: `os_alloc`'s allocation, freed only once.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(layout) = std::alloc::Layout::from_size_align(cap, 4096) {
+            // SAFETY: `os_alloc`'s allocation, freed only once.
+            unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+        }
+    }
 }
 
 impl Memory {
     fn new(len: usize) -> Option<Arc<Memory>> {
         let len = len.max(1).next_multiple_of(4096);
         let cap = class_size(len);
-        if let Some(at) = pool_take(cap) {
+        if let Some((at, real, fitted)) = pool_take(cap) {
             POOL_HITS.fetch_add(1, Relaxed);
-            REGION_BYTES.fetch_add(cap as u64, Relaxed);
-            return Some(Arc::new(Memory { at, len, cap }));
+            if fitted {
+                POOL_FIT_HITS.fetch_add(1, Relaxed);
+            }
+            REGION_BYTES.fetch_add(real as u64, Relaxed);
+            return Some(Arc::new(Memory { at, len, cap: real }));
         }
         POOL_MISSES.fetch_add(1, Relaxed);
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Memory as mem;
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            // Above the memory engine's page window: an address inside it
-            // that no home names is "homeless" to the upload path, which
-            // leaves every subresource not done (run 1997: 316903 homeless
-            // uploads, no level of any handle ever uploaded). Outside it a
-            // source is read in place.
-            let lowest = victory_vk::mem::sparse::POOL_BASE + victory_vk::mem::sparse::POOL_SIZE;
-            let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
-                LowestStartingAddress: lowest as *mut std::ffi::c_void,
-                HighestEndingAddress: std::ptr::null_mut(),
-                Alignment: 0,
-            };
-            let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
-            parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
-            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-            // SAFETY: a fresh allocation of ours at an address of the OS's
-            // choice; the parameter points at `requirements`, which outlives
-            // the call.
-            let p = unsafe {
-                mem::VirtualAlloc2(
-                    GetCurrentProcess(),
-                    std::ptr::null(),
-                    cap,
-                    mem::MEM_COMMIT | mem::MEM_RESERVE,
-                    mem::PAGE_READWRITE,
-                    &mut parameter,
-                    1,
-                )
-            };
-            if p.is_null() {
-                return None;
-            }
-            REGION_BYTES.fetch_add(cap as u64, Relaxed);
-            Some(Arc::new(Memory {
-                at: p as usize,
-                len,
-                cap,
-            }))
-        }
-        #[cfg(not(windows))]
-        {
-            let layout = std::alloc::Layout::from_size_align(cap, 4096).ok()?;
-            // SAFETY: a non-zero size.
-            let p = unsafe { std::alloc::alloc_zeroed(layout) };
-            if p.is_null() {
-                return None;
-            }
-            REGION_BYTES.fetch_add(cap as u64, Relaxed);
-            Some(Arc::new(Memory {
-                at: p as usize,
-                len,
-                cap,
-            }))
-        }
+        let t = Instant::now();
+        let at = os_alloc(cap);
+        let ns = t.elapsed().as_nanos() as u64;
+        POOL_WINDOW[PW_MISS].fetch_add(1, Relaxed);
+        POOL_WINDOW[PW_MISS_NS].fetch_add(ns, Relaxed);
+        POOL_WINDOW[PW_MISS_MAX].fetch_max(ns, Relaxed);
+        let at = at?;
+        REGION_BYTES.fetch_add(cap as u64, Relaxed);
+        Some(Arc::new(Memory { at, len, cap }))
     }
 
     /// The bytes.
@@ -385,19 +673,10 @@ impl Drop for Memory {
         if pool_give(self.at, self.cap) {
             return;
         }
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-            // SAFETY: `new`'s allocation, freed only here.
-            unsafe { VirtualFree(self.at as *mut _, 0, MEM_RELEASE) };
-        }
-        #[cfg(not(windows))]
-        {
-            if let Ok(layout) = std::alloc::Layout::from_size_align(self.cap, 4096) {
-                // SAFETY: `new`'s allocation, freed only here.
-                unsafe { std::alloc::dealloc(self.at as *mut u8, layout) };
-            }
-        }
+        let t = Instant::now();
+        os_free(self.at, self.cap);
+        POOL_WINDOW[PW_FREE].fetch_add(1, Relaxed);
+        POOL_WINDOW[PW_FREE_NS].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
     }
 }
 
@@ -537,6 +816,10 @@ struct Record {
     begun: bool,
     cpu_image: Option<CpuImage>,
     loaded: Option<Box<Loading>>,
+    /// W40-1: the handle the title's texture moved to from this one
+    /// ([`succeed`]; 0: none), for [`release`]'s hand-off of the slots that
+    /// still name this one.
+    successor: u64,
 }
 
 struct Entry {
@@ -791,7 +1074,11 @@ fn times_line() -> String {
         .collect();
     all.sort_by(|a, b| b.0.cmp(&a.0));
     let parts: Vec<String> = all.into_iter().map(|(_, s)| s).collect();
-    format!("mips times (10 s; calls/ms/max ms): {}", parts.join(" "))
+    format!(
+        "mips times (10 s; calls/ms/max ms): {} {}",
+        parts.join(" "),
+        pool_times()
+    )
 }
 static VIEWS: AtomicU64 = AtomicU64::new(0);
 static LEVEL_IMAGES: AtomicU64 = AtomicU64::new(0);
@@ -1070,6 +1357,7 @@ pub fn hand_out(range: &Range) -> u64 {
         begun: false,
         cpu_image: None,
         loaded: None,
+        successor: 0,
     };
     with_mips(|m| {
         open_change(
@@ -1364,46 +1652,142 @@ fn succeed_on() -> bool {
 /// `new` never releases a store hold it did not take; `finish` replaces it
 /// as any shown image (the swap branch: `new` has a texture).
 pub fn succeed(old: u64, new: u64) {
-    inherit_if(succeed_on(), old, new);
+    succeed_with(succeed_on(), handoff_on(), old, new);
+}
+
+/// `VICTORY_VK_MIPS_FORGET_HANDOFF` (on; `=0`: a released handle's slots
+/// are nulled even when its successor has a texture, as before; the
+/// successors are still counted).
+fn handoff_on() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_FORGET_HANDOFF", on)
+}
+
+/// W40-1: why [`succeed_with`] lent nothing (totals): `old` or `new` is no
+/// live mip record, `old` shows no image, `new` has a texture or an image,
+/// another key, another texinfo.
+static INHERIT_NO: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const INHERIT_STALE: usize = 0;
+const INHERIT_OLD_UNSHOWN: usize = 1;
+const INHERIT_NEW_HAS_VK: usize = 2;
+const INHERIT_KEY_MISMATCH: usize = 3;
+const INHERIT_TEXINFO_MISMATCH: usize = 4;
+
+/// [`INHERIT_NO`], for the 10 s line.
+fn inherit_refusals() -> String {
+    let n: [u64; 5] = std::array::from_fn(|i| INHERIT_NO[i].load(Relaxed));
+    format!(
+        "stale:{},old_unshown:{},new_has_vk:{},key_mismatch:{},texinfo_mismatch:{}",
+        n[INHERIT_STALE],
+        n[INHERIT_OLD_UNSHOWN],
+        n[INHERIT_NEW_HAS_VK],
+        n[INHERIT_KEY_MISMATCH],
+        n[INHERIT_TEXINFO_MISMATCH]
+    )
+}
+
+/// W40-1 totals of [`release`]'s hand-off: releases of a handle with a
+/// successor; of those, successors live with a texture; hand-offs done;
+/// slots handed on; slots nulled (the successor went meanwhile).
+static FORGET_SUCCESSOR: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn forget_successor_line() -> String {
+    let n: [u64; 5] = std::array::from_fn(|i| FORGET_SUCCESSOR[i].load(Relaxed));
+    format!(
+        "with:{},heir_vk:{},handed:{},slots:{},nulled:{}",
+        n[0], n[1], n[2], n[3], n[4]
+    )
 }
 
 /// [`succeed`] with its switch given; whether `new` took `old`'s image.
+#[cfg(test)]
 fn inherit_if(on: bool, old: u64, new: u64) -> bool {
-    if !on || old == 0 || new == 0 || old == new {
+    succeed_with(on, false, old, new)
+}
+
+/// [`succeed`] with its switches given: with `lend`, `new` takes `old`'s
+/// image if it can (whether it did is returned; why not is counted in
+/// [`INHERIT_NO`]); with `link`, `old` names `new` as its successor (same
+/// key and texinfo only) for [`release`]'s hand-off.
+fn succeed_with(lend: bool, link: bool, old: u64, new: u64) -> bool {
+    if !(lend || link) || old == 0 || new == 0 || old == new {
         return false;
     }
     // Lock order as `finish`'s first image: the records, then the table.
     let took = with_mips(|m| {
-        let (key, texinfo, first, image) = {
+        let (key, texinfo, shown) = {
             let Ok(o) = mip_record_ref(m, old) else {
+                INHERIT_NO[INHERIT_STALE].fetch_add(1, Relaxed);
                 return false;
             };
-            let Some(s) = &o.shown else {
-                return false;
-            };
-            (o.key, o.range.texinfo, s.first, s.image.clone())
+            (
+                o.key,
+                o.range.texinfo,
+                o.shown.as_ref().map(|s| (s.first, s.image.clone())),
+            )
         };
         let Ok(n) = mip_record(m, new) else {
+            INHERIT_NO[INHERIT_STALE].fetch_add(1, Relaxed);
             return false;
         };
-        if n.vk.is_some() || n.shown.is_some() || n.key != key || n.range.texinfo != texinfo {
-            return false;
+        let has_vk = n.vk.is_some() || n.shown.is_some();
+        let (same_key, same_texinfo) = (n.key == key, n.range.texinfo == texinfo);
+        // The old order of the checks: the first that fails is counted.
+        let refused = if shown.is_none() {
+            Some(INHERIT_OLD_UNSHOWN)
+        } else if has_vk {
+            Some(INHERIT_NEW_HAS_VK)
+        } else if !same_key {
+            Some(INHERIT_KEY_MISMATCH)
+        } else if !same_texinfo {
+            Some(INHERIT_TEXINFO_MISMATCH)
+        } else {
+            None
+        };
+        let took = match (lend, refused, shown) {
+            (true, None, Some((first, image))) => {
+                let vk = handle_texture(TexKey::Handle(new), image.clone());
+                super::global().handle_insert(TexKey::Handle(new), &vk);
+                n.vk = Some(vk);
+                n.shown = Some(Shown {
+                    first,
+                    image,
+                    name: None,
+                    whole: false,
+                });
+                true
+            }
+            (true, Some(why), _) => {
+                INHERIT_NO[why].fetch_add(1, Relaxed);
+                false
+            }
+            _ => false,
+        };
+        if link
+            && same_key
+            && same_texinfo
+            && let Ok(o) = mip_record(m, old)
+        {
+            o.successor = new;
         }
-        let vk = handle_texture(TexKey::Handle(new), image.clone());
-        super::global().handle_insert(TexKey::Handle(new), &vk);
-        n.vk = Some(vk);
-        n.shown = Some(Shown {
-            first,
-            image,
-            name: None,
-            whole: false,
-        });
-        true
+        took
     });
     if took {
         INHERITED.fetch_add(1, Relaxed);
     }
     took
+}
+
+/// The successor [`release`] hands `handle`'s slots to: its handle and
+/// texture, if it is a live mip record with one.
+fn heir(m: &Mips, handle: u64) -> Option<(u64, Arc<VkTexture>)> {
+    let next = mip_record_ref(m, handle).ok()?.successor;
+    if next == 0 {
+        return None;
+    }
+    FORGET_SUCCESSOR[0].fetch_add(1, Relaxed);
+    let vk = mip_record_ref(m, next).ok()?.vk.clone()?;
+    FORGET_SUCCESSOR[1].fetch_add(1, Relaxed);
+    Some((next, vk))
 }
 
 /// The handle is the title's no longer: its record goes, its texture leaves
@@ -1427,13 +1811,30 @@ pub fn release(handle: u64) {
             }
         }
         RELEASED.fetch_add(1, Relaxed);
+        let heir = heir(m, handle);
         let r = free(m, handle)?;
         unlist(handle, &r);
-        Some(r)
+        Some((r, heir))
     });
-    if let Some(r) = freed {
-        let_go(handle, r);
+    if let Some((r, heir)) = freed {
+        match heir {
+            Some((next, vk)) if handoff_on() => let_go_to(handle, r, next, &vk),
+            _ => let_go(handle, r),
+        }
     }
+}
+
+/// [`let_go`], but the slots naming `handle` are handed to its successor
+/// `next` (of texture `vk`) instead of nulled ([`crate::vkdesc::forget_key_to`]).
+fn let_go_to(handle: u64, r: Record, next: u64, vk: &Arc<VkTexture>) {
+    let _t = timed(Spot::let_go);
+    let (handed, nulled) =
+        crate::vkdesc::forget_key_to(TexKey::Handle(handle), TexKey::Handle(next), vk);
+    FORGET_SUCCESSOR[2].fetch_add(1, Relaxed);
+    FORGET_SUCCESSOR[3].fetch_add(handed, Relaxed);
+    FORGET_SUCCESSOR[4].fetch_add(nulled, Relaxed);
+    drop(r);
+    super::global().drain_dead();
 }
 
 /// Completes `r`'s changes that are complete, oldest first, each only once
@@ -1878,6 +2279,9 @@ fn run_worker() {
             }
             *flag = false;
         }
+        // W40-1: the pool's evicted blocks freed and its misses' classes
+        // made ahead, here rather than on the title's threads.
+        pool_service();
         // The round: every handle's front complete change, at most 128.
         let jobs: Vec<Job> = with_mips(|m| {
             let mut jobs = Vec::new();
@@ -2908,6 +3312,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             size: l.size,
             row_prefix,
         })),
+        successor: 0,
     };
     // Its texture enters the table and its subresources are pending: under
     // the records' lock as run 2002, or (with [`split`] on) after it: no one
@@ -3191,7 +3596,8 @@ pub(crate) fn line() -> String {
         "mips: live={} handed={} loaded={} released={} changes={} reads={} read_mb={} saved={} saved_mb={} \
          found={} stored={} kept={} kept_mb={} kept_cap_mb={} kept_dropped={} items={} shows={} uploaded={} \
          retries={} views={} objects={} nulls={} inherited={} level_images={} regions={} region_mb={} pool_hits={} \
-         pool_misses={} pooled_mb={} premises={:?} w27b_trim={} w27b_held={} w27b_acute={}",
+         pool_misses={} pool_fit={} pool_evicted={} pool_prefilled={} pooled_mb={} premises={:?} w27b_trim={} \
+         w27b_held={} w27b_acute={} inherit_no={} forget_successor={}",
         LIVE.load(Relaxed),
         HANDED.load(Relaxed),
         HANDED_LOADED.load(Relaxed),
@@ -3220,11 +3626,16 @@ pub(crate) fn line() -> String {
         REGION_BYTES.load(Relaxed) >> 20,
         POOL_HITS.load(Relaxed),
         POOL_MISSES.load(Relaxed),
+        POOL_FIT_HITS.load(Relaxed),
+        POOL_EVICTED.load(Relaxed),
+        POOL_PREFILLED.load(Relaxed),
         pooled_bytes() >> 20,
         p,
         u8::from(w27b_trim_on()),
         W27B_HELD.load(Relaxed),
         W27B_ACUTE.load(Relaxed),
+        inherit_refusals(),
+        forget_successor_line(),
     )
 }
 
@@ -3787,5 +4198,178 @@ mod tests {
         assert_eq!(at(4, 1, true), Ok((1, 1)));
         release(a);
         release(b);
+    }
+
+    /// W40-1 `VICTORY_VK_MIPS_POOL_FIT`: an exact miss takes the smallest
+    /// block of the next classes up to twice the size; never one larger,
+    /// never with the switch off. The block keeps its own class.
+    #[test]
+    fn pool_fit_takes_the_smallest_larger_block_up_to_twice() {
+        let mut p = Pool::default();
+        let c = class_size(1 << 20);
+        let up1 = class_size(c + 1);
+        let up2 = class_size(up1 + 1);
+        let far = class_size(2 * c + 1);
+        assert_eq!(p.give(0x10_0000, up2, u64::MAX, false), Given::Kept);
+        assert_eq!(p.give(0x20_0000, up1, u64::MAX, false), Given::Kept);
+        assert_eq!(p.give(0x30_0000, far, u64::MAX, false), Given::Kept);
+        assert_eq!(p.take(c, false), None, "exact classes only when off");
+        assert_eq!(
+            p.take(c, true),
+            Some((0x20_0000, up1, true)),
+            "the smallest"
+        );
+        assert_eq!(p.take(c, true), Some((0x10_0000, up2, true)));
+        assert_eq!(p.take(c, true), None, "past twice the size: a miss");
+        assert_eq!(p.bytes, far as u64);
+        // An exact block first, unfitted.
+        p.give(0x40_0000, up1, u64::MAX, false);
+        p.give(0x50_0000, c, u64::MAX, false);
+        assert_eq!(p.take(c, true), Some((0x50_0000, c, false)));
+        assert_eq!(p.bytes, (far + up1) as u64);
+    }
+
+    /// W40-1 `VICTORY_VK_MIPS_POOL_EVICT`: a full pool keeps the block given
+    /// and lets the oldest blocks of its fullest class go to the evicted
+    /// list (the worker's to free); with the switch off it refuses, as
+    /// before.
+    #[test]
+    fn pool_evict_keeps_the_new_block_and_queues_the_oldest() {
+        let small = 64 << 10;
+        let big = 1 << 20;
+        let limit = (2 * big + 2 * small) as u64;
+        let mut p = Pool::default();
+        for at in [0x1, 0x2] {
+            assert_eq!(p.give(at << 32, big, limit, true), Given::Kept);
+        }
+        for at in [0x3, 0x4] {
+            assert_eq!(p.give(at << 32, small, limit, true), Given::Kept);
+        }
+        assert_eq!(p.bytes, limit);
+        let mut off = Pool {
+            free: p.free.clone(),
+            bytes: p.bytes,
+            ..Pool::default()
+        };
+        assert_eq!(off.give(0x9 << 32, small, limit, false), Given::Full);
+        assert!(off.evicted.is_empty());
+        // One small block more: the big class holds the most, its oldest goes.
+        assert_eq!(p.give(0x5 << 32, small, limit, true), Given::Kept);
+        assert_eq!(p.evicted, vec![(0x1 << 32, big)]);
+        assert_eq!(p.bytes, (big + 3 * small) as u64);
+        assert!(
+            p.free[&small].contains(&(0x5 << 32)),
+            "the new block is kept"
+        );
+        assert_eq!(p.take(big, false), Some((0x2 << 32, big, false)));
+        // A block over the whole cap is refused.
+        assert_eq!(p.give(0x6 << 32, 4 * big, limit, true), Given::Full);
+        let freed = p.take_evicted();
+        assert_eq!(freed, vec![(0x1 << 32, big)]);
+        assert!(p.evicted.is_empty() && p.evicted_bytes == 0);
+        // Past the evicted list's cap a give is refused again.
+        p.evicted_bytes = EVICTED_MAX;
+        p.bytes = limit;
+        assert_eq!(p.give(0x7 << 32, small, limit, true), Given::Full);
+    }
+
+    /// W40-1 `VICTORY_VK_MIPS_POOL_PREFILL`: the classes that missed are
+    /// made ahead, as often as they missed (at most four, less those held),
+    /// room made by evicting other classes, never the class itself.
+    #[test]
+    fn pool_prefill_plans_the_missed_classes_within_budget() {
+        let small = 64 << 10;
+        let mid = class_size(300 << 10);
+        let big = 1 << 20;
+        let mut p = Pool::default();
+        for _ in 0..6 {
+            p.note_miss(mid);
+        }
+        p.note_miss(small);
+        p.give(0x1 << 32, small, u64::MAX, false);
+        let plan = p.prefill_plan(u64::MAX);
+        assert_eq!(
+            plan,
+            vec![mid, mid, mid, mid],
+            "four of mid, none of small (held)"
+        );
+        assert!(p.missed.is_empty(), "the list empties");
+        assert!(p.prefill_plan(u64::MAX).is_empty());
+        // A full pool: room from the other classes' oldest blocks.
+        let limit = (2 * big) as u64;
+        let mut q = Pool::default();
+        q.give(0x2 << 32, big, limit, false);
+        q.give(0x3 << 32, big, limit, false);
+        q.note_miss(mid);
+        q.note_miss(mid);
+        let plan = q.prefill_plan(limit);
+        assert_eq!(plan, vec![mid, mid]);
+        assert_eq!(q.evicted, vec![(0x2 << 32, big)]);
+        assert!(q.bytes + 2 * mid as u64 <= limit);
+        // No room but the missed class's own: nothing.
+        let mut r = Pool::default();
+        r.give(0x4 << 32, mid, mid as u64, false);
+        r.note_miss(mid);
+        r.note_miss(mid);
+        assert!(r.prefill_plan(mid as u64).is_empty());
+        assert!(r.evicted.is_empty());
+        // At most MISSED_MAX classes are remembered.
+        let mut s = Pool::default();
+        for i in 0..(MISSED_MAX + 4) {
+            s.note_miss((i + 1) << 16);
+        }
+        assert_eq!(s.missed.len(), MISSED_MAX);
+    }
+
+    /// W40-1: each refusal of a lend is counted by its reason, and the
+    /// successor link is made for the same description only; a release
+    /// finds a live successor with a texture as its heir.
+    #[test]
+    fn succeed_counts_refusals_and_links_the_successor() {
+        let ti = 0x5ecc_0006;
+        let count = |i: usize| INHERIT_NO[i].load(Relaxed);
+        let a = hand_out(&mip_range(ti, 2, 0));
+        let empty = hand_out(&mip_range(ti, 2, 0));
+        let b = hand_out(&mip_range(ti, 1, 0));
+        let other_desc = hand_out(&mip_range(ti, 1, 64));
+        let other_tex = hand_out(&mip_range(ti + 1, 1, 0));
+        let before = count(INHERIT_OLD_UNSHOWN);
+        assert!(!succeed_with(true, true, empty, b));
+        assert!(count(INHERIT_OLD_UNSHOWN) > before);
+        finish(a, Some((fake_image(2), true)), done(2), None);
+        let before = count(INHERIT_KEY_MISMATCH);
+        assert!(!succeed_with(true, true, a, other_desc));
+        assert!(count(INHERIT_KEY_MISMATCH) > before);
+        let before = count(INHERIT_TEXINFO_MISMATCH);
+        assert!(!succeed_with(true, true, a, other_tex));
+        assert!(count(INHERIT_TEXINFO_MISMATCH) > before);
+        let successor = |h: u64| with_mips_ref(|m| record_ref(m, h).map(|r| r.successor).ok());
+        assert_eq!(successor(a), Some(0), "no link to another description");
+        // The empty handle's link was made (same description), with no heir:
+        // B has no texture.
+        assert_eq!(successor(empty), Some(b));
+        assert!(with_mips_ref(|m| heir(m, empty)).is_none());
+        assert!(succeed_with(true, true, a, b));
+        assert_eq!(successor(a), Some(b));
+        let heir_of_a = with_mips_ref(|m| heir(m, a)).expect("B has a texture");
+        assert_eq!(heir_of_a.0, b);
+        assert_eq!(heir_of_a.1.texture().image, shown_image(b).unwrap());
+        // B shows an image now: a second lend is refused as such.
+        let c = hand_out(&mip_range(ti, 1, 0));
+        finish(c, Some((fake_image(1), true)), done(1), None);
+        let before = count(INHERIT_NEW_HAS_VK);
+        assert!(!succeed_with(true, false, a, c));
+        assert!(count(INHERIT_NEW_HAS_VK) > before);
+        assert_eq!(successor(a), Some(b), "no link without the switch");
+        // A released successor is no heir; a stale old handle is counted.
+        release(b);
+        assert!(with_mips_ref(|m| heir(m, a)).is_none());
+        release(a);
+        let before = count(INHERIT_STALE);
+        assert!(!succeed_with(true, true, a, c));
+        assert!(count(INHERIT_STALE) > before);
+        for h in [empty, other_desc, other_tex, c] {
+            release(h);
+        }
     }
 }

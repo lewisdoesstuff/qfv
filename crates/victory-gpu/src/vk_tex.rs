@@ -7883,6 +7883,12 @@ fn entry_steps(light: bool, mutate: bool, bake: bool) {
                 unheld_drops = UNHELD_DROPS.swap(0, Relaxed),
                 // Texture slots that showed an image written a null.
                 live_to_null = crate::vkdesc::take_live_to_null(),
+                // W40-1: of the title's writes, by what the slot named.
+                live_to_null_split = %{
+                    let s = crate::vkdesc::take_live_to_null_split();
+                    format_args!("same_tex={} reuse_or_first={} non_mip={}", s[0], s[1], s[2])
+                        .to_string()
+                },
                 source_tick_ms = %format_args!("{s:.1}"),
                 reap_done_ms = %format_args!("{k:.1}"),
                 other_ms = %format_args!("{o:.1}"),
