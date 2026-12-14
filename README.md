@@ -32,14 +32,13 @@ platform holder, developer, or publisher. See
 
 ## Status
 
-QFV is a work in progress on Windows. Some code paths are marked `shortcut:`
-where they approximate console behavior.
+QFV is a work in progress on Windows.
 
 | Area | State |
 |------|-------|
 | Graphics backend | **Vulkan only.** The Direct3D 12 host backend has been removed. Vulkan handles memory, descriptors, textures, submission, presentation, and ray tracing natively. |
 | Shaders | Console GFX10 shaders translate directly to SPIR-V and cache on disk. The launcher and `victory warm --vk` precompile pipelines ahead of time to avoid runtime stutter. |
-| Ray tracing | Hardware ray tracing (`VICTORY_VK_HW_RT=1`, enabled by default on supported GPUs) handles indirect lighting and shadows. See [docs/ray-tracing.md](docs/ray-tracing.md). |
+| Ray tracing | Hardware ray tracing (`VICTORY_VK_HW_RT=1`, enabled by default on supported GPUs) handles indirect lighting and shadows. |
 | Upscaling | Built-in TAAU works on all GPUs; optional NVIDIA DLSS Super Resolution (including DLAA) is available on RTX GPUs via NVIDIA's Streamline SDK. See [docs/dlss.md](docs/dlss.md). |
 | Loader, runtime services, saves, input, audio | Working: executable loading, saves, audio, XInput, PlayStation/HID controllers, and keyboard + mouse. |
 | Series S mode | Selectable in the launcher or with `--console series-s`. |
@@ -204,13 +203,7 @@ set.
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md): how the crates fit together,
-  import resolution, memory, shaders, and caches.
-- [docs/vulkan-backend.md](docs/vulkan-backend.md): the Vulkan backend and its
-  memory engine.
 - [docs/dlss.md](docs/dlss.md): NVIDIA DLSS Super Resolution setup and switches.
-- [docs/ray-tracing.md](docs/ray-tracing.md): ray tracing architecture and how
-  this tree handles it.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be stored
   in the repository, and how that is enforced.
 
