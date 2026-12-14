@@ -142,6 +142,20 @@ enum Command {
         #[arg(long)]
         vk: bool,
     },
+    /// Pre-translate every shader into the Vulkan shader cache (alias for
+    /// `translate --warm all --vk`, using `shaders.rpf` inside a folder).
+    Shaders {
+        paths: Vec<PathBuf>,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Pipeline list whose shaders go first (may be repeated).
+        #[arg(long, value_name = "FILE")]
+        priority_list: Vec<PathBuf>,
+        /// Stop once this file appears (translated shaders stay cached).
+        #[arg(long, value_name = "FILE")]
+        stop_file: Option<PathBuf>,
+    },
     /// DXIL quality of a sample: size, module shape and (with
     /// --time-pipelines) the host driver's pipeline compile time per program.
     Dxilq {
@@ -433,6 +447,25 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs, only)
         }
+        Command::Shaders {
+            paths,
+            jobs,
+            priority_list,
+            stop_file,
+        } => {
+            vk_env::export_defaults(false);
+            let paths = resolve_shader_paths(default_paths(paths)?);
+            let jobs = jobs.or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()));
+            translate::warm(translate::WarmOptions {
+                paths,
+                file: PathBuf::from("all"),
+                jobs,
+                prioritize: true,
+                priority_lists: priority_list,
+                stop_file,
+                vk: true,
+            })
+        }
         Command::Dxilq {
             paths,
             hashes,
@@ -593,4 +626,59 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see victory.example.toml)"
     );
     Ok(all)
+}
+
+/// For `victory shaders <dir>`: when a path is a directory holding
+/// `shaders.rpf`, point straight at it instead of scanning every multi-GB
+/// archive under `<dir>`.
+fn resolve_shader_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .map(|p| {
+            let rpf = p.join("shaders.rpf");
+            if p.is_dir() && rpf.is_file() { rpf } else { p }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn shaders_subcommand_parses_and_appears_in_help() {
+        let cli = Cli::try_parse_from(["victory", "shaders", r"D:\Games\Title"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Shaders { ref paths, jobs: None, .. }
+                if paths == &[PathBuf::from(r"D:\Games\Title")]
+        ));
+        let help = Cli::command().render_help().to_string();
+        assert!(
+            help.lines().any(|l| l.starts_with("  shaders ")),
+            "expected top-level `  shaders ` in --help:\n{help}"
+        );
+    }
+
+    #[test]
+    fn resolve_shader_paths_prefers_shaders_rpf_in_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "victory-shaders-resolve-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let with_rpf = root.join("with");
+        let without_rpf = root.join("without");
+        std::fs::create_dir_all(&with_rpf).unwrap();
+        std::fs::create_dir_all(&without_rpf).unwrap();
+        let rpf = with_rpf.join("shaders.rpf");
+        std::fs::write(&rpf, b"").unwrap();
+        let explicit = root.join("custom.sgd5");
+        std::fs::write(&explicit, b"").unwrap();
+
+        let got = resolve_shader_paths(vec![with_rpf, without_rpf.clone(), explicit.clone()]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got, vec![rpf, without_rpf, explicit]);
+    }
 }

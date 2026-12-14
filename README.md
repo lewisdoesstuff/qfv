@@ -146,6 +146,7 @@ victory census [paths...] [--missing] [--strict]
 victory lib-exports <import.lib> [--list]
 victory shader-info [paths...] [--verbose] [--disasm]
 victory translate [paths...] [--validate] [--pipelines] [--list] [--jobs N]
+victory shaders [paths...] [--jobs N]   # pre-translate shaders into the Vulkan cache
 victory dxilq [...]                     # DXIL quality of a sample
 victory run <exe> [--execute] [--unimplemented trap|zero] [--strict]
             [--console series-x|series-s] [-- <arguments>]
