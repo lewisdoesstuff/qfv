@@ -509,6 +509,16 @@ fn ensure_vk_sync_thread() {
             let _ = std::thread::Builder::new()
                 .name(format!("vk-heap-sync-{wid}"))
                 .spawn(move || {
+                    let min_poll = std::time::Duration::from_micros({
+                        static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                        *US.get_or_init(|| {
+                            std::env::var("VICTORY_VK_SYNC_BG_MIN_US")
+                                .ok()
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(500)
+                        })
+                    });
+                    let mut last_take: Option<std::time::Instant> = None;
                     loop {
                         let batch = {
                             let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -525,40 +535,52 @@ fn ensure_vk_sync_thread() {
                                 if crate::vkdesc::selected()
                                     && crate::vram_home::vk_ring_bounds().is_some()
                                 {
-                                    st.taking = true;
-                                    drop(st);
-                                    let pages = take_ring_write_watch_pages();
-                                    let mut st =
-                                        BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    st.taking = false;
-                                    if !pages.is_empty() {
-                                        let b = std::sync::Arc::new(BgBatch {
-                                            pages,
-                                            cursor: std::sync::atomic::AtomicUsize::new(0),
-                                            active: std::sync::atomic::AtomicUsize::new(0),
-                                            call: crate::vkdesc::ab_call(),
-                                        });
-                                        st.batch = Some(b.clone());
-                                        BG_SYNC.wake_bg.notify_all();
-                                        BG_SYNC.done_cv.notify_all();
-                                        Some(b)
-                                    } else {
-                                        BG_SYNC.done_cv.notify_all();
-                                        let poll_us: u64 = {
-                                            static US: std::sync::OnceLock<u64> =
-                                                std::sync::OnceLock::new();
-                                            *US.get_or_init(|| {
-                                                std::env::var("VICTORY_VK_SYNC_BG_POLL_US")
-                                                    .ok()
-                                                    .and_then(|v| v.trim().parse().ok())
-                                                    .unwrap_or(1500)
-                                            })
-                                        };
-                                        let _ = BG_SYNC.wake_bg.wait_timeout(
-                                            st,
-                                            std::time::Duration::from_micros(poll_us),
-                                        );
+                                    // Avoid spinning `GetWriteWatch` at 0 us
+                                    // intervals while dirty pages arrive, which
+                                    // hammers the Windows kernel working-set
+                                    // lock alongside title SEH faults.
+                                    if let Some(prev) = last_take
+                                        && let Some(rem) = min_poll.checked_sub(prev.elapsed())
+                                    {
+                                        let _ = BG_SYNC.wake_bg.wait_timeout(st, rem);
                                         None
+                                    } else {
+                                        st.taking = true;
+                                        drop(st);
+                                        last_take = Some(std::time::Instant::now());
+                                        let pages = take_ring_write_watch_pages();
+                                        let mut st =
+                                            BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.taking = false;
+                                        if !pages.is_empty() {
+                                            let b = std::sync::Arc::new(BgBatch {
+                                                pages,
+                                                cursor: std::sync::atomic::AtomicUsize::new(0),
+                                                active: std::sync::atomic::AtomicUsize::new(0),
+                                                call: crate::vkdesc::ab_call(),
+                                            });
+                                            st.batch = Some(b.clone());
+                                            BG_SYNC.wake_bg.notify_all();
+                                            BG_SYNC.done_cv.notify_all();
+                                            Some(b)
+                                        } else {
+                                            BG_SYNC.done_cv.notify_all();
+                                            let poll_us: u64 = {
+                                                static US: std::sync::OnceLock<u64> =
+                                                    std::sync::OnceLock::new();
+                                                *US.get_or_init(|| {
+                                                    std::env::var("VICTORY_VK_SYNC_BG_POLL_US")
+                                                        .ok()
+                                                        .and_then(|v| v.trim().parse().ok())
+                                                        .unwrap_or(1500)
+                                                })
+                                            };
+                                            let _ = BG_SYNC.wake_bg.wait_timeout(
+                                                st,
+                                                std::time::Duration::from_micros(poll_us),
+                                            );
+                                            None
+                                        }
                                     }
                                 } else {
                                     drop(st);

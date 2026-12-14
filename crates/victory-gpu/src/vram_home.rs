@@ -576,7 +576,7 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
         && hub.desc_drained_end < end
         && hub
             .desc_drained_at
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_micros(250))
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(4))
     {
         let start = hub.desc_drained_end;
         hub.desc_drained_end = 0;

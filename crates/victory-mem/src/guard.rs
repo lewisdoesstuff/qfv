@@ -468,7 +468,11 @@ impl HotRule {
             HotRule {
                 keep,
                 recheck: keep_open_recheck(),
-                cool: 1,
+                // Cool unchanged hot units at `unchanged_cool_step()` (default
+                // 4 in production -> 8 unchanged frames before probe re-arm,
+                // 1 in tests) so stale streaming pages stop getting hashed on
+                // every release while active pages still reset age every frame.
+                cool: unchanged_cool_step(),
                 max: keep_open_max(),
             }
         } else {

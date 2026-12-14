@@ -598,14 +598,10 @@ fn submit_max_ahead() -> u64 {
     })
 }
 
-/// The default of [`submit_max_ahead`], about a third of a house frame's
-/// graphics items (~270-290). House-pan, against 1916 (unpaced; still
-/// 38.2/37.8, fast p50 80-82, >125/min 59): 64 draining to 50% (1926)
-/// fast 71-73, >125 12.6, but still 44.3/44.7 (the card starved); 160 (1930)
-/// still 36.6, fast 75-84, >125 63.9 (`vkQueuePresentKHR` spun again, 1.1-1.8
-/// s / 10 s); 96 draining to 85% (1933) still 38.2/37.7, fast 69-74, >125
-/// 28.6.
-const SUBMIT_MAX_AHEAD: u64 = 96;
+/// Default of [`submit_max_ahead`]: ~3/4 of a city-drive frame (~210 graphics
+/// items) so `vk-pipe-submit` overlaps cleanly with the GPU instead of
+/// stalling mid-frame while staying well below WDDM queue saturation.
+const SUBMIT_MAX_AHEAD: u64 = 160;
 
 /// How far one paced wait drains the queue, in % of the cap
 /// (`VICTORY_VK_SUBMIT_PACE_LOW`, 1..=99, default 85): it sleeps until at

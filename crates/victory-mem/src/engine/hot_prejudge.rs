@@ -413,8 +413,14 @@ impl Engine {
         if kept.is_empty() {
             return Vec::new();
         }
-        let (runs, groups, group_pages) = Self::kept_groups(kept);
         let want_tex = !self.textures.is_empty();
+        // `note_written` is statistics-only (no reader outside tests): skip
+        // the page-table and range locks completely in production when no
+        // textures are watched, and skip the range lock even when they are.
+        if !want_tex && !cfg!(test) {
+            return Vec::new();
+        }
+        let (runs, groups, group_pages) = Self::kept_groups(kept);
         let need: Vec<bool> = vec![true; groups.len()];
         let (mut backed, mut aliases, mut ends) = (Vec::new(), Vec::new(), Vec::new());
         self.pages.backed_and_aliases_flat(
@@ -424,38 +430,54 @@ impl Engine {
             &mut aliases,
             &mut ends,
         );
+        let _ = &backed;
         let mut tex: Vec<Range> = Vec::new();
         let mut spans: Vec<Range> = Vec::new();
-        let mut written: Vec<(crate::ArenaId, u64)> = Vec::new();
         let mut skipped = 0u64;
-        self.with_ranges(|t| {
-            let mut home: Option<(Range, crate::ArenaId)> = None;
-            let mut arena_of = |va: u64| -> Option<crate::ArenaId> {
-                if let Some((r, a)) = home
-                    && r.contains(va)
-                {
-                    return Some(a);
+        #[cfg(test)]
+        {
+            let mut written: Vec<(crate::ArenaId, u64)> = Vec::new();
+            self.with_ranges(|t| {
+                let mut home: Option<(Range, crate::ArenaId)> = None;
+                let mut arena_of = |va: u64| -> Option<crate::ArenaId> {
+                    if let Some((r, a)) = home
+                        && r.contains(va)
+                    {
+                        return Some(a);
+                    }
+                    let (r, h) = t.lookup(va)?;
+                    home = Some((r, h.arena));
+                    Some(h.arena)
+                };
+                let mut start = 0usize;
+                for (k, &(lo, hi)) in groups.iter().enumerate() {
+                    let group = &runs[lo..hi];
+                    let end = ends[k] as usize;
+                    let list = &aliases[start..end];
+                    start = end;
+                    if backed[k] {
+                        let n: u64 = group.iter().map(|r| u64::from(r.len)).sum();
+                        if let Some(a) = list.iter().find_map(|&va| arena_of(va)) {
+                            match written.iter_mut().find(|(id, _)| *id == a) {
+                                Some((_, b)) => *b += n,
+                                None => written.push((a, n)),
+                            }
+                        }
+                    }
                 }
-                let (r, h) = t.lookup(va)?;
-                home = Some((r, h.arena));
-                Some(h.arena)
-            };
+                for (arena, n) in written {
+                    t.note_written(arena, n);
+                }
+            });
+        }
+        if want_tex {
             let mut start = 0usize;
             for (k, &(lo, hi)) in groups.iter().enumerate() {
                 let group = &runs[lo..hi];
                 let end = ends[k] as usize;
                 let list = &aliases[start..end];
                 start = end;
-                if backed[k] {
-                    let n: u64 = group.iter().map(|r| u64::from(r.len)).sum();
-                    if let Some(a) = list.iter().find_map(|&va| arena_of(va)) {
-                        match written.iter_mut().find(|(id, _)| *id == a) {
-                            Some((_, b)) => *b += n,
-                            None => written.push((a, n)),
-                        }
-                    }
-                }
-                if !want_tex || list.is_empty() {
+                if list.is_empty() {
                     continue;
                 }
                 if !list.iter().any(|&va| self.textures.any_at(va)) {
@@ -481,10 +503,7 @@ impl Engine {
                     }));
                 }
             }
-            for (arena, n) in written {
-                t.note_written(arena, n);
-            }
-        });
+        }
         C[TEX_SKIPPED].fetch_add(skipped, Relaxed);
         if tex.is_empty() {
             return Vec::new();
