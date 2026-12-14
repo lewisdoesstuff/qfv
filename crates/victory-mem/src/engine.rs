@@ -109,7 +109,10 @@ mod tex_bypass;
 
 pub use census::BackedCensus;
 pub use gpu_read::ClassCCounters;
-pub use hot_prejudge::{hot_prejudge_on, set_hot_prejudge, take_hot_prejudge_report};
+pub use hot_prejudge::{
+    PAR_MIN, ParRun, hot_prejudge_lean_on, hot_prejudge_on, hot_prejudge_par_on, set_hot_prejudge,
+    set_hot_prejudge_lean, set_hot_prejudge_par, take_hot_prejudge_report,
+};
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
@@ -1447,23 +1450,40 @@ impl Engine {
     /// are judged here and kept out of the pushes (`SubmissionPlan::hot_kept`).
     /// The caller then calls [`take_unkept`](Self::take_unkept) right after
     /// the arm, before any push run is read.
+    ///
+    /// W42-1: `par`, a runner the pre-judge may hash the hot runs on
+    /// ([`ParRun`]; no engine lock is held while it runs).
     pub fn begin_submission_opts(
         &self,
         frame: u32,
         named: &[Range],
         skip_hot: bool,
+        par: Option<ParRun<'_>>,
     ) -> SubmissionPlan {
-        self.begin_submission_ex(frame, named, skip_hot, hot_prejudge_on())
+        self.begin_submission_par(frame, named, skip_hot, hot_prejudge_on(), par)
     }
 
     /// [`begin_submission_opts`](Self::begin_submission_opts) with the
-    /// pre-judge given.
+    /// pre-judge given (and no runner).
     pub fn begin_submission_ex(
         &self,
         frame: u32,
         named: &[Range],
         skip_hot: bool,
         prejudge: bool,
+    ) -> SubmissionPlan {
+        self.begin_submission_par(frame, named, skip_hot, prejudge, None)
+    }
+
+    /// [`begin_submission_ex`](Self::begin_submission_ex) with the
+    /// pre-judge's runner given.
+    pub fn begin_submission_par(
+        &self,
+        frame: u32,
+        named: &[Range],
+        skip_hot: bool,
+        prejudge: bool,
+        par: Option<ParRun<'_>>,
     ) -> SubmissionPlan {
         // Hot units judged per frame (guard.rs `Inner::frame`);
         // `VICTORY_VK_HOT_PER_FRAME=0` keeps the per-submission history.
@@ -1540,7 +1560,7 @@ impl Engine {
         };
         // W40-3: the unchanged open hot runs stay out of the log.
         let (hot, mut hot_kept, kept_textures) = if prejudge && !hot.is_empty() {
-            self.prejudge_hot(hot)
+            self.prejudge_hot(hot, par)
         } else {
             (hot, Vec::new(), Vec::new())
         };
@@ -3991,7 +4011,7 @@ mod tests {
         e.arm(&plan);
         assert_eq!(ops.0.lock().unwrap().len(), n, "resting: not armed");
         // A submission that skips the hot runs pushes nothing, and keeps it.
-        let plan = e.begin_submission_opts(2, &[], true);
+        let plan = e.begin_submission_opts(2, &[], true, None);
         assert!(plan.push.runs.is_empty());
         e.arm(&plan);
         assert_eq!(ops.0.lock().unwrap().len(), n);

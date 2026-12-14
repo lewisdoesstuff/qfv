@@ -1607,7 +1607,13 @@ impl MemRelease {
         engine.name_weak_lists(lists.iter().map(|l| l.named_weak.as_slice()));
         let mut plan = {
             let _t = Meter(&BEGIN_NS, std::time::Instant::now());
-            engine.begin_submission_opts(frame, &named, skip_hot)
+            // W42-1 (`VICTORY_VK_HOT_PREJUDGE_PAR`): the hot pre-judge hashes
+            // on the release's own pool, as the release's hash does below.
+            let threads = push_threads();
+            let par = |items: usize, f: &(dyn Fn(usize, usize) + Sync)| {
+                par_run(w28, threads.min(items).max(1), items, f)
+            };
+            engine.begin_submission_opts(frame, &named, skip_hot, Some(&par))
         };
         // The budget's reclaim, before the binds are taken so its zero binds
         // go out in this release and its backings are freed at its epoch.

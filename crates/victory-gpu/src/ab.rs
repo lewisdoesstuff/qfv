@@ -123,6 +123,15 @@ fn sync_switches() {
     if let Some(b) = *HOT_PREJUDGE.get_or_init(|| bit("VICTORY_VK_HOT_PREJUDGE")) {
         victory_mem::engine::set_hot_prejudge(on(b));
     }
+    // Wave 42-1: its parallel hash and lean kept effects (read per release).
+    static HOT_PREJUDGE_PAR: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *HOT_PREJUDGE_PAR.get_or_init(|| bit("VICTORY_VK_HOT_PREJUDGE_PAR")) {
+        victory_mem::engine::set_hot_prejudge_par(on(b));
+    }
+    static HOT_PREJUDGE_LEAN: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *HOT_PREJUDGE_LEAN.get_or_init(|| bit("VICTORY_VK_HOT_PREJUDGE_LEAN")) {
+        victory_mem::engine::set_hot_prejudge_lean(on(b));
+    }
     // Wave 22A: victory-vk's arena resets (read per reset).
     #[cfg(feature = "vk")]
     {
