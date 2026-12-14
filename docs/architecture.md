@@ -1,7 +1,7 @@
 # Architecture
 
 ```
- user's files (outside repo)            VIctory
+ user's files (outside repo)            QFV (quite-fast-victory)
  ───────────────────────────            ─────────────────────────────────────────
  game assets ─────────────────────────► victory-pipeline + victory-game
                                         (victory-formats, victory-shader)

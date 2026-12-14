@@ -313,13 +313,13 @@ try {
     $url = "https://github.com/NVIDIA-RTX/Streamline/releases/download/$Tag/streamline-sdk-$Tag.zip"
     $missing = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
     if ($missing) {
-        Say 'Contacting NVIDIA on GitHub...'
+        Say 'Connecting to GitHub...'
         $names = ($dlls | ForEach-Object { [regex]::Escape($_) }) -join '|'
         $want = "(^|/)bin/x64/($names|[^/]*license[^/]*\.txt)$|^([^/]+/)?license\.txt$"
         try { Get-FromZip $url $want $sl }
-        catch { Say "Partial download did not work ($($_.Exception.Message))." }
+        catch { Say "Range request failed; falling back to full archive..." }
         if (@($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })) {
-            Say 'Downloading the whole SDK archive instead (263 MB)...'
+            Say 'Downloading full SDK archive (263 MB)...'
             $zip = Join-Path $To "streamline-sdk-$Tag.zip"
             New-Item -ItemType Directory -Force $To | Out-Null
             Invoke-WebRequest -Uri $url -OutFile "$zip.part" -UseBasicParsing
@@ -343,7 +343,7 @@ try {
     }
     Assert-NvidiaSigned
     $still = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
-    if ($still) { throw "Not there after all: $($still -join ', ')" }
+    if ($still) { throw "Missing expected DLLs: $($still -join ', ')" }
     Write-Output 'OK'
 } catch {
     Write-Output "ERROR $($_.Exception.Message)"
@@ -454,10 +454,7 @@ pub fn start_download(
         let status = child.wait();
         let phase = match (ok, status) {
             (true, Ok(s)) if s.success() => Phase::Done,
-            (_, Ok(s)) => Phase::Failed(
-                error
-                    .unwrap_or_else(|| format!("the download script ended ({s}); are you online?")),
-            ),
+            (_, Ok(s)) => Phase::Failed(error.unwrap_or_else(|| format!("download failed ({s})"))),
             (_, Err(e)) => Phase::Failed(error.unwrap_or_else(|| e.to_string())),
         };
         if let Ok(mut d) = state.lock() {

@@ -23,11 +23,9 @@ impl Status {
     /// One line for the window.
     pub fn line(&self) -> String {
         match self {
-            Status::Fresh => {
-                "Shader cache: up to date for this victory.exe, these settings and this card".into()
-            }
-            Status::Stale(r) if r.is_empty() => "Shader cache: needs preparing".into(),
-            Status::Stale(r) => format!("Shader cache: needs preparing: {}", r.join("; ")),
+            Status::Fresh => "Shader cache: up to date".into(),
+            Status::Stale(r) if r.is_empty() => "Shader cache: needs warming".into(),
+            Status::Stale(r) => format!("Shader cache: needs warming ({})", r.join("; ")),
             Status::Unknown(why) => format!("Shader cache: not checked ({why})"),
         }
     }
@@ -52,8 +50,8 @@ pub fn parse(code: Option<i32>, stdout: &str) -> Status {
     match (code, first) {
         (Some(0), Some("fresh")) => Status::Fresh,
         (Some(2), Some("stale")) => Status::Stale(reasons),
-        (Some(c), _) => Status::Unknown(format!("victory.exe answered {c}")),
-        (None, _) => Status::Unknown("victory.exe ended without an answer".into()),
+        (Some(c), _) => Status::Unknown(format!("victory.exe exited with code {c}")),
+        (None, _) => Status::Unknown("victory.exe exited unexpectedly".into()),
     }
 }
 

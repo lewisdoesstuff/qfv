@@ -193,7 +193,8 @@ fn parse_translate(rest: &str) -> Option<Event> {
     }
     // `5173 of the 26503 shaders in shaders.rpf are the core (...)`
     let (n, rest) = rest.split_once(" of the ")?;
-    rest.contains(" are the core").then(|| num(n).map(Event::TranslateCore))?
+    rest.contains(" are the core")
+        .then(|| num(n).map(Event::TranslateCore))?
 }
 
 /// A warm's state as its lines arrive.
@@ -306,7 +307,7 @@ impl Warm {
             return format!("Done: {s}");
         }
         if self.reading_archive {
-            return "Reading shaders from your shaders.rpf...".into();
+            return "Reading shaders.rpf...".into();
         }
         if let Some(m) = self.made {
             let left = self
@@ -314,16 +315,18 @@ impl Warm {
                 .map(|t| t.elapsed_s)
                 .filter(|&e| e > 0.0 && m.made > 0)
                 .map(|e| m.total.saturating_sub(m.made) as f64 * e / m.made as f64);
-            let left = left.map(|s| format!(", about {} left", eta(s))).unwrap_or_default();
+            let left = left
+                .map(|s| format!(", ~{} left", eta(s)))
+                .unwrap_or_default();
             if self.core_ready() {
                 return format!(
-                    "{} / {} — Core shaders ready, you can Launch Now or let the rest finish{left}",
+                    "{} / {} — Core ready (you can launch now){left}",
                     group(m.made),
                     group(m.total)
                 );
             }
             return format!(
-                "Compiling the core shaders first: {} / {} (then the rest: {} / {}{left})",
+                "Core: {} / {}  ·  Total: {} / {}{left}",
                 group(m.core_made),
                 group(m.core),
                 group(m.made),
@@ -338,12 +341,11 @@ impl Warm {
                     "Step 1/2: translating & queueing"
                 };
                 format!(
-                    "{step}  {} / {}  ({:.1}/s, about {} left, {} in the compile pool)",
+                    "{step}  {} / {}  ({:.1}/s, ~{} left)",
                     t.done,
                     t.total,
                     t.rate,
                     eta(t.eta_s),
-                    t.busy
                 )
             }
             None => match self.listed {
@@ -407,12 +409,12 @@ impl Translate {
         match self.last {
             Some(t) => {
                 let ready = if self.core_ready {
-                    " — Most-used shaders ready, you can Play Now or let the rest finish"
+                    " — Core ready (Play Now available)"
                 } else {
                     ""
                 };
                 format!(
-                    "Translated {} / {} ({} new, {} already there, {}/s, about {} left){ready}",
+                    "Translated {} / {} ({} new, {} cached, {}/s, ~{} left){ready}",
                     group(t.done),
                     group(t.total),
                     group(t.new),
@@ -622,7 +624,9 @@ mod tests {
         );
         // The announcement before the warm starts is no event.
         assert_eq!(
-            parse("vk core      the first 2793 of 5585 pipelines are the core: when they are made, the game can start"),
+            parse(
+                "vk core      the first 2793 of 5585 pipelines are the core: when they are made, the game can start"
+            ),
             None
         );
         assert_eq!(parse("vk made      x/5585 made, core 1/2"), None);
@@ -639,7 +643,7 @@ mod tests {
         assert!(!w.core_ready());
         assert!((w.fraction() - 1000.0 / 5585.0).abs() < 1e-6);
         assert!((w.core_mark().unwrap() - 2793.0 / 5585.0).abs() < 1e-6);
-        assert!(w.status().starts_with("Compiling the core shaders first: 1,000 / 2,793"));
+        assert!(w.status().starts_with("Core: 1,000 / 2,793"));
         // One short of the core: not yet.
         w.feed("vk made      2792/5585 made, core 2792/2793");
         assert!(!w.core_ready());
@@ -647,7 +651,8 @@ mod tests {
         w.feed("vk made      2840/5585 made, core 2793/2793");
         assert!(w.core_ready());
         assert!(
-            w.status().starts_with("2,840 / 5,585 — Core shaders ready, you can Launch Now or let the rest finish"),
+            w.status()
+                .starts_with("2,840 / 5,585 — Core ready (you can launch now)"),
             "{}",
             w.status()
         );
@@ -687,17 +692,24 @@ mod tests {
             Some(Event::TranslateFound(26503))
         );
         assert_eq!(
-            parse("translate    9000 of the 26503 shaders in shaders.rpf are the core (on your lists, compute, or the systems every area draws)"),
+            parse(
+                "translate    9000 of the 26503 shaders in shaders.rpf are the core (on your lists, compute, or the systems every area draws)"
+            ),
             Some(Event::TranslateCore(9000))
         );
         assert_eq!(
             parse("translate    core ready: the first 9000 shaders are translated (210.0 s)"),
             Some(Event::TranslateCoreReady)
         );
-        assert_eq!(parse("translate    stopping: what is translated is kept"), None);
+        assert_eq!(
+            parse("translate    stopping: what is translated is kept"),
+            None
+        );
         assert_eq!(parse("warm-up      4000 shaders so far"), None);
         assert!(matches!(
-            parse("warm-up      all hashes asked, 26503 found: 900 translated now, 25000 in the cache already, 3 do not translate; 80.0 s on 8 threads"),
+            parse(
+                "warm-up      all hashes asked, 26503 found: 900 translated now, 25000 in the cache already, 3 do not translate; 80.0 s on 8 threads"
+            ),
             Some(Event::Summary(_))
         ));
     }

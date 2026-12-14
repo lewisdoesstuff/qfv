@@ -114,7 +114,7 @@ impl App {
                 Settings::default(),
                 Some(Message {
                     tone: Tone::Warning,
-                    text: format!("Settings not read, defaults in use: {e}"),
+                    text: format!("Couldn't read settings, using defaults: {e}"),
                 }),
             ),
         };
@@ -190,7 +190,7 @@ impl App {
         let Some(root) = dlss::install_root() else {
             self.say(
                 Tone::Error,
-                "%LOCALAPPDATA% is not set; cannot place the download.",
+                "%LOCALAPPDATA% is not set; can't download the SDK.",
             );
             return;
         };
@@ -219,7 +219,7 @@ impl App {
                 self.dlss_error = None;
                 self.say(
                     Tone::Success,
-                    "NVIDIA DLSS SDK installed; its signatures are valid. It is used from the next game start.",
+                    "NVIDIA DLSS SDK installed. It will be used on the next launch.",
                 );
             }
             dlss::Phase::Failed(why) => {
@@ -244,20 +244,24 @@ impl App {
         match bindings::prepare(&local, &shipped) {
             Ok(made) => {
                 open_in_editor(&local);
-                let how = match made {
-                    bindings::Prepared::Existing => "Opened".to_owned(),
-                    bindings::Prepared::Copied(from) => {
-                        format!("Copied {} and opened", from.display())
+                let msg = match made {
+                    bindings::Prepared::Existing => {
+                        format!(
+                            "Opened {}. Save your changes before launching the game.",
+                            local.display()
+                        )
                     }
-                    bindings::Prepared::Template => "Made a default copy and opened".to_owned(),
-                };
-                self.say(
-                    Tone::Info,
-                    format!(
-                        "{how} {}. Save it, then start the game (it is read at game start).",
+                    bindings::Prepared::Copied(from) => format!(
+                        "Copied {} to {} and opened it. Save your changes before launching the game.",
+                        from.display(),
                         local.display()
                     ),
-                );
+                    bindings::Prepared::Template => format!(
+                        "Created {} and opened it. Save your changes before launching the game.",
+                        local.display()
+                    ),
+                };
+                self.say(Tone::Info, msg);
             }
             Err(e) => self.say(Tone::Error, format!("{}: {e}", local.display())),
         }
@@ -266,7 +270,7 @@ impl App {
     fn save_now(&mut self) {
         match self.s.save(&self.settings_path) {
             Ok(()) => self.saved = self.s.clone(),
-            Err(e) => self.say(Tone::Error, format!("Settings not saved: {e}")),
+            Err(e) => self.say(Tone::Error, format!("Couldn't save settings: {e}")),
         }
         self.changed_at = None;
     }
@@ -302,7 +306,7 @@ impl App {
         let Some(exe) = self.victory_exe().filter(|p| p.is_file()) else {
             self.say(
                 Tone::Error,
-                "victory.exe not found: put it beside the launcher, or choose it under Setup.",
+                "victory.exe not found. Put it next to the launcher or choose it under Setup.",
             );
             return None;
         };
@@ -311,7 +315,7 @@ impl App {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.launcher_dir.clone());
         if let Err(e) = config::sync_victory_toml(&cwd.join("victory.toml"), &self.s) {
-            self.say(Tone::Error, format!("victory.toml not written: {e}"));
+            self.say(Tone::Error, format!("Couldn't update victory.toml: {e}"));
             return None;
         }
         self.save_now();
@@ -445,9 +449,9 @@ impl App {
         self.say(
             Tone::Info,
             if then_play {
-                "Stopping the shader job and saving what it made; the game starts next..."
+                "Saving shader progress before launching the game..."
             } else {
-                "Stopping the shader job and saving what it made..."
+                "Stopping shader build and saving progress..."
             },
         );
     }
@@ -461,7 +465,7 @@ impl App {
             self.push_log("--- ended ---".into());
             self.say(
                 Tone::Warning,
-                "Ended. What was saved stays; run it again to complete it.",
+                "Shader build stopped. Saved progress is kept; run it again to finish.",
             );
         }
     }
@@ -527,11 +531,11 @@ impl App {
                 self.say(
                     Tone::Info,
                     if then_play {
-                        "Preparing shaders first (once after an update, a new driver or new settings); the game starts when they are ready. Launch Now is offered once the core is made."
+                        "Preparing shaders before launch. The game starts automatically when done, or click Stop Warm & Play Now once the core shaders finish."
                     } else if self.s.shader_mode == ShaderMode::Full {
-                        "Precompiling shaders: every compute pipeline, the list, then every graphics pipeline the game has made."
+                        "Precompiling all compute shaders, the preset list, and recorded graphics pipelines..."
                     } else {
-                        "Preparing shaders: every compute pipeline, then the list."
+                        "Preparing compute shaders and the preset list..."
                     },
                 );
                 self.warm = Some(WarmJob {
@@ -557,7 +561,7 @@ impl App {
         if self.warm.is_some() {
             self.say(
                 Tone::Warning,
-                "Wait for the shader job to finish (or stop it) first.",
+                "Wait for shader compilation to finish, or cancel it first.",
             );
             return;
         }
@@ -574,7 +578,7 @@ impl App {
             None => {
                 self.play_when_checked = true;
                 self.check.tick(&key, Instant::now(), true);
-                self.say(Tone::Info, "Checking the shader cache...");
+                self.say(Tone::Info, "Checking shader cache...");
             }
         }
     }
@@ -584,7 +588,7 @@ impl App {
         if self.warm.is_some() {
             self.say(
                 Tone::Warning,
-                "Wait for the shader job to finish (or stop it) first.",
+                "Wait for shader compilation to finish, or cancel it first.",
             );
             return;
         }
@@ -593,7 +597,7 @@ impl App {
             self.say(
                 Tone::Error,
                 format!(
-                    "{} not found in the game folder: choose it under Setup.",
+                    "{} not found in the game folder. Choose the game folder under Setup.",
                     config::GAME_EXE
                 ),
             );
@@ -623,14 +627,14 @@ impl App {
                     None if dlss_missing => self.say(
                         Tone::Warning,
                         format!(
-                            "Game started, but the NVIDIA DLSS SDK is not installed: it upscales with the title's own upscaler. Install it under Settings, Display. Log: {}",
+                            "Game started without DLSS (SDK not installed; using built-in TAAU). Install it under Settings > Display. Log: {}",
                             run.log.display()
                         ),
                     ),
                     Some(e) => self.say(
                         Tone::Warning,
                         format!(
-                            "Game started, but its settings.xml was not updated: {e}. Log: {}",
+                            "Game started, but couldn't update settings.xml: {e}. Log: {}",
                             run.log.display()
                         ),
                     ),
@@ -656,7 +660,7 @@ impl App {
             return None;
         }
         let Some(dir) = launch::data_dir(&self.s) else {
-            return Some("the data folder is unknown".into());
+            return Some("data folder is not set".into());
         };
         game_settings::apply(&self.s, &dir).err()
     }
@@ -733,18 +737,23 @@ impl App {
                 ShaderMode::Translate => "shaders.rpf translated",
             };
             let summary = job.state.summary().unwrap_or_default().to_owned();
+            let tail = if summary.is_empty() {
+                String::new()
+            } else {
+                format!(" {summary}")
+            };
             if status.success() && stopped {
                 self.say(
                     Tone::Success,
-                    format!("Stopped early; what was made is saved. {summary}"),
+                    format!("Stopped early; progress saved.{tail}"),
                 );
             } else if status.success() {
-                self.say(Tone::Success, format!("{what}. {summary}"));
+                self.say(Tone::Success, format!("{what}.{tail}"));
             } else {
                 self.say(
                     Tone::Error,
                     format!(
-                        "Shader job ended ({status}). See the output below or {}",
+                        "Shader compilation failed ({status}). See Output below or {}",
                         job.run.log.display()
                     ),
                 );
@@ -782,7 +791,7 @@ impl App {
                 self.say(
                     Tone::Error,
                     format!(
-                        "Game ended ({status}) after {}. Log: {}",
+                        "Game exited ({status}) after {}. Log: {}",
                         clock(secs),
                         run.log.display()
                     ),
@@ -814,9 +823,10 @@ impl App {
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("VIctory").heading().color(color::TEXT));
+                ui.label(RichText::new("QFV").heading().color(color::TEXT));
                 ui.label(
-                    RichText::new("Vulkan launcher: set up, warm shaders, play")
+                    RichText::new("Quite Fast Victory")
+                        .small()
                         .color(color::TEXT_SECONDARY),
                 );
             });
@@ -931,7 +941,7 @@ impl App {
             PathField::Victory => self
                 .victory_exe()
                 .map(|p| format!("auto: {}", p.display()))
-                .unwrap_or_else(|| "not found beside the launcher".into()),
+                .unwrap_or_else(|| "not found next to launcher".into()),
             PathField::Cache => launch::cache_dir(&Settings::default())
                 .map(|p| format!("default: {}", p.display()))
                 .unwrap_or_default(),
@@ -969,12 +979,7 @@ impl App {
         self.section_title(ui, "Setup");
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            self.path_row(
-                ui,
-                "Game folder",
-                "Holds game_scarlett_master.exe and shaders.rpf",
-                PathField::Game,
-            );
+            self.path_row(ui, "Game folder", "", PathField::Game);
             let check = config::check_game_dir(&self.s.game_dir);
             ui.horizontal(|ui| {
                 for (ok, what) in [(check.exe, config::GAME_EXE), (check.rpf, "shaders.rpf")] {
@@ -1010,24 +1015,19 @@ impl App {
                 }
             });
             Self::divider(ui);
-            self.path_row(
-                ui,
-                "victory.exe",
-                "Found beside the launcher unless you choose one",
-                PathField::Victory,
-            );
+            self.path_row(ui, "victory.exe", "", PathField::Victory);
             Self::divider(ui);
             self.path_row(
                 ui,
                 "Cache folder",
-                "Translated shaders and the pipeline cache (VICTORY_CACHE_DIR)",
+                "Translated shaders and pipeline cache",
                 PathField::Cache,
             );
             Self::divider(ui);
             self.path_row(
                 ui,
-                "Data & saves folder",
-                "Saves and logs (data_dir)",
+                "Data folder",
+                "Saves, settings.xml, and logs",
                 PathField::Data,
             );
         });
@@ -1078,7 +1078,7 @@ impl App {
                     egui::Label::new(RichText::new(summary).color(color::TEXT_SECONDARY)).wrap(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Change in Settings").clicked() {
+                    if ui.button("Configure").clicked() {
                         open = true;
                     }
                 });
@@ -1138,55 +1138,45 @@ impl App {
         let s = &mut self.s;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            Self::row(
-                ui,
-                "Console model",
-                "The console the game believes it runs on",
-                |ui| {
-                    egui::ComboBox::from_id_salt("console")
-                        .width(200.0)
-                        .selected_text(s.console.label())
-                        .show_ui(ui, |ui| {
-                            for c in config::Console::ALL {
-                                ui.selectable_value(&mut s.console, c, c.label());
-                            }
-                        });
-                },
-            );
+            Self::row(ui, "Console model", "", |ui| {
+                egui::ComboBox::from_id_salt("console")
+                    .width(200.0)
+                    .selected_text(s.console.label())
+                    .show_ui(ui, |ui| {
+                        for c in config::Console::ALL {
+                            ui.selectable_value(&mut s.console, c, c.label());
+                        }
+                    });
+            });
             Self::divider(ui);
-            Self::row(
-                ui,
-                "Output resolution",
-                "The size the game outputs and the display mode reported to it",
-                |ui| {
-                    if s.resolution == Resolution::Custom {
-                        ui.add(
-                            egui::DragValue::new(&mut s.custom_height)
-                                .range(config::HEIGHTS)
-                                .speed(4.0),
-                        );
-                        ui.label("x");
-                        ui.add(
-                            egui::DragValue::new(&mut s.custom_width)
-                                .range(config::WIDTHS)
-                                .speed(4.0),
-                        );
-                    }
-                    egui::ComboBox::from_id_salt("resolution")
-                        .width(200.0)
-                        .selected_text(s.resolution.label())
-                        .show_ui(ui, |ui| {
-                            for r in Resolution::ALL {
-                                ui.selectable_value(&mut s.resolution, r, r.label());
-                            }
-                        });
-                },
-            );
+            Self::row(ui, "Output resolution", "", |ui| {
+                if s.resolution == Resolution::Custom {
+                    ui.add(
+                        egui::DragValue::new(&mut s.custom_height)
+                            .range(config::HEIGHTS)
+                            .speed(4.0),
+                    );
+                    ui.label("x");
+                    ui.add(
+                        egui::DragValue::new(&mut s.custom_width)
+                            .range(config::WIDTHS)
+                            .speed(4.0),
+                    );
+                }
+                egui::ComboBox::from_id_salt("resolution")
+                    .width(200.0)
+                    .selected_text(s.resolution.label())
+                    .show_ui(ui, |ui| {
+                        for r in Resolution::ALL {
+                            ui.selectable_value(&mut s.resolution, r, r.label());
+                        }
+                    });
+            });
             Self::divider(ui);
             let scale_note = if s.dlss {
-                "Set by the DLSS quality mode below.".to_owned()
+                "Controlled by DLSS mode below.".to_owned()
             } else {
-                format!("Renders at {iw} x {ih}, then upscales to the output. 67% is the title's own 2/3.")
+                format!("Internal resolution: {iw} x {ih} (default 67%).")
             };
             Self::row(ui, "Render scale", &scale_note, |ui| {
                 ui.add_enabled(
@@ -1199,7 +1189,7 @@ impl App {
             Self::row(
                 ui,
                 "Upscaler",
-                "The title's built-in upscaler (TAAU) works on every console model. FidelityFX currently renders black. DLSS needs an NVIDIA RTX card.",
+                "DLSS requires an NVIDIA RTX GPU. AMD FidelityFX currently renders black.",
                 |ui| {
                     let shown = if s.dlss {
                         DLSS_LABEL
@@ -1233,39 +1223,32 @@ impl App {
             );
             if s.dlss {
                 Self::divider(ui);
-                Self::row(
-                    ui,
-                    "DLSS quality mode",
-                    "The share of the output size the game renders at before DLSS upscales it.",
-                    |ui| {
-                        egui::ComboBox::from_id_salt("dlss-mode")
-                            .width(240.0)
-                            .selected_text(s.dlss_mode.label())
-                            .show_ui(ui, |ui| {
-                                for m in DlssMode::ALL {
-                                    ui.selectable_value(&mut s.dlss_mode, m, m.label());
-                                }
-                            })
-                            .response
-                            .on_hover_text(DLAA_NOTE);
-                    },
-                );
+                let dlss_note = if s.dlss_mode == DlssMode::Dlaa {
+                    DLAA_NOTE
+                } else {
+                    ""
+                };
+                Self::row(ui, "DLSS quality mode", dlss_note, |ui| {
+                    egui::ComboBox::from_id_salt("dlss-mode")
+                        .width(240.0)
+                        .selected_text(s.dlss_mode.label())
+                        .show_ui(ui, |ui| {
+                            for m in DlssMode::ALL {
+                                ui.selectable_value(&mut s.dlss_mode, m, m.label());
+                            }
+                        });
+                });
                 Self::divider(ui);
-                Self::row(
-                    ui,
-                    "DLSS preset",
-                    "Which DLSS model preset to use. Leave it on Default unless you are comparing.",
-                    |ui| {
-                        egui::ComboBox::from_id_salt("dlss-preset")
-                            .width(240.0)
-                            .selected_text(s.dlss_preset.label())
-                            .show_ui(ui, |ui| {
-                                for p in DlssPreset::ALL {
-                                    ui.selectable_value(&mut s.dlss_preset, p, p.label());
-                                }
-                            });
-                    },
-                );
+                Self::row(ui, "DLSS preset", "", |ui| {
+                    egui::ComboBox::from_id_salt("dlss-preset")
+                        .width(240.0)
+                        .selected_text(s.dlss_preset.label())
+                        .show_ui(ui, |ui| {
+                            for p in DlssPreset::ALL {
+                                ui.selectable_value(&mut s.dlss_preset, p, p.label());
+                            }
+                        });
+                });
                 Self::divider(ui);
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| match &sdk {
@@ -1308,11 +1291,9 @@ impl App {
                     {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!(
-                                    "Download failed: {e} Check your connection and try again."
-                                ))
-                                .small()
-                                .color(color::CRITICAL),
+                                RichText::new(format!("Download failed: {e}"))
+                                    .small()
+                                    .color(color::CRITICAL),
                             )
                             .wrap(),
                         );
@@ -1320,7 +1301,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "The files come straight from NVIDIA's GitHub, under NVIDIA's licence, and are kept only if NVIDIA's signature checks out.",
+                                "Downloads signed DLLs from NVIDIA's Streamline GitHub release.",
                             )
                             .small()
                             .color(color::TEXT_TERTIARY),
@@ -1331,67 +1312,46 @@ impl App {
                 ui.add_space(4.0);
             }
             Self::divider(ui);
-            Self::row(
-                ui,
-                "Title frame rate",
-                "The game's own frame and simulation rate (VICTORY_FPS)",
-                |ui| {
-                    egui::ComboBox::from_id_salt("fps")
-                        .width(200.0)
-                        .selected_text(s.fps.label())
-                        .show_ui(ui, |ui| {
-                            for f in FpsCap::ALL {
-                                ui.selectable_value(&mut s.fps, f, f.label());
-                            }
-                        });
-                },
-            );
+            Self::row(ui, "Title frame rate", "Target simulation FPS", |ui| {
+                egui::ComboBox::from_id_salt("fps")
+                    .width(200.0)
+                    .selected_text(s.fps.label())
+                    .show_ui(ui, |ui| {
+                        for f in FpsCap::ALL {
+                            ui.selectable_value(&mut s.fps, f, f.label());
+                        }
+                    });
+            });
             Self::divider(ui);
-            Self::row(
-                ui,
-                "Frame rate limit",
-                "Caps the frames shown, however fast the card is. Uncapped unless you pick one.",
-                |ui| {
-                    egui::ComboBox::from_id_salt("fps-limit")
-                        .width(200.0)
-                        .selected_text(s.fps_limit.label())
-                        .show_ui(ui, |ui| {
-                            for f in FpsLimit::ALL {
-                                ui.selectable_value(&mut s.fps_limit, f, f.label());
-                            }
-                        });
-                },
-            );
+            Self::row(ui, "Frame rate limit", "Presented FPS cap", |ui| {
+                egui::ComboBox::from_id_salt("fps-limit")
+                    .width(200.0)
+                    .selected_text(s.fps_limit.label())
+                    .show_ui(ui, |ui| {
+                        for f in FpsLimit::ALL {
+                            ui.selectable_value(&mut s.fps_limit, f, f.label());
+                        }
+                    });
+            });
             Self::divider(ui);
-            Self::toggle_row(
-                ui,
-                accent,
-                "VSync",
-                "Waits for the display's refresh: no tearing, a little more delay.",
-                &mut s.vsync,
-            );
+            Self::toggle_row(ui, accent, "VSync", "", &mut s.vsync);
             Self::divider(ui);
-            Self::row(
-                ui,
-                "Present mode",
-                "How the swapchain queues frames (advanced). The VSync switch above is the simple choice.",
-                |ui| {
-                    egui::ComboBox::from_id_salt("present")
-                        .width(200.0)
-                        .selected_text(s.present.label())
-                        .show_ui(ui, |ui| {
-                            for p in PresentMode::ALL {
-                                ui.selectable_value(&mut s.present, p, p.label());
-                            }
-                        });
-                },
-            );
+            Self::row(ui, "Present mode", "Vulkan swapchain queue mode", |ui| {
+                egui::ComboBox::from_id_salt("present")
+                    .width(200.0)
+                    .selected_text(s.present.label())
+                    .show_ui(ui, |ui| {
+                        for p in PresentMode::ALL {
+                            ui.selectable_value(&mut s.present, p, p.label());
+                        }
+                    });
+            });
             Self::divider(ui);
             Self::toggle_row(
                 ui,
                 accent,
                 "FPS overlay",
-                "Frame rate and stats card in the corner (F8 toggles, Shift+F8 cycles detail)",
+                "F8 toggles, Shift+F8 cycles detail",
                 &mut s.fps_overlay,
             );
         });
@@ -1410,21 +1370,18 @@ impl App {
         let s = &mut self.s;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            Self::row(
+            Self::toggle_row(
                 ui,
+                accent,
                 "Generic HID controllers",
-                "Reads joysticks, flight sticks, wheels and pads that XInput does not list. Turn it off if one of them interferes with the keyboard.",
-                |ui| {
-                    let r = theme::toggle(ui, &mut s.generic_hid_pads, accent);
-                    r.on_hover_text(HID_NOTE);
-                    ui.label(if s.generic_hid_pads { "On" } else { "Off" });
-                },
+                "Enables non-XInput controllers, flight sticks, and wheels. Turn off if a device interferes with keyboard input.",
+                &mut s.generic_hid_pads,
             );
             Self::divider(ui);
             Self::row(
                 ui,
                 "Keyboard & mouse bindings",
-                "Your own keys, mouse buttons and look sensitivity, in %LOCALAPPDATA%\\victory\\bindings.ini. Edit while the game is closed.",
+                "Opens %LOCALAPPDATA%\\victory\\bindings.ini in Notepad. Changes apply on next launch.",
                 |ui| {
                     if ui
                         .button("Edit bindings.ini")
@@ -1451,19 +1408,25 @@ impl App {
                 ui,
                 accent,
                 "Ray tracing",
-                "Vulkan hardware RT. Off lights the scene with a flat ambient light instead.",
+                "Hardware ray tracing. When off, uses flat ambient lighting.",
                 &mut s.ray_tracing,
             );
             if !s.ray_tracing {
                 ui.label(
-                    RichText::new("Ray tracing is off: the ray-traced shadow switches below apply only with it on.")
+                    RichText::new("Ray-traced shadow options below require ray tracing.")
                         .small()
                         .color(color::CAUTION),
                 );
             }
             let g = &mut s.graphics;
             Self::divider(ui);
-            Self::toggle_row(ui, accent, "Ray-traced dynamic shadows", "", &mut g.rt_dynamic_shadows);
+            Self::toggle_row(
+                ui,
+                accent,
+                "Ray-traced dynamic shadows",
+                "",
+                &mut g.rt_dynamic_shadows,
+            );
             Self::divider(ui);
             Self::toggle_row(
                 ui,
@@ -1477,7 +1440,7 @@ impl App {
                 ui,
                 accent,
                 "Alpha-tinted shadows",
-                "Coloured shadows through translucent surfaces",
+                "Colored shadows through translucent surfaces",
                 &mut g.shadow_alpha_tinted_shadows,
             );
             Self::divider(ui);
@@ -1487,7 +1450,7 @@ impl App {
                 ui,
                 accent,
                 "Particle shadows",
-                "Smoke, sparks and spray cast shadows",
+                "",
                 &mut g.shadow_particle_shadows,
             );
             Self::divider(ui);
@@ -1500,7 +1463,11 @@ impl App {
                     })
                     .show_ui(ui, |ui| {
                         for n in graphics::SSRO_SAMPLES {
-                            let label = if n == 0 { "Off".to_owned() } else { format!("{n} samples") };
+                            let label = if n == 0 {
+                                "Off".to_owned()
+                            } else {
+                                format!("{n} samples")
+                            };
                             ui.selectable_value(&mut g.ssro_sample_count, n, label);
                         }
                     });
@@ -1522,18 +1489,13 @@ impl App {
                 );
             });
             Self::divider(ui);
-            Self::row(
-                ui,
-                "Level of detail scale",
-                "Higher keeps detailed models out to a greater distance",
-                |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut g.lod_scale, graphics::LOD_SCALE)
-                            .step_by(0.05)
-                            .fixed_decimals(2),
-                    );
-                },
-            );
+            Self::row(ui, "Level of detail scale", "", |ui| {
+                ui.add(
+                    egui::Slider::new(&mut g.lod_scale, graphics::LOD_SCALE)
+                        .step_by(0.05)
+                        .fixed_decimals(2),
+                );
+            });
             Self::divider(ui);
             Self::toggle_row(
                 ui,
@@ -1546,15 +1508,15 @@ impl App {
             Self::toggle_row(
                 ui,
                 accent,
-                "Damage models",
-                "Vehicles show damage",
+                "Vehicle damage models",
+                "",
                 &mut g.damage_models_enabled,
             );
             Self::divider(ui);
             Self::row(
                 ui,
                 "HD vehicles",
-                "How many vehicles are drawn at full detail",
+                "Max vehicles drawn at full detail",
                 |ui| {
                     ui.add(egui::Slider::new(
                         &mut g.vehicle_hd_count,
@@ -1578,26 +1540,21 @@ impl App {
                     });
             });
             Self::divider(ui);
-            Self::row(
-                ui,
-                "Anisotropic filtering",
-                "Sharpens ground, road and wall textures viewed at shallow angles",
-                |ui| {
-                    egui::ComboBox::from_id_salt("anisotropic_filtering")
-                        .width(200.0)
-                        .selected_text(g.anisotropic_filtering.label())
-                        .show_ui(ui, |ui| {
-                            for af in graphics::AnisotropicFiltering::ALL {
-                                ui.selectable_value(&mut g.anisotropic_filtering, af, af.label());
-                            }
-                        });
-                },
-            );
+            Self::row(ui, "Anisotropic filtering", "", |ui| {
+                egui::ComboBox::from_id_salt("anisotropic_filtering")
+                    .width(200.0)
+                    .selected_text(g.anisotropic_filtering.label())
+                    .show_ui(ui, |ui| {
+                        for af in graphics::AnisotropicFiltering::ALL {
+                            ui.selectable_value(&mut g.anisotropic_filtering, af, af.label());
+                        }
+                    });
+            });
             Self::divider(ui);
             Self::row(
                 ui,
                 "Texture mip bias",
-                "Lower is sharper; negative values sharpen, positive blur",
+                "Negative sharpens, positive blurs",
                 |ui| {
                     ui.add(
                         egui::Slider::new(&mut g.manual_mip_bias, graphics::MIP_BIAS)
@@ -1638,7 +1595,7 @@ impl App {
                 ui,
                 accent,
                 "Unclamped volumetrics resolution",
-                "Volumetric lighting at its full ray-march resolution",
+                "",
                 &mut g.volumetrics_raymarch_resolution_unclamped,
             );
             Self::divider(ui);
@@ -1662,13 +1619,18 @@ impl App {
                 ui,
                 accent,
                 "Apply graphics settings to settings.xml on launch",
-                "Writes the switches above into the game's settings.xml before each launch. Its other settings are kept. Off leaves the file as it is.",
+                "Preserves other keys in settings.xml.",
                 &mut s.apply_game_settings,
             );
             if let Some(file) = file {
                 ui.add(
-                    egui::Label::new(RichText::new(file).small().monospace().color(color::TEXT_TERTIARY))
-                        .wrap(),
+                    egui::Label::new(
+                        RichText::new(file)
+                            .small()
+                            .monospace()
+                            .color(color::TEXT_TERTIARY),
+                    )
+                    .wrap(),
                 );
             }
         });
@@ -1697,7 +1659,7 @@ impl App {
                 ui,
                 "Mode",
                 match s.shader_mode {
-                    ShaderMode::Warm => "Compile the list's pipelines now, so the game doesn't stall compiling them",
+                    ShaderMode::Warm => "Compiles pipelines from the selected list.",
                     ShaderMode::Full => FULL_HELP,
                     ShaderMode::Translate => TRANSLATE_HELP,
                 },
@@ -1710,9 +1672,7 @@ impl App {
                                 for m in ShaderMode::ALL {
                                     ui.selectable_value(&mut s.shader_mode, m, m.label());
                                 }
-                            })
-                            .response
-                            .on_hover_text(TRANSLATE_HELP);
+                            });
                     });
                 },
             );
@@ -1722,9 +1682,9 @@ impl App {
                 ui,
                 "Shader list",
                 match s.shader_mode {
-                    ShaderMode::Warm => "Pipelines to compile before playing",
-                    ShaderMode::Full => "Pipelines compiled first, before the rest",
-                    ShaderMode::Translate => "Shaders on this list are translated first",
+                    ShaderMode::Warm => "",
+                    ShaderMode::Full => "Compiled first",
+                    ShaderMode::Translate => "Translated first",
                 },
                 |ui| {
                     if s.preset == Preset::Custom {
@@ -1764,10 +1724,9 @@ impl App {
                 ),
                 (Some(_), Some(Ok(i))) => (
                     format!(
-                        "{} pipelines; the first {} are the core you can start playing on. The whole game has about {}k: warming an area first is recommended.",
+                        "{} pipelines ({} core)",
                         group(i.records),
                         group(i.core_records()),
-                        preset::FULL_GAME / 1000
                     ),
                     color::TEXT_SECONDARY,
                 ),
@@ -1790,16 +1749,18 @@ impl App {
             Self::toggle_row(
                 ui,
                 self.theme.accent,
-                "Prepare shaders before Play",
-                "When the cache is not warm for this victory.exe, these settings or a new driver: compile every compute pipeline and the list's core first (Launch Now at the core; safe to stop, it resumes)",
+                "Warm shaders before launch",
+                "Automatically warms shaders when the exe, GPU driver, or settings change.",
                 &mut s.auto_prepare,
             );
             if check.as_ref().is_some_and(cache_check::Status::stale) && !warming {
                 ui.horizontal(|ui| {
-                    let b = self.theme.with_icon(icon::FLASH, "Prepare Shaders Now");
+                    let b = self.theme.with_icon(icon::FLASH, "Warm Shaders Now");
                     if ui
                         .add_enabled(self.game.is_none(), egui::Button::new(b))
-                        .on_hover_text("Every compute pipeline of the game, then the list and the runs' own record, in batches a driver crash cannot end")
+                        .on_hover_text(
+                            "Compiles compute shaders, the preset list, and previously seen pipelines.",
+                        )
                         .clicked()
                     {
                         prepare_now = true;
@@ -1826,8 +1787,8 @@ impl App {
                             egui::Button::new("Stopping...").min_size(egui::vec2(120.0, 34.0)),
                         );
                         if ui
-                            .button("End now")
-                            .on_hover_text("Ends it without waiting for what it is saving")
+                            .button("Force stop")
+                            .on_hover_text("Stops immediately without saving the current batch.")
                             .clicked()
                         {
                             force = true;
@@ -1836,7 +1797,7 @@ impl App {
                         let b = self.theme.with_icon(icon::CANCEL, "Cancel");
                         if ui
                             .add(egui::Button::new(b).min_size(egui::vec2(120.0, 34.0)))
-                            .on_hover_text("Stops and keeps everything made so far")
+                            .on_hover_text("Stops and saves completed progress.")
                             .clicked()
                         {
                             stop = true;
@@ -1849,7 +1810,7 @@ impl App {
                                     theme::accent_button(b, self.theme.accent)
                                         .min_size(egui::vec2(200.0, 34.0)),
                                 )
-                                .on_hover_text("Stops here, keeping everything made so far, and starts the game")
+                                .on_hover_text("Saves completed progress and launches the game.")
                                 .clicked()
                             {
                                 play = true;
@@ -1873,11 +1834,7 @@ impl App {
                             theme::accent_button(b, self.theme.accent)
                                 .min_size(egui::vec2(200.0, 34.0)),
                         )
-                        .on_hover_text(match self.s.shader_mode {
-                            ShaderMode::Warm => "Compiles the list's pipelines. Safe to stop early: progress is saved.",
-                            ShaderMode::Full => "Compiles every compute pipeline, the list, then every graphics pipeline the game has made. Safe to stop early: progress is saved.",
-                            ShaderMode::Translate => TRANSLATE_HELP,
-                        })
+                        .on_hover_text("Safe to cancel anytime; progress is saved.")
                         .clicked()
                     {
                         start = true;
@@ -1907,7 +1864,7 @@ impl App {
                                 egui::Stroke::new(2.0, tone),
                             );
                             resp.on_hover_text(
-                                "Core shaders: once the bar passes this mark the game can start; the rest only adds to what is ready",
+                                "Core threshold: you can launch once progress passes this mark.",
                             );
                         }
                         ui.label(
@@ -1960,7 +1917,7 @@ impl App {
                 Self::row(
                     ui,
                     "Shader compile threads",
-                    "0 = automatic (cores - 2, between 4 and 10)",
+                    "0 = automatic",
                     |ui| {
                         let label = if s.compile_threads == 0 {
                             format!("Auto ({auto})")
@@ -1975,7 +1932,7 @@ impl App {
                 ui.label(RichText::new("Extra environment").color(color::TEXT));
                 ui.label(
                     RichText::new(
-                        "One KEY=VALUE per line; these win over every default below. # starts a comment.",
+                        "One KEY=VALUE per line (overrides defaults). Lines starting with # are comments.",
                     )
                     .small()
                     .color(color::TEXT_TERTIARY),
@@ -2002,10 +1959,7 @@ impl App {
                                     &launch::environment(&self.s, self.cores),
                                 );
                                 ctx.copy_text(line);
-                                self.say(
-                                    Tone::Info,
-                                    "Copied a PowerShell command line that starts the game with these settings.",
-                                );
+                                self.say(Tone::Info, "Copied PowerShell launch command.");
                             }
                             None => self.say(Tone::Error, "victory.exe not found."),
                         }
@@ -2014,7 +1968,7 @@ impl App {
                     if ui.button(open).clicked() {
                         match self.cache_dir() {
                             Some(d) => open_path(&d),
-                            None => self.say(Tone::Error, "Cache folder unknown."),
+                            None => self.say(Tone::Error, "Cache folder is not set."),
                         }
                     }
                     let log = self.theme.with_icon(icon::DOCUMENT, "Open Log");
@@ -2035,7 +1989,7 @@ impl App {
                 });
                 Self::divider(ui);
                 egui::CollapsingHeader::new(format!(
-                    "Vulkan profile ({} switches, applied before your extras)",
+                    "Default Vulkan environment ({})",
                     launch::vk_defaults().len()
                 ))
                 .id_salt("profile")
@@ -2147,7 +2101,7 @@ impl App {
                         Some(ShaderMode::Translate) if ready => "Stop & Play Now",
                         Some(_) if ready => "Stop Warm & Play Now",
                         Some(_) if stopping => "Stopping...",
-                        None if prepare_first => "Prepare Shaders & Play",
+                        None if prepare_first => "Warm Shaders & Launch",
                         _ => "Launch Game",
                     };
                     let b = RichText::new(self.theme.with_icon(icon::PLAY, label))
@@ -2159,9 +2113,7 @@ impl App {
                             theme::accent_button(b, self.theme.accent)
                                 .min_size(egui::vec2(240.0, 42.0)),
                         )
-                        .on_disabled_hover_text(
-                            "Available once the core shaders are ready, or when the shader job ends",
-                        );
+                        .on_disabled_hover_text("Available once core shaders finish compiling.");
                     if r.clicked() {
                         if self.warm.is_some() {
                             self.request_stop(true);
@@ -2183,11 +2135,9 @@ enum PathField {
     Data,
 }
 
-/// What the pre-translation does, in a line.
-const TRANSLATE_HELP: &str = "Scans your shaders.rpf and pre-translates its shaders (most common first) so new areas don't hitch on first visit. Safe to stop early: progress is saved.";
+const TRANSLATE_HELP: &str = "Pre-translates all shaders in shaders.rpf to SPIR-V (most common first). Safe to cancel anytime.";
 
-/// "Precompile everything" (`warm --all-compute --all-graphics`).
-const FULL_HELP: &str = "Compile every pipeline before playing: all compute, the list, and every graphics pipeline the game has made so far. Takes longest; afterwards the game should not stall compiling.";
+const FULL_HELP: &str = "Compiles all compute shaders, the selected list, and all recorded graphics pipelines. Slowest, but eliminates most in-game compile hitches.";
 
 /// Opens a folder or file with Explorer (its default app for a file).
 fn open_path(p: &Path) {
@@ -2220,12 +2170,9 @@ fn badge(ui: &mut egui::Ui, text: &str, tone: egui::Color32) {
 /// The Upscaler choice that is DLSS.
 const DLSS_LABEL: &str = "NVIDIA DLSS Super Resolution";
 
-const DLAA_NOTE: &str = "DLAA renders at the full output size, so it is the sharpest and the heaviest. On Xbox Series S, and on Series X above a 1440p output, the game falls back to Quality.";
+const DLAA_NOTE: &str = "Native resolution (sharpest, heaviest). Falls back to Quality on Series S, and on Series X above 1440p.";
 
-const HID_NOTE: &str =
-    "Uncheck if a flight stick, wheel, or joystick interferes with keyboard controls";
-
-const BINDINGS_NOTE: &str = "One `Control = Key, Key` per line.\nShipped: F = Enter Vehicle. Mouse4 and Mouse5 (the side buttons) can be bound to any control, and the wheel too.\nSensitivity sets how fast mouse look turns (shipped 0.135).\nOpens in Notepad; the file is read when the game starts.";
+const BINDINGS_NOTE: &str = "Format: Control = Key, Key (one per line).\nSupports Mouse4, Mouse5, scroll wheel, and look Sensitivity (default 0.135).";
 
 /// Amber, for "not there yet".
 const AMBER: egui::Color32 = egui::Color32::from_rgb(0xff, 0xb9, 0x00);

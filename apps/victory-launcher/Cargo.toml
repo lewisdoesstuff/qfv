@@ -1,6 +1,6 @@
 [package]
 name = "victory-launcher"
-description = "Windows launcher for VIctory: paths, options, Vulkan shader warming and Launch."
+description = "Windows launcher for QFV (quite-fast-victory)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

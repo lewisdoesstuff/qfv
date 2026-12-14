@@ -111,33 +111,32 @@ impl Verdict {
             return None;
         };
         let seen = if *visible > 0 {
-            format!(" (the CPU sees {} of its memory)", size_text(*visible))
+            format!(" ({} CPU-visible VRAM)", size_text(*visible))
         } else {
             String::new()
         };
         let what = match above_4g {
             Some(false) => {
-                "Resizable BAR and Above 4G Decoding both look off. In your BIOS/UEFI turn on \"Above 4G Decoding\", then \"Resizable BAR\" (or \"Re-Size BAR Support\"); both need UEFI boot (CSM off)."
+                "Resizable BAR and Above 4G Decoding appear to be off. Enable \"Above 4G Decoding\" and \"Resizable BAR\" (or \"Re-Size BAR Support\") in BIOS/UEFI (requires UEFI boot with CSM off)."
             }
             Some(true) => {
-                "Above 4G Decoding is on, but Resizable BAR is off. Turn on \"Resizable BAR\" (or \"Re-Size BAR Support\") in your BIOS/UEFI; it needs UEFI boot (CSM off)."
+                "Above 4G Decoding is on, but Resizable BAR is off. Enable \"Resizable BAR\" (or \"Re-Size BAR Support\") in BIOS/UEFI (requires UEFI boot with CSM off)."
             }
             None => {
-                "Resizable BAR is off. In your BIOS/UEFI check that \"Above 4G Decoding\" and \"Resizable BAR\" (or \"Re-Size BAR Support\") are on; both need UEFI boot (CSM off)."
+                "Enable \"Above 4G Decoding\" and \"Resizable BAR\" (or \"Re-Size BAR Support\") in BIOS/UEFI (requires UEFI boot with CSM off)."
             }
         };
         Some(format!(
-            "{name}: Resizable BAR is not in use{seen}. The game may run slowly or run out of memory. {what}"
+            "{name}: Resizable BAR is disabled{seen}. Performance may suffer or the game may run out of memory. {what}"
         ))
     }
 
     /// A short badge text for the Setup card.
     pub fn badge(&self) -> Option<(bool, String)> {
         match self {
-            Verdict::On { visible, .. } => Some((
-                true,
-                format!("Resizable BAR on ({} visible)", size_text(*visible)),
-            )),
+            Verdict::On { visible, .. } => {
+                Some((true, format!("Resizable BAR on ({})", size_text(*visible))))
+            }
             Verdict::Off { above_4g, .. } => Some((
                 false,
                 match above_4g {
@@ -399,7 +398,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(v.warning().unwrap().contains("both look off"));
+        assert!(v.warning().unwrap().contains("appear to be off"));
     }
 
     #[test]

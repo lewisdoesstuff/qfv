@@ -19,8 +19,6 @@ pub const PROLOGUE_OPEN_WORLD: &str = "prologue-early-openworld-vk.txt.gz";
 pub const INTRO_CANAL: &str = "intro-canal-vk.txt.gz";
 /// The runs' own record, in `<cache>/pipelines/vk/`.
 pub const RECORD_FILE: &str = "vk-warm.txt";
-/// Pipelines in the whole game, about (for the note beside the count).
-pub const FULL_GAME: usize = 90_000;
 
 /// Where the presets shipped with the launcher are.
 pub fn presets_dir(launcher_dir: &Path) -> PathBuf {
@@ -30,12 +28,9 @@ pub fn presets_dir(launcher_dir: &Path) -> PathBuf {
 /// The first of the preset's files that exists: the packed list, or the
 /// same list unpacked, newest preset first; else the name it should have.
 fn recommended(dir: &Path) -> PathBuf {
-    let candidates = [PROLOGUE_OPEN_WORLD, INTRO_CANAL].into_iter().flat_map(|name| {
-        [
-            dir.join(name),
-            dir.join(name.trim_end_matches(".gz")),
-        ]
-    });
+    let candidates = [PROLOGUE_OPEN_WORLD, INTRO_CANAL]
+        .into_iter()
+        .flat_map(|name| [dir.join(name), dir.join(name.trim_end_matches(".gz"))]);
     candidates
         .into_iter()
         .find(|p| p.is_file())
@@ -183,7 +178,7 @@ pub fn cache_status(cache: Option<&Path>, now: SystemTime) -> String {
                 .and_then(|t| now.duration_since(t).ok())
                 .map(|d| ago(d.as_secs()))
                 .unwrap_or_else(|| "at an unknown time".into());
-            format!("Warmed: pipeline.blob {}, saved {age}", size(m.len()))
+            format!("Pipeline cache: {} (updated {age})", size(m.len()))
         }
         Err(_) => "Not warmed yet".into(),
     }
@@ -234,9 +229,9 @@ pub struct Merged {
 
 #[cfg(test)]
 fn records_of(text: &str) -> impl Iterator<Item = &str> {
-    text.lines().map(str::trim_end).filter(|l| {
-        matches!(l.as_bytes(), [b'c' | b'g', b'\t', ..])
-    })
+    text.lines()
+        .map(str::trim_end)
+        .filter(|l| matches!(l.as_bytes(), [b'c' | b'g', b'\t', ..]))
 }
 
 /// Merges two lists' records (no duplicates; each list's own order is kept
@@ -265,11 +260,18 @@ pub fn merge_prioritized(a: &str, b: &str) -> Merged {
         union
             .iter()
             .copied()
-            .filter(|l| l.starts_with('c') == compute && (sa.contains(l) && sb.contains(l)) == shared)
+            .filter(|l| {
+                l.starts_with('c') == compute && (sa.contains(l) && sb.contains(l)) == shared
+            })
             .map(str::to_owned)
             .collect::<Vec<String>>()
     };
-    let (cs, cr, gs, gr) = (tier(true, true), tier(true, false), tier(false, true), tier(false, false));
+    let (cs, cr, gs, gr) = (
+        tier(true, true),
+        tier(true, false),
+        tier(false, true),
+        tier(false, false),
+    );
     let mut m = Merged {
         compute_shared: cs.len(),
         compute_rest: cr.len(),
@@ -279,7 +281,9 @@ pub fn merge_prioritized(a: &str, b: &str) -> Merged {
     };
     m.records = [cs, cr, gs, gr].concat();
     let half = (m.records.len() as f64 * CORE_SHARE).ceil() as usize;
-    m.core = half.max(m.compute_shared + m.compute_rest).min(m.records.len());
+    m.core = half
+        .max(m.compute_shared + m.compute_rest)
+        .min(m.records.len());
     m
 }
 
@@ -406,13 +410,20 @@ mod tests {
             Some(presets.join(PROLOGUE_OPEN_WORLD))
         );
         // Only the old file (packed, then unpacked): that one.
-        std::fs::write(presets.join("intro-canal-vk.txt"), "c\tcompute:0123456789abcdef\n").unwrap();
+        std::fs::write(
+            presets.join("intro-canal-vk.txt"),
+            "c\tcompute:0123456789abcdef\n",
+        )
+        .unwrap();
         assert_eq!(
             list_path(&s, dir.path(), None),
             Some(presets.join("intro-canal-vk.txt"))
         );
         std::fs::write(presets.join(INTRO_CANAL), packed_list()).unwrap();
-        assert_eq!(list_path(&s, dir.path(), None), Some(presets.join(INTRO_CANAL)));
+        assert_eq!(
+            list_path(&s, dir.path(), None),
+            Some(presets.join(INTRO_CANAL))
+        );
         // The new one wins as soon as it is there.
         std::fs::write(presets.join(PROLOGUE_OPEN_WORLD), packed_list()).unwrap();
         assert_eq!(
@@ -425,18 +436,41 @@ mod tests {
     fn a_header_names_the_core() {
         let text = b"# a preset\n# core 3\nc\tcompute:0123456789abcdef\nc\tcompute:0123456789abcdee\nc\tcompute:0123456789abcded\nc\tcompute:0123456789abcdec\n";
         assert_eq!(core_marker(text), Some(3));
-        assert_eq!(core_marker(b"c\tcompute:0123456789abcdef\n# core 3\n"), None);
+        assert_eq!(
+            core_marker(b"c\tcompute:0123456789abcdef\n# core 3\n"),
+            None
+        );
         assert_eq!(core_marker(b"# core x\n"), None);
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("a.txt");
         std::fs::write(&f, text).unwrap();
         let info = read_info(&f).unwrap();
         // The header is no record.
-        assert_eq!(info, ListInfo { records: 4, core: Some(3) });
+        assert_eq!(
+            info,
+            ListInfo {
+                records: 4,
+                core: Some(3)
+            }
+        );
         assert_eq!(info.core_records(), 3);
         // No header: half. A header past the list: the list.
-        assert_eq!(ListInfo { records: 9, core: None }.core_records(), 4);
-        assert_eq!(ListInfo { records: 2, core: Some(5) }.core_records(), 2);
+        assert_eq!(
+            ListInfo {
+                records: 9,
+                core: None
+            }
+            .core_records(),
+            4
+        );
+        assert_eq!(
+            ListInfo {
+                records: 2,
+                core: Some(5)
+            }
+            .core_records(),
+            2
+        );
     }
 
     fn compute(n: u32) -> String {
@@ -449,7 +483,14 @@ mod tests {
     #[test]
     fn merging_orders_compute_shared_compute_rest_graphics_shared_graphics_rest() {
         // a: g1 c1 g2 c2 g3; b: c2 g3 c3 g4 c1 (c1, c2, g3 are in both).
-        let a = [graphics(1), compute(1), graphics(2), compute(2), graphics(3)].join("\n");
+        let a = [
+            graphics(1),
+            compute(1),
+            graphics(2),
+            compute(2),
+            graphics(3),
+        ]
+        .join("\n");
         let b = [compute(2), graphics(3), compute(3), graphics(4), compute(1)].join("\n");
         let m = merge_prioritized(&a, &b);
         assert_eq!(
@@ -457,7 +498,7 @@ mod tests {
             vec![
                 compute(1), // both, in a's order
                 compute(2),
-                compute(3), // only b's compute
+                compute(3),  // only b's compute
                 graphics(3), // both
                 graphics(1), // the rest: a's, then b's
                 graphics(2),
@@ -465,7 +506,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            (m.compute_shared, m.compute_rest, m.graphics_shared, m.graphics_rest),
+            (
+                m.compute_shared,
+                m.compute_rest,
+                m.graphics_shared,
+                m.graphics_rest
+            ),
             (2, 1, 1, 3)
         );
         // Half of 7 rounds up to 4, which is past the 3 compute.
@@ -474,7 +520,12 @@ mod tests {
 
     #[test]
     fn merging_keeps_each_record_once_and_drops_noise() {
-        let a = format!("# header\n{}\n\nnoise\n{}\n{}\n", compute(1), compute(1), graphics(1));
+        let a = format!(
+            "# header\n{}\n\nnoise\n{}\n{}\n",
+            compute(1),
+            compute(1),
+            graphics(1)
+        );
         let m = merge_prioritized(&a, &a);
         assert_eq!(m.records, vec![compute(1), graphics(1)]);
         assert_eq!((m.compute_shared, m.graphics_shared), (1, 1));
@@ -529,7 +580,10 @@ mod tests {
         assert!(core >= first_graphics && core <= records.len());
         // Re-merging the file with itself reproduces it: it is already in order.
         let again = merge_prioritized(&text, &text);
-        assert_eq!(again.records.iter().map(String::as_str).collect::<Vec<_>>(), records);
+        assert_eq!(
+            again.records.iter().map(String::as_str).collect::<Vec<_>>(),
+            records
+        );
         for line in text.lines().filter(|l| l.starts_with('#')) {
             assert!(!line.contains("DXBC"), "{line}");
         }

@@ -435,7 +435,7 @@ impl Settings {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let text = format!("# VIctory launcher settings (written by victory-launcher).\n{text}");
+        let text = format!("# QFV launcher settings (written by victory-launcher).\n{text}");
         write_atomically(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
@@ -486,8 +486,7 @@ pub fn sync_victory_toml(path: &Path, s: &Settings) -> Result<(), String> {
         }
     }
     let text = toml::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-    let text =
-        format!("# Paths for victory.exe; [paths] is kept in step by victory-launcher.\n{text}");
+    let text = format!("# Paths for victory.exe; [paths] is managed by victory-launcher.\n{text}");
     write_atomically(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 

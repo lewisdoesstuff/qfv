@@ -1,15 +1,17 @@
-# VIctory
+# QFV (quite-fast-victory)
 
-VIctory runs an Xbox Series X|S title natively on Windows, using files that the
-user supplies. The title's x86-64 code runs unchanged inside our process.
-VIctory provides the platform underneath it (loader, system services, graphics,
-storage, audio, input) and converts the title's data, ahead of time where it can
-and on first use where it must (shaders).
+QFV (*quite-fast-victory*) is a fork of [VIctory](https://github.com/Marvisak/VIctory)
+by Marvisak and its contributors. It runs an Xbox Series X|S title natively on
+Windows using files that you supply. The title's x86-64 code runs unchanged
+inside our process while the runtime provides the platform underneath it
+(loader, system services, graphics, storage, audio, and input) and converts the
+title's data ahead of time where it can and on first use where it must (shaders).
 
-This tree is a fork of [VIctory](https://github.com/Marvisak/VIctory) by
-Marvisak and its contributors. It keeps upstream's loader, runtime services,
-Direct3D 12 backend and shader translator, and adds a native Vulkan backend, a
-shared memory engine, and many fixes aimed at one title.
+QFV keeps upstream's loader, runtime services, Direct3D 12 backend, and shader
+translator, and adds a native Vulkan backend, a shared memory engine, a Windows
+launcher, and many fixes aimed at one title. Executables (`victory.exe`), config
+files (`victory.toml`), and environment variables (`VICTORY_*`) keep their
+upstream names for compatibility.
 
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. The project is not affiliated with or endorsed by the game's

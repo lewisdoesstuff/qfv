@@ -44,8 +44,8 @@ impl Upscaler {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Upscaler::Title => "TAAU (Native, title built-in)",
-            Upscaler::FidelityFx => "AMD FidelityFX (7)",
+            Upscaler::Title => "Built-in TAAU",
+            Upscaler::FidelityFx => "AMD FidelityFX",
         }
     }
 }
@@ -243,22 +243,18 @@ impl GraphicsPreset {
     /// One line on what the preset is for.
     pub fn blurb(self) -> &'static str {
         match self {
-            GraphicsPreset::Lowest => {
-                "720p with ray tracing off and the lightest detail: for the weakest cards."
-            }
+            GraphicsPreset::Lowest => "720p, ray tracing off, lowest detail.",
             GraphicsPreset::SeriesS => {
-                "What the Xbox Series S runs: 1080p from 720p, ray-traced shadows, trimmed detail."
+                "Xbox Series S profile: 1080p output (720p internal), ray-traced shadows, reduced detail."
             }
             GraphicsPreset::Medium => {
-                "1440p from 960p with the Series X look and some detail trimmed."
+                "1440p output (960p internal) with Series X lighting and reduced detail."
             }
             GraphicsPreset::SeriesX => {
-                "What the Xbox Series X runs: 4K from 1440p, full ray tracing. The default."
+                "Xbox Series X profile: 4K output (1440p internal) with full ray tracing."
             }
-            GraphicsPreset::Ultra => {
-                "Native 4K with every detail switch at its highest: for the fastest cards."
-            }
-            GraphicsPreset::Custom => "Your own mix: pick a preset to start over.",
+            GraphicsPreset::Ultra => "Native 4K with all detail settings maxed.",
+            GraphicsPreset::Custom => "Custom settings. Pick a preset above to reset.",
         }
     }
 
