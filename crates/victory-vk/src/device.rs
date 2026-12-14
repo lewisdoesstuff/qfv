@@ -1295,12 +1295,23 @@ impl Device {
         let ty = self
             .memory_type(req.memory_type_bits, want)
             .ok_or_else(|| format!("no memory type {want:?}"))?;
+        let props = self.mem.memory_types[ty as usize].property_flags;
+        let device_local = props.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        let host_visible = props.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let ai = vk::MemoryAllocateInfo::default()
+        let mut prio = vk::MemoryPriorityAllocateInfoEXT::default()
+            .priority(crate::vram::priority(crate::vram::Site::Buffer).unwrap_or(0.5));
+        let mut ai = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(ty)
             .push_next(&mut flags);
+        if device_local
+            && self.feats.priority.memory_priority != 0
+            && crate::vram::priority(crate::vram::Site::Buffer).is_some()
+        {
+            ai = ai.push_next(&mut prio);
+        }
         // SAFETY: valid allocate info.
         let memory = unsafe { d.allocate_memory(&ai, None) }.map_err(|e| e.to_string())?;
         // SAFETY: fresh buffer and memory.
@@ -1312,9 +1323,6 @@ impl Device {
             req.size,
             crate::vram::SysSite::At(std::panic::Location::caller()),
         );
-        let host_visible = self.mem.memory_types[ty as usize]
-            .property_flags
-            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
         if !host_visible {
             crate::vram::made(crate::vram::Site::Buffer, req.size);
         }

@@ -816,12 +816,24 @@ impl Drop for BuildScratch {
 /// `VkAccelerationStructureCreateInfoKHR::offset` must be a multiple of 256.
 const ACCEL_OFFSET_ALIGN: u64 = 256;
 /// Size of each shared `DEVICE_LOCAL` slab buffer for sub-allocated BLAS/TLAS
-/// storage. Keeping ~30 slabs instead of ~3,500 individual `VkDeviceMemory`
+/// storage. Keeping ~30-100 slabs instead of ~10,000 individual `VkDeviceMemory`
 /// allocations eliminates WDDM per-submit residency-list overhead in
 /// `vkQueueSubmit2` (-12 to -18 ms/f in BLAS-heavy scenes like `house`).
+/// Small BLASes (`<= ACCEL_SMALL_CLASS_MAX`) use 8 MiB slabs so permanent small
+/// meshes do not pin 16 MiB slabs of streamed building BLASes alive.
+const ACCEL_SMALL_CLASS_MAX: u64 = 256 << 10;
+const ACCEL_SMALL_SLAB_BYTES: u64 = 8 << 20;
 const ACCEL_SLAB_BYTES: u64 = 16 << 20;
 /// Allocations larger than this use a dedicated `dev.buffer(...)`.
 const ACCEL_SLAB_MAX_ALLOC: u64 = 8 << 20;
+
+fn accel_slab_class(aligned: u64) -> (u8, u64) {
+    if aligned <= ACCEL_SMALL_CLASS_MAX {
+        (0, ACCEL_SMALL_SLAB_BYTES)
+    } else {
+        (1, ACCEL_SLAB_BYTES)
+    }
+}
 
 fn accel_slab_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -836,6 +848,8 @@ struct AccelFreeList {
     /// Sorted, non-overlapping `(offset, len)` free ranges.
     free: Vec<(u64, u64)>,
     live: usize,
+    used: u64,
+    max_free: u64,
 }
 
 impl AccelFreeList {
@@ -843,10 +857,19 @@ impl AccelFreeList {
         Self {
             free: vec![(0, cap)],
             live: 0,
+            used: 0,
+            max_free: cap,
         }
     }
 
+    fn refresh_max_free(&mut self) {
+        self.max_free = self.free.iter().map(|&(_, l)| l).max().unwrap_or(0);
+    }
+
     fn alloc(&mut self, len: u64) -> Option<u64> {
+        if self.max_free < len {
+            return None;
+        }
         for i in 0..self.free.len() {
             let (off, flen) = self.free[i];
             if flen >= len {
@@ -856,6 +879,10 @@ impl AccelFreeList {
                     self.free[i] = (off + len, flen - len);
                 }
                 self.live += 1;
+                self.used += len;
+                if flen == self.max_free {
+                    self.refresh_max_free();
+                }
                 return Some(off);
             }
         }
@@ -865,14 +892,17 @@ impl AccelFreeList {
     fn free(&mut self, off: u64, len: u64) {
         debug_assert!(self.live > 0);
         self.live -= 1;
+        self.used = self.used.saturating_sub(len);
         let idx = self.free.partition_point(|&(o, _)| o < off);
         self.free.insert(idx, (off, len));
+        let mut merged_len = len;
         // Coalesce with next range if adjacent.
         if idx + 1 < self.free.len() {
             let (o0, l0) = self.free[idx];
             let (o1, l1) = self.free[idx + 1];
             if o0 + l0 == o1 {
-                self.free[idx] = (o0, l0 + l1);
+                merged_len = l0 + l1;
+                self.free[idx] = (o0, merged_len);
                 self.free.remove(idx + 1);
             }
         }
@@ -881,15 +911,20 @@ impl AccelFreeList {
             let (o0, l0) = self.free[idx - 1];
             let (o1, l1) = self.free[idx];
             if o0 + l0 == o1 {
-                self.free[idx - 1] = (o0, l0 + l1);
+                merged_len = l0 + l1;
+                self.free[idx - 1] = (o0, merged_len);
                 self.free.remove(idx);
             }
+        }
+        if merged_len > self.max_free {
+            self.max_free = merged_len;
         }
     }
 }
 
 struct AccelSlab {
     id: u64,
+    class: u8,
     buf: Buf,
     list: AccelFreeList,
 }
@@ -903,9 +938,21 @@ struct AccelSlabPool {
 impl AccelSlabPool {
     fn alloc(&mut self, dev: &Device, size: u64) -> Result<(vk::Buffer, u64, AccelStore)> {
         let aligned = size.max(1).next_multiple_of(ACCEL_OFFSET_ALIGN);
+        let (class, slab_bytes) = accel_slab_class(aligned);
         let dev_key = dev.device.handle().as_raw();
         let slabs = self.by_dev.entry(dev_key).or_default();
-        for s in slabs.iter_mut() {
+        // Fullest-fit within the matching size class so sparser slabs drain
+        // completely and return their VRAM to WDDM.
+        let mut best: Option<(usize, u64)> = None;
+        for (idx, s) in slabs.iter().enumerate() {
+            if s.class == class && s.list.max_free >= aligned {
+                if best.is_none_or(|(_, u)| s.list.used > u) {
+                    best = Some((idx, s.list.used));
+                }
+            }
+        }
+        if let Some((idx, _)) = best {
+            let s = &mut slabs[idx];
             if let Some(offset) = s.list.alloc(aligned) {
                 return Ok((
                     s.buf.buffer,
@@ -921,20 +968,21 @@ impl AccelSlabPool {
         }
         let buf = dev
             .buffer(
-                ACCEL_SLAB_BYTES,
+                slab_bytes,
                 vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )
             .map_err(Error::Other)?;
         self.next_id += 1;
         let slab_id = self.next_id;
-        let mut list = AccelFreeList::new(ACCEL_SLAB_BYTES);
+        let mut list = AccelFreeList::new(slab_bytes);
         let offset = list
             .alloc(aligned)
-            .expect("aligned <= ACCEL_SLAB_MAX_ALLOC < ACCEL_SLAB_BYTES");
+            .expect("aligned <= ACCEL_SLAB_MAX_ALLOC < slab_bytes");
         let handle = buf.buffer;
         slabs.push(AccelSlab {
             id: slab_id,
+            class,
             buf,
             list,
         });
@@ -966,14 +1014,15 @@ impl AccelSlabPool {
             self.by_dev.remove(&dev_key);
             return;
         }
-        // Keep at most 1 empty slab as hysteresis to avoid alloc/free thrash at
-        // slab boundaries; free any additional empty slabs immediately.
-        let mut empty_seen = 0usize;
+        // Keep at most 1 empty slab per size class as hysteresis to avoid
+        // alloc/free thrash at slab boundaries; free any extra empty slabs.
+        let mut empty_seen = [0usize; 2];
         let mut i = 0;
         while i < slabs.len() {
             if slabs[i].list.live == 0 {
-                empty_seen += 1;
-                if empty_seen > 1 {
+                let c = (slabs[i].class as usize).min(1);
+                empty_seen[c] += 1;
+                if empty_seen[c] > 1 {
                     let s = slabs.swap_remove(i);
                     dev.free(&s.buf);
                     continue;

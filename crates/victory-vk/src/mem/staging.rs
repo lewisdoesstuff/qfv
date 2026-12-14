@@ -174,6 +174,7 @@ pub struct StagingRing {
     /// another family than graphics (`Queues::share`; with `async_compute`
     /// the compute family too).
     share: Option<crate::device::queues::Families>,
+    has_priority: bool,
 }
 
 /// `bci` `CONCURRENT` over `share` when given (Wave 10D).
@@ -227,6 +228,7 @@ impl StagingRing {
             max_slabs,
             inner: Mutex::new(Inner::default()),
             share: dev.queues.share(),
+            has_priority: dev.feats.priority.memory_priority != 0,
         })
     }
 
@@ -371,10 +373,15 @@ impl StagingRing {
         };
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let ai = vk::MemoryAllocateInfo::default()
+        let mut prio = vk::MemoryPriorityAllocateInfoEXT::default()
+            .priority(crate::vram::priority(crate::vram::Site::Buffer).unwrap_or(0.5));
+        let mut ai = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(ty)
             .push_next(&mut flags);
+        if self.has_priority && crate::vram::priority(crate::vram::Site::Buffer).is_some() {
+            ai = ai.push_next(&mut prio);
+        }
         // SAFETY: valid allocate info.
         let memory = match unsafe { d.allocate_memory(&ai, None) } {
             Ok(m) => m,

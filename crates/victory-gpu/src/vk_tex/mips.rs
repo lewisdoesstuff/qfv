@@ -1778,16 +1778,47 @@ fn succeed_with(lend: bool, link: bool, old: u64, new: u64) -> bool {
 }
 
 /// The successor [`release`] hands `handle`'s slots to: its handle and
-/// texture, if it is a live mip record with one.
-fn heir(m: &Mips, handle: u64) -> Option<(u64, Arc<VkTexture>)> {
-    let next = mip_record_ref(m, handle).ok()?.successor;
+/// texture, if it is a live mip record with one (or if `old` has a shown
+/// image that can be lent to `next` right before `old` leaves).
+fn heir(m: &mut Mips, handle: u64) -> Option<(u64, Arc<VkTexture>)> {
+    let (next, key, texinfo, shown) = {
+        let o = mip_record_ref(m, handle).ok()?;
+        (
+            o.successor,
+            o.key,
+            o.range.texinfo,
+            o.shown.as_ref().map(|s| (s.first, s.image.clone())),
+        )
+    };
     if next == 0 {
         return None;
     }
     FORGET_SUCCESSOR[0].fetch_add(1, Relaxed);
-    let vk = mip_record_ref(m, next).ok()?.vk.clone()?;
-    FORGET_SUCCESSOR[1].fetch_add(1, Relaxed);
-    Some((next, vk))
+    let n = mip_record(m, next).ok()?;
+    if let Some(vk) = n.vk.clone() {
+        FORGET_SUCCESSOR[1].fetch_add(1, Relaxed);
+        return Some((next, vk));
+    }
+    if succeed_on()
+        && n.shown.is_none()
+        && n.key == key
+        && n.range.texinfo == texinfo
+        && let Some((first, image)) = shown
+    {
+        let vk = handle_texture(TexKey::Handle(next), image.clone());
+        super::global().handle_insert(TexKey::Handle(next), &vk);
+        n.vk = Some(vk.clone());
+        n.shown = Some(Shown {
+            first,
+            image,
+            name: None,
+            whole: false,
+        });
+        INHERITED.fetch_add(1, Relaxed);
+        FORGET_SUCCESSOR[1].fetch_add(1, Relaxed);
+        return Some((next, vk));
+    }
+    None
 }
 
 /// The handle is the title's no longer: its record goes, its texture leaves
@@ -2132,7 +2163,7 @@ pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64
     // SAFETY: the caller's descriptions.
     let (words, view_words) = unsafe { (resource.read_unaligned(), desc.read_unaligned()) };
     let handle = u64::from(view_words[10]) | u64::from(view_words[11]) << 32;
-    let known = with_mips_ref(|m| match record_ref(m, handle) {
+    let _known = with_mips_ref(|m| match record_ref(m, handle) {
         Err(kind) => {
             premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}"));
             false
@@ -2150,9 +2181,6 @@ pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64
             true
         }
     });
-    if known {
-        let _ = texture(handle);
-    }
     if slot != 0 {
         crate::descriptor::create_placed_srv(std::ptr::null_mut(), resource, desc, slot);
     }
@@ -4346,12 +4374,12 @@ mod tests {
         let successor = |h: u64| with_mips_ref(|m| record_ref(m, h).map(|r| r.successor).ok());
         assert_eq!(successor(a), Some(0), "no link to another description");
         // The empty handle's link was made (same description), with no heir:
-        // B has no texture.
+        // neither empty nor B has a texture.
         assert_eq!(successor(empty), Some(b));
-        assert!(with_mips_ref(|m| heir(m, empty)).is_none());
+        assert!(with_mips(|m| heir(m, empty)).is_none());
         assert!(succeed_with(true, true, a, b));
         assert_eq!(successor(a), Some(b));
-        let heir_of_a = with_mips_ref(|m| heir(m, a)).expect("B has a texture");
+        let heir_of_a = with_mips(|m| heir(m, a)).expect("B has a texture");
         assert_eq!(heir_of_a.0, b);
         assert_eq!(heir_of_a.1.texture().image, shown_image(b).unwrap());
         // B shows an image now: a second lend is refused as such.
@@ -4363,7 +4391,7 @@ mod tests {
         assert_eq!(successor(a), Some(b), "no link without the switch");
         // A released successor is no heir; a stale old handle is counted.
         release(b);
-        assert!(with_mips_ref(|m| heir(m, a)).is_none());
+        assert!(with_mips(|m| heir(m, a)).is_none());
         release(a);
         let before = count(INHERIT_STALE);
         assert!(!succeed_with(true, true, a, c));

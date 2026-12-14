@@ -94,6 +94,7 @@ pub fn hash(va: u64) -> u32 {
 pub struct RemapTable {
     words: Vec<u64>,
     mask: u32,
+    used: usize,
 }
 
 impl RemapTable {
@@ -115,10 +116,11 @@ impl RemapTable {
         let mut slots = (live.len().max(1) * 2).next_power_of_two().max(2);
         let limit = (live.len() * 32).next_power_of_two().max(1024);
         loop {
-            if let Some(words) = fill(&live, slots) {
+            if let Some((words, used)) = fill(&live, slots) {
                 return RemapTable {
                     words,
                     mask: (slots - 1) as u32,
+                    used,
                 };
             }
             assert!(
@@ -128,6 +130,45 @@ impl RemapTable {
             );
             slots *= 2;
         }
+    }
+
+    /// Clones `self` and applies additive/overwrite `(console_va, host_va)`
+    /// entries in place without rehashing existing slots. Returns `None` if
+    /// load factor would exceed 0.5 or a probe would exceed [`MAX_PROBES`]
+    /// (caller falls back to [`Self::build`]).
+    pub fn clone_with_updates(&self, updates: &[(u64, u64)]) -> Option<RemapTable> {
+        let max_used = self.slots() / 2;
+        let mut next = self.clone();
+        for &(c, h) in updates {
+            if c == 0 || h == 0 {
+                continue;
+            }
+            let home = hash(c);
+            let mut placed = false;
+            for step in 0..MAX_PROBES {
+                let s = (home.wrapping_add(step) & next.mask) as usize;
+                let key = next.words[2 * s];
+                if key == c {
+                    next.words[2 * s + 1] = h;
+                    placed = true;
+                    break;
+                }
+                if key == 0 {
+                    if next.used >= max_used {
+                        return None;
+                    }
+                    next.words[2 * s] = c;
+                    next.words[2 * s + 1] = h;
+                    next.used += 1;
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                return None;
+            }
+        }
+        Some(next)
     }
 
     /// `[console_va, host_va]` per slot, `slots() * 2` words.
@@ -174,18 +215,35 @@ impl RemapTable {
             dst.len() >= self.words.len() * 2,
             "remap table: buffer too small"
         );
-        for (w, out) in self.words.iter().zip(dst.chunks_exact_mut(2)) {
-            out[0] = *w as u32;
-            out[1] = (*w >> 32) as u32;
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: little-endian `[u64]` has identical byte layout to
+            // `[lo_u32, hi_u32]` pairs and `dst` has at least `words.len()*2`
+            // elements.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.words.as_ptr().cast::<u32>(),
+                    dst.as_mut_ptr(),
+                    self.words.len() * 2,
+                );
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for (w, out) in self.words.iter().zip(dst.chunks_exact_mut(2)) {
+                out[0] = *w as u32;
+                out[1] = (*w >> 32) as u32;
+            }
         }
     }
 }
 
 /// Linear-probing insert of every entry into `slots` slots; `None` when one
 /// does not fit within [`MAX_PROBES`].
-fn fill(live: &[(u64, u64)], slots: usize) -> Option<Vec<u64>> {
+fn fill(live: &[(u64, u64)], slots: usize) -> Option<(Vec<u64>, usize)> {
     let mask = (slots - 1) as u32;
     let mut words = vec![0u64; slots * 2];
+    let mut used = 0usize;
     for &(c, h) in live {
         let home = hash(c);
         let mut placed = false;
@@ -193,6 +251,9 @@ fn fill(live: &[(u64, u64)], slots: usize) -> Option<Vec<u64>> {
             let s = (home.wrapping_add(step) & mask) as usize;
             let key = words[2 * s];
             if key == 0 || key == c {
+                if key == 0 {
+                    used += 1;
+                }
                 words[2 * s] = c;
                 words[2 * s + 1] = h;
                 placed = true;
@@ -203,7 +264,7 @@ fn fill(live: &[(u64, u64)], slots: usize) -> Option<Vec<u64>> {
             return None;
         }
     }
-    Some(words)
+    Some((words, used))
 }
 
 /// [`RemapTable::build`] as the plain pair: the flat `[console_va, host_va]`
@@ -1703,5 +1764,34 @@ mod tests {
         dev.free(&src_a);
         dev.free(&vb);
         k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn remap_table_clone_with_updates_patches_and_respects_load() {
+        let base: Vec<(u64, u64)> = (1u64..=10)
+            .map(|i| (0x1000_0000 + i * 0x100, 0x2000_0000 + i * 0x100))
+            .collect();
+        let t0 = RemapTable::build(&base);
+        // Overwrite an existing entry and add new entries within load <= 0.5.
+        let updates = [
+            (0x1000_0300, 0x9999_0300),
+            (0x1000_9000, 0x2000_9000),
+            (0x1000_9100, 0x2000_9100),
+        ];
+        let t1 = t0
+            .clone_with_updates(&updates)
+            .expect("should fit in 32-slot table");
+        assert_eq!(t1.lookup(0x1000_0300), Some(0x9999_0300));
+        assert_eq!(t1.lookup(0x1000_9000), Some(0x2000_9000));
+        assert_eq!(t1.lookup(0x1000_9100), Some(0x2000_9100));
+        assert_eq!(t1.lookup(0x1000_0100), Some(0x2000_0100));
+        // Original table untouched.
+        assert_eq!(t0.lookup(0x1000_0300), Some(0x2000_0300));
+        assert_eq!(t0.lookup(0x1000_9000), None);
+        // Exceeding 0.5 load returns None so caller falls back to full build.
+        let overflow: Vec<(u64, u64)> = (1u64..=40)
+            .map(|i| (0x3000_0000 + i * 0x100, 0x4000_0000 + i * 0x100))
+            .collect();
+        assert!(t1.clone_with_updates(&overflow).is_none());
     }
 }

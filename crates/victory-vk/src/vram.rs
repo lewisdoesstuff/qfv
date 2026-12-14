@@ -15,8 +15,11 @@ pub fn priority(site: Site) -> Option<f32> {
     Some(match site {
         Site::Sparse => 0.25,
         Site::Images => 0.75,
+        // Keep RT BLAS/TLAS slabs, RT build scratch, and descriptor buffers
+        // above cold image arenas (0.75) so WDDM never demotes active RT
+        // structures over PCIe near the VRAM budget.
+        Site::Buffer => 0.90,
         Site::Bar => 1.0,
-        Site::Buffer => 0.75,
     })
 }
 

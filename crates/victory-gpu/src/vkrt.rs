@@ -1118,7 +1118,7 @@ mod host {
         /// every TLAS built over the same BLAS set (`RemapCache`). A TLAS
         /// rebuilt in place (`tlas_inplace_on`) swaps in the set of its
         /// newest build ([`Owned::swap_refs`]).
-        refs: Mutex<Option<Arc<Vec<Arc<Owned>>>>>,
+        refs: Mutex<Option<Arc<RefSnap>>>,
         b: &'static Backend,
     }
 
@@ -1127,11 +1127,7 @@ mod host {
             Self::with_refs(b, accel, None)
         }
 
-        fn with_refs(
-            b: &'static Backend,
-            accel: Accel,
-            refs: Option<Arc<Vec<Arc<Owned>>>>,
-        ) -> Arc<Owned> {
+        fn with_refs(b: &'static Backend, accel: Accel, refs: Option<Arc<RefSnap>>) -> Arc<Owned> {
             rt10(R_AS_MADE, 1);
             Arc::new(Owned {
                 accel: Some(accel),
@@ -1144,7 +1140,7 @@ mod host {
         /// replaces what the last build named, which is returned (the
         /// building list holds it until it has run: traces of the old
         /// contents are before the rebuild on the card).
-        fn swap_refs(&self, refs: Arc<Vec<Arc<Owned>>>) -> Option<Arc<Vec<Arc<Owned>>>> {
+        fn swap_refs(&self, refs: Arc<RefSnap>) -> Option<Arc<RefSnap>> {
             self.refs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1277,12 +1273,68 @@ mod host {
         }
     }
 
+    /// Persistent BLAS-pin chain: incremental remap updates append only the
+    /// newly built BLASes onto the prior snapshot instead of cloning ~11k
+    /// `Arc<Owned>` every frame; compacted back to depth 0 on full rebuilds
+    /// (every 64 delta steps or on any BLAS removal).
+    struct RefSnap {
+        _prev: Option<Arc<RefSnap>>,
+        _added: Vec<Arc<Owned>>,
+        depth: u32,
+    }
+
     /// The BLAS remap table made for one BLAS set (`VkRtManager::blas_gen`)
     /// and the BLASes it names, which every TLAS built over it pins.
     struct RemapCache {
         generation: u64,
         table: Arc<RemapTable>,
-        refs: Arc<Vec<Arc<Owned>>>,
+        refs: Arc<RefSnap>,
+    }
+
+    /// Cached remap table plus incremental additive/overwrite deltas recorded
+    /// under `as_map.write()` since `cache.generation`. Lock order is always
+    /// `as_map` -> `remap_cache`.
+    #[derive(Default)]
+    struct RemapState {
+        cache: Option<RemapCache>,
+        /// Generation of `cache` that `pending_*` starts from (`None` if any
+        /// deletion/overflow invalidated incremental patching).
+        pending_from: Option<u64>,
+        pending_to: u64,
+        pending_pairs: Vec<(u64, u64)>,
+        pending_refs: Vec<Arc<Owned>>,
+    }
+
+    impl RemapState {
+        fn clear_pending(&mut self) {
+            self.pending_from = None;
+            self.pending_pairs.clear();
+            self.pending_refs.clear();
+        }
+
+        fn record_blas_deltas(
+            &mut self,
+            new_gen: u64,
+            pairs: impl Iterator<Item = (u64, u64, Arc<Owned>)>,
+        ) {
+            const MAX_PENDING: usize = 512;
+            if self.pending_from.is_some()
+                && self.pending_to + 1 == new_gen
+                && self.pending_pairs.len() < MAX_PENDING
+            {
+                for (va, addr, owned) in pairs {
+                    if self.pending_pairs.len() >= MAX_PENDING {
+                        self.clear_pending();
+                        return;
+                    }
+                    self.pending_pairs.push((va, addr));
+                    self.pending_refs.push(owned);
+                }
+                self.pending_to = new_gen;
+            } else {
+                self.clear_pending();
+            }
+        }
     }
 
     /// What one recording keeps for its builds: their scratch and the
@@ -1294,7 +1346,7 @@ mod host {
         held: Mutex<Vec<Arc<Owned>>>,
         /// The BLAS sets the TLASes this recording rebuilds in place named
         /// before (`Owned::swap_refs`).
-        held_refs: Mutex<Vec<Arc<Vec<Arc<Owned>>>>>,
+        held_refs: Mutex<Vec<Arc<RefSnap>>>,
         /// `(mapped_u64_ptr, u64_word_len)` of host-visible remap tables inside
         /// `self.scratch` to scan for GPU-stamped bit-63 BLAS liveness hits
         /// once the command buffer finishes (in `Drop`, before `scratch` is
@@ -1513,7 +1565,7 @@ mod host {
         /// Bumped (under the map's write lock) whenever a BLAS is added,
         /// replaced or removed: the key of `remap_cache`.
         blas_gen: AtomicU64,
-        remap_cache: Mutex<Option<RemapCache>>,
+        remap_cache: Mutex<RemapState>,
         /// `victory_vk::rt::CHUNK_STATS` at the last 10 s line.
         chunk_last: Mutex<[u64; 8]>,
         /// Frame index of the last periodic VRAM summary log.
@@ -1615,7 +1667,7 @@ mod host {
                 scratch_pool: Mutex::new(Vec::new()),
                 stock: Arc::new(ScratchStock::new(&b.dev, stock_cap(), stock_cap() / 2)),
                 blas_gen: AtomicU64::new(0),
-                remap_cache: Mutex::new(None),
+                remap_cache: Mutex::new(RemapState::default()),
                 chunk_last: Mutex::new([0; 8]),
                 last_log_frame: AtomicU64::new(0),
                 last_harvest_frame: AtomicU64::new(0),
@@ -1634,13 +1686,48 @@ mod host {
             let old = {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
                 let blas = entry.kind == AsKind::Blas;
+                let delta = blas.then(|| (dest_va, entry.accel.address(), entry.accel.clone()));
                 let old = map.insert(dest_va, entry);
-                if blas || old.as_ref().is_some_and(|o| o.kind == AsKind::Blas) {
-                    self.blas_gen.fetch_add(1, Ordering::Release);
+                let old_blas = old.as_ref().is_some_and(|o| o.kind == AsKind::Blas);
+                if blas || old_blas {
+                    let new_gen = self.blas_gen.fetch_add(1, Ordering::Release) + 1;
+                    let mut st = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(d) = delta {
+                        st.record_blas_deltas(new_gen, std::iter::once(d));
+                    } else {
+                        st.clear_pending();
+                    }
                 }
                 old
             };
             self.defer_old(old);
+        }
+
+        /// Batch-inserts BLAS entries under a single `as_map.write()` lock and
+        /// single `blas_gen` bump so `remap_for_tlas` can apply them
+        /// incrementally.
+        fn insert_blas_entries(&self, items: Vec<(u64, Entry)>) {
+            if items.is_empty() {
+                return;
+            }
+            let mut olds = Vec::new();
+            {
+                let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                let mut deltas = Vec::with_capacity(items.len());
+                for (va, entry) in items {
+                    debug_assert!(entry.kind == AsKind::Blas);
+                    deltas.push((va, entry.accel.address(), entry.accel.clone()));
+                    if let Some(old) = map.insert(va, entry) {
+                        olds.push(old);
+                    }
+                }
+                let new_gen = self.blas_gen.fetch_add(1, Ordering::Release) + 1;
+                let mut st = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
+                st.record_blas_deltas(new_gen, deltas.into_iter());
+            }
+            for old in olds {
+                self.defer_old(Some(old));
+            }
         }
 
         /// Reads back GPU-stamped bit-63 hits from completed remap tables and
@@ -1774,6 +1861,10 @@ mod host {
                     .collect();
                 if !gone.is_empty() {
                     self.blas_gen.fetch_add(1, Ordering::Release);
+                    self.remap_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_pending();
                 }
                 gone
             };
@@ -2212,6 +2303,10 @@ mod host {
                 let gone: Vec<Entry> = keys.into_iter().filter_map(|k| map.remove(&k)).collect();
                 if gone.iter().any(|e| e.kind == AsKind::Blas) {
                     self.blas_gen.fetch_add(1, Ordering::Release);
+                    self.remap_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_pending();
                 }
                 gone
             };
@@ -2656,6 +2751,7 @@ mod host {
                 .into_iter()
                 .zip(plans)
                 .filter(|(_, p)| p.same.is_none());
+            let mut new_entries: Vec<(u64, Entry)> = Vec::new();
             for (out, ((b, named), p)) in outs.into_iter().zip(to_build) {
                 let BlasOut { made, refit } = out;
                 let content = p.content.unwrap_or(0);
@@ -2664,11 +2760,11 @@ mod host {
                         let size = accel.size;
                         let owned = Owned::new(self.b, accel);
                         held.push(owned.clone());
-                        self.insert_entry(
+                        new_entries.push((
                             b.dest_va,
                             Entry::new(AsKind::Blas, owned, p.shape, p.updatable, p.desc)
                                 .with_content(content),
-                        );
+                        ));
                         rt10(if refit { R_BLAS_REFIT } else { R_BLAS_NEW }, 1);
                         size
                     }
@@ -2690,24 +2786,25 @@ mod host {
                 postbuild(b, size, done);
                 count(S_BLAS, "BLAS builds");
             }
+            drop(held);
+            self.insert_blas_entries(new_entries);
             built
         }
 
         /// The BLAS remap table of the current BLAS set and the BLASes it
         /// names: the cached one while no BLAS was added, replaced or removed
-        /// since it was made (`remap_cache_on`), else made from the map.
+        /// since it was made (`remap_cache_on`), incrementally patched on
+        /// additive/overwrite BLAS batches, else rebuilt from the map.
         /// `None`: the table cannot be placed.
-        fn remap_for_tlas(&self) -> Option<(Arc<RemapTable>, Arc<Vec<Arc<Owned>>>)> {
+        fn remap_for_tlas(&self) -> Option<(Arc<RemapTable>, Arc<RefSnap>)> {
+            const MAX_REF_CHAIN_DEPTH: u32 = 64;
             let t0 = std::time::Instant::now();
             let cache = remap_cache_on();
             if !cache {
                 // Switched off (an in-run A/B): pin nothing for it.
-                drop(
-                    self.remap_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take(),
-                );
+                let mut st = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
+                st.cache = None;
+                st.clear_pending();
             }
             let (generation, entries, refs) = {
                 let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
@@ -2715,11 +2812,47 @@ mod host {
                 // write lock, so the map is this generation's.
                 let generation = self.blas_gen.load(Ordering::Acquire);
                 if cache {
-                    let c = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(c) = c.as_ref().filter(|c| c.generation == generation) {
+                    let mut st = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(c) = st.cache.as_ref().filter(|c| c.generation == generation) {
                         rt10(R_REMAP_REUSED, 1);
                         rt10(R_REMAP_NS, t0.elapsed().as_nanos() as u64);
                         return Some((c.table.clone(), c.refs.clone()));
+                    }
+                    // Fast path: incrementally patch the cached table with the
+                    // few BLASes added/updated since `c.generation`, skipping
+                    // the 11k-entry BTreeMap walk and full rehash.
+                    let patched = st
+                        .cache
+                        .as_ref()
+                        .filter(|c| {
+                            st.pending_from == Some(c.generation)
+                                && st.pending_to == generation
+                                && c.refs.depth < MAX_REF_CHAIN_DEPTH
+                        })
+                        .and_then(|c| {
+                            c.table
+                                .clone_with_updates(&st.pending_pairs)
+                                .map(|t| (t, c.refs.clone(), c.refs.depth))
+                        });
+                    if let Some((patched, prev_refs, prev_depth)) = patched {
+                        let table = Arc::new(patched);
+                        let added = std::mem::take(&mut st.pending_refs);
+                        st.pending_pairs.clear();
+                        let refs = Arc::new(RefSnap {
+                            _prev: Some(prev_refs),
+                            _added: added,
+                            depth: prev_depth + 1,
+                        });
+                        st.cache = Some(RemapCache {
+                            generation,
+                            table: table.clone(),
+                            refs: refs.clone(),
+                        });
+                        st.pending_from = Some(generation);
+                        st.pending_to = generation;
+                        rt10(R_REMAP_MADE, 1);
+                        rt10(R_REMAP_NS, t0.elapsed().as_nanos() as u64);
+                        return Some((table, refs));
                     }
                 }
                 let (entries, refs): (Vec<(u64, u64)>, Vec<Arc<Owned>>) = map
@@ -2736,16 +2869,29 @@ mod host {
                 );
                 return None;
             };
-            let (table, refs) = (Arc::new(table), Arc::new(refs));
+            let table = Arc::new(table);
+            let refs = Arc::new(RefSnap {
+                _prev: None,
+                _added: refs,
+                depth: 0,
+            });
             if cache {
-                let mut c = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
                 // Generations only grow: keep the newest.
-                if c.as_ref().is_none_or(|c| c.generation < generation) {
-                    *c = Some(RemapCache {
+                if st.cache.as_ref().is_none_or(|c| c.generation < generation) {
+                    st.cache = Some(RemapCache {
                         generation,
                         table: table.clone(),
                         refs: refs.clone(),
                     });
+                    if self.blas_gen.load(Ordering::Acquire) == generation {
+                        st.pending_from = Some(generation);
+                        st.pending_to = generation;
+                        st.pending_pairs.clear();
+                        st.pending_refs.clear();
+                    } else {
+                        st.clear_pending();
+                    }
                 }
             }
             rt10(R_REMAP_MADE, 1);
@@ -2810,7 +2956,7 @@ mod host {
             keep: &RtKeep,
             dest_va: u64,
             storage: TlasStorage,
-            refs: &Arc<Vec<Arc<Owned>>>,
+            refs: &Arc<RefSnap>,
         ) -> vk::DeviceAddress {
             let owned = match storage {
                 TlasStorage::Fresh(tlas) => {
