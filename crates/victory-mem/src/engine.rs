@@ -2408,7 +2408,7 @@ impl Engine {
                     }
                     let protector = self.protector.get().map(|p| &**p);
                     if !matches!(
-                        self.fetch(page, protector),
+                        self.fetch(page, Some(offset as u32), protector),
                         Touch::Fetch(_) | Touch::Wait(_)
                     ) {
                         return false;
@@ -2549,14 +2549,14 @@ impl Engine {
                 // Never hold the protect lock across a copy-back or a wait:
                 // the submitting thread may need it meanwhile.
                 drop(p);
-                self.fetch(page, Some(protector.as_ref()))
+                self.fetch(page, Some(offset), Some(protector.as_ref()))
             }
         }
     }
 
     /// The no-access path of `on_touch`: acquire, copy back (or wait for the
     /// thread that does), then write-guard the page(s).
-    fn fetch(&self, page: PhysPage, protector: Option<&dyn Protector>) -> Touch {
+    fn fetch(&self, page: PhysPage, at: Option<u32>, protector: Option<&dyn Protector>) -> Touch {
         let pages = self.owners.adjacent_gpu_owned(page, fetch_batch_max());
         let ranges: Vec<PhysRange> = pages
             .iter()
@@ -2566,7 +2566,9 @@ impl Engine {
                 len: PAGE as u32,
             })
             .collect();
-        let plan = self.acquire(&ranges, false);
+        let mut plan = self.acquire(&ranges, false);
+        // W40-2: the access that asked (the copy-back check reads it).
+        plan.fault = at.map(|o| (page, o));
         // Always finish any pages WE transitioned to Fetching before waiting
         // on pages another thread is fetching (prevents any wait/fetch race).
         if !plan.fetch.is_empty() {
@@ -3772,6 +3774,7 @@ mod tests {
                 push_first: plan.push_first.clone(),
                 wait: plan.wait.clone(),
                 keep: plan.keep.clone(),
+                fault: plan.fault,
             });
             true
         }

@@ -5044,63 +5044,117 @@ fn claim_table_uavs_opt(
     }
     let mut complete = shaders.iter().all(|s| s.translated().is_some());
     static CLAIMS: AtomicU64 = AtomicU64::new(0);
-    each_table_uav(shaders, opt, |slot, offset| {
-        let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
-            complete = false;
-            return;
-        };
-        let Some(v) = crate::descriptor::view(table + u64::from(offset) * 4) else {
-            complete = false;
-            return;
-        };
-        if let crate::vkdesc::Plan::Buffer {
-            address,
-            len,
-            writable: true,
-            ..
-        } = crate::vkdesc::plan(&v, |r| {
-            crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
-        }) && len > 0
-        {
-            if table_uav_claim_max() != 0 && len > table_uav_claim_max() {
-                // Run 1248 (VICTORY_VK_CB_VERIFY=1): a 174 MB view over a
-                // pool of title CPU data, claimed whole, was copied back
-                // over live title pointers (the +0x4e9b54a crash).
-                static SKIPPED: AtomicU64 = AtomicU64::new(0);
-                let n = SKIPPED.fetch_add(1, Relaxed) + 1;
-                if n.is_power_of_two() {
-                    tracing::info!(
-                        count = n,
-                        address = format_args!("{address:#x}"),
-                        len,
-                        "vk: a table UAV buffer too large to claim as a GPU write (VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB)"
-                    );
-                }
+    let skip = table_uav_write_skip_on();
+    let verify = victory_vk::mem::copyback::verify_on();
+    for shader in shaders {
+        let stores = shader.translated().map(|t| t.stores);
+        if !table_uav_writes(stores, skip) {
+            // W40-2: a shader that cannot store to buffer memory writes none
+            // of its table UAV buffers (D3D12's `!stores` gate); `complete`
+            // stands (no write of it is unnamed).
+            static SKIPPED: AtomicU64 = AtomicU64::new(0);
+            let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    count = n,
+                    shader = %shader.hash,
+                    "vk: table UAVs of a shader that stores to no buffer not claimed as GPU writes \
+                     (VICTORY_VK_TABLE_UAV_WRITE_SKIP)"
+                );
+            }
+            continue;
+        }
+        each_table_uav(std::slice::from_ref(shader), opt, |slot, offset| {
+            let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
                 complete = false;
                 return;
-            }
-            rec.note_gpu_write_as(Range::new(address, len), "table-uav");
-            // Counted from each thread's count (vk-render-words-opt);
-            // the first claim at once, for its line.
-            std::thread_local! {
-                static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-            }
-            let first = CLAIMS.load(Relaxed) == 0;
-            if let Some((before, after)) = add_batched(&CLAIMS, &HERE, u64::from(!first) * 63 + 1) {
-                // Past a power of two from 1024 (`before` is then over 0).
-                if after >= 1024 && before.ilog2() != after.ilog2() {
-                    tracing::info!(count = after, "vk: table UAV buffers claimed as GPU writes");
-                } else if before == 0 {
-                    tracing::info!(
-                        address = format_args!("{address:#x}"),
-                        len,
-                        "vk: the first table UAV buffer claimed as a GPU write"
+            };
+            let Some(v) = crate::descriptor::view(table + u64::from(offset) * 4) else {
+                complete = false;
+                return;
+            };
+            if let crate::vkdesc::Plan::Buffer {
+                address,
+                len,
+                writable: true,
+                ..
+            } = crate::vkdesc::plan(&v, |r| {
+                crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
+            }) && len > 0
+            {
+                if table_uav_claim_max() != 0 && len > table_uav_claim_max() {
+                    // Run 1248 (VICTORY_VK_CB_VERIFY=1): a 174 MB view over a
+                    // pool of title CPU data, claimed whole, was copied back
+                    // over live title pointers (the +0x4e9b54a crash).
+                    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+                    let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            count = n,
+                            address = format_args!("{address:#x}"),
+                            len,
+                            "vk: a table UAV buffer too large to claim as a GPU write (VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB)"
+                        );
+                    }
+                    complete = false;
+                    return;
+                }
+                if verify {
+                    // W40-2 (`VICTORY_VK_CB_VERIFY=1` only): the claiming shader.
+                    rec.note_gpu_write_by(
+                        Range::new(address, len),
+                        "table-uav",
+                        &shader.hash,
+                        stores.unwrap_or(true),
                     );
+                } else {
+                    rec.note_gpu_write_as(Range::new(address, len), "table-uav");
+                }
+                // Counted from each thread's count (vk-render-words-opt);
+                // the first claim at once, for its line.
+                std::thread_local! {
+                    static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+                }
+                let first = CLAIMS.load(Relaxed) == 0;
+                if let Some((before, after)) =
+                    add_batched(&CLAIMS, &HERE, u64::from(!first) * 63 + 1)
+                {
+                    // Past a power of two from 1024 (`before` is then over 0).
+                    if after >= 1024 && before.ilog2() != after.ilog2() {
+                        tracing::info!(
+                            count = after,
+                            "vk: table UAV buffers claimed as GPU writes"
+                        );
+                    } else if before == 0 {
+                        tracing::info!(
+                            address = format_args!("{address:#x}"),
+                            len,
+                            "vk: the first table UAV buffer claimed as a GPU write"
+                        );
+                    }
                 }
             }
-        }
-    });
+        });
+    }
     complete
+}
+
+/// `VICTORY_VK_TABLE_UAV_WRITE_SKIP` (on; `=0`: every shader's table UAV
+/// buffers are claimed, as before; flips by bench lap). Run 2340: every hot
+/// zero-change copy-back stall (576 of 576 pages, 0 bytes changed) was a
+/// `table-uav` claim.
+fn table_uav_write_skip_on() -> bool {
+    crate::toggled!("VICTORY_VK_TABLE_UAV_WRITE_SKIP", on)
+}
+
+/// Whether [`claim_table_uavs_opt`] claims a shader's table UAV buffers:
+/// `stores` is its translation's ([`crate::pipeline::Translated::stores`];
+/// `None`: not translated, which may store). With `skip`, a shader known to
+/// store to no buffer claims none. Image stores do not count (`stores`
+/// leaves them out), so only this claim reads it: the texback, twin and
+/// alias walks ([`each_table_uav`]) are unchanged.
+fn table_uav_writes(stores: Option<bool>, skip: bool) -> bool {
+    !skip || stores != Some(false)
 }
 
 /// The view a table UAV at (root slot, table dword) names, if it is an
@@ -6441,6 +6495,20 @@ mod tests {
     use crate::queue::for_tests::{execute_lists, queue};
 
     const MIB: usize = 1 << 20;
+
+    /// W40-2 `VICTORY_VK_TABLE_UAV_WRITE_SKIP`: a shader known to store to
+    /// no buffer claims none of its table UAVs; one that stores, and one not
+    /// translated (it may store), still claim; with the switch off every
+    /// shader claims, as before.
+    #[test]
+    fn table_uav_write_skip_claims_only_shaders_that_may_store() {
+        assert!(!table_uav_writes(Some(false), true), "non-storing: skipped");
+        assert!(table_uav_writes(Some(true), true), "storing: claimed");
+        assert!(table_uav_writes(None, true), "untranslated: claimed");
+        for stores in [Some(false), Some(true), None] {
+            assert!(table_uav_writes(stores, false), "=0: {stores:?} claimed");
+        }
+    }
 
     /// vk-cut-sparse-dup: an unknown root SRV is named strongly to its
     /// 4 MiB cell's end and weakly past it.

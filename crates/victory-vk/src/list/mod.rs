@@ -3694,6 +3694,24 @@ impl Recorder {
         self.note_gpu_write(r);
     }
 
+    /// W40-2: [`note_gpu_write_as`](Self::note_gpu_write_as), and with the
+    /// copy-back check on (`VICTORY_VK_CB_VERIFY=1`) the claiming shader's
+    /// hash and whether it can store to buffer memory, for the check's
+    /// `vk copy_back claim sources` line. Callers use it only with the
+    /// check on.
+    pub fn note_gpu_write_by(
+        &mut self,
+        r: victory_mem::Range,
+        site: &'static str,
+        shader: &str,
+        stores: bool,
+    ) {
+        if crate::mem::copyback::verify_on() {
+            crate::mem::copyback::note_write_shader(r, shader, stores);
+        }
+        self.note_gpu_write_as(r, site);
+    }
+
     /// Keeps staging space alive until this list's epoch passes.
     pub fn hold(&mut self, t: Ticket) {
         self.staged.push(t);

@@ -77,6 +77,11 @@ pub struct CopyBackPlan {
     /// or inexact `push_first` runs). Main 12-03 (run 1180): they were
     /// dropped and the whole page came back from the card's older bytes.
     pub keep: Vec<PhysRange>,
+    /// W40-2: the access that asked for the copy-back, when a title fault
+    /// or a read at one place did: its page and offset in the page (for the
+    /// copy-back check's in/out of the claimed 4 KiB units). Nothing reads
+    /// it with the check off.
+    pub fault: Option<(PhysPage, u32)>,
 }
 
 /// `VICTORY_VK_KEEP_CPU` (on; `=0` off): a copy-back leaves the title's

@@ -102,9 +102,18 @@ fn log_cb_src(top: &[u64]) {
         return;
     };
     let (top_src, sites) = cb_src_fields(src, top);
+    let (faults, shaders) = cb_fault_fields(
+        CB_FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default(),
+    );
     tracing::info!(
         top_src = %top_src,
         sites = %sites,
+        faults = %faults,
+        shaders = %shaders,
         "vk copy_back claim sources (10 s, VICTORY_VK_CB_VERIFY=1)"
     );
 }
@@ -196,7 +205,7 @@ pub static VERIFY_WORDS: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
-pub(crate) fn verify_on() -> bool {
+pub fn verify_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_CB_VERIFY").is_ok_and(|v| v == "1"))
 }
@@ -213,6 +222,112 @@ pub(crate) fn note_write_site(r: victory_mem::Range, site: &'static str) {
     let mut m = WRITE_SITES.lock().unwrap_or_else(PoisonError::into_inner);
     m.get_or_insert_with(Default::default)
         .insert((r.start, r.end), site);
+}
+
+/// W40-2: the claiming shader of a write range (hash, whether it can store
+/// to buffer memory), as [`WRITE_SITES`]; check on only.
+type ShaderOf = (String, bool);
+static WRITE_SHADERS: std::sync::Mutex<Option<std::collections::HashMap<(u64, u64), ShaderOf>>> =
+    std::sync::Mutex::new(None);
+/// W40-2: the claiming shader of each page's last claim ([`CLAIM_SRC`]'s),
+/// for claims that named one.
+static CLAIM_SHADER: std::sync::Mutex<
+    Option<std::collections::HashMap<victory_mem::PhysPage, ShaderOf>>,
+> = std::sync::Mutex::new(None);
+
+/// [`crate::list::Recorder::note_gpu_write_by`]'s record (check on only).
+pub(crate) fn note_write_shader(r: victory_mem::Range, shader: &str, stores: bool) {
+    let mut m = WRITE_SHADERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let m = m.get_or_insert_with(Default::default);
+    match m.get_mut(&(r.start, r.end)) {
+        Some(e) if e.0 == shader && e.1 == stores => {}
+        _ => {
+            m.insert((r.start, r.end), (shader.to_owned(), stores));
+        }
+    }
+}
+
+/// The 4 KiB units of a 64 KiB page (bit `u`: `[u * 4 KiB, (u + 1) * 4 KiB)`)
+/// that the title range `r` covers, the page showing at `va`.
+fn claimed_units(r: victory_mem::Range, va: u64) -> u16 {
+    const UNIT: u64 = 0x1000;
+    let (from, to) = (r.start.max(va), r.end.min(va + PAGE));
+    if from >= to {
+        return 0;
+    }
+    let (first, last) = ((from - va) / UNIT, (to - va - 1) / UNIT);
+    (first..=last).fold(0u16, |m, u| m | 1 << u)
+}
+
+/// W40-2, the check's fault side of a window (`VICTORY_VK_CB_VERIFY=1`):
+/// faults that landed in a 4 KiB unit the page's last claim covers, outside
+/// them, on a page with no claim known; blocks the card changed inside and
+/// outside the claimed units; and per claiming shader (hash, stores): its
+/// copy-backs, faults in, faults out, blocks changed outside.
+#[derive(Default)]
+struct CbFaults {
+    fault_in: u32,
+    fault_out: u32,
+    fault_unclaimed: u32,
+    chg_in: u64,
+    chg_out: u64,
+    by_shader: std::collections::HashMap<ShaderOf, [u64; 4]>,
+}
+static CB_FAULTS: Mutex<Option<CbFaults>> = Mutex::new(None);
+
+/// One page's copy-back into [`CbFaults`]: `fault` is whether the fault
+/// that asked for it landed in the claimed units (`None`: none on this
+/// page, or no claim known with `claimed` false).
+fn add_cb_fault(
+    f: &mut CbFaults,
+    claimed: bool,
+    fault: Option<bool>,
+    chg: (u64, u64),
+    shader: Option<ShaderOf>,
+) {
+    match (claimed, fault) {
+        (false, Some(_)) => f.fault_unclaimed += 1,
+        (true, Some(true)) => f.fault_in += 1,
+        (true, Some(false)) => f.fault_out += 1,
+        _ => {}
+    }
+    f.chg_in += chg.0;
+    f.chg_out += chg.1;
+    if let Some(s) = shader {
+        let e = f.by_shader.entry(s).or_default();
+        e[0] += 1;
+        e[1] += u64::from(fault == Some(true) && claimed);
+        e[2] += u64::from(fault == Some(false) && claimed);
+        e[3] += chg.1;
+    }
+}
+
+/// [`CbFaults`]' fields: the totals, and the claiming shaders, most
+/// copy-backs first (eight): `hash/s(stores 1|0):copy-backs(in/out/chg_out)`.
+fn cb_fault_fields(f: CbFaults) -> (String, String) {
+    let totals = format!(
+        "fault_in={} fault_out={} fault_unclaimed={} chg_in={} chg_out={}",
+        f.fault_in, f.fault_out, f.fault_unclaimed, f.chg_in, f.chg_out
+    );
+    let mut by: Vec<(ShaderOf, [u64; 4])> = f.by_shader.into_iter().collect();
+    by.sort_unstable_by(|a, b| b.1[0].cmp(&a.1[0]).then(a.0.cmp(&b.0)));
+    let shaders = by
+        .iter()
+        .take(8)
+        .map(|((h, st), n)| {
+            format!(
+                "{}/s{}:{}({}/{}/{})",
+                &h[..h.len().min(16)],
+                u8::from(*st),
+                n[0],
+                n[1],
+                n[2],
+                n[3]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    (totals, shaders)
 }
 
 /// Called by the release for its lists' write ranges (check on only).
@@ -232,15 +347,41 @@ pub(crate) fn note_claim_sources(
             })
             .collect()
     };
-    let mut got: Vec<(victory_mem::PhysPage, victory_mem::Range, &'static str)> = Vec::new();
-    for (r, s) in writes.iter().zip(sites) {
+    let shaders: Vec<Option<ShaderOf>> = {
+        let m = WRITE_SHADERS.lock().unwrap_or_else(PoisonError::into_inner);
+        writes
+            .iter()
+            .map(|r| m.as_ref().and_then(|m| m.get(&(r.start, r.end)).cloned()))
+            .collect()
+    };
+    let mut got: Vec<(
+        victory_mem::PhysPage,
+        victory_mem::Range,
+        &'static str,
+        usize,
+    )> = Vec::new();
+    for (i, (r, s)) in writes.iter().zip(sites).enumerate() {
         for run in engine.pages.resolve(*r) {
-            got.push((run.page, *r, s));
+            got.push((run.page, *r, s, i));
+        }
+    }
+    {
+        let mut m = CLAIM_SHADER.lock().unwrap_or_else(PoisonError::into_inner);
+        let m = m.get_or_insert_with(Default::default);
+        for &(p, _, _, i) in &got {
+            match &shaders[i] {
+                Some(s) => {
+                    m.insert(p, s.clone());
+                }
+                None => {
+                    m.remove(&p);
+                }
+            }
         }
     }
     let mut m = CLAIM_SRC.lock().unwrap_or_else(PoisonError::into_inner);
     let m = m.get_or_insert_with(Default::default);
-    for (p, r, s) in got {
+    for (p, r, s, _) in got {
         m.insert(p, (r, s, frame));
     }
 }
@@ -639,6 +780,37 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
         } else {
             Vec::new()
         };
+        // W40-2 (check on only): per page, the 4 KiB units its last claim
+        // covers (at the alias the claim names), whether the fault that
+        // asked for it landed in them, and the claiming shader.
+        let units: Vec<(Option<u16>, Option<bool>, Option<ShaderOf>)> = if verify_on() {
+            let sh = CLAIM_SHADER.lock().unwrap_or_else(PoisonError::into_inner);
+            plan.fetch
+                .iter()
+                .zip(&claims)
+                .map(|(p, c)| {
+                    let mask = c.map(|(r, _, _)| {
+                        let vas = engine.pages.aliases(*p);
+                        let va = vas
+                            .iter()
+                            .copied()
+                            .find(|&v| r.start < v + PAGE && r.end > v)
+                            .or_else(|| vas.first().copied())
+                            .unwrap_or(0);
+                        claimed_units(r, va)
+                    });
+                    let fault = plan
+                        .fault
+                        .filter(|f| f.0 == *p)
+                        .map(|f| mask.unwrap_or(0) & 1 << (f.1 / 0x1000).min(15) != 0);
+                    let shader = sh.as_ref().and_then(|m| m.get(p).cloned());
+                    (mask, fault, shader)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut chg: Vec<(u64, u64)> = vec![(0, 0); units.len()];
         engine.with_page_bytes(&plan.fetch, &mut |ptrs| {
             for (k, (((p, s), page), story)) in ptrs
                 .iter()
@@ -682,6 +854,15 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                                 let card =
                                     unsafe { std::slice::from_raw_parts(s.ptr.add(i * bs), bs) };
                                 if victory_mem::engine::block_hash(card) != *want {
+                                    if let (Some((Some(mask), _, _)), Some(c)) =
+                                        (units.get(k), chg.get_mut(k))
+                                    {
+                                        if mask & 1 << ((i * bs) >> 12) != 0 {
+                                            c.0 += 1;
+                                        } else {
+                                            c.1 += 1;
+                                        }
+                                    }
                                     if let Some(base) =
                                         base.as_deref().filter(|b| b.len() == PAGE as usize)
                                     {
@@ -780,6 +961,13 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                 }
             }
         });
+        if !units.is_empty() {
+            let mut g = CB_FAULTS.lock().unwrap_or_else(PoisonError::into_inner);
+            let f = g.get_or_insert_with(Default::default);
+            for ((mask, fault, shader), c) in units.into_iter().zip(chg) {
+                add_cb_fault(f, mask.is_some(), fault, c, shader);
+            }
+        }
         ring.commit(&tickets, epoch);
         CB_SPLIT[2].fetch_add(
             t_wb.elapsed().as_nanos() as u64,
@@ -1369,5 +1557,39 @@ mod tests {
             sites,
             "unknown:2(3b) copy-dst:1(2b) value-8:1(0b) value-run:1(0b)"
         );
+    }
+
+    /// W40-2: a claim's 4 KiB units in its 64 KiB page, at the alias it
+    /// names; a range that misses the page covers none.
+    #[test]
+    fn claimed_units_cover_the_4k_units_a_claim_touches() {
+        let va = 0xe55b_a0000u64;
+        let r = |s: u64, len: u64| Range::new(s, len);
+        // The run 2340 buffer: 0xe55bae000 + 0x1eb0 is units 14 and 15.
+        assert_eq!(claimed_units(r(0xe55b_ae000, 0x1eb0), va), 0b11 << 14);
+        assert_eq!(claimed_units(r(va, 0x1000), va), 1);
+        assert_eq!(claimed_units(r(va + 0xfff, 2), va), 0b11);
+        assert_eq!(claimed_units(r(va - 0x1000, 0x30000), va), u16::MAX);
+        assert_eq!(claimed_units(r(va + PAGE, 0x1000), va), 0);
+        assert_eq!(claimed_units(r(va - 0x1000, 0x1000), va), 0);
+    }
+
+    /// W40-2: faults in and out of the claimed units, a page with no claim,
+    /// and per shader, as the check's line shows them.
+    #[test]
+    fn cb_faults_split_in_and_out_of_the_claim_per_shader() {
+        let mut f = CbFaults::default();
+        let sh = |h: &str, st: bool| Some((h.to_owned(), st));
+        add_cb_fault(&mut f, true, Some(false), (0, 0), sh("aa11", false));
+        add_cb_fault(&mut f, true, Some(false), (0, 2), sh("aa11", false));
+        add_cb_fault(&mut f, true, Some(true), (3, 1), sh("bb22", true));
+        add_cb_fault(&mut f, true, None, (1, 0), sh("bb22", true));
+        add_cb_fault(&mut f, false, Some(false), (0, 0), None);
+        let (totals, shaders) = cb_fault_fields(f);
+        assert_eq!(
+            totals,
+            "fault_in=1 fault_out=2 fault_unclaimed=1 chg_in=4 chg_out=3"
+        );
+        assert_eq!(shaders, "aa11/s0:2(0/2/2) bb22/s1:2(1/0/1)");
     }
 }
