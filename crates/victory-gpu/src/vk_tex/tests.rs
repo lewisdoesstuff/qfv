@@ -116,6 +116,9 @@ mod clobber;
 // vk-w16b: the mips worker's re-points wait for their views' gate
 // (`tests/views_first.rs`).
 mod views_first;
+// W42-2: the frame's upload budget on the batched walk and its round robin
+// (`tests/budget.rs`).
+mod budget;
 
 // ---- descriptions (the decode tests' helpers) ----
 

@@ -2178,6 +2178,10 @@ fn tex_emit_overlap_on() -> bool {
 
 /// `VICTORY_VK_TEX_BATCH` (64): textures a batch takes.
 fn tex_batch_max() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEX_BATCH_TEST.with(std::cell::Cell::get) {
+        return n.max(1);
+    }
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("VICTORY_VK_TEX_BATCH")
@@ -2188,8 +2192,140 @@ fn tex_batch_max() -> usize {
     })
 }
 
+/// W42-2 (`VICTORY_VK_TEX_BUDGET_US`, default 8000; `=0` off): the µs a
+/// frame's release hook walks may spend in all (the ~23 submissions of a
+/// frame share it). Once spent, a walk stops before its next batch (the
+/// serial walk: before its next texture). What it leaves waits in `pending`,
+/// and the next walk starts where this one stopped (`Table::budget_cursor`).
+/// The first walk of a frame always does one batch, so even a single giant
+/// texture finishes. Off for the first 600 frames (boot and loading).
+fn tex_budget_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("VICTORY_VK_TEX_BUDGET_US")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(8000)
+    })
+}
+
+/// The frame whose walks [`BUDGET_USED_US`] counts, and their µs so far.
+static BUDGET_FRAME: AtomicU64 = AtomicU64::new(0);
+static BUDGET_USED_US: AtomicU64 = AtomicU64::new(0);
+
+/// One hook call's share of the frame's budget ([`tex_budget_us`]).
+struct WalkBudget {
+    /// When the call began; `None`: no budget for this call.
+    start: Option<std::time::Instant>,
+    limit_us: u64,
+    /// What the frame's earlier calls spent.
+    used_before: u64,
+    /// The frame's first call: it always does one batch.
+    first: bool,
+    /// A test's budget: over after this many batches.
+    #[cfg(test)]
+    test_batches: Option<u32>,
+}
+
+impl WalkBudget {
+    fn begin() -> WalkBudget {
+        #[cfg(test)]
+        if let Some(n) = TEX_BUDGET_TEST.with(std::cell::Cell::get) {
+            return WalkBudget {
+                start: Some(std::time::Instant::now()),
+                limit_us: u64::MAX,
+                used_before: 0,
+                first: true,
+                test_batches: Some(n),
+            };
+        }
+        let limit_us = tex_budget_us();
+        let frame = u64::from(crate::frame::current());
+        let mut b = WalkBudget {
+            start: None,
+            limit_us,
+            used_before: 0,
+            first: false,
+            #[cfg(test)]
+            test_batches: None,
+        };
+        if limit_us == 0 || frame <= 600 {
+            return b;
+        }
+        if BUDGET_FRAME.swap(frame, Relaxed) != frame {
+            BUDGET_USED_US.store(0, Relaxed);
+            b.first = true;
+        }
+        b.used_before = BUDGET_USED_US.load(Relaxed);
+        b.start = Some(std::time::Instant::now());
+        b
+    }
+
+    fn on(&self) -> bool {
+        self.start.is_some()
+    }
+
+    /// Whether the walk stops before its next batch (or texture), `done`
+    /// of them done in this call.
+    fn over(&self, done: u32) -> bool {
+        let Some(t) = self.start else {
+            return false;
+        };
+        if self.first && done == 0 {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(n) = self.test_batches {
+            return done >= n;
+        }
+        self.used_before + t.elapsed().as_micros() as u64 >= self.limit_us
+    }
+
+    /// The call's time, into the frame's.
+    fn end(&self) {
+        #[cfg(test)]
+        if self.test_batches.is_some() {
+            return;
+        }
+        if let Some(t) = self.start {
+            BUDGET_USED_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        }
+    }
+}
+
+/// The walk's next pending texture. `rotate` (a budget is on): the first at
+/// or after `*cursor`, else the first (wrapping round), and `*cursor` moves
+/// past it, so a walk the budget stops leaves the cursor where the next
+/// one starts, and every pending texture gets its turn in id order however
+/// often lower ids are marked again. Otherwise the first, as ever.
+fn pop_pending(
+    pending: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+    cursor: &mut u32,
+    rotate: bool,
+) -> Option<(TextureId, BTreeSet<u32>)> {
+    if !rotate {
+        return pending.pop_first();
+    }
+    let at = pending
+        .range(TextureId(*cursor)..)
+        .next()
+        .map(|(id, _)| *id);
+    let entry = match at {
+        Some(id) => pending.remove_entry(&id),
+        None => pending.pop_first(),
+    };
+    if let Some((id, _)) = &entry {
+        *cursor = id.0.wrapping_add(1);
+    }
+    entry
+}
+
 #[cfg(test)]
 thread_local! {
+    /// W42-2: a test's batch size, and its budget (over after this many
+    /// batches; `None`: the env's).
+    static TEX_BATCH_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEX_BUDGET_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// A test's choice of walk (`None`: the env's).
     static TEX_PAR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEX_PAR_THREADS_TEST: std::cell::Cell<Option<usize>> =
@@ -2273,6 +2409,10 @@ struct TexHookStats {
     /// Wave 40-5: turns of big uncached class A textures taken on the
     /// walk's thread before the batch's pool ([`Textures::run_batch_par`]).
     wc_unnest: AtomicU64,
+    /// W42-2 ([`tex_budget_us`]): walks the budget stopped, and the
+    /// textures they left waiting.
+    budget_stops: AtomicU64,
+    budget_deferred: AtomicU64,
     last_ms: AtomicU64,
     hot: OnceLock<Mutex<HashMap<u32, HotTex>>>,
 }
@@ -2379,6 +2519,8 @@ static TEX_HOOK_STATS: TexHookStats = TexHookStats {
     sup_same_bytes: AtomicU64::new(0),
     sup_eager_bytes: AtomicU64::new(0),
     wc_unnest: AtomicU64::new(0),
+    budget_stops: AtomicU64::new(0),
+    budget_deferred: AtomicU64::new(0),
     last_ms: AtomicU64::new(0),
     hot: OnceLock::new(),
 };
@@ -2504,6 +2646,8 @@ impl TexHookStats {
         let sup_eager_mb = self.sup_eager_bytes.swap(0, Relaxed) >> 20;
         let (wc_scratch_n, wc_scratch_bytes) = victory_vk::tex::take_wc_scratch();
         let wc_unnest_n = self.wc_unnest.swap(0, Relaxed);
+        let budget_stops = self.budget_stops.swap(0, Relaxed);
+        let budget_deferred = self.budget_deferred.swap(0, Relaxed);
         let (imp_cached, imp_uncached, imp_live) = victory_vk::mem::host_import::uncached_counts();
         let eager = &global().eager;
         let eager_now = [
@@ -2641,6 +2785,9 @@ impl TexHookStats {
                 eager.worker.load(Relaxed)
             ),
             hold = coalesce_hold_on(),
+            budget_us = tex_budget_us(),
+            budget_defer = %format_args!("{budget_stops}/{budget_deferred}"),
+            prep_split = %victory_vk::tex::take_prep_split_report(),
             top = %top_str.join(" "),
             "vk tex_hook 10s split"
         );
@@ -2668,6 +2815,9 @@ struct Table {
     /// was put back on every call of the frame, each a visit for nothing).
     held: BTreeMap<TextureId, BTreeSet<u32>>,
     held_frame: u32,
+    /// W42-2: where the next budgeted walk starts popping `pending` (the id
+    /// after the last one a walk the budget stopped popped; [`pop_pending`]).
+    budget_cursor: u32,
 }
 
 /// The counters (the house report logs them). `created`, `retired`,
@@ -5047,51 +5197,23 @@ impl Textures {
         // a later frame (`hold`), else into `back` as before.
         let mut held: BTreeMap<TextureId, BTreeSet<u32>> = BTreeMap::new();
         let mut stopped = false;
-        // Per-FRAME texture upload budget (`VICTORY_VK_TEX_BUDGET_US`, e.g.
-        // 5000 = 5 ms/frame total across all ~23 submissions of a frame; 0 = off).
-        let frame_budget_us: u64 = {
-            static US: OnceLock<u64> = OnceLock::new();
-            *US.get_or_init(|| {
-                std::env::var("VICTORY_VK_TEX_BUDGET_US")
-                    .ok()
-                    .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(0)
-            })
-        };
-        static BUDGET_FRAME: AtomicU64 = AtomicU64::new(0);
-        static BUDGET_USED_US: AtomicU64 = AtomicU64::new(0);
-        let cur_frame = u64::from(crate::frame::current());
-        let budget_active = frame_budget_us > 0 && cur_frame > 600;
-        let mut frame_started_here = false;
-        if budget_active && BUDGET_FRAME.swap(cur_frame, Relaxed) != cur_frame {
-            BUDGET_USED_US.store(0, Relaxed);
-            frame_started_here = true;
-        }
-        let t_sub = if budget_active {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
-        let used_before = if budget_active {
-            BUDGET_USED_US.load(Relaxed)
+        // W42-2: the frame's upload budget ([`tex_budget_us`]), on every
+        // walk. `done`: batches (the serial walk: textures) this call did;
+        // `budget_stop`: the budget stopped it; `cursor`: where it pops
+        // `pending` from ([`pop_pending`], rotating while a budget is on).
+        let budget = WalkBudget::begin();
+        let rotate = budget.on();
+        let mut done = 0u32;
+        let mut budget_stop = false;
+        let mut cursor = if rotate {
+            lock(&self.table).budget_cursor
         } else {
             0
-        };
-        let mut visited_any = false;
-        let over_budget = |visited_any: bool| -> bool {
-            let Some(t) = t_sub else {
-                return false;
-            };
-            // Always allow at least 1 texture per frame for forward progress.
-            if frame_started_here && !visited_any {
-                return false;
-            }
-            used_before + t.elapsed().as_micros() as u64 >= frame_budget_us
         };
         // vk-tex-hook-opt: the batched walk (`VICTORY_VK_TEX_PAR`, on) has
         // the serial one's rules (`begin_visit` / `finish_visit`); only the
         // CPU halves run on the pool, the card halves stay on this thread.
-        let use_batch = card.supports_batch_upload() && tex_par_on() && !budget_active;
+        let use_batch = card.supports_batch_upload() && tex_par_on();
         let t_walk = std::time::Instant::now();
         if use_batch && tex_par_begin_on() {
             // vk-tex-hook-round2: this thread takes the items (one `table`
@@ -5103,12 +5225,19 @@ impl Textures {
             let mut emit: Vec<(bool, tex::PreparedUpload)> = Vec::new();
             TEX_HOOK_STATS.calls.fetch_add(1, Relaxed);
             while !stopped {
+                // W42-2: the budget is looked at before each batch.
+                if budget.over(done) {
+                    stopped = true;
+                    budget_stop = true;
+                    break;
+                }
                 let t_col = std::time::Instant::now();
                 let mut took: Vec<(Work, Option<std::sync::Weak<VkTexture>>)> = Vec::new();
                 {
                     let mut table = lock(&self.table);
                     while took.len() < batch_max {
-                        let Some((id, subs)) = table.pending.pop_first() else {
+                        let Some((id, subs)) = pop_pending(&mut table.pending, &mut cursor, rotate)
+                        else {
                             break;
                         };
                         let ranges = fresh.remove(&id);
@@ -5172,7 +5301,7 @@ impl Textures {
                 if items.is_empty() {
                     continue;
                 }
-                if self.run_batch_par(
+                let full = self.run_batch_par(
                     &**card,
                     rec,
                     seq,
@@ -5182,7 +5311,9 @@ impl Textures {
                     &mut back,
                     &mut deferred,
                     if hold { Some(&mut held) } else { None },
-                ) {
+                );
+                done += 1;
+                if full {
                     stopped = true;
                 }
             }
@@ -5210,10 +5341,18 @@ impl Textures {
             let mut fresh_iter = fresh_order.into_iter().peekable();
             TEX_HOOK_STATS.calls.fetch_add(1, Relaxed);
             while !stopped {
+                // W42-2: the budget is looked at before each batch.
+                if budget.over(done) {
+                    stopped = true;
+                    budget_stop = true;
+                    break;
+                }
                 let t_col = std::time::Instant::now();
                 let mut batch: Vec<BatchItem> = Vec::new();
                 while batch.len() < batch_max {
-                    let Some((id, subs)) = lock(&self.table).pending.pop_first() else {
+                    let Some((id, subs)) =
+                        pop_pending(&mut lock(&self.table).pending, &mut cursor, rotate)
+                    else {
                         break;
                     };
                     let ranges = fresh.remove(&id);
@@ -5262,7 +5401,9 @@ impl Textures {
                 if batch.is_empty() {
                     break;
                 }
-                if self.run_batch(&**card, rec, uploads, batch, &mut back) {
+                let full = self.run_batch(&**card, rec, uploads, batch, &mut back);
+                done += 1;
+                if full {
                     stopped = true;
                 }
             }
@@ -5282,11 +5423,14 @@ impl Textures {
             let t_ser = std::time::Instant::now();
             TEX_HOOK_STATS.calls.fetch_add(1, Relaxed);
             loop {
-                if over_budget(visited_any) {
+                if budget.over(done) {
                     stopped = true;
+                    budget_stop = true;
                     break;
                 }
-                let Some((id, subs)) = lock(&self.table).pending.pop_first() else {
+                let Some((id, subs)) =
+                    pop_pending(&mut lock(&self.table).pending, &mut cursor, rotate)
+                else {
                     break;
                 };
                 let ranges = fresh.remove(&id);
@@ -5296,7 +5440,7 @@ impl Textures {
                     dirty: ranges.is_some(),
                     ranges: ranges.unwrap_or_default(),
                 };
-                visited_any = true;
+                done += 1;
                 if self.visit(
                     &**card,
                     rec,
@@ -5314,8 +5458,9 @@ impl Textures {
                 let Some(ranges) = fresh.remove(&id) else {
                     continue; // merged into a pending one above
                 };
-                if !stopped && over_budget(visited_any) {
+                if !stopped && budget.over(done) {
                     stopped = true;
+                    budget_stop = true;
                 }
                 if stopped {
                     self.defer(&**card, seq, id, ranges, &mut deferred);
@@ -5327,7 +5472,7 @@ impl Textures {
                     ranges,
                     dirty: true,
                 };
-                visited_any = true;
+                done += 1;
                 if self.visit(
                     &**card,
                     rec,
@@ -5348,12 +5493,16 @@ impl Textures {
                 .fetch_add(t_walk.elapsed().as_nanos() as u64, Relaxed);
             TEX_HOOK_STATS.maybe_report();
         }
-        if let Some(t) = t_sub {
-            BUDGET_USED_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
-        }
+        budget.end();
         let mut skipped = 0;
         {
             let mut table = lock(&self.table);
+            if budget_stop {
+                // The next budgeted walk starts after the last texture this
+                // one popped (W42-2: no texture waits behind ids marked
+                // again every frame).
+                table.budget_cursor = cursor;
+            }
             let waiting = table.pending.len() as u64;
             if stopped {
                 skipped = waiting;
@@ -5388,6 +5537,10 @@ impl Textures {
         if stopped && skipped > 0 {
             self.counts.walk_stopped.fetch_add(1, Relaxed);
             self.counts.walk_skipped.fetch_add(skipped, Relaxed);
+        }
+        if budget_stop {
+            TEX_HOOK_STATS.budget_stops.fetch_add(1, Relaxed);
+            TEX_HOOK_STATS.budget_deferred.fetch_add(skipped, Relaxed);
         }
     }
 

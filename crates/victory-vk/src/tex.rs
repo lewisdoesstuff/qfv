@@ -1210,6 +1210,75 @@ pub fn take_wc_scratch() -> (u64, u64) {
     )
 }
 
+/// W42-2 (F0): [`prepare_upload_ring_planned`]'s steps by source class
+/// (A: class A title memory in place, B: section pages, C: card memory
+/// through the BAR), since the last [`take_prep_split_report`]: the calls
+/// that got as far as their class, then the ns of each step.
+/// - [`PREP_RESOLVE`]: the layout, shape, pieces and presence of the jobs;
+/// - [`PREP_HASH`]: the hash before staging (`First`, or the stripes a
+///   partial upload compares);
+/// - [`PREP_RING`]: the staging ring's room;
+/// - [`PREP_DETILE`]: the copy (with its fused hash), the BAR read and the
+///   detile.
+static PREP_SPLIT: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+const PREP_RESOLVE: usize = 1;
+const PREP_HASH: usize = 2;
+const PREP_RING: usize = 3;
+const PREP_DETILE: usize = 4;
+
+/// One call's clock for [`PREP_SPLIT`]: each [`lap`](Self::lap) adds the
+/// time since the last one to a step.
+struct PrepLap {
+    class: usize,
+    at: std::time::Instant,
+}
+
+impl PrepLap {
+    /// From `start` (the call's start), the call counted under `class`.
+    fn start(class: usize, start: std::time::Instant) -> PrepLap {
+        PREP_SPLIT[class][0].fetch_add(1, Ordering::Relaxed);
+        PrepLap { class, at: start }
+    }
+
+    fn lap(&mut self, step: usize) {
+        let now = std::time::Instant::now();
+        PREP_SPLIT[self.class][step].fetch_add(
+            now.duration_since(self.at).as_nanos() as u64,
+            Ordering::Relaxed,
+        );
+        self.at = now;
+    }
+}
+
+/// `A[n=.. r=.. h=.. g=.. d=..] B[...] C[...]` since the last call: per
+/// source class, the calls, then the ms of resolve, hash, ring and detile
+/// ([`PREP_SPLIT`]); a class with no call is left out (`-` for none).
+pub fn take_prep_split_report() -> String {
+    let mut out = String::new();
+    for (k, name) in ["A", "B", "C"].iter().enumerate() {
+        let c: [u64; 5] = std::array::from_fn(|i| PREP_SPLIT[k][i].swap(0, Ordering::Relaxed));
+        if c[0] == 0 {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let ms = |ns: u64| ns as f64 / 1e6;
+        out.push_str(&format!(
+            "{name}[n={} r={:.1} h={:.1} g={:.1} d={:.1}]",
+            c[0],
+            ms(c[PREP_RESOLVE]),
+            ms(c[PREP_HASH]),
+            ms(c[PREP_RING]),
+            ms(c[PREP_DETILE])
+        ));
+    }
+    if out.is_empty() {
+        out.push('-');
+    }
+    out
+}
+
 /// Where a class A title address's bytes are read: at `to + (va - base)`
 /// (the scratch they were copied into), or at the address itself
 /// ([`Rebase::NONE`]).
@@ -2071,6 +2140,8 @@ pub fn prepare_upload_ring_planned(
     subresources: &[u32],
     plan: Option<HashPlan<'_>>,
 ) -> Result<PreparedUpload> {
+    // W42-2 (F0): the call's steps ([`PREP_SPLIT`]).
+    let t_start = std::time::Instant::now();
     let Some(src) = &t.desc.source else {
         return Err(Error::Other(format!(
             "texture {:?} has no title source to upload",
@@ -2161,6 +2232,17 @@ pub fn prepare_upload_ring_planned(
             jobs.iter().map(|j| j.sub.range),
         )
     };
+    let mut lap = PrepLap::start(
+        if class_b {
+            1
+        } else if is_bar {
+            2
+        } else {
+            0
+        },
+        t_start,
+    );
+    lap.lap(PREP_RESOLVE);
     let mut hash_skipped: Vec<u32> = Vec::new();
     let mut hash_skipped_bytes = 0u64;
     let mut new_hashes: Vec<(u32, u64)> = Vec::new();
@@ -2350,6 +2432,7 @@ pub fn prepare_upload_ring_planned(
         }
         jobs = kept;
         if jobs.is_empty() {
+            lap.lap(PREP_HASH);
             hash_skipped.sort_unstable();
             let not_done = asked
                 .into_iter()
@@ -2364,6 +2447,7 @@ pub fn prepare_upload_ring_planned(
             return Ok(out);
         }
     }
+    lap.lap(PREP_HASH);
     // `Fused` / `CopyOnly`: hashed by the copy below.
     let fuse = plan.filter(|p| p.mode != HashMode::First);
 
@@ -2396,6 +2480,7 @@ pub fn prepare_upload_ring_planned(
         staged.truncate(keep);
     }
     jobs.truncate(staged.len());
+    lap.lap(PREP_RING);
     let any_cpu = !jobs.is_empty();
     // Class C jobs whose rows the card copies out of the BAR arena (below).
     let mut bar: Vec<Option<BarCopy>> = Vec::new();
@@ -2594,6 +2679,7 @@ pub fn prepare_upload_ring_planned(
             Ok(())
         }
     };
+    lap.lap(PREP_DETILE);
     if let Err(e) = detiled {
         cancel(ring, &staged);
         return Err(e);
@@ -3306,6 +3392,32 @@ mod tests {
 
     fn e(n: u64) -> GpuEpoch {
         GpuEpoch([n, 0, 0])
+    }
+
+    /// W42-2 (F0): a call's laps land in its class's steps, and the report
+    /// takes them (only this test takes the report; other tests' prepares
+    /// may add calls meanwhile, never take them away).
+    #[test]
+    fn prep_split_counts_a_calls_steps_under_its_class() {
+        let start = std::time::Instant::now() - std::time::Duration::from_millis(3);
+        let mut lap = PrepLap::start(2, start);
+        lap.lap(PREP_RESOLVE);
+        lap.lap(PREP_DETILE);
+        let report = take_prep_split_report();
+        let at = report.find("C[n=").expect("class C reported");
+        let c = &report[at + 2..at + report[at..].find(']').unwrap()];
+        let field = |k: &str| -> f64 {
+            c.split(' ')
+                .find_map(|kv| kv.strip_prefix(k))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert!(field("n=") >= 1.0, "{report}");
+        assert!(
+            field("r=") >= 2.9,
+            "the resolve lap holds the 3 ms before it: {report}"
+        );
     }
 
     // ---- CPU: `dirty_subresources` ------------------------------------------
