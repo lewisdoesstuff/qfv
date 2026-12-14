@@ -17,6 +17,19 @@ supply your own files. This project is not affiliated with or endorsed by any
 platform holder, developer, or publisher. See
 [docs/asset-policy.md](docs/asset-policy.md).
 
+## Visual fidelity
+
+Performance in QFV comes from the Vulkan backend, direct SPIR-V translation,
+memory engine, and submission pipeline, not from cutting visual quality behind
+the scenes. By default, QFV does **not**:
+
+- replace console shaders with simplified or hand-written substitutes;
+- lower texture resolution, mip levels, draw distance (LOD), or render scale
+  below the console profile unless you explicitly change them in the launcher or
+  configuration;
+- strip post-processing, lighting, shadows, or ray-tracing effects; or
+- silently downgrade shader precision with 16-bit or fast-math shortcuts.
+
 ## Quick start (Launcher)
 
 1. Run **`victory-launcher.exe`** (next to `victory.exe`).
