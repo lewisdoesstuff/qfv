@@ -1222,11 +1222,18 @@ impl Space for WinSpace {
                 mem::PAGE_READWRITE,
             )
         };
+        // W43: the title heap's blocks are class A texture sources; known
+        // committed for their uploads (`victory_mem::committed`).
+        if !p.is_null() {
+            victory_mem::committed::note_committed(at, len, mem::PAGE_READWRITE);
+        }
         !p.is_null()
     }
 
     fn decommit(&self, at: u64, len: u64) {
         use windows_sys::Win32::System::Memory as mem;
+        // W43: out of the table before it goes.
+        victory_mem::committed::note_going(at, len);
         // SAFETY: inside a range `reserve` returned; nothing uses it (the
         // card is past the free).
         unsafe { mem::VirtualFree(at as *mut std::ffi::c_void, len as usize, mem::MEM_DECOMMIT) };

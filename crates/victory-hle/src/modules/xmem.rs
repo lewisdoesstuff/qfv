@@ -783,6 +783,8 @@ fn virtual_alloc(
         // caller's last byte can be in the next 64 KiB watch block.
         let start = if base.is_null() { at } else { base };
         on_commit(start as usize, size);
+        // W43: known committed for class A uploads (`victory_mem::committed`).
+        victory_mem::committed::note_committed(start as u64, size as u64, protect);
     }
     at
 }
@@ -952,6 +954,8 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            // W43: out of the table before it goes.
+            super::memory::going(address, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }

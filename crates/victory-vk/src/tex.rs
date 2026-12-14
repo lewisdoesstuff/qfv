@@ -34,6 +34,7 @@
 //!   is never finished. A `Readback` dropped unended is counted
 //!   ([`leaked_readbacks`]) and panics in a debug build (see `mem::staging`).
 
+mod commit;
 pub mod partial;
 pub mod stripe_hash;
 
@@ -1050,29 +1051,6 @@ pub static BAR_READ_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 pub static UNREADABLE_SOURCES: AtomicU64 = AtomicU64::new(0);
 static UNREADABLE_LOGGED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether `[address, address + len)` is committed memory all through (one
-/// `VirtualQuery` per region it spans, a few microseconds, only for class A
-/// uploads; Linux has no such question: true). Not cached: the title may
-/// decommit a block a texture was read from before.
-fn committed_span(address: u64, len: u64) -> bool {
-    if len == 0 {
-        return true;
-    }
-    let end = address.saturating_add(len);
-    let mut at = address;
-    while at < end {
-        let Some(r) = victory_mem::platform::region_of(at) else {
-            // No answer (Linux): the module's contract stands.
-            return cfg!(not(windows));
-        };
-        if !r.committed || r.size == 0 {
-            return false;
-        }
-        at = r.base.saturating_add(r.size);
-    }
-    true
-}
-
 unsafe fn title_bytes<'a>(address: u64, len: u64) -> &'a [u8] {
     // SAFETY: the caller's contract.
     unsafe { std::slice::from_raw_parts(address as usize as *const u8, len as usize) }
@@ -1219,12 +1197,16 @@ pub fn take_wc_scratch() -> (u64, u64) {
 ///   partial upload compares);
 /// - [`PREP_RING`]: the staging ring's room;
 /// - [`PREP_DETILE`]: the copy (with its fused hash), the BAR read and the
-///   detile.
-static PREP_SPLIT: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+///   detile;
+/// - [`PREP_QUERY`] (W43): class A's "all committed?" checks
+///   ([`commit::class_a_committed`]: before the detile, and the scratch
+///   copy's).
+static PREP_SPLIT: [[AtomicU64; 6]; 3] = [const { [const { AtomicU64::new(0) }; 6] }; 3];
 const PREP_RESOLVE: usize = 1;
 const PREP_HASH: usize = 2;
 const PREP_RING: usize = 3;
 const PREP_DETILE: usize = 4;
+const PREP_QUERY: usize = 5;
 
 /// One call's clock for [`PREP_SPLIT`]: each [`lap`](Self::lap) adds the
 /// time since the last one to a step.
@@ -1250,13 +1232,16 @@ impl PrepLap {
     }
 }
 
-/// `A[n=.. r=.. h=.. g=.. d=..] B[...] C[...]` since the last call: per
-/// source class, the calls, then the ms of resolve, hash, ring and detile
-/// ([`PREP_SPLIT`]); a class with no call is left out (`-` for none).
+/// `A[n=.. r=.. h=.. g=.. q=.. d=.. qk=w/t/o] B[...] C[...]` since the last
+/// call: per source class, the calls, then the ms of resolve, hash, ring,
+/// commit query and detile ([`PREP_SPLIT`]); a class with no call is left
+/// out (`-` for none). Class A adds how its commit checks were answered
+/// (`qk=`: read whole / table / OS, [`commit::take_ways`]).
 pub fn take_prep_split_report() -> String {
     let mut out = String::new();
+    let ways = commit::take_ways();
     for (k, name) in ["A", "B", "C"].iter().enumerate() {
-        let c: [u64; 5] = std::array::from_fn(|i| PREP_SPLIT[k][i].swap(0, Ordering::Relaxed));
+        let c: [u64; 6] = std::array::from_fn(|i| PREP_SPLIT[k][i].swap(0, Ordering::Relaxed));
         if c[0] == 0 {
             continue;
         }
@@ -1264,12 +1249,18 @@ pub fn take_prep_split_report() -> String {
             out.push(' ');
         }
         let ms = |ns: u64| ns as f64 / 1e6;
+        let qk = if k == 0 {
+            format!(" qk={}/{}/{}", ways[0], ways[1], ways[2])
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "{name}[n={} r={:.1} h={:.1} g={:.1} d={:.1}]",
+            "{name}[n={} r={:.1} h={:.1} g={:.1} q={:.1} d={:.1}{qk}]",
             c[0],
             ms(c[PREP_RESOLVE]),
             ms(c[PREP_HASH]),
             ms(c[PREP_RING]),
+            ms(c[PREP_QUERY]),
             ms(c[PREP_DETILE])
         ));
     }
@@ -1382,7 +1373,8 @@ impl WcCopy {
         let fits = size > 0
             && size as usize <= SCRATCH_KEEP
             && ranges.all(|r| base <= r.start && r.start <= r.end && r.end <= end);
-        if !(fits && uncached() && committed_span(base, size)) {
+        // W43: nothing read yet (the table, else the OS).
+        if !(fits && uncached() && commit::class_a_committed(base, size, &[])) {
             return None;
         }
         Some(Self::new(base, size, true))
@@ -2221,17 +2213,6 @@ pub fn prepare_upload_ring_planned(
     let is_bar = !class_b && engine.home_class(src.address) == Some(victory_mem::Class::CardArena);
     // Class C: no hashing (its bytes are read across the bus; unchanged).
     let plan = plan.filter(|_| !is_bar && !jobs.is_empty());
-    // Wave 40-5: a class A source the CPU reads uncached, copied into the
-    // scratch as its bytes are first needed (hash or detile).
-    let mut wc = if class_b || is_bar || jobs.is_empty() {
-        None
-    } else {
-        WcCopy::for_source(
-            src.address,
-            shape.layout.size,
-            jobs.iter().map(|j| j.sub.range),
-        )
-    };
     let mut lap = PrepLap::start(
         if class_b {
             1
@@ -2243,6 +2224,21 @@ pub fn prepare_upload_ring_planned(
         t_start,
     );
     lap.lap(PREP_RESOLVE);
+    // Wave 40-5: a class A source the CPU reads uncached, copied into the
+    // scratch as its bytes are first needed (hash or detile).
+    let mut wc = if class_b || is_bar || jobs.is_empty() {
+        None
+    } else {
+        WcCopy::for_source(
+            src.address,
+            shape.layout.size,
+            jobs.iter().map(|j| j.sub.range),
+        )
+    };
+    lap.lap(PREP_QUERY);
+    // W43: class A title ranges this call read in full (whole-subresource
+    // hashes), so known committed for its "all committed?" check below.
+    let mut read_whole: Vec<Range> = Vec::new();
     let mut hash_skipped: Vec<u32> = Vec::new();
     let mut hash_skipped_bytes = 0u64;
     let mut new_hashes: Vec<(u32, u64)> = Vec::new();
@@ -2371,8 +2367,14 @@ pub fn prepare_upload_ring_planned(
                 });
                 digests[ji] = Some(match narrowed {
                     Some(d) => d,
-                    // SAFETY: class A title memory at its own address.
-                    None => unsafe { class_a_digest_wc(&mut wc, job.index, range, &mut buf) },
+                    None => {
+                        // SAFETY: class A title memory at its own address.
+                        let d = unsafe { class_a_digest_wc(&mut wc, job.index, range, &mut buf) };
+                        // Every byte of `range` read (a narrowed digest
+                        // reads only the dirty stripes: not counted).
+                        read_whole.push(range);
+                        d
+                    }
                 });
                 if keep(job) {
                     keep_stripes[ji] = Some(buf.clone());
@@ -2625,6 +2627,7 @@ pub fn prepare_upload_ring_planned(
                 // SAFETY: class A title memory at its own address.
                 fused[ji] =
                     Some(unsafe { class_a_digest_wc(&mut wc, job.index, job.sub.range, &mut buf) });
+                read_whole.push(job.sub.range);
             } else {
                 continue;
             }
@@ -2633,7 +2636,14 @@ pub fn prepare_upload_ring_planned(
             }
         }
         decide(&fused, &mut skip);
-        if any_cpu && !committed_span(src.address, size) {
+        // W43: timed apart ([`PREP_QUERY`]); the hashes above stay detile.
+        let readable = !any_cpu || {
+            lap.lap(PREP_DETILE);
+            let ok = commit::class_a_committed(src.address, size, &read_whole);
+            lap.lap(PREP_QUERY);
+            ok
+        };
+        if !readable {
             // Main 12-12 (runs 2182 and a launcher run: the detile read past
             // a small class A block at 0x100000000 into reserved or unmapped
             // memory): a texture whose bytes are not all committed is not
@@ -3402,6 +3412,8 @@ mod tests {
         let start = std::time::Instant::now() - std::time::Duration::from_millis(3);
         let mut lap = PrepLap::start(2, start);
         lap.lap(PREP_RESOLVE);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        lap.lap(PREP_QUERY);
         lap.lap(PREP_DETILE);
         let report = take_prep_split_report();
         let at = report.find("C[n=").expect("class C reported");
@@ -3418,6 +3430,13 @@ mod tests {
             field("r=") >= 2.9,
             "the resolve lap holds the 3 ms before it: {report}"
         );
+        // W43: the commit query's own bucket; its ways only under class A.
+        assert!(
+            field("q=") >= 1.9,
+            "the query lap holds the 2 ms before it: {report}"
+        );
+        assert!(field("d=") >= 0.0, "{report}");
+        assert!(!c.contains("qk="), "{report}");
     }
 
     // ---- CPU: `dirty_subresources` ------------------------------------------

@@ -29,6 +29,8 @@ pub mod lifecycle;
 #[cfg(windows)]
 pub mod media;
 #[cfg(windows)]
+pub(crate) mod memory;
+#[cfg(windows)]
 pub mod net;
 pub mod speech;
 pub mod storage;
@@ -73,6 +75,12 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(net::module());
     #[cfg(windows)]
     all.push(xmem::module());
+    // W43 (`VICTORY_VK_CLASS_A_FAST_COMMIT`, on; `=0`: these imports stay
+    // the host's): the title's commits and frees, noted for class A uploads.
+    #[cfg(windows)]
+    if memory::serving() {
+        all.push(memory::module());
+    }
     #[cfg(windows)]
     all.push(xsystem::module());
     // Vulkan RT cores (`VICTORY_VK_HW_RT=1`, step 5c/d/e/f): the title's
