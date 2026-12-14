@@ -884,8 +884,8 @@ pub(crate) mod state {
         }
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
-    /// shortcut: dispatches whose group count is in GPU memory (indirect)
-    /// are dropped; make them ExecuteIndirect when the title uses them.
+    /// When `indirect != 0`, `indirect` is the GPU address of the 1D mesh
+    /// group count (`X`), clamped to `(X, 1, 1)` on Vulkan.
     pub(crate) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
@@ -897,8 +897,7 @@ pub(crate) mod state {
         if let Some(mut side) = super::vk_side(this) {
             super::count_draw();
             if indirect != 0 {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+                side.dispatch_mesh_indirect(indirect);
                 return;
             }
             side.draw(crate::vklist::Draw::Mesh { x });

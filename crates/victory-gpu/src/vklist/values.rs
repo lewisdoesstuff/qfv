@@ -677,12 +677,21 @@ pub(crate) struct Call {
     /// records, and the count.
     title_args: Range,
     title_count: Option<Range>,
+    /// Always route through the clamp shader (never direct): used by
+    /// `DispatchMeshX(..., indirect != 0, ...)` whose GPU argument is a single
+    /// 4-byte `X` count that the clamp expands to `(X, 1, 1)`.
+    force_clamp: bool,
 }
 
 impl Call {
     /// Whether it is an indirect mesh dispatch.
     pub(super) fn is_mesh(&self) -> bool {
         self.kind == Indirect::DispatchMesh
+    }
+
+    /// Whether the call must always be clamped (1D `DispatchMeshX` indirect).
+    pub(super) fn forces_clamp(&self) -> bool {
+        self.force_clamp
     }
 
     /// The recorder's call. `yz_fix`: an indirect mesh call whose records
@@ -694,7 +703,7 @@ impl Call {
         let direct_draw = direct_indirect_draws()
             && direct_draw_kind(
                 self.kind,
-                yz_fix,
+                yz_fix || self.force_clamp,
                 self.kind == Indirect::DispatchMesh && mesh_direct_on(),
                 audit.is_some(),
             );
@@ -999,6 +1008,7 @@ impl Side {
                 count_buf,
                 title_args: Range::new(args_at, len),
                 title_count: counted,
+                force_clamp: false,
             }
         };
         count(C::Indirects, 1);
@@ -1009,6 +1019,45 @@ impl Side {
             }
             _ => self.draw(Draw::Indirect(call)),
         }
+    }
+
+    /// `DispatchMeshX(x, flags, indirect, payload)` with `indirect != 0`:
+    /// `indirect` is the GPU address of the 1D mesh group count (`X`, 4 bytes).
+    /// Always routed through the clamp shader (`force_clamp = true`), which
+    /// reads only `src.w[0]` (4 bytes) and writes `(min(x, MOST), 1, 1)` into
+    /// a 12-byte `VkDrawMeshTasksIndirectCommandEXT` slot.
+    pub(crate) fn dispatch_mesh_indirect(&mut self, indirect: u64) {
+        if indirect % 4 != 0 {
+            bad(C::Unaligned, "DispatchMeshX indirect arguments");
+            return;
+        }
+        let call = {
+            let Some(Parts { b, snap, rec, .. }) = self.parts() else {
+                return;
+            };
+            let Ok(r) = b.resolve(snap, indirect, Some(4)) else {
+                bad(
+                    C::IndirectMisses,
+                    "DispatchMeshX indirect arguments are not known to the card",
+                );
+                return;
+            };
+            rec.note_named_as(Range::new(indirect, 4), "indirect-args");
+            Call {
+                kind: Indirect::DispatchMesh,
+                args: r.address,
+                args_buf: (r.buffer, r.offset),
+                stride: Indirect::DispatchMesh.arg_bytes(),
+                max: 1,
+                count_at: None,
+                count_buf: None,
+                title_args: Range::new(indirect, 4),
+                title_count: None,
+                force_clamp: true,
+            }
+        };
+        count(C::Indirects, 1);
+        self.draw(Draw::Indirect(call));
     }
 
     // ---- queries --------------------------------------------------------------

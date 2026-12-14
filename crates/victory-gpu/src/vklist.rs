@@ -3132,7 +3132,8 @@ impl Side {
             // call is clamped and audited, tagged with its shaders.
             Draw::Indirect(call) => {
                 let yz_fix = call.is_mesh() && crate::pipeline::mesh_yz_fix(this);
-                let audit = (call.is_mesh() && mesh_audit::on()).then(|| mesh_audit::tag(shaders));
+                let audit = (call.is_mesh() && !call.forces_clamp() && mesh_audit::on())
+                    .then(|| mesh_audit::tag(shaders));
                 call.record(rec, yz_fix, audit)
             }
         }
@@ -6215,6 +6216,31 @@ fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
     wait_ticket_kind(b, ticket, false)
 }
 
+/// `WAIT_PIPELINES=1` (also `LARP_WAIT_PIPELINES=1` /
+/// `VICTORY_WAIT_PIPELINES=1`): never skip a draw or dispatch while its
+/// pipeline is compiling; wait until the compile pool finishes it, overriding
+/// `VICTORY_VK_GFX_WAIT_MS` and `VICTORY_VK_WAIT_BUDGET_S`.
+fn wait_pipelines_from(get: impl Fn(&str) -> Option<String>) -> bool {
+    const NAMES: [&str; 3] = [
+        "WAIT_PIPELINES",
+        "LARP_WAIT_PIPELINES",
+        "VICTORY_WAIT_PIPELINES",
+    ];
+    NAMES.iter().any(|name| {
+        get(name)
+            .map(|v| {
+                let t = v.trim();
+                !t.is_empty() && t != "0"
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn wait_pipelines_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wait_pipelines_from(|k| std::env::var(k).ok()))
+}
+
 /// `VICTORY_VK_GFX_WAIT_MS=n` (main 12-03, run 1182): a draw waits at most
 /// n ms for its pipeline, then is skipped (a missing draw for a frame); a
 /// dispatch keeps the thread's budget (its output may be read by the title).
@@ -6231,12 +6257,15 @@ fn gfx_wait_limit() -> Option<Duration> {
 
 fn wait_ticket_kind(b: &Backend, ticket: Ticket, graphics: bool) -> Result<Pipeline, Wait> {
     let start = Instant::now();
+    if wait_pipelines_on() {
+        return wait_ticket_for(b, ticket, start, None);
+    }
     let mut budget = BUDGET.get().unwrap_or_else(|| WaitBudget::new(start));
     let mut limit = budget.allowed(start);
     if graphics && let Some(g) = gfx_wait_limit() {
         limit = limit.min(g);
     }
-    let r = wait_ticket_for(b, ticket, start, limit);
+    let r = wait_ticket_for(b, ticket, start, Some(limit));
     budget.spend(start.elapsed());
     BUDGET.set(Some(budget));
     r
@@ -6246,7 +6275,7 @@ fn wait_ticket_for(
     b: &Backend,
     ticket: Ticket,
     start: Instant,
-    limit: Duration,
+    limit: Option<Duration>,
 ) -> Result<Pipeline, Wait> {
     let mut waited = false;
     // Where the hurried ticket stood in the queue (main 12-02: a wait over
@@ -6286,19 +6315,21 @@ fn wait_ticket_for(
                         "vk: a recording has waited 1 s for a pipeline (a title thread)"
                     );
                 }
-                if limit < ticket_limit() && start.elapsed() >= limit {
-                    // The thread's budget, not the ticket's limit: the draw
-                    // goes, the recording stays (the job stays hurried).
-                    return Err(Wait::Busy);
-                }
-                if start.elapsed() >= ticket_limit() {
-                    count(C::Waits, 1);
-                    count_longest(start.elapsed().as_micros() as u64);
-                    return Err(Wait::TimedOut(format!(
-                        "no pipeline for ticket {} after {:?}",
-                        ticket.0,
-                        ticket_limit()
-                    )));
+                if let Some(limit) = limit {
+                    if limit < ticket_limit() && start.elapsed() >= limit {
+                        // The thread's budget, not the ticket's limit: the draw
+                        // goes, the recording stays (the job stays hurried).
+                        return Err(Wait::Busy);
+                    }
+                    if start.elapsed() >= ticket_limit() {
+                        count(C::Waits, 1);
+                        count_longest(start.elapsed().as_micros() as u64);
+                        return Err(Wait::TimedOut(format!(
+                            "no pipeline for ticket {} after {:?}",
+                            ticket.0,
+                            ticket_limit()
+                        )));
+                    }
                 }
                 // W39-2: woken by any publish (`VICTORY_VK_PIPE_HURRY_ALL`);
                 // `=0`, a plain sleep. The recording sees only this draw's
@@ -9753,5 +9784,26 @@ mod tests {
         // One face of a cube, or from slice 1.
         assert!(!discard_covers([0, 1, 2, 1], (1, 6)));
         assert!(!discard_covers([0, 1, 1, 5], (1, 6)));
+    }
+
+    #[test]
+    fn vk_cpu_wait_pipelines_env_honors_standard_and_larp_switches() {
+        let none = |_: &str| None;
+        assert!(!wait_pipelines_from(none));
+        let off = |k: &str| match k {
+            "WAIT_PIPELINES" | "LARP_WAIT_PIPELINES" | "VICTORY_WAIT_PIPELINES" => {
+                Some("0".to_string())
+            }
+            _ => None,
+        };
+        assert!(!wait_pipelines_from(off));
+        for key in [
+            "WAIT_PIPELINES",
+            "LARP_WAIT_PIPELINES",
+            "VICTORY_WAIT_PIPELINES",
+        ] {
+            let on = |k: &str| (k == key).then(|| "1".to_string());
+            assert!(wait_pipelines_from(on), "{key}=1 must enable full waits");
+        }
     }
 }
