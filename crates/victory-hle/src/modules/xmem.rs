@@ -987,11 +987,54 @@ const PAGE: usize = 64 << 10;
 /// A section, our own view of all of it once one was needed
 /// ([`write_alias`]; 0: none yet), and the pages committed in that view
 /// (they stay committed while the view lives; used under the
+/// Lock-free committed-page bitset for [`Section::alias`] (1 bit per 64 KiB
+/// page; a 64 MiB section is 16 `AtomicU64` words = 128 B). Hot reads in
+/// `commit_in_alias` / `commit_pages_in_alias` do a single `Acquire` load with
+/// zero mutex or SipHash overhead; only the first commit of a page takes `lock`.
+struct CommittedBits {
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    lock: Mutex<()>,
+}
+
+impl CommittedBits {
+    fn new(pages: usize) -> Self {
+        let words = pages.div_ceil(64).max(1);
+        let bits = (0..words)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            bits,
+            lock: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn is_set(&self, page: usize) -> bool {
+        self.bits
+            .get(page >> 6)
+            .is_some_and(|w| w.load(Ordering::Acquire) & (1u64 << (page & 63)) != 0)
+    }
+
+    #[inline]
+    fn all_set(&self, mut pages: std::ops::Range<usize>) -> bool {
+        pages.all(|p| self.is_set(p))
+    }
+
+    fn set_range(&self, pages: std::ops::Range<usize>) {
+        for p in pages {
+            if let Some(w) = self.bits.get(p >> 6) {
+                w.fetch_or(1u64 << (p & 63), Ordering::Release);
+            }
+        }
+    }
+}
+
 /// physical-page lock).
 struct Section(
     HANDLE,
     std::sync::OnceLock<usize>,
-    Mutex<std::collections::HashSet<usize>>,
+    CommittedBits,
     /// Pages of the section committed by a title view's mapping (`map`),
     /// with `VICTORY_MAP_CUTS=1`.
     Mutex<std::collections::HashSet<usize>>,
@@ -1023,46 +1066,35 @@ impl Section {
     /// `alias`), whole pages, each once while the view lives: a system call
     /// per write was most of the cost of a write through it.
     fn commit_in_alias(&self, alias: usize, to: usize, n: usize) -> bool {
-        let mut committed = self.2.lock().unwrap_or_else(|e| e.into_inner());
-        Self::commit_locked(&mut committed, alias, to, n)
-    }
-
-    /// [`commit_in_alias`](Section::commit_in_alias)'s body, under the
-    /// caller's hold of the committed set.
-    fn commit_locked(
-        committed: &mut std::collections::HashSet<usize>,
-        alias: usize,
-        to: usize,
-        n: usize,
-    ) -> bool {
         let (first, last) = (to & !(PAGE - 1), (to + n).next_multiple_of(PAGE));
         let pages = (first - alias) / PAGE..(last - alias) / PAGE;
-        if !pages.clone().all(|p| committed.contains(&p)) {
+        if self.2.all_set(pages.clone()) {
+            return true;
+        }
+        let _g = self.2.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.2.all_set(pages.clone()) {
             if !commit(first, last - first) {
                 return false;
             }
-            committed.extend(pages);
+            self.2.set_range(pages);
         }
         true
     }
 
-    /// Wave 28B (`victory_mem::w28b`): [`commit_in_alias`](Section::commit_in_alias)
-    /// of the whole pages `pages` (page numbers in the section) under one
-    /// hold of the lock, in order: `f(k, ok)` for `pages[k]`.
+    /// Wave 28B + Wave F: lock-free bitset check for whole pages `pages` in
+    /// the section's alias, taking `self.2.lock` only on the cold first commit.
     fn commit_pages_in_alias(
         &self,
         alias: usize,
         pages: impl Iterator<Item = u32>,
         mut f: impl FnMut(bool),
     ) {
-        let mut committed = self.2.lock().unwrap_or_else(|e| e.into_inner());
         for p in pages {
-            f(Self::commit_locked(
-                &mut committed,
-                alias,
-                alias + p as usize * PAGE,
-                PAGE,
-            ));
+            if self.2.is_set(p as usize) {
+                f(true);
+            } else {
+                f(self.commit_in_alias(alias, alias + p as usize * PAGE, PAGE));
+            }
         }
     }
 }
@@ -1319,10 +1351,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             unsafe { count.write(0) };
             return 0;
         }
+        let sec_pages = (n - start).min(per);
         let section = Arc::new(Section(
             handle,
             std::sync::OnceLock::new(),
-            Mutex::default(),
+            CommittedBits::new(sec_pages),
             Mutex::default(),
             Default::default(),
             trace::next_ordinal(),

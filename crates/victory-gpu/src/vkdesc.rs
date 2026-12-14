@@ -3517,12 +3517,25 @@ fn xlat_apply(b: &Backend, slot: u32, kind_cell: &AtomicU8, before_raw: u8, x: &
         }
         t = st_now();
     } else {
-        match b
-            .heap
-            .write_buffer_fast(&b.dev, slot, &x.desc, None, false, false)
-        {
-            Ok(_) => count(WRITTEN, 1),
-            Err(_) => return false,
+        let fast = match x.desc {
+            BufferDesc::Storage { address, len, .. } if len > 0 && address % 16 == 0 => {
+                b.heap.write_storage_inline(slot, address, len)
+            }
+            BufferDesc::Cbv { address, len } if len > 0 => {
+                b.heap.write_cbv_ssbo_inline(slot, address, len)
+            }
+            _ => false,
+        };
+        if fast {
+            count(WRITTEN, 1);
+        } else {
+            match b
+                .heap
+                .write_buffer_fast(&b.dev, slot, &x.desc, None, false, false)
+            {
+                Ok(_) => count(WRITTEN, 1),
+                Err(_) => return false,
+            }
         }
         t = st(S_AP_WRITE, t);
     }
@@ -4487,13 +4500,16 @@ fn rev_maybe_present(slot: u32) -> bool {
 
 #[inline]
 fn rev_mark_present(slot: u32, present: bool) {
-    use std::sync::atomic::Ordering::Release;
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    // Single writer per 64-slot word under that 128-slot shard's lock
+    // (asserted above: `1 << REV_PAGE_SHIFT >= 64`), so load + store avoids
+    // locked bus RMWs on every `SlotMap::put_at` / `SlotMap::remove`.
     if let Some(w) = REV_PRESENT.get(slot as usize / 64) {
         let bit = 1u64 << (slot % 64);
-        if present {
-            w.fetch_or(bit, Release);
-        } else {
-            w.fetch_and(!bit, Release);
+        let cur = w.load(Relaxed);
+        let next = if present { cur | bit } else { cur & !bit };
+        if next != cur {
+            w.store(next, Release);
         }
     }
 }

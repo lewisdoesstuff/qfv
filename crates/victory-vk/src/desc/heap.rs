@@ -1782,6 +1782,21 @@ impl Heap {
         true
     }
 
+    #[inline]
+    /// Wave F: inline storage buffer descriptor pack + store for `xlat_apply`'s
+    /// unpinned non-image fast path (caller verified `address % 16 == 0`,
+    /// `!was_image`, `!had_title`, and `pin.is_none()`).
+    pub fn write_storage_inline(&self, slot: u32, address: u64, len: u64) -> bool {
+        if slot >= self.slots || len == 0 {
+            return false;
+        }
+        let Some(packed) = self.fast_storage.and_then(|f| f.pack(address, len)) else {
+            return false;
+        };
+        self.store(slot, &packed);
+        true
+    }
+
     /// A hint: `slot`'s shadow line (four slots' 16 bytes) is wanted soon
     /// (the sync prefetches it ahead of the slots it is about to write; past
     /// the end, nothing). Never faults, changes nothing.
@@ -4671,7 +4686,10 @@ mod tests {
         // The two copied destinations give back what they named.
         assert_eq!(
             held,
-            vec![Range::new(base + 8 * 16, 16), Range::new(base + 10 * 16, 16)]
+            vec![
+                Range::new(base + 8 * 16, 16),
+                Range::new(base + 10 * 16, 16)
+            ]
         );
         assert_eq!(heap.slot_bytes(8), heap.slot_bytes(0));
         assert_eq!(heap.slot_bytes(10), heap.slot_bytes(2));
