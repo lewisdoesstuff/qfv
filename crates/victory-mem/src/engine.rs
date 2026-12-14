@@ -1061,7 +1061,9 @@ impl Engine {
     pub fn record(&self, range: Range, producer: Producer) -> u64 {
         if ends_final(producer) {
             let runs = self.class_b_runs(&[range]);
-            self.guards.end_final_runs(&runs);
+            if !runs.is_empty() {
+                self.guards.end_final_runs(&runs);
+            }
             // A title-stated final range our write touches ends whole
             // (`finals.rs`; either pager window).
             if self.finals.live() != 0 {
@@ -1072,7 +1074,7 @@ impl Engine {
     }
 
     pub fn record_phys(&self, runs: &[PhysRange], producer: Producer) -> u64 {
-        if ends_final(producer) {
+        if ends_final(producer) && !runs.is_empty() {
             self.guards.end_final_runs(runs);
         }
         self.log.record_phys(runs, producer)
@@ -3206,19 +3208,34 @@ impl Engine {
             && !range.is_empty()
         {
             let runs = self.class_b_runs(&[range]);
-            for r in &runs {
-                // W41-2: the run's units the card owns (all of a no-access
-                // page's): a touch of the first one fetches them.
-                let na =
-                    self.guards.no_access_units(r.page) & crate::guard::unit_mask(r.offset, r.len);
-                if na != 0 {
-                    let _ = self.on_touch(r.page, na.trailing_zeros() * UNIT, true);
+            if !runs.is_empty() {
+                for r in &runs {
+                    // W41-2: the run's units the card owns (all of a no-access
+                    // page's): a touch of the first one fetches them.
+                    let na = self.guards.no_access_units(r.page)
+                        & crate::guard::unit_mask(r.offset, r.len);
+                    if na != 0 {
+                        let _ = self.on_touch(r.page, na.trailing_zeros() * UNIT, true);
+                    }
                 }
+                let pages: Vec<PhysPage> = runs.iter().map(|r| r.page).collect();
+                let (ops, held) = if let Some((_p, _mask)) = self.lock_protect_some(&pages) {
+                    let (ops, held) = self.guards.kernel_open(&runs);
+                    if !ops.is_empty() {
+                        protector.protect_as(Vp::Kernel, &ops);
+                    }
+                    (ops, held)
+                } else {
+                    let _p = self.lock_protect_all();
+                    let (ops, held) = self.guards.kernel_open(&runs);
+                    if !ops.is_empty() {
+                        protector.protect_as(Vp::Kernel, &ops);
+                    }
+                    (ops, held)
+                };
+                let _ = ops;
+                pins = held;
             }
-            let _p = self.lock_protect_all();
-            let (ops, held) = self.guards.kernel_open(&runs);
-            protector.protect_as(Vp::Kernel, &ops);
-            pins = held;
         }
         KernelWrite {
             range,
@@ -3236,8 +3253,13 @@ impl Engine {
     /// records nothing.
     pub fn kernel_wrote(&self, w: KernelWrite) {
         if !w.pins.is_empty() {
-            let _p = self.lock_protect_all();
-            self.guards.kernel_done(&w.pins);
+            let pages: Vec<PhysPage> = w.pins.iter().map(|&(p, _)| p).collect();
+            if let Some((_p, _mask)) = self.lock_protect_some(&pages) {
+                self.guards.kernel_done(&w.pins);
+            } else {
+                let _p = self.lock_protect_all();
+                self.guards.kernel_done(&w.pins);
+            }
         }
         if !w.range.is_empty() && self.with_ranges(|t| t.lookup(w.range.start).is_some()) {
             self.record(w.range, Producer::Hle);
@@ -3264,6 +3286,9 @@ impl Engine {
     pub fn mark_final_from(&self, range: Range, source: crate::final_class::Source) -> u64 {
         use crate::final_class::{Origin, final_check_on, source_eligible, whole_units};
         let runs = self.class_b_runs(&[range]);
+        if runs.is_empty() {
+            return 0;
+        }
         let i = source as usize;
         if !source_eligible(source) {
             let n: u32 = whole_units(&runs).iter().map(|(_, m)| m.count_ones()).sum();

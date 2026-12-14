@@ -186,7 +186,9 @@ pub(crate) fn cbv_slot<O: SlotOps>(
     size: u32,
 ) -> (u8, bool) {
     let s = before_of(before_raw);
-    o.defer_begin();
+    if s.was_image {
+        o.defer_begin();
+    }
     o.leave_image(index, s.before);
     if s.had_accel {
         o.forget_accel(index);
@@ -211,7 +213,9 @@ pub(crate) fn cbv_slot<O: SlotOps>(
         pinned = false;
         o.put_null(index, NullKind::Uniform);
     }
-    o.defer_end();
+    if s.was_image {
+        o.defer_end();
+    }
     tail(o, index, s);
     (
         code(NullKind::Uniform) | if pinned { HAS_TITLE } else { 0 },
@@ -224,13 +228,17 @@ pub(crate) fn cbv_slot<O: SlotOps>(
 /// its order. Returns the kind byte afterwards.
 pub(crate) fn null_slot<O: SlotOps>(o: &mut O, index: u32, before_raw: u8, kind: NullKind) -> u8 {
     let s = before_of(before_raw);
-    o.defer_begin();
+    if s.was_image {
+        o.defer_begin();
+    }
     o.leave_image(index, s.before);
     if s.had_accel {
         o.forget_accel(index);
     }
     o.write_null_fast(index, kind, s.was_image, s.had_title);
-    o.defer_end();
+    if s.was_image {
+        o.defer_end();
+    }
     tail(o, index, s);
     code(kind)
 }
@@ -627,14 +635,16 @@ mod tests {
         plan: super::super::Plan,
     ) -> u8 {
         use super::super::Plan;
-        // let mut defer = image_defer();
-        o.defer_begin();
         let before = kind_from(before_raw);
         let had_texel = before_raw & HAS_TEXEL != 0;
         let had_title = before_raw & HAS_TITLE != 0;
         let had_stride = before_raw & HAS_STRIDE != 0;
         let had_accel = before_raw & HAS_ACCEL != 0;
         let was_image = before.is_some_and(is_image_kind);
+        // let mut defer = if was_image { image_defer() } else { None };
+        if was_image {
+            o.defer_begin();
+        }
         let texel_array = o.has_texel_array();
         let texel: Option<BufferDesc> = None;
         // if !matches!(planned, Plan::Texture { .. } | Plan::Sampler)
@@ -670,7 +680,9 @@ mod tests {
             _ => unreachable!("only constant views and nulls"),
         };
         // drop(defer);
-        o.defer_end();
+        if was_image {
+            o.defer_end();
+        }
         let has_texel = if texel_array && (texel.is_some() || had_texel) {
             o.texel_null(index);
             false

@@ -2168,6 +2168,7 @@ fn map_view(physical: &mut Physical, base: usize, len: usize, slice: Slice, fres
         let mut done = slice.section.3.lock().unwrap_or_else(|e| e.into_inner());
         done.extend(shown);
     }
+    victory_mem::committed::note_committed(base as u64, len as u64, PAGE_READWRITE);
     super::dstorage::prof::add(Phase::MapKernel, kernel.elapsed(), len);
     timed(Phase::MapNotify, len, || {
         // New contents, read-write: the GPU side's copies no longer guard it.
@@ -2373,6 +2374,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         timed(Phase::MapNotify, size, || {
             victory_gpu::title_memory_remapped(at, size)
         });
+        victory_mem::committed::note_going(at as u64, size as u64);
         // SAFETY: a view we mapped; it becomes a placeholder again.
         timed(Phase::MapUnmapView, size, || unsafe {
             UnmapViewOfFile2(

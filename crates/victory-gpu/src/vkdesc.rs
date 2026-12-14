@@ -1536,9 +1536,10 @@ pub(crate) fn sync_page_fast(
             && (words[2] >> 30) == 1
         {
             let before_raw = meta.kind.load(Relaxed);
-            if (before_raw == code(NullKind::Uniform)
-                || before_raw == code(NullKind::Storage)
-                || before_raw == 0)
+            let before_no_stride = before_raw & !HAS_STRIDE;
+            if (before_no_stride == code(NullKind::Uniform)
+                || before_no_stride == code(NullKind::Storage)
+                || before_no_stride == 0)
                 && let Some((address, size)) = crate::descriptor::constant_addr_size(words)
                 && size > 0
                 && let Some((card_addr, class)) = if w35_on {
@@ -1557,6 +1558,9 @@ pub(crate) fn sync_page_fast(
                 && b.heap
                     .write_cbv_ssbo_inline(index as u32, card_addr, u64::from(size))
             {
+                if before_raw & HAS_STRIDE != 0 {
+                    b.strides.clear(index as u32);
+                }
                 if before_raw != code(NullKind::Uniform) {
                     meta.kind.store(
                         code(NullKind::Uniform),
@@ -7059,12 +7063,6 @@ fn write_view_out(
     tex_out: Option<&mut Option<TexXlat>>,
 ) -> usize {
     let mut ts = st_now();
-    // vk-xlat2-1200cyc: this slot's own image null (a buffer, a constant
-    // or a null over an image) through the batch; dropped before a texture
-    // view's or an acceleration structure's write (`texture_view_fast`
-    // takes its own around the slot's store only: its fill, adopt and
-    // repoint store at once).
-    let mut defer = image_defer();
     let mut tex_kept: Option<TexXlat> = None;
     // The descriptor written, when no title range was pinned for it (or,
     // with the wide apply, when one was).
@@ -7087,6 +7085,12 @@ fn write_view_out(
     let had_stride = before_raw & HAS_STRIDE != 0;
     let had_accel = before_raw & HAS_ACCEL != 0;
     let was_image = before.is_some_and(is_image_kind);
+    // vk-xlat2-1200cyc: this slot's own image null (a buffer, a constant
+    // or a null over an image) through the batch; dropped before a texture
+    // view's or an acceleration structure's write (`texture_view_fast`
+    // takes its own around the slot's store only: its fill, adopt and
+    // repoint store at once). Only needed when `was_image` is true.
+    let mut defer = if was_image { image_defer() } else { None };
     // r1v: binding 1 (the texel array) follows every write of the slot: a
     // typed view's texel descriptor, else a texel null.
     let texel_array = b.heap.has_texel_array();

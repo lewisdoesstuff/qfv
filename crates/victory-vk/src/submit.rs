@@ -1248,6 +1248,10 @@ struct Shared {
     /// Per queue: `State::sent` as of the last pump (stored with
     /// `held_now`); `SubmitHandle::queue_idle` reads it lock-free.
     sent_now: [AtomicU64; 3],
+    /// Per queue: `st.core.reserved(q)` updated under `st` before `pump` /
+    /// `queue_submit2` so `SubmitHandle::submitted` never blocks behind
+    /// `release_before` or `vkQueueSubmit2`. Pure leaf lock (`st` -> `reserved_now`).
+    reserved_now: Mutex<[u64; 3]>,
     /// Per queue: the highest completed value seen (stored by every
     /// `completed` query; `SubmitHandle::reached` reads it lock-free).
     done: [AtomicU64; 3],
@@ -2722,6 +2726,7 @@ impl Submitter {
             carrier_seen: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             held_now: Default::default(),
             sent_now: Default::default(),
+            reserved_now: Mutex::new([0; 3]),
             done: Default::default(),
             scratch: Arc::new(Mutex::new(Vec::new())),
             merge_bar: [std::sync::OnceLock::new(), std::sync::OnceLock::new()],
@@ -2787,7 +2792,12 @@ impl Submitter {
         let mut st = lock(&self.sh.st);
         self.sh.check(&st)?;
         let now = self.sh.now_ms();
-        let value = st.core.push(qi, cond, work, now);
+        let value = {
+            let mut r = lock(&self.sh.reserved_now);
+            let value = st.core.push(qi, cond, work, now);
+            r[qi] = st.core.reserved(qi);
+            value
+        };
         let flips = self.sh.pump(&mut st)?;
         let epoch = epoch_with(&st, qi, value);
         drop(st);
@@ -2884,69 +2894,74 @@ impl Submitter {
         // family (`Recorder::begin_on` with the queue the list is executed
         // on); one of another family is skipped (said once, counted).
         let family = sh.lane(qi, false).family;
-        for exec in lists {
-            let rec = exec.rec();
-            if rec.arena.family != family && !rec.segments.is_empty() {
-                crate::list::ASYNC_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
-                static SAID: AtomicBool = AtomicBool::new(false);
-                if !SAID.swap(true, Ordering::Relaxed) {
-                    tracing::error!(
-                        queue = qi,
-                        list_family = rec.arena.family,
-                        queue_family = family,
-                        "vk: a list recorded for another queue family is skipped (Wave 17B)"
-                    );
-                }
-                idle.push(exec);
-                continue;
-            }
-            st.core.stats.root_view_sets += u64::from(rec.counters.root_view_sets);
-            st.core.stats.root_view_writes += u64::from(rec.counters.root_view_writes);
-            st.core.stats.robust_calls += u64::from(rec.counters.robust_calls);
-            let segs: Vec<SegMeta> = rec
-                .segments
-                .iter()
-                .map(|s| SegMeta {
-                    wait: s.wait,
-                    writes: s
-                        .writes
-                        .iter()
-                        .map(|w| (w.address, w.value, w.wide))
-                        .collect(),
-                })
-                .collect();
-            // No SIMULTANEOUS_USE: an execution of the same list still
-            // pending on this queue (or held ahead of this one) holds this
-            // one in the FIFO until it completes, off the title's thread
-            // (`sim_hold`); `release` waits on the host only for one on
-            // another queue (`sim_wait`).
-            // Another queue's execution only once given to Vulkan (it then
-            // completes without anything here; one still held there is
-            // covered by `release`'s wait when it goes out after this one).
-            let after = if crate::list::simultaneous_use() {
-                None
-            } else {
-                let pending = |q: usize| {
-                    let v = exec.0.resv[q].load(Ordering::Acquire);
-                    (v > sh.done[q].load(Ordering::Acquire) && (q == qi || v <= st.sent[q]))
-                        .then_some((q, v))
-                };
-                pending(qi).or_else(|| (0..3).filter(|&q| q != qi).find_map(pending))
-            };
-            match st.core.submit_list_after(qi, segs, now, after) {
-                Some((id, last)) => {
-                    if after.is_some() {
-                        SIM_DIAG[3].fetch_add(1, Ordering::Relaxed);
+        let last = {
+            let mut r = lock(&sh.reserved_now);
+            for exec in lists {
+                let rec = exec.rec();
+                if rec.arena.family != family && !rec.segments.is_empty() {
+                    crate::list::ASYNC_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        tracing::error!(
+                            queue = qi,
+                            list_family = rec.arena.family,
+                            queue_family = family,
+                            "vk: a list recorded for another queue family is skipped (Wave 17B)"
+                        );
                     }
-                    exec.0.resv[qi].store(last, Ordering::Release);
-                    st.lists.insert(id, ListRec { rec: exec, frame });
+                    idle.push(exec);
+                    continue;
                 }
-                // Nothing to run: this execution's hold just goes (an
-                // unused list's last drop cancels its tickets).
-                None => idle.push(exec),
+                st.core.stats.root_view_sets += u64::from(rec.counters.root_view_sets);
+                st.core.stats.root_view_writes += u64::from(rec.counters.root_view_writes);
+                st.core.stats.robust_calls += u64::from(rec.counters.robust_calls);
+                let segs: Vec<SegMeta> = rec
+                    .segments
+                    .iter()
+                    .map(|s| SegMeta {
+                        wait: s.wait,
+                        writes: s
+                            .writes
+                            .iter()
+                            .map(|w| (w.address, w.value, w.wide))
+                            .collect(),
+                    })
+                    .collect();
+                // No SIMULTANEOUS_USE: an execution of the same list still
+                // pending on this queue (or held ahead of this one) holds this
+                // one in the FIFO until it completes, off the title's thread
+                // (`sim_hold`); `release` waits on the host only for one on
+                // another queue (`sim_wait`).
+                // Another queue's execution only once given to Vulkan (it then
+                // completes without anything here; one still held there is
+                // covered by `release`'s wait when it goes out after this one).
+                let after = if crate::list::simultaneous_use() {
+                    None
+                } else {
+                    let pending = |q: usize| {
+                        let v = exec.0.resv[q].load(Ordering::Acquire);
+                        (v > sh.done[q].load(Ordering::Acquire) && (q == qi || v <= st.sent[q]))
+                            .then_some((q, v))
+                    };
+                    pending(qi).or_else(|| (0..3).filter(|&q| q != qi).find_map(pending))
+                };
+                match st.core.submit_list_after(qi, segs, now, after) {
+                    Some((id, last)) => {
+                        if after.is_some() {
+                            SIM_DIAG[3].fetch_add(1, Ordering::Relaxed);
+                        }
+                        exec.0.resv[qi].store(last, Ordering::Release);
+                        st.lists.insert(id, ListRec { rec: exec, frame });
+                    }
+                    // Nothing to run: this execution's hold just goes (an
+                    // unused list's last drop cancels its tickets).
+                    None => idle.push(exec),
+                }
             }
-        }
-        let last = st.core.reserved(qi);
+            let last = st.core.reserved(qi);
+            r[qi] = last;
+            last
+        };
         let r = sh
             .pump(&mut st)
             .map(|flips| (epoch_with(&st, qi, last), flips));
@@ -2984,7 +2999,12 @@ impl Submitter {
         st.next_present += 1;
         st.presents.insert(id, op);
         let now = sh.now_ms();
-        let value = st.core.push(qi, None, Work::Present { id }, now);
+        let value = {
+            let mut r = lock(&sh.reserved_now);
+            let value = st.core.push(qi, None, Work::Present { id }, now);
+            r[qi] = st.core.reserved(qi);
+            value
+        };
         let r = sh
             .pump(&mut st)
             .map(|flips| (epoch_with(&st, qi, value), flips));
@@ -3408,7 +3428,12 @@ impl SubmitHandle {
         let cb = sc.next(d)?;
         record(d, cb);
         end(d, cb)?;
-        let p = st.core.run_item(queue as usize, after.0);
+        let p = {
+            let mut r = lock(&sh.reserved_now);
+            let p = st.core.run_item(queue as usize, after.0);
+            r[p.qi] = st.core.reserved(p.qi);
+            p
+        };
         let qi = p.qi;
         let value = p.value;
         let waits: Vec<_> = p
@@ -3508,13 +3533,10 @@ impl SubmitHandle {
 
     /// The epoch every queue has submitted up to (reserved values included):
     /// what copy-back orders after when the engine names no epoch.
+    /// Reads the leaf `reserved_now` copy updated before `pump` / `queue_submit2`,
+    /// so title threads and `vk-dead-drain` never stall behind `release_before`.
     pub fn submitted(&self) -> GpuEpoch {
-        let st = lock(&self.sh.st);
-        GpuEpoch([
-            st.core.reserved(0),
-            st.core.reserved(1),
-            st.core.reserved(2),
-        ])
+        GpuEpoch(*lock(&self.sh.reserved_now))
     }
 
     /// Runs `f` with `queue`'s handle under the submitter's lock (present;
