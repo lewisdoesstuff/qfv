@@ -75,7 +75,7 @@ pub(crate) const C_UPLOAD_BYTES: usize = 9;
 /// texture was discarded before them), bytes the scoping to the views'
 /// subresources left out (against whole-texture copies), and deferred
 /// copies back made at a flush.
-pub(crate) static TWIN17: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+pub(crate) static TWIN17: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 pub(crate) const T_INTO_BYTES: usize = 0;
 pub(crate) const T_BACK_BYTES: usize = 1;
 pub(crate) const T_INTO_SKIPPED: usize = 2;
@@ -86,6 +86,14 @@ pub(crate) const T_FLUSHED: usize = 6;
 /// Of [`T_FLUSHED`]: made by a dispatch that may read the depth texture
 /// (`vklist::twins_settle`), not by another call or Close.
 pub(crate) const T_FLUSH_SETTLE: usize = 7;
+/// W40-4: of [`T_FLUSH_SETTLE`], by why: the dispatch reads the view heap by
+/// index (or has no translation), its table SRVs name the texture, or
+/// (`VICTORY_VK_TWIN_LAZY_BACK=0`) it does not write the texture.
+pub(crate) const T_FLUSH_HEAP: usize = 8;
+pub(crate) const T_FLUSH_SRV: usize = 9;
+pub(crate) const T_FLUSH_OTHER: usize = 10;
+/// W40-4: copies into a pending twin of its other stale subresources.
+pub(crate) const T_INTO_PENDING: usize = 11;
 
 /// Wave 18A (`VICTORY_VK_MAINT8_TWIN`, on; `=0` the copies through the
 /// buffer exactly as at f09d38d7d; lap-flippable): run 2070 moved ~24 GB /
@@ -189,7 +197,7 @@ pub(crate) fn sub_in(mask: u64, tex_mips: u32, tex_layers: u32, layer: u32, mip:
 /// make the recorder's `image to buffer` and `buffer to image` copies.
 pub(crate) fn log_copy_sites() {
     let c: [u64; 10] = std::array::from_fn(|i| COPY10[i].swap(0, Relaxed));
-    let t: [u64; 8] = std::array::from_fn(|i| TWIN17[i].swap(0, Relaxed));
+    let t: [u64; 12] = std::array::from_fn(|i| TWIN17[i].swap(0, Relaxed));
     let m: [u64; 7] = std::array::from_fn(|i| TWIN18[i].swap(0, Relaxed));
     let p: [u64; 3] = std::array::from_fn(|i| {
         victory_vk::list::twin_copy::TWIN_PROGRAM_COUNTS[i].swap(0, Relaxed)
@@ -216,6 +224,14 @@ pub(crate) fn log_copy_sites() {
         twin_scoped_saved_mb = %format_args!("{:.0}", mb(t[T_SCOPED_SAVED])),
         twin_flushed = t[T_FLUSHED],
         twin_flushed_by_dispatch = t[T_FLUSH_SETTLE],
+        twin_flush_split = %format_args!(
+            "heap={} srv={} other={}",
+            t[T_FLUSH_HEAP],
+            t[T_FLUSH_SRV],
+            t[T_FLUSH_OTHER]
+        ),
+        twin_into_pending = t[T_INTO_PENDING],
+        twin_lazy_back = u8::from(crate::vklist::twin_lazy_back_enabled()),
         w17a = u8::from(crate::vkrt::w17a_opt()),
         "vk twin traffic (10 s; W17A)"
     );
@@ -272,6 +288,10 @@ pub(crate) struct Twin {
     /// 17A one flag for the whole texture: with the switch off every mark
     /// sets all and every take clears all, which is that flag.)
     stale: AtomicU64,
+    /// W40-4: every subresource of the depth texture ([`sub_mask`] of all
+    /// its mips and layers; [`ALL_SUBS`] past 64): what "all" is for
+    /// `stale`, so no bit of a subresource it lacks stays set.
+    all: u64,
     /// The buffer copies go through (made at the first copy), and the
     /// device that made it (freed some frames after the twin drops).
     through: Mutex<Option<(victory_vk::device::Buf, Arc<victory_vk::device::Device>)>>,
@@ -354,7 +374,7 @@ impl Twin {
     }
 
     pub(crate) fn mark_stale(&self) {
-        self.mark_stale_mask(ALL_SUBS);
+        self.mark_stale_mask(self.all);
     }
 
     /// Wave 17A: subresources `mask` ([`sub_mask`]) were drawn into or
@@ -876,11 +896,15 @@ pub(super) fn make(
             }
         }
     };
+    // W40-4: the texture's own subresources (was ALL_SUBS, so `stale=true`
+    // stayed set by bits of subresources it lacks).
+    let all = sub_mask(td.mips, td.layers, 0, u32::MAX, 0, u32::MAX);
     let twin = Twin {
         stencil: if stencil { one(60) } else { None },
         plane: one(plane_dxgi),
         plane_kind,
-        stale: AtomicU64::new(ALL_SUBS),
+        stale: AtomicU64::new(all),
+        all,
         through: Mutex::new(None),
     };
     TWIN_COUNTS[0].fetch_add(1, Relaxed);
@@ -922,6 +946,7 @@ mod tests {
             plane: None,
             plane_kind: PlaneKind::Exact(2),
             stale: AtomicU64::new(ALL_SUBS),
+            all: ALL_SUBS,
             through: Mutex::new(None),
         }
     }
@@ -961,6 +986,32 @@ mod tests {
         assert_eq!(route(false, true, false, true, true), Route::Program);
         assert_eq!(route(false, true, true, false, true), Route::Buffer);
         assert_eq!(route(false, true, true, true, false), Route::Buffer);
+    }
+
+    /// W40-4: a twin's stale mask starts as the texture's own
+    /// subresources, so taking them all leaves nothing stale, and a whole
+    /// mark sets only those; past 64 subresources it is all bits, as before.
+    #[test]
+    fn w40_stale_starts_as_the_textures_subresources() {
+        let all = sub_mask(1, 6, 0, u32::MAX, 0, u32::MAX);
+        assert_eq!(all, 0b11_1111);
+        assert_eq!(sub_mask(3, 2, 0, u32::MAX, 0, u32::MAX), 0b11_1111);
+        assert_eq!(sub_mask(13, 8, 0, u32::MAX, 0, u32::MAX), ALL_SUBS);
+        let t = Twin {
+            stencil: None,
+            plane: None,
+            plane_kind: PlaneKind::Exact(2),
+            stale: AtomicU64::new(all),
+            all,
+            through: Mutex::new(None),
+        };
+        assert_eq!(t.take_stale_mask(0b00_0011), 0b00_0011);
+        assert_eq!(t.take_stale_mask(ALL_SUBS), 0b11_1100, "a view of all");
+        assert!(!t.any_stale(), "no bit of a missing subresource stays");
+        t.mark_stale();
+        assert_eq!(t.stale.load(Relaxed), all);
+        assert!(t.take_stale());
+        assert!(!t.any_stale());
     }
 
     #[test]
