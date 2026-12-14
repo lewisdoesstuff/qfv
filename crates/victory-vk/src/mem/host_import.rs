@@ -67,6 +67,52 @@ pub fn uncached_counts() -> (u64, u64, usize) {
     (MADE[0].load(Relaxed), MADE[1].load(Relaxed), live)
 }
 
+/// Wave 41-1 (`VICTORY_VK_HOST_IMPORT_CACHED`, on; `=0` off): a class A
+/// import prefers a `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` type that is
+/// not device local. Run 2344: NVIDIA offers types 2 (coherent, uncached)
+/// and 3 (coherent, cached; the same heap 1, snooped over PCIe) for imports
+/// (`bits = 0xc`), and type 2 made the CPU read title pages uncached: ~44 ms
+/// per 2.86 MB class A texture, 5.4 s of `prep_ms` per 10 s in the spikes.
+/// Coherent is required, so no flush or invalidate is needed.
+pub fn import_cached_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_HOST_IMPORT_CACHED").map_or(true, |v| v != "0"))
+}
+
+/// The memory type for a host import among `bits`, and whether it is one
+/// that is not device local (charged to the host heap). With
+/// `prefer_cached`, a coherent cached host type that is not device local
+/// comes first; then any host-visible type that is not device local; then
+/// any host-visible type; then the lowest type in `bits`.
+pub fn pick_import_memory_type(
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+    prefer_cached: bool,
+) -> (Option<u32>, bool) {
+    use vk::MemoryPropertyFlags as F;
+    let count = mem.memory_type_count.min(vk::MAX_MEMORY_TYPES as u32);
+    let find = |ok: &dyn Fn(F) -> bool| {
+        (0..count)
+            .find(|&i| bits & (1 << i) != 0 && ok(mem.memory_types[i as usize].property_flags))
+    };
+    let cached = F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED;
+    if prefer_cached {
+        if let Some(t) = find(&|f| f.contains(cached) && !f.contains(F::DEVICE_LOCAL)) {
+            return (Some(t), true);
+        }
+    }
+    // Main 12-04 (run 1307: heap 0 held 17.2 GB = our device memory + the
+    // 2.5 GB of class A imports): a host-visible type that is not device
+    // local first, so the import is charged to the host heap and the budget
+    // feed sees the card's real use.
+    if let Some(t) = find(&|f| f.contains(F::HOST_VISIBLE) && !f.contains(F::DEVICE_LOCAL)) {
+        return (Some(t), true);
+    }
+    let ty = find(&|f| f.contains(F::HOST_VISIBLE))
+        .or_else(|| (bits != 0).then(|| bits.trailing_zeros()));
+    (ty, false)
+}
+
 fn uncached_forget(range: Range) {
     UNCACHED
         .write()
@@ -151,19 +197,7 @@ impl HostImport {
             )));
         }
         let bits = req.memory_type_bits & hp.memory_type_bits;
-        // Main 12-04 (run 1307: heap 0 held 17.2 GB = our device memory +
-        // the 2.5 GB of class A imports): a host-visible type that is not
-        // device local first, so the import is charged to the host heap and
-        // the budget feed sees the card's real use.
-        let not_local = (0..dev.mem.memory_type_count).find(|&i| {
-            let f = dev.mem.memory_types[i as usize].property_flags;
-            bits & (1 << i) != 0
-                && f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
-                && !f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        });
-        let ty = not_local
-            .or_else(|| dev.memory_type(bits, vk::MemoryPropertyFlags::HOST_VISIBLE))
-            .or_else(|| (bits != 0).then(|| bits.trailing_zeros()));
+        let (ty, not_local) = pick_import_memory_type(&dev.mem, bits, import_cached_on());
         if let Some(t) = ty {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -173,7 +207,10 @@ impl HostImport {
                     ty = t,
                     heap = mt.heap_index,
                     flags = ?mt.property_flags,
-                    not_local = not_local.is_some(),
+                    not_local,
+                    cached = mt
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::HOST_CACHED),
                     "vk: host import memory type"
                 );
             }
@@ -401,9 +438,76 @@ mod tests {
     use ash::vk;
     use victory_mem::{ArenaId, Range};
 
-    use super::HostImport;
+    use super::{HostImport, pick_import_memory_type};
     use crate::platform::{host_alloc, host_free};
     use crate::testkit::Kit;
+
+    /// A memory table from `(flags, heap)` per type.
+    fn table(types: &[(vk::MemoryPropertyFlags, u32)]) -> vk::PhysicalDeviceMemoryProperties {
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_type_count = types.len() as u32;
+        m.memory_heap_count = 3;
+        for (i, &(f, h)) in types.iter().enumerate() {
+            m.memory_types[i] = vk::MemoryType {
+                property_flags: f,
+                heap_index: h,
+            };
+        }
+        m
+    }
+
+    /// NVIDIA's layout (run 2344): 0 device local, 1 device local,
+    /// 2 host visible + coherent (heap 1), 3 host visible + coherent +
+    /// cached (heap 1), 4 device local + host visible + coherent (ReBAR).
+    fn nvidia() -> vk::PhysicalDeviceMemoryProperties {
+        use vk::MemoryPropertyFlags as F;
+        table(&[
+            (F::DEVICE_LOCAL, 0),
+            (F::DEVICE_LOCAL, 0),
+            (F::HOST_VISIBLE | F::HOST_COHERENT, 1),
+            (F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED, 1),
+            (F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT, 2),
+        ])
+    }
+
+    #[test]
+    fn import_type_prefers_cached_coherent_on_nvidia() {
+        let m = nvidia();
+        assert_eq!(pick_import_memory_type(&m, 0xc, true), (Some(3), true));
+        // Off: the old pick, the first host-visible type not device local.
+        assert_eq!(pick_import_memory_type(&m, 0xc, false), (Some(2), true));
+        // Cached is not among the import's bits: the uncached one.
+        assert_eq!(pick_import_memory_type(&m, 0x4, true), (Some(2), true));
+        // Only the ReBAR type: host visible but device local.
+        assert_eq!(pick_import_memory_type(&m, 0x10, true), (Some(4), false));
+        // Nothing host visible: the lowest bit; nothing at all: none.
+        assert_eq!(pick_import_memory_type(&m, 0x2, true), (Some(1), false));
+        assert_eq!(pick_import_memory_type(&m, 0, true), (None, false));
+    }
+
+    #[test]
+    fn import_type_skips_cached_that_is_not_coherent_or_is_local() {
+        use vk::MemoryPropertyFlags as F;
+        // Type 0: cached but not coherent; type 1: coherent uncached.
+        let m = table(&[
+            (F::HOST_VISIBLE | F::HOST_CACHED, 1),
+            (F::HOST_VISIBLE | F::HOST_COHERENT, 1),
+        ]);
+        // Not coherent is never the cached pick; the not-local fallback
+        // takes the first host-visible type in `bits`.
+        assert_eq!(pick_import_memory_type(&m, 0x3, true), (Some(0), true));
+        assert_eq!(pick_import_memory_type(&m, 0x2, true), (Some(1), true));
+        // Cached + coherent but device local: not the cached pick either.
+        let m = table(&[
+            (
+                F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED,
+                0,
+            ),
+            (F::HOST_VISIBLE | F::HOST_COHERENT, 1),
+        ]);
+        assert_eq!(pick_import_memory_type(&m, 0x3, true), (Some(1), true));
+        assert_eq!(pick_import_memory_type(&m, 0x1, true), (Some(0), false));
+    }
 
     #[test]
     fn vk_gpu_typed_views_over_a_host_import_are_valid() {
