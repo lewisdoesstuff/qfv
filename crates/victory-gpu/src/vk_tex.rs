@@ -795,6 +795,12 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     /// failed had its new image destroyed or retired. Nothing of ours held.
     fn swaps_begin(&self, jobs: Vec<(&tex::Texture, Prepared)>) -> Vec<Result<Swap, String>>;
 
+    /// Like [`Self::swaps_begin`] for immutable mip-streaming batches whose
+    /// source/old images are already complete and never written by graphics/compute.
+    fn swaps_begin_mips(&self, jobs: Vec<(&tex::Texture, Prepared)>) -> Vec<Result<Swap, String>> {
+        self.swaps_begin(jobs)
+    }
+
     /// Whether every queue has reached `e` (the copy item's `E_copy`).
     /// Takes no submitter lock (`wait_epoch(e, 0)`).
     fn reached(&self, e: GpuEpoch) -> bool;
@@ -1208,7 +1214,27 @@ impl TexCard for BackendTexCard {
             run: &handle,
         };
         let r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
-        r.begin(&cx, jobs)
+        r.begin_with_after(&cx, jobs, true)
+            .into_iter()
+            .map(|s| s.map_err(|e| e.to_string()))
+            .collect()
+    }
+    fn swaps_begin_mips(&self, jobs: Vec<(&tex::Texture, Prepared)>) -> Vec<Result<Swap, String>> {
+        let b = self.backend;
+        let handle = b.submit.handle();
+        let cx = victory_vk::mem::residency::ResidencyCtx {
+            dev: &b.dev,
+            arena: &b.images,
+            views: &b.views,
+            heap: &b.heap,
+            retire: b.submit.retire(),
+            ring: &b.staging,
+            engine: &b.engine,
+            policy: &b.policy,
+            run: &handle,
+        };
+        let r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
+        r.begin_with_after(&cx, jobs, false)
             .into_iter()
             .map(|s| s.map_err(|e| e.to_string()))
             .collect()
@@ -3115,9 +3141,17 @@ pub(crate) struct Textures {
     /// gate, and the image the texture held when the move was made.
     private_wait: Mutex<Vec<(TextureId, tex::Texture, GpuEpoch, vk::Image)>>,
     /// vk-fix-slot-audit: adopts whose views were made (or found), each
-    /// with the image they are of and the gate read after
-    /// ([`Textures::adopt_step`]).
-    adopt_wait: Mutex<Vec<(TexKey, Weak<VkTexture>, vk::Image, GpuEpoch)>>,
+    /// with the image they are of, the gate read after, and any kept old
+    /// `TexImage`s held alive until `repoint` replaces them ([`Textures::adopt_step`]).
+    adopt_wait: Mutex<
+        Vec<(
+            TexKey,
+            Weak<VkTexture>,
+            vk::Image,
+            GpuEpoch,
+            Vec<Arc<TexImage>>,
+        )>,
+    >,
 }
 
 // ---- residency (WP-20b) ---------------------------------------------------------
@@ -3948,7 +3982,8 @@ pub(crate) fn swap_views_first_on() -> bool {
 /// cache hit or not) into slots lists in flight read. Queued here instead
 /// and re-pointed by [`Textures::adopt_step`] once everything submitted
 /// after its views were made is done; the waiting slots stay null until.
-static ADOPT_QUEUE: Mutex<Vec<(TexKey, Weak<VkTexture>)>> = Mutex::new(Vec::new());
+static ADOPT_QUEUE: Mutex<Vec<(TexKey, Weak<VkTexture>, Vec<Arc<TexImage>>)>> =
+    Mutex::new(Vec::new());
 /// Adopts queued, gated (a gate read for them), re-pointed.
 pub(crate) static ADOPTS_QUEUED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ADOPTS_GATED: AtomicU64 = AtomicU64::new(0);
@@ -3960,16 +3995,52 @@ static ADOPT_ANY: AtomicBool = AtomicBool::new(false);
 /// [`ADOPT_QUEUE`]). False when off (`VICTORY_VK_SWAP_VIEWS_FIRST=0`): the
 /// caller re-points at once, as before.
 pub(crate) fn queue_adopt(key: TexKey, t: &Arc<VkTexture>) -> bool {
+    queue_adopt_keep(key, t, None)
+}
+
+/// Like [`queue_adopt`], holding an optional `keep` (`TexImage` currently still
+/// shown in a deferred slot) alive until `adopt_step` completes `repoint`, so
+/// `retire_image` cannot null the slot before `adopt` writes the new view.
+pub(crate) fn queue_adopt_keep(
+    key: TexKey,
+    t: &Arc<VkTexture>,
+    keep: Option<Arc<TexImage>>,
+) -> bool {
     if !swap_views_first_on() {
         return false;
     }
     let mut q = ADOPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if !q.iter().any(|(k, _)| *k == key) {
-        q.push((key, Arc::downgrade(t)));
+    if let Some((_, _, kept)) = q.iter_mut().find(|(k, ..)| *k == key) {
+        if let Some(img) = keep
+            && !kept.iter().any(|x| Arc::ptr_eq(x, &img))
+        {
+            kept.push(img);
+        }
+    } else {
+        let mut kept = Vec::new();
+        if let Some(img) = keep {
+            kept.push(img);
+        }
+        q.push((key, Arc::downgrade(t), kept));
         ADOPTS_QUEUED.fetch_add(1, Relaxed);
     }
     ADOPT_ANY.store(true, Release);
     true
+}
+
+/// If `key` is currently queued in `ADOPT_QUEUE` (e.g. a `repoint` just
+/// requeued it under `W20A_FILL_KEPT`), attaches `keep` so the old image
+/// cannot retire and null deferred slots before `adopt_step` completes.
+pub(crate) fn adopt_keep_if_queued(key: TexKey, keep: &Arc<TexImage>) {
+    if !ADOPT_ANY.load(Acquire) {
+        return;
+    }
+    let mut q = ADOPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, kept)) = q.iter_mut().find(|(k, ..)| *k == key)
+        && !kept.iter().any(|x| Arc::ptr_eq(x, keep))
+    {
+        kept.push(keep.clone());
+    }
 }
 
 #[derive(Default)]
@@ -4785,11 +4856,25 @@ impl Textures {
             return;
         };
         let card: &dyn TexCard = &**card;
-        let queued = std::mem::take(&mut *ADOPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut queued =
+            std::mem::take(&mut *ADOPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
         let due: Vec<_> = {
             let mut w = lock(&self.adopt_wait);
-            w.retain(|(k, ..)| !queued.iter().any(|(q, _)| q == k));
-            let (due, keep): (Vec<_>, Vec<_>) = w.drain(..).partition(|(.., g)| card.reached(*g));
+            let mut remaining = Vec::with_capacity(w.len());
+            for item in w.drain(..) {
+                if let Some((_, _, qkept)) = queued.iter_mut().find(|(q, ..)| *q == item.0) {
+                    for img in item.4 {
+                        if !qkept.iter().any(|x| Arc::ptr_eq(x, &img)) {
+                            qkept.push(img);
+                        }
+                    }
+                } else {
+                    remaining.push(item);
+                }
+            }
+            let (due, keep): (Vec<_>, Vec<_>) = remaining
+                .into_iter()
+                .partition(|(.., g, _)| card.reached(*g));
             *w = keep;
             due
         };
@@ -4805,15 +4890,16 @@ impl Textures {
             );
             (cur.image, made)
         };
-        let mut gate_now: Vec<(TexKey, Weak<VkTexture>, vk::Image)> = Vec::new();
-        for (key, weak) in queued {
+        let mut gate_now: Vec<(TexKey, Weak<VkTexture>, vk::Image, Vec<Arc<TexImage>>)> =
+            Vec::new();
+        for (key, weak, kept) in queued {
             let Some(t) = weak.upgrade() else {
                 continue;
             };
             let (image, _) = prepare(key, &t);
-            gate_now.push((key, weak, image));
+            gate_now.push((key, weak, image, kept));
         }
-        for (key, weak, image, _) in due {
+        for (key, weak, image, _, kept) in due {
             let Some(t) = weak.upgrade() else {
                 continue;
             };
@@ -4821,16 +4907,21 @@ impl Textures {
             // need a view made now: gated again, as an image change is.
             let (now, made) = prepare(key, &t);
             if now != image || made > 0 {
-                gate_now.push((key, weak, now));
+                gate_now.push((key, weak, now, kept));
                 continue;
             }
             card.repoint(key, &t);
             ADOPTS_REPOINTED.fetch_add(1, Relaxed);
+            drop(kept);
         }
         if !gate_now.is_empty() {
             let g = card.submitted();
             ADOPTS_GATED.fetch_add(gate_now.len() as u64, Relaxed);
-            lock(&self.adopt_wait).extend(gate_now.into_iter().map(|(k, w, i)| (k, w, i, g)));
+            lock(&self.adopt_wait).extend(
+                gate_now
+                    .into_iter()
+                    .map(|(k, w, i, kept)| (k, w, i, g, kept)),
+            );
         }
         let q = ADOPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let any = !q.is_empty() || !lock(&self.adopt_wait).is_empty();

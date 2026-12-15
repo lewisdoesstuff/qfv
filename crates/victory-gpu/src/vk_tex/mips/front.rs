@@ -1293,6 +1293,7 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     }
     // 0x1443C4D1E
     if !class.late_view() || entry.memory() == 0 {
+        layer::note_swap_unshown(memory(slot.texture()));
         // 0x1443C4D8B
         t.set_min_mip(slot.texture(), slot.shown(class));
     }

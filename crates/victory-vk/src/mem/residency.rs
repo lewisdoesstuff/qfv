@@ -207,6 +207,17 @@ pub trait ItemRunner {
         after: GpuEpoch,
         record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
     ) -> Result<GpuEpoch>;
+
+    /// Like [`Self::run_item`] with `after = GpuEpoch::default()`, returning
+    /// an epoch carrying only the lane this item actually ran on (so waiting
+    /// for the copy never stalls behind unrelated graphics/compute frames).
+    /// Used by immutable mip-streaming uploads (`mips` worker).
+    fn run_item_own_lane(
+        &self,
+        record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
+    ) -> Result<GpuEpoch> {
+        self.run_item(GpuEpoch::default(), record)
+    }
 }
 
 impl ItemRunner for SubmitHandle {
@@ -222,6 +233,17 @@ impl ItemRunner for SubmitHandle {
         // The transfer queue: the copies need nothing of the others, and
         // `run_item` moves an item there anyway when its queue holds title work.
         SubmitHandle::run_item(self, QueueKind::Transfer, after, record)
+    }
+
+    fn run_item_own_lane(
+        &self,
+        record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
+    ) -> Result<GpuEpoch> {
+        let (ran_q, value, _full) =
+            SubmitHandle::run_item_ex(self, QueueKind::Transfer, GpuEpoch::default(), record)?;
+        let mut own = GpuEpoch::default();
+        own.0[ran_q as usize] = value;
+        Ok(own)
     }
 }
 
@@ -370,6 +392,18 @@ impl Residency {
         cx: &ResidencyCtx<'_>,
         jobs: Vec<(&Texture, Prepared)>,
     ) -> Vec<Result<Swap>> {
+        self.begin_with_after(cx, jobs, true)
+    }
+
+    /// Like [`Self::begin`], with `wait_submitted = false` for immutable
+    /// mip-streaming batches whose source/old images are already complete and
+    /// never written by graphics/compute queues.
+    pub fn begin_with_after(
+        &self,
+        cx: &ResidencyCtx<'_>,
+        jobs: Vec<(&Texture, Prepared)>,
+        wait_submitted: bool,
+    ) -> Vec<Result<Swap>> {
         if jobs.is_empty() {
             return Vec::new();
         }
@@ -442,13 +476,18 @@ impl Residency {
                 }
             }
         }
-        // Read before `run_item`: everything handed so far is in what the
-        // copies wait for (the item clamps it to what was handed).
-        let after = cx.run.submitted();
         let mut tickets: Vec<Ticket> = Vec::new();
-        let ran = cx.run.run_item(after, &mut |d, cb| {
-            record_batch(d, cb, &jobs, &staged, &mut tickets)
-        });
+        let ran = if wait_submitted {
+            // Read before `run_item`: everything handed so far is in what the
+            // copies wait for (the item clamps it to what was handed).
+            let after = cx.run.submitted();
+            cx.run.run_item(after, &mut |d, cb| {
+                record_batch(d, cb, &jobs, &staged, &mut tickets)
+            })
+        } else {
+            cx.run
+                .run_item_own_lane(&mut |d, cb| record_batch(d, cb, &jobs, &staged, &mut tickets))
+        };
         let e_copy = match ran {
             Ok(e) => e,
             Err(e) => {

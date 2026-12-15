@@ -6275,6 +6275,20 @@ fn fill_young(
     }
 }
 
+/// Whether `prev` and `cur` name the same live title texture for `w20a`
+/// young-view deferral (including `Handle(old) -> Handle(new)` mip promotions
+/// linked by `mips::succeed`, where the title rewrites a live descriptor slot
+/// in flight from `old` to `new`).
+#[inline]
+fn same_texture_key(prev: TexKey, cur: TexKey) -> bool {
+    prev == cur
+        || matches!(
+            (prev, cur),
+            (TexKey::Handle(old), TexKey::Handle(new))
+                if crate::vk_tex::mips::is_predecessor(old, new)
+        )
+}
+
 /// Writes the image descriptor of the texture `view` names (a shader view, or
 /// an unordered one if `unordered`) into `slot` and notes the slot with
 /// `ViewCache::note_slot`; the reverse map keeps the slot under the texture's
@@ -6362,8 +6376,13 @@ fn texture_view_fast(
     let mut wrote: Option<(vk::Image, victory_vk::desc::DescBytes, u64)> = None;
     // vk-w16b: the write was left for a gated re-point (see below).
     let mut deferred = false;
-    let (filled, slot_named) = {
+    let (filled, slot_named, prev_tex_id) = {
         let mut rev = rev_slot(slot);
+        let prev_tex_id = rev
+            .by_slot
+            .get(&slot)
+            .map(|n| n.texture_id)
+            .filter(|&id| id != 0);
         // vk-repoint-res-cut: the key's bucket is held in this shard before
         // the texture's image is read below ([`KEY_SHARDS`]).
         let held = match (&texture, &source) {
@@ -6386,9 +6405,9 @@ fn texture_view_fast(
                     Ok((_, _, _, true, _))
                         if w20a
                             && source.as_ref().is_some_and(|s| {
-                                rev.by_slot
-                                    .get(&slot)
-                                    .is_some_and(|n| n.key == s.key && n.unordered == unordered)
+                                rev.by_slot.get(&slot).is_some_and(|n| {
+                                    same_texture_key(n.key, s.key) && n.unordered == unordered
+                                })
                             }) =>
                     {
                         b.views.slot_image(slot).filter(|&(_, k)| k == kind)
@@ -6512,9 +6531,9 @@ fn texture_view_fast(
             _ => {
                 let same_key = w20a
                     && source.as_ref().is_some_and(|s| {
-                        rev.by_slot
-                            .get(&slot)
-                            .is_some_and(|n| n.key == s.key && n.unordered == unordered)
+                        rev.by_slot.get(&slot).is_some_and(|n| {
+                            same_texture_key(n.key, s.key) && n.unordered == unordered
+                        })
                     });
                 let young = if same_key {
                     Young::TitleLive
@@ -6560,7 +6579,7 @@ fn texture_view_fast(
             filled,
         );
         rev.unhold(held);
-        (filled, slot_named)
+        (filled, slot_named, prev_tex_id)
     };
     ts = st(S_TV_LOCKED, ts);
     finish_texture_slot(
@@ -6573,11 +6592,16 @@ fn texture_view_fast(
         old,
     );
     // vk-w16b: the deferred write lands with the key's gated re-point.
-    if deferred
-        && let (Some(s), Some(t)) = (source.as_ref(), texture.as_ref())
-        && !crate::vk_tex::queue_adopt(s.key, t)
-    {
-        repoint(s.key, t);
+    // Hold the previously shown `TexImage` alive until `adopt_step` completes
+    // `repoint` so `retire_image` cannot null the slot in between.
+    if deferred && let (Some(s), Some(t)) = (source.as_ref(), texture.as_ref()) {
+        let keep = prev_tex_id
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(|id| crate::vk_tex::global().by_id(victory_mem::TextureId(id)))
+            .map(|old_t| old_t.texture());
+        if !crate::vk_tex::queue_adopt_keep(s.key, t, keep) {
+            repoint(s.key, t);
+        }
     }
     st(S_TV_FINISH, ts);
     // vk-w20a: a young view is not kept for XLAT-2 (its hits write without

@@ -820,6 +820,10 @@ struct Record {
     /// ([`succeed`]; 0: none), for [`release`]'s hand-off of the slots that
     /// still name this one.
     successor: u64,
+    /// Reverse link of `successor`: the handle this one succeeded (0: none),
+    /// so `vkdesc`'s w20a young-view guard treats `Handle(old) -> Handle(new)`
+    /// as the same live texture even after `old` has been released.
+    predecessor: u64,
 }
 
 struct Entry {
@@ -970,6 +974,10 @@ static RETRIES: AtomicU64 = AtomicU64::new(0);
 static NULLS: AtomicU64 = AtomicU64::new(0);
 /// Handles that took the image of the handle before them ([`succeed`]).
 static INHERITED: AtomicU64 = AtomicU64::new(0);
+/// Brand-new handles shown immediately from the kept store at `hand_out`.
+static FOUND_IMMEDIATE: AtomicU64 = AtomicU64::new(0);
+/// `swap_levels` calls whose handle still had no shown image at swap-in.
+static SWAP_UNSHOWN: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of streamed texture levels the title has had read into our memory
 /// so far (`read_mb` of the periodic line, exact): the stats overlay's `TEX`
@@ -1358,6 +1366,7 @@ pub fn hand_out(range: &Range) -> u64 {
         cpu_image: None,
         loaded: None,
         successor: 0,
+        predecessor: 0,
     };
     with_mips(|m| {
         open_change(
@@ -1366,7 +1375,31 @@ pub fn hand_out(range: &Range) -> u64 {
             range.first,
             (range.first, mips.max(range.first)),
         );
-        insert(m, record)
+        let handle = insert(m, record);
+        // Immediate show of store-found image on a brand-new handle:
+        // no descriptor slot names `handle` yet, so no view-gate is needed and
+        // create_texture's first write_view + swap_levels never hit null/black.
+        if let Ok(r) = record_in(&mut m.entries, handle)
+            && r.vk.is_none()
+            && r.shown.is_none()
+            && let Some(c) = r.changes.front_mut()
+            && let Some(image) = c.found.clone()
+        {
+            let name = c.name.take();
+            let first = c.first;
+            let vk = handle_texture(TexKey::Handle(handle), image.clone());
+            super::global().handle_insert(TexKey::Handle(handle), &vk);
+            r.vk = Some(vk);
+            r.shown = Some(Shown {
+                first,
+                image,
+                name,
+                whole: true,
+            });
+            SHOWS.fetch_add(1, Relaxed);
+            FOUND_IMMEDIATE.fetch_add(1, Relaxed);
+        }
+        handle
     })
 }
 
@@ -1762,12 +1795,11 @@ fn succeed_with(lend: bool, link: bool, old: u64, new: u64) -> bool {
             }
             _ => false,
         };
-        if link
-            && same_key
-            && same_texinfo
-            && let Ok(o) = mip_record(m, old)
-        {
-            o.successor = new;
+        if link && same_key && same_texinfo {
+            n.predecessor = old;
+            if let Ok(o) = mip_record(m, old) {
+                o.successor = new;
+            }
         }
         took
     });
@@ -1775,6 +1807,36 @@ fn succeed_with(lend: bool, link: bool, old: u64, new: u64) -> bool {
         INHERITED.fetch_add(1, Relaxed);
     }
     took
+}
+
+/// Whether `old` is a mip-promotion predecessor of `new` (up to 2 hops),
+/// checked by `vkdesc`'s w20a guard on young views so replacing `Handle(old)`
+/// with `Handle(new)` on a live slot defers the young view instead of
+/// overwriting a slot in-flight command buffers are sampling.
+pub(crate) fn is_predecessor(old: u64, new: u64) -> bool {
+    if old == 0 || new == 0 || old == new {
+        return false;
+    }
+    with_mips_ref(|m| {
+        let Ok(n) = mip_record_ref(m, new) else {
+            return false;
+        };
+        let p = n.predecessor;
+        if p == old {
+            return true;
+        }
+        p != 0 && mip_record_ref(m, p).is_ok_and(|r| r.predecessor == old)
+    })
+}
+
+/// Counts `swap_levels` calls whose handle still has no shown `VkTexture`.
+pub(crate) fn note_swap_unshown(handle: u64) {
+    if handle == 0 || !is_handle(handle) {
+        return;
+    }
+    if super::global().lookup(&TexKey::Handle(handle)).is_none() {
+        SWAP_UNSHOWN.fetch_add(1, Relaxed);
+    }
 }
 
 /// The successor [`release`] hands `handle`'s slots to: its handle and
@@ -1895,7 +1957,16 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) -> Option
         }
         return None;
     };
-    if c.found.is_some() {
+    if let Some(found) = &c.found {
+        // Already shown immediately at `hand_out`: its store hold moved into
+        // `r.shown.name`, so skip the redundant worker job + gate wait.
+        if c.name.is_none()
+            && r.shown
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(&s.image, found))
+        {
+            return None;
+        }
         return Some(Done {
             id: c.id,
             first: c.first,
@@ -2490,7 +2561,7 @@ fn round(jobs: Vec<Job>) {
             .collect();
         ITEMS.fetch_add(1, Relaxed);
         let _t = timed(Spot::worker_begin);
-        card.swaps_begin(items)
+        card.swaps_begin_mips(items)
     };
     let wait_t = timed(Spot::worker_wait);
     // The latest epoch of the round: every image of it is written once the
@@ -2926,6 +2997,9 @@ fn finish(handle: u64, image: Option<(Arc<TexImage>, bool)>, done: Done, cpu: Op
     {
         let _t = timed(Spot::worker_repoint);
         card.repoint(TexKey::Handle(handle), &vk);
+        if let Some(ref old_img) = replaced {
+            super::adopt_keep_if_queued(TexKey::Handle(handle), old_img);
+        }
     }
     drop(replaced);
     drop(old);
@@ -3341,6 +3415,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             row_prefix,
         })),
         successor: 0,
+        predecessor: 0,
     };
     // Its texture enters the table and its subresources are pending: under
     // the records' lock as run 2002, or (with [`split`] on) after it: no one
@@ -3625,7 +3700,7 @@ pub(crate) fn line() -> String {
          found={} stored={} kept={} kept_mb={} kept_cap_mb={} kept_dropped={} items={} shows={} uploaded={} \
          retries={} views={} objects={} nulls={} inherited={} level_images={} regions={} region_mb={} pool_hits={} \
          pool_misses={} pool_fit={} pool_evicted={} pool_prefilled={} pooled_mb={} premises={:?} w27b_trim={} \
-         w27b_held={} w27b_acute={} inherit_no={} forget_successor={}",
+         w27b_held={} w27b_acute={} inherit_no={} forget_successor={} found_imm={} swap_unshown={}",
         LIVE.load(Relaxed),
         HANDED.load(Relaxed),
         HANDED_LOADED.load(Relaxed),
@@ -3664,6 +3739,8 @@ pub(crate) fn line() -> String {
         W27B_ACUTE.load(Relaxed),
         inherit_refusals(),
         forget_successor_line(),
+        FOUND_IMMEDIATE.load(Relaxed),
+        SWAP_UNSHOWN.load(Relaxed),
     )
 }
 
@@ -4399,5 +4476,82 @@ mod tests {
         for h in [empty, other_desc, other_tex, c] {
             release(h);
         }
+    }
+
+    #[test]
+    fn hand_out_shows_store_found_image_immediately() {
+        let ti = 0x5ecc_0099;
+        let mut r = mip_range(ti, 2, 1024);
+        // Valid 2D 1024x1024 11-mip RGBA8 console description so `shape_of` is `Some`.
+        r.desc[0] = 3; // TEXTURE2D
+        r.desc[4] = 1024;
+        r.desc[6] = 1024;
+        r.desc[7] = 1 | (11 << 16);
+        r.desc[8] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+        r.desc[9] = 1; // sample_count
+        r.content = Some(Content {
+            path: 0xbeef_1234,
+            index: 7,
+        });
+        let a = hand_out(&r);
+        let img = fake_image(2);
+        let img_handle = img.image;
+        let name = Name {
+            path: 0xbeef_1234,
+            index: 7,
+            first: 2,
+        };
+        let mut d = done(2);
+        d.new = (2, 11);
+        d.name = Some(name);
+        finish(a, Some((img, true)), d, None);
+        release(a);
+
+        // Now `name` lives in the kept store: a new handle for it must be
+        // immediately visible to `texture(b)` without bumping `NULLS`, report
+        // `wants_reads == false`, and queue no worker job on `issued`.
+        let nulls_before = NULLS.load(Relaxed);
+        let imm_before = FOUND_IMMEDIATE.load(Relaxed);
+        let b = hand_out(&r);
+        assert!(FOUND_IMMEDIATE.load(Relaxed) > imm_before);
+        assert!(!wants_reads(b));
+        let vk = texture(b).expect("store-found handle shown immediately");
+        assert_eq!(vk.texture().image, img_handle);
+        assert_eq!(NULLS.load(Relaxed), nulls_before, "no null lookup");
+        issued(b);
+        assert!(
+            with_mips_ref(|m| record_ref(m, b).is_ok_and(|rec| rec.ready.is_empty())),
+            "no redundant worker job queued"
+        );
+        release(b);
+        // Hold count returned to 0 (image back in kept, not leaked).
+        assert!(with_mips_ref(|m| m
+            .store
+            .by_name
+            .get(&name)
+            .is_some_and(|e| e.users == 0)));
+    }
+
+    #[test]
+    fn is_predecessor_tracks_one_and_two_hop_chains_past_old_release() {
+        let ti = 0x5ecc_00aa;
+        let a = hand_out(&mip_range(ti, 3, 0));
+        let b = hand_out(&mip_range(ti, 2, 0));
+        let c = hand_out(&mip_range(ti, 1, 0));
+        finish(a, Some((fake_image(3), true)), done(3), None);
+        assert!(succeed_with(true, true, a, b));
+        assert!(is_predecessor(a, b));
+        assert!(!is_predecessor(b, a));
+        assert!(succeed_with(true, true, b, c));
+        assert!(is_predecessor(b, c));
+        assert!(is_predecessor(a, c), "2-hop predecessor chain");
+        // Survives release of `a` (the common case when `vkdesc` syncs `b`/`c`).
+        release(a);
+        assert!(is_predecessor(a, b), "survives old handle release");
+        assert!(is_predecessor(a, c), "2-hop survives oldest handle release");
+        release(b);
+        assert!(is_predecessor(b, c), "1-hop survives middle handle release");
+        assert!(!is_predecessor(a, c), "2-hop stops once middle handle gone");
+        release(c);
     }
 }
