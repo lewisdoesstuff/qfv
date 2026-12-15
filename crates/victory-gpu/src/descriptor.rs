@@ -2502,6 +2502,126 @@ fn placed_quick(i: u32, generation: u32) -> Option<View> {
 /// Shapes a chunk of [`SHAPES_SHARED`] holds.
 const SHAPE_CHUNK: usize = 1024;
 
+/// Wave H4a: pre-decoded buffer plan for a placed shape, stored densely (24 B
+/// per shape) beside [`SHAPES_SHARED`] so `sync_page_fast` handles plain placed
+/// storage buffers inline without copying 112-byte [`Shape`]s, re-decoding
+/// `D3D12_*_VIEW_DESC`, or polluting `XLAT2` with one-shot ring addresses.
+#[cfg(feature = "vk")]
+#[derive(Clone, Copy)]
+enum PlacedFast {
+    Storage {
+        offset: u64,
+        len: u64,
+        stride: u32,
+        writable: bool,
+    },
+    Texture,
+    Other,
+}
+
+#[cfg(feature = "vk")]
+static PLACED_FAST_SHARED: [std::sync::atomic::AtomicPtr<
+    [std::sync::OnceLock<PlacedFast>; SHAPE_CHUNK],
+>; SHAPES / SHAPE_CHUNK] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; SHAPES / SHAPE_CHUNK];
+
+#[cfg(feature = "vk")]
+fn placed_fast_of(shape: &Shape) -> PlacedFast {
+    const BUFFER: u32 = 1;
+    let &(unordered, resource, rest) = shape;
+    if resource[0] != BUFFER {
+        return PlacedFast::Texture;
+    }
+    let words: &[u32; 10] = match rest[..10].try_into() {
+        Ok(w) => w,
+        Err(_) => return PlacedFast::Other,
+    };
+    let bv = if unordered {
+        victory_decode::view::uav_buffer(words)
+    } else {
+        victory_decode::view::srv_buffer(words)
+    };
+    if !(bv.stride > 0 || bv.raw) {
+        return PlacedFast::Other;
+    }
+    let Some((offset, len)) = bv.range(0) else {
+        return PlacedFast::Other;
+    };
+    if len == 0 {
+        return PlacedFast::Other;
+    }
+    let stride = if bv.stride > 0 { bv.stride } else { 1 };
+    PlacedFast::Storage {
+        offset,
+        len,
+        stride,
+        writable: unordered,
+    }
+}
+
+/// Wave H4a: inline placed storage buffer `(address, len, stride, writable)`
+/// directly from a placed descriptor record's 3 words (lock-free, zero 112-byte
+/// `Shape` copy). Returns `None` for textures, typed/texel buffers, null/empty
+/// views, or shapes not yet published.
+#[cfg(feature = "vk")]
+#[inline]
+pub(crate) fn placed_storage_inline(words: [u32; 3]) -> Option<(u64, u64, u32, bool)> {
+    use std::sync::atomic::Ordering::Acquire;
+    if words[0] != VIEW_TAG || (words[2] >> KIND_SHIFT) != PLACED {
+        return None;
+    }
+    let p = payload(words[1], words[2]);
+    let n = usize::try_from(p >> PLACED_ADDRESS_BITS).ok()?;
+    let chunk = PLACED_FAST_SHARED.get(n / SHAPE_CHUNK)?.load(Acquire);
+    if chunk.is_null() {
+        return None;
+    }
+    // SAFETY: a chunk, once made, is never freed.
+    match unsafe { &*chunk }[n % SHAPE_CHUNK].get()? {
+        &PlacedFast::Storage {
+            offset,
+            len,
+            stride,
+            writable,
+        } => {
+            let base = p & ((1 << PLACED_ADDRESS_BITS) - 1);
+            if base == 0 {
+                return None;
+            }
+            Some((base.checked_add(offset)?, len, stride, writable))
+        }
+        PlacedFast::Texture | PlacedFast::Other => None,
+    }
+}
+
+/// Wave H6b: lock-free check of whether a placed descriptor record names a
+/// texture (non-buffer resource), letting `vkdesc` route placed textures
+/// straight to `XLAT2_TEX` and skip `XLAT2_TEX` on cold placed buffers.
+#[cfg(feature = "vk")]
+#[inline]
+pub(crate) fn is_placed_texture(words: [u32; 3]) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if words[0] != VIEW_TAG || (words[2] >> KIND_SHIFT) != PLACED {
+        return false;
+    }
+    let p = payload(words[1], words[2]);
+    let Ok(n) = usize::try_from(p >> PLACED_ADDRESS_BITS) else {
+        return false;
+    };
+    let Some(cell) = PLACED_FAST_SHARED.get(n / SHAPE_CHUNK) else {
+        return false;
+    };
+    let chunk = cell.load(Acquire);
+    if chunk.is_null() {
+        return false;
+    }
+    // SAFETY: a chunk, once made, is never freed.
+    matches!(
+        unsafe { &*chunk }[n % SHAPE_CHUNK].get(),
+        Some(PlacedFast::Texture)
+    )
+}
+
 /// vk-desc-sync-opt (uProf 1737: `view_at` IPC 0.59): every shape of
 /// [`Views::shapes`], by number, readable without the lock or a thread's
 /// [`QUICK`]: a shape is never changed or removed once numbered, so each
@@ -2545,6 +2665,25 @@ fn publish_shape(at: u32, shape: Shape) {
         };
         chunk = Box::into_raw(cells);
         cell.store(chunk, Release);
+    }
+    #[cfg(feature = "vk")]
+    if let Some(fcell) = PLACED_FAST_SHARED.get(at / SHAPE_CHUNK) {
+        let mut fchunk = fcell.load(Acquire);
+        if fchunk.is_null() {
+            let cells: Box<[std::sync::OnceLock<PlacedFast>]> = (0..SHAPE_CHUNK)
+                .map(|_| std::sync::OnceLock::new())
+                .collect();
+            if let Ok(cells) =
+                <Box<[std::sync::OnceLock<PlacedFast>; SHAPE_CHUNK]>>::try_from(cells)
+            {
+                fchunk = Box::into_raw(cells);
+                fcell.store(fchunk, Release);
+            }
+        }
+        if !fchunk.is_null() {
+            // SAFETY: chunk is never freed; published under `VIEWS` write lock.
+            let _ = unsafe { &*fchunk }[at % SHAPE_CHUNK].set(placed_fast_of(&shape));
+        }
     }
     // SAFETY: as in `shape_shared`. A number is given once, so the cell is
     // empty (a set that finds it full would keep the same shape).
@@ -3034,6 +3173,58 @@ fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16
     ))
 }
 
+/// Wave H6d: fast path for `create_placed_srv` / `create_placed_uav` that
+/// avoids constructing and moving a 128-byte `View::Placed` when inline
+/// placed-shape records are active (the common case on all render workers).
+#[inline]
+fn record_placed(handle: u64, unordered: bool, resource: [u32; 14], desc: [u32; 16]) {
+    if handle == 0 {
+        return;
+    }
+    if inline()
+        && !victory_shader::emit::record_buffers_on()
+        && !victory_shader::emit::record_index_on()
+        && !bindless::on()
+    {
+        let (shape, address) = shape_of(unordered, &resource, &desc);
+        if address >> PLACED_ADDRESS_BITS == 0 {
+            let table = shape_table();
+            let memo = !table && crate::front_cache::on();
+            let found = if table {
+                let found = shape_find(&shape, crate::front_cache::shape_hash(&shape));
+                crate::front_cache::count(if found.is_some() {
+                    crate::front_cache::SHAPE_HIT
+                } else {
+                    crate::front_cache::SHAPE_MISS
+                });
+                found
+            } else if memo {
+                crate::front_cache::shape_get(&shape)
+            } else {
+                None
+            };
+            let number = found.or_else(|| {
+                let known = views_read().shape_index.get(&shape).copied();
+                let n = known.or_else(|| views_write().shape(shape));
+                if let (Some(n), true) = (n, memo) {
+                    crate::front_cache::shape_put(&shape, n);
+                }
+                n
+            });
+            if let Some(number) = number {
+                named_whole(1);
+                let [i, generation] = placed_words(number, address);
+                // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+                unsafe { store_record(handle, [VIEW_TAG, i, generation]) };
+                #[cfg(windows)]
+                mirror(handle);
+                return;
+            }
+        }
+    }
+    record(handle, View::Placed(unordered, resource, desc));
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -3047,7 +3238,7 @@ pub(crate) extern "system" fn create_placed_srv(
         placed_resource_words(resource),
         placed_view_words(desc, false),
     ) {
-        record(handle, View::Placed(false, resource, desc));
+        record_placed(handle, false, resource, desc);
     }
 }
 
@@ -3061,7 +3252,7 @@ pub(crate) extern "system" fn create_placed_uav(
         placed_resource_words(resource),
         placed_view_words(desc, true),
     ) {
-        record(handle, View::Placed(true, resource, desc));
+        record_placed(handle, true, resource, desc);
     }
 }
 

@@ -938,6 +938,15 @@ impl ViewCache {
         self.occupied.set(slot, true);
     }
 
+    /// Lock-free check of whether `slot` is currently marked occupied in the
+    /// reverse index (used by callers already holding the slot's reverse-map
+    /// shard to skip redundant `note_slot` locks when the same live image is
+    /// re-written).
+    #[inline]
+    pub fn is_occupied(&self, slot: u32) -> bool {
+        self.occupied.maybe(slot)
+    }
+
     /// `slot` was overwritten with something that is not a view of an image
     /// (a buffer record, a null, a copy): it leaves the reverse index. A slot
     /// that names no image returns without taking the shard's lock.

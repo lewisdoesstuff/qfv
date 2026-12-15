@@ -3331,7 +3331,7 @@ mod host {
             };
             let dev = &self.b.dev;
             let mut liveness_table: Option<(usize, usize)> = None;
-            let sample_liveness = crate::frame::current() % 8 == 0;
+            let sample_liveness = crate::frame::current() % 64 == 0;
             let w16a = w16a_opt();
             let made = (|| -> Result<TlasStorage, String> {
                 // Wave 16A: as `build_tlas_batch` (card memory for the table
@@ -3499,7 +3499,7 @@ mod host {
                 return;
             };
             let dev = &self.b.dev;
-            let sample_liveness = crate::frame::current() % 8 == 0;
+            let sample_liveness = crate::frame::current() % 64 == 0;
             // Wave 16A: the remap table in card memory (the remap pass
             // probes it for every instance), except on the frames whose
             // table the host reads back for liveness (write-combined).

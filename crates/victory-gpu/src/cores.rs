@@ -335,6 +335,7 @@ pub(crate) fn role_of(name: &str) -> Option<(Role, bool)> {
         "dstorage",
         "vk-pipeline-",
         "vk-mips",
+        "vk-mip-stage-",
         "vk-texback",
         "vk-arena-reset",
         "vk-dead-drain",

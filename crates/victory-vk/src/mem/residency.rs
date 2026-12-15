@@ -74,7 +74,8 @@
 //!   the old image's transition itself: taking it out of the prelude raced a
 //!   batch's own flush (a list naming the image could run before the item).
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ash::vk;
 use victory_mem::GpuEpoch;
@@ -82,9 +83,114 @@ use victory_mem::GpuEpoch;
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::mem::image_arena::ImageArena;
-use crate::mem::staging::Ticket;
+use crate::mem::staging::{StagingRing, Ticket};
 use crate::submit::{QueueKind, SubmitHandle};
-use crate::tex::Texture;
+use crate::tex::{PreparedUpload, Texture};
+
+/// Wave H7a: persistent 3-worker pool for `Residency::begin` texture upload
+/// staging (replaces `std::thread::scope` which spawned ~2,000 OS threads per
+/// 10 s on city-drive, hitting Windows PEB loader lock + `DllMain` every batch).
+struct StageBatch {
+    ring: usize,
+    engine: usize,
+    jobs: usize,
+    wanted: usize,
+    results: usize,
+    len: usize,
+    next: AtomicUsize,
+}
+
+impl StageBatch {
+    /// Safety: caller ensures all pointers stay valid until every worker that
+    /// observed `st.batch != 0` has exited `drain` (`st.in_flight == 0`).
+    unsafe fn run_one(&self, idx: usize) {
+        let ring = unsafe { &*(self.ring as *const StagingRing) };
+        let engine = unsafe { &*(self.engine as *const victory_mem::Engine) };
+        let wanted = unsafe { *(self.wanted as *const usize).add(idx) };
+        let (_, p) = unsafe { &*(self.jobs as *const (&Texture, Prepared)).add(wanted) };
+        let res = crate::tex::prepare_upload_ring(ring, engine, &p.new, &p.wanted);
+        unsafe {
+            *(self.results as *mut Option<Result<PreparedUpload>>).add(idx) = Some(res);
+        }
+    }
+
+    unsafe fn drain(&self) {
+        loop {
+            let idx = self.next.fetch_add(1, Ordering::Relaxed);
+            if idx >= self.len {
+                break;
+            }
+            unsafe { self.run_one(idx) };
+        }
+    }
+}
+
+struct StagePoolState {
+    epoch: u64,
+    batch: usize,
+    in_flight: usize,
+}
+
+struct StagePool {
+    call_lock: Mutex<()>,
+    state: Mutex<StagePoolState>,
+    wake: Condvar,
+    done_cv: Condvar,
+}
+
+fn stage_pool() -> &'static StagePool {
+    static POOL: OnceLock<StagePool> = OnceLock::new();
+    POOL.get_or_init(|| StagePool {
+        call_lock: Mutex::new(()),
+        state: Mutex::new(StagePoolState {
+            epoch: 0,
+            batch: 0,
+            in_flight: 0,
+        }),
+        wake: Condvar::new(),
+        done_cv: Condvar::new(),
+    })
+}
+
+fn ensure_stage_workers() -> &'static StagePool {
+    let pool = stage_pool();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        for wid in 0..3 {
+            let _ = std::thread::Builder::new()
+                .name(format!("vk-mip-stage-{wid}"))
+                .spawn(move || {
+                    let pool = stage_pool();
+                    let mut seen_epoch = 0u64;
+                    loop {
+                        let batch_ptr = {
+                            let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.epoch == seen_epoch || st.batch == 0 {
+                                st = pool.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen_epoch = st.epoch;
+                            st.in_flight += 1;
+                            st.batch
+                        };
+                        struct InFlightGuard(&'static StagePool);
+                        impl Drop for InFlightGuard {
+                            fn drop(&mut self) {
+                                let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.in_flight -= 1;
+                                if st.in_flight == 0 {
+                                    self.0.done_cv.notify_all();
+                                }
+                            }
+                        }
+                        let _guard = InFlightGuard(pool);
+                        let batch = unsafe { &*(batch_ptr as *const StageBatch) };
+                        unsafe { batch.drain() };
+                    }
+                });
+        }
+    });
+    pool
+}
 
 /// Where phase 1's one card item goes: [`SubmitHandle`] in the backend, a
 /// one-shot command buffer in the card tests (no `Submitter` there).
@@ -280,26 +386,41 @@ impl Residency {
             .collect();
         let mut staged: Vec<crate::tex::PreparedUpload> = Vec::with_capacity(wanted_indices.len());
         if wanted_indices.len() >= 2 {
-            let mut results: Vec<Option<Result<crate::tex::PreparedUpload>>> =
+            let mut results: Vec<Option<Result<PreparedUpload>>> =
                 (0..wanted_indices.len()).map(|_| None).collect();
-            let workers = wanted_indices.len().min(4);
-            let chunk = wanted_indices.len().div_ceil(workers);
-            let ring = cx.ring;
-            let engine = cx.engine;
-            std::thread::scope(|scope| {
-                for (ci, out_chunk) in results.chunks_mut(chunk).enumerate() {
-                    let idxs = &wanted_indices[ci * chunk..ci * chunk + out_chunk.len()];
-                    let jobs_ref = &jobs;
-                    scope.spawn(move || {
-                        for (slot, &ji) in out_chunk.iter_mut().zip(idxs) {
-                            let (_, p) = &jobs_ref[ji];
-                            *slot = Some(crate::tex::prepare_upload_ring(
-                                ring, engine, &p.new, &p.wanted,
-                            ));
-                        }
-                    });
+            let pool = ensure_stage_workers();
+            let _call_guard = pool.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let batch = StageBatch {
+                ring: cx.ring as *const StagingRing as usize,
+                engine: cx.engine as *const victory_mem::Engine as usize,
+                jobs: jobs.as_ptr() as usize,
+                wanted: wanted_indices.as_ptr() as usize,
+                results: results.as_mut_ptr() as usize,
+                len: wanted_indices.len(),
+                next: AtomicUsize::new(0),
+            };
+            {
+                let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.batch = &batch as *const StageBatch as usize;
+                st.epoch = st.epoch.wrapping_add(1);
+                pool.wake.notify_all();
+            }
+            struct CallerCleanup(&'static StagePool);
+            impl Drop for CallerCleanup {
+                fn drop(&mut self) {
+                    let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.batch = 0;
+                    while st.in_flight > 0 {
+                        st = self.0.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
                 }
-            });
+            }
+            {
+                let _cleanup = CallerCleanup(pool);
+                // Caller participates as worker #4 so small batches finish immediately
+                // even before pool threads wake up.
+                unsafe { batch.drain() };
+            }
             for (ji, res) in wanted_indices.into_iter().zip(results) {
                 match res.expect("every slot filled") {
                     Ok(up) => {

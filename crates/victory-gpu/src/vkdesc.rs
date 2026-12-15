@@ -1654,9 +1654,14 @@ pub(crate) fn sync_page_fast(
         }
         let mut checking: Option<Xlat> = None;
         let mut checking_tex: Option<TexXlat> = None;
-        // Texture views are kept for view table entries only (a placed
-        // view's texture is looked up by its memory each time).
-        let tex_at = xlat2_tex && matches!(x2at, Some(xlat2::At::Dense(_)));
+        // Wave H6b: keep texture views for both dense view-table entries and
+        // placed texture records (`At::Hashed`). Placed records check
+        // `is_placed_texture` so placed textures go straight to `XLAT2_TEX`
+        // without probing the buffer cache, and cold placed buffers skip
+        // `XLAT2_TEX` completely.
+        let placed_tex =
+            matches!(x2at, Some(xlat2::At::Hashed)) && crate::descriptor::is_placed_texture(words);
+        let tex_at = xlat2_tex && (matches!(x2at, Some(xlat2::At::Dense(_))) || placed_tex);
         if let (Some(key), Some(at)) = (xkey, x2at) {
             let t_x2 = if cyc_on { tsc() } else { 0 };
             let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
@@ -1665,15 +1670,15 @@ pub(crate) fn sync_page_fast(
             // has nothing for the key.
             let mut missed: Option<usize> = None;
             let mut ask_tex = tex_at && tex_xlat_plain_before(before_raw);
-            let mut ask_buf = xlat_ok_before(before_raw, xlat_wide);
-            if !ask_buf {
+            let mut ask_buf = !placed_tex && xlat_ok_before(before_raw, xlat_wide);
+            if !placed_tex && !ask_buf {
                 m.why[why_skip(before_raw)] += 1;
             }
             // vk-desc-micro-opt: with the wide apply a slot holding an image
             // asks the texture cache first (a texture's record over one is
             // the common case) and the buffer one only if that has nothing
             // for the key; any other slot asks the buffer cache first.
-            let tex_first = ask_tex && matches!(before_raw & 0x07, 1 | 2);
+            let tex_first = ask_tex && (placed_tex || matches!(before_raw & 0x07, 1 | 2));
             for turn in 0..2 {
                 if (turn == 0) != tex_first {
                     if !ask_buf {
@@ -1794,6 +1799,75 @@ pub(crate) fn sync_page_fast(
                 xlat_hits += 1;
                 m.hit(P_XLAT);
                 continue;
+            }
+        }
+        // Wave H4a-v2: inline placed storage buffer fast path AFTER XLAT2 miss
+        // (avoids stealing XLAT2 hits on repeated buffers, while skipping the
+        // 112-byte Shape copy, `View` decoding, and `write_view_out` on cold
+        // misses, and populates XLAT2 for subsequent reuse).
+        if !samplers
+            && !timed
+            && checking.is_none()
+            && checking_tex.is_none()
+            && words[0] == crate::descriptor::VIEW_TAG
+            && (words[2] >> 30) == 2
+        {
+            let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
+            let before_no_stride = before_raw & !HAS_STRIDE;
+            if (before_no_stride == code(NullKind::Storage)
+                || before_no_stride == code(NullKind::Uniform)
+                || before_no_stride == 0)
+                && let Some((address, len, stride, writable)) =
+                    crate::descriptor::placed_storage_inline(words)
+            {
+                let ver = snap.as_deref().map(|s| s.seq());
+                if let Some((card_addr, class)) = if w35_on {
+                    w35::resolve(
+                        b,
+                        snap.as_deref_mut(),
+                        address,
+                        len,
+                        &mut w35c[w35::NEG_HITS],
+                    )
+                } else {
+                    resolve_with(b, snap.as_deref_mut(), address, len)
+                } && class != victory_mem::Class::Section
+                    && card_addr % 16 == 0
+                    && b.heap.write_storage_inline(index as u32, card_addr, len)
+                {
+                    count(WRITTEN, 1);
+                    b.strides.set(index as u32, stride, address);
+                    let want = code(NullKind::Storage) | HAS_STRIDE;
+                    if before_raw != want {
+                        meta.kind.store(want, std::sync::atomic::Ordering::Release);
+                    }
+                    if xlat2
+                        && let (Some(key), Some(at), Some(ver), Some(s)) =
+                            (xkey, x2at, ver, snap.as_deref())
+                        && s.seq() == ver
+                        && victory_vk::addr::epoch::Epochs::trackable(address, len)
+                        && crate::descriptor::record_still_names(words)
+                    {
+                        let x = Xlat {
+                            desc: BufferDesc::Storage {
+                                address: card_addr,
+                                len,
+                                writable,
+                            },
+                            raw: want,
+                            stride,
+                            address,
+                            title: address,
+                            texel: None,
+                        };
+                        if XLAT2.put(at, key, ver, &x) {
+                            m.x2[xlat2::FILLS] += 1;
+                        }
+                    }
+                    meta.seen.store(fp, Relaxed);
+                    m.hit(P_INLINE_CBV);
+                    continue;
+                }
             }
         }
         let t_slow = if cyc_on { st(S_SLOW_PRE, m.t0) } else { 0 };
@@ -2568,6 +2642,8 @@ pub(crate) struct TexXlat {
     image: vk::Image,
     bytes: victory_vk::desc::DescBytes,
     unordered: bool,
+    is_handle: bool,
+    is_placed: bool,
 }
 
 /// The swap count's bits a [`TexXlat`] keeps (a hit also needs the image).
@@ -2577,6 +2653,15 @@ const TEX_SWAP_MASK: u32 = (1 << 24) - 1;
 const TEX_DESC_MAX: usize = 16;
 
 impl TexXlat {
+    #[inline]
+    fn tex_key(&self) -> TexKey {
+        if self.is_handle {
+            TexKey::Handle(self.resource as u64)
+        } else {
+            TexKey::Resource(self.resource)
+        }
+    }
+
     /// What a write of `t`'s current image would keep (tests: the sync
     /// keeps what [`texture_view_fast`] wrote).
     #[cfg(test)]
@@ -2594,6 +2679,8 @@ impl TexXlat {
             image: t.texture().image,
             bytes,
             unordered,
+            is_handle: false,
+            is_placed: false,
         }
     }
 
@@ -2626,12 +2713,15 @@ impl PartialEq for TexXlat {
             && self.image == o.image
             && self.bytes.as_slice() == o.bytes.as_slice()
             && self.unordered == o.unordered
+            && self.is_handle == o.is_handle
+            && self.is_placed == o.is_placed
     }
 }
 
 /// XLAT-2's packing of a texture view: the span words carry the image and
-/// the resource, then `[texture id | swaps << 32 | len << 56 | unordered <<
-/// 61, descriptor bytes 0..8, 8..16]` (the swap count's low 24 bits).
+/// the resource/handle, then `[texture id | swaps << 32 | len << 56 | unordered <<
+/// 61 | is_handle << 62 | is_placed << 63, descriptor bytes 0..8, 8..16]` (the
+/// swap count's low 24 bits).
 impl xlat2::Pack for TexXlat {
     fn pack(&self) -> Option<(u64, u64, [u64; xlat2::WORDS])> {
         let len = usize::from(self.bytes.len);
@@ -2653,7 +2743,9 @@ impl xlat2::Pack for TexXlat {
                 u64::from(id)
                     | u64::from(self.swaps & TEX_SWAP_MASK) << 32
                     | (len as u64) << 56
-                    | u64::from(self.unordered) << 61,
+                    | u64::from(self.unordered) << 61
+                    | u64::from(self.is_handle) << 62
+                    | u64::from(self.is_placed) << 63,
                 a,
                 b,
             ],
@@ -2680,6 +2772,8 @@ impl xlat2::Pack for TexXlat {
             image: vk::Handle::from_raw(start),
             bytes,
             unordered: (w[0] >> 61) & 1 != 0,
+            is_handle: (w[0] >> 62) & 1 != 0,
+            is_placed: (w[0] >> 63) & 1 != 0,
         })
     }
 }
@@ -2735,16 +2829,42 @@ enum TexMiss {
 fn tex_xlat_apply(b: &Backend, slot: u32, words: [u32; 3], x: &TexXlat) -> Result<(), TexMiss> {
     let mut ts = st_now();
     let view = crate::descriptor::view_of_words(words).ok_or(TexMiss::Gone)?;
-    let names = match &view {
-        View::Shader(r, _) => !x.unordered && *r == x.resource,
-        View::Unordered(r, _, _) => x.unordered && *r == x.resource,
-        _ => false,
+    let key = x.tex_key();
+    let names = if x.is_placed {
+        match &view {
+            View::Placed(u, resource, desc) if *u == x.unordered && resource[0] != 1 => {
+                let addr = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                if x.is_handle {
+                    addr == x.resource as u64 && crate::vk_tex::mips::is_handle(addr)
+                } else {
+                    texture_source(&view).is_some_and(|s| s.key == key)
+                }
+            }
+            _ => false,
+        }
+    } else {
+        match &view {
+            View::Shader(r, _) if !x.unordered => {
+                if !x.is_handle {
+                    *r == x.resource
+                } else {
+                    texture_source(&view).is_some_and(|s| s.key == key)
+                }
+            }
+            View::Unordered(r, _, _) if x.unordered => {
+                if !x.is_handle {
+                    *r == x.resource
+                } else {
+                    texture_source(&view).is_some_and(|s| s.key == key)
+                }
+            }
+            _ => false,
+        }
     };
     if !names {
         return Err(TexMiss::Gone);
     }
     ts = st(S_TX_VIEW, ts);
-    let key = TexKey::Resource(x.resource);
     let t = crate::vk_tex::global().lookup(&key).ok_or(TexMiss::Stale)?;
     if t.id() != x.texture_id {
         return Err(TexMiss::Stale);
@@ -2763,7 +2883,20 @@ fn tex_xlat_apply(b: &Backend, slot: u32, words: [u32; 3], x: &TexXlat) -> Resul
             return Err(TexMiss::Stale);
         }
         ts = st(S_TX_LOCK, ts);
-        b.views.note_slot(x.image, slot, kind);
+        // Wave H6c: when this slot already holds `(x.image, kind)` for the same
+        // live texture (guaranteed not retired since `holds_for` passed under
+        // `rev.hold`), skip the `ViewCache` shard mutex lock completely.
+        let already_noted = rev.by_slot.get(&slot).is_some_and(|n| {
+            n.key == key
+                && n.image == Some(x.image)
+                && n.unordered == x.unordered
+                && n.texture_id == t.id()
+        }) && b.views.is_occupied(slot);
+        if !already_noted {
+            b.views.note_slot(x.image, slot, kind);
+        } else {
+            debug_assert_eq!(b.views.slot_image(slot), Some((x.image, kind)));
+        }
         ts = st(S_TX_NOTE, ts);
         // The index moved on a refusal: the full path that follows writes
         // the slot.
@@ -4307,7 +4440,10 @@ pub(crate) fn hot_rev_enabled() -> bool {
 enum KeySlotSet {
     #[default]
     Empty,
-    One(u32),
+    /// Wave H4b: inline up to 6 slots inside the existing enum size (fits in
+    /// the 32-byte `Big(FxHashSet<u32>)` footprint — zero extra RAM, avoids
+    /// heap allocation and pointer chases for 2..=6 slot textures).
+    Small([u32; 6], u8),
     Many(Vec<u32>),
     Big(victory_mem::fxhash::FxHashSet<u32>),
 }
@@ -4333,7 +4469,7 @@ impl KeySlotSet {
     fn len(&self) -> usize {
         match self {
             KeySlotSet::Empty => 0,
-            KeySlotSet::One(_) => 1,
+            KeySlotSet::Small(_, n) => usize::from(*n),
             KeySlotSet::Many(v) => v.len(),
             KeySlotSet::Big(s) => s.len(),
         }
@@ -4341,10 +4477,20 @@ impl KeySlotSet {
 
     fn insert(&mut self, slot: u32) {
         match self {
-            KeySlotSet::Empty => *self = KeySlotSet::One(slot),
-            KeySlotSet::One(s) => {
-                if *s != slot {
-                    *self = KeySlotSet::Many(vec![*s, slot]);
+            KeySlotSet::Empty => *self = KeySlotSet::Small([slot, 0, 0, 0, 0, 0], 1),
+            KeySlotSet::Small(arr, len) => {
+                let n = usize::from(*len);
+                if arr[..n].contains(&slot) {
+                    return;
+                }
+                if n < 6 {
+                    arr[n] = slot;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(12);
+                    v.extend_from_slice(arr);
+                    v.push(slot);
+                    *self = KeySlotSet::Many(v);
                 }
             }
             KeySlotSet::Many(v) => {
@@ -4373,19 +4519,30 @@ impl KeySlotSet {
     fn remove(&mut self, slot: u32) {
         match self {
             KeySlotSet::Empty => {}
-            KeySlotSet::One(s) => {
-                if *s == slot {
-                    *self = KeySlotSet::Empty;
+            KeySlotSet::Small(arr, len) => {
+                let n = usize::from(*len);
+                if let Some(pos) = arr[..n].iter().position(|&x| x == slot) {
+                    let last = n - 1;
+                    arr[pos] = arr[last];
+                    *len -= 1;
+                    if *len == 0 {
+                        *self = KeySlotSet::Empty;
+                    }
                 }
             }
             KeySlotSet::Many(v) => {
                 if let Some(pos) = v.iter().position(|&x| x == slot) {
                     v.swap_remove(pos);
                 }
-                if v.len() == 1 {
-                    *self = KeySlotSet::One(v[0]);
-                } else if v.is_empty() {
-                    *self = KeySlotSet::Empty;
+                if v.len() <= 6 {
+                    if v.is_empty() {
+                        *self = KeySlotSet::Empty;
+                    } else {
+                        let mut arr = [0u32; 6];
+                        let n = v.len();
+                        arr[..n].copy_from_slice(v);
+                        *self = KeySlotSet::Small(arr, n as u8);
+                    }
                 }
             }
             KeySlotSet::Big(s) => {
@@ -4394,7 +4551,11 @@ impl KeySlotSet {
                     let v: Vec<u32> = s.iter().copied().collect();
                     *self = match v.len() {
                         0 => KeySlotSet::Empty,
-                        1 => KeySlotSet::One(v[0]),
+                        n if n <= 6 => {
+                            let mut arr = [0u32; 6];
+                            arr[..n].copy_from_slice(&v);
+                            KeySlotSet::Small(arr, n as u8)
+                        }
                         _ => KeySlotSet::Many(v),
                     };
                 }
@@ -4405,7 +4566,11 @@ impl KeySlotSet {
     fn to_sorted_vec(&self) -> Vec<u32> {
         match self {
             KeySlotSet::Empty => Vec::new(),
-            KeySlotSet::One(s) => vec![*s],
+            KeySlotSet::Small(arr, len) => {
+                let mut out = arr[..usize::from(*len)].to_vec();
+                out.sort_unstable();
+                out
+            }
             KeySlotSet::Many(v) => {
                 let mut out = v.clone();
                 out.sort_unstable();
@@ -4422,7 +4587,11 @@ impl KeySlotSet {
     fn for_each(&self, mut f: impl FnMut(u32)) {
         match self {
             KeySlotSet::Empty => {}
-            KeySlotSet::One(s) => f(*s),
+            KeySlotSet::Small(arr, len) => {
+                for &s in &arr[..usize::from(*len)] {
+                    f(s);
+                }
+            }
             KeySlotSet::Many(v) => {
                 for &s in v {
                     f(s);
@@ -4674,8 +4843,16 @@ impl SlotMap {
         self.stats[1] += 1;
         let new_i = match self.free.pop() {
             Some(h) => {
-                self.put_at(h as usize, n);
-                self.slots[h as usize] = slot;
+                let hi = h as usize;
+                // Wave H4b: hole holds a stale view; overwrite directly without
+                // reading cold `self.views[hi]` for an equality check.
+                if self.split {
+                    self.hot[hi] = Some(n.hot);
+                    self.views[hi] = n.view;
+                } else {
+                    self.entries[hi] = Some(n);
+                }
+                self.slots[hi] = slot;
                 h
             }
             None => {
@@ -5325,6 +5502,7 @@ struct CopyScratch {
     noted: Vec<Option<vk::Image>>,
     saved: Vec<(u8, u64)>,
     pins: Vec<Range>,
+    unpins: Vec<Range>,
 }
 
 impl CopyScratch {
@@ -5336,6 +5514,7 @@ impl CopyScratch {
             noted: Vec::new(),
             saved: Vec::new(),
             pins: Vec::new(),
+            unpins: Vec::new(),
         }
     }
 
@@ -5355,6 +5534,7 @@ impl CopyScratch {
         clear(&mut self.noted);
         clear(&mut self.saved);
         clear(&mut self.pins);
+        clear(&mut self.unpins);
     }
 }
 
@@ -6174,7 +6354,23 @@ fn texture_view_fast(
                         {
                             SYNC_FRESH_LIVE.fetch_add(1, Relaxed);
                         }
-                        b.views.note_slot(*img, slot, kind);
+                        // Wave H6c: skip redundant `ViewCache::note_slot` lock
+                        // when this slot already holds the same live base image.
+                        let already_noted = !twinned
+                            && source.as_ref().is_some_and(|s| {
+                                rev.by_slot.get(&slot).is_some_and(|n| {
+                                    n.key == s.key
+                                        && n.image == Some(*img)
+                                        && n.unordered == unordered
+                                        && n.texture_id == t.id()
+                                })
+                            })
+                            && b.views.is_occupied(slot);
+                        if !already_noted {
+                            b.views.note_slot(*img, slot, kind);
+                        } else {
+                            debug_assert_eq!(b.views.slot_image(slot), Some((*img, kind)));
+                        }
                         let written = {
                             let _defer = image_defer();
                             b.heap.write_image_fast(slot, bytes, had_title)
@@ -6284,17 +6480,26 @@ fn texture_view_fast(
     };
     if let (Some(out), Some((image, bytes, _)), Some(t), Some(s), false) =
         (out, wrote, texture.as_deref(), source.as_ref(), twinned)
-        && let TexKey::Resource(resource) = s.key
-        && matches!(view, View::Shader(..) | View::Unordered(..))
     {
-        *out = Some(TexXlat {
-            resource,
-            texture_id: t.id(),
-            swaps,
-            image,
-            bytes,
-            unordered,
-        });
+        let is_placed = matches!(view, View::Placed(..));
+        if is_placed || matches!(view, View::Shader(..) | View::Unordered(..)) {
+            if let Some((resource, is_handle)) = match s.key {
+                TexKey::Resource(r) => Some((r, false)),
+                TexKey::Handle(a) => Some((a as usize, true)),
+                _ => None,
+            } {
+                *out = Some(TexXlat {
+                    resource,
+                    texture_id: t.id(),
+                    swaps,
+                    image,
+                    bytes,
+                    unordered,
+                    is_handle,
+                    is_placed,
+                });
+            }
+        }
     }
     matches!(filled, Fill::Image(_))
 }
@@ -7547,9 +7752,8 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     // while `to` already holds the copied image descriptor.
     let mut scratch = ScratchGuard::take();
     let sc = &mut scratch.0;
-    sc.noted.resize(n, None);
     // Wave H1b: snapshot source `(kind, seen)` and scan source+dest flags once
-    // under `texture_map` so `copy_slots_skip_fast` skips touching the 16–20 MiB
+    // under `texture_map` so `copy_slots_skip_fast_into` skips touching the 16–20 MiB
     // `titles`, `texel_shadow`, `image_shadow`, `accel_tags`, and `strides`
     // arrays whenever neither run carries that kind.
     let mut flags_or = 0u8;
@@ -7566,16 +7770,22 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
         flags_or |= k;
         any_image |= matches!(k & 0x07, 1 | 2);
     }
-    // vk-fix-slot-audit: a retire running beside the copy ([`copy_retire_check`]).
-    let gen0 = b.views.take_gen();
     // vk-w20a: destinations left as they are (a young view's descriptor over
     // a live view of the same image), and the keys whose adopts write them.
     let mut skip: Vec<u32> = Vec::new();
     let mut adopt_keys: Vec<TexKey> = Vec::new();
-    let w20a = w20a_on() && b.views.any_young();
+    let mut gen0 = 0u64;
     let mut had_effects = false;
     let mut any_noted_image = false;
-    if let Some(shards) = texture_map.as_mut() {
+    // Wave H7c: every entry in `rev.by_slot` publishes `kind & 0x07` as 1 or 2
+    // under its shard lock, so when `!any_image` neither run has any image slot
+    // in `rev` and we can skip `sc.noted.resize`, `take_gen`, `any_young`, and
+    // `copy_sharded_into` completely.
+    if any_image && let Some(shards) = texture_map.as_mut() {
+        sc.noted.resize(n, None);
+        // vk-fix-slot-audit: a retire running beside the copy ([`copy_retire_check`]).
+        gen0 = b.views.take_gen();
+        let w20a = w20a_on() && b.views.any_young();
         copy_sharded_into(shards, to, from, count_, sc);
         if !sc.effects.is_empty() {
             had_effects = true;
@@ -7634,12 +7844,21 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
         any_accel,
     };
     let wc = (count_ >= 4).then(|| b.heap.wc_batch_with(any_stride.then_some(&b.strides)));
-    let Ok(old) = b
-        .heap
-        .copy_slots_skip_fast(to, from, count_, &skip, copy_flags)
-    else {
+    if b.heap
+        .copy_slots_skip_fast_into(
+            to,
+            from,
+            count_,
+            &skip,
+            copy_flags,
+            false,
+            &mut sc.pins,
+            &mut sc.unpins,
+        )
+        .is_err()
+    {
         return false;
-    };
+    }
     let noted_image = &mut sc.noted;
     // Ensure no untracked image descriptor is ever propagated in binding 2
     // (`heap.image`): any destination slot that did not copy a live image
@@ -7705,27 +7924,14 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     }
     crate::vk_tex::sparse_dup::copy_stamps(to, from, count_);
     // The copies name their ranges again; what they replaced is let go of.
-    // vk-desc-sync-fast: a range both pinned and let go (a copy over slots
-    // that named the same ranges, as a table copied to the same place each
-    // frame) is neither: every page's pin count ends the same and never
-    // drops on the way (pins first, then unpins, as before).
-    if any_title || !old.is_empty() {
-        let pins = &mut sc.pins;
-        if any_title {
-            pins.extend(
-                sc.saved
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (k, _))| k & HAS_TITLE != 0)
-                    .filter_map(|(i, _)| b.heap.title_of(to + i as u32)),
-            );
-        }
-        let mut unpins = old;
-        cancel_pin_pairs(pins, &mut unpins);
-        for &r in pins.iter() {
+    // Wave H7b: `copy_slots_skip_fast_into` already skipped unchanged slots
+    // and populated `sc.pins` / `sc.unpins` directly with zero allocations.
+    if !sc.pins.is_empty() || !sc.unpins.is_empty() {
+        cancel_pin_pairs(&mut sc.pins, &mut sc.unpins);
+        for &r in sc.pins.iter() {
             b.engine.pin(r);
         }
-        for r in unpins {
+        for &r in sc.unpins.iter() {
             b.engine.unpin(r);
         }
     }
@@ -8457,6 +8663,8 @@ mod tests {
             image: vk::Handle::from_raw(0x0000_0201_DEAD_0000 + n * 0x100),
             bytes: desc(n as u8, len),
             unordered,
+            is_handle: false,
+            is_placed: false,
         };
         let all = [
             x(1, false, 4),
@@ -8531,6 +8739,18 @@ mod tests {
             },
             all[0]
         );
+        // Wave H6b: handle & placed flags round-trip through pack/unpack and
+        // participate in equality.
+        for (is_handle, is_placed) in [(true, false), (false, true), (true, true)] {
+            let hp = TexXlat {
+                is_handle,
+                is_placed,
+                ..all[0]
+            };
+            let (s, l, w) = hp.pack().expect("packs handle/placed");
+            assert_eq!(TexXlat::unpack(s, l, w), Some(hp));
+            assert_ne!(hp, all[0]);
+        }
     }
 
     // T2.1b: the checker compares a texture hit with the full path's
@@ -8547,6 +8767,8 @@ mod tests {
                 len: 16,
             },
             unordered: false,
+            is_handle: false,
+            is_placed: false,
         };
         let raw = code(NullKind::SampledImage);
         let mut m = SyncMeters::default();

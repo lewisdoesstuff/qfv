@@ -220,14 +220,25 @@ impl Fft {
     }
 }
 
+/// Partitioned frequency-domain strip size (256 bins = 1 KiB per component).
+const STRIP: usize = 256;
+const STRIPS: usize = B / STRIP;
+/// Padded partition stride for `x_re`/`x_im` (1040 floats = 4160 bytes = 4 KiB
+/// + 1 cache line) to eliminate Zen 3 L1D 4K set aliasing across partitions.
+const X_STRIDE: usize = B + 16;
+
 /// One mono 1024-frame convolution stream's state.
 pub(super) struct Convolver {
-    /// Impulse response partitions: `parts` blocks of `B` bins, split re/im.
-    h_re: Vec<f32>,
-    h_im: Vec<f32>,
-    h_nonzero: Vec<bool>,
+    /// Impulse response partitions transposed into strip-major contiguous order
+    /// with only nonzero partitions packed sequentially per strip:
+    /// `h_strip_re[strip][j * STRIP .. (j + 1) * STRIP]` corresponds to
+    /// partition `h_active[j]`.
+    h_active: Vec<usize>,
+    h_strip_re: [Vec<f32>; STRIPS],
+    h_strip_im: [Vec<f32>; STRIPS],
     parts: usize,
-    /// Ring buffer of the last `parts` input spectra; `head` is the newest.
+    /// Ring buffer of the last `parts` input spectra with 4K-alias-free stride
+    /// `X_STRIDE`; `head` is the newest.
     x_re: Vec<f32>,
     x_im: Vec<f32>,
     x_nonzero: Vec<bool>,
@@ -253,10 +264,12 @@ impl Convolver {
             blocks -= 1;
         }
         let parts = blocks.max(1);
-        let mut h_re = vec![0f32; parts * B];
-        let mut h_im = vec![0f32; parts * B];
-        let mut h_nonzero = vec![false; parts];
+        let mut h_active = Vec::with_capacity(blocks);
+        let mut h_strip_re: [Vec<f32>; STRIPS] = std::array::from_fn(|_| Vec::new());
+        let mut h_strip_im: [Vec<f32>; STRIPS] = std::array::from_fn(|_| Vec::new());
         let mut bad = 0usize;
+        let mut tmp_re = [0f32; B];
+        let mut tmp_im = [0f32; B];
         for k in 0..blocks {
             let block = &ir[k * N..(k + 1) * N];
             let mut nz = false;
@@ -274,11 +287,18 @@ impl Convolver {
                     bad += 1;
                     0.0
                 };
-                h_re[k * B + bin] = rf;
-                h_im[k * B + bin] = imf;
+                tmp_re[bin] = rf;
+                tmp_im[bin] = imf;
                 nz |= rf != 0.0 || imf != 0.0;
             }
-            h_nonzero[k] = nz;
+            if nz {
+                h_active.push(k);
+                for s in 0..STRIPS {
+                    let base = s * STRIP;
+                    h_strip_re[s].extend_from_slice(&tmp_re[base..base + STRIP]);
+                    h_strip_im[s].extend_from_slice(&tmp_im[base..base + STRIP]);
+                }
+            }
         }
         if bad > 0 {
             tracing::warn!(
@@ -288,12 +308,12 @@ impl Convolver {
             );
         }
         Some(Self {
-            h_re,
-            h_im,
-            h_nonzero,
+            h_active,
+            h_strip_re,
+            h_strip_im,
             parts,
-            x_re: vec![0f32; parts * B],
-            x_im: vec![0f32; parts * B],
+            x_re: vec![0f32; parts * X_STRIDE],
+            x_im: vec![0f32; parts * X_STRIDE],
             x_nonzero: vec![false; parts],
             head: 0,
             quiet: usize::MAX,
@@ -313,7 +333,7 @@ impl Convolver {
             0
         };
         self.head = (self.head + 1) % self.parts;
-        let slot = self.head * B;
+        let slot = self.head * X_STRIDE;
         if silent {
             self.x_nonzero[self.head] = false;
             if self.quiet >= self.parts {
@@ -340,31 +360,36 @@ impl Convolver {
         }
 
         // Accumulate sum_k X[t - k] * H[k] over lower half bins 0..B.
-        // Tile in 256-bin strips (2 KiB for yr+yi) so the accumulator stays in
-        // L1D across all partitions and skip zero input/IR partitions.
-        const STRIP: usize = 256;
+        // Wave H4c: strip-major contiguous H streams sequentially with zero
+        // 4K aliasing, and `X_STRIDE = 1040` breaks Zen 3 4 KiB L1D set conflicts.
         let mut yr = [0f32; N];
         let mut yi = [0f32; N];
-        for base in (0..B).step_by(STRIP) {
+        let parts = self.parts;
+        let head = self.head;
+        for s in 0..STRIPS {
+            let base = s * STRIP;
             let yr_s = &mut yr[base..base + STRIP];
             let yi_s = &mut yi[base..base + STRIP];
-            for k in 0..self.parts {
-                if !self.h_nonzero[k] {
-                    continue;
-                }
-                let x_idx = (self.head + self.parts - k) % self.parts;
+            let h_re_s = &self.h_strip_re[s];
+            let h_im_s = &self.h_strip_im[s];
+            for (j, &k) in self.h_active.iter().enumerate() {
+                let x_idx = if head >= k {
+                    head - k
+                } else {
+                    head + parts - k
+                };
                 if !self.x_nonzero[x_idx] {
                     continue;
                 }
-                let x = x_idx * B + base;
-                let h = k * B + base;
+                let x = x_idx * X_STRIDE + base;
+                let h = j * STRIP;
                 mac(
                     yr_s,
                     yi_s,
                     &self.x_re[x..x + STRIP],
                     &self.x_im[x..x + STRIP],
-                    &self.h_re[h..h + STRIP],
-                    &self.h_im[h..h + STRIP],
+                    &h_re_s[h..h + STRIP],
+                    &h_im_s[h..h + STRIP],
                 );
             }
         }
@@ -435,24 +460,70 @@ unsafe fn mac_avx2(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    for bin in (0..yr.len()).step_by(8) {
-        // SAFETY: `yr.len()` is a multiple of 8 and every slice has equal length.
+    let len = yr.len();
+    let yr_p = yr.as_mut_ptr();
+    let yi_p = yi.as_mut_ptr();
+    let xr_p = xr.as_ptr();
+    let xi_p = xi.as_ptr();
+    let hr_p = hr.as_ptr();
+    let hi_p = hi.as_ptr();
+    let mut bin = 0usize;
+    // 2x unrolled (16 floats/iter) to keep both Zen 3 FMA pipes saturated.
+    while bin + 16 <= len {
+        // SAFETY: `bin + 16 <= len` and every slice has equal length `len`.
         unsafe {
-            let yri = _mm256_loadu_ps(yr.as_ptr().add(bin));
-            let yii = _mm256_loadu_ps(yi.as_ptr().add(bin));
-            let xri = _mm256_loadu_ps(xr.as_ptr().add(bin));
-            let xii = _mm256_loadu_ps(xi.as_ptr().add(bin));
-            let hri = _mm256_loadu_ps(hr.as_ptr().add(bin));
-            let hii = _mm256_loadu_ps(hi.as_ptr().add(bin));
+            let yri0 = _mm256_loadu_ps(yr_p.add(bin));
+            let yii0 = _mm256_loadu_ps(yi_p.add(bin));
+            let xri0 = _mm256_loadu_ps(xr_p.add(bin));
+            let xii0 = _mm256_loadu_ps(xi_p.add(bin));
+            let hri0 = _mm256_loadu_ps(hr_p.add(bin));
+            let hii0 = _mm256_loadu_ps(hi_p.add(bin));
+
+            let yri1 = _mm256_loadu_ps(yr_p.add(bin + 8));
+            let yii1 = _mm256_loadu_ps(yi_p.add(bin + 8));
+            let xri1 = _mm256_loadu_ps(xr_p.add(bin + 8));
+            let xii1 = _mm256_loadu_ps(xi_p.add(bin + 8));
+            let hri1 = _mm256_loadu_ps(hr_p.add(bin + 8));
+            let hii1 = _mm256_loadu_ps(hi_p.add(bin + 8));
+
             _mm256_storeu_ps(
-                yr.as_mut_ptr().add(bin),
+                yr_p.add(bin),
+                _mm256_fmadd_ps(xri0, hri0, _mm256_fnmadd_ps(xii0, hii0, yri0)),
+            );
+            _mm256_storeu_ps(
+                yi_p.add(bin),
+                _mm256_fmadd_ps(xri0, hii0, _mm256_fmadd_ps(xii0, hri0, yii0)),
+            );
+            _mm256_storeu_ps(
+                yr_p.add(bin + 8),
+                _mm256_fmadd_ps(xri1, hri1, _mm256_fnmadd_ps(xii1, hii1, yri1)),
+            );
+            _mm256_storeu_ps(
+                yi_p.add(bin + 8),
+                _mm256_fmadd_ps(xri1, hii1, _mm256_fmadd_ps(xii1, hri1, yii1)),
+            );
+        }
+        bin += 16;
+    }
+    while bin < len {
+        // SAFETY: `len` is a multiple of 8 and every slice has equal length.
+        unsafe {
+            let yri = _mm256_loadu_ps(yr_p.add(bin));
+            let yii = _mm256_loadu_ps(yi_p.add(bin));
+            let xri = _mm256_loadu_ps(xr_p.add(bin));
+            let xii = _mm256_loadu_ps(xi_p.add(bin));
+            let hri = _mm256_loadu_ps(hr_p.add(bin));
+            let hii = _mm256_loadu_ps(hi_p.add(bin));
+            _mm256_storeu_ps(
+                yr_p.add(bin),
                 _mm256_fmadd_ps(xri, hri, _mm256_fnmadd_ps(xii, hii, yri)),
             );
             _mm256_storeu_ps(
-                yi.as_mut_ptr().add(bin),
+                yi_p.add(bin),
                 _mm256_fmadd_ps(xri, hii, _mm256_fmadd_ps(xii, hri, yii)),
             );
         }
+        bin += 8;
     }
 }
 

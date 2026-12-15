@@ -2493,10 +2493,20 @@ impl Heap {
     }
 
     /// Replaces `slot`'s title range, returning the old one.
+    /// Wave H7b: short-circuit before `swap` (`LOCK XCHG`) when the slot already
+    /// holds `(s, e)` (both `(0,0) -> (0,0)` and same-range Class B overwrites).
     #[inline]
     fn swap_title(&self, slot: u32, new: Option<victory_mem::Range>) -> Option<victory_mem::Range> {
         let i = slot as usize * 2;
         let (s, e) = new.map_or((0, 0), |r| (r.start, r.end));
+        let cur_e = self.titles[i + 1].load(Ordering::Relaxed);
+        let cur_s = self.titles[i].load(Ordering::Relaxed);
+        if cur_e == e && cur_s == s {
+            return (cur_e != 0).then_some(victory_mem::Range {
+                start: cur_s,
+                end: cur_e,
+            });
+        }
         let end = self.titles[i + 1].swap(e, Ordering::Relaxed);
         let start = self.titles[i].swap(s, Ordering::Relaxed);
         (end != 0).then_some(victory_mem::Range { start, end })
@@ -2981,6 +2991,123 @@ impl Heap {
             held.reverse();
         }
         Ok(held)
+    }
+
+    /// Wave H7b: zero-alloc variant of [`Self::copy_slots_skip_fast`] for
+    /// `vkdesc::copy_views`. Appends only net changed `(pin, unpin)` title
+    /// ranges into caller-owned scratch buffers and skips `LOCK XCHG` swaps
+    /// whenever the destination slot already holds the exact same title range.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_slots_skip_fast_into(
+        &self,
+        dst: u32,
+        src: u32,
+        count: u32,
+        skip: &[u32],
+        flags: CopyFlags,
+        check_gpu_owned: bool,
+        pins: &mut Vec<victory_mem::Range>,
+        unpins: &mut Vec<victory_mem::Range>,
+    ) -> Result<()> {
+        let slots = u64::from(self.slots);
+        if u64::from(dst) + u64::from(count) > slots || u64::from(src) + u64::from(count) > slots {
+            return Err(Error::Exhausted("descriptor heap slots"));
+        }
+        if check_gpu_owned && self.gpu_owned_any(src, count) {
+            return Err(Error::Other(
+                "a copy from heap slots the card wrote (B4)".into(),
+            ));
+        }
+        let gpu = self.gpu.is_some();
+        let mut one = |i: u32| {
+            if !skip.is_empty() && skip.binary_search(&i).is_ok() {
+                return;
+            }
+            let (d, s) = (dst + i, src + i);
+            let (a, b) = (s as usize * 2, d as usize * 2);
+            let lo = self.shadow[a].load(Ordering::Relaxed);
+            let hi = self.shadow[a + 1].load(Ordering::Relaxed);
+            let src_tag = if flags.any_accel {
+                let t = self.accel_tag(s);
+                self.untag(d);
+                t
+            } else {
+                0
+            };
+            let (start, end) = if flags.any_title {
+                (
+                    self.titles[a].load(Ordering::Relaxed),
+                    self.titles[a + 1].load(Ordering::Relaxed),
+                )
+            } else {
+                (0, 0)
+            };
+            if gpu {
+                let mut tmp = [0u8; 16];
+                tmp[..8].copy_from_slice(&lo.to_le_bytes());
+                tmp[8..].copy_from_slice(&hi.to_le_bytes());
+                self.store(d, &tmp);
+            } else if self.shadow[b].load(Ordering::Relaxed) != lo
+                || self.shadow[b + 1].load(Ordering::Relaxed) != hi
+            {
+                self.shadow[b].store(lo, Ordering::Relaxed);
+                self.shadow[b + 1].store(hi, Ordering::Relaxed);
+                if !self.wc_defer(d, false) {
+                    self.store_heap(d, lo, hi);
+                }
+            }
+            if src_tag != 0 {
+                self.tag(d, src_tag);
+            }
+            if flags.any_texel
+                && let Some((base, stride)) = self.texel
+            {
+                let lo = self.texel_shadow[a].load(Ordering::Relaxed);
+                let hi = self.texel_shadow[a + 1].load(Ordering::Relaxed);
+                if self.texel_shadow[b].load(Ordering::Relaxed) != lo
+                    || self.texel_shadow[b + 1].load(Ordering::Relaxed) != hi
+                {
+                    self.texel_shadow[b].store(lo, Ordering::Relaxed);
+                    self.texel_shadow[b + 1].store(hi, Ordering::Relaxed);
+                    if !self.wc_defer(d, true) {
+                        self.store_texel_heap(base, stride, d, lo, hi);
+                    }
+                }
+            }
+            if flags.any_image
+                && self.image.is_some()
+                && let Some((lo, hi)) = self.image_shadow.get(s)
+            {
+                self.store_image_words(d, lo, hi);
+            }
+            if flags.any_title {
+                let cur_e = self.titles[b + 1].load(Ordering::Relaxed);
+                let cur_s = self.titles[b].load(Ordering::Relaxed);
+                if cur_e != end || cur_s != start {
+                    let old_end = self.titles[b + 1].swap(end, Ordering::Relaxed);
+                    let old_start = self.titles[b].swap(start, Ordering::Relaxed);
+                    if end != 0 {
+                        pins.push(victory_mem::Range { start, end });
+                    }
+                    if old_end != 0 {
+                        unpins.push(victory_mem::Range {
+                            start: old_start,
+                            end: old_end,
+                        });
+                    }
+                }
+            }
+        };
+        if dst <= src || u64::from(dst) >= u64::from(src) + u64::from(count) {
+            for i in 0..count {
+                one(i);
+            }
+        } else {
+            for i in (0..count).rev() {
+                one(i);
+            }
+        }
+        Ok(())
     }
 
     /// The title range `slot` names (`None`: not a buffer over title memory).
