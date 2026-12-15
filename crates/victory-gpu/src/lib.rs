@@ -521,6 +521,10 @@ pub mod descriptor;
 /// ka1qux/clancy-larp, GPL-3.0).
 #[cfg(windows)]
 pub mod bvh_mem;
+/// The title's static descriptor free list kept out of its guarded heap
+/// (`VICTORY_OPT_DESC_FREELIST`, Track 2a, 12-15).
+#[cfg(windows)]
+pub mod desc_freelist;
 pub mod device;
 #[cfg(windows)]
 mod draw;
@@ -601,6 +605,10 @@ mod switches;
 mod vk_mempath;
 #[cfg(all(windows, feature = "vk"))]
 mod vkdesc;
+// Arch A Step 2 (12-15): Class B views pinned once at their `Create*`
+// (`VICTORY_VK_CREATE_TIME_PIN`, on unless `=0`/`off`), not per slot write.
+#[cfg(all(windows, feature = "vk"))]
+mod create_pin;
 // P5: the vk side of the title's command lists (a recording per list,
 // Execute's hand-over to the submitter).
 #[cfg(all(windows, feature = "vk"))]

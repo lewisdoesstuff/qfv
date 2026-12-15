@@ -1379,6 +1379,12 @@ impl Engine {
         self.pages.unpin(range)
     }
 
+    /// Whether every page of `range` the page table covers is pinned now
+    /// (the create-time pin verifier's check; a load a page).
+    pub fn all_pinned(&self, range: Range) -> bool {
+        self.pages.all_pinned(range)
+    }
+
     /// The bytes of every texture over title address `range` changed
     /// without a write: xmem showed other pages there (a remap). The next
     /// `begin_submission` reports each texture with the part of `range`

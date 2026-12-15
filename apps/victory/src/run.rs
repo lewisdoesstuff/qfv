@@ -213,6 +213,49 @@ pub fn run(
                 }
             },
         );
+        // The title's static descriptor free list (VICTORY_OPT_DESC_FREELIST,
+        // Track 2a, on for the 1.0.2.1 build unless `=0`/`off`): its links
+        // kept out of the guarded descriptor heap (run 2414: all 86,693
+        // `fault_desc_heap` faults were its link stores). All three sites or
+        // none; the code reaching them is compared first too.
+        if victory_gpu::desc_freelist::wanted() {
+            match victory_gpu::desc_freelist::sites(hash.as_str()) {
+                None => victory_gpu::desc_freelist::said("no sites for this build"),
+                Some(sites) => {
+                    // SAFETY: the image is mapped and nothing of it has run yet.
+                    match unsafe { victory_gpu::desc_freelist::check_extra(image.base(), size) } {
+                        Err(why) => victory_gpu::desc_freelist::said(&why),
+                        Ok(()) => {
+                            use victory_loader::mips_tex_hooks as hooks;
+                            let replaces: Vec<hooks::Replace> = sites
+                                .into_iter()
+                                .map(|r| hooks::Replace {
+                                    name: r.name,
+                                    rva: r.rva,
+                                    entry: r.entry,
+                                    hook: r.hook,
+                                })
+                                .collect();
+                            // SAFETY: the image is mapped, every site's bytes are
+                            // compared before anything is written, nothing of it has
+                            // run yet, and each hook has its function's ABI.
+                            match unsafe { hooks::install(image.base(), size, &replaces, &[]) } {
+                                Ok(_) => victory_gpu::desc_freelist::installed(),
+                                Err(hooks::Refused::Partial(name, rva)) => panic!(
+                                    "desc freelist: {name} at title+{rva:#x} not patched after others \
+                                     were: the list would be half replaced"
+                                ),
+                                Err(e) => victory_gpu::desc_freelist::said(&format!(
+                                    "not installed: {e:?}"
+                                )),
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            victory_gpu::desc_freelist::said("VICTORY_OPT_DESC_FREELIST=0");
+        }
         // The title's ray-tracing structure memory (Wave H16b, on for the
         // 1.0.2.1 build under hardware RT unless VICTORY_VK_RT_FREE_HOOK /
         // VICTORY_VK_RT_RANGE_EVICT `=0`/`off`; from ka1qux/clancy-larp,

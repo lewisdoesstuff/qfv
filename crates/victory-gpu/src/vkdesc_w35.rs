@@ -342,7 +342,7 @@ impl SlotOps for BackendOps<'_> {
             .write_null_fast(index, kind, was_image, had_title)
         {
             if let Some(old) = old {
-                self.b.engine.unpin(old);
+                super::slot_unpin(self.b, old);
             }
             super::count(super::NULLS, 1);
         }

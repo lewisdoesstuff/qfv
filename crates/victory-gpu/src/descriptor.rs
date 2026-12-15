@@ -663,6 +663,9 @@ fn bg_overlap_on() -> bool {
 #[cfg(all(windows, feature = "vk"))]
 fn sync_heaps_vk() {
     use std::sync::atomic::Ordering::Relaxed;
+    // Arch A Step 2: create-time pins let go of late (one load when none
+    // waits).
+    crate::create_pin::tick();
     ensure_vk_sync_thread();
     crate::sync_join::register_mem_runner();
     if vk_sync_bg_threads() == 0 {
@@ -3102,11 +3105,26 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
 }
 
+/// Arch A Step 2 (`VICTORY_VK_CREATE_TIME_PIN`, `crate::create_pin`): a view
+/// made at `handle` pins its Class B range (and lets go of the handle's old
+/// one) before its record is stored. One relaxed load when off.
+#[inline(always)]
+fn create_pinned(handle: u64, view: &View) {
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::create_pin::on() {
+        crate::create_pin::created(handle, view);
+    }
+    #[cfg(not(all(windows, feature = "vk")))]
+    let _ = (handle, view);
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
-        record(handle, View::Constant(address, size));
+        let view = View::Constant(address, size);
+        create_pinned(handle, &view);
+        record(handle, view);
     }
 }
 
@@ -3117,7 +3135,9 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    record(handle, View::Shader(resource as usize, words(desc)));
+    let view = View::Shader(resource as usize, words(desc));
+    create_pinned(handle, &view);
+    record(handle, view);
 }
 
 /// Device method.
@@ -3129,6 +3149,7 @@ pub(crate) extern "system" fn create_uav(
     handle: u64,
 ) {
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
+    create_pinned(handle, &view);
     record(handle, view);
 }
 
@@ -3196,6 +3217,11 @@ fn placed_inline_fast() -> bool {
 fn record_placed(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) {
     if handle == 0 {
         return;
+    }
+    // Arch A Step 2: as `create_pinned` (one relaxed load when off).
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::create_pin::on() {
+        crate::create_pin::created_placed(handle, unordered, resource, desc);
     }
     if placed_inline_fast() {
         let (shape, address) = shape_of(unordered, resource, desc);
@@ -3287,6 +3313,15 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
+        // Arch A Step 2 (`crate::create_pin`): a view copy into a heap that
+        // is not shader-visible moves the source handles' Class B ranges to
+        // the destination handles, before the bytes land. Copies into a
+        // shader-visible heap take none (the source handle holds its pin).
+        // One relaxed load when off.
+        #[cfg(all(windows, feature = "vk"))]
+        if kind == 0 && crate::create_pin::on() && snap_find(dst).is_none() {
+            crate::create_pin::copied(dst, src, count, step);
+        }
         // vk-eliminate-11mb-cpu-watch: into a CPU-watched heap, our copy goes
         // past the watch (no fault, no walk of the page); what the walk would
         // have done for these slots is done below.
@@ -3465,6 +3500,17 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 pub(crate) extern "system" fn release(this: This) -> u32 {
+    // Arch A Step 2 (`crate::create_pin`): a view heap that goes lets go of
+    // its handles' Class B ranges (late). One relaxed load when off.
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::create_pin::on() && heap(this).desc.kind == 0 {
+        let (start, len) = heap_range(this);
+        let left = object::release_boxed::<Heap>(this);
+        if left == 0 {
+            crate::create_pin::heap_gone(start, len);
+        }
+        return left;
+    }
     object::release_boxed::<Heap>(this)
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
@@ -3498,6 +3544,7 @@ pub(crate) fn is_constant_words(generation: u32) -> bool {
 /// `crate::trace`: writes `view`'s record at `handle`, as the create
 /// methods do.
 pub(crate) fn record_for_trace(handle: u64, view: View) {
+    create_pinned(handle, &view);
     record(handle, view);
 }
 

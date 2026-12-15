@@ -4110,10 +4110,10 @@ fn put_buffer_core(
                 });
                 if !same_pages {
                     if let Some(t) = title {
-                        b.engine.pin(t);
+                        slot_pin(b, t);
                     }
                     if let Some(old) = old {
-                        b.engine.unpin(old);
+                        slot_unpin(b, old);
                     }
                 }
             }
@@ -4127,12 +4127,51 @@ fn put_buffer_core(
     }
 }
 
+/// A title slot now names Class B title range `t`: pinned for as long as
+/// it does. Arch A Step 2 (`VICTORY_VK_CREATE_TIME_PIN`, `crate::create_pin`):
+/// the view's `Create*` pinned it already, so nothing but a count (and with
+/// `VICTORY_VK_CREATE_TIME_PIN_VERIFY=1` the check that its pages are
+/// pinned).
+#[inline(always)]
+fn slot_pin(b: &Backend, t: Range) {
+    if crate::create_pin::on() {
+        crate::create_pin::skipped(1);
+        if crate::create_pin::verify_on() {
+            crate::create_pin::verify(b, t);
+        }
+        return;
+    }
+    b.engine.pin(t);
+}
+
+/// A title slot no longer names title range `o` (written over, nulled,
+/// gone): its pin goes, unless create-time pins hold it ([`slot_pin`]).
+#[inline(always)]
+fn slot_unpin(b: &Backend, o: Range) {
+    if crate::create_pin::on() {
+        crate::create_pin::skipped(1);
+        return;
+    }
+    b.engine.unpin(o);
+}
+
+/// `VICTORY_VK_CREATE_TIME_PIN_VERIFY=1`'s sweep (`crate::create_pin`, cold,
+/// every 10 s): `f` with each title slot's Class B title range.
+pub(crate) fn title_slot_ranges(mut f: impl FnMut(Range)) {
+    let Some(b) = active() else { return };
+    for slot in 0..b.heap.slots.min(TITLE_SLOTS) {
+        if let Some(t) = b.heap.title_of(slot) {
+            f(t);
+        }
+    }
+}
+
 /// A null of `kind` into `slot`, letting go of what the slot named.
 fn null_of(b: &Backend, slot: u32, kind: NullKind) -> bool {
     match b.heap.write_null(slot, kind) {
         Ok(old) => {
             if let Some(old) = old {
-                b.engine.unpin(old);
+                slot_unpin(b, old);
             }
             true
         }
@@ -6830,7 +6869,7 @@ fn finish_texture_slot(
         crate::vk_tex::on_named(key, id);
     }
     if let Some(o) = old {
-        b.engine.unpin(o);
+        slot_unpin(b, o);
     }
     match filled {
         Fill::Image(_) => count_tex(T_VIEWS, 1),
@@ -7276,7 +7315,7 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
         crate::vk_tex::on_named(key, t.id());
     }
     for o in old {
-        b.engine.unpin(o);
+        slot_unpin(b, o);
     }
     count_tex(T_REPOINTS, 1);
     count_tex(T_REPOINTED, rewritten);
@@ -7381,7 +7420,7 @@ pub(crate) fn forget_key(key: TexKey) {
     drop(all_shards);
     if let Some(b) = b {
         for r in unpin {
-            b.engine.unpin(r);
+            slot_unpin(b, r);
         }
     }
     count_tex(T_PRUNED, dropped as u64);
@@ -7482,7 +7521,7 @@ pub(crate) fn forget_key_to(old: TexKey, new: TexKey, t: &std::sync::Arc<VkTextu
     }
     if let Some(b) = b {
         for r in unpin {
-            b.engine.unpin(r);
+            slot_unpin(b, r);
         }
     }
     count_tex(T_PRUNED, nulled);
@@ -7527,7 +7566,7 @@ fn prune_shard(shard: usize) {
     drop(rev);
     if let Some(b) = b {
         for r in unpin {
-            b.engine.unpin(r);
+            slot_unpin(b, r);
         }
     }
     count_tex(T_PRUNED, dropped as u64);
@@ -7603,7 +7642,7 @@ fn write_view_out(
             }
             if let Ok(old) = b.heap.write_null_fast(index, kind, was_image, had_title) {
                 if let Some(old) = old {
-                    b.engine.unpin(old);
+                    slot_unpin(b, old);
                 }
                 count(NULLS, 1);
             }
@@ -7761,7 +7800,7 @@ fn write_view_out(
         Plan::Null(kind) => {
             if let Ok(old) = b.heap.write_null_fast(index, kind, was_image, had_title) {
                 if let Some(old) = old {
-                    b.engine.unpin(old);
+                    slot_unpin(b, old);
                 }
                 count(NULLS, 1);
             }
@@ -7785,7 +7824,7 @@ fn write_view_out(
             };
             if let Ok(old) = b.heap.write_accel(&b.dev, index, host_va, tag) {
                 if let Some(old) = old {
-                    b.engine.unpin(old);
+                    slot_unpin(b, old);
                 }
                 if ACCEL_VIEWS[0].fetch_add(1, Relaxed).is_power_of_two() {
                     tracing::info!(
@@ -8168,7 +8207,20 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     // The copies name their ranges again; what they replaced is let go of.
     // Wave H7b: `copy_slots_skip_fast_into` already skipped unchanged slots
     // and populated `sc.pins` / `sc.unpins` directly with zero allocations.
-    if !sc.pins.is_empty() || !sc.unpins.is_empty() {
+    // Arch A Step 2 (`VICTORY_VK_CREATE_TIME_PIN`): the views' creates hold
+    // the pins; the copy's ranges are only counted (and with the verifier
+    // asked whether they are pinned), with no pair cancelling.
+    if crate::create_pin::on() {
+        let n = sc.pins.len() + sc.unpins.len();
+        if n != 0 {
+            crate::create_pin::skipped(n as u32);
+            if crate::create_pin::verify_on() {
+                for &r in sc.pins.iter() {
+                    crate::create_pin::verify(b, r);
+                }
+            }
+        }
+    } else if !sc.pins.is_empty() || !sc.unpins.is_empty() {
         cancel_pin_pairs(&mut sc.pins, &mut sc.unpins);
         for &r in sc.pins.iter() {
             b.engine.pin(r);

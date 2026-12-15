@@ -1255,6 +1255,18 @@ impl PageTable {
         self.index(va).is_some_and(|i| self.pinned_at(i))
     }
 
+    /// Whether every page of `range` inside the window is pinned (the
+    /// pages outside it are never pinned and not asked about, as [`pin`]
+    /// ignores them). `VICTORY_VK_CREATE_TIME_PIN_VERIFY`'s check.
+    ///
+    /// [`pin`]: PageTable::pin
+    pub fn all_pinned(&self, range: Range) -> bool {
+        let Some((i0, i1)) = self.span(range) else {
+            return true;
+        };
+        (i0..i1).all(|i| self.pinned_at(i))
+    }
+
     /// Whether virtual page `i` is pinned.
     #[inline]
     fn pinned_at(&self, i: usize) -> bool {
@@ -2457,6 +2469,20 @@ mod tests {
         // The stamp is now 6: not cold at 10 with a 5-frame limit.
         assert_eq!(t.cold(10, 5, 4), Vec::<PhysPage>::new());
         assert_eq!(t.cold(12, 5, 4), vec![p(1, 0)]);
+    }
+
+    #[test]
+    fn all_pinned_asks_every_page_of_the_range() {
+        let t = PageTable::new(W);
+        assert!(!t.all_pinned(Range::new(A, 1)));
+        t.pin(Range::new(A, 2 * PAGE));
+        assert!(t.all_pinned(Range::new(A, 2 * PAGE)));
+        assert!(t.all_pinned(Range::new(A + PAGE + 7, 9)));
+        assert!(!t.all_pinned(Range::new(A + PAGE, 2 * PAGE)));
+        t.unpin(Range::new(A, 2 * PAGE));
+        assert!(!t.all_pinned(Range::new(A, 1)));
+        // Outside the window: nothing to ask.
+        assert!(t.all_pinned(Range::new(W.end + PAGE, PAGE)));
     }
 
     #[test]
