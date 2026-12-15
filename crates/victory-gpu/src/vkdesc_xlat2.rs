@@ -52,10 +52,11 @@ impl Slot {
         w: [const { AtomicU64::new(0) }; WORDS],
     };
 
-    /// The value kept for `key`, if one is whole and `valid(start, len, ver)`;
-    /// else why not.
+    /// Raw seqlock read for `key`: returns `(ver, start, len, words)` without
+    /// validating or unpacking, so a caller can check multiple payload types
+    /// (e.g. `w35::NullXlat` and `Xlat`) in a single seqlock probe.
     #[inline]
-    fn read<V: Pack>(&self, key: u64, valid: impl Fn(u64, u64, u64) -> bool) -> Result<V, Why> {
+    fn read_raw(&self, key: u64) -> Result<(u64, u64, u64, [u64; WORDS]), Why> {
         let s1 = self.seq.load(Ordering::Acquire);
         if s1 == 0 {
             return Err(Why::Absent);
@@ -75,6 +76,14 @@ impl Slot {
         if k != key {
             return Err(Why::Absent);
         }
+        Ok((ver, start, len, w))
+    }
+
+    /// The value kept for `key`, if one is whole and `valid(start, len, ver)`;
+    /// else why not.
+    #[inline]
+    fn read<V: Pack>(&self, key: u64, valid: impl Fn(u64, u64, u64) -> bool) -> Result<V, Why> {
+        let (ver, start, len, w) = self.read_raw(key)?;
         if !valid(start, len, ver) {
             return Err(Why::Stale);
         }
@@ -255,6 +264,14 @@ impl DenseXlat {
         self.slot(at, key, false)
             .ok_or(Why::Absent)?
             .read(key, valid)
+    }
+
+    /// Raw seqlock read of `key` at `at` (`(ver, start, len, words)`): lets the
+    /// sync check both `w35::NullXlat` and `Xlat` with one slot lookup and one
+    /// seqlock sequence.
+    #[inline]
+    pub(crate) fn read_raw(&self, at: At, key: u64) -> Result<(u64, u64, u64, [u64; WORDS]), Why> {
+        self.slot(at, key, false).ok_or(Why::Absent)?.read_raw(key)
     }
 
     /// Keeps `v` for the record of key `key` at `at`, made in a table of

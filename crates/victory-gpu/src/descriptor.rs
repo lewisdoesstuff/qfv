@@ -515,7 +515,7 @@ fn ensure_vk_sync_thread() {
                             std::env::var("VICTORY_VK_SYNC_BG_MIN_US")
                                 .ok()
                                 .and_then(|v| v.trim().parse().ok())
-                                .unwrap_or(500)
+                                .unwrap_or(1000)
                         })
                     });
                     let mut last_take: Option<std::time::Instant> = None;

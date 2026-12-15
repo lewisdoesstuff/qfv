@@ -46,11 +46,26 @@ pub(super) const LIST: usize = 2048;
 /// slot's heap shadow lines.
 pub(super) const SHADOW_AHEAD: usize = 6;
 
+/// Wave H12a: one changed record carried from [`scan`] into `sync_page_fast`,
+/// keeping its already-decoded words and fingerprint so the per-record loop
+/// does not re-slice `page_bytes`, re-hash `words`, or re-check `seen`/`empty`/`lazy`.
+#[derive(Clone, Copy)]
+pub(super) struct W31Item {
+    pub slot: u32,
+    pub words: [u32; 3],
+    pub fp: u64,
+}
+
 /// What [`scan`] did with a page.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Scanned {
     /// Records listed for the per-record path (in index order).
     pub n: usize,
+    /// `[scanned_lo, scanned_hi)` are the slots whose `words`/`fp` were already
+    /// decoded and filtered by [`scan`]; slots outside came from edge ranges
+    /// and fall back to the full slice/bounds checks.
+    pub scanned_lo: u32,
+    pub scanned_hi: u32,
     pub unch: u64,
     pub empty: u64,
     pub lazy: u64,
@@ -77,7 +92,7 @@ pub(super) fn scan(
     resid: bool,
     frame: u32,
     lazy: bool,
-    list: &mut [MaybeUninit<u32>; LIST],
+    list: &mut [MaybeUninit<W31Item>; LIST],
 ) -> Option<Scanned> {
     let step_us = usize::try_from(step).ok()?;
     if step_us < 12 || indices.end < indices.start {
@@ -103,14 +118,25 @@ pub(super) fn scan(
         _ => 0,
     };
     let hi = hi.min(indices.end).min(t.slots.len() as u64).max(lo);
-    let mut out = Scanned::default();
-    let mut push = |i: u64, n: &mut usize| {
-        list[*n].write(i as u32);
+    let mut out = Scanned {
+        scanned_lo: lo as u32,
+        scanned_hi: hi as u32,
+        ..Scanned::default()
+    };
+    let mut push = |item: W31Item, n: &mut usize| {
+        list[*n].write(item);
         *n += 1;
     };
     let mut n = 0usize;
     for i in indices.start..lo {
-        push(i, &mut n);
+        push(
+            W31Item {
+                slot: i as u32,
+                words: [0; 3],
+                fp: 0,
+            },
+            &mut n,
+        );
     }
     let cnt = usize::try_from(hi - lo).ok()?;
     if cnt != 0 {
@@ -163,11 +189,25 @@ pub(super) fn scan(
                     continue;
                 }
             }
-            push(lo + k as u64, &mut n);
+            push(
+                W31Item {
+                    slot: (lo + k as u64) as u32,
+                    words: w,
+                    fp,
+                },
+                &mut n,
+            );
         }
     }
     for i in hi..indices.end {
-        push(i, &mut n);
+        push(
+            W31Item {
+                slot: i as u32,
+                words: [0; 3],
+                fp: 0,
+            },
+            &mut n,
+        );
     }
     out.n = n;
     Some(out)
@@ -477,7 +517,7 @@ mod tests {
                 }
                 stamps.extend(stamp);
             }
-            let mut list = [const { MaybeUninit::<u32>::uninit() }; LIST];
+            let mut list = [const { MaybeUninit::<W31Item>::uninit() }; LIST];
             let got = scan(
                 &c.t,
                 &c.page,
@@ -501,7 +541,7 @@ mod tests {
             scanned_pages += 1;
             // SAFETY: the scan wrote the first `got.n` entries.
             let listed: Vec<u32> = (0..got.n)
-                .map(|k| unsafe { list[k].assume_init() })
+                .map(|k| unsafe { list[k].assume_init() }.slot)
                 .collect();
             assert_eq!(listed, want_list, "round {round}: listed records");
             assert_eq!(
@@ -548,7 +588,7 @@ mod tests {
                 continue;
             }
             let one = copy_of(&c.t);
-            let mut list = [const { MaybeUninit::<u32>::uninit() }; LIST];
+            let mut list = [const { MaybeUninit::<W31Item>::uninit() }; LIST];
             let seq = scan(
                 &one,
                 &c.page,
@@ -564,13 +604,13 @@ mod tests {
             .expect("a page the scan takes");
             // SAFETY: as above.
             let seq_list: Vec<u32> = (0..seq.n)
-                .map(|k| unsafe { list[k].assume_init() })
+                .map(|k| unsafe { list[k].assume_init() }.slot)
                 .collect();
             let lists: Vec<Vec<u32>> = std::thread::scope(|s| {
                 let hs: Vec<_> = (0..4)
                     .map(|_| {
                         s.spawn(|| {
-                            let mut list = [const { MaybeUninit::<u32>::uninit() }; LIST];
+                            let mut list = [const { MaybeUninit::<W31Item>::uninit() }; LIST];
                             let got = scan(
                                 &c.t,
                                 &c.page,
@@ -586,7 +626,7 @@ mod tests {
                             .expect("a page the scan takes");
                             // SAFETY: as above.
                             (0..got.n)
-                                .map(|k| unsafe { list[k].assume_init() })
+                                .map(|k| unsafe { list[k].assume_init() }.slot)
                                 .collect()
                         })
                     })

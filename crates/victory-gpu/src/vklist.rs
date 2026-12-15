@@ -1688,7 +1688,7 @@ fn rec_time_every() -> u32 {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&n| n >= 1)
-            .unwrap_or(8)
+            .unwrap_or(128)
     })
 }
 

@@ -1361,7 +1361,7 @@ pub(crate) fn sync_page_fast(
     // tight pass ([`w31::scan`]); the loop below runs over the others only.
     // Views of the CPU path (B4's card path and the split's timers: as
     // before).
-    let mut w31_list = [const { std::mem::MaybeUninit::<u32>::uninit() }; w31::LIST];
+    let mut w31_list = [const { std::mem::MaybeUninit::<w31::W31Item>::uninit() }; w31::LIST];
     let w31_scan = if w31_want && !samplers && !timed && card.is_none() {
         let t_scan = if cyc_on { tsc() } else { 0 };
         let s = w31::scan(
@@ -1397,7 +1397,7 @@ pub(crate) fn sync_page_fast(
             if heap_pf {
                 for k in 0..s.n.min(w31::SHADOW_AHEAD) {
                     // SAFETY: the scan wrote the first `s.n` entries.
-                    let slot = unsafe { w31_list[k].assume_init() };
+                    let slot = unsafe { w31_list[k].assume_init() }.slot;
                     b.heap.prefetch_slot(slot);
                     if side_pf {
                         prefetch_side(b, slot);
@@ -1412,13 +1412,15 @@ pub(crate) fn sync_page_fast(
     let w31_n = w31_scan.map(|s| s.n);
     let rounds = w31_n.unwrap_or((indices.end - indices.start) as usize);
     'records: for round in 0..rounds {
-        let index = match w31_n {
-            // SAFETY: the scan wrote the first `n` entries.
-            Some(n) => {
+        let mut pre_decoded: Option<([u32; 3], u64)> = None;
+        let index = match w31_scan {
+            // SAFETY: the scan wrote the first `s.n` entries.
+            Some(s) => {
+                let n = s.n;
                 let k = round + w31::SHADOW_AHEAD;
                 if heap_pf && k < n {
                     // SAFETY: as above (`k < n`).
-                    let ahead = unsafe { w31_list[k].assume_init() };
+                    let ahead = unsafe { w31_list[k].assume_init() }.slot;
                     b.heap.prefetch_slot(ahead);
                     if side_pf {
                         prefetch_side(b, ahead);
@@ -1426,12 +1428,20 @@ pub(crate) fn sync_page_fast(
                 }
                 if pf_ahead != 0 && round + (pf_ahead as usize) < n {
                     // SAFETY: as above.
-                    let ahead =
-                        u64::from(unsafe { w31_list[round + pf_ahead as usize].assume_init() });
-                    prefetch_listed(t, page_bytes, from, start + ahead * step, ahead, xlat2_tex);
+                    let ahead = unsafe { w31_list[round + pf_ahead as usize].assume_init() };
+                    if ahead.slot >= s.scanned_lo && ahead.slot < s.scanned_hi {
+                        prefetch_listed_words(t, ahead.words, u64::from(ahead.slot), xlat2_tex);
+                    } else {
+                        let slot = u64::from(ahead.slot);
+                        prefetch_listed(t, page_bytes, from, start + slot * step, slot, xlat2_tex);
+                    }
                 }
                 // SAFETY: `round < n`.
-                u64::from(unsafe { w31_list[round].assume_init() })
+                let item = unsafe { w31_list[round].assume_init() };
+                if item.slot >= s.scanned_lo && item.slot < s.scanned_hi {
+                    pre_decoded = Some((item.words, item.fp));
+                }
+                u64::from(item.slot)
             }
             None => indices.start + round as u64,
         };
@@ -1458,58 +1468,68 @@ pub(crate) fn sync_page_fast(
                 xlat2_tex,
             );
         }
-        let handle = start + index * step;
-        let Some(off) = (handle as usize).checked_sub(from) else {
-            continue;
-        };
-        let Some(record) = page_bytes.get(off..off + step_us) else {
-            continue;
-        };
-        let Some(words) = words_of(record) else {
-            unch_n += 1;
-            m.hit(P_UNCH);
-            continue;
-        };
-        let Some(meta) = t.slots.get(index as usize) else {
-            refused_n += 1;
-            unch_n += 1;
-            m.hit(P_UNCH);
-            continue;
-        };
-        let fp = fingerprint(words);
-        if meta.seen.load(Relaxed) == fp {
-            // A slot left lazily under words not of ours stamps nothing.
-            if resid && words[0] == crate::descriptor::VIEW_TAG {
-                let id = meta.tex.load(Relaxed);
-                if id != 0 {
-                    crate::vk_tex::note_use(victory_mem::TextureId(id), frame);
+        let (words, meta, fp) = if let Some((words, fp)) = pre_decoded {
+            // Wave H12a: `w31::scan` already bounds-checked `index < t.slots.len()`,
+            // decoded `words`, computed `fp`, and filtered unchanged/empty/lazy slots.
+            // SAFETY: `s.scanned_hi <= t.slots.len()` and `index < s.scanned_hi`.
+            let meta = unsafe { t.slots.get_unchecked(index as usize) };
+            (words, meta, fp)
+        } else {
+            let handle = start + index * step;
+            let Some(off) = (handle as usize).checked_sub(from) else {
+                continue;
+            };
+            let Some(record) = page_bytes.get(off..off + step_us) else {
+                continue;
+            };
+            let Some(words) = words_of(record) else {
+                unch_n += 1;
+                m.hit(P_UNCH);
+                continue;
+            };
+            let Some(meta) = t.slots.get(index as usize) else {
+                refused_n += 1;
+                unch_n += 1;
+                m.hit(P_UNCH);
+                continue;
+            };
+            let fp = fingerprint(words);
+            if meta.seen.load(Relaxed) == fp {
+                // A slot left lazily under words not of ours stamps nothing.
+                if resid && words[0] == crate::descriptor::VIEW_TAG {
+                    let id = meta.tex.load(Relaxed);
+                    if id != 0 {
+                        crate::vk_tex::note_use(victory_mem::TextureId(id), frame);
+                    }
                 }
+                unch_n += 1;
+                m.hit(P_UNCH);
+                continue;
             }
-            unch_n += 1;
-            m.hit(P_UNCH);
-            continue;
-        }
-        // Fast path: non-view words written over an already-empty slot (common in
-        // the 27 MiB ring-buffer overlap with the descriptor heap) require no
-        // descriptor write, Acquire load, or `write_view` call.
-        if !samplers && words[0] != crate::descriptor::VIEW_TAG && meta.kind.load(Relaxed) == 0 {
-            meta.seen.store(fp, Relaxed);
-            unch_n += 1;
-            m.hit(P_EMPTY);
-            continue;
-        }
-        // vk-desc-micro-opt: nonzero words not of ours (the title's ring data
-        // over a descriptor it is done with) leave the slot's descriptor and
-        // all that follows it (reverse map, view index, pins, kind) as they
-        // are: no shader reads a slot through such words. Zero words still
-        // write the null (a console title's empty slot). Run 1931: ~5.8M
-        // records / 10 s at ~630 cycles each.
-        if lazy_not_ours && words[0] != crate::descriptor::VIEW_TAG && words != [0; 3] {
-            meta.seen.store(fp, Relaxed);
-            unch_n += 1;
-            m.hit(P_LAZY);
-            continue;
-        }
+            // Fast path: non-view words written over an already-empty slot (common in
+            // the 27 MiB ring-buffer overlap with the descriptor heap) require no
+            // descriptor write, Acquire load, or `write_view` call.
+            if !samplers && words[0] != crate::descriptor::VIEW_TAG && meta.kind.load(Relaxed) == 0
+            {
+                meta.seen.store(fp, Relaxed);
+                unch_n += 1;
+                m.hit(P_EMPTY);
+                continue;
+            }
+            // vk-desc-micro-opt: nonzero words not of ours (the title's ring data
+            // over a descriptor it is done with) leave the slot's descriptor and
+            // all that follows it (reverse map, view index, pins, kind) as they
+            // are: no shader reads a slot through such words. Zero words still
+            // write the null (a console title's empty slot). Run 1931: ~5.8M
+            // records / 10 s at ~630 cycles each.
+            if lazy_not_ours && words[0] != crate::descriptor::VIEW_TAG && words != [0; 3] {
+                meta.seen.store(fp, Relaxed);
+                unch_n += 1;
+                m.hit(P_LAZY);
+                continue;
+            }
+            (words, meta, fp)
+        };
         // The page's first slot the heap is written for: its shadow lines
         // from here to the metas' prefetch point, then on with the metas.
         if heap_pf && !shadow_pf {
@@ -1700,24 +1720,6 @@ pub(crate) fn sync_page_fast(
         } else {
             None
         };
-        // Wave 35: a lasting null kept for this entry, while the record
-        // still names its view: written as the full path writes it
-        // (`w35::null_slot`).
-        if w35_nulls
-            && let (Some(key), Some(at @ xlat2::At::Dense(_))) = (xkey, x2at)
-            && (index as u32) < b.heap.slots
-            && let Ok(n) = XLAT2.lookup::<w35::NullXlat>(at, key, w35::null_valid)
-            && crate::descriptor::record_still_names(words)
-        {
-            let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
-            let mut ops = w35::BackendOps::new(b, snap.as_deref_mut());
-            let after = w35::null_slot(&mut ops, index as u32, before_raw, n.kind);
-            meta.kind.store(after, std::sync::atomic::Ordering::Release);
-            w35c[w35::NULL_FAST] += 1;
-            meta.seen.store(fp, Relaxed);
-            m.hit(P_NULL);
-            continue;
-        }
         let mut checking: Option<Xlat> = None;
         let mut checking_tex: Option<TexXlat> = None;
         // Wave H6b: keep texture views for both dense view-table entries and
@@ -1731,6 +1733,27 @@ pub(crate) fn sync_page_fast(
         if let (Some(key), Some(at)) = (xkey, x2at) {
             let t_x2 = if cyc_on { tsc() } else { 0 };
             let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
+            // Wave 35 + Wave H12a: single-probe XLAT2 for dense slots so
+            // `w35::NullXlat` and `Xlat` share one seqlock read (~15.7M fewer
+            // atomic seqlock probes / 10 s).
+            let mut raw_x2: Option<Result<(u64, u64, u64, [u64; xlat2::WORDS]), xlat2::Why>> = None;
+            if w35_nulls && matches!(at, xlat2::At::Dense(_)) && (index as u32) < b.heap.slots {
+                let r = XLAT2.read_raw(at, key);
+                if let Ok((ver, start, len, w)) = r
+                    && w35::null_valid(start, len, ver)
+                    && let Some(n) = <w35::NullXlat as xlat2::Pack>::unpack(start, len, w)
+                    && crate::descriptor::record_still_names(words)
+                {
+                    let mut ops = w35::BackendOps::new(b, snap.as_deref_mut());
+                    let after = w35::null_slot(&mut ops, index as u32, before_raw, n.kind);
+                    meta.kind.store(after, std::sync::atomic::Ordering::Release);
+                    w35c[w35::NULL_FAST] += 1;
+                    meta.seen.store(fp, Relaxed);
+                    m.hit(P_NULL);
+                    continue 'records;
+                }
+                raw_x2 = Some(r);
+            }
             // The buffer cache's miss, counted if the texture cache has
             // nothing either; the texture cache is asked when the buffer one
             // has nothing for the key.
@@ -1751,8 +1774,19 @@ pub(crate) fn sync_page_fast(
                         continue;
                     }
                     let t_ask = st_now();
-                    let found =
-                        XLAT2.lookup::<Xlat>(at, key, victory_vk::addr::epoch::span_unchanged);
+                    let found = match raw_x2.take() {
+                        Some(r) => r.and_then(|(ver, start, len, w)| {
+                            if victory_vk::addr::epoch::span_unchanged(start, len, ver) {
+                                <Xlat as xlat2::Pack>::unpack(start, len, w)
+                                    .ok_or(xlat2::Why::Absent)
+                            } else {
+                                Err(xlat2::Why::Stale)
+                            }
+                        }),
+                        None => {
+                            XLAT2.lookup::<Xlat>(at, key, victory_vk::addr::epoch::span_unchanged)
+                        }
+                    };
                     let t_found = st_now();
                     match found {
                         // A pinned translation is the wide apply's only.
@@ -2414,13 +2448,7 @@ fn prefetch_ahead(t: &Table, page_bytes: &[u8], from: usize, handle: u64, index:
 /// it is known not to be the one seen there, so its meta's `seen` is not
 /// read and its words are not hashed again.
 #[inline(always)]
-fn prefetch_listed(t: &Table, page_bytes: &[u8], from: usize, handle: u64, index: u64, tex: bool) {
-    let Some(off) = (handle as usize).checked_sub(from) else {
-        return;
-    };
-    let Some(words) = page_bytes.get(off..off + 12).and_then(words_of) else {
-        return;
-    };
+fn prefetch_listed_words(t: &Table, words: [u32; 3], index: u64, tex: bool) {
     if words[0] != crate::descriptor::VIEW_TAG {
         return;
     }
@@ -2439,10 +2467,26 @@ fn prefetch_listed(t: &Table, page_bytes: &[u8], from: usize, handle: u64, index
             crate::descriptor::prefetch_live(i);
         }
         Some(at @ xlat2::At::Hashed) => {
-            XLAT2.prefetch(at, crate::descriptor::record_key(words));
+            let key = crate::descriptor::record_key(words);
+            if tex && crate::descriptor::is_placed_texture(words) {
+                XLAT2_TEX.prefetch(at, key);
+            } else {
+                XLAT2.prefetch(at, key);
+            }
         }
         None => {}
     }
+}
+
+#[inline(always)]
+fn prefetch_listed(t: &Table, page_bytes: &[u8], from: usize, handle: u64, index: u64, tex: bool) {
+    let Some(off) = (handle as usize).checked_sub(from) else {
+        return;
+    };
+    let Some(words) = page_bytes.get(off..off + 12).and_then(words_of) else {
+        return;
+    };
+    prefetch_listed_words(t, words, index, tex);
 }
 
 /// The sync (H08) read `record` at title slot `index` of the claimed heap:
