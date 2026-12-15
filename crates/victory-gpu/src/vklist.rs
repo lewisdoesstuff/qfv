@@ -6394,10 +6394,18 @@ pub(crate) fn take_for_execute(lists: &[This]) -> (Vec<Executable>, Vec<Arc<List
     (recs, holds)
 }
 
+/// Monotonic non-zero id for each title `ExecuteCommandLists` call, used by
+/// `victory_vk::submit::MergeBar::Ecl` to skip full-GPU merge barriers
+/// between lists submitted in the same `ExecuteCommandLists` call.
+pub(crate) fn next_ecl_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Relaxed)
+}
+
 pub(crate) fn execute_taken(
     b: &'static Backend,
     kind: QueueKind,
-    recs: Vec<Executable>,
+    recs: Vec<(Executable, u64)>,
     holds: Vec<Arc<ListKeep>>,
     frame: u32,
 ) {
@@ -6418,10 +6426,10 @@ pub(crate) fn execute_taken(
         recs
     };
     // r1z3: the recordings, for their watched calls (`watched_ran`).
-    let seqs: Vec<u32> = recs.iter().map(|e| e.rec().seq).collect();
+    let seqs: Vec<u32> = recs.iter().map(|(e, _)| e.rec().seq).collect();
     // Each execution holds its list's `Executable` (and so its textures,
     // the P2b contract) until it has run.
-    match b.submit.execute(&b.dev, kind, recs, frame) {
+    match b.submit.execute_batches(&b.dev, kind, recs, frame) {
         Ok(epoch) => {
             count(C::Executed, n);
             watched_ran(&seqs, epoch);
@@ -6520,9 +6528,9 @@ fn alias_preludes_placed(
 fn with_alias_preludes(
     b: &'static Backend,
     kind: QueueKind,
-    recs: Vec<Executable>,
+    recs: Vec<(Executable, u64)>,
     holds: &[Arc<ListKeep>],
-) -> Vec<Executable> {
+) -> Vec<(Executable, u64)> {
     let takes: Vec<Vec<Arc<crate::vk_tex::TexImage>>> = holds
         .iter()
         .map(|k| {
@@ -6541,15 +6549,15 @@ fn with_alias_preludes(
     let at = alias_preludes_placed(&takes, holds);
     let mut out = Vec::with_capacity(recs.len() + 1);
     let mut preludes = 0;
-    for (i, e) in recs.into_iter().enumerate() {
+    for (i, pair) in recs.into_iter().enumerate() {
         if at[i] == i {
             let group: Vec<usize> = (i..takes.len()).filter(|&j| at[j] == i).collect();
             if let Some(pre) = alias_prelude(b, kind, &takes, &group, holds) {
-                out.push(pre);
+                out.push((pre, 0));
                 preludes += 1;
             }
         }
-        out.push(e);
+        out.push(pair);
     }
     crate::vk_alias_own::note_execute_preludes(preludes);
     out
@@ -6605,7 +6613,9 @@ fn alias_prelude(
 
 pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
     let (recs, holds) = take_for_execute(lists);
-    execute_taken(b, kind, recs, holds, crate::frame::current() as u32);
+    let ecl_id = next_ecl_id();
+    let paired = recs.into_iter().map(|e| (e, ecl_id)).collect();
+    execute_taken(b, kind, paired, holds, crate::frame::current() as u32);
 }
 
 static OPEN_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

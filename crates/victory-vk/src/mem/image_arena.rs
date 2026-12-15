@@ -200,15 +200,16 @@ fn dedicated_min() -> u64 {
 
 /// Main 12-04 (runs 1319/1320: device lost with the drain freeing blocks;
 /// 1321 with empty blocks kept: none): an emptied block goes back to the
-/// driver this long after (`VICTORY_VK_ARENA_QUARANTINE_MS`, default 5000;
-/// 0: at once, as before).
+/// driver this long after (`VICTORY_VK_ARENA_QUARANTINE_MS`, default 1500;
+/// 0: at once, as before; still gated by `grace::quarantine_frames` and
+/// `tic_hold`).
 fn quarantine_ms() -> u64 {
     static Q: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *Q.get_or_init(|| {
         std::env::var("VICTORY_VK_ARENA_QUARANTINE_MS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(5000)
+            .unwrap_or(1500)
     })
 }
 
@@ -224,7 +225,10 @@ fn idle_ref() -> &'static std::sync::Mutex<Option<IdleRef>> {
 }
 
 /// W35: the backend's device and image arena, for [`idle_tick`].
-pub fn register_idle(dev: &std::sync::Arc<Device>, arena: &std::sync::Arc<std::sync::Mutex<ImageArena>>) {
+pub fn register_idle(
+    dev: &std::sync::Arc<Device>,
+    arena: &std::sync::Arc<std::sync::Mutex<ImageArena>>,
+) {
     *idle_ref().lock().unwrap_or_else(|e| e.into_inner()) = Some((
         std::sync::Arc::downgrade(dev),
         std::sync::Arc::downgrade(arena),
@@ -252,7 +256,11 @@ pub fn idle_tick() {
     }
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let now_ms = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
     let next = NEXT_MS.load(Relaxed);
     if now_ms < next
         || NEXT_MS
@@ -1596,8 +1604,15 @@ mod tests {
         let s = |ms: u64| t0 + Duration::from_millis(ms);
         // Two retired textures' views (indices 0x501, 0x502) went at t0;
         // their images lived in m1 and m2.
-        for (k, img, view, tic) in [(m1, 0x35_11u64, 0x35_21u64, 0x501u64), (m2, 0x35_12, 0x35_22, 0x502)] {
-            h::leaving(vk::ImageView::from_raw(view), vk::Image::from_raw(img), Some(tic));
+        for (k, img, view, tic) in [
+            (m1, 0x35_11u64, 0x35_21u64, 0x501u64),
+            (m2, 0x35_12, 0x35_22, 0x502),
+        ] {
+            h::leaving(
+                vk::ImageView::from_raw(view),
+                vk::Image::from_raw(img),
+                Some(tic),
+            );
             h::destroyed_at(vk::ImageView::from_raw(view), s(0));
             h::lived_in(k.as_raw(), vk::Image::from_raw(img));
         }
@@ -1654,7 +1669,11 @@ mod tests {
         };
         let over = super::over_low(&b(16_097, 14_839), &marks) >> 20;
         assert!((3_630..=3_635).contains(&over), "{over}");
-        assert_eq!(super::over_low(&b(13_000, 14_839), &marks), 0, "under the high mark");
+        assert_eq!(
+            super::over_low(&b(13_000, 14_839), &marks),
+            0,
+            "under the high mark"
+        );
         assert_eq!(super::over_low(&b(13_000, 0), &marks), 0, "no figure");
     }
 

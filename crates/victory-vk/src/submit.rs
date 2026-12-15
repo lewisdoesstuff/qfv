@@ -666,7 +666,12 @@ enum MergeBar {
     /// `list`: only where a new list (or a non-list item) starts; segments
     /// of one list stay unordered as the title recorded them.
     List,
-    /// `1`/`all` (default): before every merged item, as the signals were.
+    /// `ecl` (default): only across `ExecuteCommandLists` boundaries (or for
+    /// unbatched/non-list items); lists submitted in the same
+    /// `ExecuteCommandLists` call carry their own title barriers and need no
+    /// full-GPU drain between them.
+    Ecl,
+    /// `1`/`all`: before every merged item, as the signals were.
     All,
 }
 
@@ -676,7 +681,8 @@ fn merge_barrier() -> MergeBar {
         || match std::env::var("VICTORY_VK_MERGE_BARRIER").as_deref() {
             Ok("0") | Ok("off") => MergeBar::Off,
             Ok("list") => MergeBar::List,
-            _ => MergeBar::All,
+            Ok("1") | Ok("all") => MergeBar::All,
+            _ => MergeBar::Ecl,
         },
     )
 }
@@ -978,6 +984,9 @@ pub struct StuckWaiter {
 struct ListRec {
     rec: Executable,
     frame: u32,
+    /// Non-zero id of the title `ExecuteCommandLists` call that submitted
+    /// this execution (`0`: unbatched or runtime-inserted prelude).
+    ecl_id: u64,
 }
 
 /// A finished list that can be executed any number of times: D3D12 runs a
@@ -2267,10 +2276,21 @@ impl Shared {
                         ) => l0 == l1 && s1 == s0 + 1,
                         _ => false,
                     };
+                    // Lists from the same `ExecuteCommandLists` call have no
+                    // implicit cross-call drain between them under D3D12.
+                    let same_ecl = match (prev_work, p.item.work) {
+                        (Some(Work::Segment { list: l0, .. }), Work::Segment { list: l1, .. }) => {
+                            let e0 = st.lists.get(&l0).map_or(0, |r| r.ecl_id);
+                            let e1 = st.lists.get(&l1).map_or(0, |r| r.ecl_id);
+                            e0 != 0 && e0 == e1
+                        }
+                        _ => false,
+                    };
                     bar[i] = match bar_mode {
                         MergeBar::Off => false,
                         MergeBar::All => true,
                         MergeBar::List => !continues,
+                        MergeBar::Ecl => !continues && !same_ecl,
                     };
                 }
                 _ => groups.push((i, i)),
@@ -2873,9 +2893,24 @@ impl Submitter {
     /// one execution; the same list may appear more than once).
     pub fn execute(
         &self,
-        _dev: &Device,
+        dev: &Device,
         queue: QueueKind,
         lists: Vec<Executable>,
+        frame: u32,
+    ) -> Result<GpuEpoch> {
+        let paired = lists.into_iter().map(|e| (e, 0)).collect();
+        self.execute_batches(dev, queue, paired, frame)
+    }
+
+    /// [`Submitter::execute`] where each list carries the non-zero id of the
+    /// title `ExecuteCommandLists` call that submitted it (`0` for unbatched
+    /// lists or runtime preludes), so [`MergeBar::Ecl`] only emits a
+    /// full-GPU merge barrier across `ExecuteCommandLists` boundaries.
+    pub fn execute_batches(
+        &self,
+        _dev: &Device,
+        queue: QueueKind,
+        lists: Vec<(Executable, u64)>,
         frame: u32,
     ) -> Result<GpuEpoch> {
         let sh = &*self.sh;
@@ -2896,7 +2931,7 @@ impl Submitter {
         let family = sh.lane(qi, false).family;
         let last = {
             let mut r = lock(&sh.reserved_now);
-            for exec in lists {
+            for (exec, ecl_id) in lists {
                 let rec = exec.rec();
                 if rec.arena.family != family && !rec.segments.is_empty() {
                     crate::list::ASYNC_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
@@ -2951,7 +2986,14 @@ impl Submitter {
                             SIM_DIAG[3].fetch_add(1, Ordering::Relaxed);
                         }
                         exec.0.resv[qi].store(last, Ordering::Release);
-                        st.lists.insert(id, ListRec { rec: exec, frame });
+                        st.lists.insert(
+                            id,
+                            ListRec {
+                                rec: exec,
+                                frame,
+                                ecl_id,
+                            },
+                        );
                     }
                     // Nothing to run: this execution's hold just goes (an
                     // unused list's last drop cancels its tickets).
@@ -4780,6 +4822,45 @@ mod tests {
         assert!(bars >= 3, "barriers between merged items ({bars})");
         FORCE_MERGE.store(false, Ordering::Relaxed);
         dev.free(&src);
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_merge_bar_ecl_skips_within_batch_only() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        if merge_barrier() != MergeBar::Ecl {
+            eprintln!("SKIPPED (VICTORY_VK_MERGE_BARRIER != ecl)");
+            return;
+        }
+        FORCE_MERGE.store(true, Ordering::Relaxed);
+        let dev = &k.dev;
+        let r = rig(k);
+        let none = &|_: vk::CommandBuffer| {};
+        let mk = || {
+            r.s.executable(r.list(dev, vec![(None, vec![], none)]), None)
+        };
+        // Item 0 owns its own info (prelude); items 1..=4 merge into info 1.
+        // Items 1 & 2 share ecl_id=10 (no merge barrier between them);
+        // item 3 starts ecl_id=11 (1 merge barrier);
+        // item 4 shares ecl_id=11 (no merge barrier).
+        let batch = vec![(mk(), 10), (mk(), 10), (mk(), 10), (mk(), 11), (mk(), 11)];
+        let bars0 = MERGE_DIAG[0].load(Ordering::Relaxed);
+        let merged0 = MERGE_DIAG[1].load(Ordering::Relaxed);
+        let e =
+            r.s.execute_batches(dev, QueueKind::Graphics, batch, 0)
+                .unwrap();
+        assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+        let bars = MERGE_DIAG[0].load(Ordering::Relaxed) - bars0;
+        let merged = MERGE_DIAG[1].load(Ordering::Relaxed) - merged0;
+        assert_eq!(merged, 3, "items 2, 3, 4 merged into item 1's info");
+        assert_eq!(
+            bars, 1,
+            "only the ecl_id 10 -> 11 boundary emits a merge barrier"
+        );
+        FORCE_MERGE.store(false, Ordering::Relaxed);
         r.end(dev);
         k.vvl_check().unwrap();
     }

@@ -872,7 +872,7 @@ fn close(b: &Bench, mut g: Segment, now: Instant, start: Instant, presents: u64)
     let s = record::summary(&mut ms);
     let bits = if b.ab.is_some() { lap_bits(lap) } else { 0 };
     tracing::info!(
-        "BENCH_SEG lap={lap} seg={i} name={} moving={} bits={bits} s={:.1} frames={} all={} fps={:.2} mean={:.1} p50={:.1} p90={:.1} p99={:.1} max={:.1} over100={} over125={} over200={} over500={} over1000={} long_ms={:.0} draws={:.0} refresh_ms={:.2} uploads={:.1} copy_mb={:.2} pipe_ms={:.2} disk_reads={:.1} disk_mb={:.1} guard_faults={:.1} vram_max={} vram_end={} shared_max={} commit_max={}",
+        "BENCH_SEG lap={lap} seg={i} name={} moving={} bits={bits} s={:.1} frames={} all={} fps={:.2} mean={:.1} p50={:.1} p90={:.1} p95={:.1} p99={:.1} max={:.1} over100={} over125={} over200={} over500={} over1000={} long_ms={:.0} draws={:.0} refresh_ms={:.2} uploads={:.1} copy_mb={:.2} pipe_ms={:.2} disk_reads={:.1} disk_mb={:.1} guard_faults={:.1} vram_max={} vram_end={} shared_max={} commit_max={}",
         seg.name,
         u8::from(seg.moves()),
         (now - g.began).as_secs_f64(),
@@ -882,6 +882,7 @@ fn close(b: &Bench, mut g: Segment, now: Instant, start: Instant, presents: u64)
         s.mean,
         s.p50,
         s.p90,
+        s.p95,
         s.p99,
         s.max,
         s.over[0],

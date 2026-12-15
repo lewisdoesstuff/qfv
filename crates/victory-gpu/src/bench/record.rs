@@ -14,6 +14,7 @@ pub struct Summary {
     pub mean: f32,
     pub p50: f32,
     pub p90: f32,
+    pub p95: f32,
     pub p99: f32,
     pub max: f32,
     pub over: [usize; OVER.len()],
@@ -40,6 +41,7 @@ pub fn summary(ms: &mut [f32]) -> Summary {
         mean: total / n as f32,
         p50: ms[n / 2],
         p90: at(90),
+        p95: at(95),
         p99: at(99),
         max: ms[n - 1],
         over: OVER.map(|o| ms.iter().filter(|f| **f > o).count()),
@@ -68,6 +70,7 @@ mod tests {
         let s = summary(&mut f);
         assert_eq!(s.frames, 104);
         assert_eq!(s.p50, 53.0);
+        assert_eq!(s.p95, 99.0);
         assert_eq!(s.max, 1200.0);
         assert_eq!(s.over, [4, 4, 3, 2, 1]);
         assert_eq!(s.long_ms, 2200.0);

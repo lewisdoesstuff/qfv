@@ -494,6 +494,7 @@ mod coalesce {
         recs: Vec<Executable>,
         holds: Vec<Arc<crate::vklist::ListKeep>>,
         frame: u32,
+        ecl_id: u64,
     }
 
     /// One parked queue `Signal`: the title's fence object (a reference
@@ -790,12 +791,16 @@ mod coalesce {
         let taken = it.next().map(|first| {
             let Pend {
                 b,
-                mut recs,
+                recs,
                 mut holds,
                 frame,
+                ecl_id,
             } = first;
+            let mut paired: Vec<(Executable, u64)> =
+                recs.into_iter().map(|e| (e, ecl_id)).collect();
             for p in it {
-                recs.extend(p.recs);
+                let id = p.ecl_id;
+                paired.extend(p.recs.into_iter().map(|e| (e, id)));
                 holds.extend(p.holds);
             }
             let t_entry = Instant::now();
@@ -807,7 +812,7 @@ mod coalesce {
             let t_sync = Instant::now();
             crate::descriptor::sync_heaps();
             let sync_ns = t_sync.elapsed().as_nanos() as u64;
-            (b, recs, holds, frame, entry_ns, sync_ns)
+            (b, paired, holds, frame, entry_ns, sync_ns)
         });
         let heavy = taken.is_some();
         let signals = f.signals;
@@ -1227,6 +1232,7 @@ mod coalesce {
             recs,
             holds,
             frame: crate::frame::current() as u32,
+            ecl_id: crate::vklist::next_ecl_id(),
         };
         let c = co(&mut g);
         c.ecl_tids.note();
