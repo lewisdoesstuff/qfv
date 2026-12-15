@@ -234,6 +234,17 @@ fn report_tex_sparse_bypass(engine: &victory_mem::Engine) {
     );
 }
 
+/// H18a: one batch of buffer copies for the copy lane (`Prepared::
+/// ring_copies`): `regions` from `src` to `dst`. Both buffers are shared
+/// with the copy lane's family (`Device::share_copy_lane`) and live as long
+/// as any submission may use them.
+#[derive(Clone, Debug)]
+pub struct RingCopies {
+    pub src: vk::Buffer,
+    pub dst: vk::Buffer,
+    pub regions: Vec<vk::BufferCopy>,
+}
+
 /// What `before` prepared for `record` and `after`.
 pub struct Prepared {
     /// The transfer timeline value the release's sparse binds signal
@@ -258,6 +269,15 @@ pub struct Prepared {
     /// Queue index (`0` = graphics, `1` = compute, `2` = transfer) for
     /// diagnostic counters inside `ReleaseHook`.
     pub queue_idx: u8,
+    /// H18a (`VICTORY_VK_RING_TRANSFER`): set by `Submitter::release` before
+    /// the hook when the copy lane is a queue of its own. The hook may then
+    /// put the VRAM ring's DMA in [`Prepared::ring_copies`] instead of
+    /// recording it (with its two full barriers) into the prelude.
+    pub ring_transfer: bool,
+    /// H18a: buffer copies the submitter runs on the copy lane, ahead of
+    /// this release's batch, which waits for them on the transfer timeline
+    /// (and so does every other queue's next batch).
+    pub ring_copies: Option<RingCopies>,
     /// A handle copy of the device, for the retire closures `after` makes.
     device: ash::Device,
     /// The sparse pool's buffer (the copies' destination).
@@ -2240,6 +2260,8 @@ impl MemRelease {
             wrote: false,
             skip_ring_sync: false,
             queue_idx: 0,
+            ring_transfer: false,
+            ring_copies: None,
             device: dev.device.clone(),
             pool: pool_buffer,
             copies: sink.copies,

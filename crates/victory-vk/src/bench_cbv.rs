@@ -9,6 +9,9 @@
 //!    `NonWritable`, one `uvec4` load `Aligned 4` / `Aligned 16` (root CBVs).
 //! 4. `ubo` / `ubo_nu`: heap UBO `Block { uvec4[4096] }[]` (`Uniform`), the
 //!    descriptor index dynamically uniform, without and with `NonUniform`.
+//! 5. `ssbo_v4` (H18a): heap SSBO `Block { uvec4[] }[]` (stride 16),
+//!    `NonWritable`: one `uvec4` load a row from the same binding 0 as 1-2
+//!    (what Wave H19 would emit for a CBV without `cbv_meta` or a branch).
 //!
 //! Each thread starts from its id and folds `ITERS` rows into one word
 //! (`acc = (acc ^ x) + (y ^ z) + w`), stored at `out[gid]` through a device
@@ -193,16 +196,21 @@ pub(crate) enum Mode {
     BdaA16,
     Ubo,
     UboNonUniform,
+    /// H18a: heap SSBO `Block { uvec4[] }[]` (stride 16), `NonWritable`:
+    /// one `uvec4` load a row from binding 0 (no `cbv_meta`, no branch, no
+    /// extra binding), against mode 2's four `u32` loads.
+    SsboV4,
 }
 
 impl Mode {
-    pub(crate) const ALL: [Mode; 6] = [
+    pub(crate) const ALL: [Mode; 7] = [
         Mode::SsboAlias,
         Mode::SsboRo,
         Mode::BdaA4,
         Mode::BdaA16,
         Mode::Ubo,
         Mode::UboNonUniform,
+        Mode::SsboV4,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -213,11 +221,18 @@ impl Mode {
             Mode::BdaA16 => "3 bda uvec4 Aligned 16",
             Mode::Ubo => "4 ubo uvec4[] uniform idx",
             Mode::UboNonUniform => "4 ubo uvec4[] NonUniform",
+            Mode::SsboV4 => "5 ssbo uvec4[] NonWritable",
         }
     }
 
+    /// Four scalar loads a row from the heap SSBO (`u32[]`).
     fn ssbo(self) -> bool {
         matches!(self, Mode::SsboAlias | Mode::SsboRo)
+    }
+
+    /// A heap descriptor array (binding 0 of set 0).
+    fn heap(self) -> bool {
+        self.ssbo() || self.ubo() || self == Mode::SsboV4
     }
 
     fn ubo(self) -> bool {
@@ -237,7 +252,7 @@ pub(crate) fn module(mode: Mode, mixed: bool) -> Vec<u32> {
     for c in [CAP_SHADER, CAP_INT64, CAP_PSB_ADDRESSES] {
         inst(&mut a.caps, op::CAPABILITY, &[c]);
     }
-    if mode.ssbo() || mode.ubo() {
+    if mode.heap() {
         inst(&mut a.caps, op::CAPABILITY, &[CAP_RUNTIME_DESCRIPTOR_ARRAY]);
     }
     if mode == Mode::UboNonUniform {
@@ -327,6 +342,22 @@ pub(crate) fn module(mode: Mode, mixed: bool) -> Vec<u32> {
             let p = a.global(op::TYPE_POINTER, &[sc::UNIFORM, v4]);
             (var, p)
         }
+        Mode::SsboV4 => {
+            let rta_v4 = a.global(op::TYPE_RUNTIME_ARRAY, &[v4]);
+            a.decorate(rta_v4, dec::ARRAY_STRIDE, &[16]);
+            let blk = a.global(op::TYPE_STRUCT, &[rta_v4]);
+            a.decorate(blk, dec::BLOCK, &[]);
+            a.member_decorate(blk, 0, dec::OFFSET, &[0]);
+            let arr = a.global(op::TYPE_RUNTIME_ARRAY, &[blk]);
+            let p_arr = a.global(op::TYPE_POINTER, &[sc::STORAGE_BUFFER, arr]);
+            let var = a.typed_global(op::VARIABLE, p_arr, &[sc::STORAGE_BUFFER]);
+            a.decorate(var, dec::DESCRIPTOR_SET, &[0]);
+            a.decorate(var, dec::BINDING, &[0]);
+            a.decorate(var, dec::NON_WRITABLE, &[]);
+            interface.push(var);
+            let p = a.global(op::TYPE_POINTER, &[sc::STORAGE_BUFFER, v4]);
+            (var, p)
+        }
         Mode::BdaA4 | Mode::BdaA16 => {
             let rta_v4 = a.global(op::TYPE_RUNTIME_ARRAY, &[v4]);
             a.decorate(rta_v4, dec::ARRAY_STRIDE, &[16]);
@@ -403,7 +434,7 @@ pub(crate) fn module(mode: Mode, mixed: bool) -> Vec<u32> {
         }
         e
     } else {
-        let v = if mode.ubo() {
+        let v = if mode.ubo() || mode == Mode::SsboV4 {
             let p = a.val(op::ACCESS_CHAIN, p_elem, &[view, idx, c0, row]);
             let v = a.val(op::LOAD, v4, &[p]);
             if mode == Mode::UboNonUniform {

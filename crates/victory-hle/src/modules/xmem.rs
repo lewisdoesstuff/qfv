@@ -1291,6 +1291,141 @@ fn map_cuts() -> bool {
 /// `VICTORY_MAP_CUTS`: 0 not read yet, 1 off, 2 on (tests set it).
 static MAP_CUTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// H18a `VICTORY_REMAP_OPT` (on by default; `=0` off): **a change of
+/// mapping that changes nothing returns at once**, under the page table's
+/// lock alone (not the GPU side's `MAPPING` write lock; no system call but
+/// one `VirtualQuery` a page). Each page asked for is shown at its address
+/// already by a view of the same section page, committed read-write (what
+/// the change would leave: the title may have protected it, and the GPU
+/// side's guards make pages read-only; such a page takes the full change,
+/// which opens it); or, for an unmap, nothing shows there. Before, the view
+/// holding the page was unmapped whole and mapped again (the rest of it
+/// too, if larger; four system calls a one-page view), with every notice of
+/// new contents (texture marks, guards dropped, acceleration structures
+/// evicted) for bytes that did not change. Microbench (1,000 one-page
+/// calls, `serial_remap_opt_microbench_1000_remaps`): 33 -> 2.1 us a call.
+///
+/// Tried and left out (same microbench): no placeholder split before a map
+/// into the exact hole the change's unmap left (one failing `VirtualFree`
+/// fewer a real remap) was 0.96-0.97x, no gain.
+fn remap_opt() -> bool {
+    match REMAP_OPT.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = !matches!(
+                std::env::var("VICTORY_REMAP_OPT").as_deref().map(str::trim),
+                Ok("0") | Ok("off")
+            );
+            REMAP_OPT.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// `VICTORY_REMAP_OPT`: 0 not read yet, 1 off, 2 on (tests set it).
+static REMAP_OPT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// H18a counters since the last line: changes that changed nothing (maps,
+/// unmaps), and the pages of those.
+static REMAP_SAME: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// [`REMAP_SAME`]'s line, every ~10 s, on whichever thread counts.
+fn remap_same_line() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let secs = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(t) = *last else {
+            *last = Some(std::time::Instant::now());
+            return;
+        };
+        if t.elapsed().as_secs_f64() < 10.0 {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        t.elapsed().as_secs_f64().max(1e-3)
+    };
+    let c = REMAP_SAME.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        same_maps = c[0],
+        same_unmaps = c[1],
+        same_pages = c[2],
+        secs = format_args!("{secs:.1}"),
+        "xmem remaps (VICTORY_REMAP_OPT): changes that changed nothing, skipped"
+    );
+}
+
+/// Whether `[at, at + len)` is one committed read-write region (one
+/// `VirtualQuery`): what a fresh view leaves there.
+fn committed_read_write(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::VirtualQuery;
+    // SAFETY: plain data; zero is a valid value.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query of our own address space into a live structure.
+    let n = unsafe {
+        VirtualQuery(
+            at as *const c_void,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    n != 0
+        && info.State == MEM_COMMIT
+        && info.Protect == PAGE_READWRITE
+        && info.BaseAddress as usize <= at
+        && info.BaseAddress as usize + info.RegionSize >= at + len
+}
+
+/// Whether a view shows `slice`'s pages over all of `[at, at + len)` now.
+fn shows(physical: &Physical, at: usize, len: usize, slice: &Slice) -> bool {
+    physical
+        .views
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(&base, (size, s))| {
+            at + len <= base + size
+                && Arc::ptr_eq(&s.section, &slice.section)
+                && s.index + (at - base) / PAGE == slice.index
+        })
+}
+
+/// Whether nothing shows over `[at, at + len)`: no view, no page of the
+/// ring's arena.
+fn shows_nothing(physical: &Physical, at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let holding = physical
+        .views
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(&base, (size, _))| base + size > at);
+    !holding
+        && physical.views.range(at + 1..end).next().is_none()
+        && physical.homed.range(at..end).next().is_none()
+}
+
+/// [`remap_opt`] 1: whether [`map_pages_in`] of `n` pages at `base` would
+/// change nothing (see there). A page number unknown, or the ring's arena:
+/// no (the full change says so, or copies).
+fn map_changes_nothing(physical: &Physical, base: usize, n: usize, pages: *const usize) -> bool {
+    if n == 0 || base % PAGE != 0 || victory_gpu::ring_home_inside(base, n * PAGE) {
+        return false;
+    }
+    if pages.is_null() {
+        return shows_nothing(physical, base, n * PAGE);
+    }
+    // SAFETY: the title passes `n` page numbers.
+    let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    pages.iter().enumerate().all(|(k, p)| {
+        let at = base + k * PAGE;
+        physical
+            .pages
+            .get(p)
+            .is_some_and(|s| shows(physical, at, PAGE, s) && committed_read_write(at, PAGE))
+    })
+}
+
 fn physical() -> MutexGuard<'static, Physical> {
     match PHYSICAL.try_lock() {
         Ok(physical) => physical,
@@ -2119,6 +2254,13 @@ pub extern "system" fn XMemMapPhysicalPages(
 /// [`XMemMapPhysicalPages`], uncounted (its scatter form counts itself).
 fn map_physical_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void {
     trace::map_physical(address as usize, n, pages);
+    // H18a: a change that changes nothing, under the page table alone.
+    if remap_opt() && map_changes_nothing(&physical(), address as usize, n, pages) {
+        REMAP_SAME[usize::from(pages.is_null())].fetch_add(1, Ordering::Relaxed);
+        REMAP_SAME[2].fetch_add(n, Ordering::Relaxed);
+        remap_same_line();
+        return address;
+    }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
@@ -2226,6 +2368,13 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 /// [`map_alias`], uncounted.
 fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    // H18a: a copy that changes nothing, under the page table alone.
+    if remap_opt() && alias_changes_nothing(&physical(), to, from, len) {
+        REMAP_SAME[usize::from(from == 0)].fetch_add(1, Ordering::Relaxed);
+        REMAP_SAME[2].fetch_add(len.div_ceil(PAGE), Ordering::Relaxed);
+        remap_same_line();
+        return true;
+    }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let mut physical = Changing::new();
     if victory_gpu::ring_home_inside(to, len) {
@@ -2236,18 +2385,7 @@ fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
         if from == 0 {
             break;
         }
-        let at = from + k;
-        let Some(slice) = physical
-            .views
-            .range(..=at)
-            .next_back()
-            .filter(|(base, (size, _))| at < *base + size)
-            .map(|(base, (_, s))| Slice {
-                index: s.index + (at - base) / PAGE,
-                section: s.section.clone(),
-            })
-            .or_else(|| ring::slice_at(&physical, at))
-        else {
+        let Some(slice) = slice_shown(&physical, from + k) else {
             return false;
         };
         if !map(&mut physical, to + k, PAGE, slice) {
@@ -2255,6 +2393,47 @@ fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
         }
     }
     true
+}
+
+/// The section page shown at `at` (a view's, or the ring arena's copy).
+fn slice_shown(physical: &Physical, at: usize) -> Option<Slice> {
+    physical
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, (size, _))| at < *base + size)
+        .map(|(base, (_, s))| Slice {
+            index: s.index + (at - base) / PAGE,
+            section: s.section.clone(),
+        })
+        .or_else(|| ring::slice_at(physical, at))
+}
+
+/// [`remap_opt`] 1 for [`map_alias`]: whether the copy would change
+/// nothing (every page of `[from, from + len)` shown at `[to, ..)` already,
+/// committed read-write; or, `from` 0, nothing shown there). A source page
+/// not shown, or the ring's arena at `to`: no (the full copy says so).
+fn alias_changes_nothing(physical: &Physical, to: usize, from: usize, len: usize) -> bool {
+    if len == 0
+        || len % PAGE != 0
+        || to % PAGE != 0
+        || from % PAGE != 0
+        || victory_gpu::ring_home_inside(to, len)
+    {
+        return false;
+    }
+    if from == 0 {
+        return shows_nothing(physical, to, len);
+    }
+    // Overlapping ranges: the full copy unmaps its own source first.
+    if from < to.saturating_add(len) && to < from.saturating_add(len) {
+        return false;
+    }
+    (0..len).step_by(PAGE).all(|k| {
+        slice_shown(physical, from + k).is_some_and(|s| {
+            shows(physical, to + k, PAGE, &s) && committed_read_write(to + k, PAGE)
+        })
+    })
 }
 
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
@@ -3504,5 +3683,262 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
         SECTION_VIEWS.store(0, Ordering::Relaxed);
+    }
+
+    /// H18a: what the title sees at each page of `[at, at + n pages)`: the
+    /// section page shown (by its key), its state and protection, and its
+    /// first and last words.
+    fn seen(at: *mut c_void, n: usize) -> Vec<(Option<(usize, usize)>, u32, u32, u64, u64)> {
+        (0..n)
+            .map(|k| {
+                let a = at as usize + k * PAGE;
+                let key = slice_shown(&physical(), a).map(|s| s.key(0));
+                let q = query(a as *const c_void).host;
+                let words = if q.State == MEM_COMMIT {
+                    // SAFETY: committed, and readable when the protection says so.
+                    unsafe {
+                        (
+                            std::ptr::read_volatile(a as *const u64),
+                            std::ptr::read_volatile((a + PAGE - 8) as *const u64),
+                        )
+                    }
+                } else {
+                    (0, 0)
+                };
+                (key, q.State, q.Protect, words.0, words.1)
+            })
+            .collect()
+    }
+
+    /// H18a (`VICTORY_REMAP_OPT`): one script of remaps, run with the
+    /// switch off and on over fresh pages, leaves every page exactly as the
+    /// title sees it (the section page shown, its state and protection, its
+    /// bytes) the same both ways, after every step. On: a remap of the page
+    /// already shown (in a larger view, too) and an unmap of nothing change
+    /// nothing and are counted; a page the title protected read-only is
+    /// remapped in full (and so read-write again, as before); real remaps
+    /// and a GPU page copy go the full way. Process-global switch: `serial_`.
+    #[test]
+    fn serial_remap_opt_changes_nothing_the_title_can_see() {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        const N: usize = 6;
+        let script = |on: bool| {
+            REMAP_OPT.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            let mut pages = [0usize; N];
+            let mut n = N;
+            assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+            let a = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                (N + 2) * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            );
+            assert!(!a.is_null());
+            let at = |k: usize| a.wrapping_byte_add(k * PAGE);
+            let mut states = Vec::new();
+            // Pages 0..4 as one view; their bytes.
+            assert_eq!(XMemMapPhysicalPages(a, 4, pages.as_ptr()), a);
+            for k in 0..4 {
+                // SAFETY: mapped read-write.
+                unsafe {
+                    at(k).cast::<u64>().write(0x1000 + k as u64);
+                    at(k + 1).cast::<u64>().sub(1).write(0x2000 + k as u64);
+                }
+            }
+            states.push(seen(a, N + 2));
+            let same = REMAP_SAME.each_ref().map(|c| c.load(Ordering::Relaxed));
+            // 1. The page already shown, inside the 4-page view.
+            assert_eq!(XMemMapPhysicalPages(at(1), 1, pages[1..].as_ptr()), at(1));
+            states.push(seen(a, N + 2));
+            // 2. Two pages already shown, as one call.
+            assert_eq!(XMemMapPhysicalPages(at(2), 2, pages[2..].as_ptr()), at(2));
+            states.push(seen(a, N + 2));
+            // 3. An unmap of nothing (pages 5, 6 were never mapped).
+            assert_eq!(XMemMapPhysicalPages(at(5), 2, std::ptr::null()), at(5));
+            states.push(seen(a, N + 2));
+            if on {
+                let now = REMAP_SAME.each_ref().map(|c| c.load(Ordering::Relaxed));
+                assert!(now[0] >= same[0] + 2, "two maps that changed nothing");
+                assert!(now[1] > same[1], "an unmap of nothing");
+                // Not cut: still one view of four pages.
+                assert_eq!(
+                    physical().views.get(&(a as usize)).map(|v| v.0),
+                    Some(4 * PAGE)
+                );
+            }
+            // 4. The title protects page 0 read-only, then maps it again:
+            // the full change (read-write again, both ways).
+            let mut old = 0;
+            // SAFETY: a mapped view of ours.
+            assert_ne!(
+                unsafe { VirtualProtect(a, PAGE, PAGE_READONLY, &mut old) },
+                0
+            );
+            assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+            assert_eq!(query(a).host.Protect, PAGE_READWRITE);
+            states.push(seen(a, N + 2));
+            // 5. Real remaps: page 4, then 5, then 4 again at page 3's
+            // address (the first cuts the view of pages 1-3).
+            for &p in &[4usize, 5, 4] {
+                assert_eq!(XMemMapPhysicalPages(at(3), 1, pages[p..].as_ptr()), at(3));
+                // SAFETY: mapped read-write.
+                unsafe { at(3).cast::<u64>().write(0x3000 + p as u64) };
+                states.push(seen(a, N + 2));
+            }
+            // 6. A scatter of the page shown, and a GPU page copy of what
+            // page 2 shows to page 6, twice (the second changes nothing).
+            let addresses = [at(2)];
+            assert_eq!(
+                XMemMapPhysicalPagesScatter(addresses.as_ptr(), 1, pages[2..].as_ptr()),
+                1
+            );
+            states.push(seen(a, N + 2));
+            for _ in 0..2 {
+                assert!(map_alias(at(6) as u64, at(2) as u64, PAGE as u64));
+                states.push(seen(a, N + 2));
+            }
+            // 7. Everything away (an unmap over views and holes).
+            assert_eq!(XMemMapPhysicalPages(a, N + 2, std::ptr::null()), a);
+            states.push(seen(a, N + 2));
+            assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+            // Keys name sections by address: compare them as "which of
+            // this run's pages", in order of first sight.
+            let mut names: Vec<(usize, usize)> = Vec::new();
+            states
+                .into_iter()
+                .map(|step| {
+                    step.into_iter()
+                        .map(|(key, state, protect, w0, w1)| {
+                            let name = key.map(|k| match names.iter().position(|&x| x == k) {
+                                Some(i) => i,
+                                None => {
+                                    names.push(k);
+                                    names.len() - 1
+                                }
+                            });
+                            (name, state, protect, w0, w1)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let off = script(false);
+        let on = script(true);
+        REMAP_OPT.store(0, Ordering::Relaxed);
+        assert_eq!(off.len(), on.len());
+        for (i, (a, b)) in off.iter().zip(&on).enumerate() {
+            assert_eq!(a, b, "step {i}: what the title sees, switch off vs on");
+        }
+    }
+
+    /// H18a microbench (`VICTORY_REMAP_OPT` off vs on, 1,000 remaps each):
+    /// (a) remaps of the page already shown at a random one of 64 one-page
+    /// views (what changes nothing); (b) real remaps, two pages in turn at
+    /// one address (the switch must cost them nothing measurable). Every
+    /// remap checked (the page shown, its bytes); the times printed, and (a)
+    /// on must be at least 3x faster (no system call but a `VirtualQuery`).
+    /// Off and on in turn, 100 calls a block, the first of each pair
+    /// alternating. This PC, 12-15: (a) 32 -> 2.1 us a call (15x); (b)
+    /// 38-41 us both ways (0.96-1.04x, noise).
+    /// Times real system calls: `serial_`.
+    #[test]
+    fn serial_remap_opt_microbench_1000_remaps() {
+        const VIEWS: usize = 64;
+        const CALLS: usize = 1000;
+        let mut pages = [0usize; VIEWS + 2];
+        let mut n = pages.len();
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            (VIEWS + 1) * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!a.is_null());
+        let at = |k: usize| a.wrapping_byte_add(k * PAGE);
+        for k in 0..VIEWS {
+            assert_eq!(XMemMapPhysicalPages(at(k), 1, pages[k..].as_ptr()), at(k));
+            // SAFETY: mapped read-write.
+            unsafe { at(k).cast::<u64>().write(k as u64 + 1) };
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Off and on in turn, in blocks of 100 (no drift between the two).
+        const BLOCK: usize = 100;
+        let mut same = |on: bool| {
+            REMAP_OPT.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            let t = std::time::Instant::now();
+            for _ in 0..BLOCK {
+                let k = (next() % VIEWS as u64) as usize;
+                assert_eq!(XMemMapPhysicalPages(at(k), 1, pages[k..].as_ptr()), at(k));
+                // SAFETY: mapped read-write.
+                assert_eq!(unsafe { at(k).cast::<u64>().read() }, k as u64 + 1);
+            }
+            t.elapsed()
+        };
+        let (mut same_off, mut same_on) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        for r in 0..CALLS / BLOCK {
+            // Which goes first alternates too (the kernel's deferred work
+            // of a block falls on the next).
+            if r % 2 == 0 {
+                same_off += same(false);
+                same_on += same(true);
+            } else {
+                same_on += same(true);
+                same_off += same(false);
+            }
+        }
+        let swap = |on: bool| {
+            REMAP_OPT.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            let t = std::time::Instant::now();
+            for i in 0..BLOCK {
+                let p = VIEWS + (i & 1);
+                assert_eq!(
+                    XMemMapPhysicalPages(at(VIEWS), 1, pages[p..].as_ptr()),
+                    at(VIEWS)
+                );
+                // SAFETY: mapped read-write.
+                unsafe {
+                    let w = at(VIEWS).cast::<u64>();
+                    w.write(p as u64);
+                    assert_eq!(w.read(), p as u64);
+                }
+            }
+            t.elapsed()
+        };
+        let (mut swap_off, mut swap_on) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        for r in 0..CALLS / BLOCK {
+            if r % 2 == 0 {
+                swap_off += swap(false);
+                swap_on += swap(true);
+            } else {
+                swap_on += swap(true);
+                swap_off += swap(false);
+            }
+        }
+        REMAP_OPT.store(0, Ordering::Relaxed);
+        let us = |d: std::time::Duration| d.as_secs_f64() * 1e6 / CALLS as f64;
+        eprintln!(
+            "H18a remap microbench, {CALLS} calls each: same page off {:.2} us/call, on {:.2} us/call ({:.1}x); real remap off {:.2} us/call, on {:.2} us/call ({:.2}x)",
+            us(same_off),
+            us(same_on),
+            same_off.as_secs_f64() / same_on.as_secs_f64().max(1e-9),
+            us(swap_off),
+            us(swap_on),
+            swap_off.as_secs_f64() / swap_on.as_secs_f64().max(1e-9),
+        );
+        assert!(
+            same_on * 3 < same_off,
+            "a remap that changes nothing: {same_on:?} on vs {same_off:?} off"
+        );
+        assert_eq!(XMemMapPhysicalPages(a, VIEWS + 1, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
     }
 }

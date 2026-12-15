@@ -1525,21 +1525,10 @@ pub(crate) fn sync_ring_vram(
     cb: ash::vk::CommandBuffer,
     p: &mut victory_vk::mem::release::Prepared,
 ) {
+    use ring_dma_stats::*;
     let Some(&(host_buf, vram_buf, len)) = RING_VRAM_DMA.get() else {
         return;
     };
-    static SUBS: AtomicU64 = AtomicU64::new(0);
-    static EMPTY: AtomicU64 = AtomicU64::new(0);
-    static SKIPPED: AtomicU64 = AtomicU64::new(0);
-    static Q_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    static COPIES: AtomicU64 = AtomicU64::new(0);
-    static BYTES: AtomicU64 = AtomicU64::new(0);
-    static WW_NS: AtomicU64 = AtomicU64::new(0);
-    static CMD_NS: AtomicU64 = AtomicU64::new(0);
-    static MIN_OFF: AtomicU64 = AtomicU64::new(u64::MAX);
-    static MAX_END: AtomicU64 = AtomicU64::new(0);
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    static LAST_MS: AtomicU64 = AtomicU64::new(0);
 
     let coalesce_on = {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -1588,6 +1577,31 @@ pub(crate) fn sync_ring_vram(
     if regions.is_empty() {
         return;
     }
+    // H18a (`VICTORY_VK_RING_TRANSFER`, on; `=0` off): the copies go to the
+    // copy lane (`victory_vk::submit::ring_transfer_on`, its order notes):
+    // no barrier pair on this queue, and this batch and every other
+    // queue's next one wait for them on the transfer timeline.
+    if p.ring_transfer {
+        let t_cmd = std::time::Instant::now();
+        let n = regions.len() as u64;
+        match &mut p.ring_copies {
+            Some(c) if c.src == host_buf && c.dst == vram_buf => c.regions.extend(regions),
+            slot => {
+                *slot = Some(victory_vk::mem::release::RingCopies {
+                    src: host_buf,
+                    dst: vram_buf,
+                    regions,
+                })
+            }
+        }
+        TX_SUBS.fetch_add(1, Relaxed);
+        SUBS.fetch_add(1, Relaxed);
+        COPIES.fetch_add(n, Relaxed);
+        BYTES.fetch_add(total_bytes, Relaxed);
+        CMD_NS.fetch_add(t_cmd.elapsed().as_nanos() as u64, Relaxed);
+        ring_dma_line();
+        return;
+    }
     use ash::vk;
     let before = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -1613,6 +1627,34 @@ pub(crate) fn sync_ring_vram(
     COPIES.fetch_add(regions.len() as u64, Relaxed);
     BYTES.fetch_add(total_bytes, Relaxed);
     CMD_NS.fetch_add(cmd_ns, Relaxed);
+    ring_dma_line();
+}
+
+/// [`sync_ring_vram`]'s counters since its last 10 s line.
+mod ring_dma_stats {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU64;
+    pub(super) static SUBS: AtomicU64 = AtomicU64::new(0);
+    /// H18a: of `SUBS`, the DMAs handed to the copy lane.
+    pub(super) static TX_SUBS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static EMPTY: AtomicU64 = AtomicU64::new(0);
+    pub(super) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static Q_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    pub(super) static COPIES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static BYTES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WW_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static CMD_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static MIN_OFF: AtomicU64 = AtomicU64::new(u64::MAX);
+    pub(super) static MAX_END: AtomicU64 = AtomicU64::new(0);
+    pub(super) static START: OnceLock<std::time::Instant> = OnceLock::new();
+    pub(super) static LAST_MS: AtomicU64 = AtomicU64::new(0);
+}
+
+/// [`sync_ring_vram`]'s 10 s line (H18a: `transfer_q`, whether the DMA ran
+/// on the copy lane, and the submitter's copy-lane counts: `tx=DMAs/zero
+/// fills/cross-queue waits/regions`).
+fn ring_dma_line() {
+    use ring_dma_stats::*;
     let now_ms = START
         .get_or_init(std::time::Instant::now)
         .elapsed()
@@ -1636,8 +1678,13 @@ pub(crate) fn sync_ring_vram(
         let cmd_ms = CMD_NS.swap(0, Relaxed) / 1_000_000;
         let min_o = MIN_OFF.swap(u64::MAX, Relaxed);
         let max_e = MAX_END.swap(0, Relaxed);
+        let tx_subs = TX_SUBS.swap(0, Relaxed);
+        let tx = victory_vk::submit::ring_tx_counts();
         tracing::info!(
             subs,
+            transfer_q = tx_subs > 0,
+            tx_subs,
+            tx = format_args!("{}/{}/{}/{}", tx[0], tx[1], tx[2], tx[3]),
             empty,
             skipped,
             q = format_args!("{q0}/{q1}/{q2}"),

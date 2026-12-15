@@ -1122,6 +1122,10 @@ struct State {
     /// last given to Vulkan (the `vkQueueSubmit2` that carries it returned).
     pre_reserved: [u64; 3],
     pre_sent: [u64; 3],
+    /// H18a: the transfer value of the last ring DMA on the copy lane (0:
+    /// none yet), and per queue the value its batches have waited on.
+    ring_tx: u64,
+    ring_waited: [u64; 3],
 }
 
 /// H17a: where a release prelude is done, for the waits of other queues
@@ -1248,6 +1252,67 @@ fn prelude_signal() -> bool {
             Ok("0") | Ok("off")
         )
     })
+}
+
+/// H18a `VICTORY_VK_RING_TRANSFER` (on by default; `=0` / `off` off; read
+/// once: the ring's buffers are made shared with the copy lane by it): the
+/// VRAM ring's dirty-page DMA (`VICTORY_VK_RING_VRAM`, the glue's release
+/// hook) runs on the copy lane instead of in the release prelude.
+///
+/// **Why** (Wave H18 audit, runs 2401/2408): in the prelude the DMA sat
+/// between an `ALL_COMMANDS -> TRANSFER` and a `TRANSFER -> ALL_COMMANDS`
+/// barrier, ~3.5 a frame: the graphics queue drained everything before it
+/// (the previous batch's tail), then waited for ~3 MB of PCIe reads with
+/// the GR engine idle, then started the batch.
+///
+/// **Order.** The copy goes in its own `vkQueueSubmit2` on the copy lane
+/// under the submitter's lock, chained behind the transfer timeline's
+/// previous value (L2), and signals a new transfer value. The release's
+/// first submit info waits for it (its prelude's, H17a), and so does the
+/// next batch of every other queue (`State::ring_tx`), so no reader of the
+/// VRAM ring on any queue starts before the bytes it reads are copied; a
+/// semaphore signal and wait make the copy's writes available and visible.
+///
+/// **What it no longer waits for** (the dropped `before` barrier): the GPU
+/// work released earlier, still reading the VRAM ring. The copy writes only
+/// pages the CPU wrote since the last copy (`GetWriteWatch`); a byte the
+/// title changed there is one no work in flight reads (the title overwrites
+/// ring bytes only after a fence it waits on says their reader is done, and
+/// every title fence is a store recorded behind its work, `Work::Signal`),
+/// and every other byte of the page is rewritten with the value it has
+/// there already. Nothing on the card writes the VRAM ring (its home is
+/// `InPlace`: only these copies write it), so there is no write to order
+/// against either.
+pub fn ring_transfer_on() -> bool {
+    #[cfg(test)]
+    match tests::FORCE_RING_TRANSFER.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_RING_TRANSFER").as_deref(),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
+/// H18a: the ring's DMA goes on the copy lane: [`ring_transfer_on`] and the
+/// copy lane is a queue of its own (`Queues::transfer_is_graphics` false;
+/// on the graphics queue it would only move the drain).
+pub fn ring_on_copy_lane(dev: &Device) -> bool {
+    ring_transfer_on() && !dev.queues.transfer_is_graphics()
+}
+
+/// H18a, for the 10 s line: `[ring DMAs on the copy lane, zero fills there,
+/// batches of another queue that waited on one, regions copied]`.
+static RING_TX_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`RING_TX_DIAG`] since the last call.
+pub fn ring_tx_counts() -> [u64; 4] {
+    std::array::from_fn(|i| RING_TX_DIAG[i].swap(0, Ordering::Relaxed))
 }
 
 /// H17a: whether a release splits its prelude off (`prelude_signal`):
@@ -1815,6 +1880,87 @@ impl Shared {
         })
     }
 
+    /// H18a: `zero`'s fills, then `copies`, in one command buffer on the
+    /// copy lane, in a `vkQueueSubmit2` of its own that waits for the
+    /// transfer timeline's previous value (L2) and signals the next one
+    /// (taken from `core`, given at once). Under the submitter's lock (the
+    /// caller's); takes the copy lane's lock around the driver call. The
+    /// scratch pool is the caller's to retire once the value passes.
+    fn ring_dma(
+        &self,
+        d: &ash::Device,
+        core: &mut Core,
+        sent: &mut [u64; 3],
+        zero: &[(vk::Buffer, u64)],
+        copies: Option<&crate::mem::release::RingCopies>,
+    ) -> Result<(Scratch, u64)> {
+        use crate::submit_core::TRANSFER;
+        let lane = self.lane(TRANSFER, true);
+        let mut sc = self.scratch_on(lane.family)?;
+        let cb = sc.next(d)?;
+        for &(buf, len) in zero {
+            // SAFETY: recording; a live buffer of the copy lane's family.
+            unsafe { d.cmd_fill_buffer(cb, buf, 0, len, 0) };
+        }
+        if !zero.is_empty() {
+            // The fills before the copies over them (same command buffer).
+            barrier(
+                d,
+                cb,
+                (
+                    vk::PipelineStageFlags2::ALL_TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+                (
+                    vk::PipelineStageFlags2::ALL_TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+            );
+            RING_TX_DIAG[1].fetch_add(zero.len() as u64, Ordering::Relaxed);
+        }
+        if let Some(c) = copies.filter(|c| !c.regions.is_empty()) {
+            // SAFETY: recording; both buffers live and shared with the copy
+            // lane's family (`RingVram::new`).
+            unsafe { d.cmd_copy_buffer(cb, c.src, c.dst, &c.regions) };
+            RING_TX_DIAG[0].fetch_add(1, Ordering::Relaxed);
+            RING_TX_DIAG[3].fetch_add(c.regions.len() as u64, Ordering::Relaxed);
+        }
+        end(d, cb)?;
+        let t = {
+            let mut r = lock(&self.reserved_now);
+            let t = core.transfer_value();
+            r[TRANSFER] = core.reserved(TRANSFER);
+            t
+        };
+        debug_assert!(
+            t.prev <= sent[TRANSFER],
+            "a wait on transfer value {}, beyond what Vulkan has there ({})",
+            t.prev,
+            sent[TRANSFER]
+        );
+        let waits: Vec<vk::SemaphoreSubmitInfo<'static>> = (t.prev > 0)
+            .then(|| sem(self.tl[TRANSFER].semaphore, t.prev))
+            .into_iter()
+            .collect();
+        let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+        let sig = [sem(self.tl[TRANSFER].semaphore, t.value)];
+        let info = [vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&waits)
+            .command_buffer_infos(&cbi)
+            .signal_semaphore_infos(&sig)];
+        {
+            let _lk = self.lock_lane(&lane);
+            // SAFETY: the copy lane, under its lock and the submitter's; the
+            // command buffer is ended and alive until `t.value` passes (the
+            // caller retires its pool there); the wait is on a value Vulkan
+            // has (L2).
+            unsafe { d.queue_submit2(lane.queue, &info, vk::Fence::null()) }
+                .map_err(|r| Error::vk("vkQueueSubmit2 (ring dma)", r))?;
+        }
+        sent[TRANSFER] = t.value;
+        Ok((sc, t.value))
+    }
+
     /// The merged runs' barrier command buffer ([`MergeBar`]), made once:
     /// `ALL_COMMANDS`/`MEMORY_WRITE` -> `ALL_COMMANDS`/`MEMORY_READ |
     /// MEMORY_WRITE`, begun `SIMULTANEOUS_USE` so any number of pending
@@ -1957,6 +2103,14 @@ impl Shared {
             .get_or_init(|| std::env::var("VICTORY_VK_SKIP_HOT").map_or(true, |v| v != "0"));
         let mut hot_flushed_val = [0u64; 3];
         let mut ring_flushed_val = [0u64; 3];
+        // H18a: with the ring's DMA on the copy lane, one ring sync a pump,
+        // whatever the queue. Every batch of this pump was ready before it
+        // began (its title writes, its met waits), so before the first
+        // batch's `GetWriteWatch`; and every batch waits for the last ring
+        // DMA on the transfer timeline (`State::ring_tx`), not on the queue
+        // that carried it.
+        let ring_lane = ring_on_copy_lane(&self.dev);
+        let mut ring_synced = false;
         for (bi, b) in batches.into_iter().enumerate() {
             if r.is_ok() {
                 let qi = b.qi;
@@ -1971,7 +2125,8 @@ impl Shared {
                     fv != 0 && v >= fv
                 });
                 let skip_hot = skip_hot_on && (hot_flushed_val[qi] != 0 || wait_flushed);
-                let skip_ring = ring_flushed_val[qi] != 0 || ring_wait_flushed;
+                let skip_ring =
+                    ring_flushed_val[qi] != 0 || ring_wait_flushed || (ring_lane && ring_synced);
                 let mode = match &merged {
                     Some(m) if bi == m.lead => MemMode::Lead(&m.lists),
                     Some(m) if bi > m.lead => MemMode::Follow {
@@ -1985,6 +2140,7 @@ impl Shared {
                         if did_mem && !skip_ring && last_val != 0 {
                             ring_flushed_val[qi] = last_val;
                         }
+                        ring_synced |= did_mem && !skip_ring;
                         if did_mem && !skip_hot && last_val != 0 {
                             hot_flushed_val[qi] = last_val;
                         }
@@ -2111,6 +2267,9 @@ impl Shared {
         let mut binds_at = None;
         let mut prepared = None;
         let mut prep_wrote = false;
+        // H18a: the copy lane's scratch pool and the transfer value of this
+        // release's ring DMA, if it made one.
+        let mut ring_dma: Option<(Scratch, u64)> = None;
         // The memory half runs for every released segment's list (L4): a
         // later segment pushes the CPU writes made while it was held, and
         // claims again.
@@ -2149,6 +2308,7 @@ impl Shared {
             let mut p = mem.before_opts(dev, &refs, frame, skip_hot, &mut reserve)?;
             p.skip_ring_sync = skip_ring;
             p.queue_idx = qi as u8;
+            p.ring_transfer = ring_on_copy_lane(dev);
             if let Some(v) = p.binds_at {
                 // The bind went to Vulkan inside `before`.
                 sent[2] = v;
@@ -2177,10 +2337,23 @@ impl Shared {
                 crate::pipe::phase(crate::pipe::Phase::HookEnd);
                 prep_wrote |= p.wrote || p.uploads.len() != before || !p.dirty_textures.is_empty();
             }
+            // H18a: the hook's ring DMA (and a VRAM ring's first zero fill)
+            // on the copy lane, ahead of this batch (`ring_transfer_on`).
+            let zero = crate::mem::host_import::take_ring_zero();
+            let copies = p.ring_copies.take();
+            if !zero.is_empty() || copies.is_some() {
+                ring_dma = Some(self.ring_dma(d, core, sent, &zero, copies.as_ref())?);
+            }
             SUBMIT_SUB_NS[0].fetch_add(t_hook.elapsed().as_nanos() as u64, Ordering::Relaxed);
             crate::pace::add_since(crate::pace::P::ReleaseHookNs, t_hook);
             binds_at = p.binds_at;
             prepared = Some(p);
+        }
+        let ring_made = ring_dma.is_some();
+        if let Some((tsc, v)) = ring_dma {
+            debug_assert!(v > st.ring_tx, "transfer values only grow");
+            st.ring_tx = v;
+            self.retire_scratch(tsc, epoch_with(st, crate::submit_core::TRANSFER, v));
         }
         // Not a repeat of the record before the hook: this takes what was
         // added since (images made on other title threads while the memory
@@ -2322,6 +2495,18 @@ impl Shared {
                 }
                 if let Some((s, v)) = decoded_wait {
                     w.push(sem(s, v));
+                }
+                // H18a: behind the last ring DMA on the copy lane (this
+                // release's, or another queue's since this queue last
+                // waited): once per value, a value Vulkan has.
+                if st.ring_tx > st.ring_waited[qi] {
+                    let v = st.ring_tx;
+                    given(st, crate::submit_core::TRANSFER, v);
+                    if !ring_made {
+                        RING_TX_DIAG[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    st.ring_waited[qi] = v;
+                    w.push(sem(self.tl[crate::submit_core::TRANSFER].semaphore, v));
                 }
                 // Bug B: behind every other queue's last prelude that wrote
                 // memory (once per value; a value Vulkan has, so no cycle).
@@ -4049,6 +4234,16 @@ mod tests {
     }
 
     fn rig(k: &'static crate::testkit::Kit) -> Rig {
+        rig_with(k, None, None)
+    }
+
+    /// [`rig`] with a memory half and a release hook (H18a's card test: the
+    /// hook runs only in a release with a memory half).
+    fn rig_with(
+        k: &'static crate::testkit::Kit,
+        mem: Option<MemRelease>,
+        on_release: Option<ReleaseHook>,
+    ) -> Rig {
         let dev = &k.dev;
         let arenas = Arc::new(CmdArenaPool::new(dev));
         let writer = Arc::new(ValueWriter::new(dev).unwrap());
@@ -4081,13 +4276,13 @@ mod tests {
         let s = Submitter::new(
             DevRef::Static(dev),
             SubmitDeps {
-                mem: None,
+                mem,
                 prelude: prelude.clone(),
                 arenas: arenas.clone(),
                 writer: writer.clone(),
                 slab: slab.clone(),
                 read,
-                on_release: None,
+                on_release,
             },
         )
         .unwrap();
@@ -5340,6 +5535,169 @@ mod tests {
         }
         FORCE_PRELUDE_SIGNAL.store(0, Ordering::Relaxed);
         r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// H18a: [`ring_transfer_on`] for the card test (0: the environment; 1:
+    /// off; 2: on).
+    pub(super) static FORCE_RING_TRANSFER: std::sync::atomic::AtomicU8 =
+        std::sync::atomic::AtomicU8::new(0);
+
+    /// H18a on the card: a release hook hands the VRAM ring's DMA (here 32
+    /// MiB host -> device-local in 1,024 spans, every other 32 KiB) to the
+    /// copy lane; graphics (the release's own batch) and then compute (another
+    /// queue's next batch, with no hook copy of its own) read the VRAM copy
+    /// and see exactly the bytes the CPU wrote before the release, round
+    /// after round with new bytes. Then the switch off: the hook records the
+    /// copy into the prelude between its two barriers, as before H18a, with
+    /// the same result. With the validation layer (`VICTORY_VK_VVL=1`) no
+    /// message.
+    #[test]
+    fn vk_gpu_h18a_ring_dma_on_the_copy_lane_is_seen_by_graphics_and_compute() {
+        use crate::mem::release::RingCopies;
+        use std::sync::atomic::AtomicBool;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        const LEN: u64 = 32 << 20;
+        const SPAN: u64 = 32 << 10;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let src = dev
+            .buffer_copy_lane(LEN, vk::BufferUsageFlags::TRANSFER_SRC, host)
+            .unwrap();
+        let dst = dev
+            .buffer_copy_lane(
+                LEN,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .unwrap();
+        let back = || {
+            dev.buffer_copy_lane(LEN, vk::BufferUsageFlags::TRANSFER_DST, host)
+                .unwrap()
+        };
+        let (back_g, back_c) = (back(), back());
+        // The glue's hook (`vk_arenas::sync_ring_vram`), armed once a round.
+        let armed = Arc::new(AtomicBool::new(false));
+        let (sb, db) = (src.buffer, dst.buffer);
+        let regions: Vec<vk::BufferCopy> = (0..LEN / SPAN)
+            .step_by(2)
+            .map(|i| vk::BufferCopy {
+                src_offset: i * SPAN,
+                dst_offset: i * SPAN,
+                size: SPAN,
+            })
+            .collect();
+        let hook: ReleaseHook = {
+            let armed = armed.clone();
+            let regions = regions.clone();
+            Box::new(move |d, cb, p| {
+                if !armed.swap(false, Ordering::SeqCst) {
+                    return;
+                }
+                if p.ring_transfer {
+                    p.ring_copies = Some(RingCopies {
+                        src: sb,
+                        dst: db,
+                        regions: regions.clone(),
+                    });
+                    return;
+                }
+                use vk::AccessFlags2 as A;
+                use vk::PipelineStageFlags2 as S;
+                barrier(
+                    d,
+                    cb,
+                    (S::ALL_COMMANDS, A::MEMORY_WRITE),
+                    (S::ALL_TRANSFER, A::TRANSFER_WRITE),
+                );
+                // SAFETY: recording; the test's buffers.
+                unsafe { d.cmd_copy_buffer(cb, sb, db, &regions) };
+                barrier(
+                    d,
+                    cb,
+                    (S::ALL_TRANSFER, A::TRANSFER_WRITE),
+                    (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE),
+                );
+                p.wrote = true;
+            })
+        };
+        let mr =
+            crate::mem::release::tests::Rig::new(k, 61, crate::mem::release::tests::RING, false);
+        let mem = MemRelease::new(mr.engine.clone(), mr.staging.clone(), mr.pool.clone());
+        let r = rig_with(k, Some(mem), Some(hook));
+        let copy_to = |to: vk::Buffer| {
+            move |cb: vk::CommandBuffer| {
+                let region = [vk::BufferCopy::default().size(LEN)];
+                // SAFETY: recording; the test's buffers.
+                unsafe { d.cmd_copy_buffer(cb, db, to, &region) };
+                dev.host_read_barrier(cb);
+            }
+        };
+        let lane = {
+            FORCE_RING_TRANSFER.store(2, Ordering::Relaxed);
+            ring_on_copy_lane(dev)
+        };
+        if !lane {
+            eprintln!("note: the copy lane is the graphics queue here; only the prelude path runs");
+        }
+        let words = (LEN / 4) as usize;
+        for (round, on) in [(1u32, true), (2, true), (3, true), (4, false), (5, true)] {
+            FORCE_RING_TRANSFER.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            let salt = round.wrapping_mul(0x9E37_79B1);
+            for (i, w) in src.words()[..words].iter_mut().enumerate() {
+                *w = (i as u32) ^ salt;
+            }
+            let dma_before = RING_TX_DIAG[0].load(Ordering::Relaxed);
+            armed.store(true, Ordering::SeqCst);
+            let gc = copy_to(back_g.buffer);
+            let lg = r.list(dev, vec![(None, vec![], &gc)]);
+            let eg = r.s.submit(dev, QueueKind::Graphics, vec![lg], 0).unwrap();
+            assert!(
+                !armed.load(Ordering::SeqCst),
+                "the graphics release ran the hook"
+            );
+            let cc = copy_to(back_c.buffer);
+            let lc = r.list_on(dev, QueueKind::Compute, vec![(None, vec![], &cc)]);
+            let ec = r.s.submit(dev, QueueKind::Compute, vec![lc], 0).unwrap();
+            assert!(r.h.wait_epoch(eg, 5 * SECOND).unwrap(), "graphics ran");
+            assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap(), "compute ran");
+            for (name, b) in [("graphics", &back_g), ("compute", &back_c)] {
+                let got = &b.words()[..words];
+                for (i, &g) in got.iter().enumerate() {
+                    let span = i as u64 * 4 / SPAN;
+                    if span % 2 == 0 {
+                        assert_eq!(
+                            g,
+                            (i as u32) ^ salt,
+                            "round {round} ({}): {name} word {i}",
+                            if on { "copy lane" } else { "prelude" }
+                        );
+                    }
+                }
+            }
+            let st = lock(&r.s.sh.st);
+            if on && lane {
+                assert_eq!(
+                    RING_TX_DIAG[0].load(Ordering::Relaxed),
+                    dma_before + 1,
+                    "round {round}: one DMA on the copy lane"
+                );
+                assert!(st.ring_tx > 0);
+                assert_eq!(st.ring_waited[0], st.ring_tx, "graphics waited on it");
+                assert_eq!(st.ring_waited[1], st.ring_tx, "compute waited on it");
+            } else {
+                assert_eq!(RING_TX_DIAG[0].load(Ordering::Relaxed), dma_before);
+            }
+        }
+        FORCE_RING_TRANSFER.store(0, Ordering::Relaxed);
+        r.end(dev);
+        for b in [&src, &dst, &back_g, &back_c] {
+            dev.free(b);
+        }
+        mr.finish();
         k.vvl_check().unwrap();
     }
 

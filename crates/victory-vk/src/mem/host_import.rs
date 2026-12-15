@@ -127,6 +127,19 @@ impl HostImport {
     /// what the card does with title memory: storage, uniform, index,
     /// vertex, indirect, transfer source and destination, device address.
     pub fn new(dev: &Device, arena: ArenaId, ptr: *mut u8, len: u64) -> Result<HostImport> {
+        Self::new_on(dev, arena, ptr, len, false)
+    }
+
+    /// [`HostImport::new`]; `copy_lane`: the buffer is also shared with the
+    /// copy lane's family (`Device::share_copy_lane`; H18a, the VRAM ring's
+    /// source, copied there).
+    pub fn new_on(
+        dev: &Device,
+        arena: ArenaId,
+        ptr: *mut u8,
+        len: u64,
+        copy_lane: bool,
+    ) -> Result<HostImport> {
         let host = dev.host_mem.as_ref().ok_or_else(|| {
             Error::Other("host import: VK_EXT_external_memory_host is not enabled".into())
         })?;
@@ -172,15 +185,18 @@ impl HostImport {
         let usage = super::TITLE_BUFFER_USAGE;
         let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
-        // Wave 17B: shared with the compute family under `async_compute`.
+        // Wave 17B: shared with the compute family under `async_compute`
+        // (H18a: and with the copy lane's when it copies the buffer).
         let mut share = [0u32; 3];
-        let bci = dev.share_buffer(
-            vk::BufferCreateInfo::default()
-                .size(len)
-                .usage(usage)
-                .push_next(&mut ext_buf),
-            &mut share,
-        );
+        let info = vk::BufferCreateInfo::default()
+            .size(len)
+            .usage(usage)
+            .push_next(&mut ext_buf);
+        let bci = if copy_lane {
+            dev.share_copy_lane(info, &mut share)
+        } else {
+            dev.share_buffer(info, &mut share)
+        };
         // SAFETY: valid create info.
         let buffer = unsafe { d.create_buffer(&bci, None) }
             .map_err(|e| Error::Other(format!("host import: buffer: {e}")))?;
@@ -321,6 +337,31 @@ impl HostImport {
     }
 }
 
+/// H18a: VRAM ring buffers made for the copy lane whose zero fill has not
+/// run yet: `(buffer, bytes)`. The submitter's next release takes them
+/// (`take_ring_zero`) and fills them on the copy lane before any copy, and
+/// its batch (and every other queue's next one) waits for that.
+static RING_ZERO: std::sync::Mutex<Vec<(vk::Buffer, u64)>> = std::sync::Mutex::new(Vec::new());
+/// How many entries [`RING_ZERO`] holds (read without its lock).
+static RING_ZERO_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn ring_zero_push(buffer: vk::Buffer, len: u64) {
+    let mut g = RING_ZERO.lock().unwrap_or_else(|e| e.into_inner());
+    g.push((buffer, len));
+    RING_ZERO_N.store(g.len(), std::sync::atomic::Ordering::Release);
+}
+
+/// The pending zero fills (H18a), taken: each `(buffer, bytes)` once. No
+/// lock is taken when none waits (every release but the first).
+pub(crate) fn take_ring_zero() -> Vec<(vk::Buffer, u64)> {
+    if RING_ZERO_N.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let mut g = RING_ZERO.lock().unwrap_or_else(|e| e.into_inner());
+    RING_ZERO_N.store(0, std::sync::atomic::Ordering::Release);
+    std::mem::take(&mut *g)
+}
+
 /// Bucket 2 (`VICTORY_VK_RING_VRAM=1`): a contiguous `DEVICE_LOCAL` VRAM buffer
 /// shadowing a `MEM_WRITE_WATCH` PC-RAM ring (`host`). The CPU keeps reading and
 /// writing cached PC RAM; before each submission, dirty 4 KiB pages are DMA-copied
@@ -342,15 +383,22 @@ impl RingVram {
         ptr: *mut u8,
         len: u64,
     ) -> Result<RingVram> {
-        let host = HostImport::new(dev, arena, ptr, len)?;
+        // H18a: with the DMA on the copy lane both buffers are shared with
+        // its family, and the zero fill goes there too (ahead of the first
+        // copy: in the next prelude it would run after the copies it waits
+        // for, and wipe them).
+        let lane = crate::submit::ring_on_copy_lane(dev);
+        let host = HostImport::new_on(dev, arena, ptr, len, lane)?;
         let d = &dev.device;
         let mut share = [0u32; 3];
-        let bci = dev.share_buffer(
-            vk::BufferCreateInfo::default()
-                .size(len)
-                .usage(super::TITLE_BUFFER_USAGE),
-            &mut share,
-        );
+        let info = vk::BufferCreateInfo::default()
+            .size(len)
+            .usage(super::TITLE_BUFFER_USAGE);
+        let bci = if lane {
+            dev.share_copy_lane(info, &mut share)
+        } else {
+            dev.share_buffer(info, &mut share)
+        };
         // SAFETY: valid create info.
         let buffer = match unsafe { d.create_buffer(&bci, None) } {
             Ok(b) => b,
@@ -399,8 +447,13 @@ impl RingVram {
             return Err(Error::Other(format!("ring vram: bind: {e}")));
         }
         // Zero-fill on the card in the very next submission's prelude (which runs
-        // BEFORE `on_release`'s dirty-page DMA copy).
-        prelude.add_buffer_zero(buffer, 0, len);
+        // BEFORE `on_release`'s dirty-page DMA copy); H18a: on the copy lane,
+        // first in the next copy-lane DMA (`submit::take_ring_zero`).
+        if lane {
+            ring_zero_push(buffer, len);
+        } else {
+            prelude.add_buffer_zero(buffer, 0, len);
+        }
         // SAFETY: bound buffer with SHADER_DEVICE_ADDRESS usage.
         let address = unsafe {
             d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
@@ -418,6 +471,12 @@ impl RingVram {
     pub fn retire(self, dev: &Device, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
         let device = dev.device.clone();
         let (buffer, memory, len) = (self.buffer, self.memory, self.len);
+        // H18a: a zero fill not taken yet never names the buffer after this.
+        {
+            let mut g = RING_ZERO.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|&(b, _)| b != buffer);
+            RING_ZERO_N.store(g.len(), std::sync::atomic::Ordering::Release);
+        }
         self.host.retire(dev, retire, last);
         retire.after(
             last,
