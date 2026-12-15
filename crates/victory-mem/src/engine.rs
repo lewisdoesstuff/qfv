@@ -317,6 +317,14 @@ impl ArmOps {
 /// the engine while holding that state's lock.
 pub trait Protector: Send + Sync {
     fn protect(&self, ops: &[GuardOp]);
+
+    /// Wave H11a: applies `ops` only at virtual aliases overlapping `target`
+    /// (used by `kernel_will_write`, which only writes through `target`).
+    /// Implementations without per-view shadow tracking fall back to `protect`.
+    fn protect_in_range(&self, ops: &[GuardOp], target: Range) {
+        let _ = target;
+        self.protect(ops);
+    }
 }
 
 /// Who asked for a protection change (the per-source counters of
@@ -483,6 +491,7 @@ pub(crate) fn rearm_fast_on() -> bool {
 /// [`Protector::protect`], counted by source.
 pub(crate) trait ProtectAs {
     fn protect_as(&self, src: Vp, ops: &[GuardOp]);
+    fn protect_in_range_as(&self, src: Vp, ops: &[GuardOp], target: Range);
 }
 
 impl<P: Protector + ?Sized> ProtectAs for P {
@@ -499,6 +508,21 @@ impl<P: Protector + ?Sized> ProtectAs for P {
         // The OS calls this makes are counted for `src` (`note_os_protects`).
         let was = OS_SOURCE.with(|c| c.replace(src as u8));
         self.protect(ops);
+        OS_SOURCE.with(|c| c.set(was));
+    }
+
+    #[inline]
+    fn protect_in_range_as(&self, src: Vp, ops: &[GuardOp], target: Range) {
+        if !ops.is_empty() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let c = &VP_COUNTS[src as usize];
+            let units: u64 = ops.iter().map(|o| u64::from(o.units.count_ones())).sum();
+            c[0].fetch_add(1, Relaxed);
+            c[1].fetch_add(ops.len() as u64, Relaxed);
+            c[2].fetch_add(units, Relaxed);
+        }
+        let was = OS_SOURCE.with(|c| c.replace(src as u8));
+        self.protect_in_range(ops, target);
         OS_SOURCE.with(|c| c.set(was));
     }
 }
@@ -3243,14 +3267,14 @@ impl Engine {
                 let (ops, held) = if let Some((_p, _mask)) = self.lock_protect_some(&pages) {
                     let (ops, held) = self.guards.kernel_open(&runs);
                     if !ops.is_empty() {
-                        protector.protect_as(Vp::Kernel, &ops);
+                        protector.protect_in_range_as(Vp::Kernel, &ops, range);
                     }
                     (ops, held)
                 } else {
                     let _p = self.lock_protect_all();
                     let (ops, held) = self.guards.kernel_open(&runs);
                     if !ops.is_empty() {
-                        protector.protect_as(Vp::Kernel, &ops);
+                        protector.protect_in_range_as(Vp::Kernel, &ops, range);
                     }
                     (ops, held)
                 };

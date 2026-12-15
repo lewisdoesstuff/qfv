@@ -383,15 +383,16 @@ pub fn keep_open_recheck() -> u16 {
     })
 }
 
-/// Keep-open's cap on hot units (`VICTORY_VK_KEEP_OPEN_MAX`, default 2048 =
-/// 8 MiB hashed per release at most).
+/// Keep-open's cap on hot units (`VICTORY_VK_KEEP_OPEN_MAX`, default 4096 =
+/// 16 MiB hashed per release at most; raised from 2048 in Wave H11c so peak
+/// city driving does not saturate the cap and fall back to SEH write faults).
 pub fn keep_open_max() -> u64 {
     static M: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *M.get_or_init(|| {
         std::env::var("VICTORY_VK_KEEP_OPEN_MAX")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(2048)
+            .unwrap_or(4096)
     })
 }
 
@@ -952,6 +953,25 @@ pub(crate) fn unit_mask(offset: u32, len: u32) -> u16 {
 /// watch's unit records its own faults, a hot unit's probe and a final
 /// unit's generation need theirs). Contiguous with `u`, so `u` and these are
 /// one run (the caller logs them as one).
+/// Wave H11c (`VICTORY_VK_W23B_PAGE_WIDEN`, default on in production, off in
+/// unit tests): when a 64 KiB page has already taken a card-path write fault on
+/// another unit in the current frame, widen in both directions around the second
+/// fault to open the remaining contiguous armed card-path units in one
+/// `VirtualProtect` instead of taking 2-15 additional SEH faults on that page.
+fn page_widen_on() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("VICTORY_VK_W23B_PAGE_WIDEN").map_or(true, |v| v.trim() != "0")
+        })
+    }
+}
+
 fn seq_extra(g: &PageGuard, u: u32, forward: bool, backward: bool) -> u16 {
     if !forward && !backward {
         return 0;
@@ -960,18 +980,26 @@ fn seq_extra(g: &PageGuard, u: u32, forward: bool, backward: bool) -> u16 {
         g.armed & !g.watched & !g.hot & !g.probe & !g.fin.fin & !g.fin.pending & !g.fin.hooked;
     let lim = crate::w23b::seq_units();
     let mut extra = 0u16;
-    for k in 1..=lim {
-        let v = if forward {
-            u + k
-        } else if k <= u {
-            u - k
-        } else {
-            break;
-        };
-        if v >= UNITS || cand & (1 << v) == 0 {
-            break;
+    if forward {
+        for k in 1..=lim {
+            let v = u + k;
+            if v >= UNITS || cand & (1 << v) == 0 {
+                break;
+            }
+            extra |= 1 << v;
         }
-        extra |= 1 << v;
+    }
+    if backward {
+        for k in 1..=lim {
+            if k > u {
+                break;
+            }
+            let v = u - k;
+            if cand & (1 << v) == 0 {
+                break;
+            }
+            extra |= 1 << v;
+        }
     }
     extra
 }
@@ -1646,7 +1674,13 @@ impl GuardTable {
                     add(k, F_SEQ_NEXT, u64::from(seq_next));
                     add(k, F_SEQ_PAGE, u64::from(prev_tail));
                     if w23 && max_run <= 1 {
-                        let extra = seq_extra(g, u, seq_prev || prev_tail, seq_next);
+                        let multi_page = page_widen_on() && (cur & !bit) != 0;
+                        let extra = seq_extra(
+                            g,
+                            u,
+                            seq_prev || prev_tail || multi_page,
+                            seq_next || multi_page,
+                        );
                         if extra != 0 {
                             g.armed &= !extra;
                             g.seq |= extra;

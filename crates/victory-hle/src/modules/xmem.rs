@@ -1912,6 +1912,12 @@ pub(crate) fn merge_range(ranges: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
     ranges.splice(at..end, [merged]);
 }
 
+/// Wave H11d: monotonic bounding box `[VIEWS_LO, VIEWS_HI)` of all mapped
+/// physical views so `address_window` skips locking the global `PHYSICAL`
+/// mutex on plain heap/staging DirectStorage destinations (~32k/10s) outside it.
+static VIEWS_LO: AtomicUsize = AtomicUsize::new(usize::MAX);
+static VIEWS_HI: AtomicUsize = AtomicUsize::new(0);
+
 /// Title memory `[at, at + len)` when it lies wholly in one view of
 /// physical pages (`VICTORY_VK_DS_PLAIN_VIEW`): a window of our own on
 /// those pages, written with no guard to fault, and what it covers, to be
@@ -1921,6 +1927,11 @@ pub(crate) fn address_window(at: usize, len: usize) -> Option<(PageWindow, Writt
     use super::dstorage::prof::{Phase, timed};
     let end = at.checked_add(len)?;
     if len == 0 {
+        return None;
+    }
+    let lo = VIEWS_LO.load(Ordering::Acquire);
+    let hi = VIEWS_HI.load(Ordering::Acquire);
+    if at < lo || end > hi {
         return None;
     }
     let slice = timed(Phase::PageTable, 0, || {
@@ -2238,6 +2249,8 @@ fn map_view(physical: &mut Physical, base: usize, len: usize, slice: Slice, fres
         at.push(base + k * PAGE);
     }
     engine::mapped(base, len, &slice, fresh);
+    VIEWS_LO.fetch_min(base, Ordering::Release);
+    VIEWS_HI.fetch_max(base.saturating_add(len), Ordering::Release);
     physical.views.insert(base, (len, slice));
     super::dstorage::prof::VIEWS.store(physical.views.len(), Ordering::Relaxed);
     alias_census(physical);

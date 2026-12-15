@@ -355,6 +355,33 @@ fn kernel_open_all_on() -> bool {
     *V.get_or_init(|| std::env::var("VICTORY_VK_KERNEL_OPEN_ALL").map_or(true, |s| s.trim() != "0"))
 }
 
+/// Wave H11b: adaptive hot-rest duration for live per-frame watched textures
+/// (`VICTORY_VK_TEX_HOT_REST_US`, default 200,000 us = 200 ms; 0: off).
+/// A texture guard unit that re-faults within [`TEX_HOT_WINDOW_NS`] (250 ms)
+/// twice in a row (streak >= 2) stays open for `hot_rest_ns` instead of 3 ms;
+/// `vk_tex` already coalesces same-frame uploads and SIMD stripe-hashes to skip
+/// unchanged stripes, eliminating ~90% of `tex_rearm` TLB-shootdown IPIs and
+/// watched SEH write faults on live video/UI textures without delaying one-shot
+/// streamed textures.
+const TEX_HOT_WINDOW_NS: u64 = 250_000_000;
+
+#[cfg(not(test))]
+pub(super) fn guard_hot_rest_ns_env() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("VICTORY_VK_TEX_HOT_REST_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(200_000)
+            .min(1_000_000)
+            * 1000
+    })
+}
+#[cfg(test)]
+pub(super) fn guard_hot_rest_ns_env() -> u64 {
+    0
+}
+
 /// The window [`TexSourceCounters::quick_refaults`] is counted over when the
 /// rest is off (Luna's 3 ms).
 const QUICK_NS: u64 = 3_000_000;
@@ -728,6 +755,9 @@ pub(super) struct WatchSet {
     /// Guard rest in nanoseconds (0: off) and whether remap-opened units
     /// rest too ([`guard_rest_ns_env`], [`guard_rest_remap_env`]).
     pub(super) rest_ns: u64,
+    /// Wave H11b: extended rest for confirmed live per-frame texture-guard
+    /// units (`u.flags & HOT != 0`).
+    pub(super) hot_rest_ns: u64,
     pub(super) rest_remap: bool,
 }
 
@@ -738,6 +768,7 @@ impl WatchSet {
         WatchSet {
             open,
             rest_ns: guard_rest_ns_env(),
+            hot_rest_ns: guard_hot_rest_ns_env(),
             rest_remap: guard_rest_remap_env(),
             ..WatchSet::default()
         }
@@ -881,12 +912,24 @@ impl WatchSet {
                 let on = k < s.n && hit & (1 << (s.bit + k)) != 0;
                 if on {
                     let u = &mut w.units[s.first + k as usize];
-                    if 1u16 << (s.bit + k) == at
-                        && u.flags & OPEN == 0
-                        && u.hash != 0
-                        && now.saturating_sub(u.hash) < quick
-                    {
-                        self.tc.quick_refaults += 1;
+                    if u.flags & OPEN == 0 {
+                        let since_rearm = if u.hash != 0 {
+                            now.saturating_sub(u.hash)
+                        } else {
+                            u64::MAX
+                        };
+                        if 1u16 << (s.bit + k) == at && since_rearm < quick {
+                            self.tc.quick_refaults += 1;
+                        }
+                        if since_rearm < TEX_HOT_WINDOW_NS {
+                            u.streak = u.streak.saturating_add(1);
+                            if u.streak >= 2 {
+                                u.flags |= HOT;
+                            }
+                        } else {
+                            u.streak = 0;
+                            u.flags &= !HOT;
+                        }
                     }
                     u.flags |= OPEN;
                     u.hash = now;
@@ -1947,6 +1990,7 @@ impl GuardTable {
         let mut deferred = 0u64;
         let mut rested = 0u64;
         let rest = ws.rest_ns;
+        let hot_rest = if rest != 0 { ws.hot_rest_ns } else { 0 };
         let now = now_ns();
         for wid in wids {
             let Some(w) = ws.watches.get_mut(wid) else {
@@ -1978,9 +2022,15 @@ impl GuardTable {
                 // Guard rest: the title wrote it a moment ago and is likely
                 // still writing it. It stays open, counted as written: the
                 // texture is marked for it again (below), and a re-arm after
-                // its rest arms it.
+                // its rest arms it. Wave H11b: confirmed per-frame hot texture
+                // units rest longer (`hot_rest`) to cut VirtualProtect IPIs.
                 let opened_at = w.units[i].hash;
-                if rest != 0 && opened_at != 0 && now.saturating_sub(opened_at) < rest {
+                let unit_rest = if hot_rest != 0 && w.units[i].flags & HOT != 0 {
+                    hot_rest
+                } else {
+                    rest
+                };
+                if unit_rest != 0 && opened_at != 0 && now.saturating_sub(opened_at) < unit_rest {
                     left = true;
                     rested += 1;
                     run = match run {

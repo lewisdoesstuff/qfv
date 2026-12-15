@@ -319,14 +319,28 @@ impl Views {
     /// there (each view's shadow says what we set), and a fault's open
     /// ([`shadow::fault_page`]) opens the faulting view only.
     fn protect(&self, ops: &[GuardOp]) {
+        self.protect_filtered(ops, None);
+    }
+
+    /// Wave H11a: opens `ops` only at virtual aliases overlapping `target`
+    /// when `VICTORY_VK_VP_SHADOW` is active (`Protect::Open` only; other
+    /// aliases stay write-guarded in the shadow, saving both the kernel-open
+    /// and subsequent re-arm `VirtualProtect` TLB shootdowns).
+    fn protect_in_range(&self, ops: &[GuardOp], target: Range) {
+        self.protect_filtered(ops, Some(target));
+    }
+
+    fn protect_filtered(&self, ops: &[GuardOp], target: Option<Range>) {
         let r = self.read();
         let shadow = shadow::on();
+        let filter = target.filter(|_| shadow);
         match ops {
             [] => {}
             // The fault path's one op: nothing allocated.
             [op] => {
                 let _s = shadow.then(|| stripe::lock_one(op.page));
-                if shadow
+                if filter.is_none()
+                    && shadow
                     && let Some(at) = shadow::fault_view(op)
                     && let Some(s) = r.shown_at(op.page, at)
                 {
@@ -361,7 +375,7 @@ impl Views {
                     victory_mem::engine::note_os_skips(others as u64);
                 } else {
                     let mut skipped = 0;
-                    r.segments(op, |seg| apply(&seg), shadow, &mut skipped);
+                    r.segments_filtered(op, filter, |seg| apply(&seg), shadow, &mut skipped);
                     victory_mem::engine::note_os_skips(skipped);
                 }
             }
@@ -374,7 +388,7 @@ impl Views {
                 let mut segs: Vec<Seg> = Vec::new();
                 let mut skipped = 0;
                 for op in ops.iter() {
-                    r.segments(op, |seg| segs.push(seg), shadow, &mut skipped);
+                    r.segments_filtered(op, filter, |seg| segs.push(seg), shadow, &mut skipped);
                 }
                 victory_mem::engine::note_os_skips(skipped);
                 segs.sort_unstable_by_key(|s| s.at);
@@ -434,9 +448,10 @@ impl Resolver {
     /// a run may take in units outside `op` that have its protection there
     /// already, so it is never cut in more pieces than `op`'s own runs.
     /// `skipped` counts the runs left out.
-    fn segments<'a>(
+    fn segments_filtered<'a>(
         &'a self,
         op: &GuardOp,
+        target: Option<Range>,
         mut f: impl FnMut(Seg<'a>),
         skip: bool,
         skipped: &mut u64,
@@ -445,11 +460,18 @@ impl Resolver {
             return;
         };
         let prot = os_protection(op.to);
+        let range_filter = target.filter(|_| skip && op.to == Protect::Open);
         for s in shown {
-            let (mut units, mut need) = (op.units, op.units);
+            if let Some(tr) = range_filter
+                && (s.at + PAGE <= tr.start as usize || s.at >= tr.end as usize)
+            {
+                each_run(op.units, |_, _| *skipped += 1);
+                continue;
+            }
+            let mut units = op.units;
             if skip {
                 let have = shadow::units_at(s.prot.load(Ordering::Relaxed), op.to);
-                need = op.units & !have;
+                let need = op.units & !have;
                 if need == 0 {
                     each_run(op.units, |_, _| *skipped += 1);
                     continue;
@@ -878,6 +900,10 @@ struct XProtector(&'static State);
 impl Protector for XProtector {
     fn protect(&self, ops: &[GuardOp]) {
         self.0.views.protect(ops);
+    }
+
+    fn protect_in_range(&self, ops: &[GuardOp], target: Range) {
+        self.0.views.protect_in_range(ops, target);
     }
 }
 

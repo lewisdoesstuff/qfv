@@ -23,6 +23,7 @@
 //! is ended) instead of faulting.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What the kernel's `OVERLAPPED.Internal` holds while the I/O is pending.
 const STATUS_PENDING: usize = 0x103;
@@ -30,29 +31,36 @@ const STATUS_PENDING: usize = 0x103;
 /// Writes kept until their `OVERLAPPED` completes, by its address.
 pub(crate) struct Pending<T> {
     items: Mutex<Vec<(usize, T)>>,
+    /// Wave H11d: lock-free count so `reap()` skips acquiring `items` on the
+    /// 99.9% empty path (~100k calls/10s across dstorage + render threads).
+    count: AtomicUsize,
 }
 
 impl<T> Pending<T> {
     pub(crate) const fn new() -> Pending<T> {
         Pending {
             items: Mutex::new(Vec::new()),
+            count: AtomicUsize::new(0),
         }
     }
 
     /// Keeps `t` until [`reap`](Pending::reap) finds `overlapped` done.
     pub(crate) fn keep(&self, overlapped: usize, t: T) {
-        self.items
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((overlapped, t));
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        items.push((overlapped, t));
+        self.count.store(items.len(), Ordering::Release);
     }
 
     /// Ends (drops, outside the lock) every kept write whose `pending(addr)`
     /// answer is false. Returns how many ended.
     pub(crate) fn reap(&self, pending: impl Fn(usize) -> bool) -> usize {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let done: Vec<T> = {
             let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
             if items.is_empty() {
+                self.count.store(0, Ordering::Release);
                 return 0;
             }
             let mut done = Vec::new();
@@ -64,6 +72,7 @@ impl<T> Pending<T> {
                     done.push(items.swap_remove(i).1);
                 }
             }
+            self.count.store(items.len(), Ordering::Release);
             done
         };
         done.len()
@@ -71,7 +80,7 @@ impl<T> Pending<T> {
 
     /// Kept writes now.
     pub(crate) fn len(&self) -> usize {
-        self.items.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.count.load(Ordering::Acquire)
     }
 }
 
