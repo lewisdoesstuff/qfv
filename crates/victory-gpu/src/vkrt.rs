@@ -1612,6 +1612,10 @@ mod host {
         /// Completed static BLASes queued for asynchronous `COMPACT` copy:
         /// `(console_va, uncompacted_owned, compacted_size)`.
         compact_queue: Mutex<std::collections::VecDeque<(u64, Arc<Owned>, u64)>>,
+        /// Frame index of the last `drain_compact_batch` execution (used to
+        /// coalesce small trickle compactions into batches so `blas_gen` and
+        /// `remap_cache` are not churned every frame).
+        last_compact_frame: AtomicU64,
     }
 
     /// The manager, made at first use; `None` when hardware RT is not
@@ -1708,6 +1712,7 @@ mod host {
                 sizes_last: Mutex::new([0; 2]),
                 compact_pools: Mutex::new(Vec::new()),
                 compact_queue: Mutex::new(std::collections::VecDeque::new()),
+                last_compact_frame: AtomicU64::new(0),
             })
         }
 
@@ -2395,18 +2400,29 @@ mod host {
             }
         }
 
-        /// Drains up to 32 queued static BLAS compaction candidates into `cb`
-        /// via `vkCmdCopyAccelerationStructureKHR(COMPACT)`, atomically
-        /// updates `as_map` + incremental `remap_cache` deltas, and defers
-        /// the large uncompacted BLASes for reclamation.
+        /// Drains a coalesced batch of queued static BLAS compaction candidates
+        /// into `cb` via `vkCmdCopyAccelerationStructureKHR(COMPACT)`,
+        /// atomically updates `as_map` + incremental `remap_cache` deltas, and
+        /// defers the large uncompacted BLASes for reclamation.
         fn drain_compact_batch(&self, cb: vk::CommandBuffer, keep: &RtKeep) {
-            const COMPACT_PER_OP: usize = 32;
+            const MIN_BATCH: usize = 24;
+            const COMPACT_PER_OP: usize = 128;
+            const MAX_DELAY_FRAMES: u64 = 15;
             if !rt::compact_on() {
                 return;
             }
+            let now = crate::frame::current();
             let mut cands = Vec::new();
             {
                 let mut q = self.compact_queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.is_empty() {
+                    return;
+                }
+                let last = self.last_compact_frame.load(Ordering::Relaxed);
+                if q.len() < MIN_BATCH && now.saturating_sub(last) < MAX_DELAY_FRAMES {
+                    return;
+                }
+                self.last_compact_frame.store(now, Ordering::Relaxed);
                 while cands.len() < COMPACT_PER_OP {
                     let Some(c) = q.pop_front() else { break };
                     cands.push(c);
