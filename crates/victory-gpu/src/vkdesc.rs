@@ -55,7 +55,7 @@ use victory_mem::Range;
 use victory_shader::emit::StaticSampler;
 use victory_vk::Format;
 use victory_vk::backend::Backend;
-use victory_vk::desc::{BufferDesc, NullKind, SamplerDesc, TITLE_SLOTS, ViewDesc};
+use victory_vk::desc::{BufferDesc, CopyFlags, NullKind, SamplerDesc, TITLE_SLOTS, ViewDesc};
 use victory_vk::{fmt, tex};
 
 use crate::descriptor::{Heap, View};
@@ -5415,6 +5415,9 @@ fn copy_sharded_into(
     s.sources.clear();
     s.sources.extend((0..count).map(|i| {
         let src = from + i;
+        if !rev_maybe_present(src) {
+            return None;
+        }
         shards[rev_shard_of(src)]
             .as_deref()
             .expect("source shard locked")
@@ -5423,11 +5426,11 @@ fn copy_sharded_into(
     }));
     for (i, source) in s.sources.drain(..).enumerate() {
         let dst = to + i as u32;
-        let sh = shards[rev_shard_of(dst)]
-            .as_deref_mut()
-            .expect("dest shard locked");
         match source {
             Some(n) => {
+                let sh = shards[rev_shard_of(dst)]
+                    .as_deref_mut()
+                    .expect("dest shard locked");
                 s.effects.push(match n.image {
                     Some(image) => IndexOp::Note(image, dst, image_kind(n.unordered)),
                     None => IndexOp::Clear(dst),
@@ -5438,8 +5441,13 @@ fn copy_sharded_into(
                 }
             }
             None => {
-                if sh.remove(dst).is_some() {
-                    s.effects.push(IndexOp::Clear(dst));
+                if rev_maybe_present(dst) {
+                    let sh = shards[rev_shard_of(dst)]
+                        .as_deref_mut()
+                        .expect("dest shard locked");
+                    if sh.remove(dst).is_some() {
+                        s.effects.push(IndexOp::Clear(dst));
+                    }
                 }
             }
         }
@@ -7514,6 +7522,24 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     let mut scratch = ScratchGuard::take();
     let sc = &mut scratch.0;
     sc.noted.resize(n, None);
+    // Wave H1b: snapshot source `(kind, seen)` and scan source+dest flags once
+    // under `texture_map` so `copy_slots_skip_fast` skips touching the 16–20 MiB
+    // `titles`, `texel_shadow`, `image_shadow`, `accel_tags`, and `strides`
+    // arrays whenever neither run carries that kind.
+    let mut flags_or = 0u8;
+    let mut any_image = false;
+    sc.saved.reserve(n);
+    for s in &t.slots[first..first + n] {
+        let k = s.kind.load(std::sync::atomic::Ordering::Acquire);
+        flags_or |= k;
+        any_image |= matches!(k & 0x07, 1 | 2);
+        sc.saved.push((k, s.seen.load(Relaxed)));
+    }
+    for s in &t.slots[second..second + n] {
+        let k = s.kind.load(std::sync::atomic::Ordering::Acquire);
+        flags_or |= k;
+        any_image |= matches!(k & 0x07, 1 | 2);
+    }
     // vk-fix-slot-audit: a retire running beside the copy ([`copy_retire_check`]).
     let gen0 = b.views.take_gen();
     // vk-w20a: destinations left as they are (a young view's descriptor over
@@ -7521,85 +7547,115 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     let mut skip: Vec<u32> = Vec::new();
     let mut adopt_keys: Vec<TexKey> = Vec::new();
     let w20a = w20a_on() && b.views.any_young();
+    let mut had_effects = false;
+    let mut any_noted_image = false;
     if let Some(shards) = texture_map.as_mut() {
         copy_sharded_into(shards, to, from, count_, sc);
-        let noted_image = &mut sc.noted;
-        b.views.apply_copy_ops(
-            fixed(FIX_COPY),
-            w20a,
-            &sc.effects,
-            |slot, _image, _kind| {
-                if slot >= to && (slot - to) < count_ && copy_young(b, from + (slot - to), slot) {
-                    // The destination shows a live view of this image: it
-                    // keeps it (its index entry is this image already), and
-                    // the key's adopt writes the copied record's view once
-                    // the lists in flight now are done (the reverse map took
-                    // the record).
-                    skip.push(slot - to);
-                    if let Some(n) = shards[rev_shard_of(slot)]
-                        .as_deref()
-                        .and_then(|r| r.by_slot.get(&slot))
+        if !sc.effects.is_empty() {
+            had_effects = true;
+            any_image = true;
+            let noted_image = &mut sc.noted;
+            b.views.apply_copy_ops(
+                fixed(FIX_COPY),
+                w20a,
+                &sc.effects,
+                |slot, _image, _kind| {
+                    if slot >= to && (slot - to) < count_ && copy_young(b, from + (slot - to), slot)
                     {
-                        adopt_keys.push(n.key);
+                        // The destination shows a live view of this image: it
+                        // keeps it (its index entry is this image already), and
+                        // the key's adopt writes the copied record's view once
+                        // the lists in flight now are done (the reverse map took
+                        // the record).
+                        skip.push(slot - to);
+                        if let Some(n) = shards[rev_shard_of(slot)]
+                            .as_deref()
+                            .and_then(|r| r.by_slot.get(&slot))
+                        {
+                            adopt_keys.push(n.key);
+                        }
+                        w20a_count(W20A_COPY_DEFERRED);
+                        true
+                    } else {
+                        false
                     }
-                    w20a_count(W20A_COPY_DEFERRED);
-                    true
-                } else {
-                    false
-                }
-            },
-            |slot, image, noted| {
-                if noted {
-                    if slot >= to && (slot - to) < count_ {
-                        noted_image[(slot - to) as usize] = Some(image);
+                },
+                |slot, image, noted| {
+                    if noted {
+                        if slot >= to && (slot - to) < count_ {
+                            noted_image[(slot - to) as usize] = Some(image);
+                            any_noted_image = true;
+                        }
+                    } else {
+                        copy_dying(slot, image);
                     }
-                } else {
-                    copy_dying(slot, image);
-                }
-            },
-        );
-        sc.effects.clear();
+                },
+            );
+            sc.effects.clear();
+        }
     }
-    skip.sort_unstable();
-    let Ok(old) = b.heap.copy_slots_skip(to, from, count_, &skip) else {
+    if skip.len() > 1 {
+        skip.sort_unstable();
+    }
+    let any_title = flags_or & HAS_TITLE != 0;
+    let any_texel = flags_or & HAS_TEXEL != 0;
+    let any_accel = flags_or & HAS_ACCEL != 0;
+    let any_stride = flags_or & HAS_STRIDE != 0;
+    let copy_flags = CopyFlags {
+        any_title,
+        any_texel,
+        any_image,
+        any_accel,
+    };
+    let wc = (count_ >= 4).then(|| b.heap.wc_batch_with(any_stride.then_some(&b.strides)));
+    let Ok(old) = b
+        .heap
+        .copy_slots_skip_fast(to, from, count_, &skip, copy_flags)
+    else {
         return false;
     };
     let noted_image = &mut sc.noted;
     // Ensure no untracked image descriptor is ever propagated in binding 2
     // (`heap.image`): any destination slot that did not copy a live image
     // tracked in `rev` must hold the image null in binding 2.
-    for (i, img) in noted_image.iter().enumerate() {
-        if img.is_none() {
-            b.heap.clear_image_slot(to + i as u32);
+    if any_image {
+        for (i, img) in noted_image.iter().enumerate() {
+            if img.is_none() {
+                b.heap.clear_image_slot(to + i as u32);
+            }
         }
     }
-    if fixed(FIX_COPY) {
+    if any_stride {
+        b.strides.copy_slots(to, from, count_);
+    }
+    // Settle WC stores before `copy_retire_check` and before dropping
+    // `texture_map` shards.
+    drop(wc);
+    if fixed(FIX_COPY) && any_noted_image {
         copy_retire_check(b, to, gen0, noted_image);
     }
     // The destinations whose image is gone (refused or dying) name none in
     // the reverse map either (it would note the image again on a copy).
-    if let Some(shards) = texture_map.as_mut() {
+    if had_effects && let Some(shards) = texture_map.as_mut() {
         drop_dead_images(shards, to, noted_image);
     }
     // Update the slots' kinds and last seen records while still holding the
     // reverse-map shards so a concurrent `write_view` cannot see a stale
     // `was_image == false` after `b.heap.copy_slots` wrote an image into `to`.
-    let saved = &mut sc.saved;
-    saved.extend(t.slots[first..first + n].iter().map(|s| {
-        (
-            s.kind.load(std::sync::atomic::Ordering::Acquire),
-            s.seen.load(Relaxed),
-        )
-    }));
-    let mut touch_accel = false;
+    let saved = &sc.saved;
+    let mut touch_accel = any_accel;
     for (i, &(k, s)) in saved.iter().enumerate() {
-        let prev = t.slots[second + i]
-            .kind
-            .swap(k, std::sync::atomic::Ordering::AcqRel);
-        if (k | prev) & HAS_ACCEL != 0 {
-            touch_accel = true;
+        let slot_meta = &t.slots[second + i];
+        let prev = slot_meta.kind.load(std::sync::atomic::Ordering::Acquire);
+        if prev != k {
+            slot_meta
+                .kind
+                .store(k, std::sync::atomic::Ordering::Release);
+            if (k | prev) & HAS_ACCEL != 0 {
+                touch_accel = true;
+            }
         }
-        t.slots[second + i].seen.store(s, Relaxed);
+        slot_meta.seen.store(s, Relaxed);
     }
     drop(texture_map);
     // vk-w20a: the destinations left for their keys' adopts.
@@ -7627,17 +7683,26 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     // that named the same ranges, as a table copied to the same place each
     // frame) is neither: every page's pin count ends the same and never
     // drops on the way (pins first, then unpins, as before).
-    let pins = &mut sc.pins;
-    pins.extend((to..to + count_).filter_map(|slot| b.heap.title_of(slot)));
-    let mut unpins = old;
-    cancel_pin_pairs(pins, &mut unpins);
-    for &r in pins.iter() {
-        b.engine.pin(r);
+    if any_title || !old.is_empty() {
+        let pins = &mut sc.pins;
+        if any_title {
+            pins.extend(
+                sc.saved
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (k, _))| k & HAS_TITLE != 0)
+                    .filter_map(|(i, _)| b.heap.title_of(to + i as u32)),
+            );
+        }
+        let mut unpins = old;
+        cancel_pin_pairs(pins, &mut unpins);
+        for &r in pins.iter() {
+            b.engine.pin(r);
+        }
+        for r in unpins {
+            b.engine.unpin(r);
+        }
     }
-    for r in unpins {
-        b.engine.unpin(r);
-    }
-    b.strides.copy_slots(to, from, count_);
     // WP-M28: the copy named these textures for the first time (the map's
     // lock is let go).
     for (key, id) in sc.named.drain(..) {

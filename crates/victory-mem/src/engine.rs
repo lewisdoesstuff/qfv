@@ -2676,12 +2676,33 @@ impl Engine {
                 let forgot = op.units == u16::MAX && self.guards.tracked(page).is_none();
                 FAULT_FORGOT.with(|c| c.set(forgot));
                 if push {
-                    let unit = PhysRange {
+                    // Wave H1a: log every contiguous run of opened units (1
+                    // unit normally, or all armed texture-guarded units under
+                    // `VICTORY_VK_TEX_CARD_WHOLE_PAGE`) so no write to an
+                    // opened unit is ever missed by the card release pass.
+                    let mut runs = [PhysRange {
                         page,
-                        offset: offset / UNIT * UNIT,
-                        len: UNIT,
-                    };
-                    self.log.record_phys(&[unit], Producer::Guard);
+                        offset: 0,
+                        len: 0,
+                    }; 8];
+                    let mut n = 0usize;
+                    let mut mask = op.units;
+                    while mask != 0 {
+                        let first = mask.trailing_zeros();
+                        let shifted = mask >> first;
+                        let len_u = (!shifted).trailing_zeros().min(16 - first);
+                        runs[n] = PhysRange {
+                            page,
+                            offset: first * UNIT,
+                            len: len_u * UNIT,
+                        };
+                        n += 1;
+                        if first + len_u >= 16 {
+                            break;
+                        }
+                        mask &= !(((1u16 << len_u) - 1) << first);
+                    }
+                    self.log.record_phys(&runs[..n], Producer::Guard);
                 }
                 protector.protect_as(Vp::Fault, &[op]);
                 FAULT_FORGOT.with(|c| c.set(false));

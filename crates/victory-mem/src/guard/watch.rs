@@ -233,6 +233,31 @@ fn watch_whole_page() -> bool {
     false
 }
 
+/// Wave H1a: on a `card == true` (sparse-backed) page that also has a texture
+/// guard, open all armed units covered by the faulting texture guard (just
+/// like non-backed texture pages) and log all opened runs to the card write
+/// log (`VICTORY_VK_TEX_CARD_WHOLE_PAGE`, default on in production; false in
+/// unit tests unless toggled by [`set_tex_card_whole_page`]).
+#[cfg(not(test))]
+fn tex_card_whole_page() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("VICTORY_VK_TEX_CARD_WHOLE_PAGE").map_or(true, |s| s.trim() != "0")
+    })
+}
+#[cfg(test)]
+std::thread_local! {
+    static TEX_CARD_WHOLE_PAGE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+fn tex_card_whole_page() -> bool {
+    TEX_CARD_WHOLE_PAGE_TEST.with(|c| c.get())
+}
+#[cfg(test)]
+pub(crate) fn set_tex_card_whole_page(on: bool) {
+    TEX_CARD_WHOLE_PAGE_TEST.with(|c| c.set(on));
+}
+
 /// A unit dirty in this many consecutive takes stays open (hot).
 pub const WATCH_HOT_STREAK: u8 = 2;
 /// An open unit unchanged for this many takes is re-guarded.
@@ -793,7 +818,7 @@ impl WatchSet {
                 if whole_cpu && s.mask() & at != 0 {
                     open |= s.mask();
                 }
-            } else if !card && s.mask() & at != 0 {
+            } else if (!card || tex_card_whole_page()) && s.mask() & at != 0 {
                 open |= s.mask();
             }
         }

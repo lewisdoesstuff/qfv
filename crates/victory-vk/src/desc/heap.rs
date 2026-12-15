@@ -147,6 +147,27 @@ fn free_heap_buffer(dev: &Device, b: &Buf, vram: bool) {
 pub static MISALIGNED_SSBO: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Wave H1b: caller-supplied hints for [`Heap::copy_slots_skip_fast`] so
+/// `copy_views` skips touching the 16–20 MiB `titles`, `texel_shadow`,
+/// `image_shadow`, and `accel_tags` arrays when neither source nor destination
+/// holds any slot of that kind.
+#[derive(Clone, Copy, Debug)]
+pub struct CopyFlags {
+    pub any_title: bool,
+    pub any_texel: bool,
+    pub any_image: bool,
+    pub any_accel: bool,
+}
+
+impl CopyFlags {
+    pub const ALL: Self = Self {
+        any_title: true,
+        any_texel: true,
+        any_image: true,
+        any_accel: true,
+    };
+}
+
 /// What a buffer descriptor is (no view object; written from an address).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BufferDesc {
@@ -2840,6 +2861,21 @@ impl Heap {
         count: u32,
         skip: &[u32],
     ) -> Result<Vec<victory_mem::Range>> {
+        self.copy_slots_skip_fast(dst, src, count, skip, CopyFlags::ALL)
+    }
+
+    /// Wave H1b: [`Self::copy_slots_skip`] gated by [`CopyFlags`] (skipping
+    /// the 16–20 MiB `titles`, `texel_shadow`, `image_shadow`, and
+    /// `accel_tags` arrays when absent) and routing changed heap/texel stores
+    /// through `wc_defer` when a [`WcBatch`] is active on the calling thread.
+    pub fn copy_slots_skip_fast(
+        &self,
+        dst: u32,
+        src: u32,
+        count: u32,
+        skip: &[u32],
+        flags: CopyFlags,
+    ) -> Result<Vec<victory_mem::Range>> {
         let slots = u64::from(self.slots);
         if u64::from(dst) + u64::from(count) > slots || u64::from(src) + u64::from(count) > slots {
             return Err(Error::Exhausted("descriptor heap slots"));
@@ -2863,10 +2899,21 @@ impl Heap {
             let hi = self.shadow[a + 1].load(Ordering::Relaxed);
             // The source's tag goes with its bytes: cleared (and fenced)
             // before the store, set after it.
-            let src_tag = self.accel_tag(s);
-            self.untag(d);
-            let start = self.titles[a].load(Ordering::Relaxed);
-            let end = self.titles[a + 1].load(Ordering::Relaxed);
+            let src_tag = if flags.any_accel {
+                let t = self.accel_tag(s);
+                self.untag(d);
+                t
+            } else {
+                0
+            };
+            let (start, end) = if flags.any_title {
+                (
+                    self.titles[a].load(Ordering::Relaxed),
+                    self.titles[a + 1].load(Ordering::Relaxed),
+                )
+            } else {
+                (0, 0)
+            };
             if gpu {
                 // In queue order behind a pending card write of `d`.
                 let mut tmp = [0u8; 16];
@@ -2878,13 +2925,17 @@ impl Heap {
             {
                 self.shadow[b].store(lo, Ordering::Relaxed);
                 self.shadow[b + 1].store(hi, Ordering::Relaxed);
-                self.store_heap(d, lo, hi);
+                if !self.wc_defer(d, false) {
+                    self.store_heap(d, lo, hi);
+                }
             }
             if src_tag != 0 {
                 self.tag(d, src_tag);
             }
             // r1v: the texel array's slot goes with it.
-            if let Some((base, stride)) = self.texel {
+            if flags.any_texel
+                && let Some((base, stride)) = self.texel
+            {
                 let lo = self.texel_shadow[a].load(Ordering::Relaxed);
                 let hi = self.texel_shadow[a + 1].load(Ordering::Relaxed);
                 if self.texel_shadow[b].load(Ordering::Relaxed) != lo
@@ -2892,18 +2943,21 @@ impl Heap {
                 {
                     self.texel_shadow[b].store(lo, Ordering::Relaxed);
                     self.texel_shadow[b + 1].store(hi, Ordering::Relaxed);
-                    self.store_texel_heap(base, stride, d, lo, hi);
+                    if !self.wc_defer(d, true) {
+                        self.store_texel_heap(base, stride, d, lo, hi);
+                    }
                 }
             }
             // r1w: and the image array's (serialized via `store_image` so
             // `image_shadow` and `buf.mapped` never diverge, and unchanged
             // image-null slots skip the WC write).
-            if self.image.is_some()
+            if flags.any_image
+                && self.image.is_some()
                 && let Some((lo, hi)) = self.image_shadow.get(s)
             {
                 self.store_image_words(d, lo, hi);
             }
-            if end != 0 || self.titles[b + 1].load(Ordering::Relaxed) != 0 {
+            if flags.any_title && (end != 0 || self.titles[b + 1].load(Ordering::Relaxed) != 0) {
                 let old_end = self.titles[b + 1].swap(end, Ordering::Relaxed);
                 let old_start = self.titles[b].swap(start, Ordering::Relaxed);
                 (old_end != 0).then_some(victory_mem::Range {
@@ -3725,15 +3779,27 @@ impl StridesTable {
         let one = |i: u32| {
             let (d, s) = (dst + i, src + i);
             let sv = self.stride_shadow(s).load(Ordering::Relaxed);
+            let av = self.address_shadow(s).load(Ordering::Relaxed);
             let ds = self.stride_shadow(d);
-            if ds.load(Ordering::Relaxed) != sv {
+            let da = self.address_shadow(d);
+            let new_s = ds.load(Ordering::Relaxed) != sv;
+            let new_a = da.load(Ordering::Relaxed) != av;
+            if !(new_s || new_a) {
+                return;
+            }
+            if new_s {
                 ds.store(sv, Ordering::Relaxed);
+            }
+            if new_a {
+                da.store(av, Ordering::Relaxed);
+            }
+            if self.wc_defer(d) {
+                return;
+            }
+            if new_s {
                 self.stride_word(d).store(sv, Ordering::Relaxed);
             }
-            let av = self.address_shadow(s).load(Ordering::Relaxed);
-            let da = self.address_shadow(d);
-            if da.load(Ordering::Relaxed) != av {
-                da.store(av, Ordering::Relaxed);
+            if new_a {
                 self.address_word(d).store(av, Ordering::Relaxed);
             }
         };

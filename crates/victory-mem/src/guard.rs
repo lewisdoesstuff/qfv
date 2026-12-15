@@ -75,6 +75,8 @@ use crate::{PhysPage, PhysRange, Range, TextureId};
 pub(crate) mod own_write;
 mod watch;
 pub use own_write::{OwnWrites, take_own_counts};
+#[cfg(test)]
+pub(crate) use watch::set_tex_card_whole_page;
 pub use watch::{CpuWatchCounters, TexSourceCounters};
 
 /// The guard unit (the OS page).
@@ -1493,9 +1495,9 @@ impl GuardTable {
                 g.armed &= !bit;
                 // Card rest: when the fault opened it (and whether the push
                 // that armed it was a moment ago).
+                let now_t = rest_now();
                 {
                     let u = (offset / UNIT) as usize;
-                    let now_t = rest_now();
                     if g.card && was_armed & bit != 0 {
                         let quick = if *rest_ticks != 0 { *rest_ticks } else { 2930 };
                         if within(g.stamp[u], now_t, quick) {
@@ -1516,8 +1518,9 @@ impl GuardTable {
                     // units it has, `watch.rs`); any other unit of a
                     // watch-only page is just opened (nothing of it is ours
                     // to record).
+                    let mut extra = 0u16;
                     if g.watched & bit != 0 {
-                        let extra = watch.fault(page, offset, g.card, was_armed, marks);
+                        extra = watch.fault(page, offset, g.card, was_armed, marks);
                         g.armed &= !extra;
                         op.units |= extra;
                     } else if !g.card {
@@ -1525,11 +1528,28 @@ impl GuardTable {
                     }
                     if g.watched & bit != 0 || !g.card {
                         if g.card {
+                            if extra != 0 {
+                                let fin_hit = g.fin.fin & extra;
+                                if fin_hit != 0 {
+                                    let hooked_hit = g.fin.hooked & extra;
+                                    if hooked_hit != 0 {
+                                        c.final_hooked_faults += u64::from(hooked_hit.count_ones());
+                                    }
+                                    end_final(c, g, fin_hit, EndWhy::Store);
+                                    c.final_faults += u64::from(fin_hit.count_ones());
+                                }
+                                let mut m = extra;
+                                while m != 0 {
+                                    let u = m.trailing_zeros() as usize;
+                                    m &= m - 1;
+                                    g.stamp[u] = now_t;
+                                }
+                            }
                             g.roll(*sub);
                             if g.hits(offset / UNIT) > 0 {
                                 c.repeat_write_faults += 1;
                             }
-                            g.hist[0] |= bit;
+                            g.hist[0] |= op.units;
                             c.write_faults += 1;
                             c.watched_write_faults += 1;
                         }

@@ -1178,6 +1178,77 @@ fn a_texture_over_a_backed_page_is_marked_per_unit_and_the_unit_is_pushed() {
     assert_eq!(t.os.unit(pg(2), 5), Protect::WriteGuard);
 }
 
+/// Wave H1a: with `tex_card_whole_page` enabled (production default), a write
+/// fault on a texture-guarded backed page opens all armed units of the
+/// texture guard on that 64 KiB page in one fault, marks the whole texture
+/// span, and logs all opened runs to the card push log without opening
+/// unrelated units.
+#[test]
+fn a_texture_over_a_backed_page_opens_all_guard_units_when_whole_page_on() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::guard::set_tex_card_whole_page(false);
+        }
+    }
+    let _reset = Reset;
+    crate::guard::set_tex_card_whole_page(true);
+
+    let t = tenv();
+    let plan = t.e.begin_submission(1, &[Range::new(t.va(2, 0), 4)]);
+    t.e.backed(pg(2), Backing { block: 0, page: 2 });
+    t.e.arm(&plan);
+    t.e.take_binds();
+    let id = TextureId(3);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 4), 4 * U)]));
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+
+    // One write to unit 5 opens all 4 units (4..8) of the texture guard,
+    // leaving units outside the guard (e.g. unit 0 and unit 8) armed.
+    t.write(t.va(2, 5), &[7]);
+    for u in 4..8 {
+        assert_eq!(t.os.unit(pg(2), u), Protect::Open, "unit {u} opened");
+    }
+    assert_eq!(
+        t.os.unit(pg(2), 0),
+        Protect::WriteGuard,
+        "unit 0 stays armed"
+    );
+    assert_eq!(
+        t.os.unit(pg(2), 8),
+        Protect::WriteGuard,
+        "unit 8 stays armed"
+    );
+
+    // Subsequent writes to unit 6 and unit 7 take ZERO additional faults.
+    let faults_after_first = t.e.guards.counters().watched_write_faults;
+    t.write(t.va(2, 6), &[8]);
+    t.write(t.va(2, 7), &[9]);
+    assert_eq!(
+        t.e.guards.counters().watched_write_faults,
+        faults_after_first
+    );
+
+    // Next submission receives both the whole texture mark and the whole
+    // 4-unit push run (so writes to units 6 & 7 are guaranteed to reach the card).
+    let plan = t.e.begin_submission(2, &[]);
+    assert_eq!(
+        plan.dirty_textures,
+        vec![(id, Range::new(t.va(2, 4), 4 * U))]
+    );
+    assert_eq!(
+        plan.push.runs,
+        vec![crate::PhysRange {
+            page: pg(2),
+            offset: 4 * U as u32,
+            len: 4 * U as u32,
+        }]
+    );
+    t.e.arm(&plan);
+    t.e.rearm_texture_source(id);
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+}
+
 /// A texture range that starts or ends inside a unit guards the whole unit;
 /// a store to the other object's bytes there marks the texture all the same
 /// (the unit opens) and is counted as collateral.
