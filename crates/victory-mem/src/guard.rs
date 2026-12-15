@@ -726,11 +726,77 @@ impl GuardPages {
     }
 }
 
+/// Wave H10b: a `HashSet<PhysPage>` paired with a lazily sorted cache so
+/// `after_push_kept` iterates hot/resting pages in ascending order with zero
+/// per-submission allocations or sorts when the set has not changed.
+#[derive(Default)]
+struct SortedPageSet {
+    set: HashSet<PhysPage>,
+    sorted: Vec<PhysPage>,
+    dirty: bool,
+}
+
+impl SortedPageSet {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    #[inline]
+    fn insert(&mut self, p: PhysPage) -> bool {
+        if self.set.insert(p) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, p: &PhysPage) -> bool {
+        if self.set.remove(p) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &PhysPage> {
+        self.set.iter()
+    }
+
+    /// Visits every page in ascending order; removes pages where `f` returns
+    /// `false` in place so `self.sorted` stays sorted without setting `dirty`.
+    #[inline]
+    fn retain_sorted(&mut self, mut f: impl FnMut(PhysPage) -> bool) {
+        if self.set.is_empty() {
+            return;
+        }
+        if self.dirty {
+            self.sorted.clear();
+            self.sorted.extend(self.set.iter().copied());
+            self.sorted.sort_unstable();
+            self.dirty = false;
+        }
+        let set = &mut self.set;
+        self.sorted.retain(|&p| {
+            if f(p) {
+                true
+            } else {
+                set.remove(&p);
+                false
+            }
+        });
+    }
+}
+
 struct Inner {
     pages: GuardPages,
     /// Pages with at least one hot unit (may hold stale ones; cleaned by
     /// `after_push`).
-    hot_pages: HashSet<PhysPage>,
+    hot_pages: SortedPageSet,
     /// Submissions seen: the number of `after_push` calls so far.
     sub: u64,
     /// Per-frame history (main 12-03, run 1196): the frame the backend says
@@ -762,7 +828,7 @@ struct Inner {
     /// Pages with resting units (`PageGuard::rest`; may hold stale ones,
     /// cleaned by `after_push`), and the card path's rest in
     /// [`rest_now`] ticks (0: off).
-    rest_pages: HashSet<PhysPage>,
+    rest_pages: SortedPageSet,
     rest_ticks: u32,
 }
 
@@ -1308,7 +1374,7 @@ impl GuardTable {
         GuardTable {
             inner: Mutex::new(Inner {
                 pages: GuardPages::default(),
-                hot_pages: HashSet::default(),
+                hot_pages: SortedPageSet::default(),
                 sub: 0,
                 frame: None,
                 sub_frame: None,
@@ -1320,7 +1386,7 @@ impl GuardTable {
                 w28b_force: None,
                 armed_final_force: None,
                 remap: remap_modes_env(),
-                rest_pages: HashSet::default(),
+                rest_pages: SortedPageSet::default(),
                 rest_ticks: card_rest_ticks_env(),
             }),
             open,
@@ -1788,12 +1854,9 @@ impl GuardTable {
         // re-armed at the last submission. (Before the pushes below, so a
         // unit that turns hot now starts its countdown at the full value.)
         if age_now && !hot_pages.is_empty() {
-            let mut list: Vec<PhysPage> = hot_pages.iter().copied().collect();
-            list.sort_unstable();
-            for p in list {
+            hot_pages.retain_sorted(|p| {
                 let Some(g) = pages.get_mut(&p).filter(|g| g.hot != 0) else {
-                    hot_pages.remove(&p);
-                    continue;
+                    return false;
                 };
                 g.roll(now);
                 // Per frame, the re-arm was a frame ago: its faults are in
@@ -1818,20 +1881,18 @@ impl GuardTable {
                             g.hot &= !bit;
                             c.hot_units -= 1;
                         }
+                    } else if g.changed_frame & bit != 0 {
+                        // Wave 50: genuinely active this frame — refresh age
+                        // and avoid unnecessary probe faults.
+                        g.age[u] = rule.recheck;
                     } else {
-                        if g.changed_frame & bit != 0 {
-                            // Wave 50: genuinely active this frame — refresh age
-                            // and avoid unnecessary probe faults.
-                            g.age[u] = rule.recheck;
-                        } else {
-                            // A countdown set under the other rule may be
-                            // longer than this one's: never past it.
-                            g.age[u] = g.age[u].min(rule.recheck).saturating_sub(rule.cool);
-                            if g.age[u] == 0 {
-                                g.armed |= bit;
-                                g.probe |= bit;
-                                rearm |= bit;
-                            }
+                        // A countdown set under the other rule may be
+                        // longer than this one's: never past it.
+                        g.age[u] = g.age[u].min(rule.recheck).saturating_sub(rule.cool);
+                        if g.age[u] == 0 {
+                            g.armed |= bit;
+                            g.probe |= bit;
+                            rearm |= bit;
                         }
                     }
                 }
@@ -1839,7 +1900,8 @@ impl GuardTable {
                 if rearm != 0 {
                     raw.push((p, rearm));
                 }
-            }
+                g.hot != 0
+            });
         }
 
         // Pushed runs: re-arm the open units (whole units, whatever part of
@@ -1960,13 +2022,69 @@ impl GuardTable {
                 push_run(g, r);
             }
         }
-        // W40-3: the kept runs, as pushed (their open hot units stay open;
-        // only a final-pending page's watched units change, as for a push).
-        for r in kept {
-            let Some(g) = pages.get_mut(&r.page) else {
-                continue;
-            };
-            push_run(g, r);
+        // W40-3 + Wave H10b: the kept runs, grouped by page so each distinct
+        // page is looked up once (instead of twice per run across `push_run`
+        // and the `unkept` scan), and unchanged open hot runs skip `push_run`.
+        let mut unkept: Vec<PhysRange> = Vec::new();
+        let mut any_fin_pending = false;
+        {
+            let mut i = 0;
+            while i < kept.len() {
+                let page = kept[i].page;
+                let mut j = i + 1;
+                while j < kept.len() && kept[j].page == page {
+                    j += 1;
+                }
+                if let Some(g) = pages.get_mut(&page) {
+                    if g.fin.pending == 0 && g.protect == Protect::WriteGuard {
+                        for r in &kept[i..j] {
+                            let mask = unit_mask(r.offset, r.len);
+                            if g.armed & mask == 0 && g.hot & mask == mask {
+                                continue;
+                            }
+                            push_run(g, r);
+                            if g.protect != Protect::WriteGuard
+                                || g.armed & mask != 0
+                                || g.hot & mask != mask
+                            {
+                                unkept.push(*r);
+                            }
+                        }
+                    } else {
+                        if g.fin.pending != 0 {
+                            any_fin_pending = true;
+                        }
+                        for r in &kept[i..j] {
+                            push_run(g, r);
+                        }
+                        for r in &kept[i..j] {
+                            let mask = unit_mask(r.offset, r.len);
+                            if g.protect != Protect::WriteGuard
+                                || g.armed & mask != 0
+                                || g.hot & mask != mask
+                            {
+                                unkept.push(*r);
+                            }
+                        }
+                    }
+                } else {
+                    unkept.extend_from_slice(&kept[i..j]);
+                }
+                i = j;
+            }
+        }
+        // Safety net for unsorted test inputs where a later chunk for the same
+        // page cleared `hot` / set `armed` via `fin.pending`.
+        if any_fin_pending && !kept.windows(2).all(|w| w[0].page <= w[1].page) {
+            unkept.clear();
+            for r in kept {
+                let mask = unit_mask(r.offset, r.len);
+                if pages.get(&r.page).is_none_or(|g| {
+                    g.protect != Protect::WriteGuard || g.armed & mask != 0 || g.hot & mask != mask
+                }) {
+                    unkept.push(*r);
+                }
+            }
         }
 
         // Resting units (card rest) go into the next submission, as the hot
@@ -1974,12 +2092,9 @@ impl GuardTable {
         // unit is listed at every call (not only the ones pushed now: a
         // submission that skips the hot runs must not lose them).
         if !rest_pages.is_empty() {
-            let mut list: Vec<PhysPage> = rest_pages.iter().copied().collect();
-            list.sort_unstable();
-            for p in list {
+            rest_pages.retain_sorted(|p| {
                 let Some(g) = pages.get_mut(&p) else {
-                    rest_pages.remove(&p);
-                    continue;
+                    return false;
                 };
                 if g.protect != Protect::WriteGuard || !g.card {
                     // Not the card's to push any more (claimed, fetched,
@@ -1990,8 +2105,7 @@ impl GuardTable {
                 // resting.
                 g.rest &= !g.armed & !g.hot & !g.fin.fin & !g.part;
                 if g.rest == 0 {
-                    rest_pages.remove(&p);
-                    continue;
+                    return false;
                 }
                 for_each_unit_run(g.rest, |first, n| {
                     hot_runs.push(PhysRange {
@@ -2000,7 +2114,8 @@ impl GuardTable {
                         len: n * UNIT,
                     });
                 });
-            }
+                true
+            });
         }
         if rested_n != 0 {
             CARD_REST[1].fetch_add(rested_n, std::sync::atomic::Ordering::Relaxed);
@@ -2011,12 +2126,9 @@ impl GuardTable {
 
         // The hot units that are open now go into the next submission.
         if !hot_pages.is_empty() {
-            let mut list: Vec<PhysPage> = hot_pages.iter().copied().collect();
-            list.sort_unstable();
-            for p in list {
+            hot_pages.retain_sorted(|p| {
                 let Some(g) = pages.get(&p).filter(|g| g.hot != 0) else {
-                    hot_pages.remove(&p);
-                    continue;
+                    return false;
                 };
                 for_each_unit_run(g.hot & !g.armed, |first, n| {
                     hot_runs.push(PhysRange {
@@ -2025,20 +2137,9 @@ impl GuardTable {
                         len: n * UNIT,
                     });
                 });
-            }
+                true
+            });
         }
-
-        // W40-3: the kept runs that must be pushed after all.
-        let unkept: Vec<PhysRange> = kept
-            .iter()
-            .filter(|r| {
-                let mask = unit_mask(r.offset, r.len);
-                pages.get(&r.page).is_none_or(|g| {
-                    g.protect != Protect::WriteGuard || g.armed & mask != 0 || g.hot & mask != mask
-                })
-            })
-            .copied()
-            .collect();
 
         // Every arm above is the OS truth for a watched unit too.
         for &(p, m) in &raw {
@@ -2264,34 +2365,60 @@ impl GuardTable {
     /// (`None`, changed, or with a unit not of that kind) is pushed and
     /// judged at the release, as before: its hashes are not recorded here.
     pub fn prejudge_hot(&self, runs: &[Option<PrehashedRun>]) -> Vec<Prejudged> {
+        let mut out = Vec::with_capacity(runs.len());
+        self.prejudge_hot_into(runs, &mut out);
+        out
+    }
+
+    /// Wave H10b: zero-alloc [`prejudge_hot`](Self::prejudge_hot) into caller's
+    /// scratch vector, caching the last looked-up `(PhysPage, &PageGuard)`
+    /// across adjacent runs on the same page and checking `g.hashed & mask == mask`
+    /// once per run instead of per unit.
+    pub fn prejudge_hot_into(&self, runs: &[Option<PrehashedRun>], out: &mut Vec<Prejudged>) {
+        out.clear();
+        out.reserve(runs.len());
         let mut inner = self.lock();
         let Inner { pages, c, .. } = &mut *inner;
-        runs.iter()
-            .map(|r| {
-                let Some(r) = r else {
-                    return Prejudged::Other;
-                };
-                if r.run.len == 0 || r.partial != 0 || r.first >= r.end {
-                    return Prejudged::Other;
+        let mut last: Option<(PhysPage, Option<&PageGuard>)> = None;
+        let mut drops = 0u64;
+        for r in runs {
+            let Some(r) = r else {
+                out.push(Prejudged::Other);
+                continue;
+            };
+            if r.run.len == 0 || r.partial != 0 || r.first >= r.end {
+                out.push(Prejudged::Other);
+                continue;
+            }
+            let g = match last {
+                Some((p, g)) if p == r.run.page => g,
+                _ => {
+                    let g = pages.get(&r.run.page);
+                    last = Some((r.run.page, g));
+                    g
                 }
-                let Some(g) = pages.get(&r.run.page) else {
-                    return Prejudged::Other;
-                };
-                let mask = unit_mask(r.run.offset, r.run.len);
-                let other = g.armed | g.probe | g.rest | g.fin.fin | g.fin.pending;
-                if g.protect != Protect::WriteGuard || g.hot & mask != mask || other & mask != 0 {
-                    return Prejudged::Other;
-                }
-                let same = (r.first as usize..r.end as usize)
-                    .all(|u| g.hashed & (1 << u) != 0 && g.hashes[u] == r.hashes[u]);
-                if same {
-                    c.same_value_drops += (r.end - r.first) as u64;
-                    Prejudged::Kept
-                } else {
-                    Prejudged::Changed
-                }
-            })
-            .collect()
+            };
+            let Some(g) = g else {
+                out.push(Prejudged::Other);
+                continue;
+            };
+            let mask = unit_mask(r.run.offset, r.run.len);
+            let other = g.armed | g.probe | g.rest | g.fin.fin | g.fin.pending;
+            if g.protect != Protect::WriteGuard || g.hot & mask != mask || other & mask != 0 {
+                out.push(Prejudged::Other);
+                continue;
+            }
+            let first = r.first as usize;
+            let end = r.end as usize;
+            let same = g.hashed & mask == mask && g.hashes[first..end] == r.hashes[first..end];
+            if same {
+                drops += (r.end - r.first) as u64;
+                out.push(Prejudged::Kept);
+            } else {
+                out.push(Prejudged::Changed);
+            }
+        }
+        c.same_value_drops += drops;
     }
 
     /// W40-3 tests: a page's hot, probing and armed units, and its recorded

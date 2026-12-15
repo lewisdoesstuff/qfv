@@ -1688,6 +1688,33 @@ impl PageTable {
         }
     }
 
+    /// Wave H10a: scans `pages`'s aliases under one hold of the page-table lock,
+    /// recording only `(page_index, va)` pairs where `want(va)` is true and
+    /// returning the count of aliases skipped. Avoids `inner.backed` lookups
+    /// and writes zero output for pages with no matching alias.
+    pub fn filter_aliases(
+        &self,
+        pages: &[PhysPage],
+        mut want: impl FnMut(u64) -> bool,
+        hits: &mut Vec<(usize, u64)>,
+    ) -> u64 {
+        hits.clear();
+        let mut skipped = 0u64;
+        let inner = self.lock();
+        for (k, p) in pages.iter().enumerate() {
+            if let Some(v) = inner.aliases.get(p) {
+                for &va in v.as_slice() {
+                    if want(va) {
+                        hits.push((k, va));
+                    } else {
+                        skipped += 1;
+                    }
+                }
+            }
+        }
+        skipped
+    }
+
     /// Backed physical pages with no virtual page bound to their backing (as
     /// of the queued binds), ascending. Nothing can push to, fill or copy
     /// back from such a page: the sparse pool has no address for it (WP-M13).

@@ -181,8 +181,9 @@ pub fn take_hot_prejudge_report() -> String {
     )
 }
 
-/// Wave H8b: reusable thread-local scratch buffers for [`Engine::prejudge_hot`]
-/// so the 1,500+ releases per 10 s do zero `mi_malloc_aligned`/`mi_free` calls.
+/// Wave H8b + H10a: reusable thread-local scratch buffers for
+/// [`Engine::prejudge_hot`] and [`Engine::kept_effects_lean`] so the 1,500+
+/// releases per 10 s do zero `mi_malloc_aligned`/`mi_free` calls.
 #[derive(Default)]
 struct PrejudgeScratch {
     pages: Vec<PhysPage>,
@@ -190,6 +191,13 @@ struct PrejudgeScratch {
     base: Vec<usize>,
     ends: Vec<u64>,
     pre: Vec<Option<PrehashedRun>>,
+    verdicts: Vec<Prejudged>,
+    fx_runs: Vec<PhysRange>,
+    fx_groups: Vec<(usize, usize)>,
+    fx_pages: Vec<PhysPage>,
+    fx_hits: Vec<(usize, u64)>,
+    fx_spans: Vec<Range>,
+    fx_tex: Vec<Range>,
 }
 
 thread_local! {
@@ -328,7 +336,7 @@ impl Engine {
         let n = hot.len();
         let par = par.filter(|_| n >= PAR_MIN && hot_prejudge_par_on());
         let mut ran_par = false;
-        let verdicts = PREJUDGE_SCRATCH.with(|cell| {
+        let (push, kept, changed, other) = PREJUDGE_SCRATCH.with(|cell| {
             let mut sc = cell.borrow_mut();
             let PrejudgeScratch {
                 pages,
@@ -336,6 +344,8 @@ impl Engine {
                 base,
                 ends,
                 pre,
+                verdicts,
+                ..
             } = &mut *sc;
             fill_page_index(&hot, pages, idx);
             pre.clear();
@@ -399,23 +409,25 @@ impl Engine {
             });
             let hash_ns = t.elapsed().as_nanos() as u64;
             C[HASH_NS].fetch_add(hash_ns, Relaxed);
-            self.guards.prejudge_hot(pre)
-        });
-        let (mut push, mut kept) = (Vec::with_capacity(hot.len()), Vec::new());
-        let (mut changed, mut other) = (0u64, 0u64);
-        for (r, v) in hot.into_iter().zip(verdicts) {
-            match v {
-                Prejudged::Kept => kept.push(r),
-                Prejudged::Changed => {
-                    changed += 1;
-                    push.push(r);
-                }
-                Prejudged::Other => {
-                    other += 1;
-                    push.push(r);
+            self.guards.prejudge_hot_into(pre, verdicts);
+            // ~97% of hot runs stay kept; pre-size `kept` rather than `push`.
+            let (mut push, mut kept) = (Vec::new(), Vec::with_capacity(hot.len()));
+            let (mut changed, mut other) = (0u64, 0u64);
+            for (r, &v) in hot.into_iter().zip(verdicts.iter()) {
+                match v {
+                    Prejudged::Kept => kept.push(r),
+                    Prejudged::Changed => {
+                        changed += 1;
+                        push.push(r);
+                    }
+                    Prejudged::Other => {
+                        other += 1;
+                        push.push(r);
+                    }
                 }
             }
-        }
+            (push, kept, changed, other)
+        });
         let t_fx = std::time::Instant::now();
         let textures = if hot_prejudge_lean_on() {
             self.kept_effects_lean(&kept)
@@ -434,6 +446,7 @@ impl Engine {
 
     /// The kept runs by page: sorted (by page and offset) and the `(lo,
     /// hi)` of each page's group in them.
+    #[cfg(test)]
     fn kept_groups(kept: &[PhysRange]) -> (Vec<PhysRange>, Vec<(usize, usize)>, Vec<PhysPage>) {
         let mut runs = kept.to_vec();
         if !runs
@@ -482,6 +495,84 @@ impl Engine {
     /// its alias' page, one region, so a span left out could only have
     /// found textures in a region that has none: the look-up's answer is
     /// the same (as the drain's, `w28b` module doc).
+    /// Wave H10a: production fast path for [`kept_effects_lean`](Self::kept_effects_lean).
+    /// Reuses thread-local scratch buffers, borrows `kept` in place when already
+    /// sorted, and scans aliases via [`crate::page::PageTable::filter_aliases`]
+    /// so `inner.backed` is never probed and the 99.99%+ of aliases without a
+    /// watched texture allocate or copy nothing.
+    fn kept_effects_lean_prod(&self, kept: &[PhysRange]) -> Vec<(TextureId, Range)> {
+        PREJUDGE_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let PrejudgeScratch {
+                fx_runs,
+                fx_groups,
+                fx_pages,
+                fx_hits,
+                fx_spans,
+                fx_tex,
+                ..
+            } = &mut *sc;
+            let runs: &[PhysRange] = if kept
+                .windows(2)
+                .all(|w| (w[0].page, w[0].offset) <= (w[1].page, w[1].offset))
+            {
+                kept
+            } else {
+                fx_runs.clear();
+                fx_runs.extend_from_slice(kept);
+                fx_runs.sort_unstable_by_key(|r| (r.page, r.offset));
+                fx_runs.as_slice()
+            };
+            fx_groups.clear();
+            fx_pages.clear();
+            let mut i = 0;
+            while i < runs.len() {
+                let page = runs[i].page;
+                let mut j = i + 1;
+                while j < runs.len() && runs[j].page == page {
+                    j += 1;
+                }
+                fx_groups.push((i, j));
+                fx_pages.push(page);
+                i = j;
+            }
+            let skipped =
+                self.pages
+                    .filter_aliases(fx_pages, |va| self.textures.any_at(va), fx_hits);
+            C[TEX_SKIPPED].fetch_add(skipped, Relaxed);
+            if fx_hits.is_empty() {
+                return Vec::new();
+            }
+            fx_tex.clear();
+            let mut h = 0;
+            while h < fx_hits.len() {
+                let k = fx_hits[h].0;
+                let (lo, hi) = fx_groups[k];
+                fx_spans.clear();
+                fx_spans.extend(runs[lo..hi].iter().map(|r| Range {
+                    start: u64::from(r.offset),
+                    end: u64::from(r.offset) + u64::from(r.len),
+                }));
+                if fx_spans.len() > 1 {
+                    union_ranges(fx_spans);
+                }
+                while h < fx_hits.len() && fx_hits[h].0 == k {
+                    let va = fx_hits[h].1;
+                    fx_tex.extend(fx_spans.iter().map(|s| Range {
+                        start: va + s.start,
+                        end: va + s.end,
+                    }));
+                    h += 1;
+                }
+            }
+            if fx_tex.is_empty() {
+                return Vec::new();
+            }
+            union_ranges(fx_tex);
+            Self::united_textures(self.textures.over_many_sorted(fx_tex))
+        })
+    }
+
     fn kept_effects_lean(&self, kept: &[PhysRange]) -> Vec<(TextureId, Range)> {
         if kept.is_empty() {
             return Vec::new();
@@ -493,22 +584,25 @@ impl Engine {
         if !want_tex && !cfg!(test) {
             return Vec::new();
         }
-        let (runs, groups, group_pages) = Self::kept_groups(kept);
-        let need: Vec<bool> = vec![true; groups.len()];
-        let (mut backed, mut aliases, mut ends) = (Vec::new(), Vec::new(), Vec::new());
-        self.pages.backed_and_aliases_flat(
-            &group_pages,
-            &need,
-            &mut backed,
-            &mut aliases,
-            &mut ends,
-        );
-        let _ = &backed;
-        let mut tex: Vec<Range> = Vec::new();
-        let mut spans: Vec<Range> = Vec::new();
-        let mut skipped = 0u64;
+        #[cfg(not(test))]
+        {
+            return self.kept_effects_lean_prod(kept);
+        }
         #[cfg(test)]
         {
+            let (runs, groups, group_pages) = Self::kept_groups(kept);
+            let need: Vec<bool> = vec![true; groups.len()];
+            let (mut backed, mut aliases, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+            self.pages.backed_and_aliases_flat(
+                &group_pages,
+                &need,
+                &mut backed,
+                &mut aliases,
+                &mut ends,
+            );
+            let mut tex: Vec<Range> = Vec::new();
+            let mut spans: Vec<Range> = Vec::new();
+            let mut skipped = 0u64;
             let mut written: Vec<(crate::ArenaId, u64)> = Vec::new();
             self.with_ranges(|t| {
                 let mut home: Option<(Range, crate::ArenaId)> = None;
@@ -542,47 +636,47 @@ impl Engine {
                     t.note_written(arena, n);
                 }
             });
-        }
-        if want_tex {
-            let mut start = 0usize;
-            for (k, &(lo, hi)) in groups.iter().enumerate() {
-                let group = &runs[lo..hi];
-                let end = ends[k] as usize;
-                let list = &aliases[start..end];
-                start = end;
-                if list.is_empty() {
-                    continue;
-                }
-                if !list.iter().any(|&va| self.textures.any_at(va)) {
-                    skipped += list.len() as u64;
-                    continue;
-                }
-                spans.clear();
-                spans.extend(group.iter().map(|r| Range {
-                    start: u64::from(r.offset),
-                    end: u64::from(r.offset) + u64::from(r.len),
-                }));
-                if spans.len() > 1 {
-                    union_ranges(&mut spans);
-                }
-                for &va in list {
-                    if !self.textures.any_at(va) {
-                        skipped += 1;
+            if want_tex {
+                let mut start = 0usize;
+                for (k, &(lo, hi)) in groups.iter().enumerate() {
+                    let group = &runs[lo..hi];
+                    let end = ends[k] as usize;
+                    let list = &aliases[start..end];
+                    start = end;
+                    if list.is_empty() {
                         continue;
                     }
-                    tex.extend(spans.iter().map(|s| Range {
-                        start: va + s.start,
-                        end: va + s.end,
+                    if !list.iter().any(|&va| self.textures.any_at(va)) {
+                        skipped += list.len() as u64;
+                        continue;
+                    }
+                    spans.clear();
+                    spans.extend(group.iter().map(|r| Range {
+                        start: u64::from(r.offset),
+                        end: u64::from(r.offset) + u64::from(r.len),
                     }));
+                    if spans.len() > 1 {
+                        union_ranges(&mut spans);
+                    }
+                    for &va in list {
+                        if !self.textures.any_at(va) {
+                            skipped += 1;
+                            continue;
+                        }
+                        tex.extend(spans.iter().map(|s| Range {
+                            start: va + s.start,
+                            end: va + s.end,
+                        }));
+                    }
                 }
             }
+            C[TEX_SKIPPED].fetch_add(skipped, Relaxed);
+            if tex.is_empty() {
+                return Vec::new();
+            }
+            union_ranges(&mut tex);
+            Self::united_textures(self.textures.over_many_sorted(&tex))
         }
-        C[TEX_SKIPPED].fetch_add(skipped, Relaxed);
-        if tex.is_empty() {
-            return Vec::new();
-        }
-        union_ranges(&mut tex);
-        Self::united_textures(self.textures.over_many_sorted(&tex))
     }
 
     /// What the drain does with a run's bytes besides pushing them, for the
@@ -1158,6 +1252,11 @@ mod tests {
             }
             let (old, lean) = (ea.kept_effects(&kept), eb.kept_effects_lean(&kept));
             assert_eq!(old, lean, "round {round}: the dirty textures");
+            assert_eq!(
+                old,
+                eb.kept_effects_lean_prod(&kept),
+                "round {round}: prod lean dirty textures"
+            );
             if old.is_empty() {
                 none += 1;
             } else {

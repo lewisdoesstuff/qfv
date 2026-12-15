@@ -185,6 +185,32 @@ pub(crate) fn cbv_slot<O: SlotOps>(
     address: u64,
     size: u32,
 ) -> (u8, bool) {
+    cbv_slot_inner(o, index, before_raw, address, size, None)
+}
+
+/// Wave H10c: [`cbv_slot`] with an already-computed `resolve(address, size)`
+/// result so the unified CBV path never resolves the same address twice when
+/// falling back from the inline fast path (e.g. `Class::Section`).
+pub(crate) fn cbv_slot_resolved<O: SlotOps>(
+    o: &mut O,
+    index: u32,
+    before_raw: u8,
+    address: u64,
+    size: u32,
+    resolved: Option<(u64, victory_mem::Class)>,
+) -> (u8, bool) {
+    cbv_slot_inner(o, index, before_raw, address, size, Some(resolved))
+}
+
+#[inline(always)]
+fn cbv_slot_inner<O: SlotOps>(
+    o: &mut O,
+    index: u32,
+    before_raw: u8,
+    address: u64,
+    size: u32,
+    pre_resolved: Option<Option<(u64, victory_mem::Class)>>,
+) -> (u8, bool) {
     let s = before_of(before_raw);
     if s.was_image {
         o.defer_begin();
@@ -196,7 +222,7 @@ pub(crate) fn cbv_slot<O: SlotOps>(
     let len = u64::from(size);
     let mut pinned = false;
     let wrote = len > 0
-        && match o.resolve(address, len) {
+        && match pre_resolved.unwrap_or_else(|| o.resolve(address, len)) {
             Some((card_addr, class)) => {
                 let desc = BufferDesc::Cbv {
                     address: card_addr,

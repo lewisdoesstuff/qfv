@@ -1552,50 +1552,117 @@ pub(crate) fn sync_page_fast(
             m.hit(P_CARD);
             continue;
         }
-        // Wave 117 + Wave D: ultra-fast inline CBV overwrite path (handles
-        // CBV writes over empty, Uniform, or plain Storage slots with zero
-        // image/accel/stride/title flags).
+        // Wave 117 + Wave D + Wave H10c: unified single-decode, single-resolve
+        // CBV path. Handles inline non-Section CBV overwrites, lock-free null
+        // CBVs on plain slots (~580k/10s), and pre-resolved Section fallbacks
+        // without re-decoding or re-resolving.
         if !samplers
             && !timed
             && is_claimed
             && words[0] == crate::descriptor::VIEW_TAG
             && (words[2] >> 30) == 1
+            && let Some((address, size)) = crate::descriptor::constant_addr_size(words)
         {
             let before_raw = meta.kind.load(Relaxed);
             let before_no_stride = before_raw & !HAS_STRIDE;
-            if (before_no_stride == code(NullKind::Uniform)
+            let plain_before = before_no_stride == code(NullKind::Uniform)
                 || before_no_stride == code(NullKind::Storage)
-                || before_no_stride == 0)
-                && let Some((address, size)) = crate::descriptor::constant_addr_size(words)
-                && size > 0
-                && let Some((card_addr, class)) = if w35_on {
-                    // Wave 35: a home-less address answered per thread.
-                    w35::resolve(
-                        b,
-                        snap.as_deref_mut(),
-                        address,
-                        u64::from(size),
-                        &mut w35c[w35::NEG_HITS],
-                    )
+                || before_no_stride == 0;
+            if plain_before {
+                let resolved = if size > 0 {
+                    if w35_on {
+                        w35::resolve(
+                            b,
+                            snap.as_deref_mut(),
+                            address,
+                            u64::from(size),
+                            &mut w35c[w35::NEG_HITS],
+                        )
+                    } else {
+                        resolve_with(b, snap.as_deref_mut(), address, u64::from(size))
+                    }
                 } else {
-                    resolve_with(b, snap.as_deref_mut(), address, u64::from(size))
+                    None
+                };
+                if let Some((card_addr, class)) = resolved
+                    && class != victory_mem::Class::Section
+                    && b.heap
+                        .write_cbv_ssbo_inline(index as u32, card_addr, u64::from(size))
+                {
+                    if before_raw & HAS_STRIDE != 0 {
+                        b.strides.clear(index as u32);
+                    }
+                    if before_raw != code(NullKind::Uniform) {
+                        meta.kind.store(
+                            code(NullKind::Uniform),
+                            std::sync::atomic::Ordering::Release,
+                        );
+                    }
+                    meta.seen.store(fp, Relaxed);
+                    chg_n += 1;
+                    m.hit(P_INLINE_CBV);
+                    continue;
                 }
-                && class != victory_mem::Class::Section
-                && b.heap
-                    .write_cbv_ssbo_inline(index as u32, card_addr, u64::from(size))
-            {
-                if before_raw & HAS_STRIDE != 0 {
-                    b.strides.clear(index as u32);
-                }
-                if before_raw != code(NullKind::Uniform) {
-                    meta.kind.store(
-                        code(NullKind::Uniform),
-                        std::sync::atomic::Ordering::Release,
+                if w35_on && (index as u32) < b.heap.slots {
+                    chg_n += 1;
+                    if resolved.is_none() {
+                        // Plain slot with no image/title/accel/texel state: write
+                        // the uniform null directly without touching title or
+                        // image locks, and without resolving a second time.
+                        if b.heap
+                            .write_null_fast(index as u32, NullKind::Uniform, false, false)
+                            .is_ok()
+                        {
+                            count(NULLS, 1);
+                        }
+                        if before_raw & HAS_STRIDE != 0 {
+                            b.strides.clear(index as u32);
+                        }
+                        if before_raw != code(NullKind::Uniform) {
+                            meta.kind.store(
+                                code(NullKind::Uniform),
+                                std::sync::atomic::Ordering::Release,
+                            );
+                        }
+                        w35c[w35::CBV_FAST] += 1;
+                        w35c[w35::CBV_NULL] += 1;
+                        meta.seen.store(fp, Relaxed);
+                        m.hit(P_SLOW_CBV);
+                        continue;
+                    }
+                    let mut ops = w35::BackendOps::new(b, snap.as_deref_mut());
+                    let (after, wrote) = w35::cbv_slot_resolved(
+                        &mut ops,
+                        index as u32,
+                        before_raw,
+                        address,
+                        size,
+                        resolved,
                     );
+                    meta.kind.store(after, std::sync::atomic::Ordering::Release);
+                    w35c[w35::NEG_HITS] += ops.neg_hits;
+                    w35c[w35::CBV_FAST] += 1;
+                    if !wrote {
+                        w35c[w35::CBV_NULL] += 1;
+                    }
+                    meta.seen.store(fp, Relaxed);
+                    m.hit(P_SLOW_CBV);
+                    continue;
+                }
+            } else if w35_on && (index as u32) < b.heap.slots {
+                chg_n += 1;
+                let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
+                let mut ops = w35::BackendOps::new(b, snap.as_deref_mut());
+                let (after, wrote) =
+                    w35::cbv_slot(&mut ops, index as u32, before_raw, address, size);
+                meta.kind.store(after, std::sync::atomic::Ordering::Release);
+                w35c[w35::NEG_HITS] += ops.neg_hits;
+                w35c[w35::CBV_FAST] += 1;
+                if !wrote {
+                    w35c[w35::CBV_NULL] += 1;
                 }
                 meta.seen.store(fp, Relaxed);
-                chg_n += 1;
-                m.hit(P_INLINE_CBV);
+                m.hit(P_SLOW_CBV);
                 continue;
             }
         }
@@ -1605,10 +1672,9 @@ pub(crate) fn sync_page_fast(
             m.hit(P_UNCLAIMED);
             continue;
         }
-        // Wave 35: a constant view the inline path did not take is written
-        // here as the full path writes it (`w35::cbv_slot`), without XLAT-2's
-        // hashed table (its ring addresses come back in other words).
+        // Wave 35: timed/sampler-exempt fallback when `cbv_slot` was skipped above.
         if w35_on
+            && (samplers || timed)
             && (index as u32) < b.heap.slots
             && let Some((address, size)) = crate::descriptor::constant_addr_size(words)
         {
