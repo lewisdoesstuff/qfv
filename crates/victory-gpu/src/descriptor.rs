@@ -3161,20 +3161,29 @@ fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16
     ))
 }
 
-/// Wave H6d: fast path for `create_placed_srv` / `create_placed_uav` that
-/// avoids constructing and moving a 128-byte `View::Placed` when inline
-/// placed-shape records are active (the common case on all render workers).
+/// Wave H14e: single cached gate combining the four immutable env switches
+/// checked on every `create_placed_srv` / `create_placed_uav` call.
+#[inline(always)]
+fn placed_inline_fast() -> bool {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| {
+        inline()
+            && !victory_shader::emit::record_buffers_on()
+            && !victory_shader::emit::record_index_on()
+            && !bindless::on()
+    })
+}
+
+/// Wave H6d + Wave H14e: fast path for `create_placed_srv` / `create_placed_uav`
+/// taking references to avoid redundant 120-byte struct copies and checking
+/// one combined `OnceLock` gate.
 #[inline]
-fn record_placed(handle: u64, unordered: bool, resource: [u32; 14], desc: [u32; 16]) {
+fn record_placed(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) {
     if handle == 0 {
         return;
     }
-    if inline()
-        && !victory_shader::emit::record_buffers_on()
-        && !victory_shader::emit::record_index_on()
-        && !bindless::on()
-    {
-        let (shape, address) = shape_of(unordered, &resource, &desc);
+    if placed_inline_fast() {
+        let (shape, address) = shape_of(unordered, resource, desc);
         if address >> PLACED_ADDRESS_BITS == 0 {
             let table = shape_table();
             let memo = !table && crate::front_cache::on();
@@ -3210,7 +3219,7 @@ fn record_placed(handle: u64, unordered: bool, resource: [u32; 14], desc: [u32; 
             }
         }
     }
-    record(handle, View::Placed(unordered, resource, desc));
+    record(handle, View::Placed(unordered, *resource, *desc));
 }
 
 /// Device methods 0x230 and 0x238: shader resource and unordered access
@@ -3226,7 +3235,7 @@ pub(crate) extern "system" fn create_placed_srv(
         placed_resource_words(resource),
         placed_view_words(desc, false),
     ) {
-        record_placed(handle, false, resource, desc);
+        record_placed(handle, false, &resource, &desc);
     }
 }
 
@@ -3240,7 +3249,7 @@ pub(crate) extern "system" fn create_placed_uav(
         placed_resource_words(resource),
         placed_view_words(desc, true),
     ) {
-        record_placed(handle, true, resource, desc);
+        record_placed(handle, true, &resource, &desc);
     }
 }
 

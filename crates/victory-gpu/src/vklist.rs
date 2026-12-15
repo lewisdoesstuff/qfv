@@ -1310,6 +1310,10 @@ pub(crate) struct Side {
     /// Wave 12B: this recording's graphics and compute pipelines
     /// ([`PipeCache`]; with `opt`).
     gfx_pipes: PipeCache<GfxKey>,
+    /// Wave H14d: 1-entry fast path for consecutive draws using the same
+    /// `(pipeline, targets_gen, ia_rects)` without constructing/hashing `GfxKey`.
+    targets_gen: u64,
+    last_gfx_fast: Option<(usize, u64, bool, Pipeline)>,
     cmp_pipes: PipeCache<usize>,
     /// Wave 12B: per stage of pipeline `.0` (its `VkPso::stages` order), the
     /// index of its shader among `shaders_of` (`u8::MAX`: none), found when
@@ -1558,6 +1562,8 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         time_tick: 0,
         opt: false,
         gfx_pipes: PipeCache::new(),
+        targets_gen: 0,
+        last_gfx_fast: None,
         cmp_pipes: PipeCache::new(),
         stage_shaders: None,
         bake_pipe: None,
@@ -1715,6 +1721,7 @@ impl Side {
         self.opt = record_opt_on();
         self.w28a = w28a_rec_opt();
         self.gfx_pipes.clear();
+        self.last_gfx_fast = None;
         self.cmp_pipes.clear();
         self.stage_shaders = None;
         self.bake_pipe = None;
@@ -1949,6 +1956,7 @@ impl Side {
         self.index = IndexView::default();
         self.vertex = [VertexView::default(); 32];
         self.targets.clear();
+        self.targets_gen = self.targets_gen.wrapping_add(1);
         self.values = values::State::default();
         self.last_gfx_pipe = None;
         self.last_gfx_bind = None;
@@ -2648,6 +2656,7 @@ impl Side {
             rec.set_targets(&t.colors, t.depth);
         }
         self.targets = t;
+        self.targets_gen = self.targets_gen.wrapping_add(1);
     }
 
     /// `DrawInstanced`, `DrawIndexedInstanced`, `DispatchMesh`: the
@@ -2703,6 +2712,8 @@ impl Side {
             opt,
             w28a,
             gfx_pipes,
+            targets_gen,
+            last_gfx_fast,
             stage_shaders,
             bake_pipe,
             ..
@@ -2779,94 +2790,104 @@ impl Side {
             skip(Skip::WrongKind, "mesh and vertex pipelines mixed up");
             return;
         }
-        let mut fmt_key = [0u32; 8];
-        let fmt_n = targets.formats.len().min(8);
-        fmt_key[..fmt_n].copy_from_slice(&targets.formats[..fmt_n]);
-        // Wave 12B: the pipelines this recording resolved (not only the last).
-        let gkey: GfxKey = (
-            *pipeline,
-            fmt_key,
-            fmt_n as u8,
-            targets.depth_format,
-            targets.samples,
-            ia_rects,
-        );
-        let hit = if opt {
-            if targets.formats.len() <= 8 {
-                gfx_pipes.get(gfx_slot(&gkey), &gkey)
-            } else {
-                None
-            }
-        } else if let Some((cp, cf, cn, cd, cs, cr, ref cached)) = *last_gfx_pipe
-            && cp == *pipeline
-            && cn == fmt_n as u8
-            && cf == fmt_key
-            && cd == targets.depth_format
-            && cs == targets.samples
-            && cr == ia_rects
+        let pipe = if let Some((lp, lg, lr, ref cached)) = *last_gfx_fast
+            && lp == *pipeline
+            && lg == *targets_gen
+            && lr == ia_rects
         {
-            Some(cached.clone())
+            *cached
         } else {
-            None
-        };
-        let pipe = if let Some(p) = hit {
-            p
-        } else {
-            let ticket = match crate::vkpipe::graphics(
-                vk,
-                &targets.formats,
+            let mut fmt_key = [0u32; 8];
+            let fmt_n = targets.formats.len().min(8);
+            fmt_key[..fmt_n].copy_from_slice(&targets.formats[..fmt_n]);
+            // Wave 12B: the pipelines this recording resolved (not only the last).
+            let gkey: GfxKey = (
+                *pipeline,
+                fmt_key,
+                fmt_n as u8,
                 targets.depth_format,
                 targets.samples,
                 ia_rects,
-            ) {
-                Ok(t) => t,
-                Err(why) => {
-                    if rect {
-                        rect_lost(&why);
-                    }
-                    skip(Skip::Refused, &why);
-                    return;
-                }
-            };
-            let p = match wait_ticket_kind(b, ticket, true) {
-                Ok(p) => p,
-                Err(Wait::Failed(why)) => {
-                    if rect {
-                        rect_lost(&why);
-                    }
-                    skip(Skip::Refused, &why);
-                    return;
-                }
-                Err(Wait::Busy) => {
-                    skip(Skip::NotReady, "its pipeline is still being made");
-                    return;
-                }
-                Err(Wait::TimedOut(why)) => {
-                    if timeout_fails() {
-                        tracing::error!(%why, "vk: a recording fails");
-                        *failed = Some(why);
-                        skip(Skip::Failed, "a pipeline did not come");
-                    } else {
-                        timed_out(&why);
-                    }
-                    return;
-                }
-            };
-            if targets.formats.len() <= 8 {
-                if opt {
-                    gfx_pipes.put(gfx_slot(&gkey), gkey, p);
+            );
+            let hit = if opt {
+                if targets.formats.len() <= 8 {
+                    gfx_pipes.get(gfx_slot(&gkey), &gkey)
                 } else {
-                    *last_gfx_pipe = Some((
-                        *pipeline,
-                        fmt_key,
-                        fmt_n as u8,
-                        targets.depth_format,
-                        targets.samples,
-                        ia_rects,
-                        p.clone(),
-                    ));
+                    None
                 }
-            }
+            } else if let Some((cp, cf, cn, cd, cs, cr, ref cached)) = *last_gfx_pipe
+                && cp == *pipeline
+                && cn == fmt_n as u8
+                && cf == fmt_key
+                && cd == targets.depth_format
+                && cs == targets.samples
+                && cr == ia_rects
+            {
+                Some(cached.clone())
+            } else {
+                None
+            };
+            let p = if let Some(p) = hit {
+                p
+            } else {
+                let ticket = match crate::vkpipe::graphics(
+                    vk,
+                    &targets.formats,
+                    targets.depth_format,
+                    targets.samples,
+                    ia_rects,
+                ) {
+                    Ok(t) => t,
+                    Err(why) => {
+                        if rect {
+                            rect_lost(&why);
+                        }
+                        skip(Skip::Refused, &why);
+                        return;
+                    }
+                };
+                let p = match wait_ticket_kind(b, ticket, true) {
+                    Ok(p) => p,
+                    Err(Wait::Failed(why)) => {
+                        if rect {
+                            rect_lost(&why);
+                        }
+                        skip(Skip::Refused, &why);
+                        return;
+                    }
+                    Err(Wait::Busy) => {
+                        skip(Skip::NotReady, "its pipeline is still being made");
+                        return;
+                    }
+                    Err(Wait::TimedOut(why)) => {
+                        if timeout_fails() {
+                            tracing::error!(%why, "vk: a recording fails");
+                            *failed = Some(why);
+                            skip(Skip::Failed, "a pipeline did not come");
+                        } else {
+                            timed_out(&why);
+                        }
+                        return;
+                    }
+                };
+                if targets.formats.len() <= 8 {
+                    if opt {
+                        gfx_pipes.put(gfx_slot(&gkey), gkey, p);
+                    } else {
+                        *last_gfx_pipe = Some((
+                            *pipeline,
+                            fmt_key,
+                            fmt_n as u8,
+                            targets.depth_format,
+                            targets.samples,
+                            ia_rects,
+                            p.clone(),
+                        ));
+                    }
+                }
+                p
+            };
+            *last_gfx_fast = Some((*pipeline, *targets_gen, ia_rects, p));
             p
         };
         let primitive = if mesh {

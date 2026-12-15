@@ -108,10 +108,11 @@ impl PushMemo {
             && self.bytes[..bytes.len()] == *bytes
     }
 
-    /// Wave H2d: when the memo holds a block of the same `layout` and length
-    /// (4-byte aligned), returns `Some((lo, hi))` covering all 4-byte-aligned
-    /// differing words (`lo == hi` means identical: skip the push). Returns
-    /// `None` when a full push is required.
+    /// Wave H2d + Wave H14d: when the memo holds a block of the same `layout`
+    /// and length (4-byte aligned), returns `Some((lo, hi))` covering all
+    /// 4-byte-aligned differing words (`lo == hi` means identical: skip the
+    /// push), scanning 8 bytes (`u64`) at a time before narrowing to 4-byte
+    /// boundaries. Returns `None` when a full push is required.
     #[inline]
     pub fn diff(&self, layout: vk::PipelineLayout, bytes: &[u8]) -> Option<(usize, usize)> {
         if self.layout != Some(layout)
@@ -120,28 +121,51 @@ impl PushMemo {
         {
             return None;
         }
-        let prev = &self.bytes[..bytes.len()];
-        let words = bytes.len() / 4;
+        let n = bytes.len();
+        let prev = &self.bytes[..n];
         let mut first = 0usize;
-        while first < words {
-            let o = first * 4;
-            if prev[o..o + 4] != bytes[o..o + 4] {
+        while first + 8 <= n {
+            // SAFETY: `first + 8 <= n == prev.len() == bytes.len()`.
+            let a = unsafe { prev.as_ptr().add(first).cast::<u64>().read_unaligned() };
+            let b = unsafe { bytes.as_ptr().add(first).cast::<u64>().read_unaligned() };
+            if a != b {
+                if (a as u32) == (b as u32) {
+                    first += 4;
+                }
                 break;
             }
-            first += 1;
+            first += 8;
         }
-        if first == words {
+        if first + 4 <= n && first + 8 > n {
+            // SAFETY: `first + 4 <= n`.
+            let a = unsafe { prev.as_ptr().add(first).cast::<u32>().read_unaligned() };
+            let b = unsafe { bytes.as_ptr().add(first).cast::<u32>().read_unaligned() };
+            if a == b {
+                first += 4;
+            }
+        }
+        if first >= n {
             return Some((0, 0));
         }
-        let mut last = words - 1;
-        while last > first {
-            let o = last * 4;
-            if prev[o..o + 4] != bytes[o..o + 4] {
+        let mut hi = n;
+        while hi >= first + 8 {
+            let off = hi - 8;
+            // SAFETY: `off + 8 <= n`.
+            let a = unsafe { prev.as_ptr().add(off).cast::<u64>().read_unaligned() };
+            let b = unsafe { bytes.as_ptr().add(off).cast::<u64>().read_unaligned() };
+            if a != b {
+                if (a >> 32) == (b >> 32) {
+                    hi -= 4;
+                }
                 break;
             }
-            last -= 1;
+            hi -= 8;
         }
-        Some((first * 4, (last + 1) * 4))
+        if hi == first + 4 {
+            // Already know `first..first+4` differs.
+            return Some((first, hi));
+        }
+        Some((first, hi))
     }
 
     /// Updates the memo slice `[offset..offset + bytes.len()]` after a partial

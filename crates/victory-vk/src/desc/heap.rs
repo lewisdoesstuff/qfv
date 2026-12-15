@@ -824,12 +824,9 @@ impl Drop for WcBatch<'_> {
             return;
         }
         let _ = WC_BATCH.try_with(|cell| {
-            // SAFETY: thread-local; `settle_wc` never re-enters `WC_BATCH`.
+            // SAFETY: thread-local; `settle_wc_with` never re-enters `WC_BATCH`.
             let b = unsafe { &mut *cell.get() };
-            self.heap.settle_wc(b);
-            if let Some(t) = self.strides {
-                t.settle_wc(b);
-            }
+            self.heap.settle_wc_with(b, self.strides);
             b.heap = 0;
             if self.strides.is_some() {
                 b.strides_ptr = 0;
@@ -1968,7 +1965,17 @@ impl Heap {
     /// slots are stored under their shard locks (`ImageShadow::settle`; no
     /// recheck), after binding 0's and 1's.
     fn settle_wc(&self, b: &mut WcBatchState) {
-        if b.slots.is_empty() && b.texel.is_empty() && b.image.is_empty() {
+        self.settle_wc_with(b, None);
+    }
+
+    /// Wave H14a: settles binding 0/1/2 heap stores and (when provided)
+    /// `strides` stores together under a single `wc_sfence()` + `SeqCst`
+    /// fence pair and a single `wc_count` update, cutting serializing fences
+    /// in half on `WcBatch::drop`.
+    fn settle_wc_with(&self, b: &mut WcBatchState, strides_tbl: Option<&StridesTable>) {
+        let has_heap = !b.slots.is_empty() || !b.texel.is_empty() || !b.image.is_empty();
+        let has_strides = strides_tbl.is_some() && !b.strides.is_empty();
+        if !has_heap && !has_strides {
             return;
         }
         // This thread's earlier write-combined stores (an image store, a
@@ -1979,6 +1986,8 @@ impl Heap {
             texel,
             stored,
             image,
+            strides,
+            strides_stored,
             ..
         } = b;
         const TEXEL: u32 = 1 << 31;
@@ -2000,6 +2009,13 @@ impl Heap {
                 stored.push((s | TEXEL, lo, hi));
             }
         }
+        if let Some(t) = strides_tbl
+            && !strides.is_empty()
+        {
+            t.write_wc_entries(strides, strides_stored);
+        } else {
+            strides_stored.clear();
+        }
         // vk-xlat2-1200cyc: binding 2's, under the shard locks (whose
         // unlocks drain them, and binding 0's and 1's before them).
         if let Some((base, stride)) = self.image {
@@ -2014,73 +2030,85 @@ impl Heap {
         // nothing (a store made by a pass could land after another writer's).
         // Wave H10d: read-only branchless fast scan on the 99.9999% case
         // where zero slots changed during the batch (~48M/10s, 0 retries).
-        let first = stored.len();
+        let first_heap = stored.len();
+        let first_strides = strides_stored.len();
         let mut again = 0usize;
-        if first != 0 {
+        if first_heap != 0 || first_strides != 0 {
             std::sync::atomic::fence(Ordering::SeqCst);
-            let mut any_changed = false;
-            for &(s, lo, hi) in &stored[..n0] {
-                let i = s as usize * 2;
-                if self.shadow[i].load(Ordering::Relaxed) != lo
-                    || self.shadow[i + 1].load(Ordering::Relaxed) != hi
-                {
-                    any_changed = true;
-                    break;
-                }
-            }
-            if !any_changed && n0 < first {
-                for &(tagged, lo, hi) in &stored[n0..] {
-                    let i = (tagged & !TEXEL) as usize * 2;
-                    if self.texel_shadow[i].load(Ordering::Relaxed) != lo
-                        || self.texel_shadow[i + 1].load(Ordering::Relaxed) != hi
+            if first_heap != 0 {
+                let mut any_changed = false;
+                for &(s, lo, hi) in &stored[..n0] {
+                    let i = s as usize * 2;
+                    if self.shadow[i].load(Ordering::Relaxed) != lo
+                        || self.shadow[i + 1].load(Ordering::Relaxed) != hi
                     {
                         any_changed = true;
                         break;
                     }
                 }
+                if !any_changed && n0 < first_heap {
+                    for &(tagged, lo, hi) in &stored[n0..] {
+                        let i = (tagged & !TEXEL) as usize * 2;
+                        if self.texel_shadow[i].load(Ordering::Relaxed) != lo
+                            || self.texel_shadow[i + 1].load(Ordering::Relaxed) != hi
+                        {
+                            any_changed = true;
+                            break;
+                        }
+                    }
+                }
+                if any_changed {
+                    for pass in 0..64 {
+                        if pass > 0 {
+                            std::sync::atomic::fence(Ordering::SeqCst);
+                        }
+                        stored.retain_mut(|(tagged, lo, hi)| {
+                            let s = *tagged & !TEXEL;
+                            let i = s as usize * 2;
+                            let sh = if *tagged & TEXEL == 0 {
+                                &self.shadow
+                            } else {
+                                &self.texel_shadow
+                            };
+                            let now = (
+                                sh[i].load(Ordering::Relaxed),
+                                sh[i + 1].load(Ordering::Relaxed),
+                            );
+                            if now == (*lo, *hi) {
+                                return false;
+                            }
+                            if *tagged & TEXEL == 0 {
+                                self.store_heap(s, now.0, now.1);
+                            } else if let Some((base, stride)) = self.texel {
+                                self.store_texel_heap(base, stride, s, now.0, now.1);
+                            }
+                            (*lo, *hi) = now;
+                            true
+                        });
+                        if stored.is_empty() {
+                            break;
+                        }
+                        again += stored.len();
+                    }
+                    if !stored.is_empty() {
+                        wc_sfence();
+                    }
+                }
             }
-            if any_changed {
-                for pass in 0..64 {
-                    if pass > 0 {
-                        std::sync::atomic::fence(Ordering::SeqCst);
-                    }
-                    stored.retain_mut(|(tagged, lo, hi)| {
-                        let s = *tagged & !TEXEL;
-                        let i = s as usize * 2;
-                        let sh = if *tagged & TEXEL == 0 {
-                            &self.shadow
-                        } else {
-                            &self.texel_shadow
-                        };
-                        let now = (
-                            sh[i].load(Ordering::Relaxed),
-                            sh[i + 1].load(Ordering::Relaxed),
-                        );
-                        if now == (*lo, *hi) {
-                            return false;
-                        }
-                        if *tagged & TEXEL == 0 {
-                            self.store_heap(s, now.0, now.1);
-                        } else if let Some((base, stride)) = self.texel {
-                            self.store_texel_heap(base, stride, s, now.0, now.1);
-                        }
-                        (*lo, *hi) = now;
-                        true
-                    });
-                    if stored.is_empty() {
-                        break;
-                    }
-                    again += stored.len();
-                }
-                if !stored.is_empty() {
-                    wc_sfence();
-                }
+            if let Some(t) = strides_tbl
+                && first_strides != 0
+            {
+                again += t.recheck_wc_entries(strides_stored);
             }
         }
-        wc_count(first, again);
+        wc_count(first_heap + first_strides, again);
         slots.clear();
         texel.clear();
         stored.clear();
+        if strides_tbl.is_some() {
+            strides.clear();
+            strides_stored.clear();
+        }
     }
 
     /// vk-desc-fast-wave8: until the guard drops, this thread's stores of
@@ -3849,9 +3877,10 @@ impl StridesTable {
         if new_address {
             sa.store(title_address, Ordering::Relaxed);
         }
-        // vk-desc-fast-wave8: inside this thread's batch the mapping's words
-        // are stored when it drops (the shadows' values then).
-        if self.wc_defer(slot) {
+        // vk-desc-fast-wave8 + Wave H14a: inside this thread's batch the
+        // mapping's words are stored when it drops, tagged with which half
+        // actually changed so `settle_wc` skips unchanged stride/address words.
+        if self.wc_defer(slot, new_stride, new_address) {
             return;
         }
         if new_stride {
@@ -3863,11 +3892,19 @@ impl StridesTable {
         }
     }
 
-    /// vk-desc-fast-wave8 / Wave H8d: whether this thread batches this table's
-    /// stores ([`Heap::wc_batch_with`]) in a single TLS access without `RefCell`.
+    const STRIDE_DIRTY: u32 = 1 << 30;
+    const ADDR_DIRTY: u32 = 1 << 31;
+    const SLOT_MASK: u32 = (1 << 30) - 1;
+
+    /// vk-desc-fast-wave8 / Wave H8d / Wave H14a: whether this thread batches
+    /// this table's stores ([`Heap::wc_batch_with`]) in a single TLS access.
     #[inline]
-    fn wc_defer(&self, slot: u32) -> bool {
+    fn wc_defer(&self, slot: u32, new_stride: bool, new_address: bool) -> bool {
+        debug_assert!(slot <= Self::SLOT_MASK);
         let me = self as *const StridesTable as usize;
+        let tagged = slot
+            | if new_stride { Self::STRIDE_DIRTY } else { 0 }
+            | if new_address { Self::ADDR_DIRTY } else { 0 };
         WC_BATCH
             .try_with(|cell| {
                 // SAFETY: thread-local; `settle_wc` never re-enters `WC_BATCH`.
@@ -3875,13 +3912,93 @@ impl StridesTable {
                 if b.strides_ptr != me {
                     return false;
                 }
-                b.strides.push(slot);
+                b.strides.push(tagged);
                 if b.strides.len() >= WC_BATCH_MAX {
                     self.settle_wc(b);
                 }
                 true
             })
             .unwrap_or(false)
+    }
+
+    /// Writes only the changed half(ves) of each tagged slot in `strides` to
+    /// the write-combined mapping and records them into `strides_stored`.
+    #[inline]
+    fn write_wc_entries(&self, strides: &[u32], strides_stored: &mut Vec<(u32, u32, u64)>) {
+        strides_stored.clear();
+        for &tagged in strides.iter() {
+            let s = tagged & Self::SLOT_MASK;
+            let st = if tagged & Self::STRIDE_DIRTY != 0 {
+                let v = self.stride_shadow(s).load(Ordering::Relaxed);
+                self.stride_word(s).store(v, Ordering::Relaxed);
+                v
+            } else {
+                0
+            };
+            let ad = if tagged & Self::ADDR_DIRTY != 0 {
+                let v = self.address_shadow(s).load(Ordering::Relaxed);
+                self.address_word(s).store(v, Ordering::Relaxed);
+                v
+            } else {
+                0
+            };
+            strides_stored.push((tagged, st, ad));
+        }
+    }
+
+    /// Rechecks `strides_stored` after a `SeqCst` fence; returns the number of
+    /// entries re-stored due to concurrent writers.
+    fn recheck_wc_entries(&self, strides_stored: &mut Vec<(u32, u32, u64)>) -> usize {
+        let mut any_changed = false;
+        for &(tagged, st, ad) in strides_stored.iter() {
+            let s = tagged & Self::SLOT_MASK;
+            if (tagged & Self::STRIDE_DIRTY != 0
+                && self.stride_shadow(s).load(Ordering::Relaxed) != st)
+                || (tagged & Self::ADDR_DIRTY != 0
+                    && self.address_shadow(s).load(Ordering::Relaxed) != ad)
+            {
+                any_changed = true;
+                break;
+            }
+        }
+        if !any_changed {
+            return 0;
+        }
+        let mut again = 0usize;
+        for pass in 0..64 {
+            if pass > 0 {
+                std::sync::atomic::fence(Ordering::SeqCst);
+            }
+            strides_stored.retain_mut(|(tagged, st, ad)| {
+                let s = *tagged & Self::SLOT_MASK;
+                let mut changed = false;
+                if *tagged & Self::STRIDE_DIRTY != 0 {
+                    let nst = self.stride_shadow(s).load(Ordering::Relaxed);
+                    if nst != *st {
+                        self.stride_word(s).store(nst, Ordering::Relaxed);
+                        *st = nst;
+                        changed = true;
+                    }
+                }
+                if *tagged & Self::ADDR_DIRTY != 0 {
+                    let nad = self.address_shadow(s).load(Ordering::Relaxed);
+                    if nad != *ad {
+                        self.address_word(s).store(nad, Ordering::Relaxed);
+                        *ad = nad;
+                        changed = true;
+                    }
+                }
+                changed
+            });
+            if strides_stored.is_empty() {
+                break;
+            }
+            again += strides_stored.len();
+        }
+        if !strides_stored.is_empty() {
+            wc_sfence();
+        }
+        again
     }
 
     /// The mapping's stores of this thread's listed slots: each slot's
@@ -3897,54 +4014,12 @@ impl StridesTable {
             strides_stored,
             ..
         } = b;
-        strides_stored.clear();
-        for &s in strides.iter() {
-            let st = self.stride_shadow(s).load(Ordering::Relaxed);
-            let ad = self.address_shadow(s).load(Ordering::Relaxed);
-            self.stride_word(s).store(st, Ordering::Relaxed);
-            self.address_word(s).store(ad, Ordering::Relaxed);
-            strides_stored.push((s, st, ad));
-        }
-        // The recheck until a pass stores nothing (as `Heap::settle_wc`).
-        // Wave H10d: read-only fast scan on the 99.9999% unchanged case.
+        self.write_wc_entries(strides, strides_stored);
         let first = strides_stored.len();
         let mut again = 0usize;
         if first != 0 {
             std::sync::atomic::fence(Ordering::SeqCst);
-            let mut any_changed = false;
-            for &(s, st, ad) in strides_stored.iter() {
-                if self.stride_shadow(s).load(Ordering::Relaxed) != st
-                    || self.address_shadow(s).load(Ordering::Relaxed) != ad
-                {
-                    any_changed = true;
-                    break;
-                }
-            }
-            if any_changed {
-                for pass in 0..64 {
-                    if pass > 0 {
-                        std::sync::atomic::fence(Ordering::SeqCst);
-                    }
-                    strides_stored.retain_mut(|(s, st, ad)| {
-                        let nst = self.stride_shadow(*s).load(Ordering::Relaxed);
-                        let nad = self.address_shadow(*s).load(Ordering::Relaxed);
-                        if (nst, nad) == (*st, *ad) {
-                            return false;
-                        }
-                        self.stride_word(*s).store(nst, Ordering::Relaxed);
-                        self.address_word(*s).store(nad, Ordering::Relaxed);
-                        (*st, *ad) = (nst, nad);
-                        true
-                    });
-                    if strides_stored.is_empty() {
-                        break;
-                    }
-                    again += strides_stored.len();
-                }
-                if !strides_stored.is_empty() {
-                    wc_sfence();
-                }
-            }
+            again = self.recheck_wc_entries(strides_stored);
         }
         wc_count(first, again);
         strides.clear();
@@ -4015,7 +4090,7 @@ impl StridesTable {
             if new_a {
                 da.store(av, Ordering::Relaxed);
             }
-            if self.wc_defer(d) {
+            if self.wc_defer(d, new_s, new_a) {
                 return;
             }
             if new_s {

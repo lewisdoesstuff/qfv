@@ -4573,22 +4573,56 @@ impl Recorder {
         if !self.st.args_dirty[b] && self.st.push_owner == Some(b) {
             return;
         }
-        let mut block = [0u8; PUSH_BLOCK];
         let size = (p.push_bytes as usize).min(PUSH_BLOCK);
+        // Wave H14d: stack buffer aligned to 8 bytes with direct slice copies
+        // on little-endian x86_64, skipping empty stage parts.
+        let mut block = [0u8; PUSH_BLOCK];
         for (part, sp) in self.st.args[b].iter().zip(&p.push) {
             let views = usize::from(sp.root_views).min(MAX_VIEWS);
             let words = usize::from(sp.user_words).min(MAX_WORDS);
+            if views == 0 && words == 0 && sp.rooms == 0 {
+                continue;
+            }
             let base = usize::from(sp.base);
             if base + views * 8 + words * 4 > size {
                 debug_assert!(false, "a stage part passes the push block");
                 continue;
             }
-            for (i, v) in part.views[..views].iter().enumerate() {
-                block[base + i * 8..][..8].copy_from_slice(&v.to_le_bytes());
+            #[cfg(target_endian = "little")]
+            {
+                if views != 0 {
+                    // SAFETY: `base + views * 8 <= size <= PUSH_BLOCK` and
+                    // `part.views` has at least `views` `u64` elements.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            part.views.as_ptr().cast::<u8>(),
+                            block.as_mut_ptr().add(base),
+                            views * 8,
+                        );
+                    }
+                }
+                if words != 0 {
+                    let user = base + views * 8;
+                    // SAFETY: `user + words * 4 <= size <= PUSH_BLOCK` and
+                    // `part.words` has at least `words` `u32` elements.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            part.words.as_ptr().cast::<u8>(),
+                            block.as_mut_ptr().add(user),
+                            words * 4,
+                        );
+                    }
+                }
             }
-            let user = base + views * 8;
-            for (i, w) in part.words[..words].iter().enumerate() {
-                block[user + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
+            #[cfg(not(target_endian = "little"))]
+            {
+                for (i, v) in part.views[..views].iter().enumerate() {
+                    block[base + i * 8..][..8].copy_from_slice(&v.to_le_bytes());
+                }
+                let user = base + views * 8;
+                for (i, w) in part.words[..words].iter().enumerate() {
+                    block[user + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
+                }
             }
             if sp.rooms != 0 {
                 let sink = self.heaps.root_views.sink;

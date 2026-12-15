@@ -23,8 +23,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -139,6 +139,9 @@ enum Task {
 
 struct WorkerHandle {
     send: std::sync::mpsc::SyncSender<Task>,
+    /// Wave H14c: recycled input buffers so `XDspSubmitCommand` performs zero
+    /// heap allocations on the title's audio thread once warm.
+    recycle: Arc<Mutex<Vec<Vec<f32>>>>,
     join: std::thread::JoinHandle<()>,
 }
 
@@ -156,7 +159,7 @@ impl Drop for Stream {
     fn drop(&mut self) {
         // Close the channel first so the worker drains queued jobs and exits
         // before `self.status` is freed.
-        if let Some(WorkerHandle { send, join }) = self.worker.take() {
+        if let Some(WorkerHandle { send, join, .. }) = self.worker.take() {
             drop(send);
             if let Err(e) = join.join() {
                 tracing::warn!("audio DSP convolution worker panicked: {e:?}");
@@ -165,7 +168,11 @@ impl Drop for Stream {
     }
 }
 
-fn convolve_worker(recv: std::sync::mpsc::Receiver<Task>) {
+fn convolve_worker(recv: std::sync::mpsc::Receiver<Task>, recycle: Arc<Mutex<Vec<Vec<f32>>>>) {
+    // Wave H14c: DSP convolution runs on background workers with 21.3 ms
+    // block slack; keep them below normal like `victory apu` / XMA so they
+    // never preempt title render or Vulkan submit threads.
+    super::apu::audio_thread_below_normal();
     let mut convolver: Option<convolve::Convolver> = None;
     while let Ok(task) = recv.recv() {
         match task {
@@ -187,7 +194,7 @@ fn convolve_worker(recv: std::sync::mpsc::Receiver<Task>) {
                     "audio DSP convolution built"
                 );
             }
-            Task::Block(job) => {
+            Task::Block(mut job) => {
                 let start = std::time::Instant::now();
                 if !job.output.is_null() {
                     // SAFETY: `job.output` holds `job.samples` floats and is
@@ -207,6 +214,13 @@ fn convolve_worker(recv: std::sync::mpsc::Receiver<Task>) {
                 let status = unsafe { &*job.status };
                 status.result.store(S_OK, Ordering::Relaxed);
                 status.completed.store(job.ticket, Ordering::Release);
+                let buf = std::mem::take(&mut job.input);
+                if buf.capacity() >= convolve::B && buf.capacity() <= convolve::N {
+                    let mut pool = recycle.lock().unwrap_or_else(|e| e.into_inner());
+                    if pool.len() < QUEUE + 2 {
+                        pool.push(buf);
+                    }
+                }
             }
         }
     }
@@ -326,12 +340,18 @@ pub extern "system" fn XDspActivate(
         // SAFETY: title provides `ir_floats` f32s per `StreamDesc`.
         let copy: Box<[f32]> = unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) }.into();
         let (send, recv) = std::sync::mpsc::sync_channel::<Task>(QUEUE);
+        let recycle = Arc::new(Mutex::new(Vec::with_capacity(QUEUE + 2)));
+        let worker_recycle = Arc::clone(&recycle);
         match std::thread::Builder::new()
             .name("victory-dsp-convolve".into())
-            .spawn(move || convolve_worker(recv))
+            .spawn(move || convolve_worker(recv, worker_recycle))
         {
             Ok(join) => {
-                let handle = WorkerHandle { send, join };
+                let handle = WorkerHandle {
+                    send,
+                    recycle,
+                    join,
+                };
                 if handle.send.send(Task::Build(copy)).is_err() {
                     tracing::warn!("audio DSP convolution worker exited immediately");
                 }
@@ -416,12 +436,20 @@ pub extern "system" fn XDspSubmitCommand(
     stream.status.submitted.store(next, Ordering::Release);
 
     if let Some(worker) = &stream.worker {
-        let input = if command.input.is_null() {
-            vec![0.0f32; samples]
+        let mut input = worker
+            .recycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(samples));
+        if command.input.is_null() {
+            input.clear();
+            input.resize(samples, 0.0f32);
         } else {
+            input.clear();
             // SAFETY: title's input buffer holds `samples` floats for this block.
-            unsafe { std::slice::from_raw_parts(command.input, samples) }.to_vec()
-        };
+            input.extend_from_slice(unsafe { std::slice::from_raw_parts(command.input, samples) });
+        }
         let scale = dsp_gain();
         let job = Job {
             ticket: next,

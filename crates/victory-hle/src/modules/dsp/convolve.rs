@@ -18,27 +18,41 @@
 
 pub(super) const N: usize = 2048;
 pub(super) const B: usize = 1024;
+/// Half-size complex FFT length (`N / 2`) for real-to-complex / complex-to-real
+/// transforms (Wave H14c): packs 2048 real samples as 1024 complex samples so
+/// forward and inverse transforms do half the butterfly stages and stay L1-resident.
+const M: usize = N / 2;
 const TRAILER: u32 = 0xFFFF_ACE1;
 
-/// Precomputed radix-2 2048-point complex FFT tables with contiguous
-/// per-stage twiddles (forward and inverse) for AVX2/FMA 8-wide butterflies.
+/// Precomputed radix-2 complex FFT tables (`M = 1024` for real-to-complex
+/// 2048-point convolution, plus `N = 2048` full-length twiddles for unpack/repack
+/// and tests) with contiguous per-stage twiddles for AVX2/FMA 8-wide butterflies.
 struct Fft {
     cos: Vec<f32>,
     sin: Vec<f32>,
-    /// Per-stage contiguous twiddles laid out for `half = 1, 2, 4, ..., N/2`
-    /// at offset `half - 1` (total `N - 1` entries).
+    /// Per-stage contiguous twiddles for `M = 1024` (`half = 1, 2, ..., M/2`).
+    stage_cos_m: Vec<f32>,
+    stage_sin_fwd_m: Vec<f32>,
+    stage_sin_inv_m: Vec<f32>,
+    rev_m: Vec<u16>,
+    /// Per-stage contiguous twiddles for `N = 2048` (`half = 1, 2, ..., N/2`),
+    /// retained for test verification and `layout()`.
+    #[cfg(test)]
     stage_cos: Vec<f32>,
+    #[cfg(test)]
     stage_sin_fwd: Vec<f32>,
+    #[cfg(test)]
     stage_sin_inv: Vec<f32>,
+    #[cfg(test)]
     rev: Vec<u16>,
 }
 
 fn fft() -> &'static Fft {
     static FFT: std::sync::OnceLock<Fft> = std::sync::OnceLock::new();
     FFT.get_or_init(|| {
-        let bits = N.trailing_zeros();
-        let rev = (0..N)
-            .map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16)
+        let bits_m = M.trailing_zeros();
+        let rev_m = (0..M)
+            .map(|i| (i.reverse_bits() >> (usize::BITS - bits_m)) as u16)
             .collect();
         let (cos, sin): (Vec<f32>, Vec<f32>) = (0..N / 2)
             .map(|k| {
@@ -46,33 +60,187 @@ fn fft() -> &'static Fft {
                 (a.cos() as f32, a.sin() as f32)
             })
             .unzip();
-        let mut stage_cos = Vec::with_capacity(N - 1);
-        let mut stage_sin_fwd = Vec::with_capacity(N - 1);
-        let mut stage_sin_inv = Vec::with_capacity(N - 1);
+        let mut stage_cos_m = Vec::with_capacity(M - 1);
+        let mut stage_sin_fwd_m = Vec::with_capacity(M - 1);
+        let mut stage_sin_inv_m = Vec::with_capacity(M - 1);
         let mut len = 2;
-        while len <= N {
+        while len <= M {
             let half = len / 2;
-            let step = N / len;
+            let step = N / len; // M / len * 2 = N / len into N-point cos/sin
             for k in 0..half {
-                stage_cos.push(cos[k * step]);
-                stage_sin_fwd.push(sin[k * step]);
-                stage_sin_inv.push(-sin[k * step]);
+                stage_cos_m.push(cos[k * step]);
+                stage_sin_fwd_m.push(sin[k * step]);
+                stage_sin_inv_m.push(-sin[k * step]);
             }
             len *= 2;
         }
+        #[cfg(test)]
+        let (rev, stage_cos, stage_sin_fwd, stage_sin_inv) = {
+            let bits = N.trailing_zeros();
+            let rev = (0..N)
+                .map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16)
+                .collect();
+            let mut stage_cos = Vec::with_capacity(N - 1);
+            let mut stage_sin_fwd = Vec::with_capacity(N - 1);
+            let mut stage_sin_inv = Vec::with_capacity(N - 1);
+            let mut len = 2;
+            while len <= N {
+                let half = len / 2;
+                let step = N / len;
+                for k in 0..half {
+                    stage_cos.push(cos[k * step]);
+                    stage_sin_fwd.push(sin[k * step]);
+                    stage_sin_inv.push(-sin[k * step]);
+                }
+                len *= 2;
+            }
+            (rev, stage_cos, stage_sin_fwd, stage_sin_inv)
+        };
         Fft {
             cos,
             sin,
+            stage_cos_m,
+            stage_sin_fwd_m,
+            stage_sin_inv_m,
+            rev_m,
+            #[cfg(test)]
             stage_cos,
+            #[cfg(test)]
             stage_sin_fwd,
+            #[cfg(test)]
             stage_sin_inv,
+            #[cfg(test)]
             rev,
         }
     })
 }
 
 impl Fft {
-    /// In-place unscaled complex radix-2 FFT (`inverse` flips the twiddle sign).
+    /// Wave H14c: real-to-complex forward 2048-point FFT of a 1024-sample real
+    /// input (zero-padded to 2048) via a single 1024-point complex FFT.
+    /// Produces bins `0..1024` matching the full 2048-point complex FFT.
+    fn run_real_fwd(&self, input: &[f32], out_re: &mut [f32; B], out_im: &mut [f32; B]) {
+        let mut z_re = [0f32; M];
+        let mut z_im = [0f32; M];
+        for k in 0..(B / 2) {
+            let a = input[2 * k];
+            let b = input[2 * k + 1];
+            z_re[k] = if a.is_finite() { a } else { 0.0 };
+            z_im[k] = if b.is_finite() { b } else { 0.0 };
+        }
+        self.run_m(&mut z_re, &mut z_im, false);
+        out_re[0] = z_re[0] + z_im[0];
+        out_im[0] = 0.0;
+        let half = M / 2;
+        out_re[half] = z_re[half];
+        out_im[half] = -z_im[half];
+        for k in 1..half {
+            let m = M - k;
+            let (z1r, z1i) = (z_re[k], z_im[k]);
+            let (z2r, z2i) = (z_re[m], z_im[m]);
+            let er = 0.5 * (z1r + z2r);
+            let ei = 0.5 * (z1i - z2i);
+            let or = 0.5 * (z1i + z2i);
+            let oi = 0.5 * (z2r - z1r);
+            let (wr, wi) = (self.cos[k], self.sin[k]);
+            let tr = or * wr - oi * wi;
+            let ti = or * wi + oi * wr;
+            out_re[k] = er + tr;
+            out_im[k] = ei + ti;
+            out_re[m] = er - tr;
+            out_im[m] = ti - ei;
+        }
+    }
+
+    /// Wave H14c: complex-to-real inverse 2048-point FFT from bins `0..1024`
+    /// (with conjugate symmetry and Nyquist = 0), writing the unscaled upper
+    /// half (`1024..2048`) directly into `out` via a single 1024-point IFFT.
+    fn run_real_inv_upper(&self, yr: &[f32; B], yi: &[f32; B], out: &mut [f32; B]) {
+        let mut z_re = [0f32; M];
+        let mut z_im = [0f32; M];
+        z_re[0] = yr[0];
+        z_im[0] = yr[0];
+        let half = M / 2;
+        z_re[half] = 2.0 * yr[half];
+        z_im[half] = -2.0 * yi[half];
+        for k in 1..half {
+            let m = M - k;
+            let (y1r, y1i) = (yr[k], yi[k]);
+            let (y2r, y2i) = (yr[m], yi[m]);
+            let er = y1r + y2r;
+            let ei = y1i - y2i;
+            let tr = y1r - y2r;
+            let ti = y1i + y2i;
+            // conj(W_N^k) = cos[k] - i * sin[k]
+            let (wr, wi) = (self.cos[k], -self.sin[k]);
+            let or = tr * wr - ti * wi;
+            let oi = tr * wi + ti * wr;
+            z_re[k] = er - oi;
+            z_im[k] = ei + or;
+            z_re[m] = er + oi;
+            z_im[m] = or - ei;
+        }
+        self.run_m(&mut z_re, &mut z_im, true);
+        for j in 0..(B / 2) {
+            out[2 * j] = z_re[half + j];
+            out[2 * j + 1] = z_im[half + j];
+        }
+    }
+
+    /// In-place unscaled complex radix-2 `M = 1024`-point FFT.
+    fn run_m(&self, re: &mut [f32; M], im: &mut [f32; M], inverse: bool) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if avx2_fma() {
+            // SAFETY: checked `avx2_fma()` above.
+            unsafe {
+                Self::run_avx2_slice(
+                    re,
+                    im,
+                    &self.rev_m,
+                    &self.stage_cos_m,
+                    if inverse {
+                        &self.stage_sin_inv_m
+                    } else {
+                        &self.stage_sin_fwd_m
+                    },
+                    inverse,
+                );
+            }
+            return;
+        }
+        self.run_scalar_m(re, im, inverse);
+    }
+
+    fn run_scalar_m(&self, re: &mut [f32; M], im: &mut [f32; M], inverse: bool) {
+        for i in 0..M {
+            let j = self.rev_m[i] as usize;
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        let sign = if inverse { -1.0 } else { 1.0 };
+        let mut len = 2;
+        while len <= M {
+            let half = len / 2;
+            let step = N / len;
+            for start in (0..M).step_by(len) {
+                for k in 0..half {
+                    let (wr, wi) = (self.cos[k * step], sign * self.sin[k * step]);
+                    let (a, b) = (start + k, start + k + half);
+                    let (br, bi) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
+                    re[b] = re[a] - br;
+                    im[b] = im[a] - bi;
+                    re[a] += br;
+                    im[a] += bi;
+                }
+            }
+            len *= 2;
+        }
+    }
+
+    /// In-place unscaled complex radix-2 2048-point FFT (used by tests).
+    #[cfg(test)]
     fn run(&self, re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if avx2_fma() {
@@ -83,6 +251,7 @@ impl Fft {
         self.run_scalar(re, im, inverse);
     }
 
+    #[cfg(test)]
     fn run_scalar(&self, re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
         for i in 0..N {
             let j = self.rev[i] as usize;
@@ -111,31 +280,58 @@ impl Fft {
         }
     }
 
-    /// Wave H2e: AVX2+FMA 8-wide butterfly FFT for stages `half >= 8` (8 of
-    /// the 11 radix-2 stages) with contiguous precomputed stage twiddles.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
     #[target_feature(enable = "avx2", enable = "fma")]
     unsafe fn run_avx2(&self, re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
+        // SAFETY: `avx2` + `fma` enabled, lengths match `N`.
+        unsafe {
+            Self::run_avx2_slice(
+                re,
+                im,
+                &self.rev,
+                &self.stage_cos,
+                if inverse {
+                    &self.stage_sin_inv
+                } else {
+                    &self.stage_sin_fwd
+                },
+                inverse,
+            );
+        }
+    }
+
+    /// Wave H2e + Wave H14c: AVX2+FMA 8-wide butterfly FFT for any power-of-two
+    /// size `n >= 16` (`1024` or `2048`) with contiguous precomputed twiddles.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn run_avx2_slice(
+        re: &mut [f32],
+        im: &mut [f32],
+        rev: &[u16],
+        stage_cos: &[f32],
+        stage_sin: &[f32],
+        inverse: bool,
+    ) {
         #[cfg(target_arch = "x86")]
         use std::arch::x86::*;
         #[cfg(target_arch = "x86_64")]
         use std::arch::x86_64::*;
 
-        for i in 0..N {
-            let j = self.rev[i] as usize;
+        let n = re.len();
+        debug_assert_eq!(im.len(), n);
+        debug_assert_eq!(rev.len(), n);
+        debug_assert!(n.is_power_of_two() && n >= 16);
+
+        for i in 0..n {
+            let j = rev[i] as usize;
             if i < j {
                 re.swap(i, j);
                 im.swap(i, j);
             }
         }
         let sign = if inverse { -1.0f32 } else { 1.0f32 };
-        let stage_sin = if inverse {
-            &self.stage_sin_inv
-        } else {
-            &self.stage_sin_fwd
-        };
         // Stage 1 (len = 2, half = 1, w = (1, 0)): pure add/sub.
-        for start in (0..N).step_by(2) {
+        for start in (0..n).step_by(2) {
             let (ar, ai) = (re[start], im[start]);
             let (br, bi) = (re[start + 1], im[start + 1]);
             re[start] = ar + br;
@@ -144,7 +340,7 @@ impl Fft {
             im[start + 1] = ai - bi;
         }
         // Stage 2 (len = 4, half = 2, w = (1, 0), (0, -sign)): no multiplies.
-        for start in (0..N).step_by(4) {
+        for start in (0..n).step_by(4) {
             let (ar0, ai0) = (re[start], im[start]);
             let (br0, bi0) = (re[start + 2], im[start + 2]);
             re[start] = ar0 + br0;
@@ -164,9 +360,9 @@ impl Fft {
         }
         // Stage 3 (len = 8, half = 4).
         {
-            let wc = &self.stage_cos[3..7];
+            let wc = &stage_cos[3..7];
             let ws = &stage_sin[3..7];
-            for start in (0..N).step_by(8) {
+            for start in (0..n).step_by(8) {
                 for k in 0..4 {
                     let (wr, wi) = (wc[k], ws[k]);
                     let (a, b) = (start + k, start + k + 4);
@@ -178,21 +374,20 @@ impl Fft {
                 }
             }
         }
-        // Stages 4..11 (len = 16..=2048, half = 8..=1024): 8-wide AVX2+FMA.
+        // Stages 4.. (len = 16..=n, half = 8..=n/2): 8-wide AVX2+FMA.
         // SAFETY: `avx2` + `fma` are enabled by `target_feature`, `half` is a
-        // multiple of 8 (`8..=1024`), `tw_off + half <= N - 1`, and
-        // `start + k + half + 8 <= N`.
+        // multiple of 8, `tw_off + half <= n - 1`, and `start + k + half + 8 <= n`.
         unsafe {
             let mut len = 16;
-            while len <= N {
+            while len <= n {
                 let half = len / 2;
                 let tw_off = half - 1;
-                let wc_ptr = self.stage_cos.as_ptr().add(tw_off);
+                let wc_ptr = stage_cos.as_ptr().add(tw_off);
                 let ws_ptr = stage_sin.as_ptr().add(tw_off);
                 let re_ptr = re.as_mut_ptr();
                 let im_ptr = im.as_mut_ptr();
                 let mut start = 0;
-                while start < N {
+                while start < n {
                     let mut k = 0;
                     while k < half {
                         let wr = _mm256_loadu_ps(wc_ptr.add(k));
@@ -339,12 +534,9 @@ impl Convolver {
                 return;
             }
         } else {
-            let mut re = [0f32; N];
-            let mut im = [0f32; N];
-            for (r, &v) in re.iter_mut().zip(input) {
-                *r = if v.is_finite() { v } else { 0.0 };
-            }
-            fft().run(&mut re, &mut im, false);
+            let mut re = [0f32; B];
+            let mut im = [0f32; B];
+            fft().run_real_fwd(input, &mut re, &mut im);
             for c in 0..CHUNKS {
                 let base = c * CHUNK;
                 let dst = &mut self.x_chunks[c][slot..slot + CHUNK_PAIR];
@@ -365,8 +557,8 @@ impl Convolver {
         // Wave H8a: 32-bin register-blocked chunk-major MAC keeps all 8 YMM
         // accumulators in registers across all active partitions, eliminating
         // per-partition `yr`/`yi` loads/stores and 4 KiB strided ring jumps.
-        let mut yr = [0f32; N];
-        let mut yi = [0f32; N];
+        let mut yr = [0f32; B];
+        let mut yi = [0f32; B];
         let parts = self.parts;
         let head = self.head;
         for c in 0..CHUNKS {
@@ -383,24 +575,21 @@ impl Convolver {
             );
         }
 
-        // Conjugate symmetry for a real time-domain output (Nyquist bin stays 0).
-        for bin in 1..B {
-            yr[N - bin] = yr[bin];
-            yi[N - bin] = -yi[bin];
-        }
+        // Wave H14c: real-to-complex 1024-point inverse FFT directly into
+        // `raw_out` (upper half `1024..2048`), skipping the 2048-point mirror.
         yi[0] = 0.0;
-
-        fft().run(&mut yr, &mut yi, true);
+        let mut raw_out = [0f32; B];
+        fft().run_real_inv_upper(&yr, &yi, &mut raw_out);
 
         let inv_n = 1.0 / (N as f32);
         if g0 == g1 {
             let scale = g0 * inv_n;
-            for (o, &v) in output.iter_mut().zip(&yr[B..]) {
+            for (o, &v) in output.iter_mut().zip(&raw_out) {
                 *o = v * scale;
             }
         } else {
             let step = (g1 - g0) / (B as f32);
-            for (i, (o, &v)) in output.iter_mut().zip(&yr[B..]).enumerate() {
+            for (i, (o, &v)) in output.iter_mut().zip(&raw_out).enumerate() {
                 *o = v * (g0 + i as f32 * step) * inv_n;
             }
         }
@@ -516,9 +705,11 @@ unsafe fn mac_chunk32_avx2(
 
         let mut j = 0usize;
         while j < n_act {
-            // Prefetch 4 partitions ahead (both `x_chunk` and `h_chunk`, 4 cache
-            // lines each = 256 bytes) to overlap L2/L3 latency.
-            let pf = j + 4;
+            // Wave H14c: `h_chunk` is strictly sequential and tracked by the
+            // hardware stream prefetcher; only prefetch `x_chunk` (non-linear
+            // descending ring index) 2 partitions ahead (2 lines = real+imag
+            // heads) to avoid flooding Zen 3's 10 L1 fill buffers.
+            let pf = j + 2;
             if pf < n_act {
                 let pk = *act_p.add(pf);
                 let px_idx = if head >= pk {
@@ -526,16 +717,11 @@ unsafe fn mac_chunk32_avx2(
                 } else {
                     head + parts - pk
                 };
-                let px = x_base.add(px_idx * CHUNK_PAIR).cast::<i8>();
-                let ph = h_base.add(pf * CHUNK_PAIR).cast::<i8>();
-                _mm_prefetch::<_MM_HINT_T0>(px);
-                _mm_prefetch::<_MM_HINT_T0>(px.add(64));
-                _mm_prefetch::<_MM_HINT_T0>(px.add(128));
-                _mm_prefetch::<_MM_HINT_T0>(px.add(192));
-                _mm_prefetch::<_MM_HINT_T0>(ph);
-                _mm_prefetch::<_MM_HINT_T0>(ph.add(64));
-                _mm_prefetch::<_MM_HINT_T0>(ph.add(128));
-                _mm_prefetch::<_MM_HINT_T0>(ph.add(192));
+                if *nz_p.add(px_idx) {
+                    let px = x_base.add(px_idx * CHUNK_PAIR).cast::<i8>();
+                    _mm_prefetch::<_MM_HINT_T0>(px);
+                    _mm_prefetch::<_MM_HINT_T0>(px.add(128));
+                }
             }
             let k = *act_p.add(j);
             let x_idx = if head >= k {

@@ -3040,6 +3040,23 @@ struct Counts {
     upload_bytes: AtomicU64,
 }
 
+/// Wave H14b: 64-way cache-line-aligned read-mostly `FxHashMap` shards for
+/// `Textures::lookup` so 20+ concurrent sync/render threads never false-share
+/// `SRWLOCK` reader-count cache lines across neighboring shards.
+const FAST_SLOT_SHARDS: usize = 64;
+
+#[repr(align(64))]
+#[derive(Default)]
+struct FastSlotShard(RwLock<victory_mem::fxhash::FxHashMap<TexKey, Arc<VkTexture>>>);
+
+struct FastSlots(Box<[FastSlotShard; FAST_SLOT_SHARDS]>);
+
+impl Default for FastSlots {
+    fn default() -> Self {
+        Self(Box::new(std::array::from_fn(|_| FastSlotShard::default())))
+    }
+}
+
 /// The frontend's table of vk textures. The call sites use one
 /// process-global instance through the free functions below; tests build
 /// their own.
@@ -3054,10 +3071,10 @@ pub(crate) struct Textures {
     drainer: dead_drain::Drainer,
     /// See the module doc: map operations only.
     table: Mutex<Table>,
-    /// Wave 13: 16-way sharded read-mostly `FxHashMap` mirror of `Slot::Ready`
-    /// entries so parallel `sync_pages` threads calling `lookup()` never
-    /// serialize on the global `table` mutex or pay SipHash across 57k entries.
-    fast_slots: [RwLock<victory_mem::fxhash::FxHashMap<TexKey, Arc<VkTexture>>>; 16],
+    /// Wave 13 + Wave H14b: 64-way cache-line-padded sharded read-mostly
+    /// `FxHashMap` mirror of `Slot::Ready` entries so parallel `sync_pages`
+    /// threads calling `lookup()` never serialize or false-share `SRWLOCK`s.
+    fast_slots: FastSlots,
     /// The grow set and the swaps in flight (WP-20b; a leaf like `table`).
     resid: Mutex<Resid>,
     /// Release-hook calls so far ([`Textures::on_release_with`] bumps it per
@@ -4372,7 +4389,7 @@ impl Textures {
         use std::hash::{Hash, Hasher};
         let mut h = victory_mem::fxhash::FxHasher::default();
         key.hash(&mut h);
-        &self.fast_slots[(h.finish() as usize) & 15]
+        &self.fast_slots.0[(h.finish() as usize) & (FAST_SLOT_SHARDS - 1)].0
     }
 
     pub(crate) fn lookup(&self, key: &TexKey) -> Option<Arc<VkTexture>> {
@@ -4433,7 +4450,8 @@ impl Textures {
     pub(crate) fn live_snapshot(&self) -> Vec<Arc<VkTexture>> {
         let mut live = Vec::new();
         let mut keys: Vec<TexKey> = Vec::new();
-        for shard in &self.fast_slots {
+        for shard in self.fast_slots.0.iter() {
+            let shard = &shard.0;
             keys.clear();
             keys.extend(
                 shard
