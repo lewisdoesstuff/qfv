@@ -26,6 +26,9 @@ pub mod addr_report;
 pub mod backend;
 /// BCPack's entropy stage on the card (DirectStorage, B2 Phase 2a).
 pub mod bcpack_gpu;
+/// H17b: the CBV access microbench (test builds only).
+#[cfg(test)]
+pub(crate) mod bench_cbv;
 pub mod desc;
 pub mod device;
 pub mod error;

@@ -899,6 +899,14 @@ fn maybe_log_submit_sub() {
                     crate::list::ASYNC_COUNTERS[1].load(Ordering::Relaxed),
                     crate::device::cq::report()
                 ),
+                // H17a: preludes given their own signal, and cross-queue
+                // waits that named one (`prelude_signal`).
+                prelude_sig = %format_args!(
+                    "on={} n={} waits={}",
+                    prelude_signal(),
+                    PRELUDE_SIG_DIAG[0].swap(0, Ordering::Relaxed),
+                    PRELUDE_SIG_DIAG[1].swap(0, Ordering::Relaxed)
+                ),
                 sim_wait_n = sd[0],
                 sim_wait_ms = %format_args!("{:.1}", sd[1] as f64 / 1e6),
                 sim_split_n = sd[2],
@@ -1102,9 +1110,100 @@ struct State {
     /// memory (pushes, zero fills, uploads, creation transitions). Neon
     /// 12-03 bug B: those writes are global (every queue's lists read
     /// them), but only the queue that carried them ordered behind them.
-    prep_at: [u64; 3],
-    /// `[qi][q]`: the `prep_at[q]` queue `qi` has waited on already.
+    /// H17a: where that prelude is done, a [`PrepPoint`] (its own prelude
+    /// signal, or the item's value as before).
+    prep_at: [PrepPoint; 3],
+    /// `[qi][q]`: the `prep_at[q]` queue `qi` has waited on already, on
+    /// `tl[q]` (points with `pre: false`).
     prep_waited: [[u64; 3]; 3],
+    /// H17a: as `prep_waited`, on queue `q`'s prelude timeline (`pre: true`).
+    pre_waited: [[u64; 3]; 3],
+    /// H17a: per queue, the last prelude-timeline value handed out, and the
+    /// last given to Vulkan (the `vkQueueSubmit2` that carries it returned).
+    pre_reserved: [u64; 3],
+    pre_sent: [u64; 3],
+}
+
+/// H17a: where a release prelude is done, for the waits of other queues
+/// (`prep_wait`, bug B) and of a merged pump's followers. `pre: false`:
+/// queue `q`'s timeline at `v` (the prelude's first item, as before H17a);
+/// `pre: true`: queue `q`'s *prelude* timeline at `v` (`Shared::pre_tl`),
+/// signalled by the prelude's own submit info. `v == 0`: none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrepPoint {
+    pub q: usize,
+    pub v: u64,
+    pub pre: bool,
+}
+
+impl PrepPoint {
+    /// The point of a batch's prelude on `qi`: its own prelude signal `pre_v`
+    /// when it has one, else the batch's first item `item0`.
+    fn of(qi: usize, item0: u64, pre_v: Option<u64>) -> PrepPoint {
+        match pre_v {
+            Some(v) => PrepPoint {
+                q: qi,
+                v,
+                pre: true,
+            },
+            None => PrepPoint {
+                q: qi,
+                v: item0,
+                pre: false,
+            },
+        }
+    }
+}
+
+impl State {
+    /// H17a: the next value of queue `qi`'s prelude timeline. Its own
+    /// semaphore, so the queue's title timeline keeps exactly one value per
+    /// item (values reserved at `execute`, consecutive: pacing, `Known::at`,
+    /// `list_last` and the title's epochs count on them).
+    fn next_pre(&mut self, qi: usize) -> u64 {
+        self.pre_reserved[qi] += 1;
+        self.pre_reserved[qi]
+    }
+
+    /// H17a: the submit carrying prelude value `v` on `qi` returned.
+    fn pre_given(&mut self, qi: usize, v: u64) {
+        debug_assert!(v > self.pre_sent[qi], "prelude values only grow");
+        debug_assert!(v <= self.pre_reserved[qi]);
+        self.pre_sent[qi] = v;
+    }
+
+    /// Whether queue `qi`'s next batch still has to wait on `p` (another
+    /// queue's prelude, not waited on yet); marks it waited.
+    fn prep_need(&mut self, qi: usize, p: PrepPoint) -> bool {
+        if p.q == qi || p.v == 0 {
+            return false;
+        }
+        let waited = if p.pre {
+            &mut self.pre_waited[qi][p.q]
+        } else {
+            &mut self.prep_waited[qi][p.q]
+        };
+        if p.v <= *waited {
+            return false;
+        }
+        *waited = p.v;
+        true
+    }
+}
+
+/// [`given`] for a [`PrepPoint`].
+fn given_point(st: &State, p: PrepPoint) {
+    if p.pre {
+        debug_assert!(
+            p.v <= st.pre_sent[p.q],
+            "a wait on queue {} prelude value {}, beyond what Vulkan has there ({})",
+            p.q,
+            p.v,
+            st.pre_sent[p.q]
+        );
+    } else {
+        given(st, p.q, p.v);
+    }
 }
 
 /// `VICTORY_VK_PREP_WAIT=0`: no cross-queue wait on another queue's release
@@ -1113,6 +1212,55 @@ fn prep_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_PREP_WAIT").map_or(true, |v| v != "0"))
 }
+
+/// H17a `VICTORY_VK_PRELUDE_SIGNAL` (on by default; `=0` / `off` off): a
+/// release whose prelude other queues wait on (it wrote memory, `prep_wait`;
+/// or a merged pump's lead whose followers wait on it) puts the prelude in a
+/// submit info of its own, ahead of its first item's, signalling the queue's
+/// prelude timeline (`Shared::pre_tl`); those waits name that signal.
+///
+/// **Why** (Wave H17 audit): the first item's info carried the prelude, the
+/// item's hoisted clamps / fence store / flip and segment 0's title command
+/// buffers under one signal, so the other queue waited for graphics' whole
+/// first segment, not the prelude's pushes and fills (~40% of compute
+/// batches waited `c<g`).
+///
+/// **Order.** The prelude's info takes every timeline wait of the first item
+/// (binds, the lead's prelude, the decoder's batch, other queues' preludes,
+/// the item's own title wait), so the prelude runs exactly where it did. The
+/// item's info follows it in the same `vkQueueSubmit2` with only a flip's
+/// binary wait: a semaphore wait's second scope covers every later command
+/// in submission order (as for the batch's later items, L3), and the
+/// prelude's barriers order its writes before them as before. A signal's
+/// first scope is every earlier command on the queue, so the prelude value
+/// done means: everything before item 0 on this queue, and the prelude.
+fn prelude_signal() -> bool {
+    #[cfg(test)]
+    match tests::FORCE_PRELUDE_SIGNAL.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_PRELUDE_SIGNAL").as_deref(),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
+/// H17a: whether a release splits its prelude off (`prelude_signal`):
+/// switched on, something waits on the prelude (`waited_on`), and the first
+/// item has command buffers of its own after it (else the item's signal is
+/// the prelude's already).
+fn prelude_split(on: bool, waited_on: bool, item0_has_cbs: bool) -> bool {
+    on && waited_on && item0_has_cbs
+}
+
+/// H17a, the 10 s line: `[preludes given their own signal, cross-queue waits
+/// on a prelude signal]`.
+static PRELUDE_SIG_DIAG: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether other queues wait on a release prelude that wrote memory
 /// (`VICTORY_VK_PREP_WAIT`, on by default): B4's card writes of the view
@@ -1236,6 +1384,9 @@ struct Shared {
     dev: DevRef,
     queues: crate::device::queues::Queues,
     tl: [Timeline; 3],
+    /// H17a: per queue, the prelude timeline (`prelude_signal`): a release's
+    /// prelude submit info signals the next value (`State::next_pre`).
+    pre_tl: [Timeline; 3],
     /// Ranked `St` (T2.3 v2; see [`lock`]).
     st: crate::lockrank::Ranked<State>,
     cv: Condvar,
@@ -1792,7 +1943,7 @@ impl Shared {
             (batches, None)
         };
         // The lead's prepared memory half, claimed once the pump is out.
-        let mut lead: Option<(Prepared, Option<(usize, u64)>)> = None;
+        let mut lead: Option<(Prepared, Option<PrepPoint>)> = None;
         let mut flips = Vec::new();
         let mut r = Ok(());
         // Wave 50: track the timeline value of the batch that hashed & pushed
@@ -1892,13 +2043,25 @@ impl Shared {
         }
     }
 
+    /// The semaphore a [`PrepPoint`] is on (H17a).
+    fn point_sem(&self, p: PrepPoint) -> vk::Semaphore {
+        if p.pre {
+            self.pre_tl[p.q].semaphore
+        } else {
+            self.tl[p.q].semaphore
+        }
+    }
+
     /// Hands one planned batch (the head items of queue `b.qi`, in order;
     /// only the first can wait on a timeline) to Vulkan in one
     /// `vkQueueSubmit2`. The first submit info carries the release's prelude
     /// (the memory half for every list with a segment here, the glue's
     /// uploads, the creation prelude); a list starting here gets its hoisted
     /// clamps at the front of its own info, behind everything before it
-    /// (L3); each info signals its item's value.
+    /// (L3); each info signals its item's value. H17a (`prelude_signal`):
+    /// when another queue waits on the prelude, it goes in an info of its
+    /// own ahead of the first item's, with that item's timeline waits,
+    /// signalling the queue's prelude timeline.
     #[allow(clippy::type_complexity)]
     fn release(
         &self,
@@ -1910,7 +2073,7 @@ impl Shared {
     ) -> Result<(
         Vec<(usize, crate::device::present::PresentOp)>,
         bool,
-        Option<(Prepared, Option<(usize, u64)>)>,
+        Option<(Prepared, Option<PrepPoint>)>,
     )> {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -2104,6 +2267,31 @@ impl Shared {
                 _ => {}
             }
         }
+        // H17a: the prelude in its own submit info, signalling this queue's
+        // prelude timeline, when another queue waits on it: other queues'
+        // next batches (it wrote memory, `prep_wait`) or a merged pump's
+        // followers (the lead's prelude wrote memory or read the card's
+        // bytes). Only when the first item has command buffers after it.
+        let lead_ordered = matches!(mode, MemMode::Lead(_))
+            && (prep_wrote || prepared.as_ref().is_some_and(|p| p.reads_card()));
+        let item0_has_cbs = extra[0] != vk::CommandBuffer::null()
+            || match b.items[0].item.work {
+                Work::Segment { list, seg } => {
+                    !st.lists[&list].rec.rec().segments[seg].cbs().is_empty()
+                }
+                _ => false,
+            };
+        let pre_v = prelude_split(
+            prelude_signal(),
+            (prep_wrote && prep_wait()) || lead_ordered,
+            item0_has_cbs,
+        )
+        .then(|| st.next_pre(qi));
+        // The prelude's own info (with `pre_v`): every timeline wait of the
+        // first item, the prelude, its signal.
+        let mut pre_waits: Vec<vk::SemaphoreSubmitInfo<'static>> = Vec::new();
+        let pre_cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(pre)];
+        let pre_sig = [sem(self.pre_tl[qi].semaphore, pre_v.unwrap_or(0))];
         let mut waits = Vec::with_capacity(b.items.len());
         let mut cbs = Vec::with_capacity(b.items.len());
         let mut signals = Vec::with_capacity(b.items.len());
@@ -2116,21 +2304,20 @@ impl Shared {
                 }
                 // A follower of a merged pump: behind the lead's binds (its
                 // lists use the pages they bound) and, on another queue,
-                // behind the lead's first item (its prelude's pushes, fills,
-                // uploads and card-base reads), whatever `prep_wait` says.
+                // behind the lead's prelude (its pushes, fills, uploads and
+                // card-base reads), whatever `prep_wait` says.
                 if let MemMode::Follow { lead, binds } = mode {
                     if let Some(v) = binds {
                         given(st, 2, v);
                         w.push(sem(self.tl[2].semaphore, v));
                     }
-                    if let Some((q, v)) = lead
-                        && q != qi
-                        && v > st.prep_waited[qi][q]
+                    if let Some(pt) = lead
+                        && st.prep_need(qi, pt)
                     {
-                        given(st, q, v);
-                        st.prep_waited[qi][q] = v;
-                        PREP_WAIT_DIAG[qi][q].fetch_add(1, Ordering::Relaxed);
-                        w.push(sem(self.tl[q].semaphore, v));
+                        given_point(st, pt);
+                        PREP_WAIT_DIAG[qi][pt.q].fetch_add(1, Ordering::Relaxed);
+                        PRELUDE_SIG_DIAG[1].fetch_add(u64::from(pt.pre), Ordering::Relaxed);
+                        w.push(sem(self.point_sem(pt), pt.v));
                     }
                 }
                 if let Some((s, v)) = decoded_wait {
@@ -2140,12 +2327,12 @@ impl Shared {
                 // memory (once per value; a value Vulkan has, so no cycle).
                 if prep_wait() {
                     for q in (0..3).filter(|&q| q != qi) {
-                        let v = st.prep_at[q];
-                        if v > st.prep_waited[qi][q] {
-                            given(st, q, v);
-                            st.prep_waited[qi][q] = v;
+                        let pt = st.prep_at[q];
+                        if st.prep_need(qi, pt) {
+                            given_point(st, pt);
                             PREP_WAIT_DIAG[qi][q].fetch_add(1, Ordering::Relaxed);
-                            w.push(sem(self.tl[q].semaphore, v));
+                            PRELUDE_SIG_DIAG[1].fetch_add(u64::from(pt.pre), Ordering::Relaxed);
+                            w.push(sem(self.point_sem(pt), pt.v));
                         }
                     }
                 }
@@ -2169,6 +2356,11 @@ impl Shared {
                 }
                 w.push(sem(self.tl[q].semaphore, v));
             }
+            if i == 0 && pre_v.is_some() {
+                // H17a: the prelude waits for all of it (it ran behind these
+                // before); the item's own info only for a flip's binary wait.
+                pre_waits = std::mem::take(&mut w);
+            }
             let mut s = vec![sem(self.tl[qi].semaphore, p.item.value)];
             if let Work::Present { id } = p.item.work {
                 // The swapchain image is ready (binary; only the blit waits).
@@ -2185,7 +2377,7 @@ impl Shared {
                 );
             }
             let mut c = Vec::new();
-            if i == 0 {
+            if i == 0 && pre_v.is_none() {
                 c.push(vk::CommandBufferSubmitInfo::default().command_buffer(pre));
             }
             if extra[i] != vk::CommandBuffer::null() {
@@ -2335,16 +2527,24 @@ impl Shared {
                         .collect()
                 })
                 .collect();
-            let infos: Vec<vk::SubmitInfo2> = gs
-                .iter()
-                .zip(&gcbs)
-                .map(|(&(a, z), c)| {
+            let mut infos: Vec<vk::SubmitInfo2> = Vec::with_capacity(gs.len() + 1);
+            // H17a: the prelude's own info first (the first part holds the
+            // first item: its group is `groups[0]`).
+            let pre_here = c == 0 && pre_v.is_some();
+            if pre_here {
+                infos.push(
                     vk::SubmitInfo2::default()
-                        .wait_semaphore_infos(&waits[a])
-                        .command_buffer_infos(c)
-                        .signal_semaphore_infos(&signals[z])
-                })
-                .collect();
+                        .wait_semaphore_infos(&pre_waits)
+                        .command_buffer_infos(&pre_cbi)
+                        .signal_semaphore_infos(&pre_sig),
+                );
+            }
+            infos.extend(gs.iter().zip(&gcbs).map(|(&(a, z), c)| {
+                vk::SubmitInfo2::default()
+                    .wait_semaphore_infos(&waits[a])
+                    .command_buffer_infos(c)
+                    .signal_semaphore_infos(&signals[z])
+            }));
             // SAFETY: the queue is used under the submitter's lock only (with
             // the sparse binds inside `before`, and `with_queue`); every command
             // buffer is ended and alive until its value passes (retire), and
@@ -2373,9 +2573,13 @@ impl Shared {
             QSUB_COUNT[qi][0].fetch_add(1, Ordering::Relaxed);
             QSUB_COUNT[qi][1].fetch_add(infos.len() as u64, Ordering::Relaxed);
             QSUB_COUNT[qi][2].fetch_add(
-                gcbs.iter().map(|c| c.len() as u64).sum::<u64>(),
+                gcbs.iter().map(|c| c.len() as u64).sum::<u64>() + u64::from(pre_here),
                 Ordering::Relaxed,
             );
+            if pre_here && let Some(v) = pre_v {
+                st.pre_given(qi, v);
+                PRELUDE_SIG_DIAG[0].fetch_add(1, Ordering::Relaxed);
+            }
             QSUB_COUNT[qi][3].fetch_add(items as u64, Ordering::Relaxed);
             let v = b.items[gs[gs.len() - 1].1].item.value;
             st.sent[qi] = v;
@@ -2399,8 +2603,11 @@ impl Shared {
                 st.lists[&list].rec.0.pend[seg][qi].fetch_max(p.item.value, Ordering::AcqRel);
             }
         }
+        // H17a: other queues wait on the prelude's own signal when it has one,
+        // else on the first item (as before).
+        let prep_point = PrepPoint::of(qi, b.items[0].item.value, pre_v);
         if prep_wrote {
-            st.prep_at[qi] = b.items[0].item.value;
+            st.prep_at[qi] = prep_point;
         }
         // Collect flips to run via `flip_presents` *after* dropping `st` (Wave 25A).
         let mut flips = Vec::new();
@@ -2423,8 +2630,10 @@ impl Shared {
             // binds they wait on by their own transfer value: run 1679, a
             // wait on the whole first segment for binds alone serialized
             // async compute behind graphics, card 82-93% -> 50-70% busy).
+            // H17a: `lead_ordered`; on the prelude's own signal when split.
             let ordered = prep_wrote || p.reads_card();
-            led = Some((p, ordered.then_some((qi, b.items[0].item.value))));
+            debug_assert_eq!(ordered, lead_ordered);
+            led = Some((p, ordered.then_some(prep_point)));
         }
         if let (Some(p), Some(mem)) = (prepared, &self.mem) {
             // Claimed at the lists' last reserved values (vk-mem 12-02: a
@@ -2730,8 +2939,9 @@ impl Submitter {
     /// Three timelines at 0 and the watcher thread. `dev.queues` are used
     /// from here on under the submitter's lock only (see `with_queue`).
     pub fn new(dev: DevRef, deps: SubmitDeps) -> Result<Submitter> {
-        let mut tl = Vec::with_capacity(3);
-        for _ in 0..3 {
+        // The three title timelines, then the three prelude timelines (H17a).
+        let mut tl = Vec::with_capacity(6);
+        for _ in 0..6 {
             match Timeline::new(&dev) {
                 Ok(t) => tl.push(t),
                 Err(e) => {
@@ -2742,6 +2952,10 @@ impl Submitter {
                 }
             }
         }
+        let pre_tl: [Timeline; 3] = tl
+            .split_off(3)
+            .try_into()
+            .map_err(|_| Error::Other("three prelude timelines".into()))?;
         let tl: [Timeline; 3] = tl
             .try_into()
             .map_err(|_| Error::Other("three timelines".into()))?;
@@ -2749,6 +2963,7 @@ impl Submitter {
             queues: dev.queues,
             dev,
             tl,
+            pre_tl,
             st: crate::lockrank::Ranked::new(crate::lockrank::Rank::St, State::default()),
             cv: Condvar::new(),
             retire: Retire::new(),
@@ -3335,8 +3550,14 @@ impl Submitter {
     pub fn destroy(mut self, dev: &Device) {
         self.stop_watcher();
         let sh = &self.sh;
-        let handed = lock(&sh.st).core.handed();
+        let (handed, pre_sent) = {
+            let st = lock(&sh.st);
+            (st.core.handed(), st.pre_sent)
+        };
         for (t, v) in sh.tl.iter().zip(handed) {
+            let _ = t.wait(dev, v, 10_000_000_000);
+        }
+        for (t, v) in sh.pre_tl.iter().zip(pre_sent) {
             let _ = t.wait(dev, v, 10_000_000_000);
         }
         let dead = {
@@ -3360,7 +3581,7 @@ impl Submitter {
                 unsafe { dev.device.destroy_command_pool(*pool, None) };
             }
         }
-        for t in &sh.tl {
+        for t in sh.tl.iter().chain(&sh.pre_tl) {
             // SAFETY: ours; idle.
             unsafe { dev.device.destroy_semaphore(t.semaphore, None) };
         }
@@ -3822,6 +4043,9 @@ mod tests {
         writer: Arc<ValueWriter>,
         slab: Arc<FenceSlab>,
         vals: crate::device::Buf,
+        /// The submitter's creation prelude (H17a: a zero fill there is a
+        /// prelude that wrote memory).
+        prelude: Arc<Prelude>,
     }
 
     fn rig(k: &'static crate::testkit::Kit) -> Rig {
@@ -3853,11 +4077,12 @@ mod tests {
             }
             true
         });
+        let prelude = Arc::new(Prelude::default());
         let s = Submitter::new(
             DevRef::Static(dev),
             SubmitDeps {
                 mem: None,
-                prelude: Arc::new(Prelude::default()),
+                prelude: prelude.clone(),
                 arenas: arenas.clone(),
                 writer: writer.clone(),
                 slab: slab.clone(),
@@ -3874,6 +4099,7 @@ mod tests {
             writer,
             slab,
             vals,
+            prelude,
         }
     }
 
@@ -4759,6 +4985,363 @@ mod tests {
     /// at a time, `--test-threads=1`).
     pub(super) static FORCE_MERGE: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+
+    /// H17a: [`prelude_signal`] for the card test (0: the environment; 1:
+    /// off; 2: on).
+    pub(super) static FORCE_PRELUDE_SIGNAL: std::sync::atomic::AtomicU8 =
+        std::sync::atomic::AtomicU8::new(0);
+
+    /// H17a: the bookkeeping `Shared::release` does for one batch on `qi`
+    /// whose first item is `item0` (the helpers it calls, in its order): the
+    /// prelude points its first item waits on (a follower's lead, then other
+    /// queues' writing preludes), and the point its own prelude publishes.
+    fn h17a_release(
+        st: &mut State,
+        qi: usize,
+        item0: u64,
+        prep_wrote: bool,
+        on: bool,
+        item0_has_cbs: bool,
+        lead: Option<PrepPoint>,
+    ) -> (Vec<PrepPoint>, PrepPoint) {
+        let mut waits = Vec::new();
+        if let Some(pt) = lead
+            && st.prep_need(qi, pt)
+        {
+            given_point(st, pt);
+            waits.push(pt);
+        }
+        for q in (0..3).filter(|&q| q != qi) {
+            let pt = st.prep_at[q];
+            if st.prep_need(qi, pt) {
+                given_point(st, pt);
+                waits.push(pt);
+            }
+        }
+        let pre_v = prelude_split(on, prep_wrote, item0_has_cbs).then(|| st.next_pre(qi));
+        // The `vkQueueSubmit2` returned.
+        if let Some(v) = pre_v {
+            st.pre_given(qi, v);
+        }
+        st.sent[qi] = st.sent[qi].max(item0);
+        let point = PrepPoint::of(qi, item0, pre_v);
+        if prep_wrote {
+            st.prep_at[qi] = point;
+        }
+        (waits, point)
+    }
+
+    // H17a: the split is taken only switched on, waited on and with command
+    // buffers after the prelude.
+    #[test]
+    fn vk_cpu_h17a_prelude_split_needs_switch_waiter_and_title_cbs() {
+        for on in [false, true] {
+            for waited in [false, true] {
+                for cbs in [false, true] {
+                    assert_eq!(prelude_split(on, waited, cbs), on && waited && cbs);
+                }
+            }
+        }
+    }
+
+    // H17a: preludes take values of their own timeline (1, 2, 3, ...), and
+    // the title timeline keeps exactly one value per item, consecutive, as
+    // the core reserved them (no gap, no duplicate).
+    #[test]
+    fn vk_cpu_h17a_prelude_values_grow_apart_from_the_item_timeline() {
+        let mut st = State::default();
+        let mut items = Vec::new();
+        let mut pres = Vec::new();
+        for round in 0..4u64 {
+            // Two items a batch on graphics (a segment-like item and a signal).
+            st.core.push(0, None, Work::Nothing, round);
+            st.core.push(0, None, Work::Nothing, round);
+            let batches = st.core.pump(&mut |_| true);
+            assert_eq!(batches.len(), 1);
+            let b = &batches[0];
+            let vals: Vec<u64> = b.items.iter().map(|p| p.item.value).collect();
+            let (_, pt) = h17a_release(&mut st, 0, vals[0], true, true, true, None);
+            st.sent[0] = *vals.last().unwrap();
+            assert!(pt.pre, "split: the prelude's own signal");
+            pres.push(pt.v);
+            items.extend(vals);
+        }
+        assert_eq!(
+            pres,
+            vec![1, 2, 3, 4],
+            "prelude values strictly grow, no gap"
+        );
+        assert_eq!(
+            items,
+            (1..=8).collect::<Vec<u64>>(),
+            "item values untouched"
+        );
+        assert_eq!(
+            st.core.reserved(0),
+            8,
+            "no title-timeline value for a prelude"
+        );
+        assert_eq!(st.core.handed()[0], 8);
+        assert_eq!((st.pre_reserved[0], st.pre_sent[0]), (4, 4));
+        assert_eq!(st.pre_reserved[1], 0, "per queue");
+    }
+
+    // H17a: other queues wait on the prelude's own signal when it is split
+    // (not on the first item), once per value; with the switch off, or no
+    // title command buffers after the prelude, on the first item as before;
+    // a prelude that wrote nothing moves nothing.
+    #[test]
+    fn vk_cpu_h17a_prep_waits_name_the_prelude_signal_or_the_first_item() {
+        let mut st = State::default();
+        // Graphics batch at items 10..: its prelude wrote, split.
+        let (w, pt) = h17a_release(&mut st, 0, 10, true, true, true, None);
+        assert!(w.is_empty());
+        assert_eq!(
+            st.prep_at[0],
+            PrepPoint {
+                q: 0,
+                v: 1,
+                pre: true
+            }
+        );
+        assert_eq!(pt, st.prep_at[0]);
+        // Compute's next batch waits on graphics' prelude value 1, not item 10.
+        let (w, _) = h17a_release(&mut st, 1, 1, false, true, true, None);
+        assert_eq!(
+            w,
+            vec![PrepPoint {
+                q: 0,
+                v: 1,
+                pre: true
+            }]
+        );
+        // Waited once: the batch after waits on nothing new.
+        let (w, _) = h17a_release(&mut st, 1, 2, false, true, true, None);
+        assert!(w.is_empty());
+        // A graphics prelude that wrote nothing: `prep_at` stays.
+        h17a_release(&mut st, 0, 20, false, true, true, None);
+        assert_eq!(
+            st.prep_at[0],
+            PrepPoint {
+                q: 0,
+                v: 1,
+                pre: true
+            }
+        );
+        // Switch off: the first item's value, on graphics' title timeline.
+        h17a_release(&mut st, 0, 30, true, false, true, None);
+        assert_eq!(
+            st.prep_at[0],
+            PrepPoint {
+                q: 0,
+                v: 30,
+                pre: false
+            }
+        );
+        let (w, _) = h17a_release(&mut st, 1, 3, false, false, true, None);
+        assert_eq!(
+            w,
+            vec![PrepPoint {
+                q: 0,
+                v: 30,
+                pre: false
+            }]
+        );
+        // No command buffers after the prelude: the item's value is the
+        // prelude's (no split).
+        h17a_release(&mut st, 0, 40, true, true, false, None);
+        assert_eq!(
+            st.prep_at[0],
+            PrepPoint {
+                q: 0,
+                v: 40,
+                pre: false
+            }
+        );
+        // Back on: the next prelude value (2), and compute waits on it
+        // although it waited on a larger title-timeline value (30) before:
+        // the two timelines are tracked apart. Item 40's point was replaced
+        // before compute looked: prelude 2's signal covers it (a signal's
+        // first scope is every earlier command on the queue).
+        h17a_release(&mut st, 0, 50, true, true, true, None);
+        assert_eq!(
+            st.prep_at[0],
+            PrepPoint {
+                q: 0,
+                v: 2,
+                pre: true
+            }
+        );
+        let (w, _) = h17a_release(&mut st, 1, 4, false, true, true, None);
+        assert_eq!(
+            w,
+            vec![PrepPoint {
+                q: 0,
+                v: 2,
+                pre: true
+            }]
+        );
+        assert_eq!(st.pre_waited[1][0], 2);
+        assert_eq!(st.prep_waited[1][0], 30);
+        // Graphics never waits on its own prelude.
+        let (w, _) = h17a_release(&mut st, 0, 60, false, true, true, None);
+        assert!(w.is_empty());
+    }
+
+    // H17a: a merged pump's follower on another queue waits on the lead's
+    // prelude point exactly once (and the bug-B wait on the same point is
+    // not repeated); one on the lead's queue waits on nothing (submission
+    // order).
+    #[test]
+    fn vk_cpu_h17a_followers_wait_on_the_leads_prelude_point_once() {
+        let mut st = State::default();
+        let (_, lead) = h17a_release(&mut st, 0, 7, true, true, true, None);
+        assert_eq!(
+            lead,
+            PrepPoint {
+                q: 0,
+                v: 1,
+                pre: true
+            }
+        );
+        // A follower on graphics (the lead's queue): nothing.
+        let (w, _) = h17a_release(&mut st, 0, 8, false, true, true, Some(lead));
+        assert!(w.is_empty());
+        // A follower on compute: the lead's point, once (not again for
+        // `prep_at`, the same point).
+        let (w, _) = h17a_release(&mut st, 1, 1, false, true, true, Some(lead));
+        assert_eq!(w, vec![lead]);
+        // A second compute follower in the same pump: already waited.
+        let (w, _) = h17a_release(&mut st, 1, 2, false, true, true, Some(lead));
+        assert!(w.is_empty());
+        // Switch off: the lead's first item, as before H17a.
+        let mut st = State::default();
+        let (_, lead) = h17a_release(&mut st, 0, 7, true, false, true, None);
+        assert_eq!(
+            lead,
+            PrepPoint {
+                q: 0,
+                v: 7,
+                pre: false
+            }
+        );
+        let (w, _) = h17a_release(&mut st, 1, 1, false, false, true, Some(lead));
+        assert_eq!(w, vec![lead]);
+    }
+
+    // H17a: a wait on a prelude value Vulkan doesn't have yet is caught (the
+    // rung 0.5 invariant, for the prelude timeline).
+    #[test]
+    fn vk_cpu_h17a_a_wait_beyond_the_given_prelude_value_is_caught() {
+        let mut st = State::default();
+        let v = st.next_pre(0);
+        let pt = PrepPoint { q: 0, v, pre: true };
+        if cfg!(debug_assertions) {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| given_point(&st, pt)));
+            assert!(r.is_err(), "reserved, not given");
+        }
+        st.pre_given(0, v);
+        given_point(&st, pt);
+    }
+
+    /// H17a on the card: a graphics release whose prelude zero-fills a word
+    /// (a prelude that wrote memory) gives the prelude its own submit info
+    /// and signal; compute's next batch waits on that signal and reads the
+    /// fill; with the switch off it waits on graphics' first item as before.
+    /// Both ways the title timelines keep one value per item.
+    #[test]
+    fn vk_gpu_h17a_prelude_signals_on_its_own_and_compute_waits_on_it() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let r = rig(k);
+        let copy = |src: u64, dst: u64| {
+            move |cb: vk::CommandBuffer| {
+                let region = [vk::BufferCopy2::default()
+                    .src_offset(src)
+                    .dst_offset(dst)
+                    .size(4)];
+                // SAFETY: recording; `vals` is ours.
+                unsafe {
+                    d.cmd_copy_buffer2(
+                        cb,
+                        &vk::CopyBufferInfo2::default()
+                            .src_buffer(r.vals.buffer)
+                            .dst_buffer(r.vals.buffer)
+                            .regions(&region),
+                    )
+                };
+                dev.host_read_barrier(cb);
+            }
+        };
+        for (round, on) in [(0u64, true), (1, false)] {
+            FORCE_PRELUDE_SIGNAL.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            // Word `w` = 7; graphics' prelude zeroes it; graphics copies it to
+            // `w + 1`, compute to `w + 2`.
+            let w = 20 + 4 * round as usize;
+            let off = w as u64 * 4;
+            r.set(w, 7);
+            r.set(w + 1, 5);
+            r.set(w + 2, 5);
+            r.prelude.add_buffer_zero(r.vals.buffer, off, 4);
+            let splits = PRELUDE_SIG_DIAG[0].load(Ordering::Relaxed);
+            let (g_before, pre_before) = {
+                let st = lock(&r.s.sh.st);
+                (st.core.reserved(0), st.pre_sent[0])
+            };
+            let gc = copy(off, off + 4);
+            let lg = r.list(dev, vec![(None, vec![], &gc)]);
+            let eg = r.s.submit(dev, QueueKind::Graphics, vec![lg], 0).unwrap();
+            let point = lock(&r.s.sh.st).prep_at[0];
+            let cc = copy(off, off + 8);
+            let lc = r.list_on(dev, QueueKind::Compute, vec![(None, vec![], &cc)]);
+            let ec = r.s.submit(dev, QueueKind::Compute, vec![lc], 0).unwrap();
+            assert!(r.h.wait_epoch(eg, 5 * SECOND).unwrap(), "graphics ran");
+            assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap(), "compute ran");
+            assert_eq!(r.get(w), 0, "the prelude's fill");
+            assert_eq!(r.get(w + 1), 0, "graphics read the fill");
+            assert_eq!(r.get(w + 2), 0, "compute read the fill (its prep wait)");
+            let st = lock(&r.s.sh.st);
+            assert_eq!(
+                st.core.reserved(0),
+                g_before + 1,
+                "one title value for the one graphics item"
+            );
+            if on {
+                assert_eq!(
+                    point,
+                    PrepPoint {
+                        q: 0,
+                        v: pre_before + 1,
+                        pre: true
+                    }
+                );
+                assert_eq!(st.pre_sent[0], pre_before + 1);
+                assert!(PRELUDE_SIG_DIAG[0].load(Ordering::Relaxed) > splits);
+                if prep_wait() {
+                    assert_eq!(st.pre_waited[1][0], point.v, "compute waited on it");
+                }
+            } else {
+                assert_eq!(
+                    point,
+                    PrepPoint {
+                        q: 0,
+                        v: g_before + 1,
+                        pre: false
+                    }
+                );
+                assert_eq!(st.pre_sent[0], pre_before, "no prelude value");
+                if prep_wait() {
+                    assert_eq!(st.prep_waited[1][0], point.v);
+                }
+            }
+        }
+        FORCE_PRELUDE_SIGNAL.store(0, Ordering::Relaxed);
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
 
     #[test]
     fn vk_gpu_merged_items_run_behind_the_merge_barrier() {
