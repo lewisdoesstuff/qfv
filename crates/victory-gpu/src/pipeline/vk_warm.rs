@@ -629,11 +629,11 @@ pub fn run(
     drop(containers);
     drop(gfx_idx);
 
-    let threads = std::env::var("VICTORY_VK_COMPILE_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
-        .clamp(1, work.len().max(1));
+    // `VICTORY_VK_COMPILE_THREADS` (`victory warm --jobs` sets it), else one
+    // a logical processor, 4 to 24 (`victory_mem::cpu`); never more than the
+    // work.
+    let threads =
+        crate::cores::threads(victory_mem::cpu::Pool::WarmCompile).clamp(1, work.len().max(1));
 
     let next_idx = AtomicUsize::new(0);
     let done_records = AtomicUsize::new(0);

@@ -283,14 +283,8 @@ fn vk_sync_bg_threads() -> usize {
     }
     #[cfg(not(test))]
     {
-        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *N.get_or_init(|| {
-            std::env::var("VICTORY_VK_SYNC_BG_THREADS")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(2)
-                .min(4)
-        })
+        // 2 on a 12-thread CPU; from the host's topology (`victory_mem::cpu`).
+        crate::cores::threads(victory_mem::cpu::Pool::HeapSync)
     }
 }
 
@@ -755,6 +749,7 @@ fn sync_heaps_vk() {
             }
         };
         if rem + early.len() >= SYNC_SPLIT_MIN {
+            let threads = sync_split_threads(rem + early.len(), threads);
             if crate::sync_join::on() {
                 crate::sync_join::run(threads, help);
             } else {
@@ -1050,6 +1045,7 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                 std::sync::atomic::Ordering::Relaxed,
             );
         };
+        let threads = sync_split_threads(len, threads);
         if crate::sync_join::on() {
             crate::sync_join::run(threads, chunks);
         } else {
@@ -1361,18 +1357,24 @@ struct SyncPage {
 #[cfg(all(windows, feature = "vk"))]
 const SYNC_SPLIT_MIN: usize = 12;
 
-/// `VICTORY_VK_SYNC_THREADS` (default 6; 1: on the submit thread only).
+/// `VICTORY_VK_SYNC_THREADS` (default from the host's topology, 6 on a
+/// 12-thread CPU: `victory_mem::cpu`; 1: on the submit thread only).
 #[cfg(all(windows, feature = "vk"))]
 pub(crate) fn sync_threads() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_VK_SYNC_THREADS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&n: &usize| n >= 1)
-            .unwrap_or(6)
-    })
+    crate::cores::threads(victory_mem::cpu::Pool::Sync)
 }
+
+/// Pages a sync's threads take from; one more thread past 6 for every
+/// [`SYNC_GRAIN`] pages (`victory_mem::cpu::par_threads`; up to 6: the
+/// pages' own count).
+#[cfg(all(windows, feature = "vk"))]
+fn sync_split_threads(pages: usize, threads: usize) -> usize {
+    victory_mem::cpu::par_threads(pages, SYNC_GRAIN, threads)
+}
+
+/// Pages a sync gives one more thread past 6.
+#[cfg(all(windows, feature = "vk"))]
+const SYNC_GRAIN: usize = 8;
 
 /// Wave 7B: per-thread CPU-time split inside `sync_pages` (summed across
 /// worker threads, 10 s totals): `[read_ns, unchanged_ns, changed_ns,

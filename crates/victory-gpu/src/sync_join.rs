@@ -64,9 +64,12 @@ pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_VK_SYNC_JOIN", on)
 }
 
-fn pool(threads: usize) -> &'static Pool {
+fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
-        let workers = threads.saturating_sub(1).clamp(1, 15);
+        // One fewer than the sync's threads (the caller joins in), from the
+        // host's topology, not from whichever caller came first: 5 on a
+        // 12-thread CPU (`victory_mem::cpu`).
+        let workers = crate::cores::threads(victory_mem::cpu::Pool::SyncJoin);
         for idx in 1..=workers {
             let _ = std::thread::Builder::new()
                 .name(format!("vk-sync-join-{idx}"))
@@ -212,7 +215,7 @@ pub(crate) fn run<F: Fn() + Sync>(threads: usize, f: F) {
         f();
         return;
     }
-    let p = pool(threads);
+    let p = pool();
     let Ok(_guard) = p.run_lock.try_lock() else {
         f();
         return;

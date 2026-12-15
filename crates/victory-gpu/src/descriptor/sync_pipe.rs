@@ -175,7 +175,7 @@ pub(super) fn run(batch: Option<Arc<BgBatch>>, threads: usize) {
     if left > 0 {
         let rest = || while step() {};
         if left >= super::SYNC_SPLIT_MIN {
-            crate::sync_join::run(threads, rest);
+            crate::sync_join::run(super::sync_split_threads(left, threads), rest);
         } else {
             rest();
         }

@@ -84,17 +84,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Helpers in the pool (`VICTORY_VK_W28B_HELPERS`, default 5: with the
-/// caller, the release's 6 push threads).
+/// Helpers in the pool (`VICTORY_VK_W28B_HELPERS`; default one fewer than the
+/// release's push threads, so with the caller all of them: 5 beside 6 on a
+/// 12-thread CPU, `victory_mem::cpu`).
 fn helpers() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_VK_W28B_HELPERS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(5)
-            .clamp(1, 15)
-    })
+    victory_mem::cpu::threads(victory_mem::cpu::Pool::ReleaseHelpers)
 }
 
 fn pool() -> &'static Pool {

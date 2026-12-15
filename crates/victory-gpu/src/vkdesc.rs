@@ -2265,7 +2265,8 @@ impl Drop for AbForce {
     }
 }
 
-/// vk-xlat2-1200cyc: `VICTORY_VK_SYNC_CHUNK=n` (default 4; 8 as before):
+/// vk-xlat2-1200cyc: `VICTORY_VK_SYNC_CHUNK=n` (default 4 up to 8 sync
+/// threads, 32 / threads above: `cpu::shard_chunk`; 8 as before):
 /// the pages a parallel sync's thread takes at once from the shared cursor.
 /// The reverse map's, the view index's and the image shadow's 64 shard
 /// locks go by 128-slot pages (`(slot >> 7) & 63`), two to a 4 KiB page:
@@ -2278,12 +2279,10 @@ pub(crate) fn sync_chunk(call: Option<u8>) -> usize {
     if call.is_some_and(|off| off & AB_CHUNK != 0) {
         return 8;
     }
+    // 4 at 4 to 8 sync threads, 2 at 12 (`victory_mem::cpu::shard_chunk`:
+    // threads x chunk stays within the 32 page-pairs of the 64 shards).
     *N.get_or_init(|| {
-        std::env::var("VICTORY_VK_SYNC_CHUNK")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(4usize)
-            .clamp(1, 64)
+        victory_mem::cpu::shard_chunk(crate::cores::threads(victory_mem::cpu::Pool::Sync))
     })
 }
 

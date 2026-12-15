@@ -210,6 +210,10 @@ pub mod heap_feed;
 mod hot_count;
 #[cfg(windows)]
 mod placement;
+/// That window made at process start, with a status screen until the first
+/// flip (`victory run`'s cold start).
+#[cfg(windows)]
+pub mod splash;
 #[cfg(all(windows, test))]
 mod test_child;
 #[cfg(windows)]
@@ -217,10 +221,6 @@ mod vram_home;
 /// The window the presenters flip into (re-homed out of `host.rs`).
 #[cfg(windows)]
 mod window;
-/// That window made at process start, with a status screen until the first
-/// flip (`victory run`'s cold start).
-#[cfg(windows)]
-pub mod splash;
 // Kernel writes into title memory under vk: the engine hears of them (WP-M20e).
 #[cfg(windows)]
 mod kernel_writes;
@@ -559,9 +559,9 @@ pub mod trace;
 #[cfg(windows)]
 mod cpu_split;
 mod gpu_class;
+pub mod io_meter;
 pub mod list;
 pub mod object;
-pub mod io_meter;
 #[cfg(windows)]
 mod res_meter;
 #[cfg(windows)]
@@ -642,4 +642,11 @@ pub use watch::{
 #[cfg(windows)]
 pub fn reap_kernel_writes() -> usize {
     kernel_writes::reap_done()
+}
+
+/// Publishes the host CPU topology to `victory_mem::cpu` (idempotent; call
+/// before sizing a host-scaled worker pool).
+#[cfg(windows)]
+pub fn init_cpu_topology() {
+    cores::init();
 }

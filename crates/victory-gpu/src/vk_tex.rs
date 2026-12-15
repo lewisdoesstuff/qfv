@@ -2144,20 +2144,14 @@ fn tex_par_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_PAR").map_or(true, |v| v.trim() != "0"))
 }
 
-/// `VICTORY_VK_TEX_PAR_THREADS` (6): threads preparing a batch.
+/// `VICTORY_VK_TEX_PAR_THREADS` (default from the host's topology, 6 on a
+/// 12-thread CPU: `victory_mem::cpu`): threads preparing a batch.
 fn tex_par_threads() -> usize {
     #[cfg(test)]
     if let Some(n) = TEX_PAR_THREADS_TEST.with(std::cell::Cell::get) {
         return n.max(1);
     }
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_VK_TEX_PAR_THREADS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(6)
-            .max(1)
-    })
+    crate::cores::threads(victory_mem::cpu::Pool::TexPar)
 }
 
 /// `VICTORY_VK_TEX_PAR_BEGIN` (vk-tex-hook-round2): the batched walk runs
@@ -6481,7 +6475,8 @@ impl Textures {
             Retry(BatchItem),
         }
         let n = items.len();
-        let threads = n.min(tex_par_threads());
+        // One thread a texture (`cpu::par_threads` with a grain of 1).
+        let threads = victory_mem::cpu::par_threads(n, 1, tex_par_threads());
         // Wave 40-5: big uncached class A turns go first, on this thread,
         // when it is not in the pool itself (their nested `run_parallel`s
         // then get the pool).
@@ -6734,7 +6729,8 @@ impl Textures {
         back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
     ) -> bool {
         let n = batch.len();
-        let threads = n.min(tex_par_threads());
+        // One thread a texture (`cpu::par_threads` with a grain of 1).
+        let threads = victory_mem::cpu::par_threads(n, 1, tex_par_threads());
         let slots: Vec<Mutex<Option<Result<tex::PreparedUpload, String>>>> =
             (0..n).map(|_| Mutex::new(None)).collect();
         // Largest first: one big texture started last would hold the

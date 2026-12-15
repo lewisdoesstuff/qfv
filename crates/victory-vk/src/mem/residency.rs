@@ -87,7 +87,7 @@ use crate::mem::staging::{StagingRing, Ticket};
 use crate::submit::{QueueKind, SubmitHandle};
 use crate::tex::{PreparedUpload, Texture};
 
-/// Wave H7a: persistent 3-worker pool for `Residency::begin` texture upload
+/// Wave H7a: persistent pool (3 workers on a 12-thread CPU) for `Residency::begin` texture upload
 /// staging (replaces `std::thread::scope` which spawned ~2,000 OS threads per
 /// 10 s on city-drive, hitting Windows PEB loader lock + `DllMain` every batch).
 struct StageBatch {
@@ -156,7 +156,9 @@ fn ensure_stage_workers() -> &'static StagePool {
     let pool = stage_pool();
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        for wid in 0..3 {
+        // `VICTORY_VK_MIP_STAGE_THREADS`; 3 on a 12-thread CPU
+        // (`victory_mem::cpu`).
+        for wid in 0..victory_mem::cpu::threads(victory_mem::cpu::Pool::MipStage) {
             let _ = std::thread::Builder::new()
                 .name(format!("vk-mip-stage-{wid}"))
                 .spawn(move || {

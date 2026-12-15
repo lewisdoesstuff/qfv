@@ -310,6 +310,11 @@ pub(crate) enum Role {
     Submit,
     /// Threads a frame waits for.
     Helper,
+    /// Frame helpers that share what the submitting thread and the title
+    /// touch (the descriptor sync's: `vk-sync-join`, `vk-heap-sync`): on a
+    /// host with two cache domains or more, the home domain only, so the
+    /// records they read stay in its cache. Elsewhere as [`Role::Helper`].
+    SharedHelper,
     /// Work no frame waits for.
     Background,
     /// Ours that are neither (audio): placed in mode 2 only.
@@ -320,9 +325,8 @@ pub(crate) enum Role {
 /// `None`: left where it is (a named thread of the title's, the driver's or
 /// the runtime's; the window and input threads).
 pub(crate) fn role_of(name: &str) -> Option<(Role, bool)> {
+    const SHARED_HELPERS: &[&str] = &["vk-heap-sync", "vk-sync-join"];
     const HELPERS: &[&str] = &[
-        "vk-heap-sync",
-        "vk-sync-join",
         "vk-rel-",
         "vk-par-",
         "vk-arm",
@@ -370,8 +374,11 @@ pub(crate) fn role_of(name: &str) -> Option<(Role, bool)> {
     if name == "vk-pipe-submit" || name == "vk-present" {
         return Some((Role::Submit, true));
     }
+    if SHARED_HELPERS.iter().any(|p| name.starts_with(p)) {
+        return Some((Role::SharedHelper, name.starts_with("vk-heap-sync")));
+    }
     if HELPERS.iter().any(|p| name.starts_with(p)) {
-        return Some((Role::Helper, name.starts_with("vk-heap-sync")));
+        return Some((Role::Helper, false));
     }
     if BACKGROUND.iter().any(|p| name.starts_with(p)) {
         return Some((Role::Background, false));
@@ -400,6 +407,9 @@ pub(crate) struct Plan {
     pub title: Option<u64>,
     pub submit: Option<u64>,
     pub helpers: Option<u64>,
+    /// [`Role::SharedHelper`]: `helpers`, narrowed to the home domain in
+    /// mode 1 on a host with two cache domains or more.
+    pub shared: Option<u64>,
     pub background: Option<u64>,
     pub host: Option<u64>,
     /// Whether priorities are raised.
@@ -415,6 +425,7 @@ impl Plan {
             Role::Title => self.title,
             Role::Submit => self.submit,
             Role::Helper => self.helpers,
+            Role::SharedHelper => self.shared,
             Role::Background => self.background,
             Role::Host => self.host,
         }
@@ -465,6 +476,7 @@ pub(crate) fn plan(m: &Machine, mode: u8, helpers_home: bool) -> Plan {
             p.title = keep(hb, all);
             p.submit = keep(submit, all);
             p.helpers = keep(others & !submit, all);
+            p.shared = p.helpers;
             p.background = keep(rest, all);
             p.host = keep(rest, all);
             return p;
@@ -488,6 +500,16 @@ pub(crate) fn plan(m: &Machine, mode: u8, helpers_home: bool) -> Plan {
         keep(base & fast, all)
     } else {
         keep(base, all)
+    };
+    // The descriptor sync's helpers: the home domain's processors of the
+    // helpers' set, where there are two domains (a 24-thread 5900X, a
+    // 32-thread X3D part; never under 16 logical processors, which return
+    // above); else as the helpers.
+    p.shared = if m.domains().len() >= 2 {
+        let narrowed = hb & base & if m.hybrid() { fast } else { all };
+        keep(narrowed, all).or(p.helpers)
+    } else {
+        p.helpers
     };
     let others = all & !hb & !m.bare();
     let background = if others != 0 {
@@ -523,6 +545,87 @@ pub(crate) fn plan_line(m: &Machine, p: &Plan) -> String {
     )
 }
 
+/// The host's shape for [`victory_mem::cpu`]'s pool sizes, from `m` less its
+/// `parked` processors (cores Windows has parked cannot run a thread now:
+/// not counted) and the background `p` plans: the processors of the best
+/// class (`C` cores), those of them under the home domain (`H`), the cache
+/// domains, whether they differ in size where fast cores are, and the
+/// processors of the background's mask (`BG`; every one where nothing is
+/// narrowed).
+pub(crate) fn topology(m: &Machine, p: &Plan, parked: u64) -> victory_mem::cpu::Topology {
+    let live = m.clone().within(!parked);
+    let lps = live.lps.len().max(1);
+    let best = live.best();
+    let cores_of = |keep: &dyn Fn(&Lp) -> bool| -> usize {
+        let mut c: Vec<u8> = live
+            .lps
+            .iter()
+            .filter(|l| l.class == best && keep(l))
+            .map(|l| l.core)
+            .collect();
+        c.sort_unstable();
+        c.dedup();
+        c.len()
+    };
+    let fast_cores = cores_of(&|_| true).max(1);
+    let home = live.home();
+    let home_cores = home.map_or(fast_cores, |c| cores_of(&|l| l.cache == Some(c)).max(1));
+    let domains = live.domains();
+    // The domains the fast cores are under, and their sizes.
+    let mut fast_caches: Vec<usize> = live
+        .lps
+        .iter()
+        .filter(|l| l.class == best)
+        .filter_map(|l| l.cache)
+        .collect();
+    fast_caches.sort_unstable();
+    fast_caches.dedup();
+    let sizes: Vec<u32> = fast_caches.iter().map(|&c| live.bytes(c)).collect();
+    let asym = sizes.len() >= 2 && sizes.iter().any(|&s| s != sizes[0]);
+    let bg_lps = p
+        .background
+        .map(|mask| (mask & live.all()).count_ones() as usize)
+        .filter(|&n| n > 0)
+        .unwrap_or(lps);
+    victory_mem::cpu::Topology {
+        lps,
+        fast_cores,
+        home_cores,
+        domains: domains.len().max(1),
+        asym,
+        bg_lps,
+    }
+    .normalized()
+}
+
+/// Publishes the host's topology to [`victory_mem::cpu`] (once; the first
+/// call wins) and logs it with the pool sizes it gives. Every pool is sized
+/// from it, so this runs before the first one is: at the top of the
+/// backend's first use ([`crate::backend::vk`]), and through [`threads`].
+pub(crate) fn init() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let m = sys::here();
+        let p = plan(m, sys::configured().max(1), sys::helpers_home());
+        let published = victory_mem::cpu::publish(topology(m, &p, sys::parked()));
+        if published {
+            tracing::info!("{}", victory_mem::cpu::startup_line());
+        } else {
+            tracing::warn!(
+                "cpu topology was read before cores::init: pools sized from the fallback ({})",
+                victory_mem::cpu::startup_line()
+            );
+        }
+    });
+}
+
+/// `pool`'s width ([`victory_mem::cpu::threads`]) with the topology
+/// published first.
+pub(crate) fn threads(pool: victory_mem::cpu::Pool) -> usize {
+    init();
+    victory_mem::cpu::threads(pool)
+}
+
 #[cfg(windows)]
 pub(crate) use sys::{place_current, tick};
 
@@ -544,8 +647,11 @@ mod sys {
 
     const SWITCH: &str = "VICTORY_VK_W29_CORES";
 
-    /// `(id, lp, core, class, sched)` of group 0's CPU sets.
-    fn cpu_sets() -> Vec<(u32, u8, u8, u8, u8)> {
+    /// `(id, lp, core, class, sched)` of group 0's CPU sets, and the mask
+    /// of those Windows has parked (they stay in the model: a placement may
+    /// name them, they run again when unparked; the pool sizes leave them
+    /// out).
+    fn cpu_sets() -> (Vec<(u32, u8, u8, u8, u8)>, u64) {
         use windows_sys::Win32::System::SystemInformation::{
             GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
         };
@@ -566,6 +672,7 @@ mod sys {
             )
         };
         let mut sets = Vec::new();
+        let mut parked = 0u64;
         let mut at = 0usize;
         while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
             // SAFETY: a record inside the buffer; each says its own size.
@@ -595,10 +702,15 @@ mod sys {
                     set.EfficiencyClass,
                     sched,
                 ));
+                // SAFETY: the flags byte (bit 0: parked) of a CpuSet record.
+                let flags = unsafe { set.Anonymous1.AllFlags };
+                if flags & 1 != 0 && set.LogicalProcessorIndex < 64 {
+                    parked |= 1 << set.LogicalProcessorIndex;
+                }
             }
             at += info.Size as usize;
         }
-        sets
+        (sets, parked)
     }
 
     /// Group 0's last-level caches: `(mask, bytes)`.
@@ -668,12 +780,26 @@ mod sys {
 
     /// This PC, read once.
     pub(super) fn here() -> &'static Machine {
-        static HERE: OnceLock<Machine> = OnceLock::new();
-        HERE.get_or_init(|| Machine::of(&cpu_sets(), &last_level_caches()).within(process_mask()))
+        &read().0
+    }
+
+    /// The processors of [`here`] Windows had parked when it was read.
+    pub(super) fn parked() -> u64 {
+        read().1
+    }
+
+    fn read() -> &'static (Machine, u64) {
+        static HERE: OnceLock<(Machine, u64)> = OnceLock::new();
+        HERE.get_or_init(|| {
+            let (sets, parked) = cpu_sets();
+            let m = Machine::of(&sets, &last_level_caches()).within(process_mask());
+            let parked = parked & m.all();
+            (m, parked)
+        })
     }
 
     /// The mode `VICTORY_VK_W29_CORES` asks for (0 with T3.6 placement on).
-    fn configured() -> u8 {
+    pub(super) fn configured() -> u8 {
         static MODE: OnceLock<u8> = OnceLock::new();
         *MODE.get_or_init(|| {
             let v = std::env::var(SWITCH).ok();
@@ -708,7 +834,7 @@ mod sys {
         }
     }
 
-    fn helpers_home() -> bool {
+    pub(super) fn helpers_home() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var("VICTORY_VK_W29_HELPERS_HOME").is_ok_and(|v| v == "1"))
     }
@@ -919,11 +1045,12 @@ mod sys {
         }
         if only.is_none() && st.applied != mode {
             tracing::info!(
-                "W29 cores: placed for {} ({} title, {} submit, {} helper, {} background, {} host threads)",
+                "W29 cores: placed for {} ({} title, {} submit, {} helper, {} shared helper, {} background, {} host threads)",
                 plan_line(m, &p),
                 counts.get(&Role::Title).unwrap_or(&0),
                 counts.get(&Role::Submit).unwrap_or(&0),
                 counts.get(&Role::Helper).unwrap_or(&0),
+                counts.get(&Role::SharedHelper).unwrap_or(&0),
                 counts.get(&Role::Background).unwrap_or(&0),
                 counts.get(&Role::Host).unwrap_or(&0),
             );
@@ -1130,14 +1257,14 @@ mod tests {
     /// processor; nothing but the submitting thread is on the kept core.
     fn check(m: &Machine, p: &Plan) {
         let all = m.all();
-        for v in [p.title, p.submit, p.helpers, p.background, p.host]
+        for v in [p.title, p.submit, p.helpers, p.shared, p.background, p.host]
             .into_iter()
             .flatten()
         {
             assert!(v != 0 && v & !all == 0 && v != all, "{v:#x} of {all:#x}");
         }
         if let Some(s) = p.submit {
-            for v in [p.title, p.helpers, p.background, p.host]
+            for v in [p.title, p.helpers, p.shared, p.background, p.host]
                 .into_iter()
                 .flatten()
             {
@@ -1322,13 +1449,114 @@ mod tests {
         );
     }
 
+    fn shape(m: &Machine, parked: u64) -> victory_mem::cpu::Topology {
+        topology(m, &plan(m, 1, false), parked)
+    }
+
+    fn topo(
+        lps: usize,
+        fast_cores: usize,
+        home_cores: usize,
+        domains: usize,
+        asym: bool,
+        bg_lps: usize,
+    ) -> victory_mem::cpu::Topology {
+        victory_mem::cpu::Topology {
+            lps,
+            fast_cores,
+            home_cores,
+            domains,
+            asym,
+            bg_lps,
+        }
+    }
+
+    /// The pool sizes' inputs, for the hosts the pools are tabled for.
+    #[test]
+    fn topology_of_each_host() {
+        use victory_mem::cpu::{Pool, compute};
+        // The development PC: Ryzen 5 5600X, 6 cores with SMT under 32 MB.
+        let m = machine(6, 2, |_| 0, |_| 0, &[32 * MB]);
+        let t = shape(&m, 0);
+        assert_eq!(t, topo(12, 6, 6, 1, false, 12));
+        assert_eq!(compute(&t, Pool::Push), 6);
+        assert_eq!(compute(&t, Pool::Sync), 6);
+        // 4C/8T and 8C/16T (one cache): the kept core is not in the
+        // background's 14 on the larger one.
+        let m = machine(4, 2, |_| 0, |_| 0, &[8 * MB]);
+        assert_eq!(shape(&m, 0), topo(8, 4, 4, 1, false, 8));
+        let m = machine(8, 2, |_| 0, |_| 0, &[32 * MB]);
+        assert_eq!(shape(&m, 0), topo(16, 8, 8, 1, false, 14));
+        // 5900X: two alike CCDs, the background on the second.
+        let m = machine(12, 2, |_| 0, |c| usize::from(c >= 6), &[32 * MB, 32 * MB]);
+        assert_eq!(shape(&m, 0), topo(24, 12, 6, 2, false, 12));
+        // 9950X3D: unequal caches.
+        let m = machine(16, 2, |_| 0, |c| usize::from(c >= 8), &[96 * MB, 32 * MB]);
+        let t = shape(&m, 0);
+        assert_eq!(t, topo(32, 16, 8, 2, true, 16));
+        assert_eq!(compute(&t, Pool::Push), 10);
+        // 8P(SMT)+8E under one cache: the cores of the best class only; the
+        // background on the E cores.
+        let m = chip(&[(8, 2, 1, Some(0)), (8, 1, 0, Some(0))], &[30 * MB]);
+        assert_eq!(shape(&m, 0), topo(24, 8, 8, 1, false, 8));
+        // Two cores parked: not counted (and the plan's masks stay as they
+        // were).
+        let m = machine(6, 2, |_| 0, |_| 0, &[32 * MB]);
+        assert_eq!(shape(&m, 0xc00), topo(10, 5, 5, 1, false, 10));
+        // Nothing known, or every processor parked: not empty.
+        assert_eq!(shape(&Machine::of(&[], &[]), 0).lps, 1);
+        assert_eq!(shape(&m, m.all()), topo(12, 6, 6, 1, false, 12));
+    }
+
+    /// `vk-sync-join` and `vk-heap-sync` stay in the home domain where there
+    /// are two; everywhere else they go where every other helper goes.
+    #[test]
+    fn shared_helpers_stay_home_on_two_domains() {
+        let shared = |m: &Machine, mode| {
+            let p = plan(m, mode, false);
+            check(m, &p);
+            (p.shared, p.helpers)
+        };
+        // 12T: nothing narrowed, so nothing to say.
+        let m = machine(6, 2, |_| 0, |_| 0, &[32 * MB]);
+        assert_eq!(shared(&m, 1), (None, None));
+        // One cache (9800X3D, 8C/16T): as the helpers.
+        let m = machine(8, 2, |_| 0, |_| 0, &[96 * MB]);
+        let (s, h) = shared(&m, 1);
+        assert_eq!(s, h);
+        assert_eq!(s.map(processors).as_deref(), Some("0-13"));
+        // 5900X: CCD0 less the kept core; the helpers also use CCD1.
+        let m = machine(12, 2, |_| 0, |c| usize::from(c >= 6), &[32 * MB, 32 * MB]);
+        let (s, h) = shared(&m, 1);
+        assert_eq!(s.map(processors).as_deref(), Some("0-9"));
+        assert_eq!(h.map(processors).as_deref(), Some("0-9,12-23"));
+        // 9950X3D.
+        let m = machine(16, 2, |_| 0, |c| usize::from(c >= 8), &[96 * MB, 32 * MB]);
+        let (s, _) = shared(&m, 1);
+        assert_eq!(s.map(processors).as_deref(), Some("0-13"));
+        // Numbered the other way round: the home is the second.
+        let m = machine(16, 2, |_| 0, |c| usize::from(c >= 8), &[32 * MB, 96 * MB]);
+        let (s, _) = shared(&m, 1);
+        assert_eq!(s.map(processors).as_deref(), Some("16-29"));
+        // Mode 2 (a strict split): as the helpers; mode 0: none.
+        let (s, h) = shared(&m, 2);
+        assert_eq!(s, h);
+        assert_eq!(shared(&m, 0), (None, None));
+        // `HELPERS_HOME` narrows the helpers already: the same.
+        let p = plan(&m, 1, true);
+        assert_eq!(p.shared, p.helpers);
+        // Two small domains under 16 logical processors: left alone.
+        let m = machine(4, 2, |_| 0, |c| usize::from(c >= 2), &[8 * MB, 8 * MB]);
+        assert_eq!(plan(&m, 1, false).shared, None);
+    }
+
     #[test]
     fn roles_by_name() {
         assert_eq!(role_of(""), Some((Role::Title, false)));
         assert_eq!(role_of("vk-pipe-submit"), Some((Role::Submit, true)));
         assert_eq!(role_of("vk-present"), Some((Role::Submit, true)));
-        assert_eq!(role_of("vk-heap-sync-1"), Some((Role::Helper, true)));
-        assert_eq!(role_of("vk-sync-join-4"), Some((Role::Helper, false)));
+        assert_eq!(role_of("vk-heap-sync-1"), Some((Role::SharedHelper, true)));
+        assert_eq!(role_of("vk-sync-join-4"), Some((Role::SharedHelper, false)));
         assert_eq!(role_of("vk-rel-0"), Some((Role::Helper, false)));
         assert_eq!(role_of("vk-pipeline-urgent"), Some((Role::Helper, false)));
         assert_eq!(role_of("vk-pipeline-3"), Some((Role::Background, false)));

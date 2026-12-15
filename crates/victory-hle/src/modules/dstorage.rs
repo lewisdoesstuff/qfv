@@ -412,10 +412,10 @@ struct Lanes {
 fn active_max() -> Option<usize> {
     static MAX: OnceLock<usize> = OnceLock::new();
     let max = *MAX.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_ACTIVE_MAX")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(4)
+        // `VICTORY_DSTORAGE_ACTIVE_MAX`, else from the host's topology: 4 on
+        // a 6-core CPU (`victory_mem::cpu`).
+        victory_gpu::init_cpu_topology();
+        victory_mem::cpu::threads(victory_mem::cpu::Pool::DstorageActiveMax)
     });
     (max > 0 && victory_gpu::w18b_opt()).then_some(max)
 }
@@ -501,12 +501,11 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         // `VICTORY_DSTORAGE_WORKERS=n`: n workers (1-64) instead of one a
-        // core, to measure whether more of them only contend.
-        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| (1..=64).contains(n))
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        // logical processor of the background's (4 to 16: 12 on a
+        // 12-thread CPU; `victory_mem::cpu`), to measure whether more of
+        // them only contend.
+        victory_gpu::init_cpu_topology();
+        let workers = victory_mem::cpu::threads(victory_mem::cpu::Pool::DstorageWorkers);
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()

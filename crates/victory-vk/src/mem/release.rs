@@ -940,14 +940,15 @@ fn hash_split_bytes_on() -> bool {
     })
 }
 
+/// Bytes the release's hash gives one more thread past 6 (`cpu::par_threads`).
+const HASH_GRAIN: usize = 512 << 10;
+/// Bytes the release's fills and copies give one more thread past 6.
+const COPY_GRAIN: usize = 256 << 10;
+
+/// Threads of the release's push (`VICTORY_VK_PUSH_THREADS`; default from
+/// the host's topology, 6 on a 12-thread CPU: [`victory_mem::cpu`]).
 fn push_threads() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_VK_PUSH_THREADS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(6)
-    })
+    victory_mem::cpu::threads(victory_mem::cpu::Pool::Push)
 }
 
 /// T2.3 v2 fix (run 1670): what [`run_parallel`] callers met at the pool
@@ -1095,9 +1096,10 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
     }
     static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
     let pool = POOL.get_or_init(|| {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8) - 1)
-            .unwrap_or(3);
+        // `VICTORY_VK_PAR_THREADS` / the host's topology: 7 workers (8 with
+        // the caller) on a 12-thread CPU, as `available_parallelism`
+        // clamped to 8 gave.
+        let workers = victory_mem::cpu::threads(victory_mem::cpu::Pool::VkPar);
         Pool {
             run_lock: Mutex::new(()),
             epoch: AtomicU64::new(0),
@@ -1823,7 +1825,15 @@ impl MemRelease {
                 }
                 let nf = jobs.len();
                 if nf > 0 {
-                    par_run(w28, threads.min(nf), nf, |tid, nthreads| {
+                    // One more thread past 6 for every 256 KiB copied
+                    // (`cpu::par_threads`; up to 6: `threads.min(nf)`).
+                    let fill_threads = victory_mem::cpu::par_threads(
+                        (nf as u64 * PAGE) as usize,
+                        COPY_GRAIN,
+                        threads,
+                    )
+                    .min(nf);
+                    par_run(w28, fill_threads, nf, |tid, nthreads| {
                         let step = nf.div_ceil(nthreads);
                         let lo = tid * step;
                         if lo >= nf {
@@ -1940,7 +1950,12 @@ impl MemRelease {
                         } else {
                             Vec::new()
                         };
-                        par_run(w28, threads, n, |tid, nthreads| {
+                        // One more thread past 6 for every 512 KiB hashed
+                        // (`cpu::par_threads`; up to 6: `threads`).
+                        let hash_bytes: u64 = pushes.iter().map(|(r, _)| u64::from(r.len)).sum();
+                        let hash_threads =
+                            victory_mem::cpu::par_threads(hash_bytes as usize, HASH_GRAIN, threads);
+                        par_run(w28, hash_threads, n, |tid, nthreads| {
                             let (lo, hi) = if ends.is_empty() {
                                 let step = n.div_ceil(nthreads);
                                 ((tid * step).min(n), ((tid + 1) * step).min(n))
@@ -2033,7 +2048,14 @@ impl MemRelease {
                             }
                             let nc = jobs.len();
                             if nc > 0 {
-                                par_run(w28, threads.min(nc), nc, |tid, nthreads| {
+                                // One more thread past 6 for every 256 KiB
+                                // copied (`cpu::par_threads`; up to 6:
+                                // `threads.min(nc)`).
+                                let copy_bytes: usize = jobs.iter().map(|j| j.2).sum();
+                                let copy_threads =
+                                    victory_mem::cpu::par_threads(copy_bytes, COPY_GRAIN, threads)
+                                        .min(nc);
+                                par_run(w28, copy_threads, nc, |tid, nthreads| {
                                     let step = nc.div_ceil(nthreads);
                                     let lo = tid * step;
                                     if lo >= nc {

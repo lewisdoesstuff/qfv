@@ -34,7 +34,6 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_ARENA_KEEP_EMPTY", "0"),
     ("VICTORY_VK_PIPE_EVICT_FRAMES", "18000"),
     ("VICTORY_VK_FETCH_BATCH", "1"),
-    ("VICTORY_VK_SYNC_THREADS", "6"),
     ("VICTORY_VK_SWAPCHAIN_IMAGES", "3"),
     ("VICTORY_CLWB_RECORD", "0"),
     ("VICTORY_CLWB_DIRTY", "0"),

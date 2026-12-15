@@ -1312,7 +1312,9 @@ unsafe fn read_uncached(dst: *mut u8, src: *const u8, len: usize, par: bool) {
         (from - s, to - from)
     };
     if par && len >= PAR_MIN && !crate::mem::release::in_pool() {
-        crate::mem::release::run_parallel(n.min(6), |tid, nt| {
+        // At most the texture pool's width (6 on a 12-thread CPU).
+        let width = victory_mem::cpu::threads(victory_mem::cpu::Pool::TexPar);
+        crate::mem::release::run_parallel(n.min(width), |tid, nt| {
             for c in tid * n / nt..(tid + 1) * n / nt {
                 let (o, l) = piece(c);
                 // SAFETY: the caller's; disjoint pieces of its ranges.
@@ -1959,7 +1961,8 @@ use stripe_hash::stripe_at;
 
 /// Hashes `n` stripes, `at(i)` giving stripe `i`'s `(address, len)`, into
 /// `out` (cleared first): on several threads when there are 16 or more
-/// (1 MiB and up), as the old hash did.
+/// (1 MiB and up; twice the pool's width from 8 threads up), as the old hash
+/// did, one more thread past 6 for every 4 stripes (`cpu::par_threads`).
 ///
 /// # Safety
 /// Every `at(i)` is readable for its length for the whole call, and nothing
@@ -1967,9 +1970,10 @@ use stripe_hash::stripe_at;
 unsafe fn hash_stripes(n: usize, at: impl Fn(usize) -> (usize, usize) + Sync, out: &mut Vec<u64>) {
     out.clear();
     out.resize(n, 0);
-    if n >= 16 {
+    let width = victory_mem::cpu::threads(victory_mem::cpu::Pool::TexPar);
+    if n >= 16.max(2 * width) {
         let h_ptr = out.as_mut_ptr() as usize;
-        crate::mem::release::run_parallel(n.min(6), |tid, nt| {
+        crate::mem::release::run_parallel(victory_mem::cpu::par_threads(n, 4, width), |tid, nt| {
             for i in tid * n / nt..(tid + 1) * n / nt {
                 let (addr, len) = at(i);
                 // SAFETY: the caller's contract.

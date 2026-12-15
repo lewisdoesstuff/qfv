@@ -51,6 +51,7 @@
 pub mod budget;
 pub mod committed;
 pub mod copy;
+pub mod cpu;
 pub mod dense;
 pub mod desc_feed;
 pub mod engine;
