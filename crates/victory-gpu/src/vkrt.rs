@@ -783,7 +783,14 @@ pub(crate) const R_REMAP_MISS: usize = 51;
 pub(crate) const R_MASK_CLEARED: usize = 52;
 pub(crate) const R_REMAP_NULL: usize = 53;
 pub(crate) const R_ACTIVE_MISS: usize = 54;
-const R_N: usize = 55;
+/// Async static BLAS compaction: queried, compacted, bytes saved (10 s).
+pub(crate) const R_COMPACT_QUERIED: usize = 55;
+pub(crate) const R_COMPACT_DONE: usize = 56;
+pub(crate) const R_COMPACT_SAVED_B: usize = 57;
+const R_N: usize = 58;
+
+/// Cumulative bytes reclaimed by async static BLAS compaction.
+static COMPACT_SAVED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// [`R_VB_CLASS`]'s slot of a vertex buffer's home class (`None`: it did
 /// not resolve).
@@ -1355,6 +1362,9 @@ mod host {
         /// `mapped_u32_ptr` of 16-byte host-visible coherent GPU remap stats
         /// blocks (`[u32; 4]`) inside `self.scratch`, harvested in `Drop`.
         remap_stats: Mutex<Vec<usize>>,
+        /// Pending compacted-size query results written into `self.scratch`
+        /// by `rt::record_compact_size_queries`, harvested in `Drop`.
+        compact_queries: Mutex<Vec<(rt::CompactQueryPool, usize, Vec<(u64, Arc<Owned>)>)>>,
         /// The kept decoded blocks this recording's builds read
         /// (`decode::DecodeCache`).
         decoded: Mutex<Vec<Arc<DecodedBlock>>>,
@@ -1376,6 +1386,7 @@ mod host {
                 held_refs: Mutex::new(Vec::new()),
                 liveness_tables: Mutex::new(Vec::new()),
                 remap_stats: Mutex::new(Vec::new()),
+                compact_queries: Mutex::new(Vec::new()),
                 decoded: Mutex::new(Vec::new()),
                 last_mark: Mutex::new(None),
             }
@@ -1417,6 +1428,11 @@ mod host {
             );
             let stats = std::mem::take(
                 self.remap_stats
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let compact_q = std::mem::take(
+                self.compact_queries
                     .get_mut()
                     .unwrap_or_else(|e| e.into_inner()),
             );
@@ -1466,12 +1482,22 @@ mod host {
                     }
                 }
                 if let Some(m) = manager() {
+                    if !compact_q.is_empty() {
+                        m.harvest_compact_queries(compact_q);
+                    }
                     if !tables.is_empty() {
                         m.harvest_liveness(&tables);
                     }
                     m.return_scratch(s);
                 } else {
+                    for (pool, _, _) in compact_q {
+                        pool.destroy(&self.b.dev);
+                    }
                     s.destroy(&self.b.dev);
+                }
+            } else {
+                for (pool, _, _) in compact_q {
+                    pool.destroy(&self.b.dev);
                 }
             }
         }
@@ -1581,6 +1607,11 @@ mod host {
         decode_cache: super::decode::DecodeCache,
         /// `victory_vk::rt::SIZES_STATS` at the last 10 s line.
         sizes_last: Mutex<[u64; 2]>,
+        /// Reusable query pools for static BLAS compacted-size queries.
+        compact_pools: Mutex<Vec<rt::CompactQueryPool>>,
+        /// Completed static BLASes queued for asynchronous `COMPACT` copy:
+        /// `(console_va, uncompacted_owned, compacted_size)`.
+        compact_queue: Mutex<std::collections::VecDeque<(u64, Arc<Owned>, u64)>>,
     }
 
     /// The manager, made at first use; `None` when hardware RT is not
@@ -1675,6 +1706,8 @@ mod host {
                 lru_evicted: AtomicU64::new(0),
                 decode_cache: super::decode::DecodeCache::new(),
                 sizes_last: Mutex::new([0; 2]),
+                compact_pools: Mutex::new(Vec::new()),
+                compact_queue: Mutex::new(std::collections::VecDeque::new()),
             })
         }
 
@@ -2146,6 +2179,15 @@ mod host {
                     REMAP_STATS[rt::remap::STAT_ACTIVE_MISS].load(Ordering::Relaxed),
                     REMAP_STATS[rt::remap::STAT_REMAP_NULL].load(Ordering::Relaxed),
                 ),
+                compact = %format_args!(
+                    "on={} q={} done={} saved={:.0}MB(tot={:.0}MB) pend={}",
+                    u8::from(rt::compact_on()),
+                    c[R_COMPACT_QUERIED],
+                    c[R_COMPACT_DONE],
+                    mb(c[R_COMPACT_SAVED_B]),
+                    mb(COMPACT_SAVED_TOTAL.load(Ordering::Relaxed)),
+                    self.compact_queue.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                ),
                 "vk RT: 10 s"
             );
         }
@@ -2263,13 +2305,17 @@ mod host {
         /// Keeps a replaced/evicted acceleration structure alive for 6 frames
         /// before allowing `Owned::drop` to schedule GPU-epoch destruction.
         fn defer_old(&self, old: Option<Entry>) {
+            self.defer_accel(old.map(|e| e.accel));
+        }
+
+        fn defer_accel(&self, accel: Option<Arc<Owned>>) {
             const GRACE_FRAMES: u64 = 6;
             let now = crate::frame::current();
             let mut expired = Vec::new();
             {
                 let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(e) = old {
-                    g.push_back((now, e.accel));
+                if let Some(a) = accel {
+                    g.push_back((now, a));
                 }
                 while let Some(&(f, _)) = g.front() {
                     if now.saturating_sub(f) >= GRACE_FRAMES {
@@ -2282,6 +2328,169 @@ mod host {
                 }
             }
             drop(expired);
+        }
+
+        fn take_compact_pool(&self) -> Option<rt::CompactQueryPool> {
+            const POOL_CAP: u32 = 256;
+            if let Some(p) = self
+                .compact_pools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop()
+            {
+                return Some(p);
+            }
+            rt::CompactQueryPool::new(&self.b.dev, POOL_CAP).ok()
+        }
+
+        fn return_compact_pool(&self, pool: rt::CompactQueryPool) {
+            const MAX_POOLS: usize = 16;
+            let mut g = self.compact_pools.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() < MAX_POOLS {
+                g.push(pool);
+            } else {
+                drop(g);
+                pool.destroy(&self.b.dev);
+            }
+        }
+
+        /// Reads compacted BLAS sizes written into `RtKeep`'s completed
+        /// `BuildScratch` and queues worthwhile candidates for async
+        /// compaction in subsequent `execute_op` calls.
+        fn harvest_compact_queries(
+            &self,
+            queries: Vec<(rt::CompactQueryPool, usize, Vec<(u64, Arc<Owned>)>)>,
+        ) {
+            const MAX_PENDING: usize = 4096;
+            const MIN_SAVED_BYTES: u64 = 4096;
+            let mut ready = Vec::new();
+            for (pool, ptr_usize, items) in queries {
+                if ptr_usize != 0 && !items.is_empty() {
+                    // SAFETY: `ptr_usize` points to `items.len()` u64s inside
+                    // `RtKeep`'s host-cached coherent scratch chunk, zeroed at
+                    // record time and completed before `RtKeep::drop`.
+                    let sizes =
+                        unsafe { std::slice::from_raw_parts(ptr_usize as *const u64, items.len()) };
+                    for ((va, owned), &compacted) in items.into_iter().zip(sizes) {
+                        let raw = owned.size();
+                        if compacted > 0
+                            && compacted < raw.saturating_sub(MIN_SAVED_BYTES)
+                            && compacted * 8 < raw * 7
+                        {
+                            ready.push((va, owned, compacted));
+                        }
+                    }
+                }
+                self.return_compact_pool(pool);
+            }
+            if ready.is_empty() {
+                return;
+            }
+            let mut q = self.compact_queue.lock().unwrap_or_else(|e| e.into_inner());
+            for item in ready {
+                if q.len() >= MAX_PENDING {
+                    break;
+                }
+                q.push_back(item);
+            }
+        }
+
+        /// Drains up to 32 queued static BLAS compaction candidates into `cb`
+        /// via `vkCmdCopyAccelerationStructureKHR(COMPACT)`, atomically
+        /// updates `as_map` + incremental `remap_cache` deltas, and defers
+        /// the large uncompacted BLASes for reclamation.
+        fn drain_compact_batch(&self, cb: vk::CommandBuffer, keep: &RtKeep) {
+            const COMPACT_PER_OP: usize = 32;
+            if !rt::compact_on() {
+                return;
+            }
+            let mut cands = Vec::new();
+            {
+                let mut q = self.compact_queue.lock().unwrap_or_else(|e| e.into_inner());
+                while cands.len() < COMPACT_PER_OP {
+                    let Some(c) = q.pop_front() else { break };
+                    cands.push(c);
+                }
+            }
+            if cands.is_empty() {
+                return;
+            }
+            let mut live: Vec<(u64, Arc<Owned>, u64)> = Vec::with_capacity(cands.len());
+            {
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                for (va, src, compacted_size) in cands {
+                    if live.iter().any(|(v, _, _)| *v == va) {
+                        continue;
+                    }
+                    if let Some(e) = map.get(&va)
+                        && e.kind == AsKind::Blas
+                        && !e.updatable
+                        && !e.aliased
+                        && Arc::ptr_eq(&e.accel, &src)
+                        && src.accel().is_some()
+                    {
+                        live.push((va, src, compacted_size));
+                    }
+                }
+            }
+            if live.is_empty() {
+                return;
+            }
+            let pairs: Vec<(&rt::Accel, u64)> = live
+                .iter()
+                .filter_map(|(_, src, sz)| src.accel().map(|a| (a, *sz)))
+                .collect();
+            if pairs.len() != live.len() {
+                return;
+            }
+            let dests = match rt::compact_blas_batch(&self.b.dev, cb, &pairs) {
+                Ok(d) => d,
+                Err(_) => return,
+            };
+            let new_owned: Vec<Arc<Owned>> =
+                dests.into_iter().map(|a| Owned::new(self.b, a)).collect();
+            {
+                let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
+                for ((_, src, _), dst) in live.iter().zip(&new_owned) {
+                    held.push(src.clone());
+                    held.push(dst.clone());
+                }
+            }
+            let mut olds = Vec::new();
+            let mut done_n = 0u64;
+            let mut saved_b = 0u64;
+            {
+                let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                let mut deltas = Vec::with_capacity(live.len());
+                for ((va, src, _), dst) in live.into_iter().zip(new_owned) {
+                    if let Some(e) = map.get_mut(&va)
+                        && e.kind == AsKind::Blas
+                        && !e.updatable
+                        && !e.aliased
+                        && Arc::ptr_eq(&e.accel, &src)
+                    {
+                        let saved = src.size().saturating_sub(dst.size());
+                        let old = std::mem::replace(&mut e.accel, dst.clone());
+                        deltas.push((va, dst.address(), dst));
+                        olds.push(old);
+                        done_n += 1;
+                        saved_b += saved;
+                    }
+                }
+                if !deltas.is_empty() {
+                    let new_gen = self.blas_gen.fetch_add(1, Ordering::Release) + 1;
+                    let mut st = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    st.record_blas_deltas(new_gen, deltas.into_iter());
+                }
+            }
+            for old in olds {
+                self.defer_accel(Some(old));
+            }
+            if done_n > 0 {
+                rt10(R_COMPACT_DONE, done_n);
+                rt10(R_COMPACT_SAVED_B, saved_b);
+                COMPACT_SAVED_TOTAL.fetch_add(saved_b, Ordering::Relaxed);
+            }
         }
 
         pub(super) fn title_memory_freed(&self, start: u64, len: u64) {
@@ -2388,6 +2597,10 @@ mod host {
             };
             match op {
                 VkRtOp::Build(builds) => {
+                    // Async static BLAS compaction: drain up to 32 completed
+                    // static BLASes before any TLAS build in this op so the
+                    // TLAS immediately picks up their compacted addresses.
+                    self.drain_compact_batch(cb, keep);
                     // Wave 19A bit 4: the flags of the static BLASes built now.
                     rt::set_static_fast_trace(
                         crate::vkrt::w19a_bits() & crate::vkrt::W19A_STATIC_TRACE != 0,
@@ -2752,14 +2965,22 @@ mod host {
                 .zip(plans)
                 .filter(|(_, p)| p.same.is_none());
             let mut new_entries: Vec<(u64, Entry)> = Vec::new();
+            let mut compact_cands: Vec<(u64, Arc<Owned>, vk::AccelerationStructureKHR)> =
+                Vec::new();
+            const COMPACT_MIN_BYTES: u64 = 16 * 1024;
+            let do_compact = rt::compact_on();
             for (out, ((b, named), p)) in outs.into_iter().zip(to_build) {
                 let BlasOut { made, refit } = out;
                 let content = p.content.unwrap_or(0);
                 let size = match (made, p.into) {
                     (Some(accel), _) => {
                         let size = accel.size;
+                        let handle = accel.handle;
                         let owned = Owned::new(self.b, accel);
                         held.push(owned.clone());
+                        if do_compact && !p.updatable && size >= COMPACT_MIN_BYTES {
+                            compact_cands.push((b.dest_va, owned.clone(), handle));
+                        }
                         new_entries.push((
                             b.dest_va,
                             Entry::new(AsKind::Blas, owned, p.shape, p.updatable, p.desc)
@@ -2787,6 +3008,34 @@ mod host {
                 count(S_BLAS, "BLAS builds");
             }
             drop(held);
+            if !compact_cands.is_empty() {
+                let mut cq = keep
+                    .compact_queries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut idx = 0;
+                while idx < compact_cands.len() {
+                    let Some(pool) = self.take_compact_pool() else {
+                        break;
+                    };
+                    let end = (idx + pool.cap()).min(compact_cands.len());
+                    let handles: Vec<vk::AccelerationStructureKHR> =
+                        compact_cands[idx..end].iter().map(|(_, _, h)| *h).collect();
+                    match rt::record_compact_size_queries(&self.b.dev, cb, &pool, scratch, &handles)
+                    {
+                        Ok(Some((ptr, n))) if n > 0 => {
+                            let items: Vec<(u64, Arc<Owned>)> = compact_cands[idx..idx + n]
+                                .iter()
+                                .map(|(va, o, _)| (*va, o.clone()))
+                                .collect();
+                            rt10(R_COMPACT_QUERIED, n as u64);
+                            cq.push((pool, ptr, items));
+                        }
+                        _ => self.return_compact_pool(pool),
+                    }
+                    idx = end;
+                }
+            }
             self.insert_blas_entries(new_entries);
             built
         }

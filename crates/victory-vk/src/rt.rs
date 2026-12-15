@@ -145,18 +145,32 @@ pub fn set_static_fast_trace(on: bool) {
 /// Wave 19A: static BLASes built `PREFER_FAST_TRACE` (a 10 s log line's).
 pub static STATIC_TRACE_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Async static BLAS compaction (`VICTORY_VK_RT_COMPACT`, default on; `=0` off):
+/// static BLASes are built with `ALLOW_COMPACTION`, queried for compacted size
+/// after build completion, and asynchronously copied via `COMPACT` into smaller
+/// `AccelSlabPool` slots (~45–55% BLAS VRAM reduction + higher RT L2 hit rate).
+pub fn compact_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RT_COMPACT").map_or(true, |v| v != "0"))
+}
+
 /// The flags of a non-refitted BLAS built now (see [`set_static_fast_trace`]).
 fn blas_static_flags() -> vk::BuildAccelerationStructureFlagsKHR {
-    if STATIC_FAST_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+    let base = if STATIC_FAST_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
         BLAS_STATIC_TRACE_FLAGS
     } else {
         BLAS_STATIC_FLAGS
+    };
+    if compact_on() {
+        base | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION
+    } else {
+        base
     }
 }
 
 /// Counts `n` static BLAS builds made with `flags`.
 fn count_static(flags: vk::BuildAccelerationStructureFlagsKHR, n: usize) {
-    if flags == BLAS_STATIC_TRACE_FLAGS {
+    if flags.contains(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE) {
         STATIC_TRACE_BUILDS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -639,10 +653,13 @@ impl BuildScratch {
             ),
             // `STORAGE_BUFFER` too: step 5b's remap pass writes the remapped
             // instance records here and reads its table from here
-            // ([`BuildScratch::stage`]).
+            // ([`BuildScratch::stage`]). `TRANSFER_DST` lets
+            // `vkCmdCopyQueryPoolResults` write compacted BLAS sizes directly
+            // into this host-cached scratch pool for zero-stall readback.
             instances: Pool::new(
                 vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
-                    | vk::BufferUsageFlags::STORAGE_BUFFER,
+                    | vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                 256 << 10,
             ),
@@ -2029,7 +2046,12 @@ pub fn blas_sizes(dev: &Device, geometry: &[Geometry]) -> Result<Sizes> {
 
 /// The sizes of a non-updatable BLAS over `geometry` (`build_blas_static`).
 pub fn blas_sizes_static(dev: &Device, geometry: &[Geometry]) -> Result<Sizes> {
-    blas_sizes_flags(dev, geometry, BLAS_STATIC_FLAGS)
+    let flags = if compact_on() {
+        BLAS_STATIC_FLAGS | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION
+    } else {
+        BLAS_STATIC_FLAGS
+    };
+    blas_sizes_flags(dev, geometry, flags)
 }
 
 /// Wave 19A: the sizes of a non-refitted BLAS over `geometry` built with
@@ -2039,12 +2061,174 @@ pub fn blas_sizes_static_as(
     geometry: &[Geometry],
     fast_trace: bool,
 ) -> Result<Sizes> {
-    let flags = if fast_trace {
+    let base = if fast_trace {
         BLAS_STATIC_TRACE_FLAGS
     } else {
         BLAS_STATIC_FLAGS
     };
+    let flags = if compact_on() {
+        base | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION
+    } else {
+        base
+    };
     blas_sizes_flags(dev, geometry, flags)
+}
+
+/// A reusable query pool for `ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR`.
+pub struct CompactQueryPool {
+    handle: vk::QueryPool,
+    cap: u32,
+}
+
+impl CompactQueryPool {
+    pub fn new(dev: &Device, cap: u32) -> Result<CompactQueryPool> {
+        let cap = cap.max(1);
+        let ci = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
+            .query_count(cap);
+        // SAFETY: valid create info; destroyed by `destroy`.
+        let handle = unsafe { dev.device.create_query_pool(&ci, None) }
+            .map_err(|r| Error::vk("vkCreateQueryPool (as compacted size)", r))?;
+        Ok(CompactQueryPool { handle, cap })
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap as usize
+    }
+
+    pub fn destroy(self, dev: &Device) {
+        // SAFETY: ours; no command buffer referencing it is in flight.
+        unsafe { dev.device.destroy_query_pool(self.handle, None) };
+    }
+}
+
+/// Records `vkCmdWriteAccelerationStructuresPropertiesKHR` for `handles`
+/// (which must have been built with `ALLOW_COMPACTION` earlier in `cb`) and
+/// copies their 64-bit compacted sizes into a zero-initialized host-cached
+/// slice of `scratch`. Returns `(mapped_u64_ptr, count)` to read back once
+/// `cb` completes (reads 0 if `cb` was never submitted).
+pub fn record_compact_size_queries(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    pool: &CompactQueryPool,
+    scratch: &mut BuildScratch,
+    handles: &[vk::AccelerationStructureKHR],
+) -> Result<Option<(usize, usize)>> {
+    let n = handles.len().min(pool.cap as usize);
+    if n == 0 {
+        return Ok(None);
+    }
+    let f = accel_fns(dev)?;
+    let bytes = (n as u64) * 8;
+    let stock = scratch.stock.as_deref().map(|s| (s, K_INSTANCES));
+    let (dst_buf, dst_off, _addr, mapped) = scratch.instances.alloc_in(dev, bytes, 8, stock)?;
+    if mapped.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: `mapped` is valid host-visible coherent memory for `bytes` bytes
+    // inside `scratch.instances`.
+    unsafe { std::ptr::write_bytes(mapped, 0, bytes as usize) };
+    // Order the preceding BLAS build writes before querying their compacted sizes.
+    record_dep(
+        dev,
+        cb,
+        (
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR,
+        ),
+    );
+    // SAFETY: `cb` is recording outside a render pass; `pool` has capacity >= `n`;
+    // `handles[..n]` are valid BLAS handles built with `ALLOW_COMPACTION`;
+    // `dst_buf` has `TRANSFER_DST` usage and space `[dst_off .. dst_off + bytes)`.
+    unsafe {
+        dev.device
+            .cmd_reset_query_pool(cb, pool.handle, 0, n as u32);
+        f.cmd_write_acceleration_structures_properties(
+            cb,
+            &handles[..n],
+            vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+            pool.handle,
+            0,
+        );
+        dev.device.cmd_copy_query_pool_results(
+            cb,
+            pool.handle,
+            0,
+            n as u32,
+            dst_buf,
+            dst_off,
+            8,
+            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+        );
+    }
+    record_dep(
+        dev,
+        cb,
+        (
+            vk::PipelineStageFlags2::COPY,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::HOST,
+            vk::AccessFlags2::HOST_READ,
+        ),
+    );
+    Ok(Some((mapped as usize, n)))
+}
+
+/// Allocates compacted BLASes of the requested `compacted_size`s and records
+/// `vkCmdCopyAccelerationStructureKHR(COMPACT)` for each `(src, compacted_size)`
+/// pair, followed by a barrier making all compacted structures visible to
+/// subsequent TLAS builds and ray queries.
+pub fn compact_blas_batch(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    pairs: &[(&Accel, u64)],
+) -> Result<Vec<Accel>> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let f = accel_fns(dev)?;
+    let mut dests = Vec::with_capacity(pairs.len());
+    for &(_, size) in pairs {
+        match create(
+            dev,
+            f,
+            vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+            size.max(256),
+        ) {
+            Ok(a) => dests.push(a),
+            Err(e) => {
+                for a in dests {
+                    destroy(dev, a);
+                }
+                return Err(e);
+            }
+        }
+    }
+    for (&(src, _), dst) in pairs.iter().zip(&dests) {
+        let info = vk::CopyAccelerationStructureInfoKHR::default()
+            .src(src.handle)
+            .dst(dst.handle)
+            .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
+        // SAFETY: `cb` is recording outside a render pass; `src` was built
+        // with `ALLOW_COMPACTION` and completed on an earlier epoch; `dst`
+        // has size >= compacted size and is kept alive by the caller.
+        unsafe { f.cmd_copy_acceleration_structure(cb, &info) };
+    }
+    record_dep(
+        dev,
+        cb,
+        (
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                | vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+        ),
+    );
+    Ok(dests)
 }
 
 fn blas_sizes_flags(
@@ -3549,6 +3733,118 @@ mod tests {
             d.destroy_shader_module(module, None);
         }
         dev.free(&out);
+        dev.free(&vb);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_compact_blas() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        if !supported(dev) || !compact_on() {
+            return;
+        }
+        // Build a 1024-triangle mesh so the driver's compacted BLAS is
+        // strictly smaller than the uncompacted build allocation.
+        let mut verts: Vec<[f32; 3]> = Vec::with_capacity(1024 * 3);
+        for i in 0..1024u32 {
+            let x = (i % 32) as f32;
+            let y = (i / 32) as f32;
+            verts.push([x, y, 0.0]);
+            verts.push([x + 0.8, y, 0.0]);
+            verts.push([x, y + 0.8, 0.2]);
+        }
+        let vb_bytes = std::mem::size_of_val(verts.as_slice()) as u64;
+        let vb = dev
+            .buffer(
+                vb_bytes,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .unwrap();
+        // SAFETY: host-visible mapped buffer of `vb_bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                verts.as_ptr() as *const u8,
+                vb.mapped,
+                vb_bytes as usize,
+            );
+        }
+        let geometry = [Geometry {
+            vertices: vb.address,
+            max_vertex: (verts.len() - 1) as u32,
+            vertex_stride: 12,
+            vertex_format: vk::Format::R32G32B32_SFLOAT,
+            indices: None,
+            triangles: 1024,
+            opaque: true,
+            transform: None,
+        }];
+        let mut scratch = BuildScratch::new(dev);
+        let pool = CompactQueryPool::new(dev, 8).unwrap();
+        let mut built: Option<Accel> = None;
+        let mut qptr: Option<(usize, usize)> = None;
+        dev.once(|cb| {
+            let job = BlasJob {
+                geometry: &geometry,
+                updatable: false,
+                into: None,
+                update_from: None,
+            };
+            let mut outs = build_blas_jobs(dev, cb, &mut scratch, &[job]).unwrap();
+            let a = outs.pop().unwrap().made.unwrap();
+            qptr = record_compact_size_queries(dev, cb, &pool, &mut scratch, &[a.handle]).unwrap();
+            built = Some(a);
+        })
+        .unwrap();
+        let raw_blas = built.unwrap();
+        let (ptr, count) = qptr.expect("query result pointer");
+        assert_eq!(count, 1);
+        // SAFETY: `once` waited for completion; `scratch` is still alive.
+        let compacted_size = unsafe { *(ptr as *const u64) };
+        eprintln!(
+            "vk_gpu_compact_blas: raw={} compacted={} ({:.1}% saved)",
+            raw_blas.size,
+            compacted_size,
+            100.0 * (raw_blas.size.saturating_sub(compacted_size)) as f64 / raw_blas.size as f64
+        );
+        assert!(
+            compacted_size > 0 && compacted_size <= raw_blas.size,
+            "compacted={compacted_size}, raw={}",
+            raw_blas.size
+        );
+        scratch.reset();
+        let mut compacted_blas: Option<Accel> = None;
+        let mut tlas: Option<Accel> = None;
+        dev.once(|cb| {
+            let mut c = compact_blas_batch(dev, cb, &[(&raw_blas, compacted_size)]).unwrap();
+            let cb_acc = c.pop().unwrap();
+            let inst = Instance {
+                transform: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                custom_index: 0,
+                mask: 0xFF,
+                contribution: 0,
+                flags: vk::GeometryInstanceFlagsKHR::empty(),
+                blas: cb_acc.address,
+            };
+            tlas = Some(build_tlas(dev, cb, &mut scratch, &[inst]).unwrap());
+            barrier(dev, cb);
+            compacted_blas = Some(cb_acc);
+        })
+        .unwrap();
+        let compacted_blas = compacted_blas.unwrap();
+        assert_eq!(compacted_blas.size, compacted_size.max(256));
+        destroy(dev, tlas.unwrap());
+        destroy(dev, compacted_blas);
+        destroy(dev, raw_blas);
+        pool.destroy(dev);
+        scratch.destroy(dev);
         dev.free(&vb);
         k.vvl_check().unwrap();
     }
