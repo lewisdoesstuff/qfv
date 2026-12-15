@@ -127,6 +127,11 @@ impl FenceVk {
     /// waiters.
     pub(crate) fn cpu_signal(&self, value: u64) -> HRESULT {
         self.b.submit.cpu_signal(&self.slot, value);
+        // The title's wait sleeping on the slot (`VICTORY_OPT_FENCE_WAIT`);
+        // the card's stores wake it through the watcher instead
+        // (`crate::fence_wait::wake_sleepers`).
+        #[cfg(windows)]
+        crate::fence_wait::wake(self.slot.cpu);
         S_OK
     }
 

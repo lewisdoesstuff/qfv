@@ -191,6 +191,28 @@ pub fn run(
         }
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::frame_rate::apply_asked(image.base(), size) };
+        // The title's fence busy-wait (VICTORY_OPT_FENCE_WAIT, on for the
+        // 1.0.2.1 build unless `=0`/`off`; from ka1qux/clancy-larp, GPL-3.0):
+        // it sleeps on the fence word, woken by our fence stores.
+        victory_gpu::fence_wait::install(
+            hash.as_str(),
+            image.base(),
+            size,
+            |target, entry, rip_relative, hook, original| {
+                // SAFETY: the image is mapped, the site is for its hash (the
+                // entry bytes are compared before anything is written), and
+                // nothing of it has run yet; the hook has the wait's ABI.
+                unsafe {
+                    victory_loader::streamed_wcheap_hooks::detour(
+                        target,
+                        entry,
+                        rip_relative,
+                        hook,
+                        original,
+                    )
+                }
+            },
+        );
         // Streamed textures' engine hooks (VICTORY_VK_MIPS_HOOKS, default on
         // for the 1.0.2.1 build under vk; ported from larp, GPL-3.0): the
         // title's mip streaming and loaded textures served under handles.

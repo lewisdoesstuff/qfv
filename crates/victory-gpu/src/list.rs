@@ -298,6 +298,10 @@ pub(crate) extern "system" fn reset(this: This, allocator: This, pipeline: This)
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    // The thread records the title's frame (`VICTORY_RECORD_PRIORITY`; a
+    // test's threads keep theirs).
+    #[cfg(all(windows, not(test)))]
+    crate::record_priority::on_reset();
     // Under vk the old recording is dropped (its arena goes back) and a new
     // one begins (P5); the upload memory of the old one goes as it does
     // below.

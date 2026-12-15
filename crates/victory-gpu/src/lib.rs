@@ -521,6 +521,14 @@ pub mod device;
 mod draw;
 pub mod dxgi;
 pub mod fence;
+/// The title's fence busy-wait, replaced (`VICTORY_OPT_FENCE_WAIT`; from
+/// ka1qux/clancy-larp, GPL-3.0).
+#[cfg(windows)]
+pub mod fence_wait;
+/// The title's list-recording threads raised to `THREAD_PRIORITY_HIGHEST`
+/// (`VICTORY_RECORD_PRIORITY`; from ka1qux/clancy-larp, GPL-3.0).
+#[cfg(windows)]
+mod record_priority;
 #[cfg(all(windows, feature = "vk"))]
 mod sync_join;
 // `VICTORY_SIGNAL_TIMES`: the title's queue signals, call to fence set.

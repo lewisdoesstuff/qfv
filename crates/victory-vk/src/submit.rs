@@ -752,6 +752,21 @@ pub fn set_queue_dry_hook(f: fn(usize)) {
     let _ = QUEUE_DRY_HOOK.set(f);
 }
 
+/// Called by the watcher when any queue's completed value has moved since
+/// its last look: the card's stores of title fence values
+/// ([`Submitter::signal_title_fence`]) behind those values are visible to
+/// the host now. victory-gpu's `fence_wait` (`VICTORY_OPT_FENCE_WAIT`)
+/// wakes the title threads that sleep on a fence word with it, as no CPU
+/// store does for a value the card wrote. Set once
+/// ([`set_completed_hook`]); it must be cheap and never block (it runs on
+/// the watcher thread).
+static COMPLETED_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets the [`COMPLETED_HOOK`] (the first call wins).
+pub fn set_completed_hook(f: fn()) {
+    let _ = COMPLETED_HOOK.set(f);
+}
+
 /// The queues that went dry since the watcher's last look (`was_dry`, then
 /// updated): `handed` and `done` as in [`note_card_idle`].
 fn dry_edges(was_dry: &mut [bool; 3], handed: &[u64; 3], done: &[u64; 3]) -> [bool; 3] {
@@ -2557,6 +2572,8 @@ const IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 fn watch(sh: Arc<Shared>) {
     // W39-3: each queue's dryness at the last look (all dry at the start).
     let mut was_dry = [true; 3];
+    // The completed values at the last look ([`COMPLETED_HOOK`]).
+    let mut was_done = [0u64; 3];
     while !sh.stop.load(Ordering::Acquire) {
         let done = match sh.completed() {
             Ok(done) => {
@@ -2580,6 +2597,12 @@ fn watch(sh: Arc<Shared>) {
             }
         };
         sh.fire_waiters();
+        if done.0 != was_done {
+            was_done = done.0;
+            if let Some(hook) = COMPLETED_HOOK.get() {
+                hook();
+            }
+        }
         let (busy, handed, blocked, flips) = {
             let mut st = lock(&sh.st);
             st.core.completed(done.0);

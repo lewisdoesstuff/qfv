@@ -149,6 +149,9 @@ pub(crate) fn set(this: This, value: u64) {
     debug_assert!(fence.vk.is_none(), "fence::set reached with a vk fence");
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    // The title's wait sleeping on the word (`VICTORY_OPT_FENCE_WAIT`).
+    #[cfg(windows)]
+    crate::fence_wait::wake(&raw const fence.value);
     #[cfg(all(windows, feature = "diagnostics"))]
     pace::reached(this, &fence.asked, value);
     waiters.retain(|&(wanted, event)| {
