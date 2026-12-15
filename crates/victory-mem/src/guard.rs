@@ -456,6 +456,63 @@ pub struct RemapModes {
     pub exact: bool,
 }
 
+/// H18b-C (`VICTORY_VK_HOT_REARM`, default off; `=1`/`on` enables; off in unit
+/// tests unless a table forces it, [`GuardTable::force_hot_rearm`]): a hot
+/// unit the pre-judge found unchanged at [`hot_rearm_streak`] releases in a
+/// row ([`GuardTable::prejudge_hot_into`] counts them, `PageGuard::streak`)
+/// is re-armed for its re-check at the next aging pass, as a unit whose
+/// countdown ran out is (`probe`: the same arm ops, the same verdict at the
+/// following pass, the same `take_unkept` return of its kept run). A store
+/// to it faults and keeps it hot; none, and it cools. At most
+/// [`hot_rearm_max`] units an aging pass (no protection-change bursts).
+///
+/// Kept opt-in (default off): run 2412 (streak 64) re-armed 8,034 units/10 s
+/// and added +16.6k write faults (+900 ms/10 s on title threads) and +3.5 ms/f
+/// in `release_before_ms` because the title rewrites those pages with equal
+/// bytes.
+pub fn hot_rearm_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(test)
+            && std::env::var("VICTORY_VK_HOT_REARM")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+/// The unchanged pre-judge releases in a row that re-arm a hot unit
+/// (`VICTORY_VK_HOT_REARM_STREAK`, default 64, 1..=255).
+pub fn hot_rearm_streak() -> u8 {
+    static S: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_VK_HOT_REARM_STREAK")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(64, |n| n.clamp(1, 255) as u8)
+    })
+}
+
+/// The most units [`hot_rearm_on`] re-arms in one aging pass
+/// (`VICTORY_VK_HOT_REARM_MAX`, default 512; 0 = none).
+pub fn hot_rearm_max() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("VICTORY_VK_HOT_REARM_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(512)
+    })
+}
+
+/// H18b-C: `[units re-armed by their streak, passes that hit the cap]` since
+/// the last [`take_hot_rearm_counts`].
+static HOT_REARM_C: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Takes and zeroes `[rearmed, capped]` (the `hot_prejudge[...]` line).
+pub fn take_hot_rearm_counts() -> [u64; 2] {
+    std::array::from_fn(|i| HOT_REARM_C[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// The hot policy in force for one `after_push` (read once per call).
 #[derive(Clone, Copy)]
 struct HotRule {
@@ -526,6 +583,10 @@ struct PageGuard {
     /// Wave 50: units whose hash actually differed at least once during the
     /// current frame (cleared on each frame roll in `after_push`).
     changed_frame: u16,
+    /// H18b-C ([`hot_rearm_on`]): per unit, the pre-judge releases in a row
+    /// that found it unchanged (saturating; 0 after a change, a turn hot or
+    /// a re-arm).
+    streak: [u8; N],
     /// Fault bits per submission: `hist[0]` is submission `hist_sub`,
     /// `hist[i]` the one `i` before it ([`HOT_WINDOW_LONG`] kept).
     hist: [u16; WL],
@@ -572,6 +633,7 @@ impl PageGuard {
             probe: 0,
             hashed: 0,
             changed_frame: 0,
+            streak: [0; N],
             hist: [0; WL],
             hist_sub: sub,
             age: [0; N],
@@ -816,6 +878,9 @@ struct Inner {
     finalized: Vec<(PhysPage, u16)>,
     /// This table's keep-open rule, over [`keep_open_on`] (tests).
     keep_force: Option<bool>,
+    /// H18b-C: this table's `(on, streak, max)`, over [`hot_rearm_on`],
+    /// [`hot_rearm_streak`] and [`hot_rearm_max`] (tests).
+    hot_rearm_force: Option<(bool, u8, u32)>,
     /// This table's [`crate::w23b::on`] rule for the sequential run-open
     /// (tests; `None`: the process-wide switch, off in unit tests).
     w23b_force: Option<bool>,
@@ -1410,6 +1475,7 @@ impl GuardTable {
                 watch,
                 finalized: Vec::new(),
                 keep_force: None,
+                hot_rearm_force: None,
                 w23b_force: None,
                 w28b_force: None,
                 armed_final_force: None,
@@ -1443,6 +1509,12 @@ impl GuardTable {
     /// This table's [`keep_open_on`] rule, whatever the process-wide one is.
     pub fn force_keep_open(&self, on: bool) {
         self.lock().keep_force = Some(on);
+    }
+
+    /// H18b-C: this table's streak re-arm (`on`, `streak` releases, at most
+    /// `max` units an aging pass), whatever the process-wide one is (tests).
+    pub fn force_hot_rearm(&self, on: bool, streak: u8, max: u32) {
+        self.lock().hot_rearm_force = Some((on, streak.max(1), max));
     }
 
     /// This table's [`crate::finals::finals_armed`] rule, whatever the
@@ -1831,6 +1903,7 @@ impl GuardTable {
             sub_frame,
             finalized,
             keep_force,
+            hot_rearm_force,
             armed_final_force,
             rest_pages,
             rest_ticks,
@@ -1839,6 +1912,11 @@ impl GuardTable {
         } = &mut *inner;
         let w28 = w28b_force.unwrap_or_else(crate::w28b::on);
         let rule = HotRule::now(keep_force.unwrap_or_else(keep_open_on));
+        // H18b-C: the streak re-arm in force, and its budget for this pass.
+        let (rearm_on, rearm_streak, rearm_max) = hot_rearm_force
+            .unwrap_or_else(|| (hot_rearm_on(), hot_rearm_streak(), hot_rearm_max()));
+        let mut rearm_left = if rearm_on { rearm_max } else { 0 };
+        let (mut streak_rearmed, mut streak_capped) = (0u64, false);
         let arm_finals = armed_final_force.unwrap_or_else(crate::finals::finals_armed);
         let rest_ticks = *rest_ticks;
         let now_t = rest_now();
@@ -1908,6 +1986,7 @@ impl GuardTable {
                     }
                     if g.probe & bit != 0 {
                         g.probe &= !bit;
+                        g.streak[u] = 0;
                         if since_rearm & bit != 0 {
                             // Faulted since the re-arm: still hot (and open).
                             g.age[u] = rule.recheck;
@@ -1923,10 +2002,24 @@ impl GuardTable {
                         // A countdown set under the other rule may be
                         // longer than this one's: never past it.
                         g.age[u] = g.age[u].min(rule.recheck).saturating_sub(rule.cool);
-                        if g.age[u] == 0 {
+                        // H18b-C: unchanged at `rearm_streak` pre-judged
+                        // releases in a row: its re-check now, the same
+                        // probe as a countdown that ran out.
+                        let mut by_streak = false;
+                        if g.age[u] != 0 && rearm_on && g.streak[u] >= rearm_streak {
+                            if rearm_left > 0 {
+                                rearm_left -= 1;
+                                by_streak = true;
+                                streak_rearmed += 1;
+                            } else {
+                                streak_capped = true;
+                            }
+                        }
+                        if g.age[u] == 0 || by_streak {
                             g.armed |= bit;
                             g.probe |= bit;
                             rearm |= bit;
+                            g.streak[u] = 0;
                         }
                     }
                 }
@@ -1936,6 +2029,13 @@ impl GuardTable {
                 }
                 g.hot != 0
             });
+        }
+
+        if streak_rearmed != 0 {
+            HOT_REARM_C[0].fetch_add(streak_rearmed, std::sync::atomic::Ordering::Relaxed);
+        }
+        if streak_capped {
+            HOT_REARM_C[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
         // Pushed runs: re-arm the open units (whole units, whatever part of
@@ -2005,6 +2105,7 @@ impl GuardTable {
                     g.hot |= bit;
                     g.rest &= !bit;
                     g.age[u as usize] = rule.recheck;
+                    g.streak[u as usize] = 0;
                     c.hot_units += 1;
                     hot_pages.insert(r.page);
                 } else if rest_ticks != 0
@@ -2378,6 +2479,7 @@ impl GuardTable {
                     g.hashes[u] = r.hashes[u];
                     g.hashed |= bit;
                     g.changed_frame |= bit;
+                    g.streak[u] = 0;
                 }
             }
             if !differs {
@@ -2412,8 +2514,17 @@ impl GuardTable {
         out.clear();
         out.reserve(runs.len());
         let mut inner = self.lock();
-        let Inner { pages, c, .. } = &mut *inner;
-        let mut last: Option<(PhysPage, Option<&PageGuard>)> = None;
+        let Inner {
+            pages,
+            c,
+            hot_rearm_force,
+            ..
+        } = &mut *inner;
+        // H18b-C: kept units count their unchanged streak (only with the
+        // streak re-arm on: nothing else reads it).
+        let count_streak = hot_rearm_force.map_or_else(hot_rearm_on, |f| f.0);
+        let mut last_page: Option<PhysPage> = None;
+        let mut last: Option<&mut PageGuard> = None;
         let mut drops = 0u64;
         for r in runs {
             let Some(r) = r else {
@@ -2424,15 +2535,11 @@ impl GuardTable {
                 out.push(Prejudged::Other);
                 continue;
             }
-            let g = match last {
-                Some((p, g)) if p == r.run.page => g,
-                _ => {
-                    let g = pages.get(&r.run.page);
-                    last = Some((r.run.page, g));
-                    g
-                }
-            };
-            let Some(g) = g else {
+            if last_page != Some(r.run.page) {
+                last = pages.get_mut(&r.run.page);
+                last_page = Some(r.run.page);
+            }
+            let Some(g) = last.as_deref_mut() else {
                 out.push(Prejudged::Other);
                 continue;
             };
@@ -2447,6 +2554,11 @@ impl GuardTable {
             let same = g.hashed & mask == mask && g.hashes[first..end] == r.hashes[first..end];
             if same {
                 drops += (r.end - r.first) as u64;
+                if count_streak {
+                    for s in &mut g.streak[first..end] {
+                        *s = s.saturating_add(1);
+                    }
+                }
                 out.push(Prejudged::Kept);
             } else {
                 out.push(Prejudged::Changed);
@@ -2500,6 +2612,7 @@ impl GuardTable {
                     g.hashes[u] = r.hashes[u];
                     g.hashed |= bit;
                     g.changed_frame |= bit;
+                    g.streak[u] = 0;
                 }
             }
             if !differs {
@@ -2593,6 +2706,7 @@ impl GuardTable {
                 differs = true;
                 g.hashes[u] = hashes[u];
                 g.hashed |= bit;
+                g.streak[u] = 0;
             }
         }
         if !differs {

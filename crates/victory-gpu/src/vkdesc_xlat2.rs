@@ -17,7 +17,7 @@
 //! The dense array grows by chunks that are never moved or freed while the
 //! cache lives, so readers never see memory go.
 
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering, fence};
 
 /// Payload words per entry (beside the key, sequence number and span).
 pub(crate) const WORDS: usize = 3;
@@ -79,17 +79,6 @@ impl Slot {
         Ok((ver, start, len, w))
     }
 
-    /// The value kept for `key`, if one is whole and `valid(start, len, ver)`;
-    /// else why not.
-    #[inline]
-    fn read<V: Pack>(&self, key: u64, valid: impl Fn(u64, u64, u64) -> bool) -> Result<V, Why> {
-        let (ver, start, len, w) = self.read_raw(key)?;
-        if !valid(start, len, ver) {
-            return Err(Why::Stale);
-        }
-        V::unpack(start, len, w).ok_or(Why::Absent)
-    }
-
     /// Keeps `(start, len, w)` for `key` made at `ver`; false if another
     /// writer is in (nothing waits).
     #[inline]
@@ -121,9 +110,29 @@ pub(crate) const CHUNK_BITS: u32 = 12;
 const CHUNK: usize = 1 << CHUNK_BITS;
 /// Chunks at most: entries `0..4M` of the view table.
 pub(crate) const MAX_CHUNKS: usize = 1024;
-/// Entries of the direct-mapped table (constant and placed views; 8 MiB,
+/// Entries of the hashed table (constant and placed views; 8 MiB,
 /// Wave H2b: halved collision rate vs 16 bits while fitting cleanly in L3).
 pub(crate) const HASHED_BITS: u32 = 17;
+/// H18b-A ([`xlat2_opt_on`]): the hashed table's ways per set; its sets.
+pub(crate) const WAYS: usize = 4;
+pub(crate) const SET_BITS: u32 = HASHED_BITS - WAYS.trailing_zeros();
+
+/// H18b-A (`VICTORY_VK_XLAT2_OPT`, default on; `=0`/`off` off): the hashed
+/// table is [`WAYS`]-way set-associative in the same 2^17 entries (a key
+/// is looked for in its set's ways, filled into its own way, an empty one,
+/// or the one made in the oldest address table), and placed buffer views
+/// in the transient upload ring are neither looked up nor kept there
+/// (`vkdesc`: they take the inline placed path, and evicted world buffers'
+/// entries). Off: direct-mapped, every placed view kept, as before.
+///
+/// Run 2408: 2.3-5.1 M absent misses / 10 s (hit rate 74-80%), mostly in
+/// the direct-mapped table.
+pub(crate) fn xlat2_opt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_XLAT2_OPT").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+    })
+}
 
 /// Why a lookup found nothing to use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +157,19 @@ pub(crate) enum At {
 pub(crate) struct DenseXlat {
     chunks: [AtomicPtr<Slot>; MAX_CHUNKS],
     hashed: AtomicPtr<Slot>,
+    /// H18b-A: the hashed table's ways (1 or [`WAYS`]); 0 until first
+    /// read ([`xlat2_opt_on`] decides). Fixed once read.
+    ways: AtomicU8,
+}
+
+/// What [`DenseXlat::put_at`] did with a value it kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// Into the key's own entry, or an empty one.
+    Placed,
+    /// Over another key's value (a hashed set's way, or the direct-mapped
+    /// entry).
+    Evicted,
 }
 
 impl Default for DenseXlat {
@@ -199,12 +221,103 @@ fn hashed_at(key: u64) -> usize {
     (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - HASHED_BITS)) as usize
 }
 
+/// H18b-A: the first entry of `key`'s set ([`WAYS`] entries from it).
+#[inline]
+fn hashed_set_at(key: u64) -> usize {
+    ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - SET_BITS)) as usize) * WAYS
+}
+
+/// A probe of a set: the value for `key` if one way holds it whole; else
+/// `Busy` if a way had a writer in, else `Absent`.
+#[inline]
+fn read_set(set: &[Slot], key: u64) -> Result<(u64, u64, u64, [u64; WORDS]), Why> {
+    let mut busy = false;
+    for s in set {
+        match s.read_raw(key) {
+            Ok(r) => return Ok(r),
+            Err(Why::Busy) => busy = true,
+            Err(_) => {}
+        }
+    }
+    Err(if busy { Why::Busy } else { Why::Absent })
+}
+
+/// The way of `set` to keep `key` in: one holding `key` already, else an
+/// empty one, else the one made in the oldest address table (the first of
+/// those). Whether that way held another key. A heuristic read (no
+/// seqlock): the write itself is whole or refused.
+#[inline]
+fn pick_way(set: &[Slot], key: u64) -> (usize, bool) {
+    let mut empty = None;
+    let mut oldest = (u64::MAX, 0usize);
+    for (i, s) in set.iter().enumerate() {
+        let seq = s.seq.load(Ordering::Relaxed);
+        if seq == 0 {
+            empty.get_or_insert(i);
+            continue;
+        }
+        if s.key.load(Ordering::Relaxed) == key {
+            return (i, false);
+        }
+        let ver = s.ver.load(Ordering::Relaxed);
+        if ver < oldest.0 {
+            oldest = (ver, i);
+        }
+    }
+    match empty {
+        Some(i) => (i, false),
+        None => (oldest.1, true),
+    }
+}
+
 impl DenseXlat {
     pub(crate) const fn new() -> Self {
         Self {
             chunks: [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_CHUNKS],
             hashed: AtomicPtr::new(std::ptr::null_mut()),
+            ways: AtomicU8::new(0),
         }
+    }
+
+    /// H18b-A tests: a cache whose hashed table has `ways` ways (1: the
+    /// direct-mapped table; [`WAYS`]), whatever the switch says.
+    #[cfg(test)]
+    pub(crate) fn with_ways(ways: usize) -> Self {
+        assert!(ways == 1 || ways == WAYS);
+        let c = Self::new();
+        c.ways.store(ways as u8, Ordering::Relaxed);
+        c
+    }
+
+    /// The hashed table's ways (read once, then fixed).
+    #[inline]
+    pub(crate) fn ways(&self) -> usize {
+        match self.ways.load(Ordering::Relaxed) {
+            0 => {
+                let w = if xlat2_opt_on() { WAYS as u8 } else { 1 };
+                // A racing first read stores the same.
+                self.ways.store(w, Ordering::Relaxed);
+                usize::from(w)
+            }
+            w => usize::from(w),
+        }
+    }
+
+    /// `key`'s entries of the hashed table: its set's ways, or its one
+    /// direct-mapped entry.
+    #[inline]
+    fn hashed_set(&self, key: u64, make: bool) -> Option<&[Slot]> {
+        let p = chunk(&self.hashed, 1 << HASHED_BITS, make)?;
+        let ways = self.ways();
+        let i = if ways == 1 {
+            hashed_at(key)
+        } else {
+            hashed_set_at(key)
+        };
+        // SAFETY: `p` is a live chunk of 1 << HASHED_BITS entries, never
+        // freed while `self` lives; `i + ways <= 1 << HASHED_BITS` (a set
+        // starts at a multiple of `WAYS` below `2^SET_BITS * WAYS`).
+        Some(unsafe { std::slice::from_raw_parts(p.add(i), ways) })
     }
 
     fn slot(&self, at: At, key: u64, make: bool) -> Option<&Slot> {
@@ -214,12 +327,20 @@ impl DenseXlat {
                 let p = chunk(self.chunks.get(c)?, CHUNK, make)?;
                 (p, i as usize & (CHUNK - 1))
             }
-            At::Hashed => (chunk(&self.hashed, 1 << HASHED_BITS, make)?, hashed_at(key)),
+            // The set's first way.
+            At::Hashed => return self.hashed_set(key, make).map(|s| &s[0]),
         };
         // SAFETY: `p` is a live chunk of at least `i + 1` entries (the dense
-        // ones hold CHUNK, the hashed one 1 << HASHED_BITS), never freed
-        // while `self` lives.
+        // ones hold CHUNK), never freed while `self` lives.
         Some(unsafe { &*p.add(i) })
+    }
+
+    /// H18b-A: for a hashed key nothing was found for, whether its set has
+    /// a way never filled (a cold miss) rather than every way holding other
+    /// keys (a conflict).
+    pub(crate) fn hashed_has_empty(&self, key: u64) -> bool {
+        self.hashed_set(key, false)
+            .is_none_or(|set| set.iter().any(|s| s.seq.load(Ordering::Relaxed) == 0))
     }
 
     /// vk-desc-micro-opt: a hint that the entry of `key` at `at` is read
@@ -228,13 +349,23 @@ impl DenseXlat {
     #[inline(always)]
     pub(crate) fn prefetch(&self, at: At, key: u64) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(s) = self.slot(at, key, false) {
-            // SAFETY: `prefetcht0` only hints the cache.
-            #[allow(unused_unsafe)]
-            unsafe {
-                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
-                    (s as *const Slot).cast::<i8>(),
-                );
+        {
+            // A hashed key's whole set (one line a way).
+            let lines: &[Slot] = match at {
+                At::Dense(_) => match self.slot(at, key, false) {
+                    Some(s) => std::slice::from_ref(s),
+                    None => &[],
+                },
+                At::Hashed => self.hashed_set(key, false).unwrap_or(&[]),
+            };
+            for s in lines {
+                // SAFETY: `prefetcht0` only hints the cache.
+                #[allow(unused_unsafe)]
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                        (s as *const Slot).cast::<i8>(),
+                    );
+                }
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -261,30 +392,47 @@ impl DenseXlat {
         key: u64,
         valid: impl Fn(u64, u64, u64) -> bool,
     ) -> Result<V, Why> {
-        self.slot(at, key, false)
-            .ok_or(Why::Absent)?
-            .read(key, valid)
+        let (ver, start, len, w) = self.read_raw(at, key)?;
+        if !valid(start, len, ver) {
+            return Err(Why::Stale);
+        }
+        V::unpack(start, len, w).ok_or(Why::Absent)
     }
 
     /// Raw seqlock read of `key` at `at` (`(ver, start, len, words)`): lets the
     /// sync check both `w35::NullXlat` and `Xlat` with one slot lookup and one
-    /// seqlock sequence.
+    /// seqlock sequence (H18b-A: hashed, each way of the key's set).
     #[inline]
     pub(crate) fn read_raw(&self, at: At, key: u64) -> Result<(u64, u64, u64, [u64; WORDS]), Why> {
-        self.slot(at, key, false).ok_or(Why::Absent)?.read_raw(key)
+        match at {
+            At::Dense(_) => self.slot(at, key, false).ok_or(Why::Absent)?.read_raw(key),
+            At::Hashed => read_set(self.hashed_set(key, false).ok_or(Why::Absent)?, key),
+        }
     }
 
     /// Keeps `v` for the record of key `key` at `at`, made in a table of
     /// sequence `ver`. False: not kept (no room, a writer in, or `v` can't
     /// be packed).
     pub(crate) fn put<V: Pack>(&self, at: At, key: u64, ver: u64, v: &V) -> bool {
-        let Some((start, len, w)) = v.pack() else {
-            return false;
+        self.put_at(at, key, ver, v).is_some()
+    }
+
+    /// [`put`](Self::put), with where it went: `None` not kept.
+    pub(crate) fn put_at<V: Pack>(&self, at: At, key: u64, ver: u64, v: &V) -> Option<Kept> {
+        let (start, len, w) = v.pack()?;
+        let (s, evicted) = match at {
+            At::Dense(_) => (self.slot(at, key, true)?, false),
+            At::Hashed => {
+                let set = self.hashed_set(key, true)?;
+                let (i, evicted) = pick_way(set, key);
+                (&set[i], evicted)
+            }
         };
-        let Some(s) = self.slot(at, key, true) else {
-            return false;
-        };
-        s.write(key, ver, start, len, w)
+        s.write(key, ver, start, len, w).then_some(if evicted {
+            Kept::Evicted
+        } else {
+            Kept::Placed
+        })
     }
 }
 
@@ -315,7 +463,7 @@ unsafe impl Send for DenseXlat {}
 /// miss_busy, miss_gone, unkept_none, unkept_other]`, then the texture
 /// cache's (T2.1b) `[hits, fills, stale, gone, busy, refused, unkept,
 /// check_ok, check_bad]`.
-pub(crate) const N_COUNTS: usize = 24;
+pub(crate) const N_COUNTS: usize = 30;
 pub(crate) static COUNTS: [AtomicU64; N_COUNTS] = [const { AtomicU64::new(0) }; N_COUNTS];
 pub(crate) const HITS: usize = 0;
 pub(crate) const FILLS: usize = 1;
@@ -358,6 +506,19 @@ pub(crate) const TEX_UNKEPT: usize = 21;
 /// and not (also in `check_bad`).
 pub(crate) const TEX_CHECK_OK: usize = 22;
 pub(crate) const TEX_CHECK_BAD: usize = 23;
+/// H18b-A: the buffer cache's absent misses split by where (also in
+/// `miss_absent`): a view table entry's; a hashed key whose set had a way
+/// never filled; one whose every way held other keys.
+pub(crate) const DENSE_MISS: usize = 24;
+pub(crate) const HASHED_EMPTY: usize = 25;
+pub(crate) const HASHED_CONFLICT: usize = 26;
+/// H18b-A: hashed fills over another key's value (also in `fills`).
+pub(crate) const EVICT: usize = 27;
+/// H18b-A: placed buffer views in the upload ring written by the inline
+/// placed path, and ring views not looked up or kept in the hashed table
+/// (every one of them).
+pub(crate) const RING_FAST: usize = 28;
+pub(crate) const RING_SKIP: usize = 29;
 
 impl Why {
     /// Its counter in [`COUNTS`].
@@ -556,6 +717,154 @@ mod tests {
         assert_eq!(Why::Absent.counter(), MISS_BY_WHY);
         assert_eq!(Why::Busy.counter(), MISS_GONE - 1);
         assert!(UNKEPT_OTHER < N_COUNTS);
+    }
+
+    /// Hashed keys that share `key(0)`'s set (4-way) and its direct-mapped
+    /// entry (1-way): found by search.
+    fn same_set_keys(n: usize, ways: usize) -> Vec<u64> {
+        let at = |k: u64| {
+            if ways == 1 {
+                hashed_at(k)
+            } else {
+                hashed_set_at(k)
+            }
+        };
+        let first = 0x5EED_0000_0001u64;
+        let mut keys = vec![first];
+        let mut k = first;
+        while keys.len() < n {
+            k += 1;
+            if at(k) == at(first) {
+                keys.push(k);
+            }
+        }
+        keys
+    }
+
+    // H18b-A: four keys of one set are all kept and found (direct-mapped,
+    // each one evicts the last); a fifth evicts the way made in the oldest
+    // table, and only that one; a key's refill stays in its own way.
+    #[test]
+    fn vk_cpu_xlat2_h18b_four_ways_keep_a_set_and_evict_the_oldest() {
+        let c = DenseXlat::with_ways(WAYS);
+        let keys = same_set_keys(5, WAYS);
+        for (i, &k) in keys[..4].iter().enumerate() {
+            let ver = 10 + i as u64;
+            assert_eq!(
+                c.put_at(At::Hashed, k, ver, &v(i as u64)),
+                Some(Kept::Placed)
+            );
+        }
+        for (i, &k) in keys[..4].iter().enumerate() {
+            assert_eq!(c.get(At::Hashed, k, ANY), Some(v(i as u64)), "way {i}");
+        }
+        assert!(!c.hashed_has_empty(keys[4]), "the set is full");
+        assert_eq!(c.lookup::<V>(At::Hashed, keys[4], ANY), Err(Why::Absent));
+        // Refill of key 2 (newer table): its own way, nothing evicted.
+        assert_eq!(
+            c.put_at(At::Hashed, keys[2], 20, &v(22)),
+            Some(Kept::Placed)
+        );
+        assert_eq!(c.get(At::Hashed, keys[2], ANY), Some(v(22)));
+        // A fifth key: the oldest (key 0, made at 10) goes.
+        assert_eq!(
+            c.put_at(At::Hashed, keys[4], 21, &v(4)),
+            Some(Kept::Evicted)
+        );
+        assert_eq!(c.get::<V>(At::Hashed, keys[0], ANY), None);
+        for (i, k) in [(1, keys[1]), (2, keys[2]), (3, keys[3]), (4, keys[4])] {
+            assert!(c.get::<V>(At::Hashed, k, ANY).is_some(), "key {i} kept");
+        }
+        // Direct-mapped: the second key of an entry evicts the first.
+        let d = DenseXlat::with_ways(1);
+        let keys = same_set_keys(2, 1);
+        assert!(d.hashed_has_empty(keys[0]));
+        assert_eq!(d.put_at(At::Hashed, keys[0], 1, &v(1)), Some(Kept::Placed));
+        assert!(!d.hashed_has_empty(keys[1]));
+        assert_eq!(d.put_at(At::Hashed, keys[1], 1, &v(2)), Some(Kept::Evicted));
+        assert_eq!(d.get::<V>(At::Hashed, keys[0], ANY), None);
+        assert_eq!(d.get(At::Hashed, keys[1], ANY), Some(v(2)));
+    }
+
+    // H18b-A: in a set, a key's stale value is a stale miss (never another
+    // key's value), its refill replaces it in place, a busy way of another
+    // key hides nothing of this one, and a busy way of this key is a busy
+    // miss; a dense entry is as before.
+    #[test]
+    fn vk_cpu_xlat2_h18b_set_lookups_keep_seqlock_and_validity() {
+        let c = DenseXlat::with_ways(WAYS);
+        let keys = same_set_keys(3, WAYS);
+        assert!(c.put(At::Hashed, keys[0], 5, &v(0)));
+        assert!(c.put(At::Hashed, keys[1], 7, &v(1)));
+        let newer = |_, _, ver: u64| ver >= 6;
+        assert_eq!(c.lookup::<V>(At::Hashed, keys[0], newer), Err(Why::Stale));
+        assert_eq!(c.lookup(At::Hashed, keys[1], newer), Ok(v(1)));
+        assert!(c.put(At::Hashed, keys[0], 8, &v(9)));
+        assert_eq!(c.lookup(At::Hashed, keys[0], newer), Ok(v(9)));
+        assert!(c.hashed_has_empty(keys[2]), "two ways left");
+        // The ways' order: keys 0 and 1 in ways 0 and 1.
+        let set = c.hashed_set(keys[0], false).unwrap();
+        let (k0, k1) = (
+            set[0].key.load(Ordering::Relaxed),
+            set[1].key.load(Ordering::Relaxed),
+        );
+        assert_eq!((k0, k1), (keys[0], keys[1]), "refilled in place");
+        // Way 0 busy: key 1 is still found; key 0 is a busy miss and a
+        // writer of it skips (nothing waits).
+        let seq = set[0].seq.load(Ordering::Relaxed);
+        set[0].seq.store(seq + 1, Ordering::Relaxed);
+        assert_eq!(c.lookup(At::Hashed, keys[1], ANY), Ok(v(1)));
+        assert_eq!(c.lookup::<V>(At::Hashed, keys[0], ANY), Err(Why::Busy));
+        assert_eq!(c.lookup::<V>(At::Hashed, keys[2], ANY), Err(Why::Busy));
+        set[0].seq.store(seq, Ordering::Relaxed);
+        assert_eq!(c.lookup(At::Hashed, keys[0], ANY), Ok(v(9)));
+        assert_eq!(c.lookup::<V>(At::Hashed, keys[2], ANY), Err(Why::Absent));
+        // Every set lies inside the table.
+        assert!(hashed_set_at(u64::MAX) + WAYS <= 1 << HASHED_BITS);
+        assert_eq!((1usize << SET_BITS) * WAYS, 1 << HASHED_BITS);
+    }
+
+    // H18b-A: many readers and writers on one full set (more keys than
+    // ways): every read is whole and its own key's, never another's.
+    #[test]
+    fn vk_cpu_xlat2_h18b_concurrent_set_reads_are_whole_and_own() {
+        let c = std::sync::Arc::new(DenseXlat::with_ways(WAYS));
+        let keys = std::sync::Arc::new(same_set_keys(7, WAYS));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let n_of = |k: u64, keys: &[u64]| keys.iter().position(|&x| x == k).unwrap() as u64;
+        let mut writers = Vec::new();
+        for t in 0..3usize {
+            let (c, keys, stop) = (c.clone(), keys.clone(), stop.clone());
+            writers.push(std::thread::spawn(move || {
+                let mut i = t;
+                let mut ver = 1u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let k = keys[i % keys.len()];
+                    c.put(At::Hashed, k, ver, &v(n_of(k, &keys)));
+                    i += 3;
+                    ver += 1;
+                }
+            }));
+        }
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let (c, keys, stop) = (c.clone(), keys.clone(), stop.clone());
+            readers.push(std::thread::spawn(move || {
+                for round in 0..300_000usize {
+                    let k = keys[round % keys.len()];
+                    if let Some(x) = c.get::<V>(At::Hashed, k, ANY) {
+                        assert_eq!(x, v(n_of(k, &keys)), "whole and own");
+                    }
+                }
+                stop.store(true, Ordering::Relaxed);
+            }));
+        }
+        for r in readers {
+            r.join().unwrap();
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
     }
 
     // A writer that finds an entry busy skips it rather than wait.

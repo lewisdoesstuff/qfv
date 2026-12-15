@@ -6457,8 +6457,30 @@ pub(crate) fn execute_taken(
     holds: Vec<Arc<ListKeep>>,
     frame: u32,
 ) {
+    let _ = execute_taken_then_signal(b, kind, recs, holds, frame, &[]);
+}
+
+/// H18b-B (`victory_vk::submit::flush_single_pump`): [`execute_taken`], then
+/// the title's queue `Signal`s `signals` on `kind` behind the lists, given
+/// to the submitter in the same call (one pump:
+/// `Submitter::execute_batches_then_signal`; signals alone:
+/// `Submitter::signal_title_fences`). Each signal's epoch, in order; `Err`
+/// if the submitter refused them (said here).
+pub(crate) fn execute_taken_then_signal(
+    b: &'static Backend,
+    kind: QueueKind,
+    recs: Vec<(Executable, u64)>,
+    holds: Vec<Arc<ListKeep>>,
+    frame: u32,
+    signals: &[(victory_vk::submit::FenceSlot, u64)],
+) -> Result<Vec<victory_vk::submit::GpuEpoch>, ()> {
     if recs.is_empty() {
-        return;
+        if signals.is_empty() {
+            return Ok(Vec::new());
+        }
+        return b.submit.signal_title_fences(kind, signals).map_err(|e| {
+            tracing::error!(error = %e, signals = signals.len(), "vk: coalesced queue Signals failed");
+        });
     }
     let n = recs.len() as u64;
     // Main 12-07: each list's alias-pool images claim their tiles in
@@ -6477,8 +6499,11 @@ pub(crate) fn execute_taken(
     let seqs: Vec<u32> = recs.iter().map(|(e, _)| e.rec().seq).collect();
     // Each execution holds its list's `Executable` (and so its textures,
     // the P2b contract) until it has run.
-    match b.submit.execute_batches(&b.dev, kind, recs, frame) {
-        Ok(epoch) => {
+    let r = match b
+        .submit
+        .execute_batches_then_signal(&b.dev, kind, recs, frame, signals)
+    {
+        Ok((epoch, sigs)) => {
             count(C::Executed, n);
             watched_ran(&seqs, epoch);
             // The images the lists recorded against retire (if a swap
@@ -6496,15 +6521,23 @@ pub(crate) fn execute_taken(
             for backs in holds.iter().filter_map(|l| l.backs.as_ref()) {
                 backs.executed(b, epoch);
             }
+            Ok(sigs)
         }
         Err(e) => {
             count(C::SubmitErrors, 1);
-            tracing::error!(error = %e, lists = n, "vk: the submitter refused lists");
+            tracing::error!(
+                error = %e,
+                lists = n,
+                signals = signals.len(),
+                "vk: the submitter refused lists"
+            );
+            Err(())
         }
-    }
+    };
     log_now();
     values::log_now();
     crate::vk_mempath::log_after_fill();
+    r
 }
 
 /// The claims of `keep`'s alias-pool uses at this execution: the images

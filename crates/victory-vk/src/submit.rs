@@ -540,6 +540,33 @@ static QSUB_CALL_NS: AtomicU64 = AtomicU64::new(0);
 /// items]` of title batches (`Shared::release`), and `run_item`'s calls.
 static QSUB_COUNT: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
 static RUN_ITEM_COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// H18b-B, per queue: `vkQueueSubmit2` calls of title batches that carried
+/// only title fence `Signal`s (the 10 s line's `qsub_sig_only=`).
+static QSUB_SIG_ONLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// H18b-B: `[pumps that took several title Signals (or lists and Signals)
+/// at once, the Signals they took]` (`single_pump=`).
+static SINGLE_PUMP_DIAG: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn note_single_pump(signals: usize) {
+    SINGLE_PUMP_DIAG[0].fetch_add(1, Ordering::Relaxed);
+    SINGLE_PUMP_DIAG[1].fetch_add(signals as u64, Ordering::Relaxed);
+}
+
+/// H18b-B (`VICTORY_VK_FLUSH_SINGLE_PUMP`, default on; `=0`/`off` off): a
+/// coalesced flush (`victory-gpu` `vkq::coalesce::run`) gives its lists and
+/// its parked title `Signal`s to the submitter in one call
+/// ([`Submitter::execute_batches_then_signal`], or
+/// [`Submitter::signal_title_fences`] for signals alone): one pump, not one
+/// per signal. Run 2408: ~24 `vkQueueSubmit2` a frame for 6.3 flushes,
+/// ~13.7 of them a parked signal's own (`sig_parked=4,632`/10 s), ~290 us
+/// each.
+pub fn flush_single_pump() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_FLUSH_SINGLE_PUMP")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+    })
+}
 /// `[host waits for a pending command buffer, ns waited, batches split for
 /// a command buffer carried twice, executions held in the FIFO for their
 /// last one on the queue]` (no `SIMULTANEOUS_USE`, the 10 s line).
@@ -874,6 +901,20 @@ fn maybe_log_submit_sub() {
                 qsub_infos = %format_args!("{}/{}/{}", qn[0][1], qn[1][1], qn[2][1]),
                 qsub_cbs = %format_args!("{}/{}/{}", qn[0][2], qn[1][2], qn[2][2]),
                 qsub_items = %format_args!("{}/{}/{}", qn[0][3], qn[1][3], qn[2][3]),
+                // H18b-B: calls carrying only title fence `Signal`s (g/c/t),
+                // and the flushes' single pumps (`flush_single_pump`).
+                qsub_sig_only = %format_args!(
+                    "{}/{}/{}",
+                    QSUB_SIG_ONLY[0].swap(0, Ordering::Relaxed),
+                    QSUB_SIG_ONLY[1].swap(0, Ordering::Relaxed),
+                    QSUB_SIG_ONLY[2].swap(0, Ordering::Relaxed)
+                ),
+                single_pump = %format_args!(
+                    "on={} pumps={} sigs={}",
+                    flush_single_pump(),
+                    SINGLE_PUMP_DIAG[0].swap(0, Ordering::Relaxed),
+                    SINGLE_PUMP_DIAG[1].swap(0, Ordering::Relaxed)
+                ),
                 run_item_n = %format_args!("{}/{}/{}", rn[0], rn[1], rn[2]),
                 merge_infos = merge_infos(),
                 merge_bar = %format_args!(
@@ -2766,6 +2807,13 @@ impl Shared {
                 PRELUDE_SIG_DIAG[0].fetch_add(1, Ordering::Relaxed);
             }
             QSUB_COUNT[qi][3].fetch_add(items as u64, Ordering::Relaxed);
+            // H18b-B: a call that carried only title fence `Signal`s.
+            if b.items[gs[0].0..=gs[gs.len() - 1].1]
+                .iter()
+                .all(|p| matches!(p.item.work, Work::Signal { .. }))
+            {
+                QSUB_SIG_ONLY[qi].fetch_add(1, Ordering::Relaxed);
+            }
             let v = b.items[gs[gs.len() - 1].1].item.value;
             st.sent[qi] = v;
             note_ahead(
@@ -3331,11 +3379,68 @@ impl Submitter {
     /// full-GPU merge barrier across `ExecuteCommandLists` boundaries.
     pub fn execute_batches(
         &self,
-        _dev: &Device,
+        dev: &Device,
         queue: QueueKind,
         lists: Vec<(Executable, u64)>,
         frame: u32,
     ) -> Result<GpuEpoch> {
+        self.execute_batches_then_signal(dev, queue, lists, frame, &[])
+            .map(|(e, _)| e)
+    }
+
+    /// H18b-B ([`flush_single_pump`]): the title's `Signal`s `signals` (in
+    /// order, on `queue`), as [`signal_title_fence`](Self::signal_title_fence)
+    /// each, behind everything `queue` holds, in one pump: one `vkQueueSubmit2`
+    /// for all of them where the queue holds nothing ahead (each still its
+    /// own submit info, signalling its own value: `closes_prev`). Returns
+    /// each signal's epoch.
+    pub fn signal_title_fences(
+        &self,
+        queue: QueueKind,
+        signals: &[(FenceSlot, u64)],
+    ) -> Result<Vec<GpuEpoch>> {
+        let sh = &*self.sh;
+        let qi = queue as usize;
+        let mut st = lock(&sh.st);
+        sh.check(&st)?;
+        let now = sh.now_ms();
+        let values = {
+            let mut r = lock(&sh.reserved_now);
+            let values: Vec<u64> = signals
+                .iter()
+                .map(|&(slot, value)| st.core.push(qi, None, Work::Signal { slot, value }, now))
+                .collect();
+            r[qi] = st.core.reserved(qi);
+            values
+        };
+        note_single_pump(signals.len());
+        let flips = sh.pump(&mut st)?;
+        let epochs = values.iter().map(|&v| epoch_with(&st, qi, v)).collect();
+        drop(st);
+        sh.flip_presents(flips)?;
+        Ok(epochs)
+    }
+
+    /// H18b-B: [`execute_batches`](Self::execute_batches), then the title's
+    /// `Signal`s `signals` on the same queue behind the lists (as
+    /// [`signal_title_fence`](Self::signal_title_fence) each, in order),
+    /// with **one** pump for all of it: the lists and the signals reach
+    /// Vulkan in the same `vkQueueSubmit2` where nothing holds them. Values
+    /// are reserved exactly as the separate calls reserve them (the lists'
+    /// segments, then each signal, in order), every signal keeps its own
+    /// submit info and timeline value (`closes_prev`), and its store is
+    /// behind every earlier command of the queue (its barrier), so the
+    /// queue's order, the values cross-queue waits name and the card's
+    /// fence stores are those of the separate calls. Returns the lists'
+    /// epoch and each signal's.
+    pub fn execute_batches_then_signal(
+        &self,
+        _dev: &Device,
+        queue: QueueKind,
+        lists: Vec<(Executable, u64)>,
+        frame: u32,
+        signals: &[(FenceSlot, u64)],
+    ) -> Result<(GpuEpoch, Vec<GpuEpoch>)> {
         let sh = &*self.sh;
         let qi = queue as usize;
         // vk-submit-pace: off the lock, before this execution's work goes out.
@@ -3424,18 +3529,28 @@ impl Submitter {
                 }
             }
             let last = st.core.reserved(qi);
-            r[qi] = last;
-            last
+            // H18b-B: the signals behind the lists, before the one pump.
+            let sig_values: Vec<u64> = signals
+                .iter()
+                .map(|&(slot, value)| st.core.push(qi, None, Work::Signal { slot, value }, now))
+                .collect();
+            r[qi] = st.core.reserved(qi);
+            (last, sig_values)
         };
-        let r = sh
-            .pump(&mut st)
-            .map(|flips| (epoch_with(&st, qi, last), flips));
+        let (last, sig_values) = last;
+        if !signals.is_empty() {
+            note_single_pump(signals.len());
+        }
+        let r = sh.pump(&mut st).map(|flips| {
+            let sigs: Vec<GpuEpoch> = sig_values.iter().map(|&v| epoch_with(&st, qi, v)).collect();
+            (epoch_with(&st, qi, last), sigs, flips)
+        });
         drop(st);
         drop(idle);
         match r {
-            Ok((epoch, flips)) => {
+            Ok((epoch, sigs, flips)) => {
                 sh.flip_presents(flips)?;
-                Ok(epoch)
+                Ok((epoch, sigs))
             }
             Err(e) => Err(e),
         }
@@ -4676,6 +4791,135 @@ mod tests {
         heap.destroy(dev);
         samplers.destroy(dev);
         let _ = std::fs::remove_dir_all(&dir);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_h18b_lists_and_signals_in_one_pump_keep_values_and_order() {
+        // H18b-B: a list and three title Signals given in one call go out in
+        // one vkQueueSubmit2 with the values the separate calls reserve
+        // (the list's segment, then each signal in order); each signal keeps
+        // its own value (a compute Wait on the middle one is released by it,
+        // not by the last); every store lands after the list's commands (a
+        // completion hook of the first signal reads the list's write); and
+        // signals alone share one call too.
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let r = rig(k);
+        let f = r.slab.take(0).unwrap();
+        let g = r.slab.take(0).unwrap();
+        let h = r.slab.take(0).unwrap();
+        // The separate calls first: their values.
+        let none = &|_: vk::CommandBuffer| {};
+        let e_list =
+            r.s.submit(
+                dev,
+                QueueKind::Graphics,
+                vec![r.list(dev, vec![(None, vec![], none)])],
+                0,
+            )
+            .unwrap();
+        let e_f =
+            r.s.signal_title_fence(dev, QueueKind::Graphics, &f, 1)
+                .unwrap();
+        let e_g =
+            r.s.signal_title_fence(dev, QueueKind::Graphics, &g, 1)
+                .unwrap();
+        assert!(r.h.wait_epoch(e_g, 5 * SECOND).unwrap());
+        assert_eq!((e_f.0[0], e_g.0[0]), (e_list.0[0] + 1, e_list.0[0] + 2));
+        assert_eq!((f.value(), g.value()), (1, 1));
+        // Compute: Wait(g >= 2), then Signal(h, 9): held behind the wait.
+        r.s.wait_title_fence(QueueKind::Compute, &g, 2).unwrap();
+        let e_h =
+            r.s.signal_title_fence(dev, QueueKind::Compute, &h, 9)
+                .unwrap();
+        assert_eq!(r.s.held(QueueKind::Compute), 2);
+        // The list writes word 2 = 7; f's hook reads it when f reaches 2.
+        let (w, w_gpu) = r.at(2);
+        let write = ValueWrite {
+            address: w,
+            gpu: w_gpu,
+            value: 7,
+            wide: false,
+        };
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        let seen2 = seen.clone();
+        let word = w as usize;
+        r.s.on_completion_fn(
+            &f,
+            2,
+            Box::new(move || {
+                // SAFETY: `vals` outlives the test's waits (the hook runs
+                // before `wait_until` below returns).
+                let v = unsafe { std::ptr::read_volatile(word as *const u32) };
+                seen2.store(u64::from(v), Ordering::Release);
+            }),
+        );
+        let q0: [u64; 4] = std::array::from_fn(|k| QSUB_COUNT[0][k].load(Ordering::Relaxed));
+        let sig0 = QSUB_SIG_ONLY[0].load(Ordering::Relaxed);
+        let exec =
+            r.s.executable(r.list(dev, vec![(None, vec![write], none)]), None);
+        let (e_l2, sigs) =
+            r.s.execute_batches_then_signal(
+                dev,
+                QueueKind::Graphics,
+                vec![(exec, 1)],
+                0,
+                &[(f, 2), (g, 2), (f, 3)],
+            )
+            .unwrap();
+        let base = e_g.0[0];
+        assert_eq!(e_l2.0[0], base + 1, "the list's value as a separate submit");
+        let vals: Vec<u64> = sigs.iter().map(|e| e.0[0]).collect();
+        assert_eq!(
+            vals,
+            vec![base + 2, base + 3, base + 4],
+            "each signal its own value"
+        );
+        assert!(r.h.wait_epoch(sigs[2], 5 * SECOND).unwrap());
+        assert_eq!((f.value(), g.value(), r.get(2)), (3, 2, 7));
+        wait_until("f's hook", || seen.load(Ordering::Acquire) != u64::MAX);
+        assert_eq!(
+            seen.load(Ordering::Acquire),
+            7,
+            "the store is after the list's"
+        );
+        let q1: [u64; 4] = std::array::from_fn(|k| QSUB_COUNT[0][k].load(Ordering::Relaxed));
+        if q1[0] >= q0[0] {
+            assert_eq!(
+                q1[0] - q0[0],
+                1,
+                "one vkQueueSubmit2 for the list and its signals"
+            );
+            assert!(q1[1] - q0[1] >= 3, "each signal closes its own info");
+            assert_eq!(QSUB_SIG_ONLY[0].load(Ordering::Relaxed), sig0);
+        }
+        // The compute wait named g's own value: released, h stored.
+        assert!(r.h.wait_epoch(e_h, 5 * SECOND).unwrap());
+        assert_eq!(h.value(), 9);
+        assert_eq!(r.s.held(QueueKind::Compute), 0);
+        // Signals alone: one call, consecutive values.
+        let q0: [u64; 4] = std::array::from_fn(|k| QSUB_COUNT[0][k].load(Ordering::Relaxed));
+        let sig0 = QSUB_SIG_ONLY[0].load(Ordering::Relaxed);
+        let es =
+            r.s.signal_title_fences(QueueKind::Graphics, &[(f, 4), (g, 5), (f, 6)])
+                .unwrap();
+        let vals: Vec<u64> = es.iter().map(|e| e.0[0]).collect();
+        assert_eq!(vals, vec![base + 5, base + 6, base + 7]);
+        assert!(r.h.wait_epoch(es[2], 5 * SECOND).unwrap());
+        assert_eq!((f.value(), g.value()), (6, 5));
+        let q1: [u64; 4] = std::array::from_fn(|k| QSUB_COUNT[0][k].load(Ordering::Relaxed));
+        let sig1 = QSUB_SIG_ONLY[0].load(Ordering::Relaxed);
+        if q1[0] >= q0[0] && sig1 >= sig0 {
+            assert_eq!((q1[0] - q0[0], sig1 - sig0), (1, 1), "one signal-only call");
+        }
+        let last = es[2];
+        r.slab.give_back(f, last, r.s.retire());
+        r.slab.give_back(g, last, r.s.retire());
+        r.slab.give_back(h, e_h, r.s.retire());
+        r.end(dev);
         k.vvl_check().unwrap();
     }
 

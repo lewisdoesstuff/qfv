@@ -162,9 +162,13 @@ const TEX_SKIPPED: usize = 9;
 /// The counters since the last call, for `vk w28b rel (10 s)`.
 pub fn take_hot_prejudge_report() -> String {
     let c: [u64; 10] = std::array::from_fn(|i| C[i].swap(0, Relaxed));
+    // H18b-C: units the streak re-arm sent to their re-check, and aging
+    // passes that hit its cap (`crate::guard::hot_rearm_on`).
+    let [rearmed, capped] = crate::guard::take_hot_rearm_counts();
     format!(
         "hot_prejudge[on={} kept={} kept_units={} changed={} other={} unkept={} ms={:.1} \
-         par={} lean={} hash_ms={:.1} fx_ms={:.1} par_calls={} tex_skipped={}]",
+         par={} lean={} hash_ms={:.1} fx_ms={:.1} par_calls={} tex_skipped={} \
+         rearm={} rearm_streak={} rearmed={} rearm_capped={}]",
         u8::from(hot_prejudge_on()),
         c[KEPT],
         c[KEPT_UNITS],
@@ -178,6 +182,10 @@ pub fn take_hot_prejudge_report() -> String {
         c[FX_NS] as f64 / 1e6,
         c[PAR_CALLS],
         c[TEX_SKIPPED],
+        u8::from(crate::guard::hot_rearm_on()),
+        crate::guard::hot_rearm_streak(),
+        rearmed,
+        capped,
     )
 }
 
@@ -1076,6 +1084,132 @@ mod tests {
         s.e.drop_kept(&mut kept, |p| p == pg(0));
         assert!(kept.is_empty());
         assert_eq!(s.e.guards.counters().same_value_drops, drops - 1);
+    }
+
+    /// H18b-C: unit 4 of page 0 made hot (stored at frames 1..=5, the
+    /// streak re-arm off, so no streak is counted yet), then the streak
+    /// re-arm forced at `(streak, max)` (off with `None`); the run and bit.
+    fn hot_rearm_side(rearm: Option<(u8, u32)>) -> (Side, PhysRange, u16) {
+        let mut s = Side::new(true);
+        s.e.guards.force_hot_rearm(false, 1, 0);
+        for frame in 1..6 {
+            s.store(0, 4, 1);
+            s.release(frame);
+        }
+        if let Some((streak, max)) = rearm {
+            s.e.guards.force_hot_rearm(true, streak, max);
+        }
+        let bit = 1u16 << 4;
+        let (hot, probe, armed, _, _) = s.e.guards.hot_state(pg(0)).expect("tracked");
+        assert!(hot & bit != 0 && probe & bit == 0 && armed & bit == 0);
+        let run = PhysRange {
+            page: pg(0),
+            offset: 4 * UNIT,
+            len: UNIT,
+        };
+        (s, run, bit)
+    }
+
+    /// The unit's (hot, probe, armed) bits.
+    fn hot_bits(s: &Side, bit: u16) -> (bool, bool, bool) {
+        let (hot, probe, armed, _, _) = s.e.guards.hot_state(pg(0)).expect("tracked");
+        (hot & bit != 0, probe & bit != 0, armed & bit != 0)
+    }
+
+    /// H18b-C: a hot unit the pre-judge kept at `streak` releases in a row
+    /// is re-armed for its re-check at that release's arm (its kept run
+    /// goes back into the pushes, read after the protect), long before its
+    /// countdown (`HOT_RECHECK` submissions in tests) would; off, or with
+    /// no budget, it stays open and kept.
+    #[test]
+    fn hot_rearm_unchanged_streak_rearms_at_the_threshold() {
+        let (mut s, run, bit) = hot_rearm_side(Some((4, 512)));
+        for frame in 6..9 {
+            let plan = s.release(frame);
+            assert_eq!(plan.hot_kept, vec![run], "frame {frame}: kept");
+            assert_eq!(hot_bits(&s, bit), (true, false, false), "frame {frame}");
+        }
+        // The 4th kept release: re-armed (probing), its run unkept.
+        let plan = s.release(9);
+        assert!(
+            plan.hot_kept.is_empty(),
+            "the re-armed run is pushed after all"
+        );
+        assert_eq!(s.unkept, 1);
+        assert_eq!(hot_bits(&s, bit), (true, true, true), "re-armed to probe");
+        // Off, and on with no budget: the same releases leave it kept.
+        for side in [None, Some((4, 0))] {
+            let (mut s, run, bit) = hot_rearm_side(side);
+            for frame in 6..14 {
+                let plan = s.release(frame);
+                assert_eq!(plan.hot_kept, vec![run], "{side:?} frame {frame}");
+                assert_eq!(hot_bits(&s, bit), (true, false, false));
+            }
+        }
+    }
+
+    /// H18b-C: a change resets the streak: the threshold counts kept
+    /// releases after it again.
+    #[test]
+    fn hot_rearm_a_change_resets_the_streak() {
+        let (mut s, run, bit) = hot_rearm_side(Some((4, 512)));
+        for frame in 6..9 {
+            assert_eq!(s.release(frame).hot_kept, vec![run]);
+        }
+        // Changed at the 4th: pushed and uploaded, not re-armed.
+        s.store(0, 4, 2);
+        let plan = s.release(9);
+        assert!(plan.push.runs.contains(&run));
+        assert_eq!(s.uploaded, vec![(pg(0), bit)]);
+        assert_eq!(hot_bits(&s, bit), (true, false, false));
+        // Three kept releases after the change: still open.
+        for frame in 10..13 {
+            assert_eq!(s.release(frame).hot_kept, vec![run], "frame {frame}");
+            assert_eq!(hot_bits(&s, bit), (true, false, false), "frame {frame}");
+        }
+        // The 4th: re-armed.
+        assert!(s.release(13).hot_kept.is_empty());
+        assert_eq!(hot_bits(&s, bit), (true, true, true));
+    }
+
+    /// H18b-C: a re-armed unit is not pre-judged again until a store
+    /// faults on it: with none it cools out of the hot set (never kept or
+    /// pushed after); with one it stays hot and is kept again, its streak
+    /// counted from 0.
+    #[test]
+    fn hot_rearm_rearmed_units_are_not_prejudged_until_they_fault() {
+        // No store after the re-arm: the verdict cools it.
+        let (mut s, run, bit) = hot_rearm_side(Some((4, 512)));
+        for frame in 6..10 {
+            s.release(frame);
+        }
+        assert_eq!(hot_bits(&s, bit), (true, true, true));
+        for frame in 10..20 {
+            let plan = s.release(frame);
+            assert!(plan.hot_kept.is_empty(), "frame {frame}");
+            assert!(!plan.push.runs.contains(&run), "frame {frame}");
+            assert_eq!(hot_bits(&s, bit), (false, false, true), "frame {frame}");
+        }
+        // A store after the re-arm faults: still hot, kept again, and
+        // re-armed only after a full new streak.
+        let (mut s, run, bit) = hot_rearm_side(Some((4, 512)));
+        for frame in 6..10 {
+            s.release(frame);
+        }
+        s.store(0, 4, 1);
+        let plan = s.release(10);
+        assert!(plan.hot_kept.is_empty(), "probing: pushed, not kept");
+        assert_eq!(
+            hot_bits(&s, bit),
+            (true, false, false),
+            "faulted: still hot"
+        );
+        for frame in 11..14 {
+            assert_eq!(s.release(frame).hot_kept, vec![run], "frame {frame}");
+            assert_eq!(hot_bits(&s, bit), (true, false, false), "frame {frame}");
+        }
+        assert!(s.release(14).hot_kept.is_empty());
+        assert_eq!(hot_bits(&s, bit), (true, true, true));
     }
 
     /// W42-1: the pre-judge hashing on a lent runner is the serial one,

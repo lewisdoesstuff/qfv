@@ -1816,6 +1816,67 @@ mod tests {
             .collect()
     }
 
+    /// H18b-B (`submit::flush_single_pump`): a flush's lists and its parked
+    /// signals pushed with one pump at the end give the same values, the
+    /// same items in the same order on each queue, and the same cross-queue
+    /// timeline waits (each signal's own value) as one pump after each
+    /// call; on the queue with nothing held, one batch (one
+    /// `vkQueueSubmit2`) instead of one per call.
+    #[test]
+    fn vk_cpu_h18b_one_pump_for_lists_and_signals_is_the_separate_pumps_exactly() {
+        let m = HashMap::new();
+        let (f, g) = (slot(1, 0, 0), slot(2, 0, 0));
+        // Compute waits for g >= 2 (the middle signal), then works.
+        let prep = |c: &mut Core| {
+            c.push(1, Some(Cond::Fence { slot: g, value: 2 }), Work::Nothing, 0);
+            c.submit_list(1, vec![seg(None, &[])], 0);
+        };
+        let sigs = [(f, 1), (g, 2), (f, 3)];
+        // Separate: lists then a pump, then each signal and its pump.
+        let mut a = Core::default();
+        prep(&mut a);
+        assert!(a.pump(&mut mem(&m)).is_empty(), "compute held");
+        let mut sep: Vec<Batch> = Vec::new();
+        a.submit_list(0, vec![seg(None, &[]), seg(None, &[(0x40, 5)])], 0);
+        a.submit_list(0, vec![seg(None, &[])], 0);
+        sep.extend(a.pump(&mut mem(&m)));
+        let mut sep_vals = Vec::new();
+        for &(slot, value) in &sigs {
+            sep_vals.push(a.push(0, None, Work::Signal { slot, value }, 0));
+            sep.extend(a.pump(&mut mem(&m)));
+        }
+        // One pump: the same pushes, the pump at the end.
+        let mut b = Core::default();
+        prep(&mut b);
+        assert!(b.pump(&mut mem(&m)).is_empty());
+        b.submit_list(0, vec![seg(None, &[]), seg(None, &[(0x40, 5)])], 0);
+        b.submit_list(0, vec![seg(None, &[])], 0);
+        let one_vals: Vec<u64> = sigs
+            .iter()
+            .map(|&(slot, value)| b.push(0, None, Work::Signal { slot, value }, 0))
+            .collect();
+        let one = b.pump(&mut mem(&m));
+        assert_eq!(sep_vals, one_vals, "the signals' values");
+        assert_eq!(one_vals, vec![4, 5, 6]);
+        // Per queue, the items in the same order with the same waits.
+        let per_q = |bs: &[Batch], q: usize| -> Vec<(u64, Option<(usize, u64)>)> {
+            bs.iter()
+                .filter(|b| b.qi == q)
+                .flat_map(|b| b.items.iter().map(|p| (p.item.value, p.wait)))
+                .collect()
+        };
+        for q in 0..3 {
+            assert_eq!(per_q(&sep, q), per_q(&one, q), "queue {q}");
+        }
+        // Compute's wait names g's own signal (5), never the last (6).
+        assert_eq!(per_q(&one, 1)[0], (1, Some((0, 5))));
+        // Graphics: one batch (separately, one per call: 4).
+        let gfx = |bs: &[Batch]| bs.iter().filter(|b| b.qi == 0).count();
+        assert_eq!((gfx(&sep), gfx(&one)), (4, 1));
+        assert_eq!(a.handed(), b.handed());
+        assert_eq!(a.reserved(0), b.reserved(0));
+    }
+
     #[test]
     fn vk_cpu_core_keeps_title_order_behind_a_held_head() {
         // Holdback FIFO (review C1a): nothing behind a held head goes first.

@@ -2603,6 +2603,19 @@ pub(crate) fn placed_storage_inline(words: [u32; 3]) -> Option<(u64, u64, u32, b
     }
 }
 
+/// H18b-A: the placed resource's address a placed **buffer** view's record
+/// words name (from the words alone: no shape is read); `None` for any
+/// other record (a placed texture, a table entry, a constant view).
+#[cfg(feature = "vk")]
+#[inline(always)]
+pub(crate) fn placed_buffer_address(words: [u32; 3]) -> Option<u64> {
+    if words[0] != VIEW_TAG || (words[2] >> KIND_SHIFT) != PLACED {
+        return None;
+    }
+    let a = payload(words[1], words[2]) & ((1 << PLACED_ADDRESS_BITS) - 1);
+    (a != 0).then_some(a)
+}
+
 /// Wave H8c: 1-instruction check of whether a placed descriptor record names a
 /// texture (`PLACED_TEX` in top 2 kind bits), letting `vkdesc` route placed
 /// textures straight to `XLAT2_TEX` with zero `PLACED_FAST_SHARED` memory loads.
@@ -3518,6 +3531,38 @@ mod tests {
         assert!(heap_retries(a).is_empty(), "once");
         assert_eq!(heap_retries(b), [(0x2000, 0x2040)]);
         assert!(heap_read_counts()[2] >= 3, "kept ones are counted");
+    }
+
+    /// H18b-A: a placed buffer view's words name its resource's address
+    /// (any shape number); a placed texture, a constant view, an entry or
+    /// words not ours name none.
+    #[cfg(feature = "vk")]
+    #[test]
+    fn vk_cpu_h18b_placed_buffer_address_is_read_from_the_words() {
+        for (shape, address) in [
+            (0u32, 0x1000u64),
+            (7, 0x12_3456_0000),
+            (1 << 20, 0xff_ffff_f000),
+        ] {
+            let [i, generation] = placed_words(shape, address, false);
+            assert_eq!(
+                placed_buffer_address([VIEW_TAG, i, generation]),
+                Some(address),
+                "shape {shape}"
+            );
+            let [i, generation] = placed_words(shape, address, true);
+            assert_eq!(
+                placed_buffer_address([VIEW_TAG, i, generation]),
+                None,
+                "a texture"
+            );
+            assert!(is_placed_texture([VIEW_TAG, i, generation]));
+        }
+        let [i, generation] = constant_words(0x1000, 256).unwrap();
+        assert_eq!(placed_buffer_address([VIEW_TAG, i, generation]), None);
+        assert_eq!(placed_buffer_address([VIEW_TAG, 5, 3]), None, "an entry");
+        let [i, generation] = placed_words(3, 0x1000, false);
+        assert_eq!(placed_buffer_address([0, i, generation]), None, "not ours");
     }
 
     /// `VICTORY_AGAIN_RECORDS`: a constant view decoded from record words

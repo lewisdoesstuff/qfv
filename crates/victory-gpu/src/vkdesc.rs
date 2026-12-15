@@ -1288,6 +1288,9 @@ pub(crate) fn sync_page_fast(
     let xlat2 = xlat_ok && xlat2_on();
     // T2.1b: texture views too (`VICTORY_VK_XLAT2_TEX`, on with XLAT-2).
     let xlat2_tex = xlat2 && xlat2_tex_on();
+    // H18b-A: the upload ring, whose placed buffer views XLAT-2 neither
+    // looks up nor keeps (`xlat2::xlat2_opt_on`).
+    let ring = if xlat2 { xlat2_ring_now() } else { None };
     // vk-desc-micro-opt: the wide apply (pinned, image and texel slots).
     let xlat_wide = xlat_wide_now();
     // Wave 11B: kept typed views are applied (off: a miss).
@@ -1720,6 +1723,51 @@ pub(crate) fn sync_page_fast(
         } else {
             None
         };
+        // H18b-A: a placed buffer view in the upload ring (its addresses
+        // churn every frame): try the inline placed storage fast path FIRST
+        // (zero XLAT-2 probe/fill and zero eviction of world buffers). If the
+        // view is not inlineable (misaligned RO SSBO, typed buffer, or a
+        // non-plain previous slot), fall through to 4-way XLAT-2 instead of
+        // dumping it into `slow_buf`.
+        let ring_placed = ring.is_some()
+            && matches!(x2at, Some(xlat2::At::Hashed))
+            && ring_placed_in(words, ring);
+        if ring_placed && !samplers && !timed {
+            let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
+            let before_no_stride = before_raw & !HAS_STRIDE;
+            if (before_no_stride == code(NullKind::Storage)
+                || before_no_stride == code(NullKind::Uniform)
+                || before_no_stride == 0)
+                && let Some((address, len, stride, _writable)) =
+                    crate::descriptor::placed_storage_inline(words)
+                && let Some((card_addr, class)) = if w35_on {
+                    w35::resolve(
+                        b,
+                        snap.as_deref_mut(),
+                        address,
+                        len,
+                        &mut w35c[w35::NEG_HITS],
+                    )
+                } else {
+                    resolve_with(b, snap.as_deref_mut(), address, len)
+                }
+                && class != victory_mem::Class::Section
+                && card_addr % 16 == 0
+                && b.heap.write_storage_inline(index as u32, card_addr, len)
+            {
+                count(WRITTEN, 1);
+                b.strides.set(index as u32, stride, address);
+                let want = code(NullKind::Storage) | HAS_STRIDE;
+                if before_raw != want {
+                    meta.kind.store(want, std::sync::atomic::Ordering::Release);
+                }
+                m.x2[xlat2::RING_SKIP] += 1;
+                m.x2[xlat2::RING_FAST] += 1;
+                meta.seen.store(fp, Relaxed);
+                m.hit(P_INLINE_CBV);
+                continue;
+            }
+        }
         let mut checking: Option<Xlat> = None;
         let mut checking_tex: Option<TexXlat> = None;
         // Wave H6b: keep texture views for both dense view-table entries and
@@ -1758,6 +1806,7 @@ pub(crate) fn sync_page_fast(
             // nothing either; the texture cache is asked when the buffer one
             // has nothing for the key.
             let mut missed: Option<usize> = None;
+            let mut miss_split: Option<usize> = None;
             let mut ask_tex = tex_at && tex_xlat_plain_before(before_raw);
             let mut ask_buf = !placed_tex && xlat_ok_before(before_raw, xlat_wide);
             if !placed_tex && !ask_buf {
@@ -1836,6 +1885,16 @@ pub(crate) fn sync_page_fast(
                         Err(why) => {
                             ask_tex &= why == xlat2::Why::Absent;
                             missed = Some(why.counter());
+                            // H18b-A: where an absent key was missed.
+                            if why == xlat2::Why::Absent {
+                                miss_split = Some(match at {
+                                    xlat2::At::Dense(_) => xlat2::DENSE_MISS,
+                                    xlat2::At::Hashed if XLAT2.hashed_has_empty(key) => {
+                                        xlat2::HASHED_EMPTY
+                                    }
+                                    xlat2::At::Hashed => xlat2::HASHED_CONFLICT,
+                                });
+                            }
                         }
                     }
                 } else {
@@ -1881,6 +1940,9 @@ pub(crate) fn sync_page_fast(
             if let Some(c) = missed {
                 m.x2[xlat2::MISSES] += 1;
                 m.x2[c] += 1;
+                if let Some(s) = miss_split {
+                    m.x2[s] += 1;
+                }
             }
             if cyc_on {
                 st(S_X2_MISS_ASK, t_x2);
@@ -1960,9 +2022,15 @@ pub(crate) fn sync_page_fast(
                             title: address,
                             texel: None,
                         };
-                        if XLAT2.put(at, key, ver, &x) {
+                        if let Some(kept) = XLAT2.put_at(at, key, ver, &x) {
                             m.x2[xlat2::FILLS] += 1;
+                            if kept == xlat2::Kept::Evicted {
+                                m.x2[xlat2::EVICT] += 1;
+                            }
                         }
+                    }
+                    if ring_placed {
+                        m.x2[xlat2::RING_FAST] += 1;
                     }
                     meta.seen.store(fp, Relaxed);
                     m.hit(P_INLINE_CBV);
@@ -2042,9 +2110,12 @@ pub(crate) fn sync_page_fast(
                     && s.seq() == ver
                     && victory_vk::addr::epoch::Epochs::trackable(x.title, x.card().1)
                     && crate::descriptor::record_still_names(words)
-                    && XLAT2.put(at, key, ver, &x)
+                    && let Some(kept) = XLAT2.put_at(at, key, ver, &x)
                 {
                     m.x2[xlat2::FILLS] += 1;
+                    if kept == xlat2::Kept::Evicted {
+                        m.x2[xlat2::EVICT] += 1;
+                    }
                 } else if let (Some(x), true) = (tex_out, tex_at)
                     && crate::descriptor::record_still_names(words)
                     && XLAT2_TEX.put(at, key, 0, &x)
@@ -2060,7 +2131,8 @@ pub(crate) fn sync_page_fast(
                 } else {
                     m.x2[xlat2::UNKEPT_OTHER] += 1;
                 }
-            } else if let (Some(x), Some(s)) = (out, snap.as_deref())
+            } else if !ring_placed
+                && let (Some(x), Some(s)) = (out, snap.as_deref())
                 && crate::descriptor::record_still_names(words)
             {
                 let owner = std::sync::Arc::as_ptr(s) as usize;
@@ -2437,7 +2509,10 @@ fn prefetch_ahead(t: &Table, page_bytes: &[u8], from: usize, handle: u64, index:
             crate::descriptor::prefetch_live(i);
         }
         Some(at @ xlat2::At::Hashed) => {
-            XLAT2.prefetch(at, crate::descriptor::record_key(words));
+            // H18b-A: an upload ring view is never looked up.
+            if !ring_placed_in(words, xlat2_ring_now()) {
+                XLAT2.prefetch(at, crate::descriptor::record_key(words));
+            }
         }
         None => {}
     }
@@ -2469,7 +2544,8 @@ fn prefetch_listed_words(t: &Table, words: [u32; 3], index: u64, tex: bool) {
             let key = crate::descriptor::record_key(words);
             if tex && crate::descriptor::is_placed_texture(words) {
                 XLAT2_TEX.prefetch(at, key);
-            } else {
+            } else if !ring_placed_in(words, xlat2_ring_now()) {
+                // H18b-A: an upload ring view is never looked up.
                 XLAT2.prefetch(at, key);
             }
         }
@@ -2697,6 +2773,27 @@ fn xlat2_check_due() -> bool {
                 t >= n
             })
             .unwrap_or(false)
+}
+
+/// H18b-A: the upload ring's `(start, end)` while its placed buffer views
+/// stay out of XLAT-2 ([`xlat2::xlat2_opt_on`]); `None` otherwise.
+#[inline]
+fn xlat2_ring_now() -> Option<(usize, usize)> {
+    if xlat2::xlat2_opt_on() {
+        crate::vram_home::vk_ring_bounds()
+    } else {
+        None
+    }
+}
+
+/// H18b-A: whether `words` is a placed buffer view whose resource lies in
+/// `ring` (decoded from the words alone: no shape read).
+#[inline(always)]
+fn ring_placed_in(words: [u32; 3], ring: Option<(usize, usize)>) -> bool {
+    match (ring, crate::descriptor::placed_buffer_address(words)) {
+        (Some((start, end)), Some(a)) => (start as u64) <= a && a < end as u64,
+        _ => false,
+    }
 }
 
 /// Where XLAT-2 keeps the record `words` (a view record): a table entry by
@@ -3558,7 +3655,9 @@ pub(crate) fn xlat2_line() -> Option<String> {
         format!(
             "hits={} fills={} misses={} check_ok={} check_bad={} bad=[cbv={} storage={} texel={} none={} tex={}] \
              miss=[absent={} stale={} busy={} gone={}] unkept=[none={} other={}] \
-             tex=[hits={} fills={} stale={} gone={} busy={} refused={} unkept={} check_ok={} check_bad={}]",
+             tex=[hits={} fills={} stale={} gone={} busy={} refused={} unkept={} check_ok={} check_bad={}] \
+             opt={} ways={} miss_split=[dense_miss={} hashed_empty={} hashed_conflict={}] evict={} \
+             ring=[fast={} skip={}]",
             c[xlat2::HITS],
             c[xlat2::FILLS],
             c[xlat2::MISSES],
@@ -3584,6 +3683,14 @@ pub(crate) fn xlat2_line() -> Option<String> {
             c[xlat2::TEX_UNKEPT],
             c[xlat2::TEX_CHECK_OK],
             c[xlat2::TEX_CHECK_BAD],
+            u8::from(xlat2::xlat2_opt_on()),
+            XLAT2.ways(),
+            c[xlat2::DENSE_MISS],
+            c[xlat2::HASHED_EMPTY],
+            c[xlat2::HASHED_CONFLICT],
+            c[xlat2::EVICT],
+            c[xlat2::RING_FAST],
+            c[xlat2::RING_SKIP],
         )
     })
 }
