@@ -226,6 +226,42 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// Merges a keyboard stand-in reading onto a pad: its buttons added, and
+/// its sticks and triggers wherever held off centre.
+fn overlay_pad(pad: &mut PadState, add: PadState) {
+    pad.buttons |= add.buttons;
+    for (v, a) in [
+        (&mut pad.left_trigger, add.left_trigger),
+        (&mut pad.right_trigger, add.right_trigger),
+        (&mut pad.left_x, add.left_x),
+        (&mut pad.left_y, add.left_y),
+        (&mut pad.right_x, add.right_x),
+        (&mut pad.right_y, add.right_y),
+    ] {
+        if a != 0.0 {
+            *v = a;
+        }
+    }
+}
+
+/// Whether physical and HID pads are polled (`VICTORY_PADS=0`/`off`/`false`:
+/// keyboard stand-in pad only; bench runs set this so stray HID devices such
+/// as wheels or analog keyboards cannot steal pad slot 0).
+fn pads_enabled_val(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+#[cfg(windows)]
+fn pads_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| pads_enabled_val(std::env::var("VICTORY_PADS").ok().as_deref()))
+}
+
 /// The bench route's pad (`VICTORY_BENCH`) over a reading: its buttons
 /// added, and its sticks and triggers wherever it holds them off centre.
 fn bench_overlay(pad: &mut PadState, route: Option<victory_gpu::bench::Pad>) {
@@ -663,6 +699,15 @@ impl State {
         // which controls, and the keys of the stand-in pad.
         let bindings = bindings.filter(|_| route.is_none());
         let mut pads = pads;
+        // Without a `bindings.ini` (stock keyboard stand-in), keep keyboard
+        // controls (Enter=A, WASD, ...) working on the first connected pad so
+        // stray HID devices (sim wheels, analog keyboards) cannot eat Enter.
+        if bindings.is_none()
+            && !keys.is_empty()
+            && let Some(pad) = pads.iter_mut().flatten().next()
+        {
+            overlay_pad(pad, fallback(&keys));
+        }
         if let Some(look) = look
             && let Some(pad) = pads.iter_mut().flatten().next()
         {
@@ -1472,6 +1517,12 @@ mod host {
         /// then a Stadia controller in the first slot still free
         /// (`VICTORY_HID_PADS=0`: not).
         fn refresh_pads(&mut self) {
+            if !super::pads_enabled() {
+                self.pads = Default::default();
+                self.hid_slots = Default::default();
+                self.pad_used = false;
+                return;
+            }
             use super::playstation::{Mode, mode, pads, slots};
             let xinput: [Option<PadState>; PADS] = std::array::from_fn(|slot| self.xinput(slot));
             let sony = mode();
@@ -1829,6 +1880,36 @@ mod tests {
             current(hub, GAMEPAD_KIND, FALLBACK),
             Err(DEVICE_DISCONNECTED)
         );
+    }
+
+    /// Without a `bindings.ini`, stock keyboard keys (e.g. Enter = A) still
+    /// drive the first connected pad so stray HID devices (analog keyboards,
+    /// wheels) cannot block start-screen / bench input.
+    #[test]
+    fn stock_keyboard_still_drives_first_real_pad_without_bindings() {
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: B,
+            left_x: -0.5,
+            ..Default::default()
+        });
+        host.lock().unwrap().keys = vec![key(0x0D), key(b'W')];
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(
+            pad(r),
+            PadState {
+                buttons: B | A,
+                left_x: -0.5,
+                left_y: 1.0,
+                ..Default::default()
+            }
+        );
+        release(r);
+        assert!(pads_enabled_val(None));
+        assert!(pads_enabled_val(Some("1")));
+        assert!(!pads_enabled_val(Some("0")));
+        assert!(!pads_enabled_val(Some("off")));
     }
 
     /// Mouse look turns the stand-in pad's right stick, or the first real

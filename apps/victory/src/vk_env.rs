@@ -207,19 +207,31 @@ pub fn compat(get: Get, series_s_flag: bool) -> Vec<(&'static str, String, &'sta
 
     // The upscaler: no kind named (`off`, empty, anything else but `dlss`)
     // is the title's own where the title's pick would be FidelityFX (black).
-    // DLSS (`VICTORY_DLSS=1`) ignores this switch.
+    // On Series S, leaving `VICTORY_UPSCALER` unset also lets the title pick
+    // FidelityFX (black), so default it to 6 there too. DLSS ignores this.
     let dlss = value(get, "VICTORY_DLSS").is_some_and(|v| v == "1");
-    if (series_s || bench)
-        && !dlss
-        && let Some(raw) = get("VICTORY_UPSCALER")
-        && parse_upscaler(&raw).is_none()
-        && !raw.trim().eq_ignore_ascii_case("dlss")
-    {
-        out.push((
-            "VICTORY_UPSCALER",
-            "6".to_owned(),
-            "no upscaler named: the title's own, not FidelityFX",
-        ));
+    if !dlss {
+        match get("VICTORY_UPSCALER") {
+            Some(raw)
+                if (series_s || bench)
+                    && parse_upscaler(&raw).is_none()
+                    && !raw.trim().eq_ignore_ascii_case("dlss") =>
+            {
+                out.push((
+                    "VICTORY_UPSCALER",
+                    "6".to_owned(),
+                    "no upscaler named: the title's own, not FidelityFX",
+                ));
+            }
+            None if series_s => {
+                out.push((
+                    "VICTORY_UPSCALER",
+                    "6".to_owned(),
+                    "Series S default: the title's own, not FidelityFX",
+                ));
+            }
+            _ => {}
+        }
     }
 
     if bench {
@@ -233,6 +245,11 @@ pub fn compat(get: Get, series_s_flag: bool) -> Vec<(&'static str, String, &'sta
                 "VICTORY_MNK",
                 "0",
                 "bench run: the stock keys, no bindings.ini",
+            ),
+            (
+                "VICTORY_PADS",
+                "0",
+                "bench run: keyboard stand-in pad only, no physical or HID pads",
             ),
             (
                 "VICTORY_VK_EXIT_ON_LOST",
@@ -456,9 +473,14 @@ mod tests {
             let asked = asks(&[("VICTORY_UPSCALER", kind), ("BENCH_ENV", "A=1")], true);
             assert_eq!(has(&asked, "VICTORY_UPSCALER"), None, "{kind:?}");
         }
-        // Not set at all: the title's pick stands, as before.
+        // Unset on Series S defaults to 6 so the title does not pick black FidelityFX;
+        // unset on Series X stays unset (the title picks 6 itself).
         assert_eq!(
-            has(&asks(&[("BENCH_ENV", "A=1")], true), "VICTORY_UPSCALER"),
+            has(&asks(&[("BENCH_ENV", "A=1")], true), "VICTORY_UPSCALER").as_deref(),
+            Some("6")
+        );
+        assert_eq!(
+            has(&asks(&[("BENCH_ENV", "A=1")], false), "VICTORY_UPSCALER"),
             None
         );
         // With DLSS the switch is ignored by the run anyway.
@@ -514,6 +536,7 @@ mod tests {
             let asked = asks(&[(k, "x")], false);
             assert_eq!(has(&asked, "VICTORY_STATS").as_deref(), Some("0"), "{k}");
             assert_eq!(has(&asked, "VICTORY_MNK").as_deref(), Some("0"), "{k}");
+            assert_eq!(has(&asked, "VICTORY_PADS").as_deref(), Some("0"), "{k}");
             assert_eq!(
                 has(&asked, "VICTORY_VK_EXIT_ON_LOST").as_deref(),
                 Some("1"),
@@ -528,6 +551,7 @@ mod tests {
         for k in [
             "VICTORY_STATS",
             "VICTORY_MNK",
+            "VICTORY_PADS",
             "VICTORY_VK_EXIT_ON_LOST",
             "VICTORY_PREWARM",
             "VICTORY_AMBIENT",
@@ -543,6 +567,7 @@ mod tests {
                 ("BENCH_RUN_CODE", "ab12"),
                 ("VICTORY_STATS", "3"),
                 ("VICTORY_MNK", "1"),
+                ("VICTORY_PADS", "1"),
                 ("VICTORY_VK_EXIT_ON_LOST", "0"),
                 ("VICTORY_PREWARM", "compute"),
                 ("VICTORY_VK_HW_RT", "0"),
