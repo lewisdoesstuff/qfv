@@ -213,6 +213,31 @@ pub fn run(
                 }
             },
         );
+        // The title's ray-tracing structure memory (Wave H16b, on for the
+        // 1.0.2.1 build under hardware RT unless VICTORY_VK_RT_FREE_HOOK /
+        // VICTORY_VK_RT_RANGE_EVICT `=0`/`off`; from ka1qux/clancy-larp,
+        // GPL-3.0): `xmem_free_bvh` evicts the host structures in what it
+        // frees, and a BLAS build knows the arena range it owns.
+        victory_gpu::bvh_mem::install(
+            hash.as_str(),
+            image.base(),
+            size,
+            |target, entry, rip_relative, hook, original| {
+                // SAFETY: the image is mapped, the sites are for its hash
+                // (the entry bytes are compared before anything is written),
+                // and nothing of it has run yet; each hook has its
+                // function's ABI.
+                unsafe {
+                    victory_loader::streamed_wcheap_hooks::detour(
+                        target,
+                        entry,
+                        rip_relative,
+                        hook,
+                        original,
+                    )
+                }
+            },
+        );
         // Streamed textures' engine hooks (VICTORY_VK_MIPS_HOOKS, default on
         // for the 1.0.2.1 build under vk; ported from larp, GPL-3.0): the
         // title's mip streaming and loaded textures served under handles.

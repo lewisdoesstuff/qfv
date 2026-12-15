@@ -217,6 +217,77 @@ pub(crate) struct OwnedBuild {
     pub geometries: Vec<OwnedGeometry>,
     /// `(dest_buffer, info_type)` of each postbuild info the title asked for.
     pub postbuild: Vec<(u64, u32)>,
+    /// The title's arena range that starts at `dest_va`, read at the build
+    /// call (`bvh_mem::span_at`; Wave H16b `VICTORY_VK_RT_RANGE_EVICT`): the
+    /// console bytes the structure owns. 0 unknown (a TLAS, a rehydrate, not
+    /// an arena range start, another build, the switch off).
+    pub span: u64,
+}
+
+/// The arena range a title BLAS built at `dest_va` owns (`bvh_mem::span_at`),
+/// 0 when not known. On the title's thread, with no lock of ours held.
+fn title_span(dest_va: u64) -> u64 {
+    #[cfg(windows)]
+    return crate::bvh_mem::span_at(dest_va);
+    #[cfg(not(windows))]
+    {
+        let _ = dest_va;
+        0
+    }
+}
+
+/// Wave H16b (`VICTORY_VK_RT_RANGE_EVICT`): the keys of `map` a BLAS built
+/// at `va` over the title's arena range `[va, va + span)` proves dead. `of`
+/// gives an entry's own arena span (a BLAS whose span was known at its
+/// build), `None` for any other entry (a TLAS, a rehydrate, an unknown span),
+/// which is never evicted here.
+///
+/// Why only these are dead: the title's allocator hands out disjoint ranges,
+/// and `[va, va + span)` is live now (the title frees structure memory only
+/// past the card's last use, which is after this build is recorded). An
+/// entry `k != va` built when `[k, k + span_k)` was itself a live range that
+/// meets this one can therefore no longer be live: the range was freed and
+/// its structure with it. An entry of unknown span keyed inside (a structure
+/// the title placed inside a range of its own, a sibling) is kept, as is `va`
+/// itself (replaced by the insert). Returns the keys starting inside
+/// `(va, va + span)` in map order, then those before `va` reaching past it,
+/// nearest first (the walk back skips at most 64 unknown entries and stops at the first
+/// known one that ends at or before `va`: known spans are kept disjoint).
+pub(crate) fn stale_overlaps<V>(
+    map: &std::collections::BTreeMap<u64, V>,
+    va: u64,
+    span: u64,
+    of: impl Fn(&V) -> Option<u64>,
+) -> Vec<u64> {
+    const UNKNOWN_SKIPPED_MOST: usize = 64;
+    let mut out = Vec::new();
+    if span == 0 {
+        return out;
+    }
+    let end = va.saturating_add(span);
+    if let Some(after) = va.checked_add(1)
+        && after < end
+    {
+        out.extend(
+            map.range(after..end)
+                .filter(|(_, v)| of(v).is_some_and(|s| s > 0))
+                .map(|(&k, _)| k),
+        );
+    }
+    let mut skipped = 0;
+    for (&k, v) in map.range(..va).rev() {
+        match of(v).filter(|&s| s > 0) {
+            Some(s) if k.saturating_add(s) > va => out.push(k),
+            Some(_) => break,
+            None => {
+                skipped += 1;
+                if skipped >= UNKNOWN_SKIPPED_MOST {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What a title call asks of the card at its place in the list.
@@ -466,6 +537,11 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
             instance_descs_va: if is_tlas { d.desc.inputs.descs } else { 0 },
             geometries,
             postbuild,
+            span: if is_tlas {
+                0
+            } else {
+                title_span(d.desc.dest_va)
+            },
         });
     }
     record_op(list, VkRtOp::Build(builds));
@@ -524,6 +600,9 @@ pub fn rehydrate_batched2(
             instance_descs_va: 0,
             geometries,
             postbuild: Vec::new(),
+            // A rehydrate's address is streamed memory, not an arena range:
+            // never range-evicted, and it evicts nothing.
+            span: 0,
         });
     }
     record_op(list, VkRtOp::Build(builds));
@@ -637,6 +716,30 @@ pub fn title_memory_freed(start: u64, len: u64) {
     }
     let _ = start;
 }
+
+/// The title freed structure memory `[start, start + len)`
+/// (`xmem_free_bvh`, `bvh_mem`; Wave H16b `VICTORY_VK_RT_FREE_HOOK`): the
+/// structures keyed inside it are evicted (retired once the card is past
+/// them), counted apart from [`title_memory_freed`]'s.
+pub fn title_bvh_freed(start: u64, len: u64) {
+    if len == 0 || !requested() {
+        return;
+    }
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(m) = host::manager() {
+        m.title_bvh_freed(start, len);
+    }
+    let _ = start;
+}
+
+/// Wave H16b counters since the start: `[structures evicted by the title's
+/// frees, their host bytes, BLASes evicted by range overlap at a build,
+/// their host bytes]`.
+pub(crate) static H16B: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) const H_FREED_N: usize = 0;
+pub(crate) const H_FREED_B: usize = 1;
+pub(crate) const H_RANGE_N: usize = 2;
+pub(crate) const H_RANGE_B: usize = 3;
 
 /// Counters of the builder since the process began: `[blas builds, tlas
 /// builds, copies, geometries kept inactive, builds skipped, tlas lookups
@@ -1203,6 +1306,9 @@ mod host {
         /// The content of the last build here (`content_key`: every source
         /// decoded and hashed); 0 unknown.
         content: AtomicU64,
+        /// The title's arena range this BLAS's build owned
+        /// (`OwnedBuild::span`); 0 unknown (never range-evicted).
+        span: u64,
     }
 
     impl Entry {
@@ -1216,12 +1322,23 @@ mod host {
                 aliased: false,
                 desc: AtomicU64::new(desc),
                 content: AtomicU64::new(0),
+                span: 0,
             }
         }
 
         fn with_content(self, content: u64) -> Entry {
             self.content.store(content, Ordering::Relaxed);
             self
+        }
+
+        fn with_span(mut self, span: u64) -> Entry {
+            self.span = span;
+            self
+        }
+
+        /// The arena span [`super::stale_overlaps`] reads: a BLAS's known one.
+        fn known_span(&self) -> Option<u64> {
+            (self.kind == AsKind::Blas && self.span > 0).then_some(self.span)
         }
     }
 
@@ -1358,6 +1475,36 @@ mod host {
                         return;
                     }
                     self.pending_pairs.push((va, 0));
+                }
+                self.pending_to = new_gen;
+            } else {
+                self.clear_pending();
+            }
+        }
+
+        /// Wave H16b: additions and removals of one change, in the order
+        /// they were made to the map (`(va, address, Some(structure))` an
+        /// insert, `(va, 0, None)` a removal), so a key removed and then
+        /// inserted again (or the reverse) in one batch ends as the map does.
+        fn record_blas_changes(
+            &mut self,
+            new_gen: u64,
+            changes: impl Iterator<Item = (u64, u64, Option<Arc<Owned>>)>,
+        ) {
+            const MAX_PENDING: usize = 512;
+            if self.pending_from.is_some()
+                && self.pending_to + 1 == new_gen
+                && self.pending_pairs.len() < MAX_PENDING
+            {
+                for (va, addr, owned) in changes {
+                    if self.pending_pairs.len() >= MAX_PENDING {
+                        self.clear_pending();
+                        return;
+                    }
+                    self.pending_pairs.push((va, addr));
+                    if let Some(o) = owned {
+                        self.pending_refs.push(o);
+                    }
                 }
                 self.pending_to = new_gen;
             } else {
@@ -1771,19 +1918,37 @@ mod host {
                 return;
             }
             let mut olds = Vec::new();
+            let (mut range_n, mut range_b) = (0u64, 0u64);
             {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
-                let mut deltas = Vec::with_capacity(items.len());
+                let mut changes = Vec::with_capacity(items.len());
                 for (va, entry) in items {
                     debug_assert!(entry.kind == AsKind::Blas);
-                    deltas.push((va, entry.accel.address(), entry.accel.clone()));
+                    // Wave H16b (`VICTORY_VK_RT_RANGE_EVICT`): the BLASes
+                    // whose arena range this one's live range proves freed
+                    // (`stale_overlaps`), in this batch's order.
+                    if entry.span > 0 {
+                        for k in super::stale_overlaps(&map, va, entry.span, Entry::known_span) {
+                            if let Some(e) = map.remove(&k) {
+                                range_n += 1;
+                                range_b += e.accel.size();
+                                changes.push((k, 0, None));
+                                olds.push(e);
+                            }
+                        }
+                    }
+                    changes.push((va, entry.accel.address(), Some(entry.accel.clone())));
                     if let Some(old) = map.insert(va, entry) {
                         olds.push(old);
                     }
                 }
                 let new_gen = self.blas_gen.fetch_add(1, Ordering::Release) + 1;
                 let mut st = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
-                st.record_blas_deltas(new_gen, deltas.into_iter());
+                st.record_blas_changes(new_gen, changes.into_iter());
+            }
+            if range_n > 0 {
+                H16B[H_RANGE_N].fetch_add(range_n, Ordering::Relaxed);
+                H16B[H_RANGE_B].fetch_add(range_b, Ordering::Relaxed);
             }
             for old in olds {
                 self.defer_old(Some(old));
@@ -2049,6 +2214,15 @@ mod host {
                 stock_host_mb = stock_host_b / (1024 * 1024),
                 title_freed = STATS[S_EVICT].load(Ordering::Relaxed),
                 lru_evicted = self.lru_evicted.load(Ordering::Relaxed),
+                bvh_hook = crate::bvh_mem::free_hooked(),
+                bvh_hook_freed = H16B[H_FREED_N].load(Ordering::Relaxed),
+                bvh_hook_freed_mb = H16B[H_FREED_B].load(Ordering::Relaxed) / (1024 * 1024),
+                bvh_frees = %format_args!("{:?}", crate::bvh_mem::counters()),
+                range_evicted = H16B[H_RANGE_N].load(Ordering::Relaxed),
+                range_evicted_mb = H16B[H_RANGE_B].load(Ordering::Relaxed) / (1024 * 1024),
+                remap_misses = REMAP_STATS[rt::remap::STAT_REMAP_MISS].load(Ordering::Relaxed),
+                remap_active_misses =
+                    REMAP_STATS[rt::remap::STAT_ACTIVE_MISS].load(Ordering::Relaxed),
                 blas_builds = STATS[S_BLAS].load(Ordering::Relaxed),
                 tlas_builds = STATS[S_TLAS].load(Ordering::Relaxed),
                 "vk RT: memory"
@@ -2541,13 +2715,45 @@ mod host {
             if len == 0 {
                 return;
             }
+            let (n, tlas, _) = self.evict_span(start, len);
+            if n > 0 {
+                STATS[S_EVICT].fetch_add(n as u64, Ordering::Relaxed);
+                tracing::debug!(
+                    n,
+                    tlas,
+                    start,
+                    len,
+                    "vk RT: structures evicted (title memory freed)"
+                );
+            }
+        }
+
+        /// Wave H16b: the title's `xmem_free_bvh` of `[start, start + len)`
+        /// (an arena range, a block, or the address alone: `bvh_mem`).
+        pub(super) fn title_bvh_freed(&self, start: u64, len: u64) {
+            if len == 0 {
+                return;
+            }
+            let (n, _, bytes) = self.evict_span(start, len);
+            if n > 0 {
+                H16B[H_FREED_N].fetch_add(n as u64, Ordering::Relaxed);
+                H16B[H_FREED_B].fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+
+        /// Evicts every structure keyed in `[start, start + len)` (deferred,
+        /// then retired after the submissions in flight: a TLAS built over a
+        /// BLAS evicted here still holds it, `Owned::refs`), and the TLAS
+        /// heap slots naming one there. Returns the structures evicted, the
+        /// TLASes among them and their host bytes.
+        fn evict_span(&self, start: u64, len: u64) -> (usize, usize, u64) {
             let end = start.saturating_add(len);
             // O(log N) shared read-lock fast path: most unmaps/remaps do not
             // overlap any acceleration structure.
             {
                 let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
                 if map.range(start..end).next().is_none() {
-                    return;
+                    return (0, 0, 0);
                 }
             }
             let gone: Vec<Entry> = {
@@ -2573,9 +2779,10 @@ mod host {
                 }
                 gone
             };
-            let (n, tlas) = (
+            let (n, tlas, bytes) = (
                 gone.len(),
                 gone.iter().filter(|e| e.kind == AsKind::Tlas).count(),
+                gone.iter().map(|e| e.accel.size()).sum::<u64>(),
             );
             for e in gone {
                 self.defer_old(Some(e));
@@ -2584,16 +2791,7 @@ mod host {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .evict_range(start, end);
-            if n > 0 {
-                STATS[S_EVICT].fetch_add(n as u64, Ordering::Relaxed);
-                tracing::debug!(
-                    n,
-                    tlas,
-                    start,
-                    len,
-                    "vk RT: structures evicted (title memory freed)"
-                );
-            }
+            (n, tlas, bytes)
         }
 
         // ---- prebuild ----------------------------------------------------
@@ -3038,7 +3236,8 @@ mod host {
                         new_entries.push((
                             b.dest_va,
                             Entry::new(AsKind::Blas, owned, p.shape, p.updatable, p.desc)
-                                .with_content(content),
+                                .with_content(content)
+                                .with_span(if b.is_rehydrate { 0 } else { b.span }),
                         ));
                         rt10(if refit { R_BLAS_REFIT } else { R_BLAS_NEW }, 1);
                         size
@@ -4092,7 +4291,102 @@ mod tests {
             instance_descs_va: 0,
             geometries: Vec::new(),
             postbuild: Vec::new(),
+            span: 0,
         }
+    }
+
+    /// Wave H16b: a map of console address to an entry's known arena span
+    /// (`None`: a TLAS, a rehydrate, an unknown span).
+    fn spans(entries: &[(u64, Option<u64>)]) -> std::collections::BTreeMap<u64, Option<u64>> {
+        entries.iter().copied().collect()
+    }
+
+    fn stale(map: &std::collections::BTreeMap<u64, Option<u64>>, va: u64, span: u64) -> Vec<u64> {
+        let mut v = stale_overlaps(map, va, span, |s: &Option<u64>| *s);
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn h16b_range_eviction_keeps_neighbours_that_do_not_meet_the_new_range() {
+        // Packed back to back: [0x1000, 0x1400), [0x1400, 0x2000), [0x2000, 0x2100).
+        let map = spans(&[
+            (0x1000, Some(0x400)),
+            (0x1400, Some(0xc00)),
+            (0x2000, Some(0x100)),
+        ]);
+        // A rebuild of the middle one in its own range touches neither neighbour.
+        assert!(stale(&map, 0x1400, 0xc00).is_empty());
+        // Nor does a new range right after the last one.
+        assert!(stale(&map, 0x2100, 0x100).is_empty());
+        // Nor one ending exactly where the first starts.
+        assert!(stale(&map, 0x0f00, 0x100).is_empty());
+        // A zero span (not an arena range start) evicts nothing.
+        assert!(stale(&map, 0x1000, 0).is_empty());
+    }
+
+    #[test]
+    fn h16b_range_eviction_evicts_enclosed_and_overlapping_freed_ranges() {
+        let map = spans(&[
+            (0x1000, Some(0x400)),
+            (0x1400, Some(0x400)),
+            (0x1800, Some(0x800)),
+            (0x3000, Some(0x100)),
+        ]);
+        // A new range over [0x1000, 0x2000): the two inside it are dead; the
+        // one at its own address is replaced by the insert, not returned.
+        assert_eq!(stale(&map, 0x1000, 0x1000), vec![0x1400, 0x1800]);
+        // A new range starting inside an old one: the old one reached past
+        // its start (freed), the one after is inside it.
+        assert_eq!(stale(&map, 0x1200, 0x400), vec![0x1000, 0x1400]);
+        // A new range inside [0x1800, 0x2000): only that one.
+        assert_eq!(stale(&map, 0x1900, 0x100), vec![0x1800]);
+        // Far away: nothing.
+        assert!(stale(&map, 0x8000, 0x1000).is_empty());
+    }
+
+    #[test]
+    fn h16b_range_eviction_never_touches_unknown_spans_or_rehydrates() {
+        // 0x1100: a structure the title placed inside a range of its own (a
+        // sibling, span unknown); 0x1300: a rehydrate or TLAS (None).
+        let map = spans(&[
+            (0x1000, Some(0x400)),
+            (0x1100, None),
+            (0x1300, None),
+            (0x2000, Some(0x100)),
+        ]);
+        // The range at 0x1000 rebuilt: its interior siblings stay.
+        assert!(stale(&map, 0x1000, 0x400).is_empty());
+        // A new range over [0x0800, 0x1800) proves the old 0x1000 range dead,
+        // but not the unknown ones inside it.
+        assert_eq!(stale(&map, 0x0800, 0x1000), vec![0x1000]);
+        // The walk back skips unknown entries to reach a known one that
+        // reaches past the new start.
+        assert_eq!(stale(&map, 0x1380, 0x80), vec![0x1000]);
+    }
+
+    #[test]
+    fn h16b_range_eviction_walk_back_stops_at_the_first_known_range_that_ends_before() {
+        // A known range ending before 0x5000, then a stale one reaching past it.
+        let map = spans(&[(0x1000, Some(0x100)), (0x4000, Some(0x2000))]);
+        assert_eq!(stale(&map, 0x5000, 0x100), vec![0x4000]);
+        // Past 64 unknown entries the walk gives up (bounded work).
+        let mut entries: Vec<(u64, Option<u64>)> = vec![(0x1000, Some(0x10_0000))];
+        entries.extend((0..80u64).map(|i| (0x2000 + i * 0x100, None)));
+        let map = spans(&entries);
+        assert!(stale(&map, 0x2000 + 80 * 0x100, 0x100).is_empty());
+        // Within 64 it is found.
+        let mut entries: Vec<(u64, Option<u64>)> = vec![(0x1000, Some(0x10_0000))];
+        entries.extend((0..10u64).map(|i| (0x2000 + i * 0x100, None)));
+        let map = spans(&entries);
+        assert_eq!(stale(&map, 0x2000 + 10 * 0x100, 0x100), vec![0x1000]);
+    }
+
+    #[test]
+    fn h16b_builds_carry_no_span_by_default() {
+        // A rehydrate or a replayed build has no arena span: nothing evicts.
+        assert_eq!(build(0x1000, 0, false).span, 0);
+        assert_eq!(title_span(0x1000), 0, "no arena outside the title");
     }
 
     #[test]
@@ -4360,6 +4654,7 @@ mod tests {
             instance_descs_va: 0,
             geometries,
             postbuild: Vec::new(),
+            span: 0,
         };
         let d = host::desc_key(&build(TITLE_ALLOW_UPDATE, vec![tri.clone()]));
         assert_eq!(
@@ -4400,6 +4695,7 @@ mod tests {
             instance_descs_va: 0x1000,
             geometries: Vec::new(),
             postbuild: Vec::new(),
+            span: 0,
         };
         let run = |v: &[OwnedBuild]| host::tlas_run(v);
         assert_eq!(run(&[]), 0);

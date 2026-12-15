@@ -516,6 +516,11 @@ static HEAP: heap::Chosen = heap::Chosen;
 mod alloc_profile;
 pub mod descriptor;
 // vk-sync-page-fast: the descriptor sync's fork-join (late workers skip).
+/// The title's ray-tracing structure memory followed: its frees evict the
+/// host structures in them (`VICTORY_VK_RT_FREE_HOOK`, Wave H16b; from
+/// ka1qux/clancy-larp, GPL-3.0).
+#[cfg(windows)]
+pub mod bvh_mem;
 pub mod device;
 #[cfg(windows)]
 mod draw;

@@ -521,6 +521,9 @@ fn dec_rt_op(d: &mut Dec<'_>, cx: &dyn Rx) -> Result<crate::vkrt::VkRtOp, Short>
             instance_descs_va,
             geometries,
             postbuild,
+            // Read at the title's build call (`bvh_mem::span_at`); a replay
+            // has no title arena.
+            span: 0,
         });
     }
     Ok(VkRtOp::Build(builds))
@@ -1750,6 +1753,7 @@ mod tests {
                 },
             ],
             postbuild: vec![(0x6000, 1)],
+            span: 0,
         };
         let mut e = Enc::new();
         enc_rt_op(&mut e, &VkRtOp::Build(vec![build.clone()]));
