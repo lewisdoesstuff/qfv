@@ -107,6 +107,49 @@ impl PushMemo {
             && usize::from(self.len) == bytes.len()
             && self.bytes[..bytes.len()] == *bytes
     }
+
+    /// Wave H2d: when the memo holds a block of the same `layout` and length
+    /// (4-byte aligned), returns `Some((lo, hi))` covering all 4-byte-aligned
+    /// differing words (`lo == hi` means identical: skip the push). Returns
+    /// `None` when a full push is required.
+    #[inline]
+    pub fn diff(&self, layout: vk::PipelineLayout, bytes: &[u8]) -> Option<(usize, usize)> {
+        if self.layout != Some(layout)
+            || usize::from(self.len) != bytes.len()
+            || !bytes.len().is_multiple_of(4)
+        {
+            return None;
+        }
+        let prev = &self.bytes[..bytes.len()];
+        let words = bytes.len() / 4;
+        let mut first = 0usize;
+        while first < words {
+            let o = first * 4;
+            if prev[o..o + 4] != bytes[o..o + 4] {
+                break;
+            }
+            first += 1;
+        }
+        if first == words {
+            return Some((0, 0));
+        }
+        let mut last = words - 1;
+        while last > first {
+            let o = last * 4;
+            if prev[o..o + 4] != bytes[o..o + 4] {
+                break;
+            }
+            last -= 1;
+        }
+        Some((first * 4, (last + 1) * 4))
+    }
+
+    /// Updates the memo slice `[offset..offset + bytes.len()]` after a partial
+    /// push under the same layout.
+    #[inline]
+    pub fn patch(&mut self, offset: usize, bytes: &[u8]) {
+        self.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
 }
 
 /// Whether `Recorder::push_block` may leave out a push of bind point
@@ -175,6 +218,25 @@ mod tests {
             !m.holds(layout(3), &[0; MEMO_BYTES + 1]),
             "too long: not held"
         );
+    }
+
+    #[test]
+    fn vk_cpu_w35_push_memo_partial_diff_and_patch() {
+        let mut m = PushMemo::default();
+        assert_eq!(m.diff(layout(1), &[0; 16]), None);
+        let a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        m.hold(layout(1), &a);
+        assert_eq!(m.diff(layout(1), &a), Some((0, 0)));
+        assert_eq!(m.diff(layout(2), &a), None);
+        let mut b = a;
+        b[4] = 99;
+        assert_eq!(m.diff(layout(1), &b), Some((4, 8)));
+        m.patch(4, &b[4..8]);
+        assert!(m.holds(layout(1), &b));
+        let mut c = b;
+        c[0] = 77;
+        c[15] = 88;
+        assert_eq!(m.diff(layout(1), &c), Some((0, 16)));
     }
 
     /// What the command buffer holds, as Vulkan defines it for these

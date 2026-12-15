@@ -499,14 +499,40 @@ pub(crate) fn own_copied(dst: u64, count_: u32, step: u64) {
     let Some((heap, to)) = crate::descriptor::shader_slot(dst) else {
         return;
     };
+    // Wave H2b: hoist heap claim/table/residency lookups out of the per-slot
+    // loop and fast-check `meta.seen == fp` inline (99.996% of copied slots
+    // match `seen` and never need `sync_record_with_snap`).
+    let samplers = heap.samplers();
+    let t = table(samplers);
+    let resid = !samplers && crate::vk_tex::residency_on();
+    let frame = if resid {
+        crate::frame::current() as u32
+    } else {
+        0
+    };
+    let tag = crate::descriptor::VIEW_TAG;
+    let mut last_use = 0u32;
     let mut changed = 0u64;
     for i in 0..count_ {
+        let slot = to + i;
         let words = crate::descriptor::record_words(dst + u64::from(i) * step);
+        if let Some(meta) = t.slots.get(slot as usize)
+            && meta.seen.load(Relaxed) == fingerprint(words)
+        {
+            if resid && words[0] == tag {
+                let id = meta.tex.load(Relaxed);
+                if id != 0 && id != last_use {
+                    crate::vk_tex::note_use(victory_mem::TextureId(id), frame);
+                    last_use = id;
+                }
+            }
+            continue;
+        }
         let mut record = [0u8; 12];
         for (k, w) in words.iter().enumerate() {
             record[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
-        if sync_record_with_snap(heap, to + i, &record, None) {
+        if sync_record_with_snap(heap, slot, &record, None) {
             changed += 1;
         }
     }

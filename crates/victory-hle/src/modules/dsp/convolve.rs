@@ -20,10 +20,16 @@ pub(super) const N: usize = 2048;
 pub(super) const B: usize = 1024;
 const TRAILER: u32 = 0xFFFF_ACE1;
 
-/// Precomputed radix-2 2048-point complex FFT tables.
+/// Precomputed radix-2 2048-point complex FFT tables with contiguous
+/// per-stage twiddles (forward and inverse) for AVX2/FMA 8-wide butterflies.
 struct Fft {
     cos: Vec<f32>,
     sin: Vec<f32>,
+    /// Per-stage contiguous twiddles laid out for `half = 1, 2, 4, ..., N/2`
+    /// at offset `half - 1` (total `N - 1` entries).
+    stage_cos: Vec<f32>,
+    stage_sin_fwd: Vec<f32>,
+    stage_sin_inv: Vec<f32>,
     rev: Vec<u16>,
 }
 
@@ -34,19 +40,50 @@ fn fft() -> &'static Fft {
         let rev = (0..N)
             .map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16)
             .collect();
-        let (cos, sin) = (0..N / 2)
+        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..N / 2)
             .map(|k| {
                 let a = -2.0 * std::f64::consts::PI * k as f64 / N as f64;
                 (a.cos() as f32, a.sin() as f32)
             })
             .unzip();
-        Fft { cos, sin, rev }
+        let mut stage_cos = Vec::with_capacity(N - 1);
+        let mut stage_sin_fwd = Vec::with_capacity(N - 1);
+        let mut stage_sin_inv = Vec::with_capacity(N - 1);
+        let mut len = 2;
+        while len <= N {
+            let half = len / 2;
+            let step = N / len;
+            for k in 0..half {
+                stage_cos.push(cos[k * step]);
+                stage_sin_fwd.push(sin[k * step]);
+                stage_sin_inv.push(-sin[k * step]);
+            }
+            len *= 2;
+        }
+        Fft {
+            cos,
+            sin,
+            stage_cos,
+            stage_sin_fwd,
+            stage_sin_inv,
+            rev,
+        }
     })
 }
 
 impl Fft {
     /// In-place unscaled complex radix-2 FFT (`inverse` flips the twiddle sign).
     fn run(&self, re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if avx2_fma() {
+            // SAFETY: checked `avx2_fma()` above.
+            unsafe { self.run_avx2(re, im, inverse) };
+            return;
+        }
+        self.run_scalar(re, im, inverse);
+    }
+
+    fn run_scalar(&self, re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
         for i in 0..N {
             let j = self.rev[i] as usize;
             if i < j {
@@ -71,6 +108,114 @@ impl Fft {
                 }
             }
             len *= 2;
+        }
+    }
+
+    /// Wave H2e: AVX2+FMA 8-wide butterfly FFT for stages `half >= 8` (8 of
+    /// the 11 radix-2 stages) with contiguous precomputed stage twiddles.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn run_avx2(&self, re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        for i in 0..N {
+            let j = self.rev[i] as usize;
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        let sign = if inverse { -1.0f32 } else { 1.0f32 };
+        let stage_sin = if inverse {
+            &self.stage_sin_inv
+        } else {
+            &self.stage_sin_fwd
+        };
+        // Stage 1 (len = 2, half = 1, w = (1, 0)): pure add/sub.
+        for start in (0..N).step_by(2) {
+            let (ar, ai) = (re[start], im[start]);
+            let (br, bi) = (re[start + 1], im[start + 1]);
+            re[start] = ar + br;
+            im[start] = ai + bi;
+            re[start + 1] = ar - br;
+            im[start + 1] = ai - bi;
+        }
+        // Stage 2 (len = 4, half = 2, w = (1, 0), (0, -sign)): no multiplies.
+        for start in (0..N).step_by(4) {
+            let (ar0, ai0) = (re[start], im[start]);
+            let (br0, bi0) = (re[start + 2], im[start + 2]);
+            re[start] = ar0 + br0;
+            im[start] = ai0 + bi0;
+            re[start + 2] = ar0 - br0;
+            im[start + 2] = ai0 - bi0;
+
+            let (ar1, ai1) = (re[start + 1], im[start + 1]);
+            let (xr1, xi1) = (re[start + 3], im[start + 3]);
+            // w = (0, -sign): (xr + i*xi)*(0 - i*sign) = (xi*sign) + i*(-xr*sign)
+            let br1 = xi1 * sign;
+            let bi1 = -xr1 * sign;
+            re[start + 1] = ar1 + br1;
+            im[start + 1] = ai1 + bi1;
+            re[start + 3] = ar1 - br1;
+            im[start + 3] = ai1 - bi1;
+        }
+        // Stage 3 (len = 8, half = 4).
+        {
+            let wc = &self.stage_cos[3..7];
+            let ws = &stage_sin[3..7];
+            for start in (0..N).step_by(8) {
+                for k in 0..4 {
+                    let (wr, wi) = (wc[k], ws[k]);
+                    let (a, b) = (start + k, start + k + 4);
+                    let (br, bi) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
+                    re[b] = re[a] - br;
+                    im[b] = im[a] - bi;
+                    re[a] += br;
+                    im[a] += bi;
+                }
+            }
+        }
+        // Stages 4..11 (len = 16..=2048, half = 8..=1024): 8-wide AVX2+FMA.
+        // SAFETY: `avx2` + `fma` are enabled by `target_feature`, `half` is a
+        // multiple of 8 (`8..=1024`), `tw_off + half <= N - 1`, and
+        // `start + k + half + 8 <= N`.
+        unsafe {
+            let mut len = 16;
+            while len <= N {
+                let half = len / 2;
+                let tw_off = half - 1;
+                let wc_ptr = self.stage_cos.as_ptr().add(tw_off);
+                let ws_ptr = stage_sin.as_ptr().add(tw_off);
+                let re_ptr = re.as_mut_ptr();
+                let im_ptr = im.as_mut_ptr();
+                let mut start = 0;
+                while start < N {
+                    let mut k = 0;
+                    while k < half {
+                        let wr = _mm256_loadu_ps(wc_ptr.add(k));
+                        let wi = _mm256_loadu_ps(ws_ptr.add(k));
+                        let a_off = start + k;
+                        let b_off = a_off + half;
+                        let ar = _mm256_loadu_ps(re_ptr.add(a_off));
+                        let ai = _mm256_loadu_ps(im_ptr.add(a_off));
+                        let xr = _mm256_loadu_ps(re_ptr.add(b_off));
+                        let xi = _mm256_loadu_ps(im_ptr.add(b_off));
+                        // br = xr * wr - xi * wi; bi = xr * wi + xi * wr
+                        let br = _mm256_fmsub_ps(xr, wr, _mm256_mul_ps(xi, wi));
+                        let bi = _mm256_fmadd_ps(xr, wi, _mm256_mul_ps(xi, wr));
+                        _mm256_storeu_ps(re_ptr.add(a_off), _mm256_add_ps(ar, br));
+                        _mm256_storeu_ps(im_ptr.add(a_off), _mm256_add_ps(ai, bi));
+                        _mm256_storeu_ps(re_ptr.add(b_off), _mm256_sub_ps(ar, br));
+                        _mm256_storeu_ps(im_ptr.add(b_off), _mm256_sub_ps(ai, bi));
+                        k += 8;
+                    }
+                    start += len;
+                }
+                len *= 2;
+            }
         }
     }
 }
@@ -427,6 +572,38 @@ mod tests {
                 (yi1[bin] - yi2[bin]).abs() < 1e-4 * yi1[bin].abs().max(1.0),
                 "yi bin {bin}"
             );
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_fft_matches_scalar_forward_and_inverse() {
+        if !avx2_fma() {
+            return;
+        }
+        let f = fft();
+        for &inverse in &[false, true] {
+            let mut re1: [f32; N] = std::array::from_fn(|i| ((i * 17 % 101) as f32 - 50.0) * 0.01);
+            let mut im1: [f32; N] = std::array::from_fn(|i| ((i * 23 % 97) as f32 - 48.0) * 0.01);
+            let mut re2 = re1;
+            let mut im2 = im1;
+            f.run_scalar(&mut re1, &mut im1, inverse);
+            // SAFETY: checked `avx2_fma()` above.
+            unsafe { f.run_avx2(&mut re2, &mut im2, inverse) };
+            for i in 0..N {
+                assert!(
+                    (re1[i] - re2[i]).abs() < 1e-3 * re1[i].abs().max(1.0),
+                    "inv={inverse} re[{i}]: {} vs {}",
+                    re1[i],
+                    re2[i]
+                );
+                assert!(
+                    (im1[i] - im2[i]).abs() < 1e-3 * im1[i].abs().max(1.0),
+                    "inv={inverse} im[{i}]: {} vs {}",
+                    im1[i],
+                    im2[i]
+                );
+            }
         }
     }
 }

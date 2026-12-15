@@ -198,22 +198,33 @@ pub struct Born {
     pub serial: u64,
 }
 
-/// The slots of one image in one index shard. Wave 35: inline single-slot
-/// case (95%+ of images in a shard have one slot, so no heap allocation).
+/// The slots of one image in one index shard. Wave H3b: inline up to 4 slots
+/// inside the existing 32-byte enum (`Vec<u32>` is 24 bytes + tag) so 2..=4
+/// slot images never heap-allocate or bounce `mi_malloc_aligned`/`mi_free`.
 /// The kinds live in [`Index::by_slot`].
 enum SlotSet {
     Empty,
-    One(u32),
+    Small([u32; 4], u8),
     Many(Vec<u32>),
 }
 
 impl SlotSet {
     fn insert(&mut self, slot: u32) {
         match self {
-            SlotSet::Empty => *self = SlotSet::One(slot),
-            SlotSet::One(s) => {
-                if *s != slot {
-                    *self = SlotSet::Many(vec![*s, slot]);
+            SlotSet::Empty => *self = SlotSet::Small([slot, 0, 0, 0], 1),
+            SlotSet::Small(arr, len) => {
+                let n = usize::from(*len);
+                if arr[..n].contains(&slot) {
+                    return;
+                }
+                if n < 4 {
+                    arr[n] = slot;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(8);
+                    v.extend_from_slice(arr);
+                    v.push(slot);
+                    *self = SlotSet::Many(v);
                 }
             }
             SlotSet::Many(v) => {
@@ -228,9 +239,15 @@ impl SlotSet {
     fn remove(&mut self, slot: u32) -> bool {
         match self {
             SlotSet::Empty => true,
-            SlotSet::One(s) => {
-                if *s == slot {
-                    *self = SlotSet::Empty;
+            SlotSet::Small(arr, len) => {
+                let n = usize::from(*len);
+                if let Some(pos) = arr[..n].iter().position(|&s| s == slot) {
+                    let last = n - 1;
+                    arr[pos] = arr[last];
+                    *len -= 1;
+                    if *len == 0 {
+                        *self = SlotSet::Empty;
+                    }
                 }
                 matches!(self, SlotSet::Empty)
             }
@@ -238,10 +255,15 @@ impl SlotSet {
                 if let Some(pos) = v.iter().position(|s| *s == slot) {
                     v.swap_remove(pos);
                 }
-                match v.len() {
-                    0 => *self = SlotSet::Empty,
-                    1 => *self = SlotSet::One(v[0]),
-                    _ => {}
+                if v.len() <= 4 {
+                    if v.is_empty() {
+                        *self = SlotSet::Empty;
+                    } else {
+                        let mut arr = [0u32; 4];
+                        let n = v.len();
+                        arr[..n].copy_from_slice(v);
+                        *self = SlotSet::Small(arr, n as u8);
+                    }
                 }
                 matches!(self, SlotSet::Empty)
             }
@@ -501,7 +523,11 @@ impl Index {
         };
         match slots {
             SlotSet::Empty => {}
-            SlotSet::One(s) => take(s),
+            SlotSet::Small(arr, len) => {
+                for &s in &arr[..usize::from(len)] {
+                    take(s);
+                }
+            }
             SlotSet::Many(v) => v.into_iter().for_each(take),
         }
         self.release_id(id);

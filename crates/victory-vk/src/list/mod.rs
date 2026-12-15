@@ -503,7 +503,11 @@ static SYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 fn report_sync_counts() {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
-    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let now_ms = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
     let prev = LAST_MS.load(Ordering::Relaxed);
     if now_ms.saturating_sub(prev) >= 10_000
         && LAST_MS
@@ -4591,21 +4595,35 @@ impl Recorder {
                 put_rooms(&mut block[..size], part, sp, self.rv_limit, sink);
             }
         }
-        // Wave 35: the command buffer holds this bind point's block with
-        // these bytes under this layout already (pushed before a pipeline
-        // change that moved nothing): no push ([`w35`]).
+        // Wave 35 + Wave H2d: if the command buffer holds this bind point's
+        // block under this layout, skip identical pushes or push only the
+        // changed 4-byte-aligned sub-range `[lo..hi)` instead of all 128–256 B.
         let w35_on = w35::on();
-        if w35::push_skip(
-            w35_on,
-            self.st.push_owner,
-            b,
-            &self.st.push_memo,
-            p.layout,
-            &block[..size],
-        ) {
+        if w35_on
+            && self.st.push_owner == Some(b)
+            && let Some((lo, hi)) = self.st.push_memo.diff(p.layout, &block[..size])
+        {
+            if lo == hi {
+                self.st.args_dirty[b] = false;
+                self.w35_counts[w35::PUSH_SKIPPED] += 1;
+                return;
+            }
+            // SAFETY: recording; `p.layout` has one `ALL` range of at least
+            // `p.push_bytes` bytes; `lo` and `hi - lo` are 4-byte aligned and
+            // within `size <= p.push_bytes`.
+            unsafe {
+                self.dev.cmd_push_constants(
+                    self.cb,
+                    p.layout,
+                    vk::ShaderStageFlags::ALL,
+                    lo as u32,
+                    &block[lo..hi],
+                )
+            };
+            self.st.push_memo.patch(lo, &block[lo..hi]);
             self.st.args_dirty[b] = false;
-            self.st.push_owner = Some(b);
-            self.w35_counts[w35::PUSH_SKIPPED] += 1;
+            self.w30_counts[W30_VK_CMDS] += 1;
+            self.w35_counts[w35::PUSHED] += 1;
             return;
         }
         // SAFETY: recording; `p.layout` has one `ALL` range of at least
@@ -6251,7 +6269,10 @@ impl Recorder {
         static ON: OnceLock<bool> = OnceLock::new();
         let on = *ON.get_or_init(|| {
             let on = std::env::var("VICTORY_VK_CONSOLE_SYNC").as_deref() != Ok("0");
-            tracing::info!(on, "vk VICTORY_VK_CONSOLE_SYNC (console pipeline syncs recorded as barriers)");
+            tracing::info!(
+                on,
+                "vk VICTORY_VK_CONSOLE_SYNC (console pipeline syncs recorded as barriers)"
+            );
             on
         });
         const CS_PARTIAL: u32 = 0x0010_0000;
@@ -6286,7 +6307,9 @@ impl Recorder {
             ss = S::ALL_COMMANDS;
         }
         let in_pass = self.pass_open;
-        chain_trace::note(|| format!("console sync {flags:#x} -> src {ss:?} (pass open {in_pass}, on {on})"));
+        chain_trace::note(|| {
+            format!("console sync {flags:#x} -> src {ss:?} (pass open {in_pass}, on {on})")
+        });
         let kind = if ss.is_empty() {
             0
         } else if !on {

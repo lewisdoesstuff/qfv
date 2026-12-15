@@ -37,9 +37,10 @@ pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_VK_W31_DESC_OPT", on)
 }
 
-/// Records a page's list holds; a longer range (a page past the stack
-/// buffer of `sync_pages`) takes the old path.
-pub(super) const LIST: usize = 256;
+/// Wave H2a: records a page's list holds — 2048 covers a full 64 KiB page of
+/// 32-byte records (previously 256 fell back on ~15k 64 KiB pages / 10 s =
+/// 33% of all descriptor slots).
+pub(super) const LIST: usize = 2048;
 
 /// How many listed records ahead the per-record path prefetches a listed
 /// slot's heap shadow lines.

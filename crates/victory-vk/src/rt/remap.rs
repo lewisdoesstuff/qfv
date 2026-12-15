@@ -132,18 +132,35 @@ impl RemapTable {
         }
     }
 
-    /// Clones `self` and applies additive/overwrite `(console_va, host_va)`
-    /// entries in place without rehashing existing slots. Returns `None` if
-    /// load factor would exceed 0.5 or a probe would exceed [`MAX_PROBES`]
-    /// (caller falls back to [`Self::build`]).
+    /// Clones `self` and applies additive, overwrite, and tombstone-removal
+    /// (`h == 0`) `(console_va, host_va)` entries in place without rehashing
+    /// existing slots. Returns `None` if load factor would exceed 0.5 or a
+    /// probe would exceed [`MAX_PROBES`] (caller falls back to [`Self::build`]).
     pub fn clone_with_updates(&self, updates: &[(u64, u64)]) -> Option<RemapTable> {
         let max_used = self.slots() / 2;
         let mut next = self.clone();
         for &(c, h) in updates {
-            if c == 0 || h == 0 {
+            if c == 0 {
                 continue;
             }
             let home = hash(c);
+            if h == 0 {
+                // Wave H3a: tombstone removal — keep `key == c` intact so
+                // linear probing stays valid, and zero `host_va` so both CPU
+                // `lookup` and the GPU remap shader treat it as a miss.
+                for step in 0..MAX_PROBES {
+                    let s = (home.wrapping_add(step) & next.mask) as usize;
+                    let key = next.words[2 * s];
+                    if key == 0 {
+                        break;
+                    }
+                    if key == c {
+                        next.words[2 * s + 1] = 0;
+                        break;
+                    }
+                }
+                continue;
+            }
             let mut placed = false;
             for step in 0..MAX_PROBES {
                 let s = (home.wrapping_add(step) & next.mask) as usize;
@@ -202,7 +219,8 @@ impl RemapTable {
                 return None;
             }
             if key == console_va {
-                return Some(self.words[2 * s + 1]);
+                let v = self.words[2 * s + 1];
+                return (v != 0).then_some(v);
             }
         }
         None
@@ -1793,5 +1811,23 @@ mod tests {
             .map(|i| (0x3000_0000 + i * 0x100, 0x4000_0000 + i * 0x100))
             .collect();
         assert!(t1.clone_with_updates(&overflow).is_none());
+
+        // Tombstone removal (`h == 0`) makes `lookup` return None while
+        // preserving probe chains for colliding keys, and re-insertion works.
+        let t2 = t1
+            .clone_with_updates(&[(0x1000_0300, 0), (0x1000_9000, 0)])
+            .expect("tombstone removal succeeds");
+        assert_eq!(t2.lookup(0x1000_0300), None);
+        assert_eq!(t2.lookup(0x1000_9000), None);
+        assert_eq!(t2.lookup(0x1000_9100), Some(0x2000_9100));
+        assert_eq!(t2.lookup(0x1000_0100), Some(0x2000_0100));
+        // Original t1 still intact.
+        assert_eq!(t1.lookup(0x1000_0300), Some(0x9999_0300));
+        // Re-inserting a tombstoned key reuses its slot without growing `used`.
+        let t3 = t2
+            .clone_with_updates(&[(0x1000_0300, 0x7777_0300)])
+            .expect("re-insert into tombstone succeeds");
+        assert_eq!(t3.lookup(0x1000_0300), Some(0x7777_0300));
+        assert_eq!(t3.used, t2.used);
     }
 }

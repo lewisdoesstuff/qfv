@@ -130,8 +130,109 @@ fn name(which: C) -> &'static str {
     }
 }
 
+/// Wave H2c: batch `values::count` per-thread (flush every 256 calls) so
+/// `ExecuteIndirect` (~4,500/frame across render workers) does not bounce one
+/// shared cache line with `LOCK XADD` on every call.
 fn count(which: C, n: u64) {
-    COUNTS[which as usize].fetch_add(n, Relaxed);
+    #[cfg(test)]
+    {
+        COUNTS[which as usize].fetch_add(n, Relaxed);
+    }
+    #[cfg(not(test))]
+    {
+        std::thread_local! {
+            static LOCAL: std::cell::RefCell<([u64; COUNTERS], u32)> =
+                const { std::cell::RefCell::new(([0; COUNTERS], 0)) };
+        }
+        let flushed = LOCAL
+            .try_with(|c| {
+                let mut g = c.borrow_mut();
+                g.0[which as usize] += n;
+                g.1 += 1;
+                if g.1 >= 256 {
+                    for (slot, v) in COUNTS.iter().zip(g.0.iter_mut()) {
+                        if *v != 0 {
+                            slot.fetch_add(std::mem::take(v), Relaxed);
+                        }
+                    }
+                    g.1 = 0;
+                }
+            })
+            .is_ok();
+        if !flushed {
+            COUNTS[which as usize].fetch_add(n, Relaxed);
+        }
+    }
+}
+
+/// Wave H2c: 4-entry TLS resolve cache for `ExecuteIndirect` (`args` + `count`
+/// buffers, ~9,000 resolves/frame) keyed by `AddrTable::seq()`, avoiding two
+/// binary searches per indirect draw/dispatch.
+#[derive(Clone, Copy)]
+struct IndirectAddrEntry {
+    seq: u64,
+    lo: u64,
+    hi: u64,
+    base_card: u64,
+    buffer: vk::Buffer,
+    base_offset: u64,
+}
+
+impl IndirectAddrEntry {
+    const EMPTY: Self = Self {
+        seq: 0,
+        lo: 0,
+        hi: 0,
+        base_card: 0,
+        buffer: vk::Buffer::null(),
+        base_offset: 0,
+    };
+}
+
+std::thread_local! {
+    static INDIRECT_ADDR_CACHE: std::cell::Cell<([IndirectAddrEntry; 4], usize)> =
+        const { std::cell::Cell::new(([IndirectAddrEntry::EMPTY; 4], 0)) };
+}
+
+#[inline]
+fn resolve_indirect(
+    b: &Backend,
+    snap: &mut std::sync::Arc<AddrTable>,
+    address: u64,
+    len: u64,
+) -> Result<(vk::DeviceAddress, vk::Buffer, u64), ()> {
+    let end = address.saturating_add(len);
+    let seq = snap.seq();
+    if let Ok(Some(hit)) = INDIRECT_ADDR_CACHE.try_with(|c| {
+        let (entries, _) = c.get();
+        entries
+            .iter()
+            .find(|e| e.seq == seq && address >= e.lo && end <= e.hi)
+            .map(|e| {
+                let delta = address - e.lo;
+                (e.base_card + delta, e.buffer, e.base_offset + delta)
+            })
+    }) {
+        return Ok(hit);
+    }
+    if let Ok((r, lo, hi, base_card)) = snap.resolve_with_bounds(address, len) {
+        let base_offset = r.offset.saturating_sub(address - lo);
+        let _ = INDIRECT_ADDR_CACHE.try_with(|c| {
+            let (mut entries, next) = c.get();
+            entries[next & 3] = IndirectAddrEntry {
+                seq,
+                lo,
+                hi,
+                base_card,
+                buffer: r.buffer,
+                base_offset,
+            };
+            c.set((entries, next.wrapping_add(1)));
+        });
+        return Ok((r.address, r.buffer, r.offset));
+    }
+    let r = b.resolve(snap, address, Some(len)).map_err(|_| ())?;
+    Ok((r.address, r.buffer, r.offset))
 }
 
 /// Counts a skip and says it the first time, per reason.
@@ -964,7 +1065,7 @@ impl Side {
                 return;
             }
             let args_at = base as u64 + offset;
-            let Ok(r) = b.resolve(snap, args_at, Some(len)) else {
+            let Ok((args_va, args_buf, args_off)) = resolve_indirect(b, snap, args_at, len) else {
                 bad(C::IndirectMisses, "the arguments are not known to the card");
                 return;
             };
@@ -985,12 +1086,12 @@ impl Side {
                     bad(C::Unaligned, "the count of an indirect execution");
                     return;
                 }
-                let Ok(c) = b.resolve(snap, at, Some(4)) else {
+                let Ok((c_va, c_buf, c_off)) = resolve_indirect(b, snap, at, 4) else {
                     bad(C::IndirectMisses, "the count is not known to the card");
                     return;
                 };
-                count_at = Some(c.address);
-                count_buf = Some((c.buffer, c.offset));
+                count_at = Some(c_va);
+                count_buf = Some((c_buf, c_off));
                 counted = Some(Range::new(at, 4));
             }
             // The ranges the clamp reads are named: the engine homes them.
@@ -1000,8 +1101,8 @@ impl Side {
             }
             Call {
                 kind,
-                args: r.address,
-                args_buf: (r.buffer, r.offset),
+                args: args_va,
+                args_buf: (args_buf, args_off),
                 stride,
                 max,
                 count_at,

@@ -1342,6 +1342,28 @@ mod host {
                 self.clear_pending();
             }
         }
+
+        /// Wave H3a: record tombstone removals (`(va, 0)`) so LRU evictions and
+        /// title frees incrementally patch `remap_cache` instead of walking all
+        /// 9k `BTreeMap` entries and cloning/dropping 9k `Arc<Owned>` per frame.
+        fn record_blas_removals(&mut self, new_gen: u64, vas: impl Iterator<Item = u64>) {
+            const MAX_PENDING: usize = 512;
+            if self.pending_from.is_some()
+                && self.pending_to + 1 == new_gen
+                && self.pending_pairs.len() < MAX_PENDING
+            {
+                for va in vas {
+                    if self.pending_pairs.len() >= MAX_PENDING {
+                        self.clear_pending();
+                        return;
+                    }
+                    self.pending_pairs.push((va, 0));
+                }
+                self.pending_to = new_gen;
+            } else {
+                self.clear_pending();
+            }
+        }
     }
 
     /// What one recording keeps for its builds: their scratch and the
@@ -1884,6 +1906,7 @@ mod host {
             }
             let gone: Vec<Entry> = {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                let mut removed_vas = Vec::new();
                 let gone: Vec<Entry> = to_evict
                     .into_iter()
                     .filter_map(|va| {
@@ -1894,15 +1917,20 @@ mod host {
                                 && now.saturating_sub(e.last_used.load(Ordering::Relaxed))
                                     >= BLAS_IDLE_FRAMES
                         });
-                        if still_stale { map.remove(&va) } else { None }
+                        if still_stale {
+                            removed_vas.push(va);
+                            map.remove(&va)
+                        } else {
+                            None
+                        }
                     })
                     .collect();
                 if !gone.is_empty() {
-                    self.blas_gen.fetch_add(1, Ordering::Release);
+                    let new_gen = self.blas_gen.fetch_add(1, Ordering::Release) + 1;
                     self.remap_cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .clear_pending();
+                        .record_blas_removals(new_gen, removed_vas.into_iter());
                 }
                 gone
             };
@@ -2525,13 +2553,23 @@ mod host {
             let gone: Vec<Entry> = {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
                 let keys: Vec<u64> = map.range(start..end).map(|(&k, _)| k).collect();
-                let gone: Vec<Entry> = keys.into_iter().filter_map(|k| map.remove(&k)).collect();
-                if gone.iter().any(|e| e.kind == AsKind::Blas) {
-                    self.blas_gen.fetch_add(1, Ordering::Release);
+                let mut removed_blas = Vec::new();
+                let gone: Vec<Entry> = keys
+                    .into_iter()
+                    .filter_map(|k| {
+                        let e = map.remove(&k)?;
+                        if e.kind == AsKind::Blas {
+                            removed_blas.push(k);
+                        }
+                        Some(e)
+                    })
+                    .collect();
+                if !removed_blas.is_empty() {
+                    let new_gen = self.blas_gen.fetch_add(1, Ordering::Release) + 1;
                     self.remap_cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .clear_pending();
+                        .record_blas_removals(new_gen, removed_blas.into_iter());
                 }
                 gone
             };

@@ -112,8 +112,9 @@ pub(crate) const CHUNK_BITS: u32 = 12;
 const CHUNK: usize = 1 << CHUNK_BITS;
 /// Chunks at most: entries `0..4M` of the view table.
 pub(crate) const MAX_CHUNKS: usize = 1024;
-/// Entries of the direct-mapped table (constant and placed views; 4 MiB).
-pub(crate) const HASHED_BITS: u32 = 16;
+/// Entries of the direct-mapped table (constant and placed views; 8 MiB,
+/// Wave H2b: halved collision rate vs 16 bits while fitting cleanly in L3).
+pub(crate) const HASHED_BITS: u32 = 17;
 
 /// Why a lookup found nothing to use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
