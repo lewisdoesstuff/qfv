@@ -5496,7 +5496,9 @@ fn copy_sharded(
 /// (vk-desc-sync-fast: six allocations a copy, `mi_malloc_aligned` was #10
 /// of the process in uProf 1884).
 struct CopyScratch {
-    sources: Vec<Option<Named>>,
+    /// Wave H9a: sparse `(offset, Named)` pairs (only present source slots,
+    /// avoiding zero-filling `count * sizeof(Option<Named>)` for empty slots).
+    sources: Vec<(u32, Named)>,
     effects: Vec<IndexOp>,
     named: Vec<(TexKey, u64)>,
     noted: Vec<Option<vk::Image>>,
@@ -5619,42 +5621,42 @@ fn copy_sharded_into(
     s: &mut CopyScratch,
 ) {
     s.sources.clear();
-    s.sources.extend((0..count).map(|i| {
+    for i in 0..count {
         let src = from + i;
         if !rev_maybe_present(src) {
-            return None;
+            continue;
         }
-        shards[rev_shard_of(src)]
+        if let Some(n) = shards[rev_shard_of(src)]
             .as_deref()
             .expect("source shard locked")
             .by_slot
             .named(&src)
-    }));
-    for (i, source) in s.sources.drain(..).enumerate() {
-        let dst = to + i as u32;
-        match source {
-            Some(n) => {
-                let sh = shards[rev_shard_of(dst)]
-                    .as_deref_mut()
-                    .expect("dest shard locked");
-                s.effects.push(match n.image {
-                    Some(image) => IndexOp::Note(image, dst, image_kind(n.unordered)),
-                    None => IndexOp::Clear(dst),
-                });
-                let (key, id) = (n.key, n.texture_id);
-                if sh.set(dst, n) {
-                    s.named.push((key, id));
-                }
+        {
+            s.sources.push((i, n));
+        }
+    }
+    let mut next_src = s.sources.drain(..).peekable();
+    for i in 0..count {
+        let dst = to + i;
+        if next_src.peek().is_some_and(|&(si, _)| si == i) {
+            let (_, n) = next_src.next().unwrap();
+            let sh = shards[rev_shard_of(dst)]
+                .as_deref_mut()
+                .expect("dest shard locked");
+            s.effects.push(match n.image {
+                Some(image) => IndexOp::Note(image, dst, image_kind(n.unordered)),
+                None => IndexOp::Clear(dst),
+            });
+            let (key, id) = (n.key, n.texture_id);
+            if sh.set(dst, n) {
+                s.named.push((key, id));
             }
-            None => {
-                if rev_maybe_present(dst) {
-                    let sh = shards[rev_shard_of(dst)]
-                        .as_deref_mut()
-                        .expect("dest shard locked");
-                    if sh.remove(dst).is_some() {
-                        s.effects.push(IndexOp::Clear(dst));
-                    }
-                }
+        } else if rev_maybe_present(dst) {
+            let sh = shards[rev_shard_of(dst)]
+                .as_deref_mut()
+                .expect("dest shard locked");
+            if sh.remove(dst).is_some() {
+                s.effects.push(IndexOp::Clear(dst));
             }
         }
     }

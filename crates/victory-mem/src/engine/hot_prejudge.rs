@@ -181,31 +181,73 @@ pub fn take_hot_prejudge_report() -> String {
     )
 }
 
-/// The pages of `runs` (ascending, once each) and each run's index in
-/// them. The carry's runs come in page order (one pass); any other order is
-/// sorted once and searched once per run, outside the hash.
-fn page_index(runs: &[PhysRange]) -> (Vec<PhysPage>, Vec<usize>) {
+/// Wave H8b: reusable thread-local scratch buffers for [`Engine::prejudge_hot`]
+/// so the 1,500+ releases per 10 s do zero `mi_malloc_aligned`/`mi_free` calls.
+#[derive(Default)]
+struct PrejudgeScratch {
+    pages: Vec<PhysPage>,
+    idx: Vec<usize>,
+    base: Vec<usize>,
+    ends: Vec<u64>,
+    pre: Vec<Option<PrehashedRun>>,
+}
+
+thread_local! {
+    static PREJUDGE_SCRATCH: std::cell::RefCell<PrejudgeScratch> =
+        std::cell::RefCell::new(PrejudgeScratch::default());
+}
+
+/// Fills `pages` (ascending, once each) and `idx` (each run's index in `pages`).
+/// The carry's runs come in page order (one pass); any other order is sorted
+/// once and searched once per run, outside the hash.
+fn fill_page_index(runs: &[PhysRange], pages: &mut Vec<PhysPage>, idx: &mut Vec<usize>) {
+    pages.clear();
+    idx.clear();
+    idx.reserve(runs.len());
     if runs.windows(2).all(|w| w[0].page <= w[1].page) {
-        let mut pages: Vec<PhysPage> = Vec::new();
-        let idx = runs
-            .iter()
-            .map(|r| {
-                if pages.last() != Some(&r.page) {
-                    pages.push(r.page);
-                }
-                pages.len() - 1
-            })
-            .collect();
-        return (pages, idx);
+        for r in runs {
+            if pages.last() != Some(&r.page) {
+                pages.push(r.page);
+            }
+            idx.push(pages.len() - 1);
+        }
+        return;
     }
-    let mut pages: Vec<PhysPage> = runs.iter().map(|r| r.page).collect();
+    pages.extend(runs.iter().map(|r| r.page));
     pages.sort_unstable();
     pages.dedup();
-    let idx = runs
-        .iter()
-        .map(|r| pages.binary_search(&r.page).expect("a listed page"))
-        .collect();
-    (pages, idx)
+    for r in runs {
+        idx.push(pages.binary_search(&r.page).expect("a listed page"));
+    }
+}
+
+/// Wave H8b: prefetch up to `lines` cache lines at the start of run `k` (never
+/// past the run's end or page boundary) to hide cross-4K DTLB + DRAM miss
+/// latency in `hash_unit_vaes` (which otherwise stalls at IPC 0.10).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn prefetch_run_head(
+    runs: &[PhysRange],
+    idx: &[usize],
+    base: &[usize],
+    k: usize,
+    lines: usize,
+) {
+    use std::arch::x86_64::{_MM_HINT_T1, _mm_prefetch};
+    let r = runs[k];
+    let p = base[idx[k]];
+    if p == 0 || r.len == 0 || u64::from(r.offset) + u64::from(r.len) > PAGE {
+        return;
+    }
+    let ptr = (p as *const i8).wrapping_add(r.offset as usize);
+    let max_off = (r.len as usize).min(lines * 64);
+    let mut off = 0usize;
+    while off < max_off {
+        // SAFETY: `prefetcht1` is an L2 cache hint that never faults and avoids
+        // evicting active lines of the current run from the 32 KiB L1D cache.
+        unsafe { _mm_prefetch::<_MM_HINT_T1>(ptr.wrapping_add(off)) };
+        off += 64;
+    }
 }
 
 /// Hashes `runs[lo..lo + out.len()]` into `out`: `None` for a run on a gone
@@ -221,9 +263,33 @@ unsafe fn hash_runs(
     lo: usize,
     out: &mut [Option<PrehashedRun>],
 ) {
+    let hi = lo + out.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if lo < hi {
+            // SAFETY: `lo < hi <= runs.len()`.
+            unsafe { prefetch_run_head(runs, idx, base, lo, 4) };
+        }
+        if lo + 1 < hi {
+            // SAFETY: `lo + 1 < hi <= runs.len()`.
+            unsafe { prefetch_run_head(runs, idx, base, lo + 1, 2) };
+        }
+    }
     for (j, slot) in out.iter_mut().enumerate() {
-        let r = runs[lo + j];
-        let p = base[idx[lo + j]];
+        let cur = lo + j;
+        #[cfg(target_arch = "x86_64")]
+        {
+            if cur + 1 < hi {
+                // SAFETY: `cur + 1 < hi <= runs.len()`.
+                unsafe { prefetch_run_head(runs, idx, base, cur + 1, 4) };
+            }
+            if cur + 2 < hi {
+                // SAFETY: `cur + 2 < hi <= runs.len()`.
+                unsafe { prefetch_run_head(runs, idx, base, cur + 2, 2) };
+            }
+        }
+        let r = runs[cur];
+        let p = base[idx[cur]];
         *slot = if p == 0 || r.len == 0 || u64::from(r.offset) + u64::from(r.len) > PAGE {
             None
         } else {
@@ -260,73 +326,81 @@ impl Engine {
         };
         let t = std::time::Instant::now();
         let n = hot.len();
-        let (pages, idx) = page_index(&hot);
-        let mut pre: Vec<Option<PrehashedRun>> = vec![None; n];
         let par = par.filter(|_| n >= PAR_MIN && hot_prejudge_par_on());
         let mut ran_par = false;
-        // No engine lock is held here, and `f` calls nothing of the engine
-        // (nor does the runner's work: it only reads the lent bytes).
-        bytes.with(&pages, &mut |ptrs| {
-            // As addresses, so the runner's threads can read them; every
-            // share returns before the runner does, inside this call.
-            let base: Vec<usize> = ptrs
-                .iter()
-                .map(|p| p.map_or(0, |nn| nn.as_ptr() as usize))
-                .collect();
-            match par {
-                Some(run) => {
-                    ran_par = true;
-                    // Shares cut by bytes (a run is 4 to 64 KiB).
-                    let mut acc = 0u64;
-                    let ends: Vec<u64> = hot
-                        .iter()
-                        .map(|r| {
+        let verdicts = PREJUDGE_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let PrejudgeScratch {
+                pages,
+                idx,
+                base,
+                ends,
+                pre,
+            } = &mut *sc;
+            fill_page_index(&hot, pages, idx);
+            pre.clear();
+            pre.resize(n, None);
+            // No engine lock is held here, and `f` calls nothing of the engine
+            // (nor does the runner's work: it only reads the lent bytes).
+            bytes.with(pages, &mut |ptrs| {
+                // As addresses, so the runner's threads can read them; every
+                // share returns before the runner does, inside this call.
+                base.clear();
+                base.extend(ptrs.iter().map(|p| p.map_or(0, |nn| nn.as_ptr() as usize)));
+                match par {
+                    Some(run) => {
+                        ran_par = true;
+                        // Shares cut by bytes (a run is 4 to 64 KiB).
+                        ends.clear();
+                        let mut acc = 0u64;
+                        ends.extend(hot.iter().map(|r| {
                             acc += u64::from(r.len);
                             acc
-                        })
-                        .collect();
-                    let total = acc;
-                    let out = pre.as_mut_ptr() as usize;
-                    let (hot, idx, base, ends) = (&hot[..], &idx[..], &base[..], &ends[..]);
-                    run(n, &|share, shares| {
-                        // Every slot of `0..n` is in exactly one share: the
-                        // first starts at 0, the last ends at `n`, and the
-                        // cuts only go up.
-                        let cut = |s: usize| -> usize {
-                            if s == 0 {
-                                0
-                            } else if s >= shares {
-                                n
-                            } else {
-                                let want = total * s as u64 / shares as u64;
-                                ends.partition_point(|&e| e <= want)
+                        }));
+                        let total = acc;
+                        let out = pre.as_mut_ptr() as usize;
+                        let (hot, idx, base, ends) = (&hot[..], &idx[..], &base[..], &ends[..]);
+                        run(n, &|share, shares| {
+                            // Every slot of `0..n` is in exactly one share: the
+                            // first starts at 0, the last ends at `n`, and the
+                            // cuts only go up.
+                            let cut = |s: usize| -> usize {
+                                if s == 0 {
+                                    0
+                                } else if s >= shares {
+                                    n
+                                } else {
+                                    let want = total * s as u64 / shares as u64;
+                                    ends.partition_point(|&e| e <= want)
+                                }
+                            };
+                            let (lo, hi) = (cut(share), cut(share + 1));
+                            if lo >= hi {
+                                return;
                             }
-                        };
-                        let (lo, hi) = (cut(share), cut(share + 1));
-                        if lo >= hi {
-                            return;
-                        }
-                        // SAFETY: `pre` outlives the runner's call (it waits
-                        // for every share), and the shares' slices are
-                        // disjoint (above).
-                        let slots = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                (out as *mut Option<PrehashedRun>).add(lo),
-                                hi - lo,
-                            )
-                        };
-                        // SAFETY: `PageBytes::with` lends `PAGE` bytes at
-                        // every nonzero `base[k]` for this call, and the
-                        // runner returns inside it.
-                        unsafe { hash_runs(hot, idx, base, lo, slots) };
-                    });
+                            // SAFETY: `pre` outlives the runner's call (it waits
+                            // for every share), and the shares' slices are
+                            // disjoint (above).
+                            let slots = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (out as *mut Option<PrehashedRun>).add(lo),
+                                    hi - lo,
+                                )
+                            };
+                            // SAFETY: `PageBytes::with` lends `PAGE` bytes at
+                            // every nonzero `base[k]` for this call, and the
+                            // runner returns inside it.
+                            unsafe { hash_runs(hot, idx, base, lo, slots) };
+                        });
+                    }
+                    // SAFETY: as above, on this thread.
+                    None => unsafe { hash_runs(&hot, idx, base, 0, pre) },
                 }
-                // SAFETY: as above, on this thread.
-                None => unsafe { hash_runs(&hot, &idx, &base, 0, &mut pre) },
-            }
+            });
+            let hash_ns = t.elapsed().as_nanos() as u64;
+            C[HASH_NS].fetch_add(hash_ns, Relaxed);
+            self.guards.prejudge_hot(pre)
         });
-        let hash_ns = t.elapsed().as_nanos() as u64;
-        let verdicts = self.guards.prejudge_hot(&pre);
         let (mut push, mut kept) = (Vec::with_capacity(hot.len()), Vec::new());
         let (mut changed, mut other) = (0u64, 0u64);
         for (r, v) in hot.into_iter().zip(verdicts) {
@@ -349,7 +423,6 @@ impl Engine {
             self.kept_effects(&kept)
         };
         C[FX_NS].fetch_add(t_fx.elapsed().as_nanos() as u64, Relaxed);
-        C[HASH_NS].fetch_add(hash_ns, Relaxed);
         C[PAR_CALLS].fetch_add(u64::from(ran_par), Relaxed);
         C[KEPT].fetch_add(kept.len() as u64, Relaxed);
         C[KEPT_UNITS].fetch_add(units(&kept), Relaxed);

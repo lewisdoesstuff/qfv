@@ -1779,6 +1779,10 @@ const KIND_SHIFT: u32 = 30;
 const GENERATIONS: u32 = (1 << KIND_SHIFT) - 1;
 const CONSTANT: u32 = 1;
 const PLACED: u32 = 2;
+/// Wave H8c: placed texture view (non-buffer resource: `resource[0] != 1`),
+/// using the previously unused kind code `3` so `is_placed_texture` is a
+/// 1-instruction register compare with zero `PLACED_FAST_SHARED` memory loads.
+const PLACED_TEX: u32 = 3;
 /// Bits of a constant buffer view's address in its record: any address a
 /// program can have. The 15 bits above them are its size.
 const CONSTANT_ADDRESS_BITS: u32 = 47;
@@ -2077,9 +2081,11 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 }
 
 /// The record words that name the view of placed memory at `address` with
-/// shape number `shape`.
-fn placed_words(shape: u32, address: u64) -> [u32; 2] {
-    kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
+/// shape number `shape` (`is_tex`: non-buffer resource, `resource[0] != 1`).
+#[inline]
+fn placed_words(shape: u32, address: u64, is_tex: bool) -> [u32; 2] {
+    let kind = if is_tex { PLACED_TEX } else { PLACED };
+    kind_words(kind, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
 impl Views {
@@ -2179,9 +2185,10 @@ fn words_for(view: View) -> [u32; 2] {
                     } else {
                         None
                     };
+                    let is_tex = resource[0] != 1;
                     if let Some(number) = found {
                         named_whole(1);
-                        return placed_words(number, address);
+                        return placed_words(number, address, is_tex);
                     }
                     // Nearly every placed view has a shape seen before.
                     let known = views_read().shape_index.get(&shape).copied();
@@ -2191,7 +2198,7 @@ fn words_for(view: View) -> [u32; 2] {
                             crate::front_cache::shape_put(&shape, number);
                         }
                         named_whole(1);
-                        return placed_words(number, address);
+                        return placed_words(number, address, is_tex);
                     }
                 }
             }
@@ -2594,32 +2601,13 @@ pub(crate) fn placed_storage_inline(words: [u32; 3]) -> Option<(u64, u64, u32, b
     }
 }
 
-/// Wave H6b: lock-free check of whether a placed descriptor record names a
-/// texture (non-buffer resource), letting `vkdesc` route placed textures
-/// straight to `XLAT2_TEX` and skip `XLAT2_TEX` on cold placed buffers.
+/// Wave H8c: 1-instruction check of whether a placed descriptor record names a
+/// texture (`PLACED_TEX` in top 2 kind bits), letting `vkdesc` route placed
+/// textures straight to `XLAT2_TEX` with zero `PLACED_FAST_SHARED` memory loads.
 #[cfg(feature = "vk")]
-#[inline]
+#[inline(always)]
 pub(crate) fn is_placed_texture(words: [u32; 3]) -> bool {
-    use std::sync::atomic::Ordering::Acquire;
-    if words[0] != VIEW_TAG || (words[2] >> KIND_SHIFT) != PLACED {
-        return false;
-    }
-    let p = payload(words[1], words[2]);
-    let Ok(n) = usize::try_from(p >> PLACED_ADDRESS_BITS) else {
-        return false;
-    };
-    let Some(cell) = PLACED_FAST_SHARED.get(n / SHAPE_CHUNK) else {
-        return false;
-    };
-    let chunk = cell.load(Acquire);
-    if chunk.is_null() {
-        return false;
-    }
-    // SAFETY: a chunk, once made, is never freed.
-    matches!(
-        unsafe { &*chunk }[n % SHAPE_CHUNK].get(),
-        Some(PlacedFast::Texture)
-    )
+    words[0] == VIEW_TAG && (words[2] >> KIND_SHIFT) == PLACED_TEX
 }
 
 /// vk-desc-sync-opt (uProf 1737: `view_at` IPC 0.59): every shape of
@@ -2824,8 +2812,8 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             count_view_at(At::Constant);
             Some(constant_of(i, generation))
         }
-        PLACED if views_quick() => placed_quick(i, generation),
-        PLACED => {
+        PLACED | PLACED_TEX if views_quick() => placed_quick(i, generation),
+        PLACED | PLACED_TEX => {
             count_view_at(At::Locked);
             views_read().placed_of(i, generation)
         }
@@ -3064,7 +3052,7 @@ pub(crate) fn record_kind(words: [u32; 3]) -> RecordKind {
     match words[2] >> KIND_SHIFT {
         0 => RecordKind::Entry,
         CONSTANT => RecordKind::Constant,
-        PLACED => RecordKind::Placed,
+        PLACED | PLACED_TEX => RecordKind::Placed,
         _ => RecordKind::Other,
     }
 }
@@ -3087,7 +3075,7 @@ pub(crate) fn record_still_names(words: [u32; 3]) -> bool {
         return false;
     }
     match generation >> KIND_SHIFT {
-        CONSTANT | PLACED => true,
+        CONSTANT | PLACED | PLACED_TEX => true,
         0 => live(i) == Some(generation),
         _ => false,
     }
@@ -3213,7 +3201,7 @@ fn record_placed(handle: u64, unordered: bool, resource: [u32; 14], desc: [u32; 
             });
             if let Some(number) = number {
                 named_whole(1);
-                let [i, generation] = placed_words(number, address);
+                let [i, generation] = placed_words(number, address, resource[0] != 1);
                 // SAFETY: the handle is a descriptor slot, at least 16 bytes.
                 unsafe { store_record(handle, [VIEW_TAG, i, generation]) };
                 #[cfg(windows)]
@@ -3891,7 +3879,7 @@ mod tests {
         create_placed_srv(null, &resource, &desc, at);
         // SAFETY: a slot of `slots`.
         let [_, i, generation] = unsafe { *(at as *const [u32; 3]) };
-        if generation >> KIND_SHIFT != PLACED {
+        if !matches!(generation >> KIND_SHIFT, PLACED | PLACED_TEX) {
             return; // `VICTORY_VIEW_INLINE=0`: an entry
         }
         let locked = views_read().placed_of(i, generation);
@@ -3922,7 +3910,7 @@ mod tests {
             create_placed_srv(null, &resource, &desc, at);
             // SAFETY: a slot of `slots`.
             let words = unsafe { *(at as *const [u32; 3]) };
-            if words[2] >> KIND_SHIFT != PLACED {
+            if !matches!(words[2] >> KIND_SHIFT, PLACED | PLACED_TEX) {
                 return; // `VICTORY_VIEW_INLINE=0`: entries
             }
             records.push((words, View::Placed(false, resource, desc)));
@@ -3959,7 +3947,7 @@ mod tests {
             desc[0] = format;
             desc[10] = 0xa000 + format * 0x100; // the address
             let [_, generation] = words_for(View::Placed(false, resource, desc));
-            if generation >> KIND_SHIFT != PLACED {
+            if !matches!(generation >> KIND_SHIFT, PLACED | PLACED_TEX) {
                 return; // `VICTORY_VIEW_INLINE=0`: entries
             }
         }

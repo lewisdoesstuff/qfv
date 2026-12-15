@@ -2883,16 +2883,10 @@ impl Side {
         let shaders = crate::pipeline::shaders_of(this);
         let bind_key = (*pipeline, roots_gen[0], *heaps_gen);
         let same_bind = *last_gfx_bind == Some(bind_key);
-        // One test of the draw's shaders against the bake list (it was made
-        // twice a draw, string prefixes each time), and only when the
-        // pipeline may have changed: the bind key holds it.
-        // (Wave 12B: with `opt`, when the pipeline changed.)
+        // Wave H8e: `Shader::is_bake` is precomputed at creation time (no
+        // string-prefix scan on every draw/pipeline change).
         if !same_bind && (!opt || *bake_pipe != Some(*pipeline)) {
-            *last_bake = shaders.iter().any(|s| {
-                crate::draw::BAKE_PIXEL_SHADERS
-                    .iter()
-                    .any(|b| s.hash.as_str().starts_with(b))
-            });
+            *last_bake = shaders.iter().any(|s| s.is_bake);
             *bake_pipe = Some(*pipeline);
         }
         let bake = *last_bake;
@@ -3022,22 +3016,35 @@ impl Side {
             }
             rec.set_topology(primitive);
         }
+        // Wave H8e: check once whether any shader in this graphics pipeline
+        // has table UAVs (95%+ of graphics pipelines have none); skips all
+        // three table-UAV walks (`pooled_uavs`, `back_uavs`, `claim_table_uavs`)
+        // in one branch.
+        let any_table_uavs = if !same_bind {
+            !opt || shaders
+                .iter()
+                .any(|s| s.vk_facts().is_none_or(|f| !f.table_uavs.is_empty()))
+        } else {
+            false
+        };
         if !same_bind {
             // Main 12-07: the pooled images its table UAVs name (kept for
             // the draws after it with the same bound state).
             alias_draw_uavs.clear();
-            if crate::vk_alias_own::on() {
-                if opt {
-                    // Wave 12B: in place (its room kept).
-                    pooled_uavs_into(&roots[0], shaders, alias_draw_uavs, true);
-                } else {
-                    *alias_draw_uavs = pooled_uavs(&roots[0], shaders);
+            if any_table_uavs {
+                if crate::vk_alias_own::on() {
+                    if opt {
+                        // Wave 12B: in place (its room kept).
+                        pooled_uavs_into(&roots[0], shaders, alias_draw_uavs, true);
+                    } else {
+                        *alias_draw_uavs = pooled_uavs(&roots[0], shaders);
+                    }
                 }
+                // Texback textures its table UAVs write (`crate::vk_texback`;
+                // the recording keeps them, so a draw with the same bound state
+                // adds nothing).
+                back_uavs_opt(&roots[0], shaders, back, opt);
             }
-            // Texback textures its table UAVs write (`crate::vk_texback`;
-            // the recording keeps them, so a draw with the same bound state
-            // adds nothing).
-            back_uavs_opt(&roots[0], shaders, back, opt);
         }
         // Texback textures bound as colour targets: written from this draw.
         if !back_bound.is_empty() {
@@ -3056,6 +3063,14 @@ impl Side {
             // T2.7: as at a dispatch, after a complete claim only.
             let uavs = if memo.keeps_uavs(partial) {
                 memo.uavs()
+            } else if !any_table_uavs {
+                // Zero table UAVs across every stage: complete with empty mask
+                // when `table_uav_claim_on()` is active and every stage is translated.
+                if table_uav_claim_on() && shaders.iter().all(|s| s.translated().is_some()) {
+                    Some(0)
+                } else {
+                    None
+                }
             } else if claim_table_uavs_opt(rec, &roots[0], shaders, opt) {
                 if opt {
                     facts_uav_roots(shaders)
@@ -5047,16 +5062,28 @@ fn claim_table_uavs_opt(
     let skip = table_uav_write_skip_on();
     let verify = victory_vk::mem::copyback::verify_on();
     for shader in shaders {
+        // Wave H8e: skip shaders with zero table UAVs BEFORE checking
+        // `table_uav_writes` so non-storing graphics shaders don't contend on
+        // the global `SKIPPED` atomic across all render worker threads.
+        if opt && shader.vk_facts().is_some_and(|f| f.table_uavs.is_empty()) {
+            continue;
+        }
         let stores = shader.translated().map(|t| t.stores);
         if !table_uav_writes(stores, skip) {
             // W40-2: a shader that cannot store to buffer memory writes none
             // of its table UAV buffers (D3D12's `!stores` gate); `complete`
             // stands (no write of it is unnamed).
             static SKIPPED: AtomicU64 = AtomicU64::new(0);
-            let n = SKIPPED.fetch_add(1, Relaxed) + 1;
-            if n.is_power_of_two() {
+            std::thread_local! {
+                static SKIP_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+            }
+            let first = SKIPPED.load(Relaxed) == 0;
+            if let Some((before, after)) =
+                add_batched(&SKIPPED, &SKIP_HERE, u64::from(!first) * 63 + 1)
+                && (before == 0 || before.ilog2() != after.ilog2())
+            {
                 tracing::info!(
-                    count = n,
+                    count = after,
                     shader = %shader.hash,
                     "vk: table UAVs of a shader that stores to no buffer not claimed as GPU writes \
                      (VICTORY_VK_TABLE_UAV_WRITE_SKIP)"

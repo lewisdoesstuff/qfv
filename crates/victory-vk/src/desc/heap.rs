@@ -714,8 +714,18 @@ fn wc_batch_allowed() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_DESC_WC_BATCH").map_or(true, |v| v.trim() != "0"))
 }
 
-/// This thread's batch of binding 0/1 heap stores ([`Heap::wc_batch`]).
+/// This thread's batch of binding 0/1/2 heap stores and strides stores
+/// ([`Heap::wc_batch`]).
+/// Wave H8d: `heap`, `strides`, and `images` live inside the same TLS struct
+/// behind `UnsafeCell` so `Heap::store`, `store_texel`, `store_image_words`,
+/// and `StridesTable::set` do 1 TLS lookup and zero `RefCell` borrow checks.
 struct WcBatchState {
+    /// The heap whose stores this thread batches (its address; 0: none).
+    heap: usize,
+    /// The strides table whose stores this thread batches (0: none).
+    strides_ptr: usize,
+    /// Whether this thread's batch takes binding 2's stores now (`image_defer`).
+    images: bool,
     /// Binding 0's slots whose shadow changed (repeats are fine).
     slots: Vec<u32>,
     /// Binding 1's (the texel array).
@@ -732,13 +742,11 @@ struct WcBatchState {
 }
 
 thread_local! {
-    /// The heap whose stores this thread batches (its address; 0: none).
-    /// Apart from the lists: one load tells an unbatched store.
-    static WC_HEAP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The strides table whose stores this thread batches (0: none).
-    static WC_STRIDES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static WC_BATCH: std::cell::RefCell<WcBatchState> = const {
-        std::cell::RefCell::new(WcBatchState {
+    static WC_BATCH: std::cell::UnsafeCell<WcBatchState> = const {
+        std::cell::UnsafeCell::new(WcBatchState {
+            heap: 0,
+            strides_ptr: 0,
+            images: false,
             slots: Vec::new(),
             texel: Vec::new(),
             stored: Vec::new(),
@@ -747,9 +755,6 @@ thread_local! {
             image: Vec::new(),
         })
     };
-    /// vk-xlat2-1200cyc: whether this thread's batch takes binding 2's
-    /// stores now ([`image_defer`]).
-    static WC_IMAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// vk-xlat2-1200cyc: while the guard lives, binding 2's (the image array's)
@@ -771,13 +776,24 @@ pub struct ImageDefer(bool);
 /// See [`ImageDefer`].
 #[inline]
 pub fn image_defer() -> ImageDefer {
-    ImageDefer(WC_IMAGES.try_with(|c| c.replace(true)).unwrap_or(true))
+    ImageDefer(
+        WC_BATCH
+            .try_with(|cell| {
+                // SAFETY: thread-local, non-reentrant field swap.
+                let b = unsafe { &mut *cell.get() };
+                std::mem::replace(&mut b.images, true)
+            })
+            .unwrap_or(true),
+    )
 }
 
 impl Drop for ImageDefer {
     #[inline]
     fn drop(&mut self) {
-        let _ = WC_IMAGES.try_with(|c| c.set(self.0));
+        let _ = WC_BATCH.try_with(|cell| {
+            // SAFETY: thread-local, non-reentrant field write.
+            unsafe { (*cell.get()).images = self.0 };
+        });
     }
 }
 
@@ -807,17 +823,18 @@ impl Drop for WcBatch<'_> {
         if !self.on {
             return;
         }
-        let _ = WC_BATCH.try_with(|b| {
-            let mut b = b.borrow_mut();
-            self.heap.settle_wc(&mut b);
+        let _ = WC_BATCH.try_with(|cell| {
+            // SAFETY: thread-local; `settle_wc` never re-enters `WC_BATCH`.
+            let b = unsafe { &mut *cell.get() };
+            self.heap.settle_wc(b);
             if let Some(t) = self.strides {
-                t.settle_wc(&mut b);
+                t.settle_wc(b);
+            }
+            b.heap = 0;
+            if self.strides.is_some() {
+                b.strides_ptr = 0;
             }
         });
-        let _ = WC_HEAP.try_with(|h| h.set(0));
-        if self.strides.is_some() {
-            let _ = WC_STRIDES.try_with(|h| h.set(0));
-        }
     }
 }
 
@@ -966,6 +983,10 @@ struct AccelTags {
     /// instead of `mirror`'s 4.75 MiB, so [`Heap::untag`]'s check of a slot
     /// never tagged (nearly all) reads a line in cache.
     ever: Box<[AtomicU64]>,
+    /// Wave H8d: L1-resident coarse summary bitmask (1 bit per 4,096 slots =
+    /// ~304 bytes) checked before `ever` so `Heap::untag` never misses L1 on
+    /// the 152 KiB `ever` array for untagged regions.
+    ever_coarse: Box<[AtomicU64]>,
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
 }
@@ -994,12 +1015,14 @@ pub const W31_NAMES: [&str; 2] = ["untag_skips", "untag_reads"];
 
 static W31_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+#[cfg(test)]
 thread_local! {
     static W31_HERE: std::cell::Cell<([u32; 2], u32)> = const { std::cell::Cell::new(([0; 2], 0)) };
 }
 
 /// Counts one [`Heap::untag`] (its tag check skipped by `ever`, or read),
 /// this thread's sums added to the shared ones every 4096.
+#[cfg(test)]
 #[inline]
 fn w31_count(skipped: bool) {
     let _ = W31_HERE.try_with(|c| {
@@ -1022,21 +1045,35 @@ pub fn w31_take() -> [u64; 2] {
 }
 
 /// Whether `slot` may hold a tag ([`AccelTags::ever`]; `true` past the
-/// bits: the mirror says).
-#[inline]
-fn ever_has(ever: &[AtomicU64], slot: u32) -> bool {
-    ever.get(slot as usize / 64)
+/// bits: the mirror says). Wave H8d checks the ~304-byte L1-resident
+/// `ever_coarse` bitmask first.
+#[inline(always)]
+fn ever_has(ever: &[AtomicU64], ever_coarse: &[AtomicU64], slot: u32) -> bool {
+    let w_idx = slot as usize / 64;
+    if let Some(cw) = ever_coarse.get(w_idx / 64)
+        && cw.load(Ordering::Relaxed) & (1u64 << (w_idx % 64)) == 0
+    {
+        return false;
+    }
+    ever.get(w_idx)
         .is_none_or(|w| w.load(Ordering::Relaxed) & (1u64 << (slot % 64)) != 0)
 }
 
-/// `slot` is about to hold a tag: its bit is set (for good; a load first,
-/// so a slot tagged again costs no locked instruction).
+/// `slot` is about to hold a tag: its bit is set in `ever` and `ever_coarse`
+/// (for good; a load first, so a slot tagged again costs no locked instruction).
 #[inline]
-fn ever_mark(ever: &[AtomicU64], slot: u32) {
-    if let Some(w) = ever.get(slot as usize / 64) {
+fn ever_mark(ever: &[AtomicU64], ever_coarse: &[AtomicU64], slot: u32) {
+    let w_idx = slot as usize / 64;
+    if let Some(w) = ever.get(w_idx) {
         let bit = 1u64 << (slot % 64);
         if w.load(Ordering::Relaxed) & bit == 0 {
             w.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+    if let Some(cw) = ever_coarse.get(w_idx / 64) {
+        let cbit = 1u64 << (w_idx % 64);
+        if cw.load(Ordering::Relaxed) & cbit == 0 {
+            cw.fetch_or(cbit, Ordering::Relaxed);
         }
     }
 }
@@ -1131,14 +1168,18 @@ impl AccelTags {
         // SAFETY: the pipeline (if made) holds what it needs.
         unsafe { d.destroy_shader_module(module, None) };
         match made {
-            Ok(p) => Ok(AccelTags {
-                buf,
-                vram,
-                mirror: (0..slots).map(|_| AtomicU32::new(0)).collect(),
-                ever: zeroed_atomics((slots as usize).div_ceil(64)),
-                pipeline: p[0],
-                layout,
-            }),
+            Ok(p) => {
+                let ever_words = (slots as usize).div_ceil(64);
+                Ok(AccelTags {
+                    buf,
+                    vram,
+                    mirror: (0..slots).map(|_| AtomicU32::new(0)).collect(),
+                    ever: zeroed_atomics(ever_words),
+                    ever_coarse: zeroed_atomics(ever_words.div_ceil(64)),
+                    pipeline: p[0],
+                    layout,
+                })
+            }
             Err((_, r)) => {
                 // SAFETY: ours, unused.
                 unsafe { d.destroy_pipeline_layout(layout, None) };
@@ -1895,28 +1936,30 @@ impl Heap {
         }
     }
 
-    /// vk-desc-fast-wave8: whether this thread batches this heap's stores;
-    /// if so `slot` (of binding 1 when `texel`, else 0) is listed for the
-    /// batch's settle (whose shadow the caller has just written).
+    /// vk-desc-fast-wave8 / Wave H8d: whether this thread batches this heap's
+    /// stores; if so `slot` (of binding 1 when `texel`, else 0) is listed for
+    /// the batch's settle in a single TLS access with zero `RefCell` overhead.
     #[inline]
     fn wc_defer(&self, slot: u32, texel: bool) -> bool {
         let me = self as *const Heap as usize;
-        if WC_HEAP.try_with(std::cell::Cell::get).unwrap_or(0) != me {
-            return false;
-        }
         WC_BATCH
-            .try_with(|b| {
-                let mut b = b.borrow_mut();
+            .try_with(|cell| {
+                // SAFETY: thread-local; `settle_wc` never re-enters `WC_BATCH`.
+                let b = unsafe { &mut *cell.get() };
+                if b.heap != me {
+                    return false;
+                }
                 if texel {
                     b.texel.push(slot);
                 } else {
                     b.slots.push(slot);
                 }
                 if b.slots.len() + b.texel.len() + b.image.len() >= WC_BATCH_MAX {
-                    self.settle_wc(&mut b);
+                    self.settle_wc(b);
                 }
+                true
             })
-            .is_ok()
+            .unwrap_or(false)
     }
 
     /// The heap stores of this thread's batch: each listed slot's shadow
@@ -2032,28 +2075,28 @@ impl Heap {
     /// mapping is write-combined as the heap's: [`StridesTable::set`]).
     pub fn wc_batch_with<'a>(&'a self, strides: Option<&'a StridesTable>) -> WcBatch<'a> {
         let me = self as *const Heap as usize;
-        let on = self.gpu.is_none()
-            && wc_batch_allowed()
-            && WC_HEAP
-                .try_with(|h| {
-                    if h.get() != 0 {
-                        return false;
+        let (on, strides) = if self.gpu.is_none() && wc_batch_allowed() {
+            WC_BATCH
+                .try_with(|cell| {
+                    // SAFETY: thread-local, non-reentrant field updates.
+                    let b = unsafe { &mut *cell.get() };
+                    if b.heap != 0 {
+                        return (false, None);
                     }
-                    h.set(me);
-                    true
+                    b.heap = me;
+                    let s = strides.filter(|t| {
+                        if b.strides_ptr != 0 {
+                            return false;
+                        }
+                        b.strides_ptr = *t as *const StridesTable as usize;
+                        true
+                    });
+                    (true, s)
                 })
-                .unwrap_or(false);
-        let strides = strides.filter(|t| {
-            on && WC_STRIDES
-                .try_with(|h| {
-                    if h.get() != 0 {
-                        return false;
-                    }
-                    h.set(*t as *const StridesTable as usize);
-                    true
-                })
-                .unwrap_or(false)
-        });
+                .unwrap_or((false, None))
+        } else {
+            (false, None)
+        };
         WcBatch {
             heap: self,
             on,
@@ -2077,10 +2120,12 @@ impl Heap {
         let Some(t) = &self.tags else {
             return;
         };
-        // Wave 31: a slot never tagged has a 0 in the mirror; its bit says so
-        // without the mirror's line (a miss of a 4.75 MiB array a store).
+        // Wave 31 + Wave H8d: a slot never tagged has a 0 in `ever_coarse`
+        // (~304 B L1-resident) and `ever` (152 KiB). Skip TLS `w31_count` in
+        // non-diagnostic release builds so every `Heap::store` avoids a TLS guard.
         if w31() {
-            let ever = ever_has(&t.ever, slot);
+            let ever = ever_has(&t.ever, &t.ever_coarse, slot);
+            #[cfg(test)]
             w31_count(!ever);
             if !ever {
                 return;
@@ -2122,9 +2167,9 @@ impl Heap {
             return;
         }
         if tag != 0 {
-            // Wave 31: the slot's `ever` bit before its mirror holds a tag
-            // (whatever the switch, so it is whole when the switch flips on).
-            ever_mark(&t.ever, slot);
+            // Wave 31 + Wave H8d: the slot's `ever` and `ever_coarse` bits
+            // before its mirror holds a tag.
+            ever_mark(&t.ever, &t.ever_coarse, slot);
             if self.gpu.is_none() {
                 let i = slot as usize * 2;
                 let lo = self.shadow[i].load(Ordering::Relaxed);
@@ -2224,17 +2269,24 @@ impl Heap {
         let Some((base, stride)) = self.image else {
             return;
         };
-        // vk-xlat2-1200cyc: under an `image_defer` guard, inside this
-        // heap's batch: the shadow now, the heap at the settle.
-        if WC_IMAGES.try_with(std::cell::Cell::get).unwrap_or(false)
-            && WC_HEAP.try_with(std::cell::Cell::get).unwrap_or(0) == self as *const Heap as usize
-        {
+        // vk-xlat2-1200cyc / Wave H8d: under an `image_defer` guard, inside this
+        // heap's batch: single TLS lookup for both `images` and `heap`.
+        let me = self as *const Heap as usize;
+        let defer = WC_BATCH
+            .try_with(|cell| {
+                // SAFETY: thread-local field reads only.
+                let b = unsafe { &*cell.get() };
+                b.images && b.heap == me
+            })
+            .unwrap_or(false);
+        if defer {
             if self.image_shadow.store_shadow(slot, lo, hi) {
-                let _ = WC_BATCH.try_with(|b| {
-                    let mut b = b.borrow_mut();
+                let _ = WC_BATCH.try_with(|cell| {
+                    // SAFETY: thread-local; `settle_wc` never re-enters `WC_BATCH`.
+                    let b = unsafe { &mut *cell.get() };
                     b.image.push(slot);
                     if b.slots.len() + b.texel.len() + b.image.len() >= WC_BATCH_MAX {
-                        self.settle_wc(&mut b);
+                        self.settle_wc(b);
                     }
                 });
             }
@@ -3787,23 +3839,25 @@ impl StridesTable {
         }
     }
 
-    /// vk-desc-fast-wave8: whether this thread batches this table's stores
-    /// ([`Heap::wc_batch_with`]); if so `slot` is listed for the settle.
+    /// vk-desc-fast-wave8 / Wave H8d: whether this thread batches this table's
+    /// stores ([`Heap::wc_batch_with`]) in a single TLS access without `RefCell`.
     #[inline]
     fn wc_defer(&self, slot: u32) -> bool {
         let me = self as *const StridesTable as usize;
-        if WC_STRIDES.try_with(std::cell::Cell::get).unwrap_or(0) != me {
-            return false;
-        }
         WC_BATCH
-            .try_with(|b| {
-                let mut b = b.borrow_mut();
+            .try_with(|cell| {
+                // SAFETY: thread-local; `settle_wc` never re-enters `WC_BATCH`.
+                let b = unsafe { &mut *cell.get() };
+                if b.strides_ptr != me {
+                    return false;
+                }
                 b.strides.push(slot);
                 if b.strides.len() >= WC_BATCH_MAX {
-                    self.settle_wc(&mut b);
+                    self.settle_wc(b);
                 }
+                true
             })
-            .is_ok()
+            .unwrap_or(false)
     }
 
     /// The mapping's stores of this thread's listed slots: each slot's

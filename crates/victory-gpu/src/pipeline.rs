@@ -55,6 +55,9 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Wave H8e: precomputed `BAKE_PIXEL_SHADERS` prefix match (checked once
+    /// at shader creation instead of string-prefix scanning on every draw).
+    pub(crate) is_bake: bool,
     pub(crate) container: Vec<u8>,
     /// Shared with the host pipelines made from it, which keep the one
     /// they were made with (a diagnostics build can translate again,
@@ -97,9 +100,14 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            let hash = full.to_hex()[..16].to_owned();
+            let is_bake = crate::draw::BAKE_PIXEL_SHADERS
+                .iter()
+                .any(|b| hash.as_str().starts_with(b));
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                hash,
+                is_bake,
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 translated: slot::Slot::new(),

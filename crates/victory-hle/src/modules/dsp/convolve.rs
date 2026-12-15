@@ -220,27 +220,28 @@ impl Fft {
     }
 }
 
-/// Partitioned frequency-domain strip size (256 bins = 1 KiB per component).
-const STRIP: usize = 256;
-const STRIPS: usize = B / STRIP;
-/// Padded partition stride for `x_re`/`x_im` (1040 floats = 4160 bytes = 4 KiB
-/// + 1 cache line) to eliminate Zen 3 L1D 4K set aliasing across partitions.
-const X_STRIDE: usize = B + 16;
+/// Wave H8a: 32-bin register-blocked chunk size (4 AVX2 vectors per component,
+/// 8 YMM accumulators kept in registers across all active IR partitions — zero
+/// per-partition `yr`/`yi` memory traffic). Each chunk pair `[re0..31, im0..31]`
+/// is 64 floats (256 bytes = 4 cache lines), so both `x_chunks[c]` and
+/// `h_chunks[c]` stay 100% L2-resident with contiguous sequential access.
+const CHUNK: usize = 32;
+const CHUNKS: usize = B / CHUNK;
+const CHUNK_PAIR: usize = CHUNK * 2;
 
 /// One mono 1024-frame convolution stream's state.
 pub(super) struct Convolver {
-    /// Impulse response partitions transposed into strip-major contiguous order
-    /// with only nonzero partitions packed sequentially per strip:
-    /// `h_strip_re[strip][j * STRIP .. (j + 1) * STRIP]` corresponds to
-    /// partition `h_active[j]`.
+    /// Active (nonzero) IR partition indices.
     h_active: Vec<usize>,
-    h_strip_re: [Vec<f32>; STRIPS],
-    h_strip_im: [Vec<f32>; STRIPS],
+    /// Impulse response partitions transposed into chunk-major contiguous
+    /// interleaved `[re0..31, im0..31]` order for active partitions only:
+    /// `h_chunks[c][j * CHUNK_PAIR .. (j + 1) * CHUNK_PAIR]` holds partition
+    /// `h_active[j]` for bins `c * CHUNK .. (c + 1) * CHUNK`.
+    h_chunks: [Vec<f32>; CHUNKS],
     parts: usize,
-    /// Ring buffer of the last `parts` input spectra with 4K-alias-free stride
-    /// `X_STRIDE`; `head` is the newest.
-    x_re: Vec<f32>,
-    x_im: Vec<f32>,
+    /// Ring buffer of the last `parts` input spectra in matching chunk-major
+    /// interleaved `[re0..31, im0..31]` order; `head` is the newest.
+    x_chunks: [Vec<f32>; CHUNKS],
     x_nonzero: Vec<bool>,
     head: usize,
     /// Consecutive silent input blocks; once `>= parts`, output is zero without
@@ -265,8 +266,7 @@ impl Convolver {
         }
         let parts = blocks.max(1);
         let mut h_active = Vec::with_capacity(blocks);
-        let mut h_strip_re: [Vec<f32>; STRIPS] = std::array::from_fn(|_| Vec::new());
-        let mut h_strip_im: [Vec<f32>; STRIPS] = std::array::from_fn(|_| Vec::new());
+        let mut h_chunks: [Vec<f32>; CHUNKS] = std::array::from_fn(|_| Vec::new());
         let mut bad = 0usize;
         let mut tmp_re = [0f32; B];
         let mut tmp_im = [0f32; B];
@@ -293,10 +293,10 @@ impl Convolver {
             }
             if nz {
                 h_active.push(k);
-                for s in 0..STRIPS {
-                    let base = s * STRIP;
-                    h_strip_re[s].extend_from_slice(&tmp_re[base..base + STRIP]);
-                    h_strip_im[s].extend_from_slice(&tmp_im[base..base + STRIP]);
+                for c in 0..CHUNKS {
+                    let base = c * CHUNK;
+                    h_chunks[c].extend_from_slice(&tmp_re[base..base + CHUNK]);
+                    h_chunks[c].extend_from_slice(&tmp_im[base..base + CHUNK]);
                 }
             }
         }
@@ -309,11 +309,9 @@ impl Convolver {
         }
         Some(Self {
             h_active,
-            h_strip_re,
-            h_strip_im,
+            h_chunks,
             parts,
-            x_re: vec![0f32; parts * X_STRIDE],
-            x_im: vec![0f32; parts * X_STRIDE],
+            x_chunks: std::array::from_fn(|_| vec![0f32; parts * CHUNK_PAIR]),
             x_nonzero: vec![false; parts],
             head: 0,
             quiet: usize::MAX,
@@ -333,7 +331,7 @@ impl Convolver {
             0
         };
         self.head = (self.head + 1) % self.parts;
-        let slot = self.head * X_STRIDE;
+        let slot = self.head * CHUNK_PAIR;
         if silent {
             self.x_nonzero[self.head] = false;
             if self.quiet >= self.parts {
@@ -347,8 +345,12 @@ impl Convolver {
                 *r = if v.is_finite() { v } else { 0.0 };
             }
             fft().run(&mut re, &mut im, false);
-            self.x_re[slot..slot + B].copy_from_slice(&re[..B]);
-            self.x_im[slot..slot + B].copy_from_slice(&im[..B]);
+            for c in 0..CHUNKS {
+                let base = c * CHUNK;
+                let dst = &mut self.x_chunks[c][slot..slot + CHUNK_PAIR];
+                dst[..CHUNK].copy_from_slice(&re[base..base + CHUNK]);
+                dst[CHUNK..].copy_from_slice(&im[base..base + CHUNK]);
+            }
             self.x_nonzero[self.head] = true;
         }
 
@@ -360,38 +362,25 @@ impl Convolver {
         }
 
         // Accumulate sum_k X[t - k] * H[k] over lower half bins 0..B.
-        // Wave H4c: strip-major contiguous H streams sequentially with zero
-        // 4K aliasing, and `X_STRIDE = 1040` breaks Zen 3 4 KiB L1D set conflicts.
+        // Wave H8a: 32-bin register-blocked chunk-major MAC keeps all 8 YMM
+        // accumulators in registers across all active partitions, eliminating
+        // per-partition `yr`/`yi` loads/stores and 4 KiB strided ring jumps.
         let mut yr = [0f32; N];
         let mut yi = [0f32; N];
         let parts = self.parts;
         let head = self.head;
-        for s in 0..STRIPS {
-            let base = s * STRIP;
-            let yr_s = &mut yr[base..base + STRIP];
-            let yi_s = &mut yi[base..base + STRIP];
-            let h_re_s = &self.h_strip_re[s];
-            let h_im_s = &self.h_strip_im[s];
-            for (j, &k) in self.h_active.iter().enumerate() {
-                let x_idx = if head >= k {
-                    head - k
-                } else {
-                    head + parts - k
-                };
-                if !self.x_nonzero[x_idx] {
-                    continue;
-                }
-                let x = x_idx * X_STRIDE + base;
-                let h = j * STRIP;
-                mac(
-                    yr_s,
-                    yi_s,
-                    &self.x_re[x..x + STRIP],
-                    &self.x_im[x..x + STRIP],
-                    &h_re_s[h..h + STRIP],
-                    &h_im_s[h..h + STRIP],
-                );
-            }
+        for c in 0..CHUNKS {
+            let base = c * CHUNK;
+            mac_chunk32(
+                &mut yr[base..base + CHUNK],
+                &mut yi[base..base + CHUNK],
+                &self.x_chunks[c],
+                &self.h_chunks[c],
+                &self.h_active,
+                &self.x_nonzero,
+                head,
+                parts,
+            );
         }
 
         // Conjugate symmetry for a real time-domain output (Nyquist bin stays 0).
@@ -418,23 +407,34 @@ impl Convolver {
     }
 }
 
-/// Complex multiply-accumulate over a slice of bins (length multiple of 8):
-/// `yr += xr * hr - xi * hi`, `yi += xr * hi + xi * hr`.
-fn mac(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
-    let len = yr.len();
-    debug_assert_eq!(yi.len(), len);
-    debug_assert_eq!(xr.len(), len);
-    debug_assert_eq!(xi.len(), len);
-    debug_assert_eq!(hr.len(), len);
-    debug_assert_eq!(hi.len(), len);
-    debug_assert_eq!(len % 8, 0);
+/// Register-blocked 32-bin complex multiply-accumulate across all active IR
+/// partitions: `yr += sum_k (xr * hr - xi * hi)`, `yi += sum_k (xr * hi + xi * hr)`.
+#[allow(clippy::too_many_arguments)]
+fn mac_chunk32(
+    yr: &mut [f32],
+    yi: &mut [f32],
+    x_chunk: &[f32],
+    h_chunk: &[f32],
+    h_active: &[usize],
+    x_nonzero: &[bool],
+    head: usize,
+    parts: usize,
+) {
+    debug_assert_eq!(yr.len(), CHUNK);
+    debug_assert_eq!(yi.len(), CHUNK);
+    debug_assert_eq!(x_chunk.len(), parts * CHUNK_PAIR);
+    debug_assert_eq!(h_chunk.len(), h_active.len() * CHUNK_PAIR);
+    debug_assert_eq!(x_nonzero.len(), parts);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if avx2_fma() {
-        // SAFETY: `avx2_fma()` verified both AVX2 and FMA at runtime.
-        unsafe { mac_avx2(yr, yi, xr, xi, hr, hi) };
+        // SAFETY: `avx2_fma()` verified both AVX2 and FMA at runtime, and all
+        // slice lengths match `CHUNK`, `parts`, and `h_active.len()`.
+        unsafe {
+            mac_chunk32_avx2(yr, yi, x_chunk, h_chunk, h_active, x_nonzero, head, parts);
+        }
         return;
     }
-    mac_scalar(yr, yi, xr, xi, hr, hi);
+    mac_chunk32_scalar(yr, yi, x_chunk, h_chunk, h_active, x_nonzero, head, parts);
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -445,85 +445,149 @@ fn avx2_fma() -> bool {
     })
 }
 
-fn mac_scalar(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
-    for bin in 0..yr.len() {
-        yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-        yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+#[allow(clippy::too_many_arguments)]
+fn mac_chunk32_scalar(
+    yr: &mut [f32],
+    yi: &mut [f32],
+    x_chunk: &[f32],
+    h_chunk: &[f32],
+    h_active: &[usize],
+    x_nonzero: &[bool],
+    head: usize,
+    parts: usize,
+) {
+    for (j, &k) in h_active.iter().enumerate() {
+        let x_idx = if head >= k {
+            head - k
+        } else {
+            head + parts - k
+        };
+        if !x_nonzero[x_idx] {
+            continue;
+        }
+        let x = x_idx * CHUNK_PAIR;
+        let h = j * CHUNK_PAIR;
+        let xr = &x_chunk[x..x + CHUNK];
+        let xi = &x_chunk[x + CHUNK..x + CHUNK_PAIR];
+        let hr = &h_chunk[h..h + CHUNK];
+        let hi = &h_chunk[h + CHUNK..h + CHUNK_PAIR];
+        for bin in 0..CHUNK {
+            yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
+            yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+        }
     }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn mac_avx2(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn mac_chunk32_avx2(
+    yr: &mut [f32],
+    yi: &mut [f32],
+    x_chunk: &[f32],
+    h_chunk: &[f32],
+    h_active: &[usize],
+    x_nonzero: &[bool],
+    head: usize,
+    parts: usize,
+) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    let len = yr.len();
-    let yr_p = yr.as_mut_ptr();
-    let yi_p = yi.as_mut_ptr();
-    let xr_p = xr.as_ptr();
-    let xi_p = xi.as_ptr();
-    let hr_p = hr.as_ptr();
-    let hi_p = hi.as_ptr();
-    let mut bin = 0usize;
-    // 2x unrolled (16 floats/iter) to keep both Zen 3 FMA pipes saturated.
-    while bin + 16 <= len {
-        // SAFETY: `bin + 16 <= len` and every slice has equal length `len`.
-        unsafe {
-            let yri0 = _mm256_loadu_ps(yr_p.add(bin));
-            let yii0 = _mm256_loadu_ps(yi_p.add(bin));
-            let xri0 = _mm256_loadu_ps(xr_p.add(bin));
-            let xii0 = _mm256_loadu_ps(xi_p.add(bin));
-            let hri0 = _mm256_loadu_ps(hr_p.add(bin));
-            let hii0 = _mm256_loadu_ps(hi_p.add(bin));
+    let x_base = x_chunk.as_ptr();
+    let h_base = h_chunk.as_ptr();
+    let n_act = h_active.len();
+    let act_p = h_active.as_ptr();
+    let nz_p = x_nonzero.as_ptr();
+    // SAFETY: `yr` and `yi` have length `CHUNK == 32`, `x_chunk` has length
+    // `parts * CHUNK_PAIR`, `h_chunk` has length `n_act * CHUNK_PAIR`, and
+    // every `k` in `h_active` satisfies `k < parts`.
+    unsafe {
+        let mut yr0 = _mm256_setzero_ps();
+        let mut yr1 = _mm256_setzero_ps();
+        let mut yr2 = _mm256_setzero_ps();
+        let mut yr3 = _mm256_setzero_ps();
+        let mut yi0 = _mm256_setzero_ps();
+        let mut yi1 = _mm256_setzero_ps();
+        let mut yi2 = _mm256_setzero_ps();
+        let mut yi3 = _mm256_setzero_ps();
 
-            let yri1 = _mm256_loadu_ps(yr_p.add(bin + 8));
-            let yii1 = _mm256_loadu_ps(yi_p.add(bin + 8));
-            let xri1 = _mm256_loadu_ps(xr_p.add(bin + 8));
-            let xii1 = _mm256_loadu_ps(xi_p.add(bin + 8));
-            let hri1 = _mm256_loadu_ps(hr_p.add(bin + 8));
-            let hii1 = _mm256_loadu_ps(hi_p.add(bin + 8));
+        let mut j = 0usize;
+        while j < n_act {
+            // Prefetch 4 partitions ahead (both `x_chunk` and `h_chunk`, 4 cache
+            // lines each = 256 bytes) to overlap L2/L3 latency.
+            let pf = j + 4;
+            if pf < n_act {
+                let pk = *act_p.add(pf);
+                let px_idx = if head >= pk {
+                    head - pk
+                } else {
+                    head + parts - pk
+                };
+                let px = x_base.add(px_idx * CHUNK_PAIR).cast::<i8>();
+                let ph = h_base.add(pf * CHUNK_PAIR).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T0>(px);
+                _mm_prefetch::<_MM_HINT_T0>(px.add(64));
+                _mm_prefetch::<_MM_HINT_T0>(px.add(128));
+                _mm_prefetch::<_MM_HINT_T0>(px.add(192));
+                _mm_prefetch::<_MM_HINT_T0>(ph);
+                _mm_prefetch::<_MM_HINT_T0>(ph.add(64));
+                _mm_prefetch::<_MM_HINT_T0>(ph.add(128));
+                _mm_prefetch::<_MM_HINT_T0>(ph.add(192));
+            }
+            let k = *act_p.add(j);
+            let x_idx = if head >= k {
+                head - k
+            } else {
+                head + parts - k
+            };
+            if *nz_p.add(x_idx) {
+                let xp = x_base.add(x_idx * CHUNK_PAIR);
+                let hp = h_base.add(j * CHUNK_PAIR);
 
-            _mm256_storeu_ps(
-                yr_p.add(bin),
-                _mm256_fmadd_ps(xri0, hri0, _mm256_fnmadd_ps(xii0, hii0, yri0)),
-            );
-            _mm256_storeu_ps(
-                yi_p.add(bin),
-                _mm256_fmadd_ps(xri0, hii0, _mm256_fmadd_ps(xii0, hri0, yii0)),
-            );
-            _mm256_storeu_ps(
-                yr_p.add(bin + 8),
-                _mm256_fmadd_ps(xri1, hri1, _mm256_fnmadd_ps(xii1, hii1, yri1)),
-            );
-            _mm256_storeu_ps(
-                yi_p.add(bin + 8),
-                _mm256_fmadd_ps(xri1, hii1, _mm256_fmadd_ps(xii1, hri1, yii1)),
-            );
+                let xr0 = _mm256_loadu_ps(xp);
+                let xi0 = _mm256_loadu_ps(xp.add(32));
+                let hr0 = _mm256_loadu_ps(hp);
+                let hi0 = _mm256_loadu_ps(hp.add(32));
+                yr0 = _mm256_fmadd_ps(xr0, hr0, _mm256_fnmadd_ps(xi0, hi0, yr0));
+                yi0 = _mm256_fmadd_ps(xr0, hi0, _mm256_fmadd_ps(xi0, hr0, yi0));
+
+                let xr1 = _mm256_loadu_ps(xp.add(8));
+                let xi1 = _mm256_loadu_ps(xp.add(40));
+                let hr1 = _mm256_loadu_ps(hp.add(8));
+                let hi1 = _mm256_loadu_ps(hp.add(40));
+                yr1 = _mm256_fmadd_ps(xr1, hr1, _mm256_fnmadd_ps(xi1, hi1, yr1));
+                yi1 = _mm256_fmadd_ps(xr1, hi1, _mm256_fmadd_ps(xi1, hr1, yi1));
+
+                let xr2 = _mm256_loadu_ps(xp.add(16));
+                let xi2 = _mm256_loadu_ps(xp.add(48));
+                let hr2 = _mm256_loadu_ps(hp.add(16));
+                let hi2 = _mm256_loadu_ps(hp.add(48));
+                yr2 = _mm256_fmadd_ps(xr2, hr2, _mm256_fnmadd_ps(xi2, hi2, yr2));
+                yi2 = _mm256_fmadd_ps(xr2, hi2, _mm256_fmadd_ps(xi2, hr2, yi2));
+
+                let xr3 = _mm256_loadu_ps(xp.add(24));
+                let xi3 = _mm256_loadu_ps(xp.add(56));
+                let hr3 = _mm256_loadu_ps(hp.add(24));
+                let hi3 = _mm256_loadu_ps(hp.add(56));
+                yr3 = _mm256_fmadd_ps(xr3, hr3, _mm256_fnmadd_ps(xi3, hi3, yr3));
+                yi3 = _mm256_fmadd_ps(xr3, hi3, _mm256_fmadd_ps(xi3, hr3, yi3));
+            }
+            j += 1;
         }
-        bin += 16;
-    }
-    while bin < len {
-        // SAFETY: `len` is a multiple of 8 and every slice has equal length.
-        unsafe {
-            let yri = _mm256_loadu_ps(yr_p.add(bin));
-            let yii = _mm256_loadu_ps(yi_p.add(bin));
-            let xri = _mm256_loadu_ps(xr_p.add(bin));
-            let xii = _mm256_loadu_ps(xi_p.add(bin));
-            let hri = _mm256_loadu_ps(hr_p.add(bin));
-            let hii = _mm256_loadu_ps(hi_p.add(bin));
-            _mm256_storeu_ps(
-                yr_p.add(bin),
-                _mm256_fmadd_ps(xri, hri, _mm256_fnmadd_ps(xii, hii, yri)),
-            );
-            _mm256_storeu_ps(
-                yi_p.add(bin),
-                _mm256_fmadd_ps(xri, hii, _mm256_fmadd_ps(xii, hri, yii)),
-            );
-        }
-        bin += 8;
+
+        let yr_p = yr.as_mut_ptr();
+        let yi_p = yi.as_mut_ptr();
+        _mm256_storeu_ps(yr_p, yr0);
+        _mm256_storeu_ps(yr_p.add(8), yr1);
+        _mm256_storeu_ps(yr_p.add(16), yr2);
+        _mm256_storeu_ps(yr_p.add(24), yr3);
+        _mm256_storeu_ps(yi_p, yi0);
+        _mm256_storeu_ps(yi_p.add(8), yi1);
+        _mm256_storeu_ps(yi_p.add(16), yi2);
+        _mm256_storeu_ps(yi_p.add(24), yi3);
     }
 }
 
@@ -621,20 +685,32 @@ mod tests {
         if !avx2_fma() {
             return;
         }
-        let mut yr1 = [0f32; B];
-        let mut yi1 = [0f32; B];
-        let mut yr2 = [0f32; B];
-        let mut yi2 = [0f32; B];
-        for pass in 0..4 {
-            let xr: [f32; B] = std::array::from_fn(|i| ((i * 7 + pass * 13) % 97) as f32 * 0.01);
-            let xi: [f32; B] = std::array::from_fn(|i| ((i * 11 + pass * 5) % 89) as f32 * -0.01);
-            let hr: [f32; B] = std::array::from_fn(|i| ((i * 3 + pass * 17) % 83) as f32 * 0.02);
-            let hi: [f32; B] = std::array::from_fn(|i| ((i * 19 + pass * 2) % 79) as f32 * -0.02);
-            mac_scalar(&mut yr1, &mut yi1, &xr, &xi, &hr, &hi);
-            // SAFETY: checked `avx2_fma()` above.
-            unsafe { mac_avx2(&mut yr2, &mut yi2, &xr, &xi, &hr, &hi) };
+        let parts = 12usize;
+        let head = 5usize;
+        let h_active = vec![0, 2, 3, 5, 7, 9, 11];
+        let x_nonzero = vec![
+            true, false, true, true, false, true, true, true, false, true, true, true,
+        ];
+        let x_chunk: Vec<f32> = (0..parts * CHUNK_PAIR)
+            .map(|i| ((i * 7 + 13) % 97) as f32 * 0.01 - 0.5)
+            .collect();
+        let h_chunk: Vec<f32> = (0..h_active.len() * CHUNK_PAIR)
+            .map(|i| ((i * 11 + 5) % 89) as f32 * 0.02 - 0.9)
+            .collect();
+        let mut yr1 = [0f32; CHUNK];
+        let mut yi1 = [0f32; CHUNK];
+        let mut yr2 = [0f32; CHUNK];
+        let mut yi2 = [0f32; CHUNK];
+        mac_chunk32_scalar(
+            &mut yr1, &mut yi1, &x_chunk, &h_chunk, &h_active, &x_nonzero, head, parts,
+        );
+        // SAFETY: checked `avx2_fma()` above.
+        unsafe {
+            mac_chunk32_avx2(
+                &mut yr2, &mut yi2, &x_chunk, &h_chunk, &h_active, &x_nonzero, head, parts,
+            );
         }
-        for bin in 0..B {
+        for bin in 0..CHUNK {
             assert!(
                 (yr1[bin] - yr2[bin]).abs() < 1e-4 * yr1[bin].abs().max(1.0),
                 "yr bin {bin}"
