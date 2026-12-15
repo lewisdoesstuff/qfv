@@ -1292,6 +1292,32 @@ pub(super) fn will_write(first: &Slice, within: usize, len: usize) {
     s.engine.will_write_phys(&runs);
 }
 
+/// Wave H13a: [`will_write`] over a multi-segment plain destination whose
+/// pages are already resolved to `(Slice, page_offset, byte_len)` tuples.
+pub(super) fn will_write_slices(ranges: &[(Slice, usize, usize)]) {
+    let Some(s) = state() else {
+        return;
+    };
+    let mut runs = Vec::with_capacity(ranges.len());
+    for (slice, lo, hi) in ranges {
+        let id = slice.section.4.load(Ordering::Acquire);
+        if id == 0 || hi <= lo {
+            continue;
+        }
+        runs.push(PhysRange {
+            page: PhysPage {
+                section: SectionId(id),
+                page: slice.index as u32,
+            },
+            offset: *lo as u32,
+            len: (hi - lo) as u32,
+        });
+    }
+    if !runs.is_empty() {
+        s.engine.will_write_phys(&runs);
+    }
+}
+
 /// [`written`] for bytes `[lo, hi)` of each page, already looked up (one
 /// record for a whole batch, `super::Written`).
 pub(super) fn written_slices(ranges: &[(Slice, usize, usize)]) {

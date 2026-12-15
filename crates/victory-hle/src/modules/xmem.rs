@@ -1918,12 +1918,63 @@ pub(crate) fn merge_range(ranges: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
 static VIEWS_LO: AtomicUsize = AtomicUsize::new(usize::MAX);
 static VIEWS_HI: AtomicUsize = AtomicUsize::new(0);
 
-/// Title memory `[at, at + len)` when it lies wholly in one view of
-/// physical pages (`VICTORY_VK_DS_PLAIN_VIEW`): a window of our own on
-/// those pages, written with no guard to fault, and what it covers, to be
-/// told ([`Written::notify`]) once the bytes are there. `None` for memory
-/// that is not such a view (or spans views), or a host failure.
-pub(crate) fn address_window(at: usize, len: usize) -> Option<(PageWindow, Written)> {
+/// Wave H13a: a multi-view plain DirectStorage destination whose covering
+/// `physical.views` map to non-consecutive section pages or multiple sections.
+/// Holds `Arc<Section>` clones so copies go directly through each section's
+/// permanent read-write `alias()` without holding `PHYSICAL` or calling
+/// `VirtualProtect` on the title's write-guarded aliases.
+pub(crate) struct ScatteredAddress {
+    /// `(slice, byte_offset_within_slice_first_page, byte_len)`.
+    segs: Vec<(Slice, usize, usize)>,
+}
+
+impl ScatteredAddress {
+    /// Copies `data` into the underlying physical pages through each section's
+    /// permanent read-write alias. Returns `false` if any alias commit fails.
+    pub(crate) fn write(&self, data: &[u8]) -> bool {
+        let mut done = 0usize;
+        for (slice, within, seg_len) in &self.segs {
+            let take = (*seg_len).min(data.len().saturating_sub(done));
+            if take == 0 {
+                break;
+            }
+            let Some(alias) = slice.section.alias() else {
+                return false;
+            };
+            let to = alias + slice.index * PAGE + *within;
+            if !slice.section.commit_in_alias(alias, to, take) {
+                return false;
+            }
+            // SAFETY: `[to, to + take)` is committed inside our permanent
+            // read-write view of `slice.section`, mapping the exact physical
+            // pages backing the title's destination.
+            unsafe {
+                std::ptr::copy_nonoverlapping(data[done..].as_ptr(), to as *mut u8, take);
+            }
+            done += take;
+        }
+        true
+    }
+}
+
+/// Wave H13a: resolved destination for a plain (`PAGE_DESTINATION == 0`)
+/// DirectStorage write covered whole by physical-page views.
+pub(crate) enum AddressTarget {
+    /// Zero-copy contiguous window in one section's read-write alias.
+    Contiguous(PageWindow, Written),
+    /// Non-contiguous / multi-section physical views written through each
+    /// section's permanent read-write alias (zero `VirtualProtect`).
+    Scattered(ScatteredAddress, Written),
+}
+
+/// Title memory `[at, at + len)` when it is covered whole by one or more views
+/// of physical pages (`VICTORY_VK_DS_PLAIN_VIEW`): returns either a zero-copy
+/// contiguous [`PageWindow`] (including multi-view runs over consecutive pages
+/// of one section) or a [`ScatteredAddress`] that writes directly through each
+/// section's permanent read-write alias, avoiding `kernel_will_write` and
+/// subsequent `arm` `VirtualProtect` TLB shootdowns. `None` if any byte is
+/// uncovered (plain heap/staging memory) or on host mapping failure.
+pub(crate) fn address_target(at: usize, len: usize) -> Option<AddressTarget> {
     use super::dstorage::prof::{Phase, timed};
     let end = at.checked_add(len)?;
     if len == 0 {
@@ -1934,39 +1985,101 @@ pub(crate) fn address_window(at: usize, len: usize) -> Option<(PageWindow, Writt
     if at < lo || end > hi {
         return None;
     }
-    let slice = timed(Phase::PageTable, 0, || {
+    let segs: Vec<(Slice, usize, usize)> = timed(Phase::PageTable, 0, || {
         let physical = physical();
-        let (&start, (view_len, slice)) = physical.views.range(..=at).next_back()?;
-        (end <= start + view_len).then(|| {
-            (
+        let mut out: Vec<(Slice, usize, usize)> = Vec::new();
+        let mut cur = at;
+        while cur < end {
+            let (&start, (view_len, slice)) = physical.views.range(..=cur).next_back()?;
+            let view_end = start + *view_len;
+            if cur >= view_end {
+                return None;
+            }
+            let chunk_end = view_end.min(end);
+            let rel = cur - start;
+            let seg_slice = Slice {
+                section: slice.section.clone(),
+                index: slice.index + rel / PAGE,
+            };
+            out.push((seg_slice, rel % PAGE, chunk_end - cur));
+            cur = chunk_end;
+        }
+        Some(out)
+    })?;
+    if segs.is_empty() {
+        return None;
+    }
+    // Check whether all segments form one strictly contiguous run in a single section.
+    let (ref first_slice, first_within, first_len) = segs[0];
+    let mut contiguous = true;
+    if segs.len() > 1 {
+        let mut expected_end_bytes = first_within + first_len;
+        for (seg_slice, seg_within, seg_len) in &segs[1..] {
+            if !Arc::ptr_eq(&seg_slice.section, &first_slice.section)
+                || !expected_end_bytes.is_multiple_of(PAGE)
+                || *seg_within != 0
+                || seg_slice.index != first_slice.index + expected_end_bytes / PAGE
+            {
+                contiguous = false;
+                break;
+            }
+            expected_end_bytes += *seg_len;
+        }
+    }
+    if contiguous {
+        let n = (first_within + len).div_ceil(PAGE);
+        let view = View::map(first_slice, n)?;
+        // As `page_window`: the engine hears of the write before it.
+        engine::will_write(first_slice, first_within, len);
+        let mut written = Written::default();
+        written.adds = 1;
+        for k in 0..n {
+            let lo = if k == 0 { first_within } else { 0 };
+            let hi = (first_within + len - k * PAGE).min(PAGE);
+            written.add(
                 Slice {
-                    section: slice.section.clone(),
-                    index: slice.index + (at - start) / PAGE,
+                    section: first_slice.section.clone(),
+                    index: first_slice.index + k,
                 },
-                (at - start) % PAGE,
-            )
-        })
-    });
-    let (slice, within) = slice?;
-    let n = (within + len).div_ceil(PAGE);
-    let view = View::map(&slice, n)?;
-    // As `page_window`: the engine hears of the write before it.
-    engine::will_write(&slice, within, len);
+                lo,
+                hi,
+            );
+        }
+        return Some(AddressTarget::Contiguous(
+            PageWindow {
+                view,
+                within: first_within,
+                len,
+            },
+            written,
+        ));
+    }
+    if !section_views() {
+        return None;
+    }
+    // Verify every section's permanent read-write alias is available before
+    // telling the engine about the write.
+    for (seg_slice, _, _) in &segs {
+        seg_slice.section.alias()?;
+    }
+    let mut will_runs: Vec<(Slice, usize, usize)> = Vec::new();
     let mut written = Written::default();
     written.adds = 1;
-    for k in 0..n {
-        let lo = if k == 0 { within } else { 0 };
-        let hi = (within + len - k * PAGE).min(PAGE);
-        written.add(
-            Slice {
-                section: slice.section.clone(),
-                index: slice.index + k,
-            },
-            lo,
-            hi,
-        );
+    for (seg_slice, seg_within, seg_len) in &segs {
+        let n = (*seg_within + *seg_len).div_ceil(PAGE);
+        for k in 0..n {
+            let lo = if k == 0 { *seg_within } else { 0 };
+            let hi = (*seg_within + *seg_len - k * PAGE).min(PAGE);
+            let page_slice = Slice {
+                section: seg_slice.section.clone(),
+                index: seg_slice.index + k,
+            };
+            will_runs.push((page_slice.clone(), lo, hi));
+            written.add(page_slice, lo, hi);
+        }
     }
-    Some((PageWindow { view, within, len }, written))
+    engine::will_write_slices(&will_runs);
+    Some(AddressTarget::Scattered(ScatteredAddress { segs }, written))
 }
 
 /// Whether title memory at `at` lies in a view of physical pages (for the

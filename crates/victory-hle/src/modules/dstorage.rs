@@ -2753,17 +2753,45 @@ fn into_destination(
     if request.options & PAGE_DESTINATION == 0 {
         prof::kind(0, len);
         let at = request.destination as usize;
-        // `VICTORY_VK_DS_PLAIN_VIEW`: memory that is a view of physical
-        // pages is written through a view of our own, as a page
-        // destination, so no guard over the title's address faults.
+        // `VICTORY_VK_DS_PLAIN_VIEW` + Wave H13a: memory covered whole by one
+        // or more physical-page views is written through our permanent section
+        // aliases (zero-copy when contiguous, scratch-buffered scatter when
+        // non-contiguous), eliminating `kernel_will_write` + `arm` `VirtualProtect`s.
         if plain_view()
-            && let Some((mut window, written)) = super::xmem::address_window(at, len)
+            && let Some(target) = super::xmem::address_target(at, len)
         {
             prof::plain_in_view(len);
-            let filled = prof::writing_to(Dest::Pages, || fill(window.bytes())).map(drop);
-            drop(window);
-            prof::timed(Phase::PageNotify, 0, || written_done(written));
-            return filled;
+            match target {
+                super::xmem::AddressTarget::Contiguous(mut window, written) => {
+                    let filled = prof::writing_to(Dest::Pages, || fill(window.bytes())).map(drop);
+                    drop(window);
+                    prof::timed(Phase::PageNotify, 0, || written_done(written));
+                    return filled;
+                }
+                super::xmem::AddressTarget::Scattered(scattered, written) => {
+                    thread_local! {
+                        static PLAIN_SCATTER: std::cell::RefCell<Vec<u8>> =
+                            const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    let mut kept = PLAIN_SCATTER.take();
+                    let data = io::reused_prefix(&mut kept, len);
+                    let filled = prof::writing_to(Dest::Buffer, || fill(data));
+                    let result = match filled {
+                        Ok(n) => {
+                            let ok = prof::timed(Phase::Copy, n, || scattered.write(&data[..n]));
+                            if ok { Ok(()) } else { Err(E_INVALIDARG) }
+                        }
+                        Err(hr) => Err(hr),
+                    };
+                    if kept.len() <= io::KEPT_BUFFER_BYTES {
+                        PLAIN_SCATTER.set(kept);
+                    } else {
+                        io::give(kept);
+                    }
+                    prof::timed(Phase::PageNotify, 0, || written_done(written));
+                    return result;
+                }
+            }
         }
         // Otherwise, for the 10 s summary, one in eight is looked up (the
         // page table's lock is the title's mapping calls' too).

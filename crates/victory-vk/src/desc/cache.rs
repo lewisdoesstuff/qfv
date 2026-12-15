@@ -198,30 +198,37 @@ pub struct Born {
     pub serial: u64,
 }
 
-/// The slots of one image in one index shard. Wave H3b: inline up to 4 slots
-/// inside the existing 32-byte enum (`Vec<u32>` is 24 bytes + tag) so 2..=4
-/// slot images never heap-allocate or bounce `mi_malloc_aligned`/`mi_free`.
+/// Slots a `Many` list holds before upgrading to an `O(1)` `Big` hash set;
+/// demotes back at `<= 8` for hysteresis (matches `vkdesc::KeySlotSet`).
+const SLOT_SET_BIG: usize = 32;
+
+/// The slots of one image in one index shard. Wave H3b + Wave H13b: inline up
+/// to 6 slots inside the existing 32-byte enum (`FxHashSet<u32>` is 24 bytes +
+/// tag) so 2..=6 slot images never heap-allocate, and promote large slot lists
+/// (`>= 32`) to `FxHashSet<u32>` so `Index::note` and `SlotSet::remove` stay
+/// `O(1)` instead of linearly scanning hundreds of slots.
 /// The kinds live in [`Index::by_slot`].
 enum SlotSet {
     Empty,
-    Small([u32; 4], u8),
+    Small([u32; 6], u8),
     Many(Vec<u32>),
+    Big(victory_mem::fxhash::FxHashSet<u32>),
 }
 
 impl SlotSet {
     fn insert(&mut self, slot: u32) {
         match self {
-            SlotSet::Empty => *self = SlotSet::Small([slot, 0, 0, 0], 1),
+            SlotSet::Empty => *self = SlotSet::Small([slot, 0, 0, 0, 0, 0], 1),
             SlotSet::Small(arr, len) => {
                 let n = usize::from(*len);
                 if arr[..n].contains(&slot) {
                     return;
                 }
-                if n < 4 {
+                if n < 6 {
                     arr[n] = slot;
                     *len += 1;
                 } else {
-                    let mut v = Vec::with_capacity(8);
+                    let mut v = Vec::with_capacity(12);
                     v.extend_from_slice(arr);
                     v.push(slot);
                     *self = SlotSet::Many(v);
@@ -229,8 +236,22 @@ impl SlotSet {
             }
             SlotSet::Many(v) => {
                 if !v.contains(&slot) {
-                    v.push(slot);
+                    if v.len() >= SLOT_SET_BIG {
+                        let mut s: victory_mem::fxhash::FxHashSet<u32> =
+                            victory_mem::fxhash::FxHashSet::with_capacity_and_hasher(
+                                v.len() * 2,
+                                Default::default(),
+                            );
+                        s.extend(v.iter().copied());
+                        s.insert(slot);
+                        *self = SlotSet::Big(s);
+                    } else {
+                        v.push(slot);
+                    }
                 }
+            }
+            SlotSet::Big(s) => {
+                s.insert(slot);
             }
         }
     }
@@ -255,14 +276,34 @@ impl SlotSet {
                 if let Some(pos) = v.iter().position(|s| *s == slot) {
                     v.swap_remove(pos);
                 }
-                if v.len() <= 4 {
+                if v.len() <= 6 {
                     if v.is_empty() {
                         *self = SlotSet::Empty;
                     } else {
-                        let mut arr = [0u32; 4];
+                        let mut arr = [0u32; 6];
                         let n = v.len();
                         arr[..n].copy_from_slice(v);
                         *self = SlotSet::Small(arr, n as u8);
+                    }
+                }
+                matches!(self, SlotSet::Empty)
+            }
+            SlotSet::Big(s) => {
+                s.remove(&slot);
+                if s.len() <= 8 {
+                    if s.is_empty() {
+                        *self = SlotSet::Empty;
+                    } else if s.len() <= 6 {
+                        let mut arr = [0u32; 6];
+                        let mut n = 0usize;
+                        for &x in s.iter() {
+                            arr[n] = x;
+                            n += 1;
+                        }
+                        *self = SlotSet::Small(arr, n as u8);
+                    } else {
+                        let v: Vec<u32> = s.iter().copied().collect();
+                        *self = SlotSet::Many(v);
                     }
                 }
                 matches!(self, SlotSet::Empty)
@@ -529,6 +570,7 @@ impl Index {
                 }
             }
             SlotSet::Many(v) => v.into_iter().for_each(take),
+            SlotSet::Big(s) => s.into_iter().for_each(take),
         }
         self.release_id(id);
         out.len() - before
