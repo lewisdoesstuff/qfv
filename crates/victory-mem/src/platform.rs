@@ -12,6 +12,14 @@ pub struct OsRegion {
     pub size: u64,
     pub committed: bool,
     pub large_pages: bool,
+    /// H32: the base of the allocation (`VirtualAlloc` reservation or view)
+    /// the region belongs to (the commit cache's diagnostics).
+    pub alloc_base: u64,
+    /// H32: private memory (`MEM_PRIVATE`: not a mapped view or an image).
+    pub private: bool,
+    /// H32: its protection lets the CPU read
+    /// ([`crate::committed::readable_protect`]).
+    pub readable: bool,
 }
 
 /// The OS's account of `addr` (Windows: one `VirtualQuery`, 3.1 ms inside
@@ -32,7 +40,7 @@ pub fn written_pages(base: u64, len: u64, reset: bool) -> Option<Vec<u64>> {
 mod imp {
     use super::OsRegion;
     use windows_sys::Win32::System::Memory::{
-        GetWriteWatch, MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        GetWriteWatch, MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
 
     /// `WRITE_WATCH_FLAG_RESET` (winbase.h): clear the watch after reading.
@@ -64,6 +72,9 @@ mod imp {
             // VirtualQuery does not report large pages; QueryWorkingSetEx would
             // answer it if anyone needs the answer.
             large_pages: false,
+            alloc_base: info.AllocationBase as usize as u64,
+            private: info.Type == MEM_PRIVATE,
+            readable: crate::committed::readable_protect(info.Protect),
         })
     }
 

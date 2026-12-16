@@ -253,6 +253,10 @@ struct FakeCard {
     /// WP-M20b: see [`SrcOp`]; `guard_ok` is what `guard_source` answers.
     src_ops: Mutex<Vec<SrcOp>>,
     guard_ok: AtomicBool,
+    /// H32: what `rearm_batch_on` answers, and each `rearm_sources` call's
+    /// ids with the length of the log at the time.
+    batch_rearm: AtomicBool,
+    rearm_batches: Mutex<Vec<(Vec<TextureId>, usize)>>,
     /// Subresources one `record_upload` takes (`None`: all).
     ring_limit: Mutex<Option<usize>>,
     /// WP-M23b: a ring with room for this many more subresources in all
@@ -435,6 +439,8 @@ impl FakeCard {
             heap,
             src_ops: Mutex::new(Vec::new()),
             guard_ok: AtomicBool::new(true),
+            batch_rearm: AtomicBool::new(false),
+            rearm_batches: Mutex::new(Vec::new()),
             ring_limit: Mutex::new(None),
             ring_room: Mutex::new(None),
             upload_calls: AtomicU64::new(0),
@@ -862,6 +868,18 @@ impl TexCard for FakeCard {
         self.probe(true);
         let at = self.log.lock().unwrap().len();
         self.src_ops.lock().unwrap().push(SrcOp::Rearm { id, at });
+    }
+
+    fn rearm_sources(&self, ids: &[TextureId]) {
+        let at = self.log.lock().unwrap().len();
+        self.rearm_batches.lock().unwrap().push((ids.to_vec(), at));
+        for &id in ids {
+            self.rearm_source(id);
+        }
+    }
+
+    fn rearm_batch_on(&self) -> bool {
+        self.batch_rearm.load(Relaxed)
     }
 
     fn unmapped(&self, _t: &tex::Texture, rest: &[u32]) -> Vec<u32> {
@@ -2204,6 +2222,68 @@ fn the_hook_guards_a_texture_again_before_it_reads_its_bytes() {
             >= 2,
         "a's leftover was retried"
     );
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+/// H32 (`VICTORY_VK_TEX_REARM_OPT`): the batched walk re-arms a batch's
+/// dirty textures at once, on the walk's thread, before any turn of the
+/// batch reads a byte (none of their uploads comes before it), and the
+/// turns do not re-arm them again; an id the walk does not know gets none.
+/// A later retry of a leftover subresource re-arms nothing, as before.
+#[test]
+fn a_batch_is_re_armed_at_once_before_any_of_its_uploads() {
+    let (t, card) = setup();
+    card.hashing.store(true, Relaxed);
+    card.batch_rearm.store(true, Relaxed);
+    let a = make(&t, 1);
+    let b = make(&t, 2);
+    let (ia, ib) = (a.texture_id(), b.texture_id());
+    *card.not_done.lock().unwrap() = vec![1];
+    let dirty = [
+        (TextureId(9999), Range::new(addr(1), 16)), // never made
+        (ia, sub_range(&a, 0)),
+        (ib, sub_range(&b, 0)),
+    ];
+    let before = card.log().len();
+    t.on_release_with(&rec(), &dirty, &mut Vec::new());
+    let batches = card.rearm_batches.lock().unwrap().clone();
+    let mut all: Vec<TextureId> = batches.iter().flat_map(|b| b.0.clone()).collect();
+    all.sort_by_key(|i| i.0);
+    let mut want = vec![ia, ib];
+    want.sort_by_key(|i| i.0);
+    assert_eq!(
+        all, want,
+        "each dirty texture once, in a batch: {batches:?}"
+    );
+    let log = card.log();
+    for (ids, at) in &batches {
+        for id in ids {
+            if let Some(k) = log
+                .iter()
+                .enumerate()
+                .skip(before)
+                .find(|(_, o)| matches!(o, Op::Upload { id: i, .. } if i == id))
+                .map(|(k, _)| k)
+            {
+                assert!(
+                    *at <= k,
+                    "{id:?} uploaded at {k} before its batch re-arm at {at}"
+                );
+            }
+        }
+    }
+    let rearms = |card: &FakeCard| {
+        src_ops(card)
+            .iter()
+            .filter(|o| matches!(o, SrcOp::Rearm { .. }))
+            .count()
+    };
+    assert_eq!(rearms(&card), 2, "no second re-arm in the turns");
+    assert_eq!(t.counters().src_rearms, 2);
+    // A retry of what was left: no re-arm, batched or not.
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(rearms(&card), 2);
+    assert_eq!(t.counters().src_rearms, 2);
     assert_eq!(card.violations.load(Relaxed), 0);
 }
 

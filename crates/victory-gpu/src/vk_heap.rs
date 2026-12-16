@@ -1232,11 +1232,12 @@ impl Space for WinSpace {
 
     fn decommit(&self, at: u64, len: u64) {
         use windows_sys::Win32::System::Memory as mem;
-        // W43: out of the table before it goes.
-        victory_mem::committed::note_going(at, len);
+        // W43: out of the table before it goes (H32: bracketed until it has).
+        let going = victory_mem::committed::going(at, len);
         // SAFETY: inside a range `reserve` returned; nothing uses it (the
         // card is past the free).
         unsafe { mem::VirtualFree(at as *mut std::ffi::c_void, len as usize, mem::MEM_DECOMMIT) };
+        drop(going);
     }
 
     fn is_watched(&self, at: u64) -> bool {

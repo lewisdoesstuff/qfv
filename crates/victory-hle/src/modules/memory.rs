@@ -55,13 +55,24 @@ pub(crate) fn freed_span(address: *const c_void, size: usize) -> (usize, usize) 
     (at, end - at)
 }
 
-/// `[address, address + size)` (size 0: the allocation) is about to go.
-pub(crate) fn going(address: *const c_void, size: usize) {
+/// `[address, address + size)` (size 0: the allocation) is about to go
+/// (`release`: the whole reservation). Keep the result across the host
+/// call (H32: `committed::going`).
+pub(crate) fn going(
+    address: *const c_void,
+    size: usize,
+    release: bool,
+) -> Option<committed::Going> {
     if !committed::enabled() {
-        return;
+        return None;
     }
     let (at, len) = freed_span(address, size);
-    committed::note_going(at as u64, len as u64);
+    // H32: kept by the caller until the host call has returned.
+    Some(if release {
+        committed::going_release(at as u64, len as u64)
+    } else {
+        committed::going(at as u64, len as u64)
+    })
 }
 
 pub extern "system" fn VirtualAlloc(
@@ -70,12 +81,21 @@ pub extern "system" fn VirtualAlloc(
     kind: u32,
     protect: u32,
 ) -> *mut c_void {
-    // A commit over committed pages that cannot be read: gone first.
-    if kind & mem::MEM_COMMIT != 0 && !address.is_null() && !committed::readable_protect(protect) {
-        committed::note_going(address as u64, size as u64);
-    }
+    // A commit over committed pages that cannot be read: gone first (H32:
+    // bracketed until the host call returned).
+    let going = (kind & mem::MEM_COMMIT != 0
+        && !address.is_null()
+        && !committed::readable_protect(protect))
+    .then(|| committed::going(address as u64, size as u64));
     // SAFETY: the title's own arguments, to the host's call.
     let at = unsafe { mem::VirtualAlloc(address, size, kind, protect) };
+    drop(going);
+    // H32: a reservation of the title's own: it goes only by the
+    // `VirtualFree`s below (bracketed), so the verified cache may hold
+    // spans inside it. `at` is the reservation's base, `size` within it.
+    if !at.is_null() && kind & mem::MEM_RESERVE != 0 {
+        committed::note_title_region(at as u64, size as u64);
+    }
     if !at.is_null() && kind & mem::MEM_COMMIT != 0 {
         // Windows rounds a fixed commit's address down to a page; the
         // caller's bytes are what was asked.
@@ -90,7 +110,7 @@ pub extern "system" fn VirtualAlloc(
 }
 
 pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> BOOL {
-    going(address, size);
+    let _going = going(address, size, kind & mem::MEM_RELEASE != 0);
     // SAFETY: the title's own arguments, to the host's call.
     unsafe { mem::VirtualFree(address, size, kind) }
 }
@@ -102,9 +122,9 @@ pub extern "system" fn VirtualFreeEx(
     kind: u32,
 ) -> BOOL {
     // SAFETY: a pseudo handle, nothing to close.
-    if process == unsafe { GetCurrentProcess() } {
-        going(address, size);
-    }
+    let _going = (process == unsafe { GetCurrentProcess() })
+        .then(|| going(address, size, kind & mem::MEM_RELEASE != 0))
+        .flatten();
     // SAFETY: the title's own arguments, to the host's call.
     unsafe { mem::VirtualFreeEx(process, address, size, kind) }
 }
@@ -115,12 +135,19 @@ pub extern "system" fn VirtualProtect(
     protect: u32,
     old: *mut u32,
 ) -> BOOL {
-    // Made unreadable: gone first. (Made readable: left unknown.)
-    if !committed::readable_protect(protect) {
-        committed::note_going(address as u64, size as u64);
-    }
+    // Made unreadable: gone first (H32: bracketed until the call returned).
+    let readable = committed::readable_protect(protect);
+    let going = (!readable).then(|| committed::going(address as u64, size as u64));
     // SAFETY: the title's own arguments, to the host's call.
-    unsafe { mem::VirtualProtect(address, size, protect, old) }
+    let ok = unsafe { mem::VirtualProtect(address, size, protect, old) };
+    drop(going);
+    // H32: made readable. `VirtualProtect` changes committed pages only
+    // (`STATUS_NOT_COMMITTED` otherwise, all or nothing), so on success the
+    // range is committed and readable, as after a readable commit.
+    if ok != 0 && readable {
+        committed::note_committed(address as u64, size as u64, protect);
+    }
+    ok
 }
 
 /// Served only with the switch on ([`committed::enabled`]).
@@ -178,7 +205,8 @@ mod tests {
             assert!(!known(base, 4 * K64));
             assert!(known(base, K64));
             assert!(known(base.cast::<u8>().add(2 * K64).cast(), 2 * K64));
-            // Unreadable, then readable again (left unknown: asked of Windows).
+            // Unreadable, then readable again (H32: a successful readable
+            // protection is of committed pages: known again).
             let mut old = 0;
             let p3 = base.cast::<u8>().add(3 * K64).cast::<c_void>();
             assert_ne!(VirtualProtect(p3, 100, mem::PAGE_NOACCESS, &mut old), 0);
@@ -186,7 +214,12 @@ mod tests {
             assert!(!known(p3, 1));
             assert!(known(base.cast::<u8>().add(2 * K64).cast(), K64));
             assert_ne!(VirtualProtect(p3, 100, mem::PAGE_READWRITE, &mut old), 0);
-            assert!(!known(p3, 1));
+            assert!(known(p3, 1));
+            // A readable protection of reserved pages fails and notes
+            // nothing (H32: the rule above).
+            let p5 = base.cast::<u8>().add(5 * K64).cast::<c_void>();
+            assert_eq!(VirtualProtect(p5, 100, mem::PAGE_READWRITE, &mut old), 0);
+            assert!(!known(p5, 1));
             // A release of the whole allocation (size 0) takes all of it.
             assert!(known(base, K64));
             assert_eq!(freed_span(base, 0), (base as usize, 8 * K64));

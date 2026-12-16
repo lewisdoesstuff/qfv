@@ -489,6 +489,63 @@ pub(crate) fn rearm_fast_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_TEX_REARM_FAST").map_or(true, |v| v.trim() != "0"))
 }
 
+/// H32 `VICTORY_VK_TEX_REARM_OPT` (on; `=0`/`off` off): texture-source
+/// re-arms go through [`Engine::rearm_texture_sources`] (no protect lock
+/// when nothing is due, no wait on busy shards, one OS call a batch).
+fn rearm_opt_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_TEX_REARM_OPT").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+    })
+}
+
+/// H32 `VICTORY_VK_TEX_REARM_BUSY_MAX` (3; `0`: always wait for the
+/// shards): re-arms in a row a texture guard's due units may be left open
+/// (and marked) because the protect shards were busy.
+fn rearm_busy_max_env() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("VICTORY_VK_TEX_REARM_BUSY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .map_or(3, |n| n.min(32))
+    })
+}
+
+/// H32: the batched re-arms' counters ([`rearm_batch_totals`] order).
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Rb {
+    /// `rearm_texture_sources` calls with a texture that had units open.
+    Calls,
+    /// Textures in them with units open (the rest were let off lock-free).
+    Ids,
+    /// Calls done under the guard table's lock only: nothing due.
+    NoProtect,
+    /// Calls that took their shards without waiting.
+    TryOk,
+    /// Calls that found a shard busy and left the due units open.
+    BusyDeferred,
+    /// Calls that waited for the shards (busy too often, or a unit moved).
+    Waited,
+    /// Their wait (ns).
+    WaitNs,
+    /// OS ops (page runs) protected.
+    Ops,
+}
+const RB_N: usize = Rb::Ops as usize + 1;
+static RB: [StdAtomicU64; RB_N] = [const { StdAtomicU64::new(0) }; RB_N];
+
+fn rb_add(c: Rb, v: u64) {
+    RB[c as usize].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// H32: the batched re-arms' counters, monotonic: `[calls, ids, no_protect,
+/// try_ok, busy_deferred, waited, wait_ns, ops]`.
+pub fn rearm_batch_totals() -> [u64; RB_N] {
+    std::array::from_fn(|i| RB[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// [`Protector::protect`], counted by source.
 pub(crate) trait ProtectAs {
     fn protect_as(&self, src: Vp, ops: &[GuardOp]);
@@ -792,6 +849,11 @@ pub struct Engine {
     unpin_log_on: std::sync::atomic::AtomicBool,
     /// H30: the ranges unpinned since the last [`Engine::take_unpinned`].
     unpin_log: Mutex<Vec<Range>>,
+    /// H32 ([`Engine::set_rearm_opt`]): `VICTORY_VK_TEX_REARM_OPT` (0: the
+    /// env's, 1 off, 2 on).
+    rearm_opt: std::sync::atomic::AtomicU8,
+    /// H32: `VICTORY_VK_TEX_REARM_BUSY_MAX` (`u8::MAX`: the env's).
+    rearm_busy_max: std::sync::atomic::AtomicU8,
 }
 
 /// The counters of [`Engine::claim_written`] (WP-M27), reported on the
@@ -983,6 +1045,50 @@ impl Engine {
         std::array::from_fn(|i| locked(&self.protect[i]))
     }
 
+    /// H32: the mask of `pages`' protect shards, every shard when they are
+    /// more than [`PROTECT_SOME_MAX`] (as `lock_protect_some`'s caller then
+    /// takes them all).
+    fn protect_mask(pages: &[PhysPage]) -> u64 {
+        let mut mask = 0u64;
+        for &p in pages {
+            mask |= 1u64 << Self::protect_shard(p);
+        }
+        if mask.count_ones() as usize > PROTECT_SOME_MAX {
+            u64::MAX
+        } else {
+            mask
+        }
+    }
+
+    /// H32: the protect shards of `mask` if every one of them is free now
+    /// (never waits: try-locks in any order cannot deadlock); `None`, with
+    /// none held, if one is busy.
+    #[allow(clippy::type_complexity)]
+    fn try_lock_protect_mask(
+        &self,
+        mask: u64,
+    ) -> Option<[Option<MutexGuard<'_, ()>>; PROTECT_SHARDS]> {
+        let mut out: [Option<MutexGuard<'_, ()>>; PROTECT_SHARDS] = std::array::from_fn(|_| None);
+        for (i, slot) in out.iter_mut().enumerate() {
+            if (mask >> i) & 1 == 0 {
+                continue;
+            }
+            *slot = Some(match self.protect[i].try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            });
+        }
+        Some(out)
+    }
+
+    /// A test holds protect shard of `page` (H32: a busy shard for the
+    /// batched re-arm).
+    #[cfg(test)]
+    pub(crate) fn hold_protect_of(&self, page: PhysPage) -> MutexGuard<'_, ()> {
+        self.lock_protect_page(page)
+    }
+
     /// An engine whose class B page table covers `pool` (the sparse pool's
     /// title window).
     pub fn new(pool: Range) -> Engine {
@@ -1017,6 +1123,8 @@ impl Engine {
             claim_4k: std::sync::atomic::AtomicU8::new(0),
             unpin_log_on: std::sync::atomic::AtomicBool::new(false),
             unpin_log: Mutex::new(Vec::new()),
+            rearm_opt: std::sync::atomic::AtomicU8::new(0),
+            rearm_busy_max: std::sync::atomic::AtomicU8::new(u8::MAX),
         }
     }
 
@@ -3206,6 +3314,9 @@ impl Engine {
     /// not guarded, or with nothing open, costs one look at the table.
     /// Locks as [`guard_texture_source`](Engine::guard_texture_source).
     pub fn rearm_texture_source(&self, id: TextureId) {
+        if self.rearm_opt_on() {
+            return self.rearm_texture_sources(&[id]);
+        }
         let Some(protector) = self.protector.get() else {
             return;
         };
@@ -3233,6 +3344,141 @@ impl Engine {
         }
         let _p = self.lock_protect_all();
         let (ops, rested) = self.guards.tex_rearm(id);
+        protector.protect_as(Vp::TexRearm, &ops);
+        self.queue_rest_marks(rested);
+    }
+
+    /// H32 (`VICTORY_VK_TEX_REARM_OPT`, on): whether texture-source re-arms
+    /// take the batched path ([`rearm_texture_sources`](Engine::rearm_texture_sources)).
+    pub fn rearm_opt_on(&self) -> bool {
+        match self.rearm_opt.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => rearm_opt_env(),
+        }
+    }
+
+    /// H32: sets the batched re-arm (`on`) and how many re-arms in a row a
+    /// busy shard may leave a guard's due units open (`busy_max`, 0: never;
+    /// `None`: the env's), for this engine (tests; the env otherwise).
+    pub fn set_rearm_opt(&self, on: bool, busy_max: Option<u8>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.rearm_opt.store(if on { 2 } else { 1 }, Relaxed);
+        self.rearm_busy_max
+            .store(busy_max.map_or(u8::MAX, |n| n.min(32)), Relaxed);
+    }
+
+    fn rearm_busy_max(&self) -> u8 {
+        match self
+            .rearm_busy_max
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            u8::MAX => rearm_busy_max_env(),
+            n => n,
+        }
+    }
+
+    /// H32: [`rearm_texture_source`](Engine::rearm_texture_source) for every
+    /// texture of `ids`, **before** any byte of any of them is read (the
+    /// same contract, `guard/watch.rs`). Run 7265c4170 at 4K: 4,100-4,600
+    /// re-arms a 10 s, 780-857 ms of them (summed over the walk's threads),
+    /// one of 31.9 ms; most of them armed nothing (their units were resting:
+    /// ~3,600 rest marks a 10 s at the house, each one a re-arm the next
+    /// frame) yet took protect shards, and the rest waited behind title
+    /// faults, claims and remaps holding those shards over their
+    /// `VirtualProtect`s. So, in order:
+    /// 1. textures with nothing opened are let off lock-free, as before;
+    /// 2. **nothing due** (every open unit resting or pinned): the guard
+    ///    table's lock only, no protect shard (`DueArm::NoneHeld`: the
+    ///    marks, the counters; no OS change);
+    /// 3. the shards of the due units' pages are **tried**: free, the due
+    ///    units are armed under them, one protector call for the batch;
+    /// 4. one busy: the due units stay open and are marked, exactly as a
+    ///    resting unit is (`DueArm::Busy`; guard rest's no-lost-write
+    ///    argument: a store into one before the next arming re-arm is in
+    ///    that re-arm's read), at most `VICTORY_VK_TEX_REARM_BUSY_MAX` (3)
+    ///    times in a row for a guard;
+    /// 5. else the shards are waited for, as before.
+    ///
+    /// **Locks** as `rearm_texture_source`'s (`protect` shards, then the
+    /// guard table; `carry` a leaf for the marks).
+    pub fn rearm_texture_sources(&self, ids: &[TextureId]) {
+        use crate::guard::DueArm;
+        let Some(protector) = self.protector.get() else {
+            return;
+        };
+        let fast = rearm_fast_on();
+        let open: Vec<TextureId> = ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                if fast && !self.guards.tex_maybe_open(id) {
+                    self.guards.note_rearm_fast();
+                    REARM_FAST_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                }
+                true
+            })
+            .collect();
+        if open.is_empty() {
+            return;
+        }
+        rb_add(Rb::Calls, 1);
+        rb_add(Rb::Ids, open.len() as u64);
+        let mut pages = self.guards.tex_due_pages(&open);
+        if pages.is_empty() {
+            if let Some((ops, rested)) = self.guards.tex_rearm_many(&open, DueArm::NoneHeld) {
+                debug_assert!(ops.is_empty());
+                rb_add(Rb::NoProtect, 1);
+                self.queue_rest_marks(rested);
+                return;
+            }
+            // A rest ended in between: those units' pages now.
+            pages = self.guards.tex_due_pages(&open);
+        }
+        let mask = Self::protect_mask(&pages);
+        if let Some(_p) = self.try_lock_protect_mask(mask) {
+            let held = |p: PhysPage| (mask >> Self::protect_shard(p)) & 1 != 0;
+            if let Some((ops, rested)) = self.guards.tex_rearm_many(&open, DueArm::Held(&held)) {
+                rb_add(Rb::TryOk, 1);
+                rb_add(Rb::Ops, ops.len() as u64);
+                protector.protect_as(Vp::TexRearm, &ops);
+                self.queue_rest_marks(rested);
+                return;
+            }
+            // A unit opened on another shard in between: all of them below.
+        } else {
+            let max = self.rearm_busy_max();
+            if max > 0
+                && let Some((ops, rested)) = self.guards.tex_rearm_many(&open, DueArm::Busy { max })
+            {
+                debug_assert!(ops.is_empty());
+                rb_add(Rb::BusyDeferred, 1);
+                self.queue_rest_marks(rested);
+                return;
+            }
+        }
+        // Waited for, as `rearm_texture_source` always did.
+        rb_add(Rb::Waited, 1);
+        let t0 = std::time::Instant::now();
+        let pages = self.guards.tex_due_pages(&open);
+        if let Some((_p, mask)) = self.lock_protect_some(&pages) {
+            rb_add(Rb::WaitNs, t0.elapsed().as_nanos() as u64);
+            let held = |p: PhysPage| (mask >> Self::protect_shard(p)) & 1 != 0;
+            if let Some((ops, rested)) = self.guards.tex_rearm_many(&open, DueArm::Held(&held)) {
+                rb_add(Rb::Ops, ops.len() as u64);
+                protector.protect_as(Vp::TexRearm, &ops);
+                self.queue_rest_marks(rested);
+                return;
+            }
+        }
+        let _p = self.lock_protect_all();
+        rb_add(Rb::WaitNs, t0.elapsed().as_nanos() as u64);
+        let (ops, rested) = self
+            .guards
+            .tex_rearm_many(&open, DueArm::Held(&|_| true))
+            .unwrap_or_default();
+        rb_add(Rb::Ops, ops.len() as u64);
         protector.protect_as(Vp::TexRearm, &ops);
         self.queue_rest_marks(rested);
     }

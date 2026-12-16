@@ -3,11 +3,19 @@
 //! (`vk h31 tex_hook:`).
 //!
 //! **Switches** (each flippable in an in-run A/B):
-//! - `VICTORY_VK_TEX_POOL` (on; `=0`: the shared `vk-par` pool's
-//!   `run_parallel`, as before): the batched walk's turns run on the
+//! - `VICTORY_VK_TEX_POOL` (H32: **off** unless `=1`/`on`; off: the shared
+//!   `vk-par` pool's `run_parallel`): the batched walk's turns run on the
 //!   texture claim pool ([`victory_vk::tex::pool`]): the caller starts at
 //!   once and waits only for turns under way, not for every `vk-par` worker
-//!   to wake and check in.
+//!   to wake and check in. Run on `7265c4170` at 4K: on cost 1.3-2.2 ms a
+//!   frame (`hook_ms` 1,155 -> 1,728-1,846, `ring_ww_wait_ms` 79 ->
+//!   394-524): its 5 more `vk-texp-*` threads contend with the title's ~80
+//!   on 6 cores, and they re-armed (`VirtualProtect`) at once.
+//! - `VICTORY_VK_TEX_REARM_OPT` (H32, on; `=0` off; the engine's): each
+//!   batch's re-arms at once before its turns (`Textures::prearm_batch`,
+//!   `Engine::rearm_texture_sources`); the line's `rearms`/`rearm_ms` count
+//!   them (`rearm_ms` is then the walk thread's wall), and `rb=` says how
+//!   the engine did them.
 //! - `VICTORY_VK_TEX_BUDGET_MID` (on; `=0` off): the frame's upload budget
 //!   ([`super::tex_budget_us`], W42-2) is also looked at before each turn
 //!   of a batch, not only between batches, so one batch (up to
@@ -37,7 +45,8 @@ pub(super) fn tex_pool_on() -> bool {
     if let Some(on) = TEX_POOL_TEST.with(std::cell::Cell::get) {
         return on;
     }
-    crate::toggled!("VICTORY_VK_TEX_POOL", on)
+    // H32: off by default (module docs).
+    crate::toggled!("VICTORY_VK_TEX_POOL")
 }
 
 /// `VICTORY_VK_TEX_BUDGET_MID` (module docs).
@@ -102,6 +111,14 @@ pub(super) fn note_rearm(ns: u64) {
     REARM_MAX.fetch_max(ns, Relaxed);
 }
 
+/// H32: one batch's re-arm of `n` textures took `ns`
+/// (`Textures::prearm_batch`).
+pub(super) fn note_rearm_batch(n: u64, ns: u64) {
+    add(C::Rearms, n);
+    add(C::RearmNs, ns);
+    REARM_MAX.fetch_max(ns, Relaxed);
+}
+
 /// `lock(m)`, its wait counted as the walk's `lock_wait_ms`.
 pub(super) fn lock_timed<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     if let Ok(g) = m.try_lock() {
@@ -120,6 +137,10 @@ struct Snap {
     c: [u64; N],
     prep: [u64; 6],
     pool: [u64; 5],
+    /// H32: `victory_mem::engine::rearm_batch_totals`.
+    rb: [u64; 8],
+    /// H32: `victory_mem::committed::cache_totals`.
+    qc: [u64; 7],
 }
 
 impl Snap {
@@ -128,6 +149,8 @@ impl Snap {
             c: std::array::from_fn(|i| TOTAL[i].load(Relaxed)),
             prep: victory_vk::tex::prep_totals(),
             pool: victory_vk::tex::pool::totals(),
+            rb: victory_mem::engine::rearm_batch_totals(),
+            qc: victory_mem::committed::cache_totals(),
         }
     }
 
@@ -137,6 +160,8 @@ impl Snap {
             c: std::array::from_fn(|i| self.c[i].wrapping_sub(before.c[i])),
             prep: std::array::from_fn(|i| self.prep[i].wrapping_sub(before.prep[i])),
             pool: std::array::from_fn(|i| self.pool[i].wrapping_sub(before.pool[i])),
+            rb: std::array::from_fn(|i| self.rb[i].wrapping_sub(before.rb[i])),
+            qc: std::array::from_fn(|i| self.qc[i].wrapping_sub(before.qc[i])),
         }
     }
 
@@ -289,6 +314,29 @@ fn maybe_report() {
             d.pool[3]
         ),
         budget_mid = budget_mid_on(),
+        rb = %format_args!(
+            "calls={} ids={} no_protect={} try_ok={} busy_deferred={} waited={} wait_ms={:.1} ops={}",
+            d.rb[0],
+            d.rb[1],
+            d.rb[2],
+            d.rb[3],
+            d.rb[4],
+            d.rb[5],
+            ms(d.rb[6]),
+            d.rb[7]
+        ),
+        qc = %format_args!(
+            "on={} hits={} admitted={} refused_gen={} refused_inflight={} refused_untracked={} refused_unbracketed={} invalidations={} spans={}",
+            u8::from(victory_mem::committed::cache_enabled()),
+            d.qc[0],
+            d.qc[1],
+            d.qc[2],
+            d.qc[3],
+            d.qc[4],
+            d.qc[5],
+            d.qc[6],
+            victory_mem::committed::verified_spans()
+        ),
         max = %max,
         "vk h31 tex_hook: the texture walk on vk-pipe-submit (10 s; *_cpu_ms summed over threads; max = the slowest call's parts)"
     );

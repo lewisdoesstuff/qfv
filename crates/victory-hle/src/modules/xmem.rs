@@ -657,6 +657,9 @@ fn virtual_alloc(
         } else {
             std::ptr::null_mut()
         };
+    // H32: memory the runtime maps there itself (its frees are not the
+    // title's `VirtualFree`): never a tracked title region.
+    let vram_home = !at.is_null();
     // A placeholder in the vk pool window: carved out of the space held
     // after the title's last one (`hold_ahead`), then reserved there at once.
     let mut from_ahead = false;
@@ -746,6 +749,13 @@ fn virtual_alloc(
     // title's next ones.
     if !at.is_null() && constrained && placeholder && in_window && forced.is_none() && !from_ahead {
         hold_ahead(at as usize + size, highest);
+    }
+    // H32 (`victory_mem::committed`'s verified cache): a reservation of the
+    // title's own (not a placeholder, which views are mapped into, nor the
+    // card's memory): it goes only by the title's `VirtualFree`, which is
+    // bracketed (`memory::going`).
+    if !at.is_null() && kind & MEM_RESERVE != 0 && !placeholder && !vram_home {
+        victory_mem::committed::note_title_region(at as u64, size as u64);
     }
     if base.is_null() && !at.is_null() {
         victory_gpu::title_memory_reserved(at as usize, size, asked_protect, asked_kind);
@@ -954,9 +964,10 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            // W43: out of the table before it goes.
-            super::memory::going(address, 0);
+            // W43: out of the table before it goes (H32: until it has).
+            let going = super::memory::going(address, 0, true);
             VirtualFree(address, 0, MEM_RELEASE);
+            drop(going);
             return;
         }
         let user = address.cast::<u8>();
@@ -2712,7 +2723,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         timed(Phase::MapNotify, size, || {
             victory_gpu::title_memory_remapped(at, size)
         });
-        victory_mem::committed::note_going(at as u64, size as u64);
+        // H32: bracketed until the view is gone (`committed::going`).
+        let going = victory_mem::committed::going(at as u64, size as u64);
         // SAFETY: a view we mapped; it becomes a placeholder again.
         timed(Phase::MapUnmapView, size, || unsafe {
             UnmapViewOfFile2(
@@ -2723,6 +2735,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        drop(going);
         // What stays of the view is mapped again (its kernel and notice
         // time count in those phases too).
         let kept = (base.saturating_sub(at)) + (at + size).saturating_sub(end);
