@@ -437,14 +437,42 @@ fn take_narrow_on() -> bool {
     })
 }
 
+/// The written ranges of the heap's ring overlap `[o_from, o_to)`: the
+/// ring's write watch (through its hub, shared with the ring's VRAM copy),
+/// or with the descriptor-table hooks in (`crate::desc_ring_hook`) their
+/// marks instead (`VICTORY_VK_DESC_RING_NO_WW`) or beside it, compared
+/// (`VICTORY_VK_DESC_RING_HOOK_VERIFY`). Without `GetWriteWatch` here the
+/// ring's VRAM copy drains the whole ring itself (no page of it is lost).
 #[cfg(all(windows, feature = "vk"))]
 fn query_ring_write_watch(
     o_from: usize,
     o_to: usize,
     drain_full: bool,
-    on_range: impl FnMut(usize, usize, u8),
+    mut on_range: impl FnMut(usize, usize, u8),
 ) {
-    crate::vram_home::query_vk_ring_desc_dirty(o_from, o_to, drain_full, on_range);
+    use crate::desc_ring_hook::{self as hook, RingMode};
+    match hook::ring_mode(o_from, o_to) {
+        RingMode::Ww => {
+            crate::vram_home::query_vk_ring_desc_dirty(o_from, o_to, drain_full, on_range);
+        }
+        RingMode::WwDrain => {
+            crate::vram_home::query_vk_ring_desc_dirty(o_from, o_to, drain_full, on_range);
+            hook::drop_marks(o_from, o_to);
+        }
+        RingMode::NoWw => hook::drain_ring(o_from, o_to, |pf, pt| {
+            on_range(pf, pt, crate::vram_home::DESC_PAGE);
+        }),
+        RingMode::Verify => {
+            let mut ranges = Vec::new();
+            crate::vram_home::query_vk_ring_desc_dirty(o_from, o_to, drain_full, |f, t, k| {
+                ranges.push((f, t, k));
+            });
+            hook::verify_ring(o_from, o_to, &mut ranges);
+            for (f, t, k) in ranges {
+                on_range(f, t, k);
+            }
+        }
+    }
 }
 
 /// Splits the written range `[pf, pt)` of the heap at `at` (`[start, end)`,
@@ -960,6 +988,11 @@ fn take_own_pages_parts(heaps: &[(u64, u64, usize)], cpu: bool, ring: bool) -> V
                         })
                         .collect()
                 };
+                // `VICTORY_VK_DESC_RING_HOOK_VERIFY`: the CPU watch's pages
+                // outside the ring against the hooks' and our own stores'.
+                if took {
+                    crate::desc_ring_hook::verify_static(start as usize, end as usize, &mut out);
+                }
                 // Wave 39: if a shader-visible heap straddles into the Vulkan
                 // Class A `MEM_WRITE_WATCH` ring (`VICTORY_VK_RING_HOME=1`),
                 // query hardware PTE dirty pages on the ring overlap via
@@ -1506,8 +1539,12 @@ fn sync_pages(pages: &[SyncPage]) {
                 crate::heap_feed::DESC_SLOTS[0].fetch_add(u + c, Relaxed);
                 crate::heap_feed::DESC_SLOTS[1].fetch_add(c, Relaxed);
             }
+            if p.kind == crate::vram_home::DESC_MISS {
+                crate::desc_ring_hook::miss_synced(from, c, page_bytes);
+            }
             continue;
         }
+        let chg_before = chg_n;
         for index in range {
             // A record that straddles the range's ends is left to
             // the range that holds its first byte.
@@ -1528,6 +1565,9 @@ fn sync_pages(pages: &[SyncPage]) {
                     unch_n += 1;
                 }
             }
+        }
+        if p.kind == crate::vram_home::DESC_MISS {
+            crate::desc_ring_hook::miss_synced(from, chg_n - chg_before, page_bytes);
         }
     }
     if mirrored {
@@ -2722,12 +2762,19 @@ unsafe fn store_record<const N: usize>(handle: u64, words: [u32; N]) {
                 bytes[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
             if crate::vkdesc::own_write(handle, &bytes[..N * 4]) {
+                crate::desc_ring_hook::api_wrote(handle, (N * 4) as u64);
                 return;
             }
         }
     }
+    #[cfg(windows)]
+    crate::desc_ring_hook::api_will_write(handle, (N * 4) as u64);
     // SAFETY: the caller's.
     unsafe { (handle as *mut [u32; N]).write_unaligned(words) };
+    // The descriptor-table hooks' page marks (`crate::desc_ring_hook`),
+    // after the bytes.
+    #[cfg(windows)]
+    crate::desc_ring_hook::api_wrote(handle, (N * 4) as u64);
 }
 
 fn record(handle: u64, view: View) {
@@ -3329,10 +3376,16 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         let copied = crate::vkdesc::own_copy(dst, src, len as usize);
         #[cfg(not(all(windows, feature = "vk")))]
         let copied: Option<bool> = None;
+        #[cfg(windows)]
+        crate::desc_ring_hook::api_will_write(dst, len);
         if copied.is_none() {
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
         }
+        // The descriptor-table hooks' page marks (`crate::desc_ring_hook`),
+        // after the bytes.
+        #[cfg(windows)]
+        crate::desc_ring_hook::api_wrote(dst, len);
         #[cfg(all(windows, feature = "vk"))]
         let own = copied == Some(true);
         // P3, vk-lead 12-02 (H07): under vk, copies inside the view heap are
@@ -3488,6 +3541,11 @@ pub(crate) extern "system" fn create_heap(
                 heap.written.is_some(),
                 placed.then(|| victory_mem::Range::new(start, size)),
             );
+            // The descriptor-table hooks follow the placed view heap's
+            // pages (`crate::desc_ring_hook`; nothing with them off).
+            if placed && desc.kind == VIEWS_KIND && heap.written.is_none() {
+                crate::desc_ring_hook::heap_placed(start as usize, size as usize);
+            }
         }
     }
     #[cfg(not(windows))]

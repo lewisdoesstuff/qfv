@@ -1455,6 +1455,7 @@ impl CompilePool {
         let enabled = |name: &str| dev.enabled.iter().any(|e| e == name);
         // The driver's blob from the last run; a stale one is the driver's to refuse.
         let blob = cache.pipeline_blob().unwrap_or_default();
+        LOADED_BLOB_BYTES.store(blob.len() as u64, Ordering::Relaxed);
         tracing::info!(bytes = blob.len(), "vk pipeline cache blob loaded");
         let ci = vk::PipelineCacheCreateInfo::default().initial_data(&blob);
         // SAFETY: a valid create info; destroyed by `destroy`.
@@ -2103,9 +2104,15 @@ fn worker(sh: Arc<Shared>, urgent_only: bool) {
             // A waiter must never hang on a ticket whose compile panicked.
             sh.publish(id, Err(Error::Other("a pipeline compile panicked".into())));
         }
-        save_blob_now_and_then(&sh);
+        if !urgent_only {
+            save_blob_now_and_then(&sh);
+        }
     }
 }
+
+/// Size of the pipeline cache blob loaded at startup, used to gate periodic
+/// mid-run saves on already-warm multi-GiB caches (clean exit always saves).
+static LOADED_BLOB_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Main 12-03 (runs 1172-1178): the driver's blob was saved only at a clean
 /// teardown, which crashed or killed runs never reach, so every run compiled
@@ -2115,25 +2122,32 @@ fn save_blob_now_and_then(sh: &Shared) {
     use std::time::{Duration, Instant};
     static MADE: AtomicU64 = AtomicU64::new(0);
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    // Wave 46: periodic saving of a 2+ GiB NVIDIA pipeline cache every 20 s
-    // after just 1 compile caused +4 GiB commit spikes, 1.2 GB/s pagefile
-    // thrashing, and 20->4 fps drops! Default to 300 s and >= 64 new pipelines
-    // (0 secs = save only on clean exit).
-    static CFG: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-    let &(secs, min_made) = CFG.get_or_init(|| {
+    // Wave 46 + H18d: periodic saving of a 2+ GiB NVIDIA pipeline cache every
+    // 20 s (or on `vk-pipeline-urgent` at ABOVE_NORMAL priority after 64 builds)
+    // caused +2.4 GiB commit spikes (31->33.6 GiB) and 218 ms Lap-2 hitches.
+    // Never run on the urgent worker, and on an already-warm >=512 MiB cache
+    // default `min_made` to 512 (clean exit always saves unconditionally).
+    static CFG: std::sync::OnceLock<(u64, Option<u64>)> = std::sync::OnceLock::new();
+    let &(secs, min_override) = CFG.get_or_init(|| {
         let s = std::env::var("VICTORY_VK_CACHE_SAVE_SECS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(300);
         let m = std::env::var("VICTORY_VK_CACHE_SAVE_MIN_MADE")
             .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(64);
+            .and_then(|v| v.trim().parse::<u64>().ok());
         (s, m)
     });
     if secs == 0 {
         return;
     }
+    let min_made = min_override.unwrap_or_else(|| {
+        if LOADED_BLOB_BYTES.load(Ordering::Relaxed) >= 512 << 20 {
+            512
+        } else {
+            64
+        }
+    });
     let count = MADE.fetch_add(1, Ordering::Relaxed) + 1;
     if count < min_made {
         return;

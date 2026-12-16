@@ -256,6 +256,31 @@ pub fn run(
         } else {
             victory_gpu::desc_freelist::said("VICTORY_OPT_DESC_FREELIST=0");
         }
+        // The title's two dynamic descriptor-table builders (Track 2a part B;
+        // VICTORY_VK_DESC_RING_HOOK_VERIFY / VICTORY_VK_DESC_RING_NO_WW, both
+        // off: nothing put in): each table's pages marked after it is filled,
+        // for the descriptor sync of the ring overlap. Both builders' code and
+        // calls are compared before anything is written.
+        victory_gpu::desc_ring_hook::install(
+            hash.as_str(),
+            image.base(),
+            size,
+            |target, entry, rip_relative, hook, original| {
+                // SAFETY: the image is mapped, the sites are for its hash
+                // (the displaced bytes are compared before anything is
+                // written), and nothing of it has run yet; each hook has its
+                // builder's ABI.
+                unsafe {
+                    victory_loader::streamed_wcheap_hooks::detour(
+                        target,
+                        entry,
+                        rip_relative,
+                        hook,
+                        original,
+                    )
+                }
+            },
+        );
         // The title's ray-tracing structure memory (Wave H16b, on for the
         // 1.0.2.1 build under hardware RT unless VICTORY_VK_RT_FREE_HOOK /
         // VICTORY_VK_RT_RANGE_EVICT `=0`/`off`; from ka1qux/clancy-larp,

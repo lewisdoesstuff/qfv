@@ -525,6 +525,12 @@ pub mod bvh_mem;
 /// (`VICTORY_OPT_DESC_FREELIST`, Track 2a, 12-15).
 #[cfg(windows)]
 pub mod desc_freelist;
+/// The title's two dynamic descriptor-table builders hooked: the ring
+/// overlap's written pages without `GetWriteWatch`
+/// (`VICTORY_VK_DESC_RING_HOOK_VERIFY`, `VICTORY_VK_DESC_RING_NO_WW`; Track
+/// 2a part B, 12-15).
+#[cfg(windows)]
+pub mod desc_ring_hook;
 pub mod device;
 #[cfg(windows)]
 mod draw;

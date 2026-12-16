@@ -534,6 +534,10 @@ pub(crate) const DESC_FED: u8 = 1;
 /// The verifier's rest: written bytes no held range covers
 /// (`VICTORY_VK_DESC_FEED_CHECK`); a record that changed there is reported.
 pub(crate) const DESC_REST: u8 = 2;
+/// A whole written page (the write watch's) that no descriptor-table hook
+/// named (`VICTORY_VK_DESC_RING_HOOK_VERIFY`; `crate::desc_ring_hook`):
+/// synced as [`DESC_PAGE`], its changed records counted.
+pub(crate) const DESC_MISS: u8 = 3;
 
 /// Clears any cached `RING_SINGLE_WW` drain at the end of an ECL so a held-back
 /// graphics ECL can never leave `desc_drained_end` armed for a subsequent ECL
