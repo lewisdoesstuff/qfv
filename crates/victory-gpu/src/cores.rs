@@ -329,6 +329,7 @@ pub(crate) fn role_of(name: &str) -> Option<(Role, bool)> {
     const HELPERS: &[&str] = &[
         "vk-rel-",
         "vk-par-",
+        "vk-ring-ww",
         "vk-arm",
         "vk-pipeline-urgent",
         "victory-submit",
@@ -371,7 +372,8 @@ pub(crate) fn role_of(name: &str) -> Option<(Role, bool)> {
     if name.is_empty() {
         return Some((Role::Title, false));
     }
-    if name == "vk-pipe-submit" || name == "vk-present" {
+    // H24: `vk-qsub` makes the submitting thread's `vkQueueSubmit2` calls.
+    if name == "vk-pipe-submit" || name == "vk-present" || name == "vk-qsub" {
         return Some((Role::Submit, true));
     }
     if SHARED_HELPERS.iter().any(|p| name.starts_with(p)) {
@@ -1555,6 +1557,8 @@ mod tests {
         assert_eq!(role_of(""), Some((Role::Title, false)));
         assert_eq!(role_of("vk-pipe-submit"), Some((Role::Submit, true)));
         assert_eq!(role_of("vk-present"), Some((Role::Submit, true)));
+        assert_eq!(role_of("vk-qsub"), Some((Role::Submit, true)));
+        assert_eq!(role_of("vk-ring-ww"), Some((Role::Helper, false)));
         assert_eq!(role_of("vk-heap-sync-1"), Some((Role::SharedHelper, true)));
         assert_eq!(role_of("vk-sync-join-4"), Some((Role::SharedHelper, false)));
         assert_eq!(role_of("vk-rel-0"), Some((Role::Helper, false)));

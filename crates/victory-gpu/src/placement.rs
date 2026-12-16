@@ -81,6 +81,8 @@ const POOLS: &[&str] = &[
     "vk-pipe-submit",
     "vk-submit-watch",
     "vk-present",
+    "vk-qsub",
+    "vk-ring-ww",
     "vk-ecl-stall",
     "victory apu",
 ];

@@ -1520,14 +1520,16 @@ pub(crate) fn ring_vram_at() -> Option<(u64, u64, u64)> {
 /// Records dirty-page `vkCmdCopyBuffer` syncs from the `MEM_WRITE_WATCH` host
 /// ring into the contiguous `DEVICE_LOCAL` VRAM ring shadow (`VICTORY_VK_RING_VRAM=1`).
 /// Called from `Textures::on_release` inside the submission's prelude command buffer.
+/// Returns the ns it waited for the write-watch prefetch (H24 Cut 1,
+/// `vram_home::ring_ww_async`).
 pub(crate) fn sync_ring_vram(
     d: &ash::Device,
     cb: ash::vk::CommandBuffer,
     p: &mut victory_vk::mem::release::Prepared,
-) {
+) -> u64 {
     use ring_dma_stats::*;
     let Some(&(host_buf, vram_buf, len)) = RING_VRAM_DMA.get() else {
-        return;
+        return 0;
     };
 
     let coalesce_on = {
@@ -1538,22 +1540,25 @@ pub(crate) fn sync_ring_vram(
     };
     if coalesce_on && p.skip_ring_sync {
         SKIPPED.fetch_add(1, Relaxed);
-        return;
+        return 0;
     }
     if let Some(qc) = Q_CALLS.get(p.queue_idx as usize) {
         qc.fetch_add(1, Relaxed);
     }
 
     let t0 = std::time::Instant::now();
+    // H24 Cut 1: the drain this release kicked on `vk-ring-ww`, if any
+    // (`vram_home::ring_ww_async`); `wait_ns` of `ww_ns` waited for it.
     #[cfg(windows)]
-    let spans = crate::vram_home::take_vk_ring_vram_dirty_spans();
+    let (spans, wait_ns) = crate::vram_home::take_vk_ring_vram_dirty_spans_prefetched();
     #[cfg(not(windows))]
-    let spans: Vec<(u64, u64)> = Vec::new();
+    let (spans, wait_ns): (Vec<(u64, u64)>, u64) = (Vec::new(), 0);
     let ww_ns = t0.elapsed().as_nanos() as u64;
     WW_NS.fetch_add(ww_ns, Relaxed);
+    WW_WAIT_NS.fetch_add(wait_ns, Relaxed);
     if spans.is_empty() {
         EMPTY.fetch_add(1, Relaxed);
-        return;
+        return wait_ns;
     }
     let mut total_bytes = 0u64;
     let mut regions = Vec::with_capacity(spans.len());
@@ -1575,7 +1580,7 @@ pub(crate) fn sync_ring_vram(
         });
     }
     if regions.is_empty() {
-        return;
+        return wait_ns;
     }
     // H18a (`VICTORY_VK_RING_TRANSFER`, on; `=0` off): the copies go to the
     // copy lane (`victory_vk::submit::ring_transfer_on`, its order notes):
@@ -1600,7 +1605,7 @@ pub(crate) fn sync_ring_vram(
         BYTES.fetch_add(total_bytes, Relaxed);
         CMD_NS.fetch_add(t_cmd.elapsed().as_nanos() as u64, Relaxed);
         ring_dma_line();
-        return;
+        return wait_ns;
     }
     use ash::vk;
     let before = [vk::MemoryBarrier2::default()
@@ -1628,6 +1633,7 @@ pub(crate) fn sync_ring_vram(
     BYTES.fetch_add(total_bytes, Relaxed);
     CMD_NS.fetch_add(cmd_ns, Relaxed);
     ring_dma_line();
+    wait_ns
 }
 
 /// [`sync_ring_vram`]'s counters since its last 10 s line.
@@ -1643,6 +1649,8 @@ mod ring_dma_stats {
     pub(super) static COPIES: AtomicU64 = AtomicU64::new(0);
     pub(super) static BYTES: AtomicU64 = AtomicU64::new(0);
     pub(super) static WW_NS: AtomicU64 = AtomicU64::new(0);
+    /// H24 Cut 1: of `WW_NS`, the wait for the `vk-ring-ww` prefetch.
+    pub(super) static WW_WAIT_NS: AtomicU64 = AtomicU64::new(0);
     pub(super) static CMD_NS: AtomicU64 = AtomicU64::new(0);
     pub(super) static MIN_OFF: AtomicU64 = AtomicU64::new(u64::MAX);
     pub(super) static MAX_END: AtomicU64 = AtomicU64::new(0);
@@ -1675,6 +1683,7 @@ fn ring_dma_line() {
         let copies = COPIES.swap(0, Relaxed);
         let bytes = BYTES.swap(0, Relaxed);
         let ww_ms = WW_NS.swap(0, Relaxed) / 1_000_000;
+        let ww_wait_ms = WW_WAIT_NS.swap(0, Relaxed) / 1_000_000;
         let cmd_ms = CMD_NS.swap(0, Relaxed) / 1_000_000;
         let min_o = MIN_OFF.swap(u64::MAX, Relaxed);
         let max_e = MAX_END.swap(0, Relaxed);
@@ -1692,6 +1701,7 @@ fn ring_dma_line() {
             mb = format_args!("{:.1}", bytes as f64 / (1024.0 * 1024.0)),
             avg_kb = if subs > 0 { (bytes / subs) >> 10 } else { 0 },
             ww_ms,
+            ring_ww_wait_ms = ww_wait_ms,
             cmd_ms,
             span_mb = format_args!(
                 "{}..{}",

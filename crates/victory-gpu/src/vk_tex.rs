@@ -6846,8 +6846,19 @@ impl Textures {
         victory_vk::submit::set_pump_mem(crate::toggled!("VICTORY_VK_PUMP_MEM", on));
         victory_mem::guard::set_keep_open(crate::toggled!("VICTORY_VK_KEEP_OPEN", on));
         victory_vk::tex::set_class_a_wc_scratch(class_a_wc_scratch_on());
-        crate::vk_arenas::sync_ring_vram(d, cb, p);
+        // H24: the submitter's 10 s `hook_split` (the ring sync with its
+        // wait for the write-watch prefetch; the texture walk, with work or
+        // with none).
+        let t_ring = std::time::Instant::now();
+        let ww_wait = crate::vk_arenas::sync_ring_vram(d, cb, p);
+        victory_vk::submit::note_ring_sync(ww_wait, t_ring.elapsed().as_nanos() as u64);
+        let t_tex = std::time::Instant::now();
+        let uploads_before = p.uploads.len();
         self.on_release_with(&rec, &p.dirty_textures, &mut p.uploads);
+        victory_vk::submit::note_tex_walk(
+            t_tex.elapsed().as_nanos() as u64,
+            p.dirty_textures.is_empty() && p.uploads.len() == uploads_before,
+        );
     }
 
     /// `on_release` as the submitter takes it.
@@ -9118,6 +9129,9 @@ pub fn attach(backend: &'static victory_vk::backend::Backend) {
     if !backend.set_release_hook(t.release_hook()) {
         tracing::warn!("vk_tex: the release hook was already set; textures will not re-upload");
     }
+    // H24 Cut 1: each release's memory half starts the ring's write-watch
+    // drain on `vk-ring-ww` (`vram_home::ring_ww_async`).
+    victory_vk::submit::set_ring_prefetch_hook(crate::vram_home::ring_prefetch_kick);
 }
 
 /// Registers [`attach`] with `on_vk_engine` once (the call-site functions

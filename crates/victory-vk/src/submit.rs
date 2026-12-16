@@ -59,7 +59,11 @@
 //!   held items (segments, fence signals, queue-level waits) in title order,
 //!   the known writes, the lists in flight. Every `vkQueueSubmit2`, and the
 //!   memory half's sparse flush inside `MemRelease::before`, happens under
-//!   it, so the queues are externally synchronised.
+//!   it, so the queues are externally synchronised. H24
+//!   (`VICTORY_VK_QSUB_ASYNC`, on): a release's own `vkQueueSubmit2` calls
+//!   (its batch, the ring DMA) are decided under it and made in that order
+//!   by the `vk-qsub` thread under the queues' locks; whatever uses a queue
+//!   directly drains that FIFO under `st` first (`crate::submit_qsub`).
 //! - An item goes out when it is at its queue's head and its wait is met in
 //!   memory (read through [`SubmitDeps::read`]), or when the last write to
 //!   that address already went out with a value that meets it (a timeline
@@ -535,6 +539,47 @@ static PRES_KHR_NS: AtomicU64 = AtomicU64::new(0);
 /// queue locks (`gfx_queue` / `transfer_queue`) and the driver call.
 static QSUB_LOCK_NS: AtomicU64 = AtomicU64::new(0);
 static QSUB_CALL_NS: AtomicU64 = AtomicU64::new(0);
+/// H24: the ring DMA's `vkQueueSubmit2` (lock wait and call; on
+/// `vk-qsub` with it on, else inside the release hook's time).
+static RING_QSUB_NS: AtomicU64 = AtomicU64::new(0);
+/// H24, the 10 s line's `hook_split` (ns on `vk-pipe-submit` inside
+/// `hook_ms`): `[the glue's ring sync waiting for the write-watch prefetch,
+/// the glue's whole ring sync, ring_dma (its push, or its submit inline),
+/// the texture walk with work, the texture walk with none]`; the glue sets
+/// its parts (`note_ring_sync`, `note_tex_walk`).
+static HOOK_SPLIT_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const HS_WW_WAIT: usize = 0;
+const HS_RING: usize = 1;
+const HS_DMA: usize = 2;
+const HS_TEX: usize = 3;
+const HS_TEX_EMPTY: usize = 4;
+
+/// H24: the glue's ring sync in the release hook took `total_ns`, of which
+/// `wait_ns` waited for the write-watch prefetch (the 10 s line's
+/// `hook_split`).
+pub fn note_ring_sync(wait_ns: u64, total_ns: u64) {
+    HOOK_SPLIT_NS[HS_WW_WAIT].fetch_add(wait_ns, Ordering::Relaxed);
+    HOOK_SPLIT_NS[HS_RING].fetch_add(total_ns, Ordering::Relaxed);
+}
+
+/// H24: the glue's texture walk in the release hook took `ns`; `empty`: it
+/// had nothing to upload (the 10 s line's `hook_split`).
+pub fn note_tex_walk(ns: u64, empty: bool) {
+    let i = if empty { HS_TEX_EMPTY } else { HS_TEX };
+    HOOK_SPLIT_NS[i].fetch_add(ns, Ordering::Relaxed);
+}
+
+/// H24 Cut 1: called at the start of each release that runs the memory
+/// half, before `MemRelease::before`, with whether this release syncs the
+/// ring (`!skip_ring`). The glue starts the ring's write-watch drain on a
+/// helper there (`VICTORY_VK_RING_WW_ASYNC`). Set once; cheap, never blocks,
+/// takes no lock ranked before the ring hub.
+static RING_PREFETCH_HOOK: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// Sets the [`RING_PREFETCH_HOOK`] (the first call wins).
+pub fn set_ring_prefetch_hook(f: fn(bool)) {
+    let _ = RING_PREFETCH_HOOK.set(f);
+}
 /// vk-submit-gpu-bubble (12-10), per queue (graphics, compute, transfer),
 /// the 10 s line: `[vkQueueSubmit2 calls, submit infos, command buffers,
 /// items]` of title batches (`Shared::release`), and `run_item`'s calls.
@@ -846,6 +891,12 @@ fn maybe_log_submit_sub() {
             let pk = PRES_KHR_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
             let ql = QSUB_LOCK_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
             let qc = QSUB_CALL_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let rq = RING_QSUB_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let hs: [f64; 5] =
+                std::array::from_fn(|i| HOOK_SPLIT_NS[i].swap(0, Ordering::Relaxed) as f64 / 1e6);
+            // What of `hook_ms` none of the parts above is (the prelude's
+            // other hook work, the zero fills, counters).
+            let h_other = (h - hs[HS_RING] - hs[HS_DMA] - hs[HS_TEX] - hs[HS_TEX_EMPTY]).max(0.0);
             let ph = PRESENT_HANDOFF_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
             let pc = PRES_GPU_DIAG[0].swap(0, Ordering::Relaxed);
             let pb = PRES_GPU_DIAG[1].swap(0, Ordering::Relaxed);
@@ -881,6 +932,25 @@ fn maybe_log_submit_sub() {
                     pm[2]
                 ),
                 hook_ms = %format_args!("{h:.0}"),
+                // H24: `hook_ms` by part (ms / 10 s on `vk-pipe-submit`):
+                // the ring sync's wait for the write-watch prefetch and the
+                // whole ring sync (Cut 1), the ring DMA's push or inline
+                // submit, the texture walk with and without work, the rest.
+                hook_split = %format_args!(
+                    "ring_ww_wait_ms={:.0} ring_sync_ms={:.0} ring_cmd_ms={:.0} tex_ms={:.0} tex_empty_ms={:.0} other_ms={:.0}",
+                    hs[HS_WW_WAIT],
+                    hs[HS_RING],
+                    hs[HS_DMA],
+                    hs[HS_TEX],
+                    hs[HS_TEX_EMPTY],
+                    h_other
+                ),
+                // H24: the `vk-qsub` thread (`submit_qsub`): its jobs, the
+                // submits and flips it made, drains under `st`, its driver
+                // time (all calls) and lock waits, the deepest FIFO; and the
+                // ring DMA's own `vkQueueSubmit2` (wherever it ran).
+                qsub_async = %crate::submit_qsub::take_report(qsub_async()),
+                ring_qsub_ms = %format_args!("{rq:.0}"),
                 qsub_ms = %format_args!("{q:.0}"),
                 qsub_lock_ms = %format_args!("{ql:.0}"),
                 qsub_call_ms = %format_args!("{qc:.0}"),
@@ -1143,6 +1213,12 @@ struct State {
     /// must wait on these, or it waits on the very batch that waits on its
     /// bind (rung 0.5, 12-02: graphics 23 waited on transfer 9, which waited
     /// on graphics 23).
+    ///
+    /// H24: with the `vk-qsub` thread (`submit_qsub`) on, "given" is "in
+    /// its FIFO": made in FIFO order after everything it waits on, without
+    /// the title or the submitter. Whoever uses a queue directly drains the
+    /// FIFO first (`Shared::qsub_drain`), so for it `sent` is in Vulkan's
+    /// hands.
     sent: [u64; 3],
     /// Flips pushed and not yet given to Vulkan, by id (`Work::Present`).
     presents: HashMap<u64, crate::device::present::PresentOp>,
@@ -1486,6 +1562,62 @@ fn sem(s: vk::Semaphore, v: u64) -> vk::SemaphoreSubmitInfo<'static> {
         .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
 }
 
+/// H24 (`submit_qsub`): one submit info of a queued `vkQueueSubmit2`, owning
+/// its arrays (the `vk::SubmitInfo2` is built on the `vk-qsub` thread).
+struct QsubInfo {
+    waits: Vec<vk::SemaphoreSubmitInfo<'static>>,
+    cbs: Vec<vk::CommandBufferSubmitInfo<'static>>,
+    signals: Vec<vk::SemaphoreSubmitInfo<'static>>,
+}
+
+/// H24: what the `vk-qsub` thread does, in push order.
+enum QsubJob {
+    /// One `vkQueueSubmit2` on `lane` under its locks. `title`: a title
+    /// batch (counted in `qsub_lock_ms` / `qsub_call_ms`), else the ring's
+    /// DMA. `what`: the call's name for an error.
+    Submit {
+        lane: Lane,
+        infos: Vec<QsubInfo>,
+        what: &'static str,
+        title: bool,
+    },
+    /// A flip whose blit is in the submission just before: handed to the
+    /// `vk-present` thread.
+    Flip(usize, crate::device::present::PresentOp),
+}
+
+// SAFETY: plain Vulkan handles and values; every `p_next` in the infos is
+// null (built by `sem` and `CommandBufferSubmitInfo::default`), and the
+// handles stay alive until the submission's values pass (module notes of
+// `submit_qsub`). `PresentOp` already crosses to the `vk-present` thread.
+unsafe impl Send for QsubJob {}
+
+impl QsubInfo {
+    /// The info over this one's arrays.
+    fn info(&self) -> vk::SubmitInfo2<'_> {
+        vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&self.waits)
+            .command_buffer_infos(&self.cbs)
+            .signal_semaphore_infos(&self.signals)
+    }
+}
+
+/// H24, tests: `1` forces the `vk-qsub` thread off for submitters made
+/// after, `2` on; `0` follows `VICTORY_VK_QSUB_ASYNC`.
+#[cfg(test)]
+static FORCE_QSUB: AtomicU8 = AtomicU8::new(0);
+
+/// Whether a submitter made now hands its submissions to `vk-qsub`.
+fn qsub_async() -> bool {
+    #[cfg(test)]
+    match FORCE_QSUB.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    crate::submit_qsub::qsub_async_env()
+}
+
 struct Shared {
     dev: DevRef,
     queues: crate::device::queues::Queues,
@@ -1576,9 +1708,125 @@ struct Shared {
     /// never `st`; `with_idle`/`with_queue` drain it under `st` before
     /// taking `gfx_queue`.
     present_q: Option<Arc<PresentQueue<(usize, crate::device::present::PresentOp)>>>,
+    /// H24 (`submit_qsub`, `VICTORY_VK_QSUB_ASYNC`): the release's
+    /// submissions go to the `vk-qsub` thread through this FIFO (pushed
+    /// under `st` only). `None`: submitted inline, as before.
+    qsub: Option<Arc<crate::submit_qsub::QsubQueue<QsubJob>>>,
+    /// H24: the FIFO's sequence number of the last flip pushed (stored under
+    /// `st`); `wait_presents_issued` waits for the FIFO up to it.
+    flip_seq: AtomicU64,
 }
 
 impl Shared {
+    /// H24: one `vkQueueSubmit2` of `infos` on `lane` under its locks, the
+    /// lock wait and the call timed (`title`: a title batch's, the 10 s
+    /// line's `qsub_lock_ms` / `qsub_call_ms`). On the `vk-qsub` thread, or
+    /// inline under `st` with the thread off.
+    fn submit_infos(
+        &self,
+        lane: &Lane,
+        infos: &[QsubInfo],
+        what: &'static str,
+        title: bool,
+    ) -> Result<()> {
+        let vk_infos: Vec<vk::SubmitInfo2<'_>> = infos.iter().map(QsubInfo::info).collect();
+        let t_one = std::time::Instant::now();
+        let _lk = self.lock_lane(lane);
+        // M3: lock wait (a present in the driver holds `gfx_queue`) against
+        // the driver call.
+        let t_call = std::time::Instant::now();
+        let lock_ns = t_call.duration_since(t_one).as_nanos() as u64;
+        // SAFETY: the lane's queue is used under its lock (and, inline, the
+        // submitter's); every command buffer is ended and alive until its
+        // value passes (retire), and not pending unless begun
+        // `SIMULTANEOUS_USE` (`release` waited); every timeline wait is on a
+        // value submitted before this call (in FIFO order, `submit_qsub`).
+        let r = unsafe {
+            self.dev
+                .device
+                .queue_submit2(lane.queue, &vk_infos, vk::Fence::null())
+        };
+        let call_ns = t_call.elapsed().as_nanos() as u64;
+        if title {
+            QSUB_LOCK_NS.fetch_add(lock_ns, Ordering::Relaxed);
+            crate::pace::add(crate::pace::P::QsubLockNs, lock_ns);
+            QSUB_CALL_NS.fetch_add(call_ns, Ordering::Relaxed);
+            crate::pace::add(crate::pace::P::QsubCallNs, call_ns);
+        } else {
+            RING_QSUB_NS.fetch_add(call_ns + lock_ns, Ordering::Relaxed);
+        }
+        if self.qsub.is_some() {
+            use crate::submit_qsub::{D_CALL_NS, D_LOCK_NS, D_SUBMITS, QSUB_DIAG};
+            QSUB_DIAG[D_SUBMITS].fetch_add(1, Ordering::Relaxed);
+            QSUB_DIAG[D_CALL_NS].fetch_add(call_ns, Ordering::Relaxed);
+            QSUB_DIAG[D_LOCK_NS].fetch_add(lock_ns, Ordering::Relaxed);
+        }
+        r.map_err(|r| Error::vk(what, r))
+    }
+
+    /// H24: a submission, to the `vk-qsub` FIFO when it is on (under `st`:
+    /// the caller holds it), else made now.
+    fn submit_or_queue(
+        &self,
+        lane: Lane,
+        infos: Vec<QsubInfo>,
+        what: &'static str,
+        title: bool,
+    ) -> Result<()> {
+        match &self.qsub {
+            Some(q) => {
+                q.push(QsubJob::Submit {
+                    lane,
+                    infos,
+                    what,
+                    title,
+                });
+                Ok(())
+            }
+            None => self.submit_infos(&lane, &infos, what, title),
+        }
+    }
+
+    /// H24: the `vk-qsub` thread's step for one job.
+    fn qsub_job(&self, job: QsubJob) -> std::result::Result<(), String> {
+        match job {
+            QsubJob::Submit {
+                lane,
+                infos,
+                what,
+                title,
+            } => self
+                .submit_infos(&lane, &infos, what, title)
+                .map_err(|e| e.to_string()),
+            QsubJob::Flip(qi, op) => {
+                crate::submit_qsub::QSUB_DIAG[crate::submit_qsub::D_FLIPS]
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(pq) = &self.present_q {
+                    pq.push((qi, op));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// H24: every queued submission made (and queued flip handed on). Call
+    /// under `st` (nothing new is pushed) before using a queue directly or
+    /// relying on `sent` being in Vulkan's hands; the `vk-qsub` thread never
+    /// takes `st`, so this ends. A no-op with the thread off.
+    fn qsub_drain(&self) {
+        if let Some(q) = &self.qsub {
+            q.drain();
+        }
+    }
+
+    /// H24: a failure the `vk-qsub` thread parked, into `st.failed`.
+    fn fold_qsub_failed(&self, st: &mut State) {
+        if let Some(q) = &self.qsub
+            && let Some(e) = q.take_failed()
+        {
+            st.failed.get_or_insert(e);
+        }
+    }
     /// The queue title work and items of timeline `qi` run on (never the
     /// copy lane of another family: see [`Shared::lane`]).
     fn queue(&self, qi: usize) -> vk::Queue {
@@ -1983,21 +2231,18 @@ impl Shared {
             .then(|| sem(self.tl[TRANSFER].semaphore, t.prev))
             .into_iter()
             .collect();
-        let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-        let sig = [sem(self.tl[TRANSFER].semaphore, t.value)];
-        let info = [vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&waits)
-            .command_buffer_infos(&cbi)
-            .signal_semaphore_infos(&sig)];
-        {
-            let _lk = self.lock_lane(&lane);
-            // SAFETY: the copy lane, under its lock and the submitter's; the
-            // command buffer is ended and alive until `t.value` passes (the
-            // caller retires its pool there); the wait is on a value Vulkan
-            // has (L2).
-            unsafe { d.queue_submit2(lane.queue, &info, vk::Fence::null()) }
-                .map_err(|r| Error::vk("vkQueueSubmit2 (ring dma)", r))?;
-        }
+        let info = QsubInfo {
+            waits,
+            cbs: vec![vk::CommandBufferSubmitInfo::default().command_buffer(cb)],
+            signals: vec![sem(self.tl[TRANSFER].semaphore, t.value)],
+        };
+        // The copy lane, under its lock (and the submitter's, or in FIFO
+        // order on `vk-qsub`, H24); the command buffer is ended and alive
+        // until `t.value` passes (the caller retires its pool there); the
+        // wait is on a value given before it (L2).
+        let t_sub = std::time::Instant::now();
+        self.submit_or_queue(lane, vec![info], "vkQueueSubmit2 (ring dma)", false)?;
+        HOOK_SPLIT_NS[HS_DMA].fetch_add(t_sub.elapsed().as_nanos() as u64, Ordering::Relaxed);
         sent[TRANSFER] = t.value;
         Ok((sc, t.value))
     }
@@ -2092,18 +2337,40 @@ impl Shared {
         {
             st.failed.get_or_insert(e);
         }
+        self.fold_qsub_failed(st);
         let r = self.pump_batches(st);
         self.publish_held(st);
-        match (&self.present_q, r) {
+        match (&self.present_q, &self.qsub, r) {
+            // H24: behind their blits' submissions in the `vk-qsub` FIFO,
+            // which hands them to the `vk-present` thread in this order.
+            (Some(_), Some(q), Ok(flips)) => {
+                for (qi, op) in flips {
+                    let n = q.push(QsubJob::Flip(qi, op));
+                    self.flip_seq.store(n, Ordering::Release);
+                }
+                Ok(Vec::new())
+            }
             // T1.4: queued here, under `st`, so presents keep release order
             // whichever thread pumped; the callers' `flip_presents` gets none.
-            (Some(pq), Ok(flips)) => {
+            (Some(pq), None, Ok(flips)) => {
                 for f in flips {
                     pq.push(f);
                 }
                 Ok(Vec::new())
             }
-            (_, r) => r,
+            // No present thread: the caller presents after dropping `st`, so
+            // the blits must be in Vulkan's hands first.
+            (None, Some(_), Ok(flips)) => {
+                if !flips.is_empty() {
+                    self.qsub_drain();
+                    self.fold_qsub_failed(st);
+                    if let Some(e) = &st.failed {
+                        return Err(Error::Other(format!("an earlier submission failed: {e}")));
+                    }
+                }
+                Ok(flips)
+            }
+            (_, _, r) => r,
         }
     }
 
@@ -2111,6 +2378,10 @@ impl Shared {
     /// thread off). Call under `st` (no new pushes) and before taking
     /// `gfx_queue` (the thread needs it).
     fn drain_presents(&self) {
+        // H24: first the flips still in the `vk-qsub` FIFO (and the
+        // submissions ahead of them), so every flip pushed is in the present
+        // thread's queue.
+        self.qsub_drain();
         if let Some(pq) = &self.present_q {
             pq.drain();
         }
@@ -2331,10 +2602,22 @@ impl Shared {
                 self.tl[2].semaphore,
             ];
             let transfer = self.queues.transfer;
+            // H24 Cut 1: the ring's write-watch drain starts now, on the
+            // glue's helper, beside the memory half below (only when this
+            // release syncs the ring; told either way).
+            if let Some(kick) = RING_PREFETCH_HOOK.get() {
+                kick(!skip_ring);
+            }
             // The binds are flushed inside `before`, always signalling
             // (agreed 12-02), so the value is handed as soon as it is given.
             let given = *sent;
             let mut reserve = || {
+                // H24: the bind goes to the transfer queue directly, waiting
+                // on `given` and the transfer timeline's previous value:
+                // every queued submission first, so those are in Vulkan's
+                // hands (no wait before its signal). Called at most once a
+                // release, only when binds are pending.
+                self.qsub_drain();
                 // What Vulkan has (never this batch: it waits on the bind).
                 let readers = given;
                 let t = core.transfer_value();
@@ -2753,55 +3036,37 @@ impl Shared {
                         .collect()
                 })
                 .collect();
-            let mut infos: Vec<vk::SubmitInfo2> = Vec::with_capacity(gs.len() + 1);
+            let n_cbs = gcbs.iter().map(|c| c.len() as u64).sum::<u64>();
+            let mut infos: Vec<QsubInfo> = Vec::with_capacity(gs.len() + 1);
             // H17a: the prelude's own info first (the first part holds the
             // first item: its group is `groups[0]`).
             let pre_here = c == 0 && pre_v.is_some();
             if pre_here {
-                infos.push(
-                    vk::SubmitInfo2::default()
-                        .wait_semaphore_infos(&pre_waits)
-                        .command_buffer_infos(&pre_cbi)
-                        .signal_semaphore_infos(&pre_sig),
-                );
+                infos.push(QsubInfo {
+                    waits: pre_waits.clone(),
+                    cbs: pre_cbi.to_vec(),
+                    signals: pre_sig.to_vec(),
+                });
             }
-            infos.extend(gs.iter().zip(&gcbs).map(|(&(a, z), c)| {
-                vk::SubmitInfo2::default()
-                    .wait_semaphore_infos(&waits[a])
-                    .command_buffer_infos(c)
-                    .signal_semaphore_infos(&signals[z])
+            infos.extend(gs.iter().zip(gcbs).map(|(&(a, z), c)| QsubInfo {
+                waits: waits[a].clone(),
+                cbs: c,
+                signals: signals[z].clone(),
             }));
-            // SAFETY: the queue is used under the submitter's lock only (with
-            // the sparse binds inside `before`, and `with_queue`); every command
+            let n_infos = infos.len();
+            // The queue is used under its lock (and the submitter's, or in
+            // FIFO order on `vk-qsub`, H24: `submit_qsub`); every command
             // buffer is ended and alive until its value passes (retire), and
             // not pending unless begun `SIMULTANEOUS_USE` (waited above); a
             // semaphore wait in a vkQueueSubmit2 batch also orders every later
             // command in submission order, so later items stay behind it.
-            let t_one = std::time::Instant::now();
             crate::pipe::phase(crate::pipe::Phase::QueueSubmit);
-            {
-                // Title work: never the copy family's lane (Wave 10D).
-                let lane = self.lane(qi, false);
-                let _lk = self.lock_lane(&lane);
-                // M3: lock wait (a present in the driver holds `gfx_queue`)
-                // against the driver call.
-                let t_call = std::time::Instant::now();
-                let lock_ns = t_call.duration_since(t_one).as_nanos() as u64;
-                QSUB_LOCK_NS.fetch_add(lock_ns, Ordering::Relaxed);
-                crate::pace::add(crate::pace::P::QsubLockNs, lock_ns);
-                // SAFETY: as above (the queue's lock is held).
-                let r = unsafe { d.queue_submit2(lane.queue, &infos, vk::Fence::null()) };
-                QSUB_CALL_NS.fetch_add(t_call.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                crate::pace::add_since(crate::pace::P::QsubCallNs, t_call);
-                r.map_err(|r| Error::vk("vkQueueSubmit2", r))?;
-            }
+            // Title work: never the copy family's lane (Wave 10D).
+            self.submit_or_queue(self.lane(qi, false), infos, "vkQueueSubmit2", true)?;
             let items = gs[gs.len() - 1].1 + 1 - gs[0].0;
             QSUB_COUNT[qi][0].fetch_add(1, Ordering::Relaxed);
-            QSUB_COUNT[qi][1].fetch_add(infos.len() as u64, Ordering::Relaxed);
-            QSUB_COUNT[qi][2].fetch_add(
-                gcbs.iter().map(|c| c.len() as u64).sum::<u64>() + u64::from(pre_here),
-                Ordering::Relaxed,
-            );
+            QSUB_COUNT[qi][1].fetch_add(n_infos as u64, Ordering::Relaxed);
+            QSUB_COUNT[qi][2].fetch_add(n_cbs + u64::from(pre_here), Ordering::Relaxed);
             if pre_here && let Some(v) = pre_v {
                 st.pre_given(qi, v);
                 PRELUDE_SIG_DIAG[0].fetch_add(1, Ordering::Relaxed);
@@ -3166,6 +3431,8 @@ pub struct Submitter {
     watcher: Option<std::thread::JoinHandle<()>>,
     /// T1.4's `vk-present` thread (`None` with it off).
     presenter: Option<std::thread::JoinHandle<()>>,
+    /// H24's `vk-qsub` thread (`None` with it off).
+    qsubber: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Submitter {
@@ -3233,6 +3500,8 @@ impl Submitter {
             gfx_queue: crate::lockrank::Ranked::new(crate::lockrank::Rank::GfxQueue, ()),
             present_q: crate::submit_present::present_thread_on()
                 .then(|| Arc::new(PresentQueue::new())),
+            qsub: qsub_async().then(|| Arc::new(crate::submit_qsub::QsubQueue::new())),
+            flip_seq: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&sh);
         crate::sync::set_fault_dump(Box::new(move || fault_dump(&weak)));
@@ -3249,7 +3518,21 @@ impl Submitter {
             sh,
             watcher: Some(watcher),
             presenter: None,
+            qsubber: None,
         };
+        if let Some(q) = s.sh.qsub.clone() {
+            let w = s.sh.clone();
+            tracing::info!("vk: vk-qsub thread started (VICTORY_VK_QSUB_ASYNC)");
+            let t = std::thread::Builder::new()
+                .name("vk-qsub".into())
+                .spawn(move || {
+                    // As the submitting thread it stands in for.
+                    crate::set_current_thread_priority(1);
+                    crate::submit_qsub::run(&q, |job| w.qsub_job(job))
+                })
+                .map_err(|e| Error::Other(format!("vk-qsub thread: {e}")))?;
+            s.qsubber = Some(t);
+        }
         if let Some(pq) = s.sh.present_q.clone() {
             let w = s.sh.clone();
             let dedicated = w.dev.queues.present;
@@ -3622,9 +3905,24 @@ impl Submitter {
         let Some(pq) = &self.sh.present_q else {
             return true;
         };
-        let ns = pq.wait_ahead(0, limit);
+        // H24: a flip still in the `vk-qsub` FIFO is not in the present
+        // thread's queue yet: wait for the FIFO up to the last flip pushed.
+        let mut ns = 0;
+        if let Some(q) = &self.sh.qsub {
+            let seq = self.sh.flip_seq.load(Ordering::Acquire);
+            if seq != 0 {
+                ns = q.wait_seq(seq, limit);
+            }
+        }
+        let left = limit.saturating_sub(std::time::Duration::from_nanos(ns));
+        ns += pq.wait_ahead(0, left);
         PRESENT_HANDOFF_NS.fetch_add(ns, Ordering::Relaxed);
-        pq.unissued() == 0
+        let fifo_done = self
+            .sh
+            .qsub
+            .as_ref()
+            .is_none_or(|q| q.finished(self.sh.flip_seq.load(Ordering::Acquire)));
+        fifo_done && pq.unissued() == 0
     }
 
     /// Whether a present since the last call found the swapchain suboptimal
@@ -3769,9 +4067,15 @@ impl Submitter {
     /// taken, who holds it.
     pub fn hang_summary(&self) -> String {
         let done = self.sh.retire.done();
+        // H24: jobs still in the `vk-qsub` FIFO (its own lock, never `st`).
+        let qsub = self
+            .sh
+            .qsub
+            .as_ref()
+            .map_or_else(|| "off".to_string(), |q| format!("backlog {}", q.backlog()));
         match self.sh.st.try_lock() {
             Ok(st) => format!(
-                "handed {:?} completed {:?} held [{} {} {}] waiters {} failed {:?}",
+                "handed {:?} completed {:?} held [{} {} {}] waiters {} failed {:?} qsub {qsub}",
                 st.core.handed(),
                 done.0,
                 st.core.held(0),
@@ -3834,6 +4138,15 @@ impl Submitter {
             self.sh.stop.store(true, Ordering::Release);
             self.sh.cv.notify_all();
             let _ = w.join();
+        }
+        // H24: after the watcher (which may still pump): what is queued is
+        // submitted (its flips handed to the present thread), then the
+        // thread exits; before the present thread stops.
+        if let Some(q) = &self.sh.qsub {
+            q.stop();
+        }
+        if let Some(t) = self.qsubber.take() {
+            let _ = t.join();
         }
         // T1.4: after the watcher (which may still queue a flip): what is
         // queued is presented, then the thread exits.
@@ -4006,6 +4319,10 @@ impl SubmitHandle {
         let sh = &*self.sh;
         let d = &sh.dev.device;
         let mut st = lock(&sh.st);
+        // H24: it is submitted here, directly, waiting on handed values:
+        // every queued submission first (under `st`, nothing new comes).
+        sh.qsub_drain();
+        sh.fold_qsub_failed(&mut st);
         sh.check(&st)?;
         // The queue it will run on, before recording: a copy-lane item of
         // another family records into a pool of that family.
@@ -4129,6 +4446,9 @@ impl SubmitHandle {
     /// anything else that must use a queue the submitter owns).
     pub fn with_queue<R>(&self, queue: QueueKind, f: impl FnOnce(vk::Queue) -> R) -> R {
         let _st = lock(&self.sh.st);
+        // H24: every queued submission made first (`f` may wait on or follow
+        // anything handed), before any queue lock.
+        self.sh.qsub_drain();
         // Transfer: the copy lane itself (`Queues::transfer`).
         let lane = self.sh.lane(queue as usize, true);
         if lane.gfx {
@@ -5779,6 +6099,236 @@ mod tests {
         }
         FORCE_PRELUDE_SIGNAL.store(0, Ordering::Relaxed);
         r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// H24: sets `FORCE_QSUB` for the submitters made meanwhile, back to the
+    /// environment's on drop (a failed test leaves no setting behind).
+    struct QsubForced;
+
+    impl QsubForced {
+        fn set(on: bool) -> QsubForced {
+            FORCE_QSUB.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            QsubForced
+        }
+    }
+
+    impl Drop for QsubForced {
+        fn drop(&mut self) {
+            FORCE_QSUB.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// H24 on the card: the submitter's ordering tests with the `vk-qsub`
+    /// thread forced off (every submission inline under `st`, as before) and
+    /// forced on (the release's submissions in the FIFO): cross-queue
+    /// timeline waits made from in-flight writes, held work and fence
+    /// signals in title order, a copy item after graphics work (a direct
+    /// submit after a drain), a pending list executed again (the host waits
+    /// for a value in the FIFO), the prelude's own signal waited on by
+    /// compute, the ring DMA on the copy lane before both queues' readers,
+    /// lists and signals in one pump, a value wait on a fence address, and
+    /// upload tickets held to their epochs. (The pace test is left out: it
+    /// times a 50 ms wait against the card's fills, which sync validation
+    /// can stretch past it with either setting.) With `VICTORY_VK_VVL=1` (and
+    /// `VICTORY_VK_VVL_SYNC=1`) each ends with no validation message.
+    #[test]
+    fn vk_gpu_h24_qsub_off_and_on_keep_every_ordering_test() {
+        if crate::testkit::Kit::for_test().is_none() {
+            return;
+        }
+        for on in [false, true] {
+            let _f = QsubForced::set(on);
+            eprintln!("h24: qsub_async {on}");
+            vk_gpu_submit_epoch_holds_the_reserved_value_and_the_others_handed();
+            vk_gpu_held_work_keeps_title_order_and_fences_signal_after_it();
+            vk_gpu_wait_on_a_submitted_write_becomes_a_timeline_wait();
+            vk_gpu_a_wait_on_later_compute_work_never_sits_ahead_on_a_shared_queue();
+            vk_gpu_a_copy_item_runs_on_the_copy_lane_after_graphics_work();
+            vk_gpu_a_list_executed_again_while_pending_waits_and_merges_infos();
+            vk_gpu_h17a_prelude_signals_on_its_own_and_compute_waits_on_it();
+            vk_gpu_h18a_ring_dma_on_the_copy_lane_is_seen_by_graphics_and_compute();
+            vk_gpu_h18b_lists_and_signals_in_one_pump_keep_values_and_order();
+            vk_gpu_a_value_wait_on_a_fence_address_holds_until_the_signal();
+            vk_gpu_upload_tickets_are_held_until_their_lists_epoch_then_recycled();
+        }
+    }
+
+    /// H24 on the card, `vk-qsub` on: a backlog in the FIFO. 24 rounds of
+    /// graphics and compute lists played ping-pong through title value
+    /// waits on each other's in-flight writes (each round's lists wait on
+    /// the other queue's last one, which the core turns into timeline waits
+    /// on values only in the FIFO yet), every list slowed by fills so the
+    /// FIFO fills up. Then, with the FIFO still busy: a copy item (a direct
+    /// submit: `run_item` drains first) after the last compute write, and
+    /// a host wait (`wait_epoch`) on the last value, both see every write;
+    /// then 8 more lists and at once the submitter's teardown, which submits
+    /// what is queued before it waits for the queues: every write lands, no
+    /// hang. No validation message. (And the same with the thread off.)
+    #[test]
+    fn vk_gpu_h24_qsub_ping_pong_backlog_then_copy_item_and_teardown() {
+        h24_ping_pong(true);
+    }
+
+    #[test]
+    fn vk_gpu_h24_qsub_off_ping_pong_then_copy_item_and_teardown() {
+        h24_ping_pong(false);
+    }
+
+    fn h24_ping_pong(on: bool) {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let _f = QsubForced::set(on);
+        let r = rig(k);
+        assert_eq!(r.s.sh.qsub.is_some(), on, "the vk-qsub thread is {on}");
+        let big = || {
+            dev.buffer(
+                64 << 20,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .unwrap()
+        };
+        // One fill buffer per queue (no write-after-write across queues).
+        let (big_g, big_c) = (big(), big());
+        let fill = |buf: vk::Buffer| {
+            move |cb: vk::CommandBuffer| {
+                for i in 0..2 {
+                    if i > 0 {
+                        barrier(
+                            d,
+                            cb,
+                            (S::CLEAR, A::TRANSFER_WRITE),
+                            (S::CLEAR, A::TRANSFER_WRITE),
+                        );
+                    }
+                    // SAFETY: recording; the buffer is ours.
+                    unsafe { d.cmd_fill_buffer(cb, buf, 0, vk::WHOLE_SIZE, 0x3C3C_3C3C) };
+                }
+            }
+        };
+        let (fg, fc) = (fill(big_g.buffer), fill(big_c.buffer));
+        const ROUNDS: u32 = 24;
+        let g_slot = |i: u32| 16 + i as usize;
+        let c_slot = |i: u32| 64 + i as usize;
+        let mut last = GpuEpoch::default();
+        for i in 0..ROUNDS {
+            // Graphics: after compute's previous write, write g[i] = i + 1.
+            let wait_c = (i > 0).then(|| ValueWait {
+                address: r.at(c_slot(i - 1)).0,
+                comparison: 3,
+                reference: u64::from(i),
+                wide: false,
+            });
+            let (ga, gg) = r.at(g_slot(i));
+            let wg = ValueWrite {
+                address: ga,
+                gpu: gg,
+                value: u64::from(i + 1),
+                wide: false,
+            };
+            let lg = r.list(dev, vec![(wait_c, vec![wg], &fg)]);
+            last = r.s.submit(dev, QueueKind::Graphics, vec![lg], 0).unwrap();
+            // Compute: after that write, write c[i] = i + 1.
+            let wait_g = ValueWait {
+                address: ga,
+                comparison: 3,
+                reference: u64::from(i + 1),
+                wide: false,
+            };
+            let (ca, cg) = r.at(c_slot(i));
+            let wc = ValueWrite {
+                address: ca,
+                gpu: cg,
+                value: u64::from(i + 1),
+                wide: false,
+            };
+            let lc = r.list_on(dev, QueueKind::Compute, vec![(Some(wait_g), vec![wc], &fc)]);
+            let ec = r.s.submit(dev, QueueKind::Compute, vec![lc], 0).unwrap();
+            last = GpuEpoch(std::array::from_fn(|q| last.0[q].max(ec.0[q])));
+        }
+        // A copy item ordered after everything handed: c[last] -> word 200.
+        let copy = |cb: vk::CommandBuffer| {
+            let region = [vk::BufferCopy2::default()
+                .src_offset(c_slot(ROUNDS - 1) as u64 * 4)
+                .dst_offset(200 * 4)
+                .size(4)];
+            // SAFETY: recording; `vals` is ours.
+            unsafe {
+                d.cmd_copy_buffer2(
+                    cb,
+                    &vk::CopyBufferInfo2::default()
+                        .src_buffer(r.vals.buffer)
+                        .dst_buffer(r.vals.buffer)
+                        .regions(&region),
+                )
+            };
+            dev.host_read_barrier(cb);
+        };
+        let (rq, rv, re) =
+            r.h.run_item_ex(QueueKind::Graphics, last, &mut |_, cb| copy(cb))
+                .unwrap();
+        assert!(
+            r.h.wait_queue(rq, rv, 10 * SECOND).unwrap(),
+            "the copy item ran"
+        );
+        assert!(r.h.wait_epoch(re, 10 * SECOND).unwrap());
+        assert!(r.h.wait_epoch(last, 10 * SECOND).unwrap(), "every list ran");
+        for i in 0..ROUNDS {
+            assert_eq!(r.get(g_slot(i)), i + 1, "graphics write {i}");
+            assert_eq!(r.get(c_slot(i)), i + 1, "compute write {i}");
+        }
+        assert_eq!(r.get(200), ROUNDS, "the copy item ran after the last write");
+        // Teardown with the FIFO busy: 8 more writes, then at once destroy.
+        for i in 0..8u32 {
+            let (a, g) = r.at(300 + i as usize);
+            let w = ValueWrite {
+                address: a,
+                gpu: g,
+                value: 0x500 + u64::from(i),
+                wide: false,
+            };
+            let q = if i % 2 == 0 {
+                QueueKind::Graphics
+            } else {
+                QueueKind::Compute
+            };
+            let f: &dyn Fn(vk::CommandBuffer) = if i % 2 == 0 { &fg } else { &fc };
+            let l = r.list_on(dev, q, vec![(None, vec![w], f)]);
+            r.s.submit(dev, q, vec![l], 0).unwrap();
+        }
+        let Rig {
+            s,
+            h,
+            arenas,
+            writer,
+            slab,
+            vals,
+            prelude: _,
+        } = r;
+        s.destroy(dev);
+        drop(h);
+        // SAFETY: `vals`' mapping; the queues are idle (destroy waited).
+        let word =
+            |i: usize| unsafe { std::ptr::read_volatile((vals.mapped as *const u32).add(i)) };
+        for i in 0..8u32 {
+            assert_eq!(
+                word(300 + i as usize),
+                0x500 + i,
+                "write {i} queued at teardown"
+            );
+        }
+        dev.free(&vals);
+        dev.free(&big_g);
+        dev.free(&big_c);
+        Arc::into_inner(arenas).unwrap().destroy(dev);
+        Arc::into_inner(writer).unwrap().destroy(dev);
+        Arc::into_inner(slab).unwrap().destroy(dev);
         k.vvl_check().unwrap();
     }
 
