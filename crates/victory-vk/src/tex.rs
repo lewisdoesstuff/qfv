@@ -36,7 +36,24 @@
 
 mod commit;
 pub mod partial;
+pub mod pool;
 pub mod stripe_hash;
+
+/// A fork-join of this module's (a big subresource's stripe hash, an
+/// uncached read) on `vk-par`, or inline, in turn on this thread, when this
+/// thread already runs a share of a pool ([`pool::in_pool`], or `vk-par`'s
+/// own: `run_parallel` runs nested calls inline itself). `f(tid, nt)` as
+/// [`crate::mem::release::run_parallel`] cuts it.
+fn par_or_inline<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
+    if pool::in_pool() {
+        let nt = threads.max(1);
+        for tid in 0..nt {
+            f(tid, nt);
+        }
+        return;
+    }
+    crate::mem::release::run_parallel(threads, f);
+}
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -1228,12 +1245,24 @@ impl PrepLap {
 
     fn lap(&mut self, step: usize) {
         let now = std::time::Instant::now();
-        PREP_SPLIT[self.class][step].fetch_add(
-            now.duration_since(self.at).as_nanos() as u64,
-            Ordering::Relaxed,
-        );
+        let ns = now.duration_since(self.at).as_nanos() as u64;
+        PREP_SPLIT[self.class][step].fetch_add(ns, Ordering::Relaxed);
+        PREP_TOTAL[step].fetch_add(ns, Ordering::Relaxed);
         self.at = now;
     }
+}
+
+/// H31: [`PREP_SPLIT`]'s steps over every class, since the start (never
+/// reset: [`prep_totals`]'s readers keep their own last values, so the
+/// 10 s `prep_split` report and the per-release split don't take each
+/// other's counts).
+static PREP_TOTAL: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// H31: ns of every prepare's steps since the start, all classes, CPU summed
+/// over the threads that ran them: `[_, resolve, hash, ring, detile, commit
+/// query]` (index 0 unused).
+pub fn prep_totals() -> [u64; 6] {
+    std::array::from_fn(|i| PREP_TOTAL[i].load(Ordering::Relaxed))
 }
 
 /// `A[n=.. r=.. h=.. g=.. q=.. d=.. qk=w/t/o] B[...] C[...]` since the last
@@ -1315,7 +1344,7 @@ unsafe fn read_uncached(dst: *mut u8, src: *const u8, len: usize, par: bool) {
         let to = ((first + c + 1) * CHUNK).min(s + len);
         (from - s, to - from)
     };
-    if par && len >= PAR_MIN && !crate::mem::release::in_pool() {
+    if par && len >= PAR_MIN && !crate::mem::release::in_pool() && !pool::in_pool() {
         // At most the texture pool's width (6 on a 12-thread CPU).
         let width = victory_mem::cpu::threads(victory_mem::cpu::Pool::TexPar);
         crate::mem::release::run_parallel(n.min(width), |tid, nt| {
@@ -1977,7 +2006,7 @@ unsafe fn hash_stripes(n: usize, at: impl Fn(usize) -> (usize, usize) + Sync, ou
     let width = victory_mem::cpu::threads(victory_mem::cpu::Pool::TexPar);
     if n >= 16.max(2 * width) {
         let h_ptr = out.as_mut_ptr() as usize;
-        crate::mem::release::run_parallel(victory_mem::cpu::par_threads(n, 4, width), |tid, nt| {
+        par_or_inline(victory_mem::cpu::par_threads(n, 4, width), |tid, nt| {
             for i in tid * n / nt..(tid + 1) * n / nt {
                 let (addr, len) = at(i);
                 // SAFETY: the caller's contract.

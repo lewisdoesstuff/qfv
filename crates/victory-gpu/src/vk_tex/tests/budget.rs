@@ -146,6 +146,117 @@ fn with_no_budget_the_batched_walk_does_everything() {
     });
 }
 
+/// H31: runs `f` with a test budget that never stops between batches (100 a
+/// call) but stops a batch once `mid` of its turns started
+/// (`TEX_BUDGET_MID_TEST`), on `threads` walk threads and the texture
+/// claim pool (`pool`) or `vk-par`.
+fn budgeted_mid<R>(mid: usize, threads: usize, pool: bool, f: impl FnOnce() -> R) -> R {
+    TEX_PAR_THREADS_TEST.with(|c| c.set(Some(threads)));
+    TEX_BUDGET_MID_TEST.with(|c| c.set(Some(mid)));
+    crate::vk_tex::h31::TEX_POOL_TEST.with(|c| c.set(Some(pool)));
+    let r = budgeted(Some(100), || {
+        // `budgeted` set 2 threads; this test's count wins.
+        TEX_PAR_THREADS_TEST.with(|c| c.set(Some(threads)));
+        f()
+    });
+    TEX_BUDGET_MID_TEST.with(|c| c.set(None));
+    crate::vk_tex::h31::TEX_POOL_TEST.with(|c| c.set(None));
+    r
+}
+
+/// (d) H31, one walk thread (deterministic): a batch the budget stops after
+/// two turns uploads two textures, and the rest (its two unstarted ones and
+/// the eight it never took) wait in `pending`, the walk counted stopped;
+/// the next walk starts at the lowest unstarted id (the cursor), so every
+/// texture is uploaded exactly once within six releases, two a release.
+#[test]
+fn h31_a_batch_stops_mid_way_at_the_budget_and_the_rest_goes_first_next() {
+    budgeted_mid(2, 1, true, || {
+        let (t, card, xs) = twelve();
+        let all: Vec<&Arc<VkTexture>> = xs.iter().collect();
+        let n = |card: &FakeCard| xs.iter().filter(|x| uploads(card, x) > 0).count();
+        let stopped = t.counts.walk_stopped.load(Relaxed);
+        release(&t, &xs, &all);
+        assert_eq!(n(&card), 2, "two turns, then the mid-batch stop");
+        assert_eq!(uploads(&card, &xs[0]), 1);
+        assert_eq!(uploads(&card, &xs[1]), 1);
+        assert_eq!(pending_len(&t), 10, "the rest waits in `pending`");
+        assert_eq!(t.counts.walk_stopped.load(Relaxed), stopped + 1);
+        assert_eq!(
+            lock(&t.table).budget_cursor,
+            xs[2].texture_id().0,
+            "the next walk starts at the first turn not started"
+        );
+        release(&t, &xs, &[]);
+        assert_eq!(n(&card), 4);
+        assert_eq!(uploads(&card, &xs[2]), 1, "the unstarted ones first");
+        assert_eq!(uploads(&card, &xs[3]), 1);
+        for _ in 0..4 {
+            release(&t, &xs, &[]);
+        }
+        assert_eq!(n(&card), 12);
+        assert_eq!(pending_len(&t), 0);
+        for x in &xs {
+            assert_eq!(uploads(&card, x), 1, "each once");
+        }
+    });
+}
+
+/// (e) H31: a budget already spent (`mid` 0) still starts the frame's first
+/// turn, so every release makes progress; on the claim pool with several
+/// threads (where a turn or two more may start in the race) every texture
+/// is still uploaded exactly once and nothing is left waiting.
+#[test]
+fn h31_a_spent_budget_still_starts_one_turn_and_the_pool_uploads_each_once() {
+    for (mid, threads, pool) in [(0, 1, true), (0, 3, true), (2, 3, true), (2, 3, false)] {
+        budgeted_mid(mid, threads, pool, || {
+            let (t, card, xs) = twelve();
+            let all: Vec<&Arc<VkTexture>> = xs.iter().collect();
+            let n = |card: &FakeCard| xs.iter().filter(|x| uploads(card, x) > 0).count();
+            let mut last = 0;
+            let mut first = true;
+            for _ in 0..24 {
+                release(&t, &xs, if first { &all } else { &[] });
+                first = false;
+                let now = n(&card);
+                assert!(
+                    now > last || now == 12,
+                    "mid {mid} threads {threads} pool {pool}: progress ({last} -> {now})"
+                );
+                last = now;
+                if now == 12 {
+                    break;
+                }
+            }
+            assert_eq!(n(&card), 12, "mid {mid} threads {threads} pool {pool}");
+            assert_eq!(pending_len(&t), 0);
+            for x in &xs {
+                assert_eq!(uploads(&card, x), 1, "each once");
+            }
+        });
+    }
+}
+
+/// (f) H31: with no budget, the walk on the claim pool and on `vk-par`
+/// upload the same: every texture once, nothing waiting, in one release.
+#[test]
+fn h31_the_claim_pool_and_vk_par_walk_upload_the_same() {
+    for pool in [true, false] {
+        crate::vk_tex::h31::TEX_POOL_TEST.with(|c| c.set(Some(pool)));
+        budgeted(None, || {
+            TEX_PAR_THREADS_TEST.with(|c| c.set(Some(4)));
+            let (t, card, xs) = twelve();
+            let all: Vec<&Arc<VkTexture>> = xs.iter().collect();
+            release(&t, &xs, &all);
+            for x in &xs {
+                assert_eq!(uploads(&card, x), 1, "pool {pool}");
+            }
+            assert_eq!(pending_len(&t), 0);
+        });
+        crate::vk_tex::h31::TEX_POOL_TEST.with(|c| c.set(None));
+    }
+}
+
 /// `pop_pending`: without rotation the front, as ever; with it, from the
 /// cursor on, wrapping round, each entry once, the cursor past the last.
 #[test]
