@@ -255,7 +255,9 @@ hashes in those comments identify the exact revisions.
   (`VICTORY_VK_GUARD_REST_US`, `victory-mem/src/guard`), NaN scrubbing
   (`victory-shader/src/emit/lower/nan_scrub.rs`), pure-waterfall collapse
   (`collapse.rs`), lifecycle shutdown helpers (`lifecycle.rs`), and the linear
-  gain-ramped `chad.dll` audio DSP convolution (`victory-hle/src/modules/dsp`).
+  gain-ramped `chad.dll` audio DSP convolution (`victory-hle/src/modules/dsp`),
+  and the ultrawide patch set (aspect snap, mode slot, UI root, pause-map cursor;
+  `victory-loader/src/ultrawide.rs`, from its `ultrawide.rs`, GPL-3.0-or-later).
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
   (GPL-3.0): the decoder and handler that emulate console-only CPU
   instructions (`victory-loader/src/console_insn*.rs`), ported from its

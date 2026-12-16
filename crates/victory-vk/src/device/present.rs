@@ -40,6 +40,10 @@ pub struct PresentOp {
     /// `LINEAR` when the sizes differ and the source format filters
     /// linearly; else `NEAREST`.
     pub filter: vk::Filter,
+    /// Where the picture goes in the swapchain image, `[x0, y0, x1, y1]`,
+    /// when it keeps its shape inside an image of another one (black bars
+    /// round it, [`fit_rect`]); `None`: the whole image, as always.
+    pub fit: Option<[i32; 4]>,
     pub swapchain: vk::SwapchainKHR,
     pub index: u32,
     pub acquired: vk::Semaphore,
@@ -54,6 +58,74 @@ pub struct PresentOp {
     /// submitter when it releases the flip (0 before), for the present
     /// gate (`VICTORY_VK_PRESENT_GATE`).
     pub value: u64,
+}
+
+/// Shapes (width / height) this close are the same shape: 16:9 sold as such
+/// (1366x768, a desktop scaled by 175% to 2194x1234) takes no bars.
+const SAME_SHAPE: f64 = 0.005;
+
+/// Where a picture of `src` goes in an image of `dst` so that it keeps its
+/// shape: centred, as large as fits, `[x0, y0, x1, y1]` (even offsets). `None`
+/// when the two shapes are the same ([`SAME_SHAPE`]) or either size is empty:
+/// the picture then fills the image, as it always did.
+pub fn fit_rect(src: vk::Extent2D, dst: vk::Extent2D) -> Option<[i32; 4]> {
+    if src.width == 0 || src.height == 0 || dst.width == 0 || dst.height == 0 {
+        return None;
+    }
+    // Cross-multiplied, so no float: src.w / src.h against dst.w / dst.h.
+    let a = u64::from(src.width) * u64::from(dst.height);
+    let b = u64::from(dst.width) * u64::from(src.height);
+    if (a as f64 / b as f64 - 1.0).abs() <= SAME_SHAPE {
+        return None;
+    }
+    let (w, h) = if a > b {
+        // Wider than the image: the full width, bars above and below.
+        (
+            u64::from(dst.width),
+            (u64::from(dst.width) * u64::from(src.height) + u64::from(src.width) / 2)
+                / u64::from(src.width),
+        )
+    } else {
+        (
+            (u64::from(dst.height) * u64::from(src.width) + u64::from(src.height) / 2)
+                / u64::from(src.height),
+            u64::from(dst.height),
+        )
+    };
+    let (w, h) = (
+        w.clamp(1, u64::from(dst.width)),
+        h.clamp(1, u64::from(dst.height)),
+    );
+    let x = ((u64::from(dst.width) - w) / 2) & !1;
+    let y = ((u64::from(dst.height) - h) / 2) & !1;
+    Some([x as i32, y as i32, (x + w) as i32, (y + h) as i32])
+}
+
+/// Whether a flip keeps its picture's shape with black bars
+/// (`VICTORY_FIT_BARS`): `1` always, `0` never; unset, only for a picture
+/// that is not 16:9 (the title's wide outputs, `VICTORY_OUTPUT=3440x1440`),
+/// so a 16:9 picture is stretched to the window as it always was.
+pub fn bars_wanted(src: vk::Extent2D) -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        match std::env::var("VICTORY_FIT_BARS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }
+    });
+    asked.unwrap_or_else(|| is_not_sixteen_nine(src))
+}
+
+/// A picture that is not 16:9 (1.7778 +- 0.02: 1366x768 and 2194x1234 are).
+fn is_not_sixteen_nine(src: vk::Extent2D) -> bool {
+    src.width > 0
+        && src.height > 0
+        && (f64::from(src.width) / f64::from(src.height) - 16.0 / 9.0).abs() > 0.02
 }
 
 /// A box of B8G8R8A8 texels copied onto the swapchain image after the
@@ -100,7 +172,11 @@ pub struct Band {
 /// and how many there are; they are in row order, never overlap, and cover
 /// every row. A box too narrow for its insets, or too short to have both
 /// ends, is copied whole.
-pub fn overlay_bands(width: u32, height: u32, inset: &[u8; CORNER_ROWS]) -> ([Band; MAX_BANDS], usize) {
+pub fn overlay_bands(
+    width: u32,
+    height: u32,
+    inset: &[u8; CORNER_ROWS],
+) -> ([Band; MAX_BANDS], usize) {
     let mut bands = [Band::default(); MAX_BANDS];
     let whole = |bands: &mut [Band; MAX_BANDS]| {
         bands[0] = Band {
@@ -182,10 +258,15 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
         .src_access_mask(A::MEMORY_WRITE)
         .dst_stage_mask(FLIP_STAGE)
         .dst_access_mask(A::TRANSFER_READ)];
+    // With bars the whole image is cleared first (a stage of its own).
     let to_dst = [vk::ImageMemoryBarrier2::default()
         .src_stage_mask(FLIP_STAGE)
         .src_access_mask(A::NONE)
-        .dst_stage_mask(FLIP_STAGE)
+        .dst_stage_mask(if op.fit.is_some() {
+            FLIP_STAGE | S::CLEAR
+        } else {
+            FLIP_STAGE
+        })
         .dst_access_mask(A::TRANSFER_WRITE)
         .old_layout(vk::ImageLayout::UNDEFINED)
         .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -232,11 +313,37 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
     let layers = vk::ImageSubresourceLayers::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .layer_count(1);
+    // The picture's place in the image: all of it, or inside black bars.
+    let dst_offsets = match op.fit {
+        Some([x0, y0, x1, y1]) => [
+            vk::Offset3D { x: x0, y: y0, z: 0 },
+            vk::Offset3D { x: x1, y: y1, z: 1 },
+        ],
+        None => corner(op.dst_extent),
+    };
     let region = [vk::ImageBlit2::default()
         .src_subresource(layers)
         .src_offsets(corner(op.src_extent))
         .dst_subresource(layers)
-        .dst_offsets(corner(op.dst_extent))];
+        .dst_offsets(dst_offsets)];
+    // The bars: the image cleared to black, made visible to the blit.
+    let bars = op.fit.map(|_| {
+        let black = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(S::CLEAR)
+            .src_access_mask(A::TRANSFER_WRITE)
+            .dst_stage_mask(FLIP_STAGE)
+            .dst_access_mask(A::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(op.dst)
+            .subresource_range(range)];
+        (
+            vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 1.0],
+            },
+            black,
+        )
+    });
     let blit = vk::BlitImageInfo2::default()
         .src_image(op.src)
         .src_image_layout(vk::ImageLayout::GENERAL)
@@ -311,6 +418,19 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
                 .memory_barriers(&before)
                 .image_memory_barriers(&to_dst),
         );
+        if let Some((black, wait)) = bars.as_ref() {
+            d.cmd_clear_color_image(
+                cb,
+                op.dst,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                black,
+                &[range],
+            );
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(wait),
+            );
+        }
         d.cmd_blit_image2(cb, &blit);
         if let Some((buffer, to_copy, box_in, region, n)) = overlay.as_ref() {
             d.cmd_pipeline_barrier2(
@@ -817,6 +937,116 @@ mod tests {
     use super::*;
     use crate::testkit::Kit;
 
+    fn ext(width: u32, height: u32) -> vk::Extent2D {
+        vk::Extent2D { width, height }
+    }
+
+    /// The picture keeps its shape: the same shape fills the image (no bars,
+    /// the path every 16:9 flip takes), another one is centred with bars.
+    #[test]
+    fn a_picture_of_another_shape_keeps_it_inside_bars() {
+        // Same shape: the whole image, whatever the sizes.
+        assert_eq!(fit_rect(ext(3840, 2160), ext(1920, 1080)), None);
+        assert_eq!(fit_rect(ext(2560, 1440), ext(3840, 2160)), None);
+        assert_eq!(fit_rect(ext(3440, 1440), ext(3440, 1440)), None);
+        // Sold as 16:9 (1366x768, a desktop scaled to 2194x1234): no bars.
+        assert_eq!(fit_rect(ext(1920, 1080), ext(1366, 768)), None);
+        assert_eq!(fit_rect(ext(2560, 1440), ext(2194, 1234)), None);
+        // Empty sizes: nothing to fit.
+        assert_eq!(fit_rect(ext(0, 1080), ext(1920, 1080)), None);
+        assert_eq!(fit_rect(ext(1920, 1080), ext(0, 0)), None);
+        // 21:9 on a 16:9 monitor: the full width (a 2560x1072 picture), bars
+        // above and below.
+        assert_eq!(
+            fit_rect(ext(3440, 1440), ext(2560, 1440)),
+            Some([0, 184, 2560, 1256])
+        );
+        // 16:9 on a 21:9 monitor: the full height, bars at the sides (what a
+        // 16:9 flip gets only with VICTORY_FIT_BARS=1).
+        assert_eq!(
+            fit_rect(ext(2560, 1440), ext(3440, 1440)),
+            Some([440, 0, 3000, 1440])
+        );
+        // 32:9 on 21:9, and 21:9 on 32:9.
+        assert_eq!(
+            fit_rect(ext(5120, 1440), ext(3440, 1440)),
+            Some([0, 236, 3440, 1204])
+        );
+        assert_eq!(
+            fit_rect(ext(3440, 1440), ext(5120, 1440)),
+            Some([840, 0, 4280, 1440])
+        );
+    }
+
+    /// Whatever the two shapes, the picture stays inside the image, on even
+    /// offsets, with its shape (within a pixel of rounding) and as large as
+    /// fits: one side touches the image.
+    #[test]
+    fn the_fitted_picture_is_inside_centred_and_shaped_like_the_source() {
+        let sizes = [
+            (3440, 1440),
+            (2560, 1080),
+            (5120, 1440),
+            (3840, 2160),
+            (1920, 1200),
+            (2560, 1600),
+            (1280, 1024),
+            (1366, 768),
+            (7680, 2160),
+        ];
+        for &(sw, sh) in &sizes {
+            for &(dw, dh) in &sizes {
+                let Some([x0, y0, x1, y1]) = fit_rect(ext(sw, sh), ext(dw, dh)) else {
+                    continue;
+                };
+                let (w, h) = (x1 - x0, y1 - y0);
+                let who = format!("{sw}x{sh} in {dw}x{dh}: {x0},{y0} {x1},{y1}");
+                assert!(
+                    x0 >= 0 && y0 >= 0 && x1 <= dw as i32 && y1 <= dh as i32,
+                    "{who}"
+                );
+                assert!(w > 0 && h > 0, "{who}");
+                assert_eq!((x0 % 2, y0 % 2), (0, 0), "{who}");
+                // One side is the image's whole.
+                assert!(w == dw as i32 || h == dh as i32, "{who}");
+                // Centred, to the even pixel.
+                assert!(
+                    (dw as i32 - x1 - x0).abs() <= 4 && (dh as i32 - y1 - y0).abs() <= 4,
+                    "{who}"
+                );
+                // The shape of the source, to the rounding of one pixel.
+                let want = f64::from(sw) / f64::from(sh);
+                let got = f64::from(w) / f64::from(h);
+                assert!(
+                    (got / want - 1.0).abs() <= 1.5 / f64::from(w.min(h) as u32),
+                    "{who}: {got} vs {want}"
+                );
+            }
+        }
+    }
+
+    /// Bars are on by default only for a picture that is not 16:9 (so every
+    /// 16:9 flip is the stretch it always was); `VICTORY_FIT_BARS` is read
+    /// once at the first flip and cannot be tested here.
+    #[test]
+    fn only_a_picture_that_is_not_16_9_is_a_bar_candidate() {
+        for (w, h, wide) in [
+            (3840, 2160, false),
+            (2560, 1440, false),
+            (1920, 1080, false),
+            (1280, 720, false),
+            (1664, 936, false),
+            (1366, 768, false),
+            (3440, 1440, true),
+            (5120, 1440, true),
+            (2560, 1080, true),
+            (1920, 1200, true),
+            (0, 0, false),
+        ] {
+            assert_eq!(is_not_sixteen_nine(ext(w, h)), wide, "{w}x{h}");
+        }
+    }
+
     /// The rows each band covers, as (first row, rows, inset), checked to
     /// cover `height` rows in order with no gap or overlap.
     fn covered(width: u32, height: u32, inset: &[u8; CORNER_ROWS]) -> Vec<(u32, u32, u32)> {
@@ -829,7 +1059,10 @@ mod tests {
             next += b.rows;
         }
         assert_eq!(next, height);
-        bands[..n].iter().map(|b| (b.row, b.rows, b.inset)).collect()
+        bands[..n]
+            .iter()
+            .map(|b| (b.row, b.rows, b.inset))
+            .collect()
     }
 
     #[test]
