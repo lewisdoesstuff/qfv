@@ -616,10 +616,14 @@ fn make_image_aliased(
         // `dev.queues.transfer` with both SparsePool and Submitter.
         let _sp = sparse.lock().unwrap_or_else(|e| e.into_inner());
         let _tq = dev.transfer_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let t_bind = std::time::Instant::now();
         // SAFETY: image and pool memory are live; transfer queue is serialized
         // by `transfer_queue`.
-        unsafe { d.queue_bind_sparse(dev.queues.transfer, &bind_info, fence) }
-            .map_err(|r| Error::vk("vkQueueBindSparse (alias target)", r))
+        let r = unsafe { d.queue_bind_sparse(dev.queues.transfer, &bind_info, fence) }
+            .map_err(|r| Error::vk("vkQueueBindSparse (alias target)", r));
+        // H28: on the card timeline's host intervals (window only).
+        crate::list::card_gap::host(crate::list::card_gap::Host::BindSparse, t_bind);
+        r
     };
     let waited = match bound {
         Ok(()) => unsafe { d.wait_for_fences(&[fence], true, 10_000_000_000) }

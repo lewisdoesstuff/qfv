@@ -34,6 +34,7 @@
 //! vk-lead contract and clamp shader, Haiku the five signatures); queries
 //! call into [`crate::query`] (WP-18).
 
+pub mod card_gap;
 pub mod card_time;
 pub mod chain_trace;
 pub mod indirect;

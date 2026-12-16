@@ -1949,6 +1949,19 @@ impl Shared {
                 .queue_submit2(lane.queue, &vk_infos, vk::Fence::null())
         };
         let call_ns = t_call.elapsed().as_nanos() as u64;
+        // H28: the card timeline's submit stamps (window only).
+        if crate::list::card_gap::stamping() {
+            use crate::list::card_gap as cg;
+            cg::note_submit(
+                infos
+                    .iter()
+                    .flat_map(|i| i.cbs.iter().map(|c| c.command_buffer)),
+                t_call,
+                std::time::Instant::now(),
+            );
+            cg::host(cg::Host::QsubLock, t_one);
+            cg::host(cg::Host::QsubCall, t_call);
+        }
         if title {
             QSUB_LOCK_NS.fetch_add(lock_ns, Ordering::Relaxed);
             crate::pace::add(crate::pace::P::QsubLockNs, lock_ns);
@@ -2178,6 +2191,7 @@ impl Shared {
         if (present_gate() || present_wait_before_khr()) && op.value != 0 {
             let t_gate = std::time::Instant::now();
             let _ = self.tl[qi].wait(&self.dev, op.value, PRESENT_GATE_NS)?;
+            crate::list::card_gap::host(crate::list::card_gap::Host::PresentGate, t_gate);
             PRES_WAIT_TL_NS.fetch_add(t_gate.elapsed().as_nanos() as u64, Ordering::Relaxed);
             crate::pace::add_since(crate::pace::P::PresentGateNs, t_gate);
         }
@@ -2197,6 +2211,7 @@ impl Shared {
         let t_khr = std::time::Instant::now();
         // SAFETY: see above; `op.swapchain` is used under `swapchain`.
         let res = unsafe { fns.queue_present(queue, &info) };
+        crate::list::card_gap::host(crate::list::card_gap::Host::PresentKhr, t_khr);
         drop(lk);
         drop(sc);
         PRES_KHR_NS.fetch_add(t_khr.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2404,6 +2419,15 @@ impl Shared {
         let lane = self.lane(TRANSFER, true);
         let mut sc = self.scratch_on(lane.family)?;
         let cb = sc.next(d)?;
+        // H28: the DMA on the card timeline (window only).
+        let span = crate::list::card_gap::begin(
+            d,
+            cb,
+            lane.family,
+            crate::list::card_gap::Kind::RingDma,
+            TRANSFER,
+            sent[TRANSFER].saturating_sub(self.done[TRANSFER].load(Ordering::Acquire)),
+        );
         for &(buf, len) in zero {
             // SAFETY: recording; a live buffer of the copy lane's family.
             unsafe { d.cmd_fill_buffer(cb, buf, 0, len, 0) };
@@ -2431,6 +2455,7 @@ impl Shared {
             RING_TX_DIAG[0].fetch_add(1, Ordering::Relaxed);
             RING_TX_DIAG[3].fetch_add(c.regions.len() as u64, Ordering::Relaxed);
         }
+        crate::list::card_gap::end(d, cb, span);
         end(d, cb)?;
         let t = {
             let mut r = lock(&self.reserved_now);
@@ -2765,11 +2790,20 @@ impl Shared {
         bool,
         Option<(Prepared, Option<PrepPoint>)>,
     )> {
+        use crate::list::card_gap as cg;
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
+        let t_release = std::time::Instant::now();
         let qi = b.qi;
         let dev: &Device = &self.dev;
         let d = &dev.device;
+        // H28: items in flight on this queue's timeline now (the card
+        // timeline's `ahead`; 0: the queue ran dry before this batch).
+        let ahead = if cg::active() {
+            st.sent[qi].saturating_sub(self.done[qi].load(Ordering::Acquire))
+        } else {
+            0
+        };
         let mut seen: Vec<u64> = Vec::new();
         for p in &b.items {
             if let Work::Segment { list, .. } = p.item.work
@@ -2798,6 +2832,7 @@ impl Shared {
         let compute_only = lane_family != self.queues.family;
         let mut sc = self.scratch_on(lane_family)?;
         let pre = sc.next(d)?;
+        let pre_span = cg::begin(d, pre, lane_family, cg::Kind::Prelude, qi, ahead);
         let mut binds_at = None;
         let mut prepared = None;
         let mut prep_wrote = false;
@@ -2857,7 +2892,9 @@ impl Shared {
                     readers: [(sems[0], readers[0]), (sems[1], readers[1])],
                 }
             };
+            let t_before = std::time::Instant::now();
             let mut p = mem.before_opts(dev, &refs, frame, skip_hot, &mut reserve)?;
+            cg::host(cg::Host::MemBefore, t_before);
             p.skip_ring_sync = skip_ring;
             p.queue_idx = qi as u8;
             p.ring_transfer = ring_on_copy_lane(dev);
@@ -2898,6 +2935,7 @@ impl Shared {
             }
             SUBMIT_SUB_NS[0].fetch_add(t_hook.elapsed().as_nanos() as u64, Ordering::Relaxed);
             crate::pace::add_since(crate::pace::P::ReleaseHookNs, t_hook);
+            cg::host(cg::Host::Hook, t_hook);
             binds_at = p.binds_at;
             prepared = Some(p);
         }
@@ -2939,6 +2977,7 @@ impl Shared {
                 crate::desc::tic_flush::note_carrier_skipped();
             }
         }
+        cg::end(d, pre, pre_span);
         end(d, pre)?;
         // Per item: its hoisted clamps (a list's first segment) and a title
         // fence's store.
@@ -2948,6 +2987,7 @@ impl Shared {
                 Work::Segment { list, seg: 0 } => {
                     if let Some(h) = st.lists[&list].rec.rec().hoisted {
                         let cb = sc.next(d)?;
+                        let span = cg::begin(d, cb, lane_family, cg::Kind::Clamp, qi, ahead);
                         // Everything before it on the queue (earlier lists of
                         // this batch included) and its wait, before the reads.
                         barrier(
@@ -2958,12 +2998,14 @@ impl Shared {
                         );
                         let clamp = self.arenas.clamp(dev)?;
                         clamp.record_batch(d, cb, h.table, h.rows, h.most, h.audit);
+                        cg::end(d, cb, span);
                         end(d, cb)?;
                         extra[i] = cb;
                     }
                 }
                 Work::Signal { slot, value } => {
                     let cb = sc.next(d)?;
+                    let span = cg::begin(d, cb, lane_family, cg::Kind::Signal, qi, ahead);
                     barrier(
                         d,
                         cb,
@@ -2980,12 +3022,15 @@ impl Shared {
                             A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ,
                         ),
                     );
+                    cg::end(d, cb, span);
                     end(d, cb)?;
                     extra[i] = cb;
                 }
                 Work::Present { id } => {
                     let cb = sc.next(d)?;
+                    let span = cg::begin(d, cb, lane_family, cg::Kind::Flip, qi, ahead);
                     crate::device::present::record_flip(d, cb, &st.presents[&id]);
+                    cg::end(d, cb, span);
                     end(d, cb)?;
                     extra[i] = cb;
                 }
@@ -3124,6 +3169,8 @@ impl Shared {
                 // Wave 37: a segment's parts and their batched clamps.
                 for &cb in st.lists[&list].rec.rec().segments[seg].cbs() {
                     c.push(vk::CommandBufferSubmitInfo::default().command_buffer(cb));
+                    // H28: the list's timeline segment takes its queue.
+                    cg::register_list(cb, qi, ahead);
                 }
             }
             waits.push(w);
@@ -3246,7 +3293,9 @@ impl Shared {
         let bar_info = bar_cb.map(|cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb));
         MERGE_DIAG[0].fetch_add(bar.iter().filter(|&&x| x).count() as u64, Ordering::Relaxed);
         if !sim {
+            let t_wp = std::time::Instant::now();
             self.wait_pending(need)?;
+            cg::host(cg::Host::WaitPending, t_wp);
         }
         let t_qsub = std::time::Instant::now();
         for c in 0..chunk_at.len() - 1 {
@@ -3400,6 +3449,7 @@ impl Shared {
         }
         st.kick = true;
         self.cv.notify_all();
+        cg::host(cg::Host::Release, t_release);
         Ok((flips, did_mem, led))
     }
 
@@ -3687,6 +3737,8 @@ impl Submitter {
         let tl: [Timeline; 3] = tl
             .try_into()
             .map_err(|_| Error::Other("three timelines".into()))?;
+        // H28: the card timeline's clock, when a timeline is asked for.
+        crate::list::card_gap::init(&dev);
         let sh = Arc::new(Shared {
             queues: dev.queues,
             dev,
@@ -4450,6 +4502,8 @@ impl Submitter {
             // SAFETY: ours; idle.
             unsafe { dev.device.destroy_semaphore(t.semaphore, None) };
         }
+        // H28: the card timeline's clock (every queue idle, waited above).
+        crate::list::card_gap::shutdown(&dev.device);
     }
 }
 
@@ -4584,10 +4638,21 @@ impl SubmitHandle {
         sh.check(&st)?;
         // The queue it will run on, before recording: a copy-lane item of
         // another family records into a pool of that family.
-        let lane = sh.lane(st.core.run_item_queue(queue as usize), copy_ok);
+        let item_q = st.core.run_item_queue(queue as usize);
+        let lane = sh.lane(item_q, copy_ok);
         let mut sc = sh.scratch_on(lane.family)?;
         let cb = sc.next(d)?;
+        // H28: the item on the card timeline (window only).
+        let span = crate::list::card_gap::begin(
+            d,
+            cb,
+            lane.family,
+            crate::list::card_gap::Kind::Item,
+            item_q,
+            st.sent[item_q].saturating_sub(sh.done[item_q].load(Ordering::Acquire)),
+        );
         record(d, cb);
+        crate::list::card_gap::end(d, cb, span);
         end(d, cb)?;
         let p = {
             let mut r = lock(&sh.reserved_now);
@@ -4628,14 +4693,22 @@ impl SubmitHandle {
                 .wait_semaphore_infos(&waits)
                 .command_buffer_infos(&cbs)
                 .signal_semaphore_infos(&signal)];
+            let _lk = sh.lock_lane(&lane);
+            let t_call = std::time::Instant::now();
             // SAFETY: as `Shared::release`; nothing is held on queue `qi`, so
             // `value` is the next value of its timeline; on transfer it waits
             // on the previous transfer value (L2). Every wait is on a value
             // already given to Vulkan (the FIFO was drained), so on a shared
             // queue it is never ahead of its signal. The lane was chosen for
             // `qi` above (same lock, same core).
-            let _lk = sh.lock_lane(&lane);
-            if let Err(r) = unsafe { d.queue_submit2(lane.queue, &info, vk::Fence::null()) } {
+            let r = unsafe { d.queue_submit2(lane.queue, &info, vk::Fence::null()) };
+            // H28: the card timeline's submit stamp (window only).
+            crate::list::card_gap::note_submit(
+                std::iter::once(cb),
+                t_call,
+                std::time::Instant::now(),
+            );
+            if let Err(r) = r {
                 // The value is reserved and will never signal: fail for good.
                 let e = Error::vk(ITEM_WHAT, r);
                 st.failed.get_or_insert_with(|| e.to_string());
@@ -5637,6 +5710,41 @@ mod tests {
         r.slab.give_back(f, last, r.s.retire());
         r.slab.give_back(g, last, r.s.retire());
         r.slab.give_back(h, e_h, r.s.retire());
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_h28_card_gap_times_the_prelude_and_stamps_the_lists() {
+        // H28: with the card timeline's window open, a release times its
+        // prelude (a span on the graphics timeline, stamped with its
+        // vkQueueSubmit2) and registers its list's command buffer with the
+        // queue and the stamp; the submitter's destroy drops the clock.
+        use crate::list::card_gap as cg;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let r = rig(k);
+        cg::test_open(dev);
+        let noop: &dyn Fn(vk::CommandBuffer) = &|_| {};
+        let l = r.list(dev, vec![(None, vec![], noop)]);
+        let seg_cb = l.segments[0].cb;
+        let e = r.s.submit(dev, QueueKind::Graphics, vec![l], 0).unwrap();
+        assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+        let reg = cg::list_sub(seg_cb).expect("the list was registered");
+        assert_eq!(reg.q, 0);
+        assert!(reg.sub.is_some(), "stamped by its vkQueueSubmit2");
+        cg::close();
+        let t = cg::take().expect("a clock");
+        assert!(
+            t.spans
+                .iter()
+                .any(|s| s.kind == cg::Kind::Prelude && s.q == 0 && s.sub.is_some()),
+            "the prelude was timed and stamped ({} spans, {} unread)",
+            t.spans.len(),
+            t.unread
+        );
         r.end(dev);
         k.vvl_check().unwrap();
     }

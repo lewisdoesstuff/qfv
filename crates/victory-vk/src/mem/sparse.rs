@@ -591,12 +591,14 @@ impl SparsePool {
         let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|r| Error::vk("vkCreateFence (pre-touch)", r))?;
         let t0 = Instant::now();
-        // SAFETY: our buffer and zero page; `transfer_queue` serializes
-        // `dev.queues.transfer` with `Submitter` and `tex::make_image_aliased`.
         let sent = {
             let _tq = dev.transfer_queue.lock().unwrap_or_else(|e| e.into_inner());
-            unsafe { d.queue_bind_sparse(dev.queues.transfer, &info, fence) }
-                .map_err(|r| Error::vk("vkQueueBindSparse (pre-touch)", r))
+            // SAFETY: our buffer and zero page; `transfer_queue` serializes
+            // `dev.queues.transfer` with `Submitter` and `tex::make_image_aliased`.
+            let r = unsafe { d.queue_bind_sparse(dev.queues.transfer, &info, fence) }
+                .map_err(|r| Error::vk("vkQueueBindSparse (pre-touch)", r));
+            crate::list::card_gap::host(crate::list::card_gap::Host::BindSparse, t0);
+            r
         };
         let waited = match sent {
             // SAFETY: our fence.
@@ -905,6 +907,8 @@ impl SparsePool {
                     .queue_bind_sparse(slot.queue, &info, vk::Fence::null())
             };
             flush_stat(6, t_call.elapsed().as_nanos() as u64);
+            // H28: on the card timeline's host intervals (window only).
+            crate::list::card_gap::host(crate::list::card_gap::Host::BindSparse, t_call);
             r
         };
         // Sent or failed, the batch is spent (the value is reserved either

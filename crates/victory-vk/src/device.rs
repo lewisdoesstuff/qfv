@@ -916,6 +916,13 @@ impl Device {
         if pipe_stats {
             enabled.push("VK_KHR_pipeline_executable_properties".into());
         }
+        // H28: the card's timestamps against the host clock, for the card
+        // timeline's gap attribution (`list::card_gap`): only with card time
+        // on and a timeline asked for (outside `WANTED`).
+        let calib = crate::list::card_gap::calibration_ext(&has);
+        if let Some(n) = calib {
+            enabled.push(n.into());
+        }
         // `Options::extra`'s device extensions (outside `WANTED`: empty by
         // default, so the fixed set the caches key on is unchanged).
         for n in &o.extra.device_exts {
@@ -1055,6 +1062,9 @@ impl Device {
         } else {
             device
         };
+        if let Some(n) = calib {
+            crate::list::card_gap::set_calibrator(&instance, &device, n);
+        }
         let queues = queues::Queues::get(&device, &plan);
         let queue = queues.graphics;
         let pci = vk::CommandPoolCreateInfo::default()
