@@ -202,34 +202,120 @@ pub(crate) fn cross_line(_frames: f64) -> String {
     "the title's queues standing in our line at a wait for another queue, per frame: direct queue 0.0 at a memory value (0.00 ms), 0.0 at a fence (0.00 ms); compute queue 0.0 at a memory value (0.00 ms), 0.0 at a fence (0.00 ms)".to_string()
 }
 
-/// The start of a present plane: frame token, then the plane's resources.
+/// A present plane, `D3D12XBOX_PRESENT_PLANE_PARAMETERS` (GDK
+/// `d3d12_xs.h`; 0x48 bytes: the title fills an array of them with a
+/// stride of 0x48, at most `D3D12XBOX_PRESENT_PLANES_MAX` = 2): frame
+/// token, the plane's resources, then its source rectangles, its normalized
+/// destination, its colour space, scale filter, extended descriptions and
+/// flags. (The title fills them; we read some.)
 #[repr(C)]
+#[allow(dead_code)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+    /// `D3D12_RECT` per view (`left, top, right, bottom`); null: the whole
+    /// resource.
+    src_rects: *const [i32; 4],
+    /// `D3D12XBOX_VIEW_RECT` (`left, top, right, bottom` in 0..=1 of the
+    /// display); null: all of it.
+    dest: *const [f32; 4],
+    /// `DXGI_COLOR_SPACE_TYPE`: 0 is sRGB (G22 P709), 12 HDR10 (G2084
+    /// P2020).
+    color_space: u32,
+    scale_filter: u32,
+    extended_count: u32,
+    extended: *const u8,
+    flags: u32,
 }
-/// Plane 0's first resource, as the D3D12 path decodes it (P8); `None` when
-/// the title lists none.
-#[cfg(all(windows, feature = "vk"))]
-fn first_resource(planes: u32, plane_parameters: *const Plane) -> Option<This> {
-    if planes == 0 {
+const _: () = assert!(std::mem::size_of::<Plane>() == 0x48);
+
+/// `DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709`: an SDR plane.
+const COLOR_SPACE_SDR: u32 = 0;
+
+/// Plane `i` (of `planes`), if the title passed one.
+fn plane_at<'a>(planes: u32, plane_parameters: *const Plane, i: u32) -> Option<&'a Plane> {
+    if i >= planes || plane_parameters.is_null() {
         return None;
     }
-    // SAFETY: the title passes `planes` plane descriptions.
-    let plane = unsafe { plane_parameters.as_ref() }?;
+    // SAFETY: the title passes `planes` plane descriptions, 0x48 bytes each.
+    unsafe { plane_parameters.add(i as usize).as_ref() }
+}
+
+/// A plane's first resource; `None` when it lists none.
+#[cfg(all(windows, feature = "vk"))]
+fn resource_of(plane: &Plane) -> Option<This> {
     if plane.count == 0 || plane.resources.is_null() {
         return None;
     }
     // SAFETY: the plane lists `count` resources.
-    Some(unsafe { *plane.resources })
+    let r = unsafe { *plane.resources };
+    (!r.is_null()).then_some(r)
+}
+
+/// Which plane is the scene and which the interface, `(scene, interface)`.
+/// SDR compositing puts the scene in plane 0 and the interface in plane 1;
+/// HDR compositing the other way round (GDK "Hardware overlays", SDR and
+/// HDR): an HDR plane 1 under an SDR plane 0 is the scene.
+fn plane_roles(planes: u32, plane_parameters: *const Plane) -> (u32, Option<u32>) {
+    let (Some(p0), Some(p1)) = (
+        plane_at(planes, plane_parameters, 0),
+        plane_at(planes, plane_parameters, 1),
+    ) else {
+        return (0, None);
+    };
+    if p0.color_space == COLOR_SPACE_SDR && p1.color_space != COLOR_SPACE_SDR {
+        (1, Some(0))
+    } else {
+        (0, Some(1))
+    }
+}
+
+/// The scene plane's first resource, as the D3D12 path decodes it (P8);
+/// `None` when the title lists none.
+#[cfg(all(windows, feature = "vk"))]
+fn first_resource(planes: u32, plane_parameters: *const Plane) -> Option<This> {
+    let (scene, _) = plane_roles(planes, plane_parameters);
+    plane_at(planes, plane_parameters, scene).and_then(resource_of)
+}
+
+/// The interface plane of a two-plane present (`VICTORY_VK_PRESENT_PLANES`):
+/// its first resource, where it is read from and where it goes. The console
+/// blends it over the scene (premultiplied alpha).
+#[cfg(feature = "vk")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UiPlane {
+    pub(crate) resource: This,
+    /// `pSrcViewRects[0]` (`left, top, right, bottom` in texels).
+    pub(crate) src: Option<[i32; 4]>,
+    /// `pDestPlacementBase` (0..=1 of the display).
+    pub(crate) dest: Option<[f32; 4]>,
+}
+
+/// The interface plane of a present, `None` with one plane (or none listed
+/// in the second, or `VICTORY_VK_PRESENT_PLANES=0`).
+#[cfg(all(windows, feature = "vk"))]
+fn ui_plane(planes: u32, plane_parameters: *const Plane) -> Option<UiPlane> {
+    if planes < 2 || !victory_vk::device::composite::planes_on() {
+        return None;
+    }
+    let (_, ui) = plane_roles(planes, plane_parameters);
+    let plane = plane_at(planes, plane_parameters, ui?)?;
+    // SAFETY (both): the title's pointers, one rectangle each (one view).
+    let src = (!plane.src_rects.is_null()).then(|| unsafe { *plane.src_rects });
+    let dest = (!plane.dest.is_null()).then(|| unsafe { *plane.dest });
+    Some(UiPlane {
+        resource: resource_of(plane)?,
+        src,
+        dest,
+    })
 }
 
 /// Says once for each count of planes a present carries how many there
-/// are and how many resources each lists, with the first plane's first
-/// resource's size: whether the title lays an interface plane over the
-/// game (fxceless PR #1189 found one on a Series S profile; the host shows
-/// plane 0 alone).
+/// are, how many resources each lists and their colour spaces: whether the
+/// title lays an interface plane over the game (fxceless PR #1189 found one
+/// on a Series S profile; it is laid over the scene under vk,
+/// `VICTORY_VK_PRESENT_PLANES`).
 fn planes_seen(planes: u32, plane_parameters: *const Plane) {
     static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -238,12 +324,31 @@ fn planes_seen(planes: u32, plane_parameters: *const Plane) {
     }
     seen.push(planes);
     drop(seen);
-    let counts: Vec<u32> = (0..planes as usize)
-        .filter(|_| !plane_parameters.is_null())
-        // SAFETY: the title passes `planes` plane descriptions.
-        .map(|i| unsafe { (*plane_parameters.add(i)).count })
+    let each: Vec<&Plane> = (0..planes)
+        .filter_map(|i| plane_at(planes, plane_parameters, i))
         .collect();
-    tracing::info!(planes, resources = ?counts, "a present with this many planes (the host shows plane 0)");
+    let counts: Vec<u32> = each.iter().map(|p| p.count).collect();
+    let color_spaces: Vec<u32> = each.iter().map(|p| p.color_space).collect();
+    // SAFETY: the title's pointers, one rectangle each (one view).
+    let src: Vec<Option<[i32; 4]>> = each
+        .iter()
+        .map(|p| (!p.src_rects.is_null()).then(|| unsafe { *p.src_rects }))
+        .collect();
+    let dest: Vec<Option<[f32; 4]>> = each
+        .iter()
+        .map(|p| (!p.dest.is_null()).then(|| unsafe { *p.dest }))
+        .collect();
+    let (scene, ui) = plane_roles(planes, plane_parameters);
+    tracing::info!(
+        planes,
+        resources = ?counts,
+        ?color_spaces,
+        ?src,
+        ?dest,
+        scene,
+        ?ui,
+        "a present with this many planes (the scene is shown, the interface plane laid over it under vk)"
+    );
 }
 
 /// Submission tagged with the frame it belongs to `(count, lists, frame
@@ -433,13 +538,16 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     if on_vk {
         let graphics = queue(this).kind == 0;
         let res = first_resource(planes, plane_parameters);
+        // A two-plane present's interface plane, laid over the scene
+        // (`VICTORY_VK_PRESENT_PLANES`); `None` for one plane.
+        let ui = ui_plane(planes, plane_parameters);
         if crate::vkq::pipe_present_on() {
             // T2.3 v2 phase B (`VICTORY_VK_PIPE_PRESENT=1`): the flip goes
             // behind the frame's flushes on `vk-pipe-submit` (the present's
             // flush above did not drain); one present in flight at most.
-            crate::vkq::pipe_present(graphics, frame, res);
+            crate::vkq::pipe_present(graphics, frame, res, ui);
         } else {
-            crate::vklist::flip::present(graphics, frame, res);
+            crate::vklist::flip::present(graphics, frame, res, ui);
         }
     }
     #[cfg(not(all(windows, feature = "vk")))]
@@ -682,6 +790,46 @@ mod tests {
         } else {
             0x70
         }
+    }
+
+    fn plane(resources: &[This; 1], color_space: u32, dest: *const [f32; 4]) -> Plane {
+        Plane {
+            token: 7,
+            count: 1,
+            resources: resources.as_ptr(),
+            src_rects: std::ptr::null(),
+            dest,
+            color_space,
+            scale_filter: 0,
+            extended_count: 0,
+            extended: std::ptr::null(),
+            flags: 0,
+        }
+    }
+
+    /// The title's plane array has a stride of 0x48 (its run 2 log read a
+    /// pointer's low half as plane 1's count with the old 24): plane 1 is
+    /// found whole. SDR planes: the scene is plane 0, the interface plane
+    /// 1; an HDR plane 1 under an SDR plane 0 swaps them.
+    #[test]
+    fn present_planes_are_0x48_bytes_and_take_their_roles() {
+        assert_eq!(std::mem::size_of::<Plane>(), 0x48);
+        let (r0, r1) = ([0x1000 as This], [0x2000 as This]);
+        let dest = [0.0f32, 0.0, 1.0, 1.0];
+        let planes = [plane(&r0, 0, std::ptr::null()), plane(&r1, 0, &dest)];
+        let p = planes.as_ptr();
+        assert_eq!(plane_at(2, p, 1).map(|q| q.count), Some(1));
+        assert_eq!(plane_at(2, p, 1).map(|q| q.resources), Some(r1.as_ptr()));
+        assert!(plane_at(2, p, 2).is_none());
+        assert!(plane_at(1, p, 1).is_none());
+        assert_eq!(plane_roles(2, p), (0, Some(1)));
+        assert_eq!(plane_roles(1, p), (0, None));
+        assert_eq!(plane_roles(0, std::ptr::null()), (0, None));
+        // HDR compositing: the HDR10 scene in plane 1, the SDR interface in
+        // plane 0.
+        let hdr = [plane(&r0, 0, std::ptr::null()), plane(&r1, 12, &dest)];
+        assert_eq!(plane_roles(2, hdr.as_ptr()), (1, Some(0)));
+        planes_seen(2, p);
     }
 
     #[test]

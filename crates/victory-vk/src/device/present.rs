@@ -48,6 +48,10 @@ pub struct PresentOp {
     pub index: u32,
     pub acquired: vk::Semaphore,
     pub done: vk::Semaphore,
+    /// The interface plane laid over the picture after the blit, before
+    /// the stats overlay (a two-plane `PresentX`, `super::composite`), if
+    /// any.
+    pub ui: Option<super::composite::CompositeDraw>,
     /// A box copied onto the swapchain image after the blit (the stats
     /// overlay), if any.
     pub overlay: Option<OverlayCopy>,
@@ -244,8 +248,13 @@ pub const FLIP_STAGE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::BLIT;
 /// (any stage) made visible to the blit, the swapchain image to
 /// `TRANSFER_DST`, the blit (format conversion and scaling by the card),
 /// the image to `PRESENT_SRC`, and the source's later writers held behind
-/// the blit's reads. With an overlay (`op.overlay`), its box is copied onto
-/// the image after the blit, behind the host's writes to its buffer.
+/// the blit's reads. With an interface plane (`op.ui`, a two-plane
+/// present), it is drawn over the picture after the blit (the image in
+/// `COLOR_ATTACHMENT_OPTIMAL` for it; the plane's earlier writes made
+/// visible to its sampling, its later writers held behind it). With an
+/// overlay (`op.overlay`), its box is copied onto the image after those,
+/// behind the host's writes to its buffer. A one-plane flip records exactly
+/// what it always did.
 pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
@@ -253,11 +262,16 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .level_count(1)
         .layer_count(1);
+    let (ui_stage, ui_read) = if op.ui.is_some() {
+        (S::FRAGMENT_SHADER, A::SHADER_SAMPLED_READ)
+    } else {
+        (S::NONE, A::NONE)
+    };
     let before = [vk::MemoryBarrier2::default()
         .src_stage_mask(S::ALL_COMMANDS)
         .src_access_mask(A::MEMORY_WRITE)
-        .dst_stage_mask(FLIP_STAGE)
-        .dst_access_mask(A::TRANSFER_READ)];
+        .dst_stage_mask(FLIP_STAGE | ui_stage)
+        .dst_access_mask(A::TRANSFER_READ | ui_read)];
     // With bars the whole image is cleared first (a stage of its own).
     let to_dst = [vk::ImageMemoryBarrier2::default()
         .src_stage_mask(FLIP_STAGE)
@@ -272,28 +286,57 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
         .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
         .image(op.dst)
         .subresource_range(range)];
-    // The last writer is the overlay's copy when there is one (its stage is
-    // COPY, which BLIT does not cover).
-    let last_write = if op.overlay.is_some() {
-        S::COPY
+    // The image's last writer as the flip goes on: the blit, then the
+    // interface plane's draw (colour stage, `COLOR_ATTACHMENT_OPTIMAL`),
+    // then the overlay's copy (COPY, which BLIT does not cover).
+    let blitted = (
+        FLIP_STAGE,
+        A::TRANSFER_WRITE,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+    );
+    let drawn = (
+        S::COLOR_ATTACHMENT_OUTPUT,
+        A::COLOR_ATTACHMENT_WRITE,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    );
+    let copied = (
+        S::COPY,
+        A::TRANSFER_WRITE,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+    );
+    let before_overlay = if op.ui.is_some() { drawn } else { blitted };
+    let last = if op.overlay.is_some() {
+        copied
     } else {
-        FLIP_STAGE
+        before_overlay
     };
+    // The interface plane: the blit's writes made visible to the blend's
+    // reads and writes, the image to `COLOR_ATTACHMENT_OPTIMAL`.
+    let to_draw = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(blitted.0)
+        .src_access_mask(blitted.1)
+        .dst_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
+        .dst_access_mask(A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE)
+        .old_layout(blitted.2)
+        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .image(op.dst)
+        .subresource_range(range)];
     let to_present = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(last_write)
-        .src_access_mask(A::TRANSFER_WRITE)
+        .src_stage_mask(last.0)
+        .src_access_mask(last.1)
         .dst_stage_mask(S::NONE)
         .dst_access_mask(A::NONE)
-        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .old_layout(last.2)
         .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
         .image(op.dst)
         .subresource_range(range)];
     // With the magenta watch, the source's later writers also wait for its
-    // compute read.
+    // compute read; with an interface plane, its later writers wait for
+    // its sampling.
     let reads = if op.watch.is_some() {
-        FLIP_STAGE | S::COMPUTE_SHADER
+        FLIP_STAGE | S::COMPUTE_SHADER | ui_stage
     } else {
-        FLIP_STAGE
+        FLIP_STAGE | ui_stage
     };
     let after = [vk::MemoryBarrier2::default()
         .src_stage_mask(reads)
@@ -351,16 +394,16 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
         .dst_image_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
         .regions(&region)
         .filter(op.filter);
-    // The overlay (if any): the blit's writes to the image made visible to
-    // the copy, and the host's writes to the box's buffer made visible to
-    // the copy's reads.
+    // The overlay (if any): the blit's (or the interface plane's) writes to
+    // the image made visible to the copy, and the host's writes to the box's
+    // buffer made visible to the copy's reads.
     let overlay = op.overlay.map(|ov| {
         let to_copy = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(FLIP_STAGE)
-            .src_access_mask(A::TRANSFER_WRITE)
+            .src_stage_mask(before_overlay.0)
+            .src_access_mask(before_overlay.1)
             .dst_stage_mask(S::COPY)
             .dst_access_mask(A::TRANSFER_WRITE)
-            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .old_layout(before_overlay.2)
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .image(op.dst)
             .subresource_range(range)];
@@ -432,6 +475,13 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
             );
         }
         d.cmd_blit_image2(cb, &blit);
+        if let Some(ui) = op.ui.as_ref() {
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_draw),
+            );
+            super::composite::record(d, cb, ui);
+        }
         if let Some((buffer, to_copy, box_in, region, n)) = overlay.as_ref() {
             d.cmd_pipeline_barrier2(
                 cb,

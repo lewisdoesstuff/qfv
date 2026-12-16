@@ -622,10 +622,11 @@ extern "system" fn present(
         return crate::queue::present(this, planes, p, x);
     };
     c.e.u32(planes);
+    let stride = size_of::<crate::queue::Plane>();
     for i in 0..if p.is_null() { 0 } else { planes as usize } {
-        // SAFETY: the title passes `planes` planes of 24 bytes.
+        // SAFETY: the title passes `planes` `D3D12XBOX_PRESENT_PLANE_PARAMETERS` (0x48 bytes each).
         let (token, count, res) = unsafe {
-            let at = p.cast::<u8>().add(i * 24);
+            let at = p.cast::<u8>().add(i * stride);
             (
                 at.cast::<u64>().read_unaligned(),
                 at.add(8).cast::<u32>().read_unaligned(),
@@ -651,9 +652,14 @@ fn replay_present(this: This, d: &mut Dec<'_>, cx: &Ctx) -> Result<(), Short> {
         heads.push((token, count));
         res.push(dec_objs(d, cx)?);
     }
-    let mut raw: Vec<[u64; 3]> = Vec::with_capacity(planes as usize);
+    let mut raw: Vec<[u64; 9]> = Vec::with_capacity(planes as usize);
+    debug_assert_eq!(size_of::<[u64; 9]>(), size_of::<crate::queue::Plane>());
     for (i, &(token, count)) in heads.iter().enumerate() {
-        raw.push([token, u64::from(count), arr_ptr(&res[i]) as u64]);
+        let mut slot = [0u64; 9];
+        slot[0] = token;
+        slot[1] = u64::from(count);
+        slot[2] = arr_ptr(&res[i]) as u64;
+        raw.push(slot);
     }
     crate::queue::present(
         this,

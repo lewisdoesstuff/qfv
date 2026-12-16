@@ -30,6 +30,7 @@
 //!
 //! Started from victory-vk-probe's context (local/vk-probe c4de01ffb).
 
+pub mod composite;
 pub mod cq;
 pub mod extra;
 pub mod present;

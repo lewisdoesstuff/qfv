@@ -106,6 +106,9 @@ pub struct Flip {
     /// The magenta watch (`VICTORY_VK_MAGENTA_WATCH=1`), made at the first
     /// flip that can be watched; `Err(())` once making it failed.
     watch: Option<std::result::Result<crate::magenta::Watch, ()>>,
+    /// The interface plane's lay-over (`device::composite`), made at the
+    /// first two-plane flip; `Err(())` once making it failed.
+    composite: Option<std::result::Result<crate::device::composite::Composite, ()>>,
 }
 
 impl Flip {
@@ -124,6 +127,8 @@ impl Flip {
         self.sc.present_ahead()
     }
 }
+
+pub use crate::device::composite::FlipPlane;
 
 /// The title's back buffer for a flip: an image in `GENERAL` (its first
 /// mip and layer is shown), and what keeps it alive until the flip has run.
@@ -616,6 +621,7 @@ impl Backend {
             lost: false,
             formats: std::collections::HashMap::new(),
             watch: None,
+            composite: None,
         });
         Ok(())
     }
@@ -643,14 +649,33 @@ impl Backend {
     /// swapchain). Never blocks without a limit: a wait that runs out skips
     /// the flip.
     pub fn present(&self, frame: u32, src: FlipSource) -> Result<Presented> {
+        self.present_planes(frame, src, None)
+    }
+
+    /// [`Backend::present`] of a present with an interface plane (`ui`:
+    /// plane 1 of a two-plane `PresentX`, premultiplied alpha), laid over
+    /// the picture after the blit (`device::composite`). `None`: exactly
+    /// [`Backend::present`]. A plane that cannot be laid over (its format,
+    /// no `VK_KHR_push_descriptor`) is left out: the picture is shown alone.
+    pub fn present_planes(
+        &self,
+        frame: u32,
+        src: FlipSource,
+        ui: Option<FlipPlane>,
+    ) -> Result<Presented> {
         let t0 = std::time::Instant::now();
-        let r = self.present_inner(frame, src);
+        let r = self.present_inner(frame, src, ui);
         crate::pace::add_since(crate::pace::P::FlipNs, t0);
         crate::pace::add(crate::pace::P::Flips, 1);
         r
     }
 
-    fn present_inner(&self, frame: u32, src: FlipSource) -> Result<Presented> {
+    fn present_inner(
+        &self,
+        frame: u32,
+        src: FlipSource,
+        ui: Option<FlipPlane>,
+    ) -> Result<Presented> {
         use crate::device::present::{Acquired, OverlayCopy, PresentOp};
         let mut g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
         let Some(f) = g.as_mut() else {
@@ -830,6 +855,43 @@ impl Backend {
         } else {
             None
         };
+        // The interface plane (a two-plane present): drawn over the
+        // picture's rectangle (inside the bars, if any).
+        let ui = ui.and_then(|plane| {
+            let c = f
+                .composite
+                .get_or_insert_with(|| {
+                    crate::device::composite::Composite::new(&self.dev).map_err(|e| {
+                        tracing::warn!(
+                            error = %e,
+                            "vk: the interface plane cannot be laid over (plane 0 is shown alone)"
+                        );
+                    })
+                })
+                .as_mut()
+                .ok()?;
+            let picture = fit.unwrap_or([0, 0, dst_extent.width as i32, dst_extent.height as i32]);
+            let drawn = c.prepare(
+                &plane,
+                f.sc.images[index as usize],
+                f.sc.format,
+                dst_extent,
+                picture,
+            );
+            if drawn.is_none() {
+                static SAID: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        format = ?plane.format,
+                        sampled = plane.sampled,
+                        extent = ?plane.extent,
+                        "vk: an interface plane was not laid over (said once)"
+                    );
+                }
+            }
+            drawn.map(|(draw, views)| (draw, views, plane.keep))
+        });
         let op = PresentOp {
             src: src.image,
             src_extent: src.extent,
@@ -846,6 +908,7 @@ impl Backend {
             acquired,
             done: f.sc.render_done[index as usize],
             value: 0,
+            ui: ui.as_ref().map(|(draw, _, _)| *draw),
             overlay: overlay.as_ref().map(|ov| OverlayCopy {
                 buffer: ov.buffer.buffer(),
                 offset: ov.offset,
@@ -863,6 +926,12 @@ impl Backend {
         let keep: Option<Box<dyn std::any::Any + Send + Sync>> = match overlay {
             Some(ov) => Some(Box::new((src.keep, ov.buffer))),
             None => src.keep,
+        };
+        // And the interface plane's views, then its image (the tuple's
+        // fields drop in order).
+        let keep: Option<Box<dyn std::any::Any + Send + Sync>> = match ui {
+            Some((_, views, plane)) => Some(Box::new((views, plane, keep))),
+            None => keep,
         };
         // And the watch's view of the source (dropped first: the tuple's
         // fields drop in order).

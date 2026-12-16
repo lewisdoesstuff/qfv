@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ash::vk;
-use victory_vk::backend::{Backend, FlipOverlay, FlipSource, OverlayBuf, Presented};
+use victory_vk::backend::{Backend, FlipOverlay, FlipPlane, FlipSource, OverlayBuf, Presented};
 use victory_vk::platform::Window;
 use victory_vk::submit::GpuEpoch;
 
@@ -746,7 +746,12 @@ fn say_writes(frame: u64, resource: This, t: &VkTexture) {
     );
 }
 
-pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
+pub(crate) fn present(
+    graphics: bool,
+    frame: u64,
+    resource: Option<This>,
+    ui: Option<crate::queue::UiPlane>,
+) {
     let Some(b) = super::active() else {
         return;
     };
@@ -775,7 +780,7 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
     }
     // The alias watch (`VICTORY_VK_ALIAS_WATCH`; off: returns at once).
     crate::vk_tex::alias_watch_tick(frame);
-    let queued = flip(b, frame, &t, true);
+    let queued = flip(b, frame, &t, ui_plane(ui), true);
     if victory_vk::magenta::on() {
         magenta_watch(b, frame);
     }
@@ -815,7 +820,12 @@ pub(crate) enum PresentSplit {
 /// title's half keeps the texture lookup and the frame accounting (the
 /// drawn counts, the overlay's frame time, the frame line); the job holds
 /// the texture.
-pub(crate) fn present_split(graphics: bool, frame: u64, resource: Option<This>) -> PresentSplit {
+pub(crate) fn present_split(
+    graphics: bool,
+    frame: u64,
+    resource: Option<This>,
+    ui: Option<crate::queue::UiPlane>,
+) -> PresentSplit {
     let Some(b) = super::active() else {
         return PresentSplit::Done;
     };
@@ -846,10 +856,13 @@ pub(crate) fn present_split(graphics: bool, frame: u64, resource: Option<This>) 
     crate::vk_tex::alias_watch_tick(frame);
     meter_present();
     crate::capture::vk_frame_drew(frame, crate::draw::drawn());
+    // The interface plane's texture, looked up on the title's thread as the
+    // scene's is.
+    let ui = ui_plane(ui);
     PresentSplit::Job(Box::new(move || {
         // The window is attached (checked above); one detached since is
         // skipped, never re-made here.
-        flip(b, frame, &t, false);
+        flip(b, frame, &t, ui, false);
         if victory_vk::magenta::on() {
             magenta_watch(b, frame);
         }
@@ -1228,10 +1241,46 @@ pub(crate) fn vram_bytes() -> (u64, u64, u64) {
     }
 }
 
-/// Queues the flip of `t`; its epoch if it was queued. `attach`: the window
-/// may be made and attached here (the title's thread); otherwise one not
-/// attached skips the flip (phase B's job on `vk-pipe-submit`).
-fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>, attach: bool) -> Option<GpuEpoch> {
+/// A two-plane present's interface plane as the flip lays it over the
+/// scene (`device::composite`): its texture (made at its first use, as the
+/// scene's), held with its image until the flip has run. `None` for one
+/// plane, or a plane that is not a flat single-sample texture the card made
+/// (said once).
+fn ui_plane(ui: Option<crate::queue::UiPlane>) -> Option<FlipPlane> {
+    let ui = ui?;
+    let t = texture_of(ui.resource).filter(|t| flat(t));
+    let Some(t) = t else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "vk: a present's interface plane is not a flat texture the card made; the scene is shown alone (said once)"
+            );
+        }
+        return None;
+    };
+    let tex = t.texture();
+    Some(FlipPlane {
+        image: tex.image,
+        extent: extent_of(&t),
+        format: tex.format,
+        src: ui.src,
+        dest: ui.dest,
+        sampled: tex.desc.usage.contains(vk::ImageUsageFlags::SAMPLED),
+        keep: Some(Box::new((t.clone(), tex.clone()))),
+    })
+}
+
+/// Queues the flip of `t` (with `ui` laid over it, a two-plane present);
+/// its epoch if it was queued. `attach`: the window may be made and
+/// attached here (the title's thread); otherwise one not attached skips the
+/// flip (phase B's job on `vk-pipe-submit`).
+fn flip(
+    b: &Backend,
+    frame: u64,
+    t: &Arc<VkTexture>,
+    ui: Option<FlipPlane>,
+    attach: bool,
+) -> Option<GpuEpoch> {
     if !flat(t) {
         skip("the source is not a flat single-sample image");
         return None;
@@ -1265,7 +1314,7 @@ fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>, attach: bool) -> Option<Gpu
     // thread waiting for the card), as D3D12's wait on its fence. The
     // difference of one atomic total, read on this (the presenting) thread.
     let waited = victory_vk::submit::present_wait_total_ns();
-    let presented = b.present(frame as u32, src);
+    let presented = b.present_planes(frame as u32, src, ui);
     let waited = victory_vk::submit::present_wait_total_ns().saturating_sub(waited);
     if waited >= 1000 {
         crate::frame_line::vk_submission_us(1, waited / 1000);
@@ -2190,12 +2239,20 @@ mod tests {
         (a, l)
     }
 
-    /// The title's plane: frame token, then the resources.
+    /// The title's plane, `D3D12XBOX_PRESENT_PLANE_PARAMETERS` (0x48 bytes,
+    /// as `queue::Plane`).
     #[repr(C)]
     struct Plane {
         token: u64,
         count: u32,
         resources: *const This,
+        src_rects: *const [i32; 4],
+        dest: *const [f32; 4],
+        color_space: u32,
+        scale_filter: u32,
+        extended_count: u32,
+        extended: *const u8,
+        flags: u32,
     }
 
     /// PresentX (queue 0xf0) of one plane listing `resource`.
@@ -2205,11 +2262,44 @@ mod tests {
             token: 0,
             count: 1,
             resources: list.as_ptr(),
+            src_rects: std::ptr::null(),
+            dest: std::ptr::null(),
+            color_space: 0,
+            scale_filter: 0,
+            extended_count: 0,
+            extended: std::ptr::null(),
+            flags: 0,
         };
         slot::<extern "system" fn(This, u32, *const Plane, *const u8) -> HRESULT>(q, 0xf0)(
             q,
             1,
             &plane,
+            std::ptr::null(),
+        )
+    }
+
+    /// PresentX (queue 0xf0) of two planes: `scene` (plane 0) and `ui`
+    /// (plane 1, the interface), both SDR, the whole of each, as the
+    /// Series S title presents them (0x48 bytes a plane).
+    fn present_x2(q: This, scene: This, ui: This) -> HRESULT {
+        let (l0, l1) = ([scene], [ui]);
+        let plane = |list: &[This; 1]| Plane {
+            token: 0,
+            count: 1,
+            resources: list.as_ptr(),
+            src_rects: std::ptr::null(),
+            dest: std::ptr::null(),
+            color_space: 0,
+            scale_filter: 0,
+            extended_count: 0,
+            extended: std::ptr::null(),
+            flags: 0,
+        };
+        let planes = [plane(&l0), plane(&l1)];
+        slot::<extern "system" fn(This, u32, *const Plane, *const u8) -> HRESULT>(q, 0xf0)(
+            q,
+            2,
+            planes.as_ptr(),
             std::ptr::null(),
         )
     }
@@ -2286,6 +2376,58 @@ mod tests {
         vvl_clean();
         b.detach_window().expect("detach");
         for o in [l, a, rt, q] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
+    // Series S: a two-plane PresentX (the scene in plane 0, the interface in plane 1) flips
+    // the scene with the interface laid over it (`device::composite`): both flips queued, none
+    // skipped or failed, each laid the plane over, and the stride of the title's plane array is
+    // 0x48 (plane 1's resource is found). VVL clean (with sync validation when
+    // `VICTORY_VK_VVL_SYNC=1` is set for the run).
+    #[test]
+    fn gpu_vk_present_x_with_two_planes_lays_the_interface_over_the_scene() {
+        if !in_vk(
+            &[],
+            "gpu_vk_present_x_with_two_planes_lays_the_interface_over_the_scene",
+        ) {
+            return;
+        }
+        let b = backend();
+        let (width, height) = (128, 96);
+        let scene = render_target(28, width, height);
+        let ui = render_target(28, width, height);
+        let mut memory = Vec::new();
+        let scene_view = render_target_view(scene, &mut memory);
+        let mut ui_memory = Vec::new();
+        let ui_view = render_target_view(ui, &mut ui_memory);
+        let (a0, l0) = clear_list(scene_view, [0.2, 0.6, 0.9, 1.0]);
+        // Premultiplied: half-covering white.
+        let (a1, l1) = clear_list(ui_view, [0.5, 0.5, 0.5, 0.5]);
+        let q = queue(0);
+        execute_lists(q, &[l0, l1]);
+        let (flips0, errors0) = b.submit.flips();
+        let laid0 = victory_vk::device::composite::laid();
+        assert_eq!(present_x2(q, scene, ui), S_OK);
+        assert_eq!(present_x2(q, scene, ui), S_OK);
+        assert!(
+            within(Duration::from_secs(10), || b.submit.flips().0 >= flips0 + 2),
+            "both flips were presented: {:?}",
+            b.submit.flips()
+        );
+        assert_eq!(b.submit.flips(), (flips0 + 2, errors0), "none failed");
+        let n = counts();
+        assert_eq!(n.queued, 2, "two flips queued: {n:?}");
+        assert!(n.skipped.is_empty(), "nothing skipped: {n:?}");
+        assert_eq!(
+            victory_vk::device::composite::laid(),
+            laid0 + 2,
+            "the interface plane was laid over both flips"
+        );
+        vvl_clean();
+        b.detach_window().expect("detach");
+        for o in [l0, a0, l1, a1, scene, ui, q] {
             assert_eq!(release(o), 0);
         }
         vvl_clean();

@@ -1506,27 +1506,37 @@ mod coalesce {
     /// this one the title waits for the last one's job (`wait_done`). A
     /// captured frame, or one before the window is attached, runs inline
     /// after a drain.
-    pub(super) fn present(graphics: bool, frame: u64, resource: Option<This>) {
+    pub(super) fn present(
+        graphics: bool,
+        frame: u64,
+        resource: Option<This>,
+        ui: Option<crate::queue::UiPlane>,
+    ) {
         let Some(p) = pipe::q() else {
-            crate::vklist::flip::present(graphics, frame, resource);
+            crate::vklist::flip::present(graphics, frame, resource, ui);
             return;
         };
-        match crate::vklist::flip::present_split(graphics, frame, resource) {
+        match crate::vklist::flip::present_split(graphics, frame, resource, ui) {
             crate::vklist::flip::PresentSplit::Done => {}
             crate::vklist::flip::PresentSplit::Inline => {
                 pipe::drain(pipe::DrainWhy::Present);
-                crate::vklist::flip::present(graphics, frame, resource);
+                crate::vklist::flip::present(graphics, frame, resource, ui);
             }
             crate::vklist::flip::PresentSplit::Job(job) => {
                 pipe::wait_present(p);
-                if let Some(r) = resource {
-                    crate::object::add_ref(r);
-                }
-                let res = resource.map(|r| r as usize);
+                // The job holds the title's objects of both planes.
+                let held: Vec<usize> = resource
+                    .into_iter()
+                    .chain(ui.map(|u| u.resource))
+                    .map(|r| {
+                        crate::object::add_ref(r);
+                        r as usize
+                    })
+                    .collect();
                 let seq = pipe::push(p, JobKind::Present, Push::Block, move || {
                     victory_vk::pipe::phase(Phase::Present);
                     job();
-                    if let Some(r) = res {
+                    for r in held {
                         super::com_release(r as This);
                     }
                 });
@@ -2209,8 +2219,13 @@ pub(crate) fn pipe_present_on() -> bool {
 /// T2.3 v2 phase B: `PresentX`'s vk side with [`pipe_present_on`] (see
 /// `coalesce::present`).
 #[cfg(windows)]
-pub(crate) fn pipe_present(graphics: bool, frame: u64, resource: Option<This>) {
-    coalesce::present(graphics, frame, resource);
+pub(crate) fn pipe_present(
+    graphics: bool,
+    frame: u64,
+    resource: Option<This>,
+    ui: Option<crate::queue::UiPlane>,
+) {
+    coalesce::present(graphics, frame, resource, ui);
 }
 
 /// B1: every parked `ExecuteCommandLists` goes to the submitter now, for
