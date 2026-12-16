@@ -762,12 +762,17 @@ impl Twin {
         if !copies.is_empty() && !progs.is_empty() {
             rec.full_barrier();
         }
-        // AMD blocker 2: a D24 plane made as D32S8 keeps D24's steps (the
-        // program writes `to24(c) / 16777215`, what a D24 plane holds).
+        // Native D24 planes quantize incoming depths to 24-bit unorm steps, so
+        // `TWIN_BACK_FS` writes `to24(c) / 16777215`. An emulated D24 plane on
+        // `D32_SFLOAT_S8_UINT` (AMD blocker 2) stores raw `f32` without 24-bit
+        // unorm quantization: writing `to24(c) / 16777215` differs from
+        // `c / 65535.0` by up to 252 ULPs and breaks `EQUAL` depth tests on
+        // the `dxgi=45` (`console=118`) tiled-lighting target, so write
+        // `c / 65535.0` (`bits24 = false`) instead.
         let bits24 = matches!(
             depth.format,
             vk::Format::D24_UNORM_S8_UINT | vk::Format::X8_D24_UNORM_PACK32
-        ) || victory_vk::fmt::emulated_d24(depth.desc.dxgi, depth.format);
+        );
         for s in progs {
             let twin = s.0;
             let mut done = true;
