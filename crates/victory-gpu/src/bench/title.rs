@@ -677,6 +677,13 @@ struct CamHold {
     /// The camera is flown ([`update_camera`] moved it): the title shows
     /// it a frame or two late, so the check allows for that.
     flying: bool,
+    /// One put a frame ([`super::fly`], `VICTORY_BENCH_CAM_GUARD`).
+    gate: super::fly::FrameGate,
+    /// Where the camera was put lately (the re-show's measure).
+    recent: super::fly::Recent,
+    /// The puts' figures since the last `BENCH_CAM state=stats`.
+    stats: super::fly::PutStats,
+    stats_at: Option<Instant>,
 }
 
 static CAM: Mutex<CamHold> = Mutex::new(CamHold {
@@ -686,6 +693,10 @@ static CAM: Mutex<CamHold> = Mutex::new(CamHold {
     checked: false,
     seldom: None,
     flying: false,
+    gate: super::fly::FrameGate::new(),
+    recent: super::fly::Recent::new(),
+    stats: super::fly::PutStats::new(),
+    stats_at: None,
 });
 
 /// The bench wants this fixed camera from now on (none: the game's own).
@@ -696,6 +707,9 @@ pub(super) fn want_camera(v: Option<Cam>) {
         c.checked = false;
         c.since = Some(Instant::now());
         c.flying = false;
+        c.gate.reset();
+        c.recent.clear();
+        c.stats.forget_place();
     }
 }
 
@@ -823,6 +837,10 @@ fn step_camera(t: &Title) {
         (Some(v), None) => match t.make_camera(&v) {
             Ok(n) => {
                 c.camera = Some(n);
+                c.gate.reset();
+                c.recent.clear();
+                c.recent.push(v.at);
+                c.stats.forget_place();
                 tracing::info!(
                     "BENCH_CAM state=made camera={n} at={} towards={}",
                     v3(v.at),
@@ -845,23 +863,52 @@ fn step_camera(t: &Title) {
             } else {
                 v
             };
+            let guard = super::fly::guard_on();
+            // The scripts run dozens of times a frame and each run calls
+            // here: the camera and the focus are put once per engine frame
+            // and clock tick, not once per run.
+            if guard && !c.gate.fresh(super::engine_clock()) {
+                c.stats.dups += 1;
+                return;
+            }
             t.put_camera(n, &v);
             t.focus(v.at);
+            c.stats.put(v.at);
+            c.recent.push(v.at);
             let now = Instant::now();
+            if c.flying && c.stats_at.is_none_or(|s| now - s >= STATS_EVERY) {
+                if c.stats_at.is_some() {
+                    tracing::info!("BENCH_CAM state=stats {}", c.stats.take());
+                }
+                c.stats_at = Some(now);
+            }
             if c.seldom.is_some_and(|s| now - s < HOLD_EVERY) {
                 return;
             }
             c.seldom = Some(now);
             let (seen, towards, wide) = t.view();
-            let off = ((seen[0] - v.at[0]).powi(2)
+            let off_latest = ((seen[0] - v.at[0]).powi(2)
                 + (seen[1] - v.at[1]).powi(2)
                 + (seen[2] - v.at[2]).powi(2))
             .sqrt();
+            // The picture's camera trails the put by a frame or two (more on
+            // a long frame): near any place put in the last second is shown.
+            let off = if guard {
+                c.recent.nearest(seen)
+            } else {
+                off_latest
+            };
             // The title's scripts turn script cameras off at the end of a scene.
-            // (Idempotent, and at most every HOLD_EVERY, so a flown camera
-            // trailing by a few metres may trip it harmlessly.)
+            // The re-show is a camera cut for the title, so it is only made
+            // when the camera really is not shown (`fly` module doc).
             if off > 5.0 {
                 t.show_cameras(true);
+                c.stats.reshows += 1;
+                tracing::info!(
+                    "BENCH_CAM state=reshow off_m={off:.2} latest_m={off_latest:.2} seen_from={} put={}",
+                    v3(seen),
+                    v3(v.at)
+                );
             }
             if !c.checked && c.since.is_some_and(|s| now - s > Duration::from_secs(1)) {
                 c.checked = true;
@@ -885,6 +932,8 @@ fn step_camera(t: &Title) {
 }
 
 const HOLD_EVERY: Duration = Duration::from_millis(500);
+/// How often a flown camera's `BENCH_CAM state=stats` line is made.
+const STATS_EVERY: Duration = Duration::from_secs(5);
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 const RECORD_SAMPLE_EVERY: Duration = Duration::from_millis(250);
 const RECORD_MIN_MOVE_M: f64 = 1.5;
