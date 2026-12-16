@@ -141,6 +141,8 @@ struct Snap {
     rb: [u64; 8],
     /// H32: `victory_mem::committed::cache_totals`.
     qc: [u64; 7],
+    /// H33: `victory_mem::committed::live_block_totals`.
+    lb: [u64; 3],
 }
 
 impl Snap {
@@ -151,6 +153,7 @@ impl Snap {
             pool: victory_vk::tex::pool::totals(),
             rb: victory_mem::engine::rearm_batch_totals(),
             qc: victory_mem::committed::cache_totals(),
+            lb: victory_mem::committed::live_block_totals(),
         }
     }
 
@@ -162,6 +165,7 @@ impl Snap {
             pool: std::array::from_fn(|i| self.pool[i].wrapping_sub(before.pool[i])),
             rb: std::array::from_fn(|i| self.rb[i].wrapping_sub(before.rb[i])),
             qc: std::array::from_fn(|i| self.qc[i].wrapping_sub(before.qc[i])),
+            lb: std::array::from_fn(|i| self.lb[i].wrapping_sub(before.lb[i])),
         }
     }
 
@@ -336,6 +340,14 @@ fn maybe_report() {
             d.qc[5],
             d.qc[6],
             victory_mem::committed::verified_spans()
+        ),
+        // H33: `XMemAllocDefault`'s Rust-heap blocks noted live (table hits).
+        live = %format_args!(
+            "on={} noted={} mb={} forgotten={}",
+            u8::from(victory_mem::committed::live_blocks_enabled()),
+            d.lb[0],
+            d.lb[1] >> 20,
+            d.lb[2]
         ),
         max = %max,
         "vk h31 tex_hook: the texture walk on vk-pipe-submit (10 s; *_cpu_ms summed over threads; max = the slowest call's parts)"
