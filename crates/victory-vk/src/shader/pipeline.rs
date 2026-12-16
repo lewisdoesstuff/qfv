@@ -102,6 +102,76 @@ pub fn robustness(robust: bool) -> vk::PipelineRobustnessCreateInfoEXT<'static> 
         .images(vk::PipelineRobustnessImageBehaviorEXT::DISABLED)
 }
 
+/// Whether the device has `VK_EXT_pipeline_robustness` on with its feature
+/// (set by `Device::new`; true until then, the NVIDIA case). Without it
+/// (AMD, 12-16) no [`robustness`] structure may be chained: every stage then
+/// keeps the device-wide robustBufferAccess / robustBufferAccess2, which is
+/// correct, only more robust than asked.
+static PIPELINE_ROBUSTNESS: AtomicBool = AtomicBool::new(true);
+
+/// Called by `Device::new` with what the device turned on.
+pub fn set_pipeline_robustness(on: bool) {
+    PIPELINE_ROBUSTNESS.store(on, Ordering::Relaxed);
+}
+
+/// See [`set_pipeline_robustness`].
+pub fn pipeline_robustness() -> bool {
+    PIPELINE_ROBUSTNESS.load(Ordering::Relaxed)
+}
+
+/// `rob` as the head of a `pNext` chain (a stage's, set by hand): its
+/// address with pipeline robustness on, else null (nothing chained).
+pub fn robustness_p_next(
+    rob: &mut vk::PipelineRobustnessCreateInfoEXT<'_>,
+) -> *const std::ffi::c_void {
+    robustness_p_next_if(pipeline_robustness(), rob)
+}
+
+fn robustness_p_next_if(
+    on: bool,
+    rob: &mut vk::PipelineRobustnessCreateInfoEXT<'_>,
+) -> *const std::ffi::c_void {
+    if on {
+        std::ptr::from_mut(rob).cast_const().cast()
+    } else {
+        std::ptr::null()
+    }
+}
+
+/// `.push_next(rob)` for a [`robustness`] structure, only on a device with
+/// pipeline robustness ([`pipeline_robustness`]).
+pub trait WithRobustness<'a>: Sized {
+    fn with_robustness(self, rob: &'a mut vk::PipelineRobustnessCreateInfoEXT<'static>) -> Self {
+        self.with_robustness_if(pipeline_robustness(), rob)
+    }
+
+    fn with_robustness_if(
+        self,
+        on: bool,
+        rob: &'a mut vk::PipelineRobustnessCreateInfoEXT<'static>,
+    ) -> Self;
+}
+
+impl<'a> WithRobustness<'a> for vk::PipelineShaderStageCreateInfo<'a> {
+    fn with_robustness_if(
+        self,
+        on: bool,
+        rob: &'a mut vk::PipelineRobustnessCreateInfoEXT<'static>,
+    ) -> Self {
+        if on { self.push_next(rob) } else { self }
+    }
+}
+
+impl<'a> WithRobustness<'a> for vk::GraphicsPipelineCreateInfo<'a> {
+    fn with_robustness_if(
+        self,
+        on: bool,
+        rob: &'a mut vk::PipelineRobustnessCreateInfoEXT<'static>,
+    ) -> Self {
+        if on { self.push_next(rob) } else { self }
+    }
+}
+
 /// `VICTORY_VK_ROBUST_ALL=1` (Neon 12-03): every stage reads storage and
 /// uniform buffers with robustBufferAccess2, so a zero or out-of-range buffer
 /// descriptor reads zeros instead of faulting (an A/B for the device losses;
@@ -2426,7 +2496,7 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
         .name(c"main")
-        .push_next(&mut rob);
+        .with_robustness(&mut rob);
     if wave != 0 {
         stage = stage.push_next(&mut size);
     }
@@ -2865,7 +2935,7 @@ fn build_graphics_monolithic(
                 .stage(stage_flag(*stage))
                 .module(modules.make(spirv)?)
                 .name(c"main")
-                .push_next(rob),
+                .with_robustness(rob),
         );
     }
 
@@ -2982,7 +3052,7 @@ fn build_graphics_monolithic(
         .dynamic_state(&dynamic)
         .layout(j.layout)
         .push_next(&mut rendering)
-        .push_next(&mut vi_rob);
+        .with_robustness(&mut vi_rob);
     if !mesh {
         ci = ci.vertex_input_state(&vi).input_assembly_state(&ia);
     }
@@ -3228,7 +3298,7 @@ fn vertex_lib(sh: &Shared, k: &VertexLib, how: How<'_>) -> Result<(vk::Pipeline,
         .input_assembly_state(&ia)
         .dynamic_state(&dynamic)
         .push_next(&mut lib)
-        .push_next(&mut rob)
+        .with_robustness(&mut rob)
         .push_next(&mut fb_info);
     let p = create_graphics(sh, &ci)?;
     Ok((p, Feedback::of(&fb)))
@@ -3268,7 +3338,7 @@ fn pre_lib(
                 .stage(stage_flag(stage))
                 .module(modules.make(spirv)?)
                 .name(c"main")
-                .push_next(rob),
+                .with_robustness(rob),
         );
     }
     let mut conservative = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
@@ -3382,7 +3452,7 @@ fn frag_lib(
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(modules.make(spirv)?)
                 .name(c"main")
-                .push_next(&mut rob),
+                .with_robustness(&mut rob),
         );
     }
     let d = &k.depth_stencil;
@@ -4875,6 +4945,36 @@ mod tests {
                 .collect();
         }
         found
+    }
+
+    #[test]
+    fn vk_cpu_robustness_is_chained_only_with_pipeline_robustness() {
+        // AMD (12-16): without VK_EXT_pipeline_robustness no
+        // `VkPipelineRobustnessCreateInfoEXT` is in any pNext chain.
+        let mut rob = robustness(true);
+        let stage =
+            vk::PipelineShaderStageCreateInfo::default().with_robustness_if(false, &mut rob);
+        assert!(stage.p_next.is_null());
+        let mut rob = robustness(true);
+        let want = (&raw const rob).cast::<std::ffi::c_void>();
+        let stage = vk::PipelineShaderStageCreateInfo::default().with_robustness_if(true, &mut rob);
+        assert_eq!(stage.p_next, want);
+        let mut rob = robustness(false);
+        let ci = vk::GraphicsPipelineCreateInfo::default().with_robustness_if(false, &mut rob);
+        assert!(ci.p_next.is_null());
+        let mut rob = robustness(false);
+        let want = (&raw const rob).cast::<std::ffi::c_void>();
+        let ci = vk::GraphicsPipelineCreateInfo::default().with_robustness_if(true, &mut rob);
+        assert_eq!(ci.p_next, want);
+        let mut rob = robustness(false);
+        assert!(robustness_p_next_if(false, &mut rob).is_null());
+        let want = (&raw const rob).cast::<std::ffi::c_void>();
+        assert_eq!(robustness_p_next_if(true, &mut rob), want);
+        // Until a device says otherwise, the NVIDIA case (chained).
+        let mut rob = robustness(false);
+        let mut chained = vk::PipelineShaderStageCreateInfo::default();
+        chained.p_next = robustness_p_next(&mut rob);
+        assert_eq!(chained.p_next.is_null(), !pipeline_robustness());
     }
 
     #[test]

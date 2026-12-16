@@ -4378,7 +4378,7 @@ mod tests {
             // read by the create call below, while `rob` is alive).
             let mut rob = crate::shader::pipeline::robustness(false);
             let mut ci = ci;
-            ci[0].stage.p_next = (&raw mut rob).cast::<std::ffi::c_void>();
+            ci[0].stage.p_next = crate::shader::pipeline::robustness_p_next(&mut rob);
             // SAFETY: valid create info; the module is no longer needed after.
             let pipe = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) }
                 .map_err(|(_, r)| r)

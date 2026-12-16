@@ -1443,7 +1443,7 @@ impl XlatGpu {
             .stage(stage_ci)
             .layout(layout)];
         let mut rob = crate::shader::pipeline::robustness(false);
-        ci[0].stage.p_next = (&raw mut rob).cast::<std::ffi::c_void>();
+        ci[0].stage.p_next = crate::shader::pipeline::robustness_p_next(&mut rob);
         // SAFETY: valid create info.
         let made_p = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
         // SAFETY: not needed after pipeline creation.

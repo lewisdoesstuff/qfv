@@ -607,7 +607,7 @@ fn compute_pipelines(
         })
         .collect();
     for (c, rob) in ci.iter_mut().zip(&mut robs) {
-        c.stage.p_next = std::ptr::from_mut(rob).cast::<std::ffi::c_void>();
+        c.stage.p_next = crate::shader::pipeline::robustness_p_next(rob);
     }
     // SAFETY: valid create infos; `infos`, `robs` outlive the call.
     let pipelines = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };

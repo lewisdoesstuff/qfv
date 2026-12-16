@@ -57,6 +57,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use ash::vk;
 
+use crate::shader::pipeline::WithRobustness;
+
 use crate::device::Device;
 use crate::error::{Error, Result};
 
@@ -284,7 +286,7 @@ impl ClampProgram {
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(module)
                     .name(c"main")
-                    .push_next(&mut rob),
+                    .with_robustness(&mut rob),
             )
             .layout(layout)];
         // SAFETY: valid create info; the module and `rob` outlive the call,

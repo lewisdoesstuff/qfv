@@ -67,6 +67,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
 
+use crate::shader::pipeline::WithRobustness;
+
 use crate::device::Device;
 
 /// What [`record_rgb9e5_pack`] did, for victory-gpu's lines: `[dispatches,
@@ -141,7 +143,7 @@ fn make(d: &ash::Device) -> Option<Packer> {
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(cs)
                 .name(c"main")
-                .push_next(&mut rob),
+                .with_robustness(&mut rob),
         )
         .layout(layout)];
     // SAFETY: valid create info; the module outlives the call.

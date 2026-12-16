@@ -675,6 +675,121 @@ pub const WANTED: &[&str] = &[
     "VK_KHR_push_descriptor",
 ];
 
+/// PCI vendor id of NVIDIA (the card the backend is tuned and verified on).
+pub const NVIDIA: u32 = 0x10de;
+
+/// Whether `VK_EXT_pipeline_robustness` is enabled with its feature on
+/// (AMD's drivers lack it, 12-16).
+fn pipeline_robustness_on(enabled: &[String], feats: &Feats) -> bool {
+    feats.prob.pipeline_robustness == vk::TRUE
+        && enabled.iter().any(|e| e == "VK_EXT_pipeline_robustness")
+}
+
+/// The widest view descriptor the resource heap's 16-byte slots must hold
+/// (`desc::heap::Heap::new`; NVIDIA's are 4 to 16 bytes), and the sizes it
+/// is made of, as `(name, bytes)`.
+pub fn heap_descriptor_sizes(
+    p: &vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'_>,
+) -> [(&'static str, usize); 7] {
+    [
+        ("sampledImage", p.sampled_image_descriptor_size),
+        ("storageImage", p.storage_image_descriptor_size),
+        ("uniformTexelBuffer", p.uniform_texel_buffer_descriptor_size),
+        ("storageTexelBuffer", p.storage_texel_buffer_descriptor_size),
+        ("uniformBuffer", p.uniform_buffer_descriptor_size),
+        ("storageBuffer", p.storage_buffer_descriptor_size),
+        (
+            "accelerationStructure",
+            p.acceleration_structure_descriptor_size,
+        ),
+    ]
+}
+
+/// What an AMD (or any non-NVIDIA) card lacks of the backend's NVIDIA
+/// shape, printed once at device creation (12-16 audit): the fixed
+/// extensions it has not, the descriptor sizes the resource heap's 16-byte
+/// slots must hold, and depth formats the title's targets map to.
+fn compat_report(
+    instance: &ash::Instance,
+    pdev: vk::PhysicalDevice,
+    props: &vk::PhysicalDeviceProperties,
+    enabled: &[String],
+    feats: &Feats,
+) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let name = props
+            .device_name_as_c_str()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let missing: Vec<&str> = WANTED
+            .iter()
+            .copied()
+            .filter(|n| !enabled.iter().any(|e| e == n))
+            .collect();
+        let mut db = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut db);
+        // SAFETY: a plain query into a valid chain.
+        unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
+        let sizes = heap_descriptor_sizes(&db);
+        let widest = sizes.iter().map(|s| s.1).max().unwrap_or(0);
+        let robust = [
+            ("robustUniformTexelBuffer", db.robust_uniform_texel_buffer_descriptor_size),
+            ("robustStorageTexelBuffer", db.robust_storage_texel_buffer_descriptor_size),
+            ("robustUniformBuffer", db.robust_uniform_buffer_descriptor_size),
+            ("robustStorageBuffer", db.robust_storage_buffer_descriptor_size),
+        ];
+        let depth = |f: vk::Format| {
+            // SAFETY: plain query.
+            let fp = unsafe { instance.get_physical_device_format_properties(pdev, f) };
+            fp.optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        };
+        let d24s8 = depth(vk::Format::D24_UNORM_S8_UINT);
+        let x8d24 = depth(vk::Format::X8_D24_UNORM_PACK32);
+        let d32s8 = depth(vk::Format::D32_SFLOAT_S8_UINT);
+        let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v13);
+        // SAFETY: a plain query into a valid chain.
+        unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
+        tracing::warn!(
+            vendor = format_args!("{:#06x}", props.vendor_id),
+            device = %name,
+            missing = ?missing,
+            sizes = ?sizes,
+            robust_sizes = ?robust,
+            widest_view_descriptor = widest,
+            offset_alignment = db.descriptor_buffer_offset_alignment,
+            max_resource_bindings = db.max_resource_descriptor_buffer_bindings,
+            d24s8_attachment = d24s8,
+            x8d24_attachment = x8d24,
+            d32s8_attachment = d32s8,
+            subgroup = ?(v13.min_subgroup_size, v13.max_subgroup_size),
+            pipeline_robustness = pipeline_robustness_on(enabled, feats),
+            "vk: not an NVIDIA card: compatibility report"
+        );
+        eprintln!(
+            "victory-vk: not an NVIDIA card ({name}, vendor {:#06x}): the backend is verified on NVIDIA only",
+            props.vendor_id
+        );
+        eprintln!("victory-vk:   fixed extensions it lacks: {missing:?}");
+        eprintln!(
+            "victory-vk:   view descriptor sizes {sizes:?}, robust {robust:?}, offset alignment {}",
+            db.descriptor_buffer_offset_alignment
+        );
+        if widest > 16 {
+            eprintln!(
+                "victory-vk:   BLOCKER: the resource heap's slots are 16 bytes (NVIDIA's descriptors); this card's widest view descriptor is {widest} bytes, so the heap cannot be made"
+            );
+        }
+        if !d24s8 {
+            eprintln!(
+                "victory-vk:   BLOCKER: D24_UNORM_S8_UINT is no depth attachment here (X8_D24 {x8d24}, D32_SFLOAT_S8_UINT {d32s8}); the title's 24-bit depth targets map to it (fmt.rs)"
+            );
+        }
+    });
+}
+
 /// The resource descriptor buffers a recording binds at once: the heap and the
 /// bounded root views' set (D3, main 12-02).
 pub const MIN_RESOURCE_DESCRIPTOR_BUFFER_BINDINGS: u32 = 2;
@@ -1107,6 +1222,25 @@ impl Device {
             feature = feats.compress.image_compression_control == vk::TRUE,
             "vk: VK_EXT_image_compression_control (alias pool targets without compression, VICTORY_VK_ALIAS_NO_DCC)"
         );
+        // AMD (12-16): a card without VK_EXT_pipeline_robustness gets no
+        // per-stage robustness structure (`shader::pipeline::WithRobustness`);
+        // its stages keep the device-wide robustBufferAccess(2).
+        let pipeline_robustness = pipeline_robustness_on(&enabled, &feats);
+        crate::shader::pipeline::set_pipeline_robustness(pipeline_robustness);
+        if !pipeline_robustness {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "vk: no VK_EXT_pipeline_robustness: every stage keeps the device-wide robustBufferAccess2 (no per-stage robustness)"
+                );
+                eprintln!(
+                    "victory-vk: no VK_EXT_pipeline_robustness: every stage keeps the device-wide robustBufferAccess2"
+                );
+            });
+        }
+        if props.vendor_id != NVIDIA {
+            compat_report(&instance, pdev, &props, &enabled, &feats);
+        }
         crate::sync::set_fault_source(crate::sync::FaultSource {
             device: device.clone(),
             fault: (on("VK_EXT_device_fault") && feats.fault.device_fault != 0)
@@ -1157,6 +1291,13 @@ impl Device {
 
     pub fn has(&self, ext: &str) -> bool {
         self.exts.contains(ext)
+    }
+
+    /// `VK_EXT_pipeline_robustness` is on with its feature: pipelines chain
+    /// a per-stage [`crate::shader::pipeline::robustness`]. False on AMD's
+    /// drivers (12-16): every stage keeps the device-wide robustness.
+    pub fn pipeline_robustness(&self) -> bool {
+        pipeline_robustness_on(&self.enabled, &self.feats)
     }
 
     /// Wave 18A: `VK_KHR_maintenance8` is on with its feature: a depth or
@@ -1461,7 +1602,7 @@ impl Device {
     /// Driver version as NVIDIA prints it (major.minor).
     pub fn driver_version(&self) -> String {
         let v = self.props.driver_version;
-        if self.props.vendor_id == 0x10de {
+        if self.props.vendor_id == NVIDIA {
             format!("{}.{:02}", v >> 22, (v >> 14) & 0xff)
         } else {
             format!("{v:#x}")
@@ -1506,7 +1647,21 @@ mod tests {
         // each stage's behaviour (pipeline robustness, WP-21).
         assert_eq!(d.feats.core.features.robust_buffer_access, 1);
         assert_eq!(d.feats.robust2.robust_buffer_access2, 1);
-        assert_eq!(d.feats.prob.pipeline_robustness, 1);
+        // Per-stage robustness where the card has VK_EXT_pipeline_robustness
+        // (NVIDIA); AMD's drivers lack it (12-16): then nothing is chained
+        // and the stages keep the device-wide robustness.
+        assert_eq!(
+            d.pipeline_robustness(),
+            d.has("VK_EXT_pipeline_robustness"),
+            "pipeline robustness is on exactly where the card has it"
+        );
+        assert_eq!(
+            crate::shader::pipeline::pipeline_robustness(),
+            d.pipeline_robustness()
+        );
+        if d.props.vendor_id == super::NVIDIA {
+            assert_eq!(d.feats.prob.pipeline_robustness, 1);
+        }
         // D3: the heap and the root views' set are two resource buffers.
         assert!(
             super::max_resource_descriptor_buffer_bindings(&d.instance, d.pdev)
@@ -1540,6 +1695,51 @@ mod tests {
         assert!(chained(&mut *f, true));
         assert!(!chained(&mut *f, false));
         assert!(WANTED.contains(&"VK_EXT_image_compression_control"));
+    }
+
+    #[test]
+    fn vk_cpu_pipeline_robustness_needs_the_extension_and_its_feature() {
+        // AMD (12-16): no VK_EXT_pipeline_robustness, so the structure is
+        // never chained (its feature stays 0: `link` leaves it out).
+        let ext = |on: bool| -> Vec<String> {
+            if on {
+                vec!["VK_EXT_pipeline_robustness".into()]
+            } else {
+                Vec::new()
+            }
+        };
+        let mut f = Box::<Feats>::default();
+        assert!(!super::pipeline_robustness_on(&ext(true), &f));
+        f.prob.pipeline_robustness = vk::TRUE;
+        assert!(super::pipeline_robustness_on(&ext(true), &f));
+        assert!(!super::pipeline_robustness_on(&ext(false), &f));
+        // Without the extension the feature structure is not in the chain.
+        let mut g = Box::<Feats>::default();
+        let none = |_: &str| false;
+        let mut p = g.link(&none, false) as *const vk::BaseOutStructure<'static>;
+        let want = (&raw const g.prob).cast::<vk::BaseOutStructure<'static>>();
+        while !p.is_null() {
+            assert_ne!(p, want);
+            // SAFETY: `link` chained `g`'s own structures.
+            p = unsafe { (*p).p_next }.cast_const();
+        }
+    }
+
+    #[test]
+    fn vk_cpu_heap_descriptor_sizes_name_every_view_type() {
+        // The compat report's widest view descriptor: AMD's 32-byte images
+        // pass the heap's 16-byte slots (the blocker it names).
+        let mut p = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        p.sampled_image_descriptor_size = 32;
+        p.storage_image_descriptor_size = 32;
+        p.uniform_buffer_descriptor_size = 16;
+        p.storage_buffer_descriptor_size = 16;
+        p.uniform_texel_buffer_descriptor_size = 16;
+        p.storage_texel_buffer_descriptor_size = 16;
+        p.acceleration_structure_descriptor_size = 16;
+        let s = super::heap_descriptor_sizes(&p);
+        assert_eq!(s.iter().map(|x| x.1).max(), Some(32));
+        assert_eq!(s.len(), 7);
     }
 }
 

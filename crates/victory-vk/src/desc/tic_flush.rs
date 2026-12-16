@@ -40,6 +40,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use ash::vk;
 
+use crate::shader::pipeline::WithRobustness;
+
 use crate::device::Device;
 use crate::error::{Error, Result};
 
@@ -275,7 +277,7 @@ pub fn carrier_pipeline(
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
         .name(c"main")
-        .push_next(&mut rob);
+        .with_robustness(&mut rob);
     let ci = vk::ComputePipelineCreateInfo::default()
         .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
         .stage(stage)

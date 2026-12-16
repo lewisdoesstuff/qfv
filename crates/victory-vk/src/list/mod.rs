@@ -755,7 +755,7 @@ mod stage_track_tests {
 use crate::error::{Error, Result};
 use crate::mem::staging::Ticket;
 use crate::shader::layout::Stage;
-use crate::shader::pipeline::Pipeline;
+use crate::shader::pipeline::{Pipeline, WithRobustness};
 use crate::sync::{ConsoleBarrier, Tracker};
 
 pub use indirect::{ClampEntry, Indirect};
@@ -889,7 +889,7 @@ impl ValueWriter {
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(module)
                     .name(c"main")
-                    .push_next(&mut rob),
+                    .with_robustness(&mut rob),
             )
             .layout(layout)];
         // SAFETY: valid create info; the module and `rob` outlive the call,
@@ -994,7 +994,7 @@ fn depth24(d: &ash::Device) -> Option<&'static Depth24> {
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(module)
                     .name(c"main")
-                    .push_next(&mut rob),
+                    .with_robustness(&mut rob),
             )
             .layout(layout)];
         // SAFETY: valid create info; the module outlives the call.

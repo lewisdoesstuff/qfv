@@ -2507,6 +2507,7 @@ pub fn build_tlases_from_buffers(
 mod tests {
     use super::*;
     use crate::device::bytes_of;
+    use crate::shader::pipeline::WithRobustness;
     use crate::testkit::Kit;
 
     fn inst(custom_index: u32, mask: u8, flags: u32, x: f32) -> Instance {
@@ -3090,7 +3091,7 @@ mod tests {
                         .stage(vk::ShaderStageFlags::COMPUTE)
                         .module(module)
                         .name(c"main")
-                        .push_next(&mut rob),
+                        .with_robustness(&mut rob),
                 )
                 .layout(layout)];
             let pipe = d
@@ -3263,7 +3264,7 @@ mod tests {
                         .stage(vk::ShaderStageFlags::COMPUTE)
                         .module(module)
                         .name(c"main")
-                        .push_next(&mut rob),
+                        .with_robustness(&mut rob),
                 )
                 .layout(layout)];
             let pipe = d
@@ -3407,7 +3408,7 @@ mod tests {
                         .stage(vk::ShaderStageFlags::COMPUTE)
                         .module(module)
                         .name(c"main")
-                        .push_next(&mut rob),
+                        .with_robustness(&mut rob),
                 )
                 .layout(layout)];
             let pipe = d
@@ -3609,7 +3610,7 @@ mod tests {
                         .stage(vk::ShaderStageFlags::COMPUTE)
                         .module(module)
                         .name(c"main")
-                        .push_next(&mut rob),
+                        .with_robustness(&mut rob),
                 )
                 .layout(layout)];
             let pipe = d

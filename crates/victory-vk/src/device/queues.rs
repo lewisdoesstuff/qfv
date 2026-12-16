@@ -672,6 +672,60 @@ mod tests {
         }
     }
 
+    /// 12-16 audit: AMD's tables. Adrenalin: one G+C+T+S queue, a C+T+S
+    /// family, one or two SDMA (T+S) queues. RADV: the SDMA family without
+    /// SPARSE_BINDING and a sparse-only family. The default modes come up on
+    /// each (the copy lane on the graphics queue when no copy family has
+    /// sparse binding; the ring lane only with a second copy queue); only
+    /// `legacy` (three queues of family 0) is refused.
+    #[test]
+    fn vk_cpu_amd_queue_tables_plan_without_a_second_copy_queue() {
+        use vk::QueueFlags as F;
+        let adrenalin = |sdma: u32| {
+            vec![
+                fam(FLAGS, 1),
+                fam(F::COMPUTE | F::TRANSFER | F::SPARSE_BINDING, 2),
+                fam(F::TRANSFER | F::SPARSE_BINDING, sdma),
+            ]
+        };
+        let p = Plan::with_ring(&adrenalin(1), false, Mode::SingleGr, false, true).unwrap();
+        assert_eq!(
+            (p.graphics, p.compute, p.transfer),
+            ((0, 0), (0, 0), (2, 0))
+        );
+        assert_eq!(p.ring, None, "one SDMA queue: no ring lane");
+        assert_eq!(p.background, Some((1, 0)));
+        assert_eq!(p.present, None);
+        assert_eq!(
+            p.create,
+            vec![(0, vec![1.0]), (2, vec![1.0]), (1, vec![0.0])]
+        );
+        let p = Plan::with_ring(&adrenalin(2), false, Mode::SingleGr, false, true).unwrap();
+        assert_eq!(p.ring, Some((2, 1)));
+        assert_eq!(p.create[1], (2, vec![1.0, 1.0]));
+        // A dedicated present queue asked for: family 0 has no room, none.
+        let p = Plan::with_ring(&adrenalin(1), false, Mode::SingleGr, true, true).unwrap();
+        assert_eq!(p.present, None);
+        assert_eq!(p.create[0], (0, vec![1.0]));
+        let p = Plan::with_ring(&adrenalin(1), false, Mode::AsyncCompute, false, true).unwrap();
+        assert_eq!(p.compute, (1, 0));
+        assert_eq!(p.background, Some((1, 1)));
+        assert_eq!(p.count, 2);
+        assert!(Plan::new(&adrenalin(1), false, Mode::Legacy, false).is_err());
+
+        let radv = [
+            fam(FLAGS, 1),
+            fam(F::COMPUTE | F::TRANSFER | F::SPARSE_BINDING, 4),
+            fam(F::TRANSFER, 1),
+            fam(F::SPARSE_BINDING, 1),
+        ];
+        let p = Plan::with_ring(&radv, false, Mode::SingleGr, false, true).unwrap();
+        assert_eq!(p.transfer, (0, 0), "no T+S copy family: the graphics queue");
+        assert_eq!(p.ring, None);
+        assert_eq!(p.background, Some((1, 0)));
+        assert_eq!(p.create, vec![(0, vec![1.0]), (1, vec![0.0])]);
+    }
+
     #[test]
     fn vk_cpu_single_gr_with_a_dedicated_present_queue() {
         let p = Plan::new(&nvidia(), false, Mode::SingleGr, true).unwrap();

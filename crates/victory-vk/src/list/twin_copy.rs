@@ -182,7 +182,7 @@ fn make(d: &ash::Device) -> Option<Programs> {
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(cs)
                 .name(c"main")
-                .push_next(&mut rob),
+                .with_robustness(&mut rob),
         )
         .layout(into_layout)];
     // SAFETY: valid create info; the module outlives the call.
@@ -244,12 +244,12 @@ impl Programs {
                 .stage(vk::ShaderStageFlags::VERTEX)
                 .module(self.vs)
                 .name(c"main")
-                .push_next(&mut rob_v),
+                .with_robustness(&mut rob_v),
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(fs)
                 .name(c"main")
-                .push_next(&mut rob_f),
+                .with_robustness(&mut rob_f),
         ];
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default()

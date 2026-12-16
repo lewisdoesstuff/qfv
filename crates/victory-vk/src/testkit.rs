@@ -17,6 +17,7 @@ use ash::vk;
 
 use crate::device::{Buf, Device, Options};
 use crate::shader::layout::{HEAP_SET, RootLayout};
+use crate::shader::pipeline::WithRobustness;
 use crate::shader::reflect;
 
 /// A view at a heap index.
@@ -325,7 +326,7 @@ impl Kit {
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
             .name(c"main")
-            .push_next(&mut rob);
+            .with_robustness(&mut rob);
         if wave_size != 0 {
             stage = stage.push_next(&mut size);
         }

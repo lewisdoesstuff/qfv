@@ -42,6 +42,8 @@
 
 use ash::vk;
 
+use crate::shader::pipeline::WithRobustness;
+
 use super::Accel;
 use crate::device::Device;
 
@@ -869,7 +871,7 @@ impl RemapPass {
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(module)
                     .name(c"main")
-                    .push_next(&mut rob),
+                    .with_robustness(&mut rob),
             )
             .layout(layout)];
         // SAFETY: valid create info; the module and `rob` outlive the call,
@@ -1428,7 +1430,7 @@ mod tests {
                         .stage(vk::ShaderStageFlags::COMPUTE)
                         .module(module)
                         .name(c"main")
-                        .push_next(&mut rob),
+                        .with_robustness(&mut rob),
                 )
                 .layout(layout)];
             let pipe = d
@@ -1644,7 +1646,7 @@ mod tests {
                         .stage(vk::ShaderStageFlags::COMPUTE)
                         .module(module)
                         .name(c"main")
-                        .push_next(&mut rob),
+                        .with_robustness(&mut rob),
                 )
                 .layout(layout)];
             let pipe = d

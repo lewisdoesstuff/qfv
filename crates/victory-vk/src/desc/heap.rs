@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ash::vk;
 
+use crate::shader::pipeline::WithRobustness;
+
 use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
 
@@ -62,6 +64,22 @@ fn dbuf_props(dev: &Device) -> vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'
     };
     props.p_next = std::ptr::null_mut();
     props
+}
+
+/// The size `vkGetDescriptorEXT` writes for a buffer type: with
+/// robustBufferAccess on (always: robustBufferAccess2 needs it) the spec's
+/// is the `robust*DescriptorSize`. Off NVIDIA only (12-16 audit), so an
+/// NVIDIA heap is made exactly as before; AMD's drivers report the same
+/// sizes for both today.
+fn buffer_desc_size(dev: &Device, plain: usize, robust: usize) -> usize {
+    if dev.props.vendor_id != crate::device::NVIDIA
+        && dev.feats.core.features.robust_buffer_access == vk::TRUE
+        && robust != 0
+    {
+        robust
+    } else {
+        plain
+    }
 }
 
 fn buf_err(e: String) -> Error {
@@ -528,7 +546,11 @@ impl RootViewSet {
         .map_err(|e| Error::vk("vkCreateDescriptorSetLayout (root views)", e))?;
         let props = dbuf_props(dev);
         let mut layout = RootViewLayout {
-            desc_size: props.storage_buffer_descriptor_size,
+            desc_size: buffer_desc_size(
+                dev,
+                props.storage_buffer_descriptor_size,
+                props.robust_storage_buffer_descriptor_size,
+            ),
             align: props.descriptor_buffer_offset_alignment,
             ..Default::default()
         };
@@ -1157,7 +1179,7 @@ impl AccelTags {
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(module)
                     .name(c"main")
-                    .push_next(&mut rob),
+                    .with_robustness(&mut rob),
             )
             .layout(layout)];
         // SAFETY: valid create info; the module and `rob` outlive the call.
@@ -1204,6 +1226,29 @@ impl AccelTags {
     }
 }
 
+/// Why the card's descriptor writers (B4 `VICTORY_VK_GPU_DESC=1`, true
+/// Architecture A `VICTORY_VK_GPU_DESC_XLAT`) stay off on a card of
+/// `vendor`, or `None` (NVIDIA). 12-16 audit: their programs (`xlat.comp`,
+/// `gpu_desc`) store a verified 16-byte buffer packing, CPU-packed texel and
+/// image descriptors and NVIDIA's null and header layout into the heap; they
+/// were only ever checked against NVIDIA's descriptors. Elsewhere every slot
+/// is written on the host through `vkGetDescriptorEXT` (the driver's own
+/// writer). `VICTORY_VK_GPU_DESC_ANY_VENDOR=1` lifts it (bring-up on another
+/// card).
+fn gpu_desc_vendor_refusal(vendor: u32) -> Option<&'static str> {
+    static ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let any = *ANY.get_or_init(|| {
+        std::env::var("VICTORY_VK_GPU_DESC_ANY_VENDOR").is_ok_and(|v| v.trim() == "1")
+    });
+    gpu_desc_vendor_refusal_with(vendor, any)
+}
+
+fn gpu_desc_vendor_refusal_with(vendor: u32, any_vendor: bool) -> Option<&'static str> {
+    (vendor != crate::device::NVIDIA && !any_vendor).then_some(
+        "not an NVIDIA card: the card's descriptor programs are verified on NVIDIA's descriptors only; the host writes every slot through vkGetDescriptorEXT (VICTORY_VK_GPU_DESC_ANY_VENDOR=1 lifts this)",
+    )
+}
+
 /// Verified direct 16-byte packer for `STORAGE_BUFFER` / `UNIFORM_BUFFER`
 /// descriptors (`VICTORY_VK_FAST_BUF_DESC=0` disables).
 #[derive(Clone, Copy, Debug)]
@@ -1242,10 +1287,16 @@ impl FastBufDesc {
         }
     }
 
+    /// `strict` (off NVIDIA, 12-16 audit): the packing must also hold for
+    /// odd ranges, addresses off 16 bytes and a high address, which the
+    /// NVIDIA cases never asked (another driver may round a range or keep
+    /// fields in the address word): a packing that misses one is refused
+    /// and every write asks the driver.
     fn probe(
         dbuf: &ash::ext::descriptor_buffer::Device,
         ty: vk::DescriptorType,
         size: usize,
+        strict: bool,
     ) -> (Option<Self>, [u8; 16]) {
         const CASES: [(u64, u64); 4] = [
             (0x0000_0010_0000_0000, 0x1000),
@@ -1253,11 +1304,17 @@ impl FastBufDesc {
             (0x0000_0001_2345_6780, 0x4000_0000),
             (0x0000_0000_0002_0010, 0x10),
         ];
-        let mut got = [[0u8; 16]; 4];
+        const STRICT_CASES: [(u64, u64); 4] = [
+            (0x0000_0010_0000_0004, 0x13),
+            (0x0000_0023_4567_89c4, 0x7),
+            (0x0000_7fff_fff0_0000, 0xffff_fff0),
+            (0x0000_0000_0002_0014, 0x1),
+        ];
         if !Self::enabled() || size == 0 || size > 16 {
             return (None, [0u8; 16]);
         }
-        for (i, &(address, len)) in CASES.iter().enumerate() {
+        let driver = |address: u64, len: u64| -> [u8; 16] {
+            let mut out = [0u8; 16];
             let info = vk::DescriptorAddressInfoEXT::default()
                 .address(address)
                 .range(len);
@@ -1273,10 +1330,16 @@ impl FastBufDesc {
             let get = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
             // SAFETY: valid get info; `size <= 16`. (Synthetic addresses:
             // not validated, `crate::device::unvalidated`.)
-            crate::device::unvalidated(|| unsafe {
-                dbuf.get_descriptor(&get, &mut got[i][..size])
-            });
-        }
+            crate::device::unvalidated(|| unsafe { dbuf.get_descriptor(&get, &mut out[..size]) });
+            out
+        };
+        let got = CASES.map(|(address, len)| driver(address, len));
+        let strict_ok = |cand: &FastBufDesc| {
+            !strict
+                || STRICT_CASES
+                    .iter()
+                    .all(|&(a, l)| cand.pack(a, l) == Some(driver(a, l)))
+        };
         let lo0 = u64::from_le_bytes(got[0][..8].try_into().unwrap());
         let hi0 = u64::from_le_bytes(got[0][8..].try_into().unwrap());
         let (a0, l0) = CASES[0];
@@ -1299,6 +1362,7 @@ impl FastBufDesc {
                 .iter()
                 .zip(got.iter())
                 .all(|(&(a, l), expected)| cand.pack(a, l).as_ref() == Some(expected))
+                && strict_ok(&cand)
             {
                 return (Some(cand), got[0]);
             }
@@ -1434,10 +1498,26 @@ impl Heap {
         let sizes = BufferSizes {
             sampled: props.sampled_image_descriptor_size,
             storage_image: props.storage_image_descriptor_size,
-            uniform: props.uniform_buffer_descriptor_size,
-            storage: props.storage_buffer_descriptor_size,
-            uniform_texel: props.uniform_texel_buffer_descriptor_size,
-            storage_texel: props.storage_texel_buffer_descriptor_size,
+            uniform: buffer_desc_size(
+                dev,
+                props.uniform_buffer_descriptor_size,
+                props.robust_uniform_buffer_descriptor_size,
+            ),
+            storage: buffer_desc_size(
+                dev,
+                props.storage_buffer_descriptor_size,
+                props.robust_storage_buffer_descriptor_size,
+            ),
+            uniform_texel: buffer_desc_size(
+                dev,
+                props.uniform_texel_buffer_descriptor_size,
+                props.robust_uniform_texel_buffer_descriptor_size,
+            ),
+            storage_texel: buffer_desc_size(
+                dev,
+                props.storage_texel_buffer_descriptor_size,
+                props.robust_storage_texel_buffer_descriptor_size,
+            ),
         };
         // The acceleration structure joins the list when the device has ray
         // query and its descriptor fits the stride.
@@ -1463,6 +1543,28 @@ impl Heap {
         .max()
         .unwrap_or(0) as u64;
         if widest > SLOT_BYTES {
+            // AMD (12-16 audit): image descriptors are 32 bytes (64 with
+            // FMASK before RDNA3); every heap path keeps 16-byte slots.
+            tracing::error!(
+                vendor = format_args!("{:#06x}", dev.props.vendor_id),
+                sampled = sizes.sampled,
+                storage_image = sizes.storage_image,
+                uniform = sizes.uniform,
+                storage = sizes.storage,
+                uniform_texel = sizes.uniform_texel,
+                storage_texel = sizes.storage_texel,
+                accel = accel_size,
+                "vk: the resource heap's slots are 16 bytes; this card's view descriptors are wider"
+            );
+            eprintln!(
+                "victory-vk: no resource heap: its slots are 16 bytes (NVIDIA's descriptors), this card's widest view descriptor is {widest} bytes (sampled image {}, storage image {}, buffers {}/{}, texel {}/{})",
+                sizes.sampled,
+                sizes.storage_image,
+                sizes.uniform,
+                sizes.storage,
+                sizes.uniform_texel,
+                sizes.storage_texel
+            );
             return Err(Error::Unsupported("a heap descriptor wider than 16 bytes"));
         }
         let stride = widest.max(1);
@@ -1607,10 +1709,20 @@ impl Heap {
             }
         };
 
-        let (fast_storage, s_sample) =
-            FastBufDesc::probe(dbuf, vk::DescriptorType::STORAGE_BUFFER, sizes.storage);
-        let (fast_uniform, u_sample) =
-            FastBufDesc::probe(dbuf, vk::DescriptorType::UNIFORM_BUFFER, sizes.uniform);
+        // Off NVIDIA the packing must hold for odd ranges too (12-16 audit).
+        let strict = dev.props.vendor_id != crate::device::NVIDIA;
+        let (fast_storage, s_sample) = FastBufDesc::probe(
+            dbuf,
+            vk::DescriptorType::STORAGE_BUFFER,
+            sizes.storage,
+            strict,
+        );
+        let (fast_uniform, u_sample) = FastBufDesc::probe(
+            dbuf,
+            vk::DescriptorType::UNIFORM_BUFFER,
+            sizes.uniform,
+            strict,
+        );
         // Wave 28A: the root views' packing, verified for their addresses
         // and ranges (`RootViewFast::probe`).
         let mut root_views = root_views;
@@ -3437,7 +3549,9 @@ impl Heap {
         } else {
             "VICTORY_VK_GPU_DESC=1"
         };
-        let why = if self.stride != SLOT_BYTES {
+        let why = if let Some(why) = gpu_desc_vendor_refusal(dev.props.vendor_id) {
+            Some(why)
+        } else if self.stride != SLOT_BYTES {
             Some("the heap's stride is not 16 bytes")
         } else if !cbv_ssbo() {
             Some("needs VICTORY_VK_CBV_SSBO on (constant buffers as storage descriptors)")
@@ -4536,7 +4650,7 @@ mod tests {
         // by the create call below, while `rob` is alive).
         let mut rob = crate::shader::pipeline::robustness(false);
         let mut ci = ci;
-        ci[0].stage.p_next = (&raw mut rob).cast::<std::ffi::c_void>();
+        ci[0].stage.p_next = crate::shader::pipeline::robustness_p_next(&mut rob);
         // SAFETY: as above.
         let pipe = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) }
             .map_err(|(_, e)| e)
@@ -4637,7 +4751,7 @@ mod tests {
             .layout(layout)];
         // Not robust, as the title's heap-only programs (D3).
         let mut rob = crate::shader::pipeline::robustness(false);
-        ci[0].stage.p_next = (&raw mut rob).cast::<std::ffi::c_void>();
+        ci[0].stage.p_next = crate::shader::pipeline::robustness_p_next(&mut rob);
         // SAFETY: as above; `rob` is alive for the call.
         let pipe = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) }
             .map_err(|(_, e)| e)
@@ -4871,6 +4985,50 @@ mod tests {
             "a store through a never-written slot lost the device (run 1118)"
         );
         assert_eq!(marker, 0xC0FFEE);
+    }
+
+    /// 12-16 audit: the card's descriptor writers (B4, true Architecture A)
+    /// stay off on any card but NVIDIA (AMD's descriptors are not what their
+    /// programs pack), unless `VICTORY_VK_GPU_DESC_ANY_VENDOR=1`.
+    #[test]
+    fn vk_cpu_gpu_desc_is_refused_off_nvidia() {
+        assert_eq!(gpu_desc_vendor_refusal_with(0x10de, false), None);
+        assert_eq!(gpu_desc_vendor_refusal_with(0x10de, true), None);
+        for vendor in [0x1002, 0x8086, 0x13b5, 0] {
+            let why = gpu_desc_vendor_refusal_with(vendor, false);
+            assert!(why.is_some_and(|w| w.contains("not an NVIDIA card")));
+            assert_eq!(gpu_desc_vendor_refusal_with(vendor, true), None);
+        }
+    }
+
+    /// 12-16 audit: the strict probe's cases are ones the plain packing
+    /// model can state (a range that fits the 32-bit length word, an
+    /// address under 48 bits, 4-byte aligned as a raw view's).
+    #[test]
+    fn vk_cpu_fast_buf_desc_strict_cases_fit_the_packing() {
+        let f = FastBufDesc {
+            lo_mask: 0xabcd_0000_0000_0000,
+            hi_mask: 0x1234_5678_0000_0000,
+            len_sub: 1,
+        };
+        for (address, len) in [
+            (0x0000_0010_0000_0004u64, 0x13u64),
+            (0x0000_0023_4567_89c4, 0x7),
+            (0x0000_7fff_fff0_0000, 0xffff_fff0),
+            (0x0000_0000_0002_0014, 0x1),
+        ] {
+            assert_eq!(address % 4, 0);
+            assert!(address < 1 << 48);
+            let b = f.pack(address, len).unwrap();
+            assert_eq!(
+                u64::from_le_bytes(b[..8].try_into().unwrap()),
+                address | f.lo_mask
+            );
+            assert_eq!(
+                u64::from_le_bytes(b[8..].try_into().unwrap()),
+                (len - 1) | f.hi_mask
+            );
+        }
     }
 
     /// vk-desc-sync-opt: a descriptor's bytes as a slot's 16 are its own

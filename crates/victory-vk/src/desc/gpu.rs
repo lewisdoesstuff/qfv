@@ -1879,7 +1879,7 @@ impl GpuDesc {
         // on the stage: only the create call below reads it, while `rob`
         // is alive.
         let mut rob = crate::shader::pipeline::robustness(false);
-        ci[0].stage.p_next = (&raw mut rob).cast::<std::ffi::c_void>();
+        ci[0].stage.p_next = crate::shader::pipeline::robustness_p_next(&mut rob);
         // SAFETY: valid create info.
         let made = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
         // SAFETY: the module is not needed after pipeline creation.

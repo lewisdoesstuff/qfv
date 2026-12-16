@@ -492,6 +492,7 @@ pub(crate) fn expect(data: &[u32], gid: u32, iters: u32, mask: u32, salt: u32, m
 mod tests {
     use super::*;
     use crate::device::Buf;
+    use crate::shader::pipeline::WithRobustness;
 
     #[test]
     fn vk_cpu_bench_cbv_modules_assemble() {
@@ -631,7 +632,7 @@ mod tests {
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main")
-                .push_next(&mut rob);
+                .with_robustness(&mut rob);
             let ci = [vk::ComputePipelineCreateInfo::default()
                 .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
                 .stage(stage)

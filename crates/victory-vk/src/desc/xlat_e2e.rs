@@ -482,7 +482,7 @@ impl Reader {
         // Not robust, as the title's heap-only programs (D3): the chain is
         // read by the create calls only, while `rob` is alive.
         let mut rob = crate::shader::pipeline::robustness(false);
-        let rob_p = (&raw mut rob).cast::<std::ffi::c_void>();
+        let rob_p = crate::shader::pipeline::robustness_p_next(&mut rob);
         let mut ci = [vk::ComputePipelineCreateInfo::default()
             .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
             .stage(
@@ -1844,10 +1844,13 @@ fn vk_gpu_xlat_falls_back_without_card_memory_or_the_switch() {
                 Some(&strides),
             )
             .unwrap();
+        // (12-16: and only on NVIDIA unless VICTORY_VK_GPU_DESC_ANY_VENDOR=1)
         let want = xl::requested()
             && ((!force_ram && vram) || xl::forced())
             && heap.fast_storage.is_some()
-            && crate::submit::prep_wait_on();
+            && crate::submit::prep_wait_on()
+            && (dev.props.vendor_id == crate::device::NVIDIA
+                || std::env::var("VICTORY_VK_GPU_DESC_ANY_VENDOR").is_ok_and(|v| v.trim() == "1"));
         if !b4 {
             assert_eq!(
                 on,
