@@ -937,6 +937,9 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             let block = unsafe { alloc(layout) };
             if !block.is_null() {
                 victory_gpu::vk_heap_fell_back(layout.size(), block as usize, attributes);
+                // H33 (`victory_mem::committed::note_live_block`): a live
+                // block is committed until `XMemFreeDefault` takes it back.
+                victory_mem::committed::note_live_block(block as u64, layout.size() as u64);
             }
             block
         }
@@ -976,6 +979,8 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         if victory_gpu::vk_heap_free(user.sub(align) as usize) {
             return;
         }
+        // H33: out of the table before the heap may decommit its pages.
+        victory_mem::committed::forget_live_block(user.sub(align) as u64, size as u64);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -2948,6 +2953,28 @@ mod tests {
         }));
         drop(dropped);
         assert_eq!(ran.load(Ordering::SeqCst), 11);
+    }
+
+    /// H33 (`victory_mem::committed::note_live_block`): a block
+    /// `XMemAllocDefault` takes from the Rust heap (no vk title heap here) is
+    /// known committed while the title holds it, header and all, and taken
+    /// out when `XMemFreeDefault` gives it back.
+    #[test]
+    fn a_default_block_is_known_committed_until_it_is_freed() {
+        use victory_mem::committed;
+        if !committed::live_blocks_enabled() {
+            return;
+        }
+        let size = 256usize << 10;
+        let before = committed::live_block_totals();
+        let p = XMemAllocDefault(size, 0);
+        assert!(!p.is_null());
+        assert!(committed::known_committed(p as u64, size as u64));
+        assert!(committed::known_committed(p as u64 - HEADER as u64, 16));
+        XMemFreeDefault(p, 0);
+        let after = committed::live_block_totals();
+        assert!(after[0] > before[0] && after[2] > before[2]);
+        assert!(after[1] - before[1] >= size as u64);
     }
 
     #[test]

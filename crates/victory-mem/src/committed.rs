@@ -488,6 +488,109 @@ pub fn verified_spans() -> usize {
     known_read().verified.len()
 }
 
+// ---- H33: live blocks of the runtime's general heap ---------------------------
+//
+// **Why.** H32's verified cache admitted nothing on `8bb075c4d` (`qc` hits 0,
+// `refused_untracked` 1,916-8,148 a 10 s): every class A source the table
+// could not answer lay at `0x30_0000_0000` and up, in allocations of their
+// own. Below that the address space is the runtime's (the 32-bit area, the
+// sparse pool window `[2^34, 2^37)`, the vk title heap's two 32 GiB regions
+// from 2^37), so `0x30_0000_0000` is where Windows puts the process's
+// general allocations: the Rust heap and the title's own `HeapAlloc`. Neither
+// is a tracked title reservation, and both decommit freed pages on their own
+// (unbracketed), so the verified cache rightly refuses them.
+//
+// **What is sound instead.** No allocator decommits, releases or protects
+// the pages of a block that is still allocated. xmem's `XMemAllocDefault`
+// hands the title Rust-heap blocks (memory types the vk title heap does not
+// take, and its refusals), and sees each one's whole life: the block is
+// noted known committed when it is handed out ([`note_live_block`]) and
+// taken out under the table's write lock *before* `XMemFreeDefault` gives it
+// back to the heap ([`forget_live_block`]). Rounding out to whole pages is
+// sound: a page holding a byte of a live block is committed. Taking a block
+// out may take a neighbour's shared page out with it: that only makes the
+// table not know (the caller asks the OS, as before).
+//
+// The generation is not bumped: the verified cache holds only spans inside
+// tracked title reservations, which a Rust-heap block never overlaps (a
+// released reservation leaves the tracked set before its release,
+// `going_release`). As for every runtime span, a check that read the table
+// before the free and reads the bytes after it is the title freeing memory
+// a texture still names (W43's residual risk, module notes).
+//
+// The title's own `HeapAlloc` blocks go through ntdll, not the runtime:
+// they stay unknown (asked of the OS each time).
+//
+// `VICTORY_VK_COMMIT_LIVE_BLOCKS` (on; `=0` / `off` off), with the table on.
+
+/// The smallest block noted: a page (smaller blocks share pages, and a class
+/// A texture smaller than a page is rare; not worth the write lock).
+pub const LIVE_BLOCK_MIN: u64 = OS_PAGE;
+
+/// H33 counters: `[blocks noted, bytes noted, blocks forgotten]` (monotonic).
+static LIVE: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`LIVE`]: `[blocks noted, bytes noted, blocks forgotten]` since start.
+pub fn live_block_totals() -> [u64; 3] {
+    std::array::from_fn(|i| LIVE[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `VICTORY_VK_COMMIT_LIVE_BLOCKS` (on; `=0` / `off` off), with the table on.
+pub fn live_blocks_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LIVE_TEST.with(std::cell::Cell::get) {
+        return on && enabled();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    enabled()
+        && *ON.get_or_init(|| {
+            std::env::var("VICTORY_VK_COMMIT_LIVE_BLOCKS")
+                .map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIVE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A test's choice of the live-block switch on this thread (`None`: the env's).
+#[cfg(test)]
+pub fn set_live_blocks_for_test(on: Option<bool>) {
+    LIVE_TEST.with(|c| c.set(on));
+}
+
+/// `[at, at + len)` is a block of the runtime's general heap just handed to
+/// the title (xmem's `XMemAllocDefault`): committed and readable until
+/// [`forget_live_block`] (module notes above). Blocks under
+/// [`LIVE_BLOCK_MIN`] are not noted.
+pub fn note_live_block(at: u64, len: u64) {
+    if len < LIVE_BLOCK_MIN || !live_blocks_enabled() {
+        return;
+    }
+    let Some((s, e)) = pages_of(at, len) else {
+        return;
+    };
+    known_write().runtime.add(s, e);
+    LIVE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LIVE[1].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The block [`note_live_block`] noted at `[at, at + len)` is about to go
+/// back to its heap: out of the table now, **before** the heap's free (which
+/// may decommit its pages). The same `len` as noted.
+pub fn forget_live_block(at: u64, len: u64) {
+    if len < LIVE_BLOCK_MIN || !live_blocks_enabled() {
+        return;
+    }
+    let Some((s, e)) = pages_of(at, len) else {
+        return;
+    };
+    known_write().runtime.remove(s, e);
+    LIVE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -845,5 +948,120 @@ mod tests {
         // The race was exercised (admissions between the decommits).
         assert!(admitted > 0, "admitted {admitted} hits {hits}");
         drop(going_release(at, 0x10_0000));
+    }
+
+    // ---- H33: live blocks --------------------------------------------------
+
+    /// A live block is known committed (whole pages) until it is forgotten;
+    /// one smaller than a page is never noted; forgetting a block takes a
+    /// page it shares with a neighbour out too (unknown, never wrong); off,
+    /// nothing is noted. Never the verified cache's.
+    #[test]
+    fn a_live_block_is_known_until_it_is_forgotten() {
+        if !live_blocks_enabled() {
+            return;
+        }
+        let _s = serial();
+        let at = 0x7c50_0000_0100u64;
+        let before = live_block_totals();
+        note_live_block(at, 0x3000);
+        assert!(known_committed(at, 0x3000));
+        assert!(known_committed(at & !0xfff, 0x4000), "its whole pages");
+        assert!(!known_committed(at, 0x4000), "not past its last page");
+        assert!(
+            !verified_committed(at, 0x3000),
+            "the runtime table, not the cache"
+        );
+        // A neighbour sharing the last page.
+        let next = at + 0x3000;
+        note_live_block(next, 0x2000);
+        assert!(known_committed(at, 0x5000), "merged");
+        forget_live_block(at, 0x3000);
+        assert!(!known_committed(at, 1), "gone before the heap frees it");
+        assert!(
+            !known_committed(next, 0x10),
+            "the shared page went with it: unknown"
+        );
+        assert!(
+            known_committed(next + 0x1000, 0x1000),
+            "the neighbour's own page stays"
+        );
+        forget_live_block(next, 0x2000);
+        assert!(!known_committed(next, 0x2000));
+        // Under a page: not noted, and forgetting it touches nothing.
+        note_live_block(at, 0x1000);
+        note_live_block(at + 0x10_0000, LIVE_BLOCK_MIN - 1);
+        assert!(!known_committed(at + 0x10_0000, 1));
+        forget_live_block(at + 0x2000, LIVE_BLOCK_MIN - 1);
+        assert!(known_committed(at, 0x1000));
+        forget_live_block(at, 0x1000);
+        let after = live_block_totals();
+        assert_eq!(after[0] - before[0], 3);
+        assert_eq!(after[2] - before[2], 3);
+        // Off: nothing noted.
+        set_live_blocks_for_test(Some(false));
+        note_live_block(at, 0x4000);
+        set_live_blocks_for_test(None);
+        assert!(!known_committed(at, 0x4000));
+    }
+
+    /// Stress: one thread hands a block out and takes it back (forgotten
+    /// first, then "freed"); another asks as fast as it can. A check that
+    /// sees the block known while it is freed, with no new hand-out between
+    /// reading the freed flag and the answer, is stale: never.
+    #[test]
+    fn a_live_block_is_never_known_after_a_racing_free() {
+        if !live_blocks_enabled() {
+            return;
+        }
+        let _s = serial();
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        let at = 0x7c60_0000_0000u64;
+        let len = 0x2_0000u64;
+        static FREED: AtomicBool = AtomicBool::new(false);
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        static STOP: AtomicBool = AtomicBool::new(false);
+        FREED.store(false, SeqCst);
+        STOP.store(false, SeqCst);
+        SEQ.fetch_add(1, SeqCst);
+        note_live_block(at, len);
+        let freer = std::thread::spawn(move || {
+            for i in 0..20_000u32 {
+                // `XMemFreeDefault`: out of the table, then the heap's free.
+                forget_live_block(at, len);
+                FREED.store(true, SeqCst);
+                for _ in 0..(i % 5) {
+                    std::thread::yield_now();
+                }
+                // `XMemAllocDefault` again: allocated, then noted.
+                FREED.store(false, SeqCst);
+                SEQ.fetch_add(1, SeqCst);
+                note_live_block(at, len);
+                for _ in 0..(i % 3) {
+                    std::thread::yield_now();
+                }
+            }
+            STOP.store(true, SeqCst);
+        });
+        let (mut known, mut freed_seen, mut stale) = (0u64, 0u64, 0u64);
+        while !STOP.load(SeqCst) {
+            let s1 = SEQ.load(SeqCst);
+            let f = FREED.load(SeqCst);
+            let k = known_committed(at + 0x100, 0x1_0000);
+            let s2 = SEQ.load(SeqCst);
+            known += u64::from(k);
+            freed_seen += u64::from(f);
+            if f && k && s1 == s2 {
+                stale += 1;
+            }
+        }
+        freer.join().unwrap();
+        assert_eq!(stale, 0, "a freed block was still known");
+        assert!(
+            known > 0 && freed_seen > 0,
+            "known {known} freed {freed_seen}"
+        );
+        forget_live_block(at, len);
+        assert!(!known_committed(at, len));
     }
 }

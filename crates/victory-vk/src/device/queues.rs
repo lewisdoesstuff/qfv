@@ -67,7 +67,8 @@ impl Mode {
     pub fn from_env() -> Mode {
         static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| {
-            let v = std::env::var("VICTORY_VK_QUEUE_MODE").unwrap_or_else(|_| "async_compute".into());
+            let v =
+                std::env::var("VICTORY_VK_QUEUE_MODE").unwrap_or_else(|_| "async_compute".into());
             Mode::parse(&v).unwrap_or_else(|| {
                 eprintln!("victory-vk: VICTORY_VK_QUEUE_MODE={v:?} unknown; single_gr");
                 Mode::SingleGr
@@ -160,6 +161,45 @@ pub struct Queues {
     /// `VICTORY_VK_PRESENT_DEDICATED_QUEUE=1`). Lets the `vk-present` thread
     /// present without locking `gfx_queue` against `vkQueueSubmit2`.
     pub present: Option<vk::Queue>,
+    /// H33 ([`ring_lane_on`]): a second queue of the copy family for the
+    /// VRAM ring's DMA alone (`submit::Shared::ring_dma`), on a timeline of
+    /// its own, so the DMA never queues behind the copy lane's sparse binds.
+    /// Same family as [`Queues::transfer`]. Guarded by `Device::ring_queue`.
+    pub ring: Option<vk::Queue>,
+}
+
+/// H33 `VICTORY_VK_RING_LANE` (on by default; `=0` / `off` off; read once,
+/// at device creation): the VRAM ring's dirty-page DMA (H18a,
+/// `VICTORY_VK_RING_TRANSFER`) gets a copy-family queue and a timeline of
+/// its own ([`Queues::ring`]) when the copy family has a second queue
+/// (NVIDIA family 1 has two).
+///
+/// **Why** (run 2420's gap attribution on `8bb075c4d`: 146 all-queue idle
+/// gaps, 139 ms in 3 s, ended by `[tx:ring_dma]`, up to 9.7 ms each): on the
+/// copy lane every operation waits for the one before it on the transfer
+/// timeline (L2), and 423 of 447 bind flushes are remaps that wait for the
+/// card's readers and then for the OS's page-table update. A release's ring
+/// DMA therefore started only after the last remap bind of *any* queue had
+/// landed, and every queue's next batch waits for that DMA: a graphics batch
+/// waited for a compute release's remap (its readers and its paging update)
+/// through a DMA that has nothing to do with it.
+///
+/// **What changes.** The DMA waits only for the previous ring DMA (its own
+/// timeline; they write the same VRAM ring, so they stay in order), not for
+/// binds or copy items. Everything that waited for the DMA's transfer value
+/// waits for its ring value instead (every queue's next batch, `ring_tx`).
+/// Card items (`run_item`), which used to follow every earlier transfer
+/// operation, wait for the last ring value too.
+pub fn ring_lane_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_RING_LANE")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off")
+        )
+    })
 }
 
 /// Queues asked of the family when it has them (legacy, when no dedicated
@@ -188,18 +228,34 @@ pub struct Plan {
     pub transfer: (u32, u32),
     pub background: Option<(u32, u32)>,
     pub present: Option<(u32, u32)>,
+    /// H33: the ring DMA's own queue ([`Queues::ring`]), queue 1 of the copy
+    /// family, when asked for and the family has it.
+    pub ring: Option<(u32, u32)>,
     pub count: u32,
 }
 
 impl Plan {
     /// The plan for `mode` over a device's family table. `present_own`: a
     /// dedicated family-0 present queue in the single modes when one is to
-    /// spare. Fails like [`Queues::find`].
+    /// spare. Fails like [`Queues::find`]. No ring lane ([`Plan::with_ring`]).
     pub fn new(
         families: &[vk::QueueFamilyProperties],
         cpu: bool,
         mode: Mode,
         present_own: bool,
+    ) -> Result<Plan> {
+        Self::with_ring(families, cpu, mode, present_own, false)
+    }
+
+    /// [`Plan::new`], and with `ring_lane` (H33, [`ring_lane_on`]) a second
+    /// queue of the copy family for the ring DMA when the copy lane has a
+    /// family of its own with two queues; nothing else changes.
+    pub fn with_ring(
+        families: &[vk::QueueFamilyProperties],
+        cpu: bool,
+        mode: Mode,
+        present_own: bool,
+        ring_lane: bool,
     ) -> Result<Plan> {
         // GRAPHICS or COMPUTE implies TRANSFER (the spec need not list it).
         let has = |f: &vk::QueueFamilyProperties| {
@@ -242,6 +298,7 @@ impl Plan {
                 transfer: q(2),
                 background,
                 present,
+                ring: None,
                 count: count.min(3),
             });
         }
@@ -273,9 +330,16 @@ impl Plan {
             None
         };
         let mut create = Vec::new();
+        let mut ring = None;
         let transfer = match copy {
             Some(cf) => {
-                create.push((cf, vec![1.0f32]));
+                // H33: queue 1 of the copy family for the ring DMA.
+                if ring_lane && families[cf as usize].queue_count >= 2 {
+                    create.push((cf, vec![1.0f32, 1.0]));
+                    ring = Some((cf, 1));
+                } else {
+                    create.push((cf, vec![1.0f32]));
+                }
                 (cf, 0)
             }
             None => (family, 0),
@@ -313,6 +377,7 @@ impl Plan {
             transfer,
             background,
             present,
+            ring,
             count: if compute == (family, 0) { 1 } else { 2 },
         })
     }
@@ -367,8 +432,14 @@ impl Queues {
             )
         };
         // The present queue is its own (always, since the Stage 0 cleanup,
-        // runs 2072..2089).
-        Plan::new(&families, kind == vk::PhysicalDeviceType::CPU, mode, true)
+        // runs 2072..2089). H33: the ring lane unless switched off.
+        Plan::with_ring(
+            &families,
+            kind == vk::PhysicalDeviceType::CPU,
+            mode,
+            true,
+            ring_lane_on(),
+        )
     }
 
     /// Finds a dedicated compute-only queue family (COMPUTE without GRAPHICS,
@@ -399,6 +470,7 @@ impl Queues {
             background: plan.background.map(q),
             background_family: plan.background.map_or(plan.family, |b| b.0),
             present: plan.present.map(q),
+            ring: plan.ring.map(q),
         }
     }
 
@@ -560,6 +632,46 @@ mod tests {
         );
     }
 
+    /// H33: with the ring lane, queue 1 of the copy family carries the ring
+    /// DMA; every other member of the plan is as without it.
+    #[test]
+    fn vk_cpu_h33_ring_lane_is_the_copy_familys_second_queue() {
+        use vk::QueueFlags as F;
+        for mode in [Mode::SingleGr, Mode::AsyncCompute] {
+            let off = Plan::new(&nvidia(), false, mode, true).unwrap();
+            let on = Plan::with_ring(&nvidia(), false, mode, true, true).unwrap();
+            assert_eq!(off.ring, None);
+            assert_eq!(on.ring, Some((1, 1)), "{mode:?}");
+            assert_eq!(on.transfer, (1, 0), "the copy lane keeps queue 0");
+            let copy: Vec<_> = on.create.iter().filter(|(f, _)| *f == 1).collect();
+            assert_eq!(copy, vec![&(1, vec![1.0, 1.0])], "{mode:?}");
+            // Nothing else moves.
+            let strip = |p: &Plan| {
+                let mut p = p.clone();
+                p.ring = None;
+                for (f, prio) in &mut p.create {
+                    if *f == 1 {
+                        prio.truncate(1);
+                    }
+                }
+                p
+            };
+            assert_eq!(strip(&on), off, "{mode:?}");
+        }
+        // One copy queue, no copy family, the one-queue modes: no ring lane.
+        let one_copy = [fam(FLAGS, 16), fam(F::TRANSFER | F::SPARSE_BINDING, 1)];
+        let p = Plan::with_ring(&one_copy, false, Mode::SingleGr, false, true).unwrap();
+        assert_eq!(p.ring, None);
+        assert_eq!(p.create, vec![(0, vec![1.0, 0.0]), (1, vec![1.0])]);
+        let gfx_only = [fam(FLAGS, 4)];
+        let p = Plan::with_ring(&gfx_only, false, Mode::SingleGr, false, true).unwrap();
+        assert_eq!(p.ring, None);
+        for mode in [Mode::SingleAll, Mode::Legacy] {
+            let p = Plan::with_ring(&nvidia(), false, mode, false, true).unwrap();
+            assert_eq!(p.ring, None, "{mode:?}");
+        }
+    }
+
     #[test]
     fn vk_cpu_single_gr_with_a_dedicated_present_queue() {
         let p = Plan::new(&nvidia(), false, Mode::SingleGr, true).unwrap();
@@ -669,6 +781,14 @@ mod tests {
                     !tflags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE),
                     "{tflags:?}"
                 );
+            }
+        }
+        // H33: the ring lane is another queue of the copy family.
+        if let Some(r) = q.ring {
+            assert!(r != q.transfer && r != q.graphics && r != q.compute);
+            assert!(q.transfer_family != q.family);
+            if let Some(b) = q.background {
+                assert!(r != b);
             }
         }
         k.vvl_check().unwrap();

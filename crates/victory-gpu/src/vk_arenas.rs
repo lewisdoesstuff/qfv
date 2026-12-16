@@ -1694,6 +1694,8 @@ fn ring_dma_line() {
             transfer_q = tx_subs > 0,
             tx_subs,
             tx = format_args!("{}/{}/{}/{}", tx[0], tx[1], tx[2], tx[3]),
+            // H33: ring DMAs on the ring lane / card items that waited on it.
+            ring_lane = format_args!("{}/{}", tx[4], tx[5]),
             empty,
             skipped,
             q = format_args!("{q0}/{q1}/{q2}"),

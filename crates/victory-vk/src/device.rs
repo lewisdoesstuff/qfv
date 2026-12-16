@@ -589,6 +589,10 @@ pub struct Device {
     /// compute lane takes it instead of `gfx_queue`. Taken after `gfx_queue`
     /// and before `transfer_queue` when more than one is held (`with_idle`).
     pub compute_queue: Mutex<()>,
+    /// H33: leaf lock around `queues.ring` (the ring DMA's own copy-family
+    /// queue, `queues::ring_lane_on`). Taken last when more than one is held
+    /// (`with_idle`).
+    pub ring_queue: Mutex<()>,
     pub props: vk::PhysicalDeviceProperties,
     pub mem: vk::PhysicalDeviceMemoryProperties,
     pub exts: BTreeSet<String>,
@@ -972,16 +976,18 @@ impl Device {
             transfer = ?plan.transfer,
             background = ?plan.background,
             present = ?plan.present,
+            ring = ?plan.ring,
             "vk: queue layout (VICTORY_VK_QUEUE_MODE)"
         );
         eprintln!(
-            "victory-vk: queue mode {} (graphics {:?}, compute {:?}, transfer {:?}, background {:?}, present {:?})",
+            "victory-vk: queue mode {} (graphics {:?}, compute {:?}, transfer {:?}, background {:?}, present {:?}, ring {:?})",
             mode.name(),
             plan.graphics,
             plan.compute,
             plan.transfer,
             plan.background,
-            plan.present
+            plan.present,
+            plan.ring
         );
         let qci: Vec<vk::DeviceQueueCreateInfo> = plan
             .create
@@ -1126,6 +1132,7 @@ impl Device {
             queues,
             transfer_queue: Mutex::new(()),
             compute_queue: Mutex::new(()),
+            ring_queue: Mutex::new(()),
             props,
             mem,
             exts,
