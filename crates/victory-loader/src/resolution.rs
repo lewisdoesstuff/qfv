@@ -68,14 +68,15 @@ pub const MODES: [(u32, u32); 5] = [
     (3840, 2160),
 ];
 
-/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
+/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`], or a size of another shape
+/// (21:9, 32:9, 16:10, ... [`crate::ultrawide`]). `None` if unset or neither
 /// (said why).
 pub fn asked_output() -> Option<(u32, u32)> {
     let spec = std::env::var("VICTORY_OUTPUT").ok()?;
-    let size = parse_output(&spec);
+    let size = parse_output(&spec).or_else(|| crate::ultrawide::parse(&spec));
     if size.is_none() {
         eprintln!(
-            "VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160"
+            "VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160, or a wide size such as 3440x1440 or 5120x1440 (even width and height, 1280..=7680 by 720..=4320; VICTORY_ULTRAWIDE=0 turns wide sizes off)"
         );
     }
     size
@@ -376,9 +377,6 @@ pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 /// The image stays mapped and no thread runs its code yet.
 #[cfg(windows)]
 pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if code.len() > site.bytes.len() {
         return Patched::Failed("replacement longer than the bytes compared");
     }
@@ -387,10 +385,23 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
     if found != Patched::Done {
         return found;
     }
-    let at = base + site.at;
+    // SAFETY: inside the image (checked); the caller's promise.
+    unsafe { poke(base + site.at, code) }
+}
+
+/// Writes `code` at the address `at` of the mapped image, made writable for
+/// the write and put back.
+///
+/// # Safety
+/// `at..at + code.len()` is inside the mapped image and no thread runs its
+/// code yet; the bytes there were checked by the caller.
+#[cfg(windows)]
+pub(crate) unsafe fn poke(at: usize, code: &[u8]) -> Patched {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut old = 0;
-    // SAFETY: inside the image (checked); made writable for this and put
-    // back; nothing runs it yet.
+    // SAFETY: the caller's promise; made writable for this and put back.
     unsafe {
         if VirtualProtect(at as *const _, code.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
             return Patched::Failed("Windows would not make it writable");
@@ -414,12 +425,16 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize, dlss: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    if let Some((w, h)) = asked_output() {
+    let output = asked_output();
+    if let Some((w, h)) = output {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         }
     }
+    // A wide output (not one of the title's modes): its scene is kept inside
+    // the 2560x1440 the title's memory is laid out for ([`crate::ultrawide`]).
+    let wide = output.filter(|s| !MODES.contains(s));
     if dlss {
         for name in [
             "VICTORY_RENDER_SCALE",
@@ -435,13 +450,32 @@ pub unsafe fn apply_asked(base: usize, size: usize, dlss: bool) {
             }
         }
     } else {
-        if let Some(s) = asked_render_scale() {
+        let upscaler = asked_upscaler();
+        let mut own = asked_render_scale();
+        let mut ffx = asked_ffx_scale();
+        if let Some(size) = wide {
+            // The title's own upscaler renders at 2/3 unless asked (it fits
+            // at 21:9 1440p; 32:9 needs less); FidelityFX at 1.0 on Series X.
+            let want_own = own.unwrap_or(crate::ultrawide::STOCK_SCALE);
+            let cap = crate::ultrawide::capped(size, want_own);
+            if cap < want_own {
+                own = Some(cap);
+            }
+            if upscaler == Some(7) {
+                let want_ffx = ffx.unwrap_or(1.0);
+                let cap = crate::ultrawide::capped(size, want_ffx);
+                if cap < want_ffx {
+                    ffx = Some(cap);
+                }
+            }
+        }
+        if let Some(s) = own {
             asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
         }
-        if let Some(s) = asked_ffx_scale() {
+        if let Some(s) = ffx {
             asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
         }
-        if let Some(kind) = asked_upscaler() {
+        if let Some(kind) = upscaler {
             asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
         }
     }

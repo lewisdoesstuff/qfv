@@ -795,7 +795,15 @@ impl Backend {
             }
         };
         let dst_extent = f.sc.extent;
-        let same = src.extent == dst_extent;
+        // A picture that is not 16:9 (a wide output) keeps its shape in a
+        // window of another one, black bars round it (`VICTORY_FIT_BARS`);
+        // a 16:9 one fills the window as it always did.
+        let fit = if crate::device::present::bars_wanted(src.extent) {
+            crate::device::present::fit_rect(src.extent, dst_extent)
+        } else {
+            None
+        };
+        let same = src.extent == dst_extent && fit.is_none();
         // The overlay goes on only where it fits the image (else the frame
         // is shown without it).
         let overlay = src
@@ -827,6 +835,7 @@ impl Backend {
             src_extent: src.extent,
             dst: f.sc.images[index as usize],
             dst_extent,
+            fit,
             filter: if !same && linear {
                 vk::Filter::LINEAR
             } else {

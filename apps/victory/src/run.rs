@@ -173,17 +173,26 @@ pub fn run(
         }
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size, dlss) };
+        // A wide output (`VICTORY_OUTPUT=3440x1440`, any shape but 16:9;
+        // `VICTORY_ULTRAWIDE=0` off): the aspect, the interface and the pause
+        // map for it. Nothing for the title's own 16:9 sizes.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe {
+            victory_loader::ultrawide::apply(
+                image.base(),
+                size,
+                victory_hle::console::current() == victory_hle::console::Console::SeriesS,
+            )
+        };
         // DLSS: the title renders through its FidelityFX path at the mode's
-        // scale (all places or none; DLSS off if not).
+        // scale (all places or none; DLSS off if not). At a wide output the
+        // scale is kept inside the 2560x1440 the title's memory takes.
         if dlss && let Some(mode) = victory_gpu::streamline::mode() {
+            let (ffx_mode, scale) =
+                victory_loader::ultrawide::dlss_scale(mode.ffx_mode(), mode.scale());
             // SAFETY: the image stays mapped and nothing of it has run yet.
             let done = unsafe {
-                victory_loader::resolution::apply_dlss(
-                    image.base(),
-                    size,
-                    mode.ffx_mode(),
-                    mode.scale(),
-                )
+                victory_loader::resolution::apply_dlss(image.base(), size, ffx_mode, scale)
             };
             if let Err(why) = done {
                 victory_gpu::streamline::renderer_refused(&why);
@@ -664,10 +673,14 @@ fn start_dlss() -> bool {
     }
     let series_s = victory_hle::console::current() == victory_hle::console::Console::SeriesS;
     let full_size_fits = !series_s
-        && std::env::var("VICTORY_OUTPUT")
-            .ok()
-            .and_then(|s| victory_loader::resolution::parse_output(&s))
-            .is_some_and(|(w, h)| w * h <= 2560 * 1440);
+        && std::env::var("VICTORY_OUTPUT").ok().is_some_and(|s| {
+            victory_loader::resolution::parse_output(&s)
+                .is_some_and(|(w, h)| w * h <= 2560 * 1440)
+                // A wide output: its full-size scene fits when the output is
+                // inside the 2560x1440 the title's memory takes.
+                || victory_loader::ultrawide::parse(&s)
+                    .is_some_and(victory_loader::ultrawide::full_size_fits)
+        });
     asked.fit(series_s, full_size_fits);
     streamline::init(&asked)
 }

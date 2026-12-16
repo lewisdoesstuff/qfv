@@ -110,8 +110,10 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     let (w, h) = s.display_size();
     set(&mut env, "VICTORY_DISPLAY_MODE", format!("{w}x{h}"));
     // The title's own output size (`VICTORY_DISPLAY_MODE` changes nothing
-    // there): only for the sizes it has a display mode for.
-    if let Some((w, h)) = s.output_mode() {
+    // there): the sizes it has a display mode for, and wide ones (21:9,
+    // 32:9, ...: the loader's ultrawide patches; `VICTORY_ULTRAWIDE=0` in the
+    // extra settings turns those off).
+    if let Some((w, h)) = s.output_size() {
         set(&mut env, "VICTORY_OUTPUT", format!("{w}x{h}"));
     }
     if s.dlss {
@@ -808,7 +810,8 @@ mod tests {
             assert_eq!(get(&env, "VICTORY_OUTPUT"), Some(out));
             assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some(out), "as before");
         }
-        // A size the title has no mode for: the display mode only.
+        // A wide size the title has no mode for: the loader's ultrawide
+        // output, and the display mode as before.
         let s = Settings {
             resolution: Resolution::Custom,
             custom_width: 3440,
@@ -816,8 +819,27 @@ mod tests {
             ..Settings::default()
         };
         let env = environment(&s, 12);
-        assert_eq!(get(&env, "VICTORY_OUTPUT"), None);
+        assert_eq!(get(&env, "VICTORY_OUTPUT"), Some("3440x1440"));
         assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some("3440x1440"));
+        // A 16:9 size it has no mode for (1600x900): the display mode only.
+        let s = Settings {
+            resolution: Resolution::Custom,
+            custom_width: 1600,
+            custom_height: 900,
+            ..Settings::default()
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_OUTPUT"), None);
+        assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some("1600x900"));
+        // The kill switch is the user's to set in the extra settings.
+        let s = Settings {
+            resolution: Resolution::Custom,
+            custom_width: 3440,
+            custom_height: 1440,
+            extra_env: "VICTORY_ULTRAWIDE=0\n".into(),
+            ..Settings::default()
+        };
+        assert_eq!(get(&environment(&s, 12), "VICTORY_ULTRAWIDE"), Some("0"));
         // 1664x936 is one of its modes, though no menu entry.
         let s = Settings {
             resolution: Resolution::Custom,

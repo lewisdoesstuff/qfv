@@ -89,6 +89,18 @@ pub const OUTPUT_MODES: [(u32, u32); 5] = [
     (3840, 2160),
 ];
 
+/// The wide sizes `VICTORY_OUTPUT` accepts besides [`OUTPUT_MODES`]
+/// (`victory-loader`'s `ultrawide::parse_size`, the same rules): a shape that
+/// is not 16:9 (within 0.02) and between 5:4 and 4:1, both sizes even,
+/// 1280..=7680 by 720..=4320.
+pub fn is_wide_output(w: u32, h: u32) -> bool {
+    if !(1280..=7680).contains(&w) || !(720..=4320).contains(&h) || w % 2 != 0 || h % 2 != 0 {
+        return false;
+    }
+    let aspect = f64::from(w) / f64::from(h);
+    (1.25..=4.0).contains(&aspect) && (aspect - 16.0 / 9.0).abs() > 0.02
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FpsCap {
@@ -382,6 +394,13 @@ impl Settings {
     /// display mode for it.
     pub fn output_mode(&self) -> Option<(u32, u32)> {
         Some(self.display_size()).filter(|size| OUTPUT_MODES.contains(size))
+    }
+
+    /// The size `VICTORY_OUTPUT` gets: [`Self::output_mode`], or a wide size
+    /// the loader takes ([`is_wide_output`]: 21:9, 32:9, any shape but 16:9).
+    pub fn output_size(&self) -> Option<(u32, u32)> {
+        self.output_mode()
+            .or_else(|| Some(self.display_size()).filter(|&(w, h)| is_wide_output(w, h)))
     }
 
     /// The render scale, kept in the title's range (67 per cent is 2/3).
@@ -783,6 +802,8 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(s.output_mode(), None);
+        // ... but a wide one is `VICTORY_OUTPUT`'s (the loader's ultrawide).
+        assert_eq!(s.output_size(), Some((3440, 1440)));
         let s = Settings {
             resolution: Resolution::Custom,
             custom_width: 1664,
@@ -790,6 +811,43 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(s.output_mode(), Some((1664, 936)));
+        assert_eq!(s.output_size(), Some((1664, 936)));
+    }
+
+    #[test]
+    fn wide_outputs_follow_the_loaders_rules() {
+        for (w, h) in [
+            (3440, 1440),
+            (5120, 1440),
+            (2560, 1080),
+            (3840, 1600),
+            (5120, 2160),
+            (2560, 1600),
+        ] {
+            assert!(is_wide_output(w, h), "{w}x{h}");
+        }
+        // 16:9 sizes are the loader's modes (or no output at all), never wide.
+        for (w, h) in [
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            (1600, 900),
+            (2194, 1234),
+        ] {
+            assert!(!is_wide_output(w, h), "{w}x{h}");
+        }
+        for (w, h) in [
+            (3441, 1440),
+            (3440, 1441),
+            (1200, 720),
+            (3440, 600),
+            (9000, 1440),
+            (3440, 0),
+        ] {
+            assert!(!is_wide_output(w, h), "{w}x{h}");
+        }
+        // No wide size is one of the title's modes.
+        assert!(OUTPUT_MODES.iter().all(|&(w, h)| !is_wide_output(w, h)));
     }
 
     #[test]
