@@ -888,22 +888,61 @@ fn note_rebacks(
     engine.pages.note_recalled(&recalled, frame);
 }
 
+/// Coalesces page-aligned pool offsets `(start, end)` in `buf` in place so
+/// duplicate and overlapping named/unpinned ranges are stamped once per batch.
+fn coalesce_pool_ranges(buf: &mut Vec<(u64, u64)>) {
+    if buf.len() <= 1 {
+        return;
+    }
+    buf.sort_unstable();
+    let mut w = 0;
+    for i in 1..buf.len() {
+        let (s, e) = buf[i];
+        if s <= buf[w].1 {
+            buf[w].1 = buf[w].1.max(e);
+        } else {
+            w += 1;
+            buf[w] = (s, e);
+        }
+    }
+    buf.truncate(w + 1);
+}
+
 /// H30: ranges whose pin went (`Engine::take_unpinned`) may still be read
 /// through their old descriptor by card work handed out before the unpin:
 /// stamped with `sent` (graphics and compute values handed out by now, a
 /// superset of those).
 fn stamp_unpinned(pool: &mut SparsePool, ranges: &[Range], sent: [u64; 2]) {
-    if ranges.is_empty() {
+    if ranges.is_empty() || (sent[0] == 0 && sent[1] == 0) {
         return;
     }
     crate::mem::sparse::h30_stat(crate::mem::sparse::H30_UNPINNED, ranges.len() as u64);
-    for &r in ranges {
-        for (q, &v) in sent.iter().enumerate() {
-            if v > 0 {
-                pool.stamp_title(q, v, r);
+    std::thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        let hi_limit = crate::mem::sparse::POOL_BASE + crate::mem::sparse::POOL_SIZE;
+        for &r in ranges {
+            let s = r.start.max(crate::mem::sparse::POOL_BASE);
+            let e = r.end.min(hi_limit);
+            if s < e {
+                let p0 = ((s - crate::mem::sparse::POOL_BASE) / PAGE) * PAGE;
+                let p1 = (e - crate::mem::sparse::POOL_BASE).div_ceil(PAGE) * PAGE;
+                buf.push((p0, p1));
             }
         }
-    }
+        coalesce_pool_ranges(&mut buf);
+        for &(s, e) in buf.iter() {
+            if sent[0] > 0 {
+                pool.stamp(0, sent[0], s, e - s);
+            }
+            if sent[1] > 0 {
+                pool.stamp(1, sent[1], s, e - s);
+            }
+        }
+    });
 }
 
 /// The engine, staging ring and sparse pool, as the release uses them.
@@ -1862,11 +1901,30 @@ impl MemRelease {
                 }
             }
         }
-        for l in lists {
-            for &r in l.named.iter().chain(l.named_weak.iter()) {
-                pool.stamp_title(q, v, r);
-            }
+        std::thread_local! {
+            static NAMED_SCRATCH: std::cell::RefCell<Vec<(u64, u64)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
         }
+        NAMED_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            let hi_limit = crate::mem::sparse::POOL_BASE + crate::mem::sparse::POOL_SIZE;
+            for l in lists {
+                for &r in l.named.iter().chain(l.named_weak.iter()) {
+                    let s = r.start.max(crate::mem::sparse::POOL_BASE);
+                    let e = r.end.min(hi_limit);
+                    if s < e {
+                        let p0 = ((s - crate::mem::sparse::POOL_BASE) / PAGE) * PAGE;
+                        let p1 = (e - crate::mem::sparse::POOL_BASE).div_ceil(PAGE) * PAGE;
+                        buf.push((p0, p1));
+                    }
+                }
+            }
+            coalesce_pool_ranges(&mut buf);
+            for &(s, e) in buf.iter() {
+                pool.stamp(q, v, s, e - s);
+            }
+        });
     }
 
     /// Every release's [`MemCounters`] added up since this was made: what the

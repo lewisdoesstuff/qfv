@@ -160,47 +160,74 @@ pub fn sparse_narrow_wait_on() -> bool {
     })
 }
 
-/// Pool pages per stamp chunk (256 MiB of the pool: 64 KiB of stamps).
-const STAMP_CHUNK: usize = 4096;
+/// Pool pages per stamp chunk (4 MiB of the pool: 1 KiB of per-page stamps;
+/// `chunk_all` is 512 KiB for the 128 GiB pool).
+const STAMP_CHUNK: usize = 64;
 
 /// H30: per pool page (title address − `POOL_BASE`, parking pages too),
 /// `[graphics, compute]`: the largest timeline value of work handed to
-/// Vulkan that may touch it. Chunks are made when first stamped.
+/// Vulkan that may touch it. Whole-chunk stamps (`chunk_all`) cover large
+/// ranges in O(1) per 4 MiB without touching per-page slots or allocating a
+/// chunk; partial chunks allocate on first write.
 struct Stamps {
+    chunk_all: Vec<[u64; 2]>,
     chunks: Vec<Option<Box<[[u64; 2]]>>>,
 }
 
 impl Stamps {
     fn new() -> Stamps {
         let pages = (BUFFER_SIZE / PAGE) as usize;
+        let n = pages.div_ceil(STAMP_CHUNK);
         Stamps {
-            chunks: (0..pages.div_ceil(STAMP_CHUNK)).map(|_| None).collect(),
+            chunk_all: vec![[0u64; 2]; n],
+            chunks: (0..n).map(|_| None).collect(),
         }
     }
 
     fn get(&self, page: usize) -> [u64; 2] {
-        self.chunks
-            .get(page / STAMP_CHUNK)
+        let ci = page / STAMP_CHUNK;
+        let ca = self.chunk_all.get(ci).copied().unwrap_or([0, 0]);
+        let pa = self
+            .chunks
+            .get(ci)
             .and_then(|c| c.as_ref())
-            .map_or([0, 0], |c| c[page % STAMP_CHUNK])
+            .map_or([0, 0], |c| c[page % STAMP_CHUNK]);
+        [ca[0].max(pa[0]), ca[1].max(pa[1])]
     }
 
-    /// Pages `p0..p1` touched by queue `q`'s value `v`.
-    fn stamp(&mut self, p0: usize, p1: usize, q: usize, v: u64) {
+    /// Pages `p0..p1` touched by queue `q`'s value `v`. Returns the number of
+    /// stamp slots actually written (chunk-level or page-level).
+    fn stamp(&mut self, p0: usize, p1: usize, q: usize, v: u64) -> u64 {
         let mut p = p0;
+        let mut ops = 0u64;
         while p < p1 {
             let ci = p / STAMP_CHUNK;
-            let Some(slot) = self.chunks.get_mut(ci) else {
-                return;
+            let Some(ca) = self.chunk_all.get_mut(ci) else {
+                return ops;
             };
-            let c = slot.get_or_insert_with(|| vec![[0u64; 2]; STAMP_CHUNK].into_boxed_slice());
-            let end = p1.min((ci + 1) * STAMP_CHUNK);
             let base = ci * STAMP_CHUNK;
-            for s in &mut c[p - base..end - base] {
-                s[q] = s[q].max(v);
+            let end = p1.min(base + STAMP_CHUNK);
+            if ca[q] >= v {
+                p = end;
+                continue;
             }
+            if p == base && end == base + STAMP_CHUNK {
+                ca[q] = v;
+                ops += 1;
+                p = end;
+                continue;
+            }
+            let c = self.chunks[ci]
+                .get_or_insert_with(|| vec![[0u64; 2]; STAMP_CHUNK].into_boxed_slice());
+            for s in &mut c[p - base..end - base] {
+                if s[q] < v {
+                    s[q] = v;
+                }
+            }
+            ops += (end - p) as u64;
             p = end;
         }
+        ops
     }
 }
 
@@ -970,9 +997,9 @@ impl SparsePool {
         }
         let end = off.saturating_add(len).min(BUFFER_SIZE);
         let (p0, p1) = ((off / PAGE) as usize, end.div_ceil(PAGE) as usize);
-        self.stamps.stamp(p0, p1, q, v);
+        let ops = self.stamps.stamp(p0, p1, q, v);
         h30_stat(H30_STAMP_CALLS, 1);
-        h30_stat(H30_STAMP_PAGES, (p1 - p0) as u64);
+        h30_stat(H30_STAMP_PAGES, ops);
     }
 
     /// H30: title range `r` (title addresses), as [`stamp`](Self::stamp);
