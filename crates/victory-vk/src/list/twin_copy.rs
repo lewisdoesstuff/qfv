@@ -578,7 +578,7 @@ impl Recorder {
         }
         // Graphics stages ran: a later barrier waits for them (not narrowed
         // to compute and transfer, `StageTrack`).
-        self.stages.gfx = true;
+        self.stages.pass_began(true);
         // Our pipeline, set, push block and dynamic state replaced the
         // title's.
         self.st.reemit_all();
@@ -722,7 +722,7 @@ impl Recorder {
             self.dev.cmd_draw(self.cb, 3, 1, 0, 0);
             self.dev.cmd_end_rendering(self.cb);
         }
-        self.stages.gfx = true;
+        self.stages.pass_began(true);
         self.st.reemit_all();
         // Its reads and writes before the copy stage of the barriers after
         // (which order the copy's destination and source for later work).

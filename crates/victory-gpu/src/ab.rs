@@ -168,6 +168,11 @@ fn sync_switches() {
         if let Some(b) = *CLEAR_FENCE.get_or_init(|| bit("VICTORY_VK_CLEAR_FENCE")) {
             victory_vk::sync::set_clear_fence(on(b));
         }
+        // H27A: victory-vk's barrier narrowing (read per barrier).
+        static BARRIER_OPT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(b) = *BARRIER_OPT.get_or_init(|| bit("VICTORY_VK_BARRIER_OPT")) {
+            victory_vk::list::set_barrier_opt(on(b));
+        }
         // Wave 35: victory-vk's push blocks (read per push block); the
         // descriptor sync's half reads the same switch with `toggled!`.
         static W35: OnceLock<Option<u32>> = OnceLock::new();

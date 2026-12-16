@@ -40,6 +40,7 @@ pub mod indirect;
 mod programs;
 pub mod rgb9e5;
 pub mod rv_ring;
+mod stage_track;
 #[cfg(test)]
 mod test_shaders;
 pub mod twin_copy;
@@ -127,7 +128,10 @@ const DC_FLUSH_OTHER: usize = 19;
 const DC_VALUE_KEPT: usize = 20;
 const DC_SRC_ALL: usize = 21;
 const DC_VALUE_DEAD: usize = 22;
-const DC_LEN: usize = 23;
+/// H27A: barriers whose graphics source stages were dropped (beside
+/// `narrowed`, the `ALL_COMMANDS` ones; `stage_track::Narrow::Gfx`).
+const DC_GFX_NARROWED: usize = 23;
+const DC_LEN: usize = 24;
 
 /// Deferred value writes held at most before they are flushed anyway.
 const MAX_DEFERRED_VALUES: usize = 256;
@@ -138,19 +142,64 @@ const SRC_TITLE: u8 = 1;
 const SRC_VALUE: u8 = 2;
 const SRC_FULL: u8 = 4;
 
-/// T2.6(1) barrier narrowing, on unless `VICTORY_VK_BARRIER_OPT=0`:
+/// T2.6(1) barrier narrowing, on unless `VICTORY_VK_BARRIER_OPT=0` / `off`
+/// (H27A: the switch is read again; it had been hard-wired on):
 /// - a coalesced barrier whose source is `ALL_COMMANDS` is narrowed to the
 ///   compute and transfer stages (and their writes) when no render pass has
-///   begun since the last barrier that waited for everything, in the same
-///   command buffer ([`StageTrack`]);
+///   begun since the last barrier that covered every graphics stage, in the
+///   same command buffer ([`StageTrack`]);
+/// - H27A (`VICTORY_VK_BARRIER_OPT_GFX=0` turns this part off alone): so
+///   are the graphics stages of any other barrier's source then (the title's
+///   barriers in compute stretches; see `stage_track`);
 /// - a title barrier recorded right after an alias discard (a full
 ///   `ALL_COMMANDS` -> `ALL_COMMANDS` barrier with nothing in between) is
 ///   dropped ([`Recorder::barrier_after_discard`]).
 ///
-/// The alias discard barriers themselves are never narrowed.
+/// The alias discard barriers themselves are never narrowed. Flippable by
+/// bench lap (`VICTORY_BENCH_AB=VICTORY_VK_BARRIER_OPT`,
+/// [`set_barrier_opt`]); every decision reads it, so a flip takes effect at
+/// the next barrier. Tests see it on.
 #[inline]
 pub fn barrier_opt_on() -> bool {
-    true
+    if cfg!(test) {
+        return true;
+    }
+    match BARRIER_OPT.load(Ordering::Relaxed) {
+        BARRIER_OPT_UNREAD => {
+            let on = env_on("VICTORY_VK_BARRIER_OPT");
+            if BARRIER_OPT
+                .compare_exchange(
+                    BARRIER_OPT_UNREAD,
+                    u8::from(on),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                tracing::info!(
+                    on,
+                    "vk VICTORY_VK_BARRIER_OPT (barrier sources narrowed after a cover, barriers dropped after a discard)"
+                );
+            }
+            BARRIER_OPT.load(Ordering::Relaxed) == 1
+        }
+        v => v == 1,
+    }
+}
+
+/// [`barrier_opt_on`]'s state: not read yet, off, on.
+const BARRIER_OPT_UNREAD: u8 = 2;
+static BARRIER_OPT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(BARRIER_OPT_UNREAD);
+
+/// The bench A/B's value for [`barrier_opt_on`] (victory-gpu's `ab.rs`).
+pub fn set_barrier_opt(on: bool) {
+    BARRIER_OPT.store(u8::from(on), Ordering::Relaxed);
+}
+
+/// A default-on switch: on unless the variable is `0` or `off`.
+fn env_on(name: &str) -> bool {
+    !matches!(std::env::var(name).as_deref(), Ok("0") | Ok("off"))
 }
 
 /// T2.6b deferred value writes (always on). A title `WriteValue32/64` stores "after the
@@ -427,71 +476,21 @@ const NON_GFX_STAGES: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_ra
         | vk::PipelineStageFlags2::DRAW_INDIRECT.as_raw(),
 );
 
-/// What a command buffer may have run since its last barrier that waited for
-/// every earlier command (T2.6(1)). A barrier waiting for `ALL_COMMANDS`
-/// only needs the stages of that work, as long as the covering barrier's
-/// destination chains into them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StageTrack {
-    /// Work of unknown stages may be pending: the start of a command buffer
-    /// (earlier submissions), or a frontend's own commands (`external`).
-    unknown: bool,
-    /// A render pass (graphics stages) began since the covering barrier.
-    gfx: bool,
-}
+pub(crate) use stage_track::{Narrow, StageTrack};
 
-impl StageTrack {
-    pub(crate) const START: StageTrack = StageTrack {
-        unknown: true,
-        gfx: false,
-    };
-
-    /// The barrier to record for `(ss, sa, ds, da)`, narrowed if it waits for
-    /// `ALL_COMMANDS` while only non-pass work can be pending, and whether it
-    /// was narrowed. Updates the track for the barrier recorded.
-    pub(crate) fn emit(
-        &mut self,
-        on: bool,
-        (ss, sa, ds, da): (
-            vk::PipelineStageFlags2,
-            vk::AccessFlags2,
-            vk::PipelineStageFlags2,
-            vk::AccessFlags2,
-        ),
-    ) -> (
-        (
-            vk::PipelineStageFlags2,
-            vk::AccessFlags2,
-            vk::PipelineStageFlags2,
-            vk::AccessFlags2,
-        ),
-        bool,
-    ) {
-        use vk::AccessFlags2 as A;
-        use vk::PipelineStageFlags2 as S;
-        let waits_all = ss.contains(S::ALL_COMMANDS);
-        let mut out = (ss, sa, ds, da);
-        let mut narrowed = false;
-        if on && waits_all && !self.unknown && !self.gfx {
-            // Only compute and transfer work ran since the cover: wait for
-            // those stages and make their writes available.
-            let mut sa2 = sa & (A::SHADER_WRITE | A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE);
-            if sa.contains(A::MEMORY_WRITE) {
-                sa2 |= A::SHADER_WRITE | A::TRANSFER_WRITE;
+impl Recorder {
+    /// Counts what [`StageTrack::emit`] did to a barrier.
+    #[inline]
+    fn count_narrow(how: Narrow) {
+        match how {
+            Narrow::No => {}
+            Narrow::All => {
+                DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
             }
-            out = (NON_GFX_STAGES, sa2, ds, da);
-            narrowed = true;
+            Narrow::Gfx => {
+                DRAIN_COUNTERS[DC_GFX_NARROWED].fetch_add(1, Ordering::Relaxed);
+            }
         }
-        // A barrier waiting for everything covers the earlier work if later
-        // barriers chain into its destination: they wait for `NON_GFX_STAGES`
-        // at least, so the destination must meet them.
-        if waits_all && (ds.contains(S::ALL_COMMANDS) || ds.intersects(NON_GFX_STAGES)) {
-            *self = StageTrack {
-                unknown: false,
-                gfx: false,
-            };
-        }
-        (out, narrowed)
     }
 }
 
@@ -556,6 +555,7 @@ fn report_drain_counters() {
             full_b = c[3],
             write_val = c[4],
             narrowed = c[DC_NARROWED],
+            gfx_narrowed = c[DC_GFX_NARROWED],
             coalesced = c[DC_COALESCED],
             dropped = c[DC_DROPPED],
             all_cmd_title = c[DC_ALL_TITLE],
@@ -610,22 +610,22 @@ mod stage_track_tests {
         let mut t = StageTrack::START;
         // The start of a command buffer: earlier submissions, never narrowed.
         let (b, n) = t.emit(true, FULL);
-        assert!(!n);
+        assert_eq!(n, Narrow::No);
         assert_eq!(b, FULL);
         // Covered, nothing but compute and copies since: narrowed.
         let (b, n) = t.emit(true, FULL);
-        assert!(n);
+        assert_eq!(n, Narrow::All);
         assert_eq!(b.0, NON_GFX_STAGES);
         assert_eq!(b.1, A::SHADER_WRITE | A::TRANSFER_WRITE);
         assert_eq!((b.2, b.3), (FULL.2, FULL.3));
         // A pass began: the next one waits for everything again.
-        t.gfx = true;
+        t.pass_began(false);
         let (b, n) = t.emit(true, FULL);
-        assert!(!n);
+        assert_eq!(n, Narrow::No);
         assert_eq!(b, FULL);
         // Off: never narrowed.
         let (b, n) = t.emit(false, FULL);
-        assert!(!n);
+        assert_eq!(n, Narrow::No);
         assert_eq!(b, FULL);
     }
 
@@ -645,7 +645,7 @@ mod stage_track_tests {
         );
         assert!(t.unknown);
         let (_, n) = t.emit(true, FULL);
-        assert!(!n);
+        assert_eq!(n, Narrow::No);
         // A narrow title barrier keeps the track as it was.
         t.emit(
             true,
@@ -657,7 +657,7 @@ mod stage_track_tests {
             ),
         );
         let (b, n) = t.emit(true, (S::ALL_COMMANDS, A::NONE, S::TRANSFER, A::NONE));
-        assert!(n);
+        assert_eq!(n, Narrow::All);
         assert_eq!((b.0, b.1), (NON_GFX_STAGES, A::NONE));
     }
 
@@ -665,8 +665,10 @@ mod stage_track_tests {
 
     /// Objective 1 (`VICTORY_VK_CLEAR_FENCE`): the barrier queued after a
     /// clear recorded outside the title's pass is emitted as queued (it
-    /// waits for no `ALL_COMMANDS`, so `StageTrack` neither narrows it nor
-    /// takes it as a cover), and merged with the title barrier that comes
+    /// waits for no `ALL_COMMANDS`, so `StageTrack` never narrows it; an
+    /// image clear's is no cover; H27A: a pass of its own's, from the
+    /// attachment's stages, makes its write available, and the colour one
+    /// covers the pass), and merged with the title barrier that comes
     /// next it still waits for the clear and makes its write visible.
     #[test]
     fn vk_cpu_clear_fence_survives_stage_track_and_merges_with_a_title_barrier() {
@@ -675,22 +677,21 @@ mod stage_track_tests {
             let src = clear_src(depth, mini);
             let dep = post_clear_dep(src);
             assert_eq!(dep, (src.0, src.1, S::ALL_COMMANDS, EVERY));
-            for start in [
-                StageTrack::START,
-                StageTrack {
-                    unknown: false,
-                    gfx: false,
-                },
-                StageTrack {
-                    unknown: false,
-                    gfx: true,
-                },
-            ] {
+            let mut in_pass = StageTrack::COVERED;
+            in_pass.pass_began(false);
+            for start in [StageTrack::START, StageTrack::COVERED, in_pass] {
                 let mut t = start;
                 let (b, n) = t.emit(true, dep);
-                assert!(!n, "{depth} {mini} {start:?}");
+                assert_eq!(n, Narrow::No, "{depth} {mini} {start:?}");
                 assert_eq!(b, dep, "{depth} {mini} {start:?}");
-                assert_eq!(t, start, "not a cover: {depth} {mini}");
+                if !mini {
+                    assert_eq!(t, start, "not a cover: {depth} {mini}");
+                } else {
+                    assert_eq!(t.unknown, start.unknown);
+                    assert!(!t.g_writes.intersects(src.1), "{depth} {start:?}");
+                    // Colour output is the logically latest graphics stage.
+                    assert_eq!(t.gfx, start.gfx && depth, "{depth} {start:?}");
+                }
             }
         }
         // Image clears: the transfer clear stage and write.
@@ -736,21 +737,16 @@ mod stage_track_tests {
         // Merged with a full barrier after compute/transfer work only, the
         // narrowing keeps the clear's stage (inside `ALL_TRANSFER`) and write.
         let full = (S::ALL_COMMANDS, A::MEMORY_WRITE, S::ALL_COMMANDS, EVERY);
-        let mut t = StageTrack {
-            unknown: false,
-            gfx: false,
-        };
+        let mut t = StageTrack::COVERED;
         let (b, n) = t.emit(true, merge_dep(Some(clear), full));
-        assert!(n);
+        assert_eq!(n, Narrow::All);
         assert!(b.0.contains(S::ALL_TRANSFER) && b.1.contains(A::TRANSFER_WRITE));
         // After a pass of its own (`gfx` set by the clear), never narrowed.
         let mini = post_clear_dep(clear_src(false, true));
-        let mut t = StageTrack {
-            unknown: false,
-            gfx: true,
-        };
+        let mut t = StageTrack::COVERED;
+        t.pass_began(false);
         let (b, n) = t.emit(true, merge_dep(Some(mini), full));
-        assert!(!n);
+        assert_eq!(n, Narrow::No);
         assert!(b.0.contains(S::ALL_COMMANDS) && b.1.contains(A::COLOR_ATTACHMENT_WRITE));
     }
 }
@@ -3903,7 +3899,7 @@ impl Recorder {
             return crate::sync::clear_src(depth, false);
         }
         // A pass on the view alone, cleared whole by `vkCmdClearAttachments`.
-        self.stages.gfx = true;
+        self.stages.pass_began(false);
         let (att, area, layers) = match p.what {
             ClearOf::Color(value) => {
                 let t = ColorTarget {
@@ -4021,12 +4017,10 @@ impl Recorder {
         let src = std::mem::take(&mut self.pending_src);
         debug_assert!(!self.pass_open, "flush_barrier called inside an open pass");
         let ((ss, sa, ds, da), narrowed) = self.stages.emit(barrier_opt_on(), want);
-        if narrowed {
-            DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
-        }
+        Self::count_narrow(narrowed);
         chain_trace::note(|| {
             format!(
-                "EMIT barrier cb={:?} src={ss:?}/{sa:?} dst={ds:?}/{da:?} narrowed={narrowed} (wanted {want:?}) from={src:#x}",
+                "EMIT barrier cb={:?} src={ss:?}/{sa:?} dst={ds:?}/{da:?} narrowed={narrowed:?} (wanted {want:?}) from={src:#x}",
                 self.cb
             )
         });
@@ -4097,7 +4091,7 @@ impl Recorder {
             self.split_part();
         }
         self.emit_barrier();
-        self.stages.gfx = true;
+        self.stages.pass_began(false);
         let (area, layers) = begin_rendering(
             &self.dev,
             self.cb,
@@ -4790,6 +4784,7 @@ impl Recorder {
         if p.uav_writes {
             self.shader_dirty |= crate::sync::DIRTY_GFX_UAV;
             self.pass_dirty = true;
+            self.stages.storage_written();
         }
         self.w30_call(GFX);
         true
@@ -5996,7 +5991,7 @@ impl Recorder {
             return;
         }
         // Rects can't be expressed by an image clear: a pass on this target alone.
-        self.stages.gfx = true;
+        self.stages.pass_began(false);
         let (area, layers) = begin_rendering(
             &self.dev,
             self.cb,
@@ -6131,7 +6126,7 @@ impl Recorder {
             self.fence_clears(crate::sync::clear_src(true, false));
             return;
         }
-        self.stages.gfx = true;
+        self.stages.pass_began(false);
         let (area, layers) = begin_rendering(
             &self.dev,
             self.cb,
@@ -6496,9 +6491,7 @@ impl Recorder {
             if let Some(want) = self.pending_barrier.take() {
                 self.pending_src = 0;
                 let ((ss, sa, ds, da), narrowed) = self.stages.emit(barrier_opt_on(), want);
-                if narrowed {
-                    DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
-                }
+                Self::count_narrow(narrowed);
                 DRAIN_COUNTERS[DC_COALESCED].fetch_add(1, Ordering::Relaxed);
                 // Kept beside the global one: it may name the host stage
                 // (value writes), which `ALL_COMMANDS` does not cover.
@@ -6546,10 +6539,7 @@ impl Recorder {
         report_drain_counters();
         // Every stage and write before it is waited for and made visible:
         // later barriers chain from here (T2.6(1)).
-        self.stages = StageTrack {
-            unknown: false,
-            gfx: false,
-        };
+        self.stages = StageTrack::COVERED;
         self.shader_dirty = 0;
     }
 
@@ -6795,7 +6785,7 @@ impl Recorder {
         self.card_mark(card_time::OWN_AFTER_RT);
         // `f`'s stages are not known (structure builds): later barriers wait
         // for everything until one covers it.
-        self.stages.unknown = true;
+        self.stages.unknown_work();
         // `vkrt::execute_op` emits its own `rt::barrier` / `refresh_slots`
         // barrier at the end of BLAS/TLAS builds, so no redundant full-GPU
         // `ALL_COMMANDS -> ALL_COMMANDS` stall is needed here.
@@ -7204,6 +7194,9 @@ mod tests {
 
     // DLSS on Vulkan: RGBA16F packed into an R9G9B9E5 image (`rgb9e5`).
     mod rgb9e5_tests;
+
+    // H27A: graphics stages dropped from barrier sources after a cover.
+    mod h27a_tests;
 
     /// Wave 22A (`ARENA`): a reused arena's pool is reset keeping its
     /// memory (the default `release` mode would release it), and the

@@ -1,0 +1,516 @@
+//! T2.6(1) / H27A: what a command buffer may have run since its last
+//! covering barrier, and the narrowing it allows ([`StageTrack::emit`],
+//! under [`super::barrier_opt_on`]).
+//!
+//! The recorder treats compute and transfer work as always outstanding
+//! (helpers record dispatches, copies and fills straight into its command
+//! buffer: `Recorder::cb`). Graphics work only ever runs in the recorder's
+//! own passes (`open_pass`, the clears' and twin copies' passes of their
+//! own), each of which calls [`StageTrack::pass_began`]. So when no pass has
+//! begun since a barrier that waited for every graphics stage and chains
+//! into what follows (a *cover*), a later barrier's graphics-only source
+//! stages wait for nothing: every graphics command before it is already
+//! ordered before everything the cover's destination reaches. Two cases:
+//!
+//! - **`ALL_COMMANDS` sources** (T2.6(1), since 12-0x): waiting for the
+//!   compute, transfer and indirect stages ([`super::NON_GFX_STAGES`]) is
+//!   enough.
+//! - **H27A, any other source with graphics stages** (the title's barriers
+//!   in compute stretches: the console's end-of-pipe drains add the colour,
+//!   fragment and pre-rasterisation stages to every render-target, depth
+//!   and copy barrier, and a UAV barrier names every shader stage): those
+//!   stages are dropped, the non-graphics ones kept, and
+//!   [`super::NON_GFX_STAGES`] added so the chain from the cover always
+//!   holds. A pure-graphics execution-only barrier keeps only
+//!   `DRAW_INDIRECT` (its logically earlier stage that dispatches also run).
+//!
+//! **Covers** (Vulkan's execution dependency chains): a barrier whose
+//! source has `ALL_COMMANDS`, `ALL_GRAPHICS` or `COLOR_ATTACHMENT_OUTPUT`
+//! (the logically latest graphics stage, so its first scope holds every
+//! graphics stage's execution, for the primitive and the mesh pipelines)
+//! and whose destination has `ALL_COMMANDS` or a non-graphics stage (the
+//! narrowed barrier's source always includes all of those).
+//!
+//! **Availability** (memory dependencies only cover the stages *named*):
+//! graphics writes are tracked by kind ([`G_WRITES`]: colour and depth
+//! attachments, and storage when a draw's pipeline writes storage). A kind
+//! becomes available once a chaining barrier names its stages and its
+//! access (or `MEMORY_WRITE`). A barrier whose source writes ask for a kind
+//! still outstanding is never narrowed: it is the one making them
+//! available. (This also closes a gap in the old rule, which took an
+//! `ALL_COMMANDS` execution-only barrier as a cover for writes.)
+
+use ash::vk;
+use vk::AccessFlags2 as A;
+use vk::PipelineStageFlags2 as S;
+
+use super::{Dep, NON_GFX_STAGES};
+
+/// The stages only graphics work runs in (`DRAW_INDIRECT` is shared with
+/// indirect dispatches; conditional rendering applies to both).
+pub(crate) const G_ONLY: S = S::from_raw(
+    S::VERTEX_INPUT.as_raw()
+        | S::INDEX_INPUT.as_raw()
+        | S::VERTEX_ATTRIBUTE_INPUT.as_raw()
+        | S::VERTEX_SHADER.as_raw()
+        | S::TESSELLATION_CONTROL_SHADER.as_raw()
+        | S::TESSELLATION_EVALUATION_SHADER.as_raw()
+        | S::GEOMETRY_SHADER.as_raw()
+        | S::PRE_RASTERIZATION_SHADERS.as_raw()
+        | S::TASK_SHADER_EXT.as_raw()
+        | S::MESH_SHADER_EXT.as_raw()
+        | S::TRANSFORM_FEEDBACK_EXT.as_raw()
+        | S::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR.as_raw()
+        | S::EARLY_FRAGMENT_TESTS.as_raw()
+        | S::FRAGMENT_SHADER.as_raw()
+        | S::LATE_FRAGMENT_TESTS.as_raw()
+        | S::COLOR_ATTACHMENT_OUTPUT.as_raw()
+        | S::ALL_GRAPHICS.as_raw(),
+);
+
+/// The graphics write kinds tracked for availability: colour and depth
+/// attachment writes, and storage writes (`SHADER_WRITE`) by a draw.
+pub(crate) const G_WRITES: A = A::from_raw(
+    A::COLOR_ATTACHMENT_WRITE.as_raw()
+        | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+        | A::SHADER_WRITE.as_raw(),
+);
+
+/// Accesses only graphics stages perform (dropped with those stages).
+const G_ONLY_ACCESS: A = A::from_raw(
+    A::COLOR_ATTACHMENT_WRITE.as_raw()
+        | A::COLOR_ATTACHMENT_READ.as_raw()
+        | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+        | A::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+        | A::INDEX_READ.as_raw()
+        | A::VERTEX_ATTRIBUTE_READ.as_raw()
+        | A::INPUT_ATTACHMENT_READ.as_raw(),
+);
+
+/// What [`StageTrack::emit`] did to a barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Narrow {
+    /// Recorded as asked.
+    No,
+    /// An `ALL_COMMANDS` source narrowed to the non-graphics stages.
+    All,
+    /// H27A: graphics stages dropped from another source.
+    Gfx,
+}
+
+/// What a command buffer may have run since its last covering barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StageTrack {
+    /// Work of unknown stages may be pending: the start of a command buffer
+    /// (earlier submissions), or a frontend's own commands (`external`).
+    pub(crate) unknown: bool,
+    /// A pass (graphics stages) began since the last cover.
+    pub(crate) gfx: bool,
+    /// Graphics write kinds ([`G_WRITES`]) not yet made available by a
+    /// barrier that chains into what follows.
+    pub(crate) g_writes: A,
+    /// The destination stages of the covers since the last pass.
+    pub(crate) cover_ds: S,
+}
+
+impl StageTrack {
+    pub(crate) const START: StageTrack = StageTrack {
+        unknown: true,
+        gfx: true,
+        g_writes: G_WRITES,
+        cover_ds: S::NONE,
+    };
+
+    /// Every stage waited for and every write made available and visible
+    /// (an alias discard's `ALL_COMMANDS` -> `ALL_COMMANDS` barrier).
+    pub(crate) const COVERED: StageTrack = StageTrack {
+        unknown: false,
+        gfx: false,
+        g_writes: A::NONE,
+        cover_ds: S::ALL_COMMANDS,
+    };
+
+    /// A render pass begins (draws, clears or copies of our own in it):
+    /// colour and depth writes may follow; `storage`, storage writes too
+    /// (a draw whose pipeline writes storage adds them with
+    /// [`Self::storage_written`] otherwise).
+    #[inline]
+    pub(crate) fn pass_began(&mut self, storage: bool) {
+        self.gfx = true;
+        self.cover_ds = S::NONE;
+        self.g_writes |= A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        if storage {
+            self.g_writes |= A::SHADER_WRITE;
+        }
+    }
+
+    /// A draw whose pipeline writes storage (`Pipeline::uav_writes`).
+    #[inline]
+    pub(crate) fn storage_written(&mut self) {
+        self.g_writes |= A::SHADER_WRITE;
+    }
+
+    /// Commands of unknown stages (`external`): nothing is known until a
+    /// barrier waiting for `ALL_COMMANDS` covers them.
+    #[inline]
+    pub(crate) fn unknown_work(&mut self) {
+        *self = StageTrack::START;
+    }
+
+    /// The graphics write kinds a barrier's source accesses `sa` ask for.
+    fn asked(sa: A) -> A {
+        if sa.contains(A::MEMORY_WRITE) {
+            return G_WRITES;
+        }
+        let mut k = sa & (A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE);
+        if sa.intersects(A::SHADER_WRITE | A::SHADER_STORAGE_WRITE) {
+            k |= A::SHADER_WRITE;
+        }
+        k
+    }
+
+    /// The graphics write kinds a barrier `(ss, sa)` makes available: its
+    /// source stages name the stages that write them, its accesses the kind.
+    fn made_available(ss: S, sa: A) -> A {
+        let every = ss.intersects(S::ALL_COMMANDS | S::ALL_GRAPHICS);
+        let mw = sa.contains(A::MEMORY_WRITE);
+        let mut k = A::NONE;
+        if (every || ss.contains(S::COLOR_ATTACHMENT_OUTPUT))
+            && (mw || sa.contains(A::COLOR_ATTACHMENT_WRITE))
+        {
+            k |= A::COLOR_ATTACHMENT_WRITE;
+        }
+        if (every || ss.contains(S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS))
+            && (mw || sa.contains(A::DEPTH_STENCIL_ATTACHMENT_WRITE))
+        {
+            k |= A::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        }
+        if (every || ss.contains(S::PRE_RASTERIZATION_SHADERS | S::FRAGMENT_SHADER))
+            && (mw || sa.intersects(A::SHADER_WRITE | A::SHADER_STORAGE_WRITE))
+        {
+            k |= A::SHADER_WRITE;
+        }
+        k
+    }
+
+    /// The barrier to record for `want`, narrowed when `on` (see the module
+    /// doc), and how. Updates the track for the barrier recorded.
+    pub(crate) fn emit(&mut self, on: bool, want: Dep) -> (Dep, Narrow) {
+        let (ss, sa, ds, da) = want;
+        let mut out = want;
+        let mut how = Narrow::No;
+        let clean =
+            on && !self.unknown && !self.gfx && (Self::asked(sa) & self.g_writes).is_empty();
+        if clean && ss.contains(S::ALL_COMMANDS) {
+            // Only compute and transfer work can be outstanding: wait for
+            // those stages and make their writes available.
+            let mut sa2 = sa & (A::SHADER_WRITE | A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE);
+            if sa.contains(A::MEMORY_WRITE) {
+                sa2 |= A::SHADER_WRITE | A::TRANSFER_WRITE;
+            }
+            out = (NON_GFX_STAGES, sa2, ds, da);
+            how = Narrow::All;
+        } else if clean && h27a_on() && ss.intersects(G_ONLY) {
+            let rest = ss & !G_ONLY;
+            if !rest.is_empty() {
+                // Graphics stages dropped; the non-graphics ones (and so
+                // the chain from the cover) kept.
+                let mut sa2 = sa & !G_ONLY_ACCESS;
+                if sa2.contains(A::MEMORY_WRITE) {
+                    sa2 = (sa2 & !A::MEMORY_WRITE) | A::SHADER_WRITE | A::TRANSFER_WRITE;
+                }
+                out = (rest | NON_GFX_STAGES, sa2, ds, da);
+                how = Narrow::Gfx;
+            } else if sa.is_empty() && self.cover_ds.contains(S::ALL_COMMANDS) {
+                // Graphics stages only, an execution dependency: the cover
+                // already orders that work before everything after it. Its
+                // logically earlier `DRAW_INDIRECT` stage is also run by
+                // indirect dispatches: kept.
+                out = (S::DRAW_INDIRECT, A::NONE, ds, da);
+                how = Narrow::Gfx;
+            }
+        }
+        self.recorded(out);
+        (out, how)
+    }
+
+    /// The track after `(ss, sa, ds, _)` is recorded.
+    fn recorded(&mut self, (ss, sa, ds, _): Dep) {
+        // Later narrowed barriers wait for `NON_GFX_STAGES` at least, so a
+        // destination that has one of them (or every stage) chains.
+        let chains = ds.contains(S::ALL_COMMANDS) || ds.intersects(NON_GFX_STAGES);
+        if !chains {
+            return;
+        }
+        let all = ss.contains(S::ALL_COMMANDS);
+        if all {
+            self.unknown = false;
+        }
+        if all || ss.intersects(S::ALL_GRAPHICS | S::COLOR_ATTACHMENT_OUTPUT) {
+            self.gfx = false;
+            self.cover_ds |= ds;
+        }
+        self.g_writes &= !Self::made_available(ss, sa);
+    }
+}
+
+/// H27A's part of [`super::barrier_opt_on`] (`VICTORY_VK_BARRIER_OPT_GFX`,
+/// on unless `0` / `off`): graphics stages dropped from any barrier's
+/// source after a cover, not only from `ALL_COMMANDS` ones. Read once.
+#[inline]
+pub(crate) fn h27a_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::env_on("VICTORY_VK_BARRIER_OPT_GFX");
+        if !cfg!(test) {
+            tracing::info!(
+                on,
+                "vk VICTORY_VK_BARRIER_OPT_GFX (graphics stages dropped from barrier sources after a cover)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EVERY: A = A::from_raw(A::MEMORY_READ.as_raw() | A::MEMORY_WRITE.as_raw());
+    const FULL: Dep = (S::ALL_COMMANDS, A::MEMORY_WRITE, S::ALL_COMMANDS, EVERY);
+
+    /// The console's render-target -> shader-resource barrier as
+    /// `Tracker::dependency_dirty` makes it (eop drain, clear fence).
+    fn rt_to_srv() -> Dep {
+        crate::sync::Tracker::dependency_dirty(
+            &[crate::sync::ConsoleBarrier::Transition {
+                image: None,
+                buffer: None,
+                subresource: 0,
+                before: crate::sync::state::RENDER_TARGET,
+                after: crate::sync::state::PIXEL_SHADER_RESOURCE,
+            }],
+            true,
+            true,
+            0,
+        )
+        .unwrap()
+    }
+
+    /// A UAV barrier as the console's BlockME makes it.
+    fn uav() -> Dep {
+        crate::sync::Tracker::dependency_dirty(
+            &[crate::sync::ConsoleBarrier::Uav {
+                image: None,
+                buffer: None,
+            }],
+            true,
+            true,
+            crate::sync::DIRTY_COMPUTE,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn vk_cpu_h27a_uav_barrier_after_a_cover_drops_graphics_stages() {
+        let mut t = StageTrack::START;
+        t.emit(true, FULL);
+        assert_eq!(t, StageTrack::COVERED);
+        let want = uav();
+        assert!(
+            want.0
+                .intersects(S::FRAGMENT_SHADER | S::PRE_RASTERIZATION_SHADERS)
+        );
+        let (b, how) = t.emit(true, want);
+        assert_eq!(how, Narrow::Gfx);
+        assert!(!b.0.intersects(G_ONLY), "{:?}", b.0);
+        assert!(b.0.contains(NON_GFX_STAGES), "{:?}", b.0);
+        assert!(
+            b.1.contains(A::SHADER_WRITE | A::TRANSFER_WRITE),
+            "{:?}",
+            b.1
+        );
+        assert_eq!((b.2, b.3), (want.2, want.3));
+        // Off: as asked.
+        let (b, how) = t.emit(false, want);
+        assert_eq!((b, how), (want, Narrow::No));
+    }
+
+    #[test]
+    fn vk_cpu_h27a_a_pass_ends_narrowing_until_a_colour_cover() {
+        let mut t = StageTrack::COVERED;
+        t.pass_began(false);
+        // A pass ran: the UAV barrier waits for its stages.
+        let (b, how) = t.emit(true, uav());
+        assert_eq!((b, how), (uav(), Narrow::No));
+        // The UAV barrier names the shader stages, not colour output:
+        // still not a cover of the pass's execution.
+        assert!(t.gfx);
+        // The render-target barrier waits for colour output: it covers the
+        // pass's execution and its colour writes (not depth: never named).
+        let (b, how) = t.emit(true, rt_to_srv());
+        assert_eq!(how, Narrow::No);
+        assert_eq!(b, rt_to_srv());
+        assert!(!t.gfx);
+        assert!(t.g_writes.contains(A::DEPTH_STENCIL_ATTACHMENT_WRITE));
+        assert!(!t.g_writes.contains(A::COLOR_ATTACHMENT_WRITE));
+        // A UAV barrier after it (compute stretch) narrows: it asks no
+        // depth writes.
+        let (b, how) = t.emit(true, uav());
+        assert_eq!(how, Narrow::Gfx);
+        assert!(!b.0.intersects(G_ONLY));
+        // A full barrier asks every write: the depth writes are still to
+        // make available, so it is recorded whole (and covers them).
+        let (b, how) = t.emit(true, FULL);
+        assert_eq!((b, how), (FULL, Narrow::No));
+        assert_eq!(t.g_writes, A::NONE);
+        let (_, how) = t.emit(true, FULL);
+        assert_eq!(how, Narrow::All);
+    }
+
+    #[test]
+    fn vk_cpu_h27a_storage_writes_by_draws_block_narrowing_until_available() {
+        let mut t = StageTrack::COVERED;
+        t.pass_began(false);
+        t.storage_written();
+        // The render-target barrier with no shader writes asked (nothing
+        // dirty for it): covers execution, not the draws' storage writes.
+        let rt = rt_to_srv();
+        assert!(!rt.1.contains(A::SHADER_WRITE), "{:?}", rt.1);
+        t.emit(true, rt);
+        assert!(!t.gfx && t.g_writes.contains(A::SHADER_WRITE));
+        // The UAV barrier asks shader writes: not narrowed, and it makes
+        // them available (it names the pre-rasterisation and fragment
+        // stages).
+        let (b, how) = t.emit(true, uav());
+        assert_eq!((b, how), (uav(), Narrow::No));
+        assert!(!t.g_writes.contains(A::SHADER_WRITE));
+        let (_, how) = t.emit(true, uav());
+        assert_eq!(how, Narrow::Gfx);
+    }
+
+    #[test]
+    fn vk_cpu_h27a_an_execution_only_cover_makes_nothing_available() {
+        // The old rule's gap: an ALL_COMMANDS execution-only barrier after
+        // a pass, then a full barrier: the colour writes were never made
+        // available, so the full barrier must not be narrowed.
+        let mut t = StageTrack::COVERED;
+        t.pass_began(false);
+        t.emit(true, (S::ALL_COMMANDS, A::NONE, S::ALL_COMMANDS, A::NONE));
+        assert!(!t.gfx && !t.unknown);
+        let (b, how) = t.emit(true, FULL);
+        assert_eq!((b, how), (FULL, Narrow::No));
+    }
+
+    #[test]
+    fn vk_cpu_h27a_pure_graphics_execution_barrier_keeps_draw_indirect() {
+        let mut t = StageTrack::COVERED;
+        let war = (S::FRAGMENT_SHADER, A::NONE, S::ALL_COMMANDS, A::SHADER_READ);
+        let (b, how) = t.emit(true, war);
+        assert_eq!(how, Narrow::Gfx);
+        assert_eq!(b, (S::DRAW_INDIRECT, A::NONE, war.2, war.3));
+        // With writes, or a cover whose destination is not every stage:
+        // as asked.
+        let w = (
+            S::COLOR_ATTACHMENT_OUTPUT,
+            A::COLOR_ATTACHMENT_WRITE,
+            S::ALL_COMMANDS,
+            EVERY,
+        );
+        assert_eq!(t.emit(true, w), (w, Narrow::No));
+        let mut t = StageTrack::COVERED;
+        t.cover_ds = S::COMPUTE_SHADER;
+        assert_eq!(t.emit(true, war), (war, Narrow::No));
+    }
+
+    #[test]
+    fn vk_cpu_h27a_unknown_work_blocks_until_an_all_commands_cover() {
+        let mut t = StageTrack::COVERED;
+        t.unknown_work();
+        assert_eq!(t, StageTrack::START);
+        // A colour cover does not clear unknown work.
+        t.emit(true, rt_to_srv());
+        assert!(t.unknown);
+        assert_eq!(t.emit(true, uav()), (uav(), Narrow::No));
+        t.emit(true, FULL);
+        assert_eq!(t.emit(true, uav()).1, Narrow::Gfx);
+    }
+
+    /// Every narrowed barrier is a valid `VkMemoryBarrier2`: each source
+    /// access has a source stage that performs it.
+    #[test]
+    fn vk_cpu_h27a_narrowed_accesses_have_their_stages() {
+        use crate::sync::{ConsoleBarrier, barrier_access as BA, barrier_sync as BS, state};
+        let states = [
+            state::RENDER_TARGET,
+            state::UNORDERED_ACCESS,
+            state::DEPTH_WRITE,
+            state::COPY_DEST,
+            state::COPY_SOURCE,
+            state::PIXEL_SHADER_RESOURCE,
+            state::NON_PIXEL_SHADER_RESOURCE,
+            state::INDIRECT_ARGUMENT,
+            state::RESOLVE_DEST,
+            state::VERTEX_AND_CONSTANT_BUFFER,
+        ];
+        let mut deps = Vec::new();
+        for &before in &states {
+            for &after in &states {
+                for dirty in [0, crate::sync::DIRTY_COMPUTE] {
+                    deps.extend(crate::sync::Tracker::dependency_dirty(
+                        &[ConsoleBarrier::Transition {
+                            image: None,
+                            buffer: None,
+                            subresource: 0,
+                            before,
+                            after,
+                        }],
+                        true,
+                        true,
+                        dirty,
+                    ));
+                }
+            }
+        }
+        for sb in [
+            BS::PIXEL_SHADING,
+            BS::ALL_SHADING,
+            BS::DRAW,
+            BS::RENDER_TARGET,
+        ] {
+            for ab in [BA::UNORDERED_ACCESS, BA::RENDER_TARGET, BA::NO_ACCESS] {
+                deps.extend(crate::sync::Tracker::dependency_dirty(
+                    &[ConsoleBarrier::Global {
+                        sync_before: sb,
+                        sync_after: BS::COMPUTE_SHADING,
+                        access_before: ab,
+                        access_after: BA::UNORDERED_ACCESS,
+                    }],
+                    true,
+                    true,
+                    0,
+                ));
+            }
+        }
+        let mut narrowed = 0;
+        for want in deps {
+            let mut t = StageTrack::COVERED;
+            let (b, how) = t.emit(true, want);
+            if how == Narrow::No {
+                continue;
+            }
+            narrowed += 1;
+            let (ss, sa, ..) = b;
+            assert!(!ss.intersects(G_ONLY), "{want:?} -> {b:?}");
+            if sa.intersects(A::SHADER_WRITE | A::SHADER_STORAGE_WRITE) {
+                assert!(ss.contains(S::COMPUTE_SHADER), "{want:?} -> {b:?}");
+            }
+            if sa.intersects(A::TRANSFER_WRITE) {
+                assert!(ss.intersects(S::ALL_TRANSFER | S::COPY | S::CLEAR), "{b:?}");
+            }
+            assert!(!sa.intersects(G_ONLY_ACCESS), "{want:?} -> {b:?}");
+        }
+        assert!(narrowed > 10, "{narrowed}");
+    }
+}

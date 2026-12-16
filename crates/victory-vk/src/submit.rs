@@ -688,6 +688,36 @@ pub(crate) fn ring_ww_mark() -> u64 {
 /// items]` of title batches (`Shared::release`), and `run_item`'s calls.
 static QSUB_COUNT: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
 static RUN_ITEM_COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// H27A: `run_item`'s calls handed to the `vk-qsub` FIFO ([`item_fifo_on`]).
+static ITEM_FIFO_N: AtomicU64 = AtomicU64::new(0);
+/// `run_item`'s `vkQueueSubmit2` (its error's name; the FIFO's calls of it
+/// are not counted as the ring's DMA).
+const ITEM_WHAT: &str = "vkQueueSubmit2 (item)";
+
+/// H27A (`VICTORY_VK_ITEM_FIFO`, on unless `0` / `off`; read once): with the
+/// `vk-qsub` thread on (H24), `run_item`'s submission goes into its FIFO
+/// instead of draining it under the submitter's lock and submitting
+/// directly. Run 2420 (4K): 96-136 such drains / 10 s, 66-111 ms of the
+/// calling thread blocked while holding `st` (`drains_by=item`). Sound for
+/// the same reasons as the release's batches (`submit_qsub`): one FIFO in
+/// lock order, every wait on a value ahead of it, and the scratch pool
+/// retired only once the item's value has passed. Callers that wait on the
+/// item do so on the host (`wait_queue` / `wait_epoch`), which may wait for
+/// a value not yet submitted.
+pub(crate) fn item_fifo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("VICTORY_VK_ITEM_FIFO").as_deref(),
+            Ok("0") | Ok("off")
+        );
+        tracing::info!(
+            on,
+            "vk VICTORY_VK_ITEM_FIFO (run_item submissions go through the vk-qsub FIFO, no drain)"
+        );
+        on
+    })
+}
 /// H18b-B, per queue: `vkQueueSubmit2` calls of title batches that carried
 /// only title fence `Signal`s (the 10 s line's `qsub_sig_only=`).
 static QSUB_SIG_ONLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -1124,6 +1154,11 @@ fn maybe_log_submit_sub() {
                     SINGLE_PUMP_DIAG[1].swap(0, Ordering::Relaxed)
                 ),
                 run_item_n = %format_args!("{}/{}/{}", rn[0], rn[1], rn[2]),
+                item_fifo = %format_args!(
+                    "on={} n={}",
+                    item_fifo_on(),
+                    ITEM_FIFO_N.swap(0, Ordering::Relaxed)
+                ),
                 merge_infos = merge_infos(),
                 merge_bar = %format_args!(
                     "{:?} n={} merged={}",
@@ -1919,7 +1954,7 @@ impl Shared {
             crate::pace::add(crate::pace::P::QsubLockNs, lock_ns);
             QSUB_CALL_NS.fetch_add(call_ns, Ordering::Relaxed);
             crate::pace::add(crate::pace::P::QsubCallNs, call_ns);
-        } else {
+        } else if what != ITEM_WHAT {
             RING_QSUB_NS.fetch_add(call_ns + lock_ns, Ordering::Relaxed);
         }
         if self.qsub.is_some() {
@@ -4536,9 +4571,15 @@ impl SubmitHandle {
         let sh = &*self.sh;
         let d = &sh.dev.device;
         let mut st = lock(&sh.st);
-        // H24: it is submitted here, directly, waiting on handed values:
-        // every queued submission first (under `st`, nothing new comes).
-        sh.qsub_drain(crate::submit_qsub::DS_ITEM);
+        // H27A (`item_fifo_on`): with the `vk-qsub` thread on, the item goes
+        // into its FIFO behind every queued submission, as the release's
+        // batches and the ring DMA do; no drain. Off: H24, it is submitted
+        // here, directly, waiting on handed values: every queued submission
+        // first (under `st`, nothing new comes).
+        let fifo = sh.qsub.is_some() && item_fifo_on();
+        if !fifo {
+            sh.qsub_drain(crate::submit_qsub::DS_ITEM);
+        }
         sh.fold_qsub_failed(&mut st);
         sh.check(&st)?;
         // The queue it will run on, before recording: a copy-lane item of
@@ -4556,7 +4597,7 @@ impl SubmitHandle {
         };
         let qi = p.qi;
         let value = p.value;
-        let waits: Vec<_> = p
+        let waits: Vec<vk::SemaphoreSubmitInfo<'static>> = p
             .waits
             .iter()
             .map(|&(i, v)| {
@@ -4564,24 +4605,42 @@ impl SubmitHandle {
                 sem(sh.tl[i].semaphore, v)
             })
             .collect();
-        let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-        let signal = [sem(sh.tl[qi].semaphore, value)];
-        let info = [vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&waits)
-            .command_buffer_infos(&cbs)
-            .signal_semaphore_infos(&signal)];
-        // SAFETY: as `Shared::release`; nothing is held on queue `qi`, so
-        // `value` is the next value of its timeline; on transfer it waits on
-        // the previous transfer value (L2). Every wait is on a value already
-        // given to Vulkan, so on a shared queue it is never ahead of its
-        // signal. The lane was chosen for `qi` above (same lock, same core).
         debug_assert_eq!(lane.queue, sh.lane(qi, copy_ok).queue);
-        let _lk = sh.lock_lane(&lane);
-        if let Err(r) = unsafe { d.queue_submit2(lane.queue, &info, vk::Fence::null()) } {
-            // The value is reserved and will never signal: fail for good.
-            let e = Error::vk("vkQueueSubmit2 (item)", r);
-            st.failed.get_or_insert_with(|| e.to_string());
-            return Err(e);
+        if fifo {
+            // As the ring DMA (`submit_or_queue`): every wait names a value
+            // in the FIFO ahead of it or one Vulkan has (`given`), and the
+            // values of `qi` stay in submission order, the item's after
+            // every queued one. The command buffer is ended and its pool is
+            // retired only once `value` passes (below), which needs this
+            // submission. A failure is parked and fails the submitter for
+            // good at the next pump or drain, as for the release's batches.
+            let info = QsubInfo {
+                waits,
+                cbs: vec![vk::CommandBufferSubmitInfo::default().command_buffer(cb)],
+                signals: vec![sem(sh.tl[qi].semaphore, value)],
+            };
+            sh.submit_or_queue(lane, vec![info], ITEM_WHAT, false)?;
+            ITEM_FIFO_N.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            let signal = [sem(sh.tl[qi].semaphore, value)];
+            let info = [vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&waits)
+                .command_buffer_infos(&cbs)
+                .signal_semaphore_infos(&signal)];
+            // SAFETY: as `Shared::release`; nothing is held on queue `qi`, so
+            // `value` is the next value of its timeline; on transfer it waits
+            // on the previous transfer value (L2). Every wait is on a value
+            // already given to Vulkan (the FIFO was drained), so on a shared
+            // queue it is never ahead of its signal. The lane was chosen for
+            // `qi` above (same lock, same core).
+            let _lk = sh.lock_lane(&lane);
+            if let Err(r) = unsafe { d.queue_submit2(lane.queue, &info, vk::Fence::null()) } {
+                // The value is reserved and will never signal: fail for good.
+                let e = Error::vk(ITEM_WHAT, r);
+                st.failed.get_or_insert_with(|| e.to_string());
+                return Err(e);
+            }
         }
         st.sent[qi] = value;
         RUN_ITEM_COUNT[qi].fetch_add(1, Ordering::Relaxed);
@@ -6498,8 +6557,9 @@ mod tests {
     /// waits on each other's in-flight writes (each round's lists wait on
     /// the other queue's last one, which the core turns into timeline waits
     /// on values only in the FIFO yet), every list slowed by fills so the
-    /// FIFO fills up. Then, with the FIFO still busy: a copy item (a direct
-    /// submit: `run_item` drains first) after the last compute write, and
+    /// FIFO fills up. Then, with the FIFO still busy: a copy item (H27A:
+    /// into the FIFO behind the backlog; `VICTORY_VK_ITEM_FIFO=0`, a direct
+    /// submit after a drain) after the last compute write, and
     /// a host wait (`wait_epoch`) on the last value, both see every write;
     /// then 8 more lists and at once the submitter's teardown, which submits
     /// what is queued before it waits for the queues: every write lands, no
