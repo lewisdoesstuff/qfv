@@ -188,6 +188,26 @@ fn vec_cells(v: [f32; 3]) -> [u64; 2] {
     ]
 }
 
+/// Where [`CAMERA_PUT`]'s cut flag stands among its cells.
+const PUT_DURATION_CELL: usize = 6;
+const PUT_CUT_CELL: usize = 10;
+
+/// The argument cells of [`CAMERA_PUT`] (`Title::put_camera`): the camera,
+/// its place (2 cells), angles in radians (2), the width, then the duration
+/// (0, at once), two graph kinds, the rotation order (2), the cut flag and
+/// the cell only an interpolated put reads.
+fn put_cells(camera: i32, v: &Cam, cut: bool) -> Vec<u64> {
+    let mut cells = vec![camera as u32 as u64];
+    cells.extend(vec_cells(v.at));
+    cells.extend(vec_cells(v.towards.map(f32::to_radians)));
+    cells.push(u64::from(v.wide.to_bits()));
+    cells.extend([0, 0, 0, 2, 0, 0]);
+    // A duration other than 0 is an interpolated put: no cut bits at all.
+    debug_assert_eq!(cells[PUT_DURATION_CELL], 0);
+    cells[PUT_CUT_CELL] = u64::from(cut);
+    cells
+}
+
 fn vec_of(ret: [u64; 4]) -> [f32; 3] {
     [
         f32::from_bits(ret[0] as u32),
@@ -381,7 +401,8 @@ impl Title {
         if made.number == -1 {
             return Err("the title made no camera".into());
         }
-        self.put_camera(made.number, v);
+        // A new camera is a cut.
+        self.put_camera(made.number, v, true);
         self.call(CAMERA_ON, &[made.number as u32 as u64, 1]);
         self.show_cameras(true);
         Ok(made.number)
@@ -391,13 +412,16 @@ impl Title {
         self.call(CAMERAS_SHOWN, &[u64::from(on), 0, 0, 1, 0, 0]);
     }
 
-    fn put_camera(&self, camera: i32, v: &Cam) {
-        let mut cells = vec![camera as u32 as u64];
-        cells.extend(vec_cells(v.at));
-        cells.extend(vec_cells(v.towards.map(f32::to_radians)));
-        cells.push(u64::from(v.wide.to_bits()));
-        cells.extend([0, 0, 0, 2, 1, 0]);
-        self.call(CAMERA_PUT, &cells);
+    /// The camera put at `v`. Cells after the width, read from the title's
+    /// command and its routine (12-16): the duration (0: at once), two
+    /// graph kinds (used by an interpolated put only), the rotation order
+    /// (2), `cut` and one more cell (an interpolated put's). With a duration
+    /// of 0, `cut` ORs the camera frame's cut position and cut orientation
+    /// bits (camera +0xc4, 4 and 8) on every call, which the temporal filters
+    /// take for a jump: set it for a new camera or a jump only
+    /// ([`super::fly::put_cut`]), not for every frame of a flight.
+    fn put_camera(&self, camera: i32, v: &Cam, cut: bool) {
+        self.call(CAMERA_PUT, &put_cells(camera, v, cut));
     }
 
     fn drop_camera(&self, camera: i32) {
@@ -474,6 +498,18 @@ pub fn said(r: Result<(), String>) {
                 "BENCH_HOLD state=ready commands={} (after the title's script runs)",
                 USED.len()
             );
+            // How the camera puts set the title's camera cut bits (12-16).
+            if super::fly::no_cut_on() {
+                tracing::info!(
+                    "BENCH_CAM state=mode cut_bits=on_jumps_only (a new camera or segment, a step over {} m or a turn over {} deg; VICTORY_BENCH_CAM_NO_CUT=0: every put)",
+                    super::fly::CUT_M,
+                    super::fly::CUT_TURN_DEG
+                );
+            } else {
+                tracing::info!(
+                    "BENCH_CAM state=mode cut_bits=every_put (VICTORY_BENCH_CAM_NO_CUT=0, the old puts)"
+                );
+            }
             if super::bench().is_some_and(chaos_asked) {
                 tracing::info!(
                     "BENCH_CHAOS state=ready explode_command={}",
@@ -689,6 +725,11 @@ struct CamHold {
     /// The puts' figures since the last `BENCH_CAM state=stats`.
     stats: super::fly::PutStats,
     stats_at: Option<Instant>,
+    /// The next put is a camera cut: the camera or its segment is new
+    /// ([`want_camera`]). Flight after it is not ([`super::fly::put_cut`]).
+    cut_next: bool,
+    /// Place and angles of the last put (a jump is a cut).
+    last_put: Option<super::fly::Put>,
 }
 
 static CAM: Mutex<CamHold> = Mutex::new(CamHold {
@@ -702,6 +743,8 @@ static CAM: Mutex<CamHold> = Mutex::new(CamHold {
     recent: super::fly::Recent::new(),
     stats: super::fly::PutStats::new(),
     stats_at: None,
+    cut_next: true,
+    last_put: None,
 });
 
 /// The bench wants this fixed camera from now on (none: the game's own).
@@ -715,6 +758,9 @@ pub(super) fn want_camera(v: Option<Cam>) {
         c.gate.reset();
         c.recent.clear();
         c.stats.forget_place();
+        // A new view or segment: the first put of it is a cut.
+        c.cut_next = true;
+        c.last_put = None;
     }
 }
 
@@ -846,6 +892,9 @@ fn step_camera(t: &Title) {
                 c.recent.clear();
                 c.recent.push(v.at);
                 c.stats.forget_place();
+                // `make_camera` put it as a cut.
+                c.cut_next = false;
+                c.last_put = Some((v.at, v.towards));
                 tracing::info!(
                     "BENCH_CAM state=made camera={n} at={} towards={}",
                     v3(v.at),
@@ -878,9 +927,25 @@ fn step_camera(t: &Title) {
             } else {
                 v
             };
-            t.put_camera(n, &v);
+            // The title reads the cut bits of a put as a jump of the camera
+            // and its temporal filters drop what they know: only a new
+            // camera or segment, or a real jump, sets them (`fly` module
+            // doc; `VICTORY_BENCH_CAM_NO_CUT=0`: every put, as before).
+            let cut = super::fly::put_cut(
+                super::fly::no_cut_on(),
+                c.cut_next,
+                c.last_put,
+                v.at,
+                v.towards,
+            );
+            t.put_camera(n, &v, cut);
+            c.cut_next = false;
+            c.last_put = Some((v.at, v.towards));
             t.focus(v.at);
             c.stats.put(v.at);
+            if cut {
+                c.stats.cuts += 1;
+            }
             // What the title's camera has done since the last put: with a
             // stutter (no update, then two) a temporal filter sees motion
             // that is not there (`fly` module doc).
@@ -1484,6 +1549,34 @@ mod tests {
         assert_eq!(hash(""), 0);
         assert_eq!(hash("a"), 0xca2e_9442);
         assert_eq!(hash("ABC"), hash("abc"));
+    }
+
+    /// The cut flag is the one cell that differs, a put is at once (duration
+    /// 0, the only path that sets the cut bits), and the cells fit the command.
+    #[test]
+    fn a_put_sets_the_cut_cell_only_for_a_cut() {
+        let v = Cam {
+            at: [1.0, 2.0, 3.0],
+            towards: [-4.0, 0.0, 90.0],
+            wide: 50.0,
+        };
+        let cut = put_cells(7, &v, true);
+        let flight = put_cells(7, &v, false);
+        assert_eq!(cut.len(), CAMERA_PUT.argc);
+        assert_eq!(flight.len(), CAMERA_PUT.argc);
+        assert_eq!(cut[PUT_CUT_CELL], 1);
+        assert_eq!(flight[PUT_CUT_CELL], 0);
+        for i in 0..cut.len() {
+            if i != PUT_CUT_CELL {
+                assert_eq!(cut[i], flight[i], "cell {i}");
+            }
+        }
+        assert_eq!(flight[0], 7);
+        assert_eq!(
+            flight[PUT_DURATION_CELL], 0,
+            "an interpolated put has no cut bits"
+        );
+        assert_eq!(f32::from_bits(flight[5] as u32), 50.0);
     }
 
     #[test]

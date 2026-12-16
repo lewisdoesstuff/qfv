@@ -31,6 +31,22 @@
 //!   put again each time with the same place. [`FrameGate`] puts once per
 //!   engine frame and clock tick.
 //!
+//! - **A camera cut on every put (12-16, the root cause of the shimmer on
+//!   every moving edge).** The command the bench puts the camera with
+//!   (`SET_CAM_PARAMS`: camera, place, angles, width, duration, 2 graph
+//!   cells, rotation order, `set_cut`, 1 more cell used by an interpolated
+//!   put only) takes a `set_cut` flag; with a duration of 0 and the flag set
+//!   it ORs bit 4 (cut position) and bit 8 (cut orientation) into the
+//!   camera frame's flag byte (camera +0xc4) on every call. The title reads
+//!   those bits as "the camera jumped here" (a per-viewport cut flag among
+//!   others), so a camera flown at 30 m/s was cut every frame: the temporal
+//!   filters take no motion for it and ghost every edge, while a still camera
+//!   and the game's own pans (no cut bits) were clean. `SET_CAM_COORD` and
+//!   `SET_CAM_ROT` have the same flag as their last cell, and `SET_CAM_FOV`
+//!   none. [`put_cut`] sets it only where the camera really jumps (the first
+//!   put of a camera or of a segment, a step over [`CUT_M`] or a turn over
+//!   [`CUT_TURN_DEG`]); `VICTORY_BENCH_CAM_NO_CUT=0` is the old puts (always).
+//!
 //! The smooth sample keeps the path's waypoints (position, angles, width) and
 //! its total time, and changes two things:
 //!
@@ -75,6 +91,52 @@ pub fn seen_on() -> bool {
 /// re-show looks at the latest place only, no lap-seam check).
 pub fn guard_on() -> bool {
     crate::toggled!("VICTORY_BENCH_CAM_GUARD", on)
+}
+
+/// `VICTORY_BENCH_CAM_NO_CUT` (on; `=0`: every put sets the title's camera
+/// cut bits, as before 12-16). See the module doc.
+pub fn no_cut_on() -> bool {
+    crate::toggled!("VICTORY_BENCH_CAM_NO_CUT", on)
+}
+
+/// A step of more than this (m) between two puts is a teleport (a lap's
+/// seam, a segment's start), not flight: the put is a cut. A recorded drive
+/// goes at most 120 m/s, and a frame is rarely over 250 ms.
+pub const CUT_M: f32 = 40.0;
+/// A turn of more than this (degrees, pitch, roll or yaw) between two puts
+/// is a cut as well.
+pub const CUT_TURN_DEG: f32 = 45.0;
+
+/// Place and angles (pitch, roll, yaw in degrees) of the last put.
+pub type Put = ([f32; 3], [f32; 3]);
+
+/// Whether a put of `(at, towards)` after `prev` is a jump of the camera: the
+/// first put (none before), a step over [`CUT_M`] or a turn over
+/// [`CUT_TURN_DEG`].
+pub fn is_jump(prev: Option<Put>, at: [f32; 3], towards: [f32; 3]) -> bool {
+    let Some((p, t)) = prev else { return true };
+    let step = dist(at, p);
+    if step.is_nan() || step > CUT_M {
+        return true;
+    }
+    (0..3).any(|k| {
+        let d = short_deg(t[k], towards[k]).abs();
+        d.is_nan() || d > CUT_TURN_DEG
+    })
+}
+
+/// Whether the put sets the title's camera cut bits (module doc): with
+/// `no_cut` (the default, [`no_cut_on`]) only when `pending` (the camera or
+/// its segment is new) or the camera jumps ([`is_jump`]); with it off every
+/// put is a cut.
+pub fn put_cut(
+    no_cut: bool,
+    pending: bool,
+    prev: Option<Put>,
+    at: [f32; 3],
+    towards: [f32; 3],
+) -> bool {
+    !no_cut || pending || is_jump(prev, at, towards)
 }
 
 /// The time (s from the segment's start) of every waypoint after the legs
@@ -334,6 +396,9 @@ impl FrameGate {
 #[derive(Debug, Default)]
 pub struct PutStats {
     pub puts: u64,
+    /// Puts that set the title's camera cut bits ([`put_cut`]): about one a
+    /// segment when the cut is off for flight, all of `puts` with it on.
+    pub cuts: u64,
     pub dups: u64,
     pub reshows: u64,
     /// The longest step (m) between two puts of the window.
@@ -376,6 +441,7 @@ impl PutStats {
     pub const fn new() -> PutStats {
         PutStats {
             puts: 0,
+            cuts: 0,
             dups: 0,
             reshows: 0,
             max_step: 0.0,
@@ -428,8 +494,9 @@ impl PutStats {
     /// The line's fields; the window starts again (the last place stays).
     pub fn take(&mut self) -> String {
         let s = format!(
-            "puts={} dups={} reshows={} max_step_m={:.2} jumps={} seen_n={} seen_same={} seen_big={} seen_max_m={:.2}",
+            "puts={} cuts={} dups={} reshows={} max_step_m={:.2} jumps={} seen_n={} seen_same={} seen_big={} seen_max_m={:.2}",
             self.puts,
+            self.cuts,
             self.dups,
             self.reshows,
             self.max_step,
@@ -825,7 +892,90 @@ mod tests {
         s.put([0.0, -698.9, 0.0]);
         assert!(
             s.take()
-                .contains("puts=1 dups=0 reshows=0 max_step_m=1.10 jumps=0")
+                .contains("puts=1 cuts=0 dups=0 reshows=0 max_step_m=1.10 jumps=0")
         );
+    }
+
+    // ---- camera cut bits (module doc) --------------------------------------
+
+    /// A drive at 30 m/s, a put a frame (0.5 m), the car turning slowly.
+    fn drive(i: usize) -> ([f32; 3], [f32; 3]) {
+        (
+            [0.0, i as f32 * 0.5, 10.0],
+            [-4.0, 0.0, 10.0 + i as f32 * 0.05],
+        )
+    }
+
+    #[test]
+    fn steady_flight_is_no_cut() {
+        let mut prev = None;
+        let mut cuts = 0;
+        for i in 0..2000 {
+            let (at, towards) = drive(i);
+            // The first put of a camera is pending (it was made or its
+            // segment opened); all after it are flight.
+            if put_cut(true, i == 0, prev, at, towards) {
+                cuts += 1;
+            }
+            prev = Some((at, towards));
+        }
+        assert_eq!(cuts, 1, "only the first put is a cut");
+    }
+
+    #[test]
+    fn a_jump_or_a_pending_put_is_a_cut() {
+        let (at, towards) = drive(100);
+        let prev = Some((at, towards));
+        // No put before: the camera is new.
+        assert!(is_jump(None, at, towards));
+        assert!(put_cut(true, false, None, at, towards));
+        // A segment opened (pending), the camera right where it was.
+        assert!(put_cut(true, true, prev, at, towards));
+        // The next lap's first waypoint, 700 m away.
+        assert!(put_cut(true, false, prev, [0.0, -600.0, 10.0], towards));
+        // Just under the limit is flight; just over is a jump.
+        assert!(!is_jump(prev, [at[0], at[1] + CUT_M - 1.0, at[2]], towards));
+        assert!(is_jump(prev, [at[0], at[1] + CUT_M + 1.0, at[2]], towards));
+        // A turn over the limit, the short way round the yaw seam.
+        assert!(!is_jump(
+            prev,
+            at,
+            [towards[0], towards[1], towards[2] + 20.0]
+        ));
+        assert!(is_jump(
+            prev,
+            at,
+            [towards[0], towards[1], towards[2] + 90.0]
+        ));
+        let seam = Some((at, [0.0, 0.0, 179.0]));
+        assert!(
+            !is_jump(seam, at, [0.0, 0.0, -179.0]),
+            "2 degrees across the seam"
+        );
+        assert!(is_jump(seam, at, [0.0, 0.0, -100.0]));
+        // A place or angle that is not a number is no flight.
+        assert!(is_jump(prev, [f32::NAN, 0.0, 0.0], towards));
+        assert!(is_jump(prev, at, [f32::NAN, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn with_the_switch_off_every_put_is_a_cut() {
+        let mut prev = None;
+        for i in 0..100 {
+            let (at, towards) = drive(i);
+            assert!(put_cut(false, false, prev, at, towards), "put {i}");
+            prev = Some((at, towards));
+        }
+    }
+
+    #[test]
+    fn the_cut_count_is_in_the_stats_line() {
+        let mut s = PutStats::default();
+        s.put([0.0; 3]);
+        s.cuts += 1;
+        let line = s.take();
+        assert!(line.contains("puts=1 cuts=1 "), "{line}");
+        // The next window starts at none.
+        assert!(s.take().contains("puts=0 cuts=0 "));
     }
 }
