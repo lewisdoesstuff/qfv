@@ -83,8 +83,12 @@ pub struct TransferSlot {
     pub prev: u64,
     /// Graphics and compute: each timeline's semaphore and the last value
     /// already handed to Vulkan when `reserve` was called (never a held or
-    /// reserved-only one). A batch holding a remap waits on both.
+    /// reserved-only one). A batch holding a remap waits on both (H30: on
+    /// what [`SparsePool::remap_waits`] narrows them to).
     pub readers: [(vk::Semaphore, u64); 2],
+    /// H30: graphics and compute values the card is known to have reached
+    /// (0: unknown). A narrowed remap wait at or below one is dropped.
+    pub done: [u64; 2],
 }
 
 /// One release's memory numbers, for the frame log.
@@ -557,6 +561,7 @@ fn reclaim_cold(
                 BIND_AFTER_DMA[0].swap(0, Ordering::Relaxed),
                 BIND_AFTER_DMA[1].swap(0, Ordering::Relaxed),
             ),
+            h30_sparse = %crate::mem::sparse::take_h30_report(),
             w35 = %format_args!(
                 "{} held_mb={} idle_ticks={} idle_busy={}",
                 crate::desc::tic_hold::w35_report(),
@@ -883,12 +888,57 @@ fn note_rebacks(
     engine.pages.note_recalled(&recalled, frame);
 }
 
+/// H30: ranges whose pin went (`Engine::take_unpinned`) may still be read
+/// through their old descriptor by card work handed out before the unpin:
+/// stamped with `sent` (graphics and compute values handed out by now, a
+/// superset of those).
+fn stamp_unpinned(pool: &mut SparsePool, ranges: &[Range], sent: [u64; 2]) {
+    if ranges.is_empty() {
+        return;
+    }
+    crate::mem::sparse::h30_stat(crate::mem::sparse::H30_UNPINNED, ranges.len() as u64);
+    for &r in ranges {
+        for (q, &v) in sent.iter().enumerate() {
+            if v > 0 {
+                pool.stamp_title(q, v, r);
+            }
+        }
+    }
+}
+
 /// The engine, staging ring and sparse pool, as the release uses them.
 pub struct MemRelease {
     engine: Arc<victory_mem::Engine>,
     staging: Arc<StagingRing>,
     sparse: Arc<Mutex<SparsePool>>,
     totals: Totals,
+    /// H30: where this release's freed backings went (the remap sources on
+    /// the 10 s line), set by `before` for its flush (or the deferred one).
+    remap_src: Mutex<RemapSrc>,
+}
+
+/// H30: the backings one release let go of, by why (the `src=` counts of
+/// `sparse::take_h30_report`). Counters only: no wait depends on it.
+#[derive(Default)]
+struct RemapSrc {
+    freed: victory_mem::fxhash::FxHashSet<Backing>,
+    reclaim: victory_mem::fxhash::FxHashSet<Backing>,
+    bypass: victory_mem::fxhash::FxHashSet<Backing>,
+}
+
+impl RemapSrc {
+    fn of(&self, was: Backing) -> usize {
+        use crate::mem::sparse::{SRC_BYPASS, SRC_FREED, SRC_RECLAIM, SRC_TITLE};
+        if self.reclaim.contains(&was) {
+            SRC_RECLAIM
+        } else if self.bypass.contains(&was) {
+            SRC_BYPASS
+        } else if self.freed.contains(&was) {
+            SRC_FREED
+        } else {
+            SRC_TITLE
+        }
+    }
 }
 
 /// Sub-phase ns totals of `MemRelease::before` (outside `begin_submission`):
@@ -1752,11 +1802,70 @@ impl MemRelease {
         staging: Arc<StagingRing>,
         sparse: Arc<Mutex<SparsePool>>,
     ) -> MemRelease {
+        // H30: unpinned ranges are logged from the start (before the title's
+        // first descriptor), so a narrowed remap wait never misses one.
+        if crate::mem::sparse::sparse_narrow_wait_on() {
+            engine.set_unpin_log(true);
+        }
         MemRelease {
             engine,
             staging,
             sparse,
             totals: Totals::default(),
+            remap_src: Mutex::new(RemapSrc::default()),
+        }
+    }
+
+    /// H30: stamps the sparse pool's pages that the batch just handed to
+    /// Vulkan on queue `q` (0 graphics, 1 compute) may touch, with its last
+    /// value `v` (every command of the batch, its prelude included, is done
+    /// once `q` reaches `v`): `p`'s copies, zero fills and card reads through
+    /// pool offsets (the release prelude, if this batch carries it) and the
+    /// title ranges `lists` name (`named`, `named_weak`: every list with a
+    /// segment in the batch). Also stamps the ranges unpinned since the last
+    /// take with `sent` (graphics and compute values handed out now). Call
+    /// under the submitter's lock, after the batch is handed out and before
+    /// any later sparse flush. A no-op with `VICTORY_VK_SPARSE_NARROW_WAIT`
+    /// off (every remap then waits for all readers).
+    pub fn stamp_given(
+        &self,
+        q: usize,
+        v: u64,
+        p: Option<&Prepared>,
+        lists: &[&Recorded],
+        sent: [u64; 2],
+    ) {
+        if !crate::mem::sparse::sparse_narrow_wait_on() {
+            return;
+        }
+        let unpinned = self.engine.take_unpinned();
+        let mut pool = lock_pool(&self.sparse);
+        stamp_unpinned(&mut pool, &unpinned, sent);
+        if q > 1 {
+            return;
+        }
+        if let Some(p) = p {
+            for c in &p.copies {
+                pool.stamp(q, v, c.dst_offset, c.len);
+            }
+            for &z in &p.zeros {
+                pool.stamp(q, v, z, PAGE);
+            }
+            if let Some(b) = &p.base {
+                for &(_, o) in &b.pages {
+                    pool.stamp(q, v, o, PAGE);
+                }
+            }
+            if let Some(a) = &p.audit {
+                for &(_, o) in &a.pages {
+                    pool.stamp(q, v, o, PAGE);
+                }
+            }
+        }
+        for l in lists {
+            for &r in l.named.iter().chain(l.named_weak.iter()) {
+                pool.stamp_title(q, v, r);
+            }
         }
     }
 
@@ -1788,7 +1897,25 @@ impl MemRelease {
             return Ok(None);
         }
         let slot = reserve();
-        pool.flush(dev, &slot)?;
+        // H30 (`sparse::sparse_narrow_wait_on`): the remap waits only for
+        // the values that may touch the pages it moves. In this order: the
+        // pins first, then the unpin log (an unpin logs its range before its
+        // pin goes, under the log's lock: a page seen unpinned here is in
+        // the log taken next), then the stamps.
+        let narrow = crate::mem::sparse::sparse_narrow_wait_on();
+        let pinned = narrow && pool.remap_pinned(&|va| self.engine.pages.pinned(va));
+        let readers = [slot.readers[0].1, slot.readers[1].1];
+        if narrow {
+            stamp_unpinned(&mut pool, &self.engine.take_unpinned(), readers);
+        }
+        let src = std::mem::take(
+            &mut *self
+                .remap_src
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let w = pool.remap_waits(readers, slot.done, pinned, &|_, was| src.of(was));
+        pool.flush_with(dev, &slot, w.full.is_none().then_some(w.wait))?;
         Ok(Some(slot.value))
     }
 
@@ -1882,6 +2009,16 @@ impl MemRelease {
             Vec::new()
         };
         note_rebacks(engine, frame, &reclaimed, &plan.back);
+        // H30: this release's freed backings by why, for its flush's
+        // remap-source counts (counters only).
+        *self
+            .remap_src
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = RemapSrc {
+            freed: plan.free.iter().map(|&(_, b)| b).collect(),
+            reclaim: reclaimed.iter().map(|&(_, b)| b).collect(),
+            bypass: bypassed.iter().map(|&(_, b)| b).collect(),
+        };
         REL_SUB_NS[8].fetch_add(t_reclaim.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut counters = MemCounters {
             refused_runs: plan.push.refused.len() as u64,
@@ -3149,6 +3286,7 @@ pub(crate) mod tests {
                     value,
                     prev,
                     readers: [(self.g.semaphore, 0), (self.c.semaphore, 0)],
+                    done: [0, 0],
                 }
             }
         }
@@ -4224,5 +4362,56 @@ pub(crate) mod tests {
         }
         assert_eq!(reclaim_chunk(&e, 104, 30, 2 * trigger, trigger, 3), None);
         assert!(lock_chunk_cache().pages.is_empty());
+    }
+
+    /// H30: `stamp_given` stamps a push to a page no list of the batch names
+    /// (the hot-carry case H29 found), the pages the lists name, and a range
+    /// unpinned since with every value handed out; nothing else.
+    #[test]
+    fn vk_gpu_h30_stamp_given_covers_unnamed_pushes_names_and_unpins() {
+        let Some(k) = Kit::for_test() else { return };
+        if !crate::mem::sparse::sparse_narrow_wait_on() {
+            return;
+        }
+        let rig = Rig::new(k, 30, RING, false);
+        let _p0 = rig.page_at(0, 0, 2);
+        let p1 = rig.page_at(1, 1, 3);
+        let both = recorded(
+            &[Range::new(rig.va(0), 0x40), Range::new(rig.va(1), 0x40)],
+            &[],
+        );
+        rig.release(&[&both]);
+        // A CPU write to page 1, pushed by a release whose list names page 0.
+        rig.bytes.patch(p1, 0x100, &pattern(5, 0x80));
+        rig.engine
+            .record(Range::new(rig.va(1) + 0x100, 0x80), Producer::Hle);
+        let only0 = recorded(&[Range::new(rig.va(0), 0x40)], &[]);
+        let prep = rig.before(&[&only0]);
+        assert_eq!(prep.counters.pushed_bytes, 0x80, "page 1 is pushed");
+        // A descriptor's range, pinned then let go (logged by the engine).
+        let gone = Range::new(rig.va(5) + 0x20, 0x10);
+        rig.engine.pin(gone);
+        rig.engine.unpin(gone);
+        rig.rel.stamp_given(0, 41, Some(&prep), &[&only0], [41, 17]);
+        {
+            let pool = lock_pool(&rig.pool);
+            let at = |i: u64| pool.stamp_at(rig.va(i) - POOL_BASE);
+            assert_eq!(at(1), [41, 0], "the push, though no list names page 1");
+            assert_eq!(at(0), [41, 0], "named");
+            assert_eq!(at(5), [41, 17], "unpinned: every value handed out");
+            assert_eq!(at(3), [0, 0], "untouched");
+        }
+        assert!(rig.engine.take_unpinned().is_empty(), "the log was taken");
+        // Compute: the lists' names only (nothing pushed this time).
+        rig.rel.stamp_given(1, 9, None, &[&both], [41, 17]);
+        {
+            let pool = lock_pool(&rig.pool);
+            let at = |i: u64| pool.stamp_at(rig.va(i) - POOL_BASE);
+            assert_eq!(at(0), [41, 9]);
+            assert_eq!(at(1), [41, 9]);
+        }
+        rig.submit(&prep);
+        rig.after(prep, &[&only0]);
+        rig.finish();
     }
 }

@@ -109,6 +109,177 @@ pub struct SparsePool {
     queue: BindQueue,
     /// Whether a queued bind landed on a page that had real backing.
     remap: bool,
+    /// H30: each pool page's last graphics and compute timeline values that
+    /// may touch it ([`SparsePool::stamp`]).
+    stamps: Stamps,
+    /// H30: the pages the pruned batch remaps (pool offset, the backing it
+    /// moves off), as [`SparsePool::prune`] judged them.
+    remapped: Vec<(u64, Backing)>,
+}
+
+/// H30 (`VICTORY_VK_SPARSE_NARROW_WAIT`, on by default; `=0` / `off` the old
+/// wait): a remap's bind waits for the graphics and compute values that may
+/// touch the pages it moves, not for every value handed to Vulkan.
+///
+/// Why (run 2418: 423 of 447 bind flushes a 10 s were remaps, each waiting
+/// for every graphics and compute value given: H28's `waited_after_submit`
+/// 206 ms / 3 s, the card drained ~1.3 times a frame). Sparse binding
+/// changes must not overlap the card's accesses to **the ranges rebound**
+/// (Vulkan's sparse memory chapter), not to the whole buffer. Every access
+/// to a pool page by work handed to Vulkan is one of (the H30 audit):
+/// 1. a title list's: through an address it names (`Recorded::named`, which
+///    holds `gpu_writes`; `named_weak`; RT inputs are named by `vkrt`), or
+///    through a heap descriptor, which pins its range while it lives
+///    (`create_pin`, the slot pins). Stamped per page at each batch handed
+///    out (`MemRelease::stamp_given`); a page **pinned** at the flush makes
+///    the wait the old full one; a page unpinned since the last flush is
+///    stamped with every value handed out by then (`Engine::take_unpinned`:
+///    its descriptor reached it only from work handed out before the
+///    unpin);
+/// 2. the release prelude's own copies through pool offsets (`target`):
+///    fills, pushes (hot carry included: never named), zero fills, the card
+///    base's and the claim audit's reads. Stamped at their batch's value;
+/// 3. copy-backs: transfer-timeline items, ordered before the bind by its
+///    wait on the previous transfer value (as before).
+///
+/// Nothing else reads or writes pool addresses (texture uploads read the
+/// staging ring, alias-pool images and the class C refresh their own
+/// memory, the descriptor translate a staging copy of the heap). So a wait
+/// on each queue's largest stamp over the remapped pages (no wait once that
+/// value has completed) covers every access to them. Backings are freed at
+/// the release epoch as before (unchanged).
+pub fn sparse_narrow_wait_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_SPARSE_NARROW_WAIT")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
+/// Pool pages per stamp chunk (256 MiB of the pool: 64 KiB of stamps).
+const STAMP_CHUNK: usize = 4096;
+
+/// H30: per pool page (title address − `POOL_BASE`, parking pages too),
+/// `[graphics, compute]`: the largest timeline value of work handed to
+/// Vulkan that may touch it. Chunks are made when first stamped.
+struct Stamps {
+    chunks: Vec<Option<Box<[[u64; 2]]>>>,
+}
+
+impl Stamps {
+    fn new() -> Stamps {
+        let pages = (BUFFER_SIZE / PAGE) as usize;
+        Stamps {
+            chunks: (0..pages.div_ceil(STAMP_CHUNK)).map(|_| None).collect(),
+        }
+    }
+
+    fn get(&self, page: usize) -> [u64; 2] {
+        self.chunks
+            .get(page / STAMP_CHUNK)
+            .and_then(|c| c.as_ref())
+            .map_or([0, 0], |c| c[page % STAMP_CHUNK])
+    }
+
+    /// Pages `p0..p1` touched by queue `q`'s value `v`.
+    fn stamp(&mut self, p0: usize, p1: usize, q: usize, v: u64) {
+        let mut p = p0;
+        while p < p1 {
+            let ci = p / STAMP_CHUNK;
+            let Some(slot) = self.chunks.get_mut(ci) else {
+                return;
+            };
+            let c = slot.get_or_insert_with(|| vec![[0u64; 2]; STAMP_CHUNK].into_boxed_slice());
+            let end = p1.min((ci + 1) * STAMP_CHUNK);
+            let base = ci * STAMP_CHUNK;
+            for s in &mut c[p - base..end - base] {
+                s[q] = s[q].max(v);
+            }
+            p = end;
+        }
+    }
+}
+
+/// H30: where a remapped page's old backing went this release (the 10 s
+/// line's `src=`): `[title map/unmap/copy, freed (section gone or a parked
+/// page given back), budget reclaim, texture bypass, parking pages]`.
+pub const REMAP_SRCS: usize = 5;
+pub const SRC_TITLE: usize = 0;
+pub const SRC_FREED: usize = 1;
+pub const SRC_RECLAIM: usize = 2;
+pub const SRC_BYPASS: usize = 3;
+pub const SRC_PARK: usize = 4;
+
+/// H30: why a remap waited for everything handed out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullWhy {
+    /// `VICTORY_VK_SPARSE_NARROW_WAIT=0`.
+    Off,
+    /// `VICTORY_VK_SPARSE_PRUNE=0`: the remapped pages are not listed.
+    PruneOff,
+    /// A remapped page is pinned by a live heap descriptor.
+    Pinned,
+}
+
+/// H30: the waits of one remap flush, from [`SparsePool::remap_waits`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemapWaits {
+    /// Graphics and compute values the bind waits for (0: none).
+    pub wait: [u64; 2],
+    /// `Some`: the old full wait (the readers), and why.
+    pub full: Option<FullWhy>,
+}
+
+/// H30 counters since the last [`take_h30_report`]: `[remap flushes, remapped
+/// pages, waits zero, waits narrow, waits full, full: off, full: prune off,
+/// full: pinned, values saved (graphics + compute), unpinned ranges stamped,
+/// stamp calls, pages stamped]` then the [`REMAP_SRCS`] page counts.
+static H30: [std::sync::atomic::AtomicU64; 12 + REMAP_SRCS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 12 + REMAP_SRCS];
+
+pub(crate) fn h30_stat(i: usize, n: u64) {
+    H30[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) const H30_UNPINNED: usize = 9;
+pub(crate) const H30_STAMP_CALLS: usize = 10;
+pub(crate) const H30_STAMP_PAGES: usize = 11;
+
+/// The 10 s line's `h30_sparse=`.
+pub fn take_h30_report() -> String {
+    let s: [u64; 12 + REMAP_SRCS] =
+        std::array::from_fn(|i| H30[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let remaps = s[0];
+    format!(
+        "{} remaps={} pages={} src=[title {} freed {} reclaim {} bypass {} park {}] waits_zero={} waits_narrow={} waits_full={} (off {} prune_off {} pinned {}) ahead_saved={} avg_ahead_saved={:.1} unpinned={} stamps={}/{}",
+        if sparse_narrow_wait_on() { "on" } else { "off" },
+        remaps,
+        s[1],
+        s[12 + SRC_TITLE],
+        s[12 + SRC_FREED],
+        s[12 + SRC_RECLAIM],
+        s[12 + SRC_BYPASS],
+        s[12 + SRC_PARK],
+        s[2],
+        s[3],
+        s[4],
+        s[5],
+        s[6],
+        s[7],
+        s[8],
+        if remaps > 0 {
+            s[8] as f64 / remaps as f64
+        } else {
+            0.0
+        },
+        s[9],
+        s[10],
+        s[11],
+    )
 }
 
 /// The pool pages bound to a real backing, as of the binds queued so far (the
@@ -261,14 +432,17 @@ impl BindQueue {
     /// Drops the queued binds that leave their page as the batch found it
     /// (`bound` is the state the queued binds make), and returns how many it
     /// dropped and whether a page that had real backing changed (a remap).
-    fn prune(&mut self, bound: &Bound) -> (u64, bool) {
+    /// H30: each such page (its offset and the backing it moves off) is
+    /// added to `remapped`.
+    fn prune(&mut self, bound: &Bound, remapped: &mut Vec<(u64, Backing)>) -> (u64, bool) {
         let (mut dropped, mut remap) = (0, false);
         for (off, was) in std::mem::take(&mut self.before) {
             if bound.at.get(&off).copied() == was {
                 self.cut(off);
                 dropped += 1;
-            } else if was.is_some() {
+            } else if let Some(w) = was {
                 remap = true;
+                remapped.push((off, w));
             }
         }
         (dropped, remap)
@@ -544,6 +718,8 @@ impl SparsePool {
             bound: Bound::default(),
             queue: BindQueue::default(),
             remap: false,
+            stamps: Stamps::new(),
+            remapped: Vec::new(),
         };
         // From here `pool` owns the handles: an error path destroys it.
         if pretouch_wanted(
@@ -779,9 +955,135 @@ impl SparsePool {
         if !sparse_prune_on() {
             return;
         }
-        let (dropped, remap) = self.queue.prune(&self.bound);
+        let (dropped, remap) = self.queue.prune(&self.bound, &mut self.remapped);
         self.remap = remap;
         flush_stat(3, dropped);
+    }
+
+    /// H30: pool offsets `off..off + len` (clamped to the buffer) may be
+    /// touched by queue `q`'s (0 graphics, 1 compute) value `v`, handed to
+    /// Vulkan. Stamps only grow; the transfer queue (`q == 2`) needs none
+    /// (a bind waits for its previous value).
+    pub fn stamp(&mut self, q: usize, v: u64, off: u64, len: u64) {
+        if q > 1 || len == 0 || off >= BUFFER_SIZE {
+            return;
+        }
+        let end = off.saturating_add(len).min(BUFFER_SIZE);
+        let (p0, p1) = ((off / PAGE) as usize, end.div_ceil(PAGE) as usize);
+        self.stamps.stamp(p0, p1, q, v);
+        h30_stat(H30_STAMP_CALLS, 1);
+        h30_stat(H30_STAMP_PAGES, (p1 - p0) as u64);
+    }
+
+    /// H30: title range `r` (title addresses), as [`stamp`](Self::stamp);
+    /// the part outside the pool's title window is left out.
+    pub fn stamp_title(&mut self, q: usize, v: u64, r: victory_mem::Range) {
+        let start = r.start.max(POOL_BASE);
+        let end = r.end.min(POOL_BASE + POOL_SIZE);
+        if start < end {
+            self.stamp(q, v, start - POOL_BASE, end - start);
+        }
+    }
+
+    /// H30: the stamp of the page at pool offset `off` (`[graphics,
+    /// compute]`; tests and the audit).
+    pub fn stamp_at(&self, off: u64) -> [u64; 2] {
+        self.stamps.get((off / PAGE) as usize)
+    }
+
+    /// H30: whether a page the pruned batch remaps is `pinned` (asked by
+    /// title address; parking pages never are: no descriptor reaches them).
+    /// Ask before the unpin log is taken (`MemRelease::flush_binds`).
+    pub fn remap_pinned(&self, pinned: &dyn Fn(u64) -> bool) -> bool {
+        self.remap
+            && self
+                .remapped
+                .iter()
+                .any(|&(off, _)| off < POOL_SIZE && pinned(POOL_BASE + off))
+    }
+
+    /// H30: what the pruned batch's bind must wait for, given the slot's
+    /// readers (every graphics and compute value handed to Vulkan) and
+    /// `done` (values those timelines are known to have reached):
+    /// - no remap: nothing (`wait` 0, as before);
+    /// - [`sparse_narrow_wait_on`] off, the prune off, or `pinned` (a
+    ///   remapped page is pinned: [`remap_pinned`](Self::remap_pinned)):
+    ///   the readers ([`RemapWaits::full`]);
+    /// - else, per queue, the largest stamp of the remapped pages, capped at
+    ///   the readers, and 0 once `done` has reached it.
+    ///
+    /// `src(off, was)` sorts each remapped page by where its old backing
+    /// went ([`REMAP_SRCS`]; parking pages are sorted here). Counts the
+    /// flush on the H30 line when it remaps.
+    pub fn remap_waits(
+        &self,
+        readers: [u64; 2],
+        done: [u64; 2],
+        pinned: bool,
+        src: &dyn Fn(u64, Backing) -> usize,
+    ) -> RemapWaits {
+        if !self.remap {
+            return RemapWaits {
+                wait: [0, 0],
+                full: None,
+            };
+        }
+        h30_stat(0, 1);
+        h30_stat(1, self.remapped.len() as u64);
+        for &(off, was) in &self.remapped {
+            let s = if off >= POOL_SIZE {
+                SRC_PARK
+            } else {
+                src(off, was).min(REMAP_SRCS - 1)
+            };
+            h30_stat(12 + s, 1);
+        }
+        let full = if !sparse_narrow_wait_on() {
+            Some(FullWhy::Off)
+        } else if !sparse_prune_on() || self.remapped.is_empty() {
+            Some(FullWhy::PruneOff)
+        } else if pinned {
+            Some(FullWhy::Pinned)
+        } else {
+            None
+        };
+        let mut wait = readers;
+        if full.is_none() {
+            let mut need = [0u64; 2];
+            for &(off, _) in &self.remapped {
+                let s = self.stamps.get((off / PAGE) as usize);
+                need = [need[0].max(s[0]), need[1].max(s[1])];
+            }
+            for q in 0..2 {
+                wait[q] = if need[q] <= done[q] {
+                    0
+                } else {
+                    need[q].min(readers[q])
+                };
+            }
+        }
+        match full {
+            Some(why) => {
+                h30_stat(4, 1);
+                h30_stat(
+                    match why {
+                        FullWhy::Off => 5,
+                        FullWhy::PruneOff => 6,
+                        FullWhy::Pinned => 7,
+                    },
+                    1,
+                );
+            }
+            None if wait == [0, 0] => h30_stat(2, 1),
+            None => h30_stat(3, 1),
+        }
+        h30_stat(
+            8,
+            (0..2)
+                .map(|q| readers[q].saturating_sub(wait[q].max(done[q])))
+                .sum(),
+        );
+        RemapWaits { wait, full }
     }
 
     /// (bytes of device memory the pool holds in live blocks, of those the
@@ -859,6 +1161,19 @@ impl SparsePool {
     /// it waits on `slot.readers` first; and whenever `slot.prev > 0` it
     /// waits for the transfer timeline to reach `prev`.
     pub fn flush(&mut self, dev: &Device, slot: &TransferSlot) -> Result<()> {
+        self.flush_with(dev, slot, None)
+    }
+
+    /// [`flush`](Self::flush), with H30's waits for a remap: `Some(w)`
+    /// waits for graphics value `w[0]` and compute value `w[1]` (a 0 is no
+    /// wait) instead of the slot's readers ([`SparsePool::remap_waits`],
+    /// called after [`prune`](Self::prune)). `None`: the readers, as before.
+    pub fn flush_with(
+        &mut self,
+        dev: &Device,
+        slot: &TransferSlot,
+        waits: Option<[u64; 2]>,
+    ) -> Result<()> {
         let mut binds = Vec::new();
         // A batch not pruned yet (a caller that skipped `prune`): judged
         // now, as `prune` would.
@@ -887,7 +1202,12 @@ impl SparsePool {
         let mut wait_values = [0u64; 3];
         let mut n = 0;
         if self.remap {
-            for (s, v) in slot.readers {
+            for (q, (s, v)) in slot.readers.into_iter().enumerate() {
+                // H30: the narrowed value (never past the reader's), or none.
+                let v = waits.map_or(v, |w| w[q].min(v));
+                if waits.is_some() && v == 0 {
+                    continue;
+                }
                 (wait[n], wait_values[n]) = (s, v);
                 n += 1;
             }
@@ -930,6 +1250,7 @@ impl SparsePool {
         // Sent or failed, the batch is spent (the value is reserved either
         // way; a failure is fatal to the release).
         self.remap = false;
+        self.remapped.clear();
         sent.map_err(|r| Error::vk("vkQueueBindSparse", r))
     }
 
@@ -993,6 +1314,7 @@ mod tests {
             value,
             prev: 0,
             readers: [(g.0.semaphore, g.1), (c.0.semaphore, c.1)],
+            done: [0, 0],
         }
     }
 
@@ -1080,6 +1402,8 @@ mod tests {
             bound: Bound::default(),
             queue: BindQueue::default(),
             remap: false,
+            stamps: Stamps::new(),
+            remapped: Vec::new(),
         };
         assert_eq!(pool.bytes(), (3 * BLOCK_BYTES, 5 * PAGE));
         std::mem::forget(pool); // no handles to destroy: nothing was made
@@ -1104,6 +1428,8 @@ mod tests {
             bound: Bound::default(),
             queue: BindQueue::default(),
             remap: false,
+            stamps: Stamps::new(),
+            remapped: Vec::new(),
         };
         for page in [9, 3, 7, 4, 5, 8] {
             pool.push_free(Backing { block: 1, page });
@@ -1451,6 +1777,505 @@ mod tests {
         k.vvl_check().unwrap();
     }
 
+    /// H30: a pool made by hand (no card), its blocks null handles.
+    fn cpu_pool() -> SparsePool {
+        SparsePool {
+            arena: ArenaId(1),
+            buffer: vk::Buffer::null(),
+            address: 0,
+            memory_type: 0,
+            zero: vk::DeviceMemory::null(),
+            zero_span: PAGE,
+            blocks: vec![Some(vk::DeviceMemory::null()); 1],
+            free_by_block: vec![Vec::new()],
+            live_blocks: 1,
+            free_count: 0,
+            bound: Bound::default(),
+            queue: BindQueue::default(),
+            remap: false,
+            stamps: Stamps::new(),
+            remapped: Vec::new(),
+        }
+    }
+
+    /// H30: stamps keep each queue's largest value per page, across a chunk
+    /// boundary, in the parking pages too, and never outside the buffer.
+    #[test]
+    fn vk_cpu_h30_stamps_keep_each_queues_largest_value_per_page() {
+        let mut p = cpu_pool();
+        let edge = STAMP_CHUNK as u64 * PAGE;
+        // Pages edge-1, edge, edge+1 (a run over the chunk boundary).
+        p.stamp(0, 5, edge - PAGE + 0x10, 2 * PAGE);
+        assert_eq!(p.stamp_at(edge - 2 * PAGE), [0, 0]);
+        for off in [edge - PAGE, edge, edge + PAGE] {
+            assert_eq!(p.stamp_at(off), [5, 0], "{off:#x}");
+        }
+        assert_eq!(p.stamp_at(edge + 2 * PAGE), [0, 0]);
+        // A lower value never lowers it; the other queue is its own.
+        p.stamp(0, 3, edge, PAGE);
+        p.stamp(1, 9, edge, 1);
+        assert_eq!(p.stamp_at(edge), [5, 9]);
+        // Transfer (2) needs none; an empty range stamps nothing.
+        p.stamp(2, 50, edge, PAGE);
+        p.stamp(0, 50, edge, 0);
+        assert_eq!(p.stamp_at(edge), [5, 9]);
+        // Title ranges: only the part in the pool window.
+        p.stamp_title(
+            0,
+            7,
+            victory_mem::Range::new(POOL_BASE + POOL_SIZE - PAGE, 4 * PAGE),
+        );
+        assert_eq!(p.stamp_at(POOL_SIZE - PAGE), [7, 0]);
+        assert_eq!(
+            p.stamp_at(POOL_SIZE),
+            [0, 0],
+            "parking: not by a title range"
+        );
+        // The parking pages take offsets; past the buffer nothing happens.
+        p.stamp(1, 4, POOL_SIZE + PAGE, PAGE);
+        assert_eq!(p.stamp_at(POOL_SIZE + PAGE), [0, 4]);
+        p.stamp(1, 4, BUFFER_SIZE - PAGE, 8 * PAGE);
+        assert_eq!(p.stamp_at(BUFFER_SIZE - PAGE), [0, 4]);
+        p.stamp(1, 4, BUFFER_SIZE, PAGE);
+        std::mem::forget(p); // no handles to destroy: nothing was made
+    }
+
+    /// H30: the prune lists the remapped pages, and the waits are each
+    /// queue's largest stamp over them (not other pages'), capped at the
+    /// readers, none once done, the readers when a page is pinned.
+    #[test]
+    fn vk_cpu_h30_a_remap_waits_for_its_own_pages_stamps_only() {
+        if !sparse_prune_on() || !sparse_narrow_wait_on() {
+            return; // the switches' defaults are what this checks
+        }
+        let mut p = cpu_pool();
+        let (b0, b1) = (Backing { block: 0, page: 0 }, Backing { block: 0, page: 1 });
+        let (a, b, fresh) = (3 * PAGE, 9 * PAGE, 20 * PAGE);
+        p.bind(&[
+            Bind {
+                va: a,
+                to: Some(b0),
+            },
+            Bind {
+                va: b,
+                to: Some(b1),
+            },
+        ]);
+        p.prune();
+        assert!(!p.remap, "fresh binds");
+        p.queue.runs.clear(); // as a flush would
+        // Page a moves to b1, page b stays, a fresh page is bound.
+        p.bind(&[
+            Bind {
+                va: a,
+                to: Some(b1),
+            },
+            Bind {
+                va: b,
+                to: Some(b0),
+            },
+            Bind {
+                va: b,
+                to: Some(b1),
+            },
+            Bind {
+                va: fresh,
+                to: Some(b0),
+            },
+        ]);
+        p.prune();
+        assert!(p.remap);
+        assert_eq!(p.remapped, vec![(a, b0)], "only a remaps");
+        p.stamp(0, 7, a, PAGE);
+        p.stamp(1, 2, a, PAGE);
+        p.stamp(0, 40, b, PAGE); // not remapped: not waited for
+        p.stamp(1, 40, fresh, PAGE);
+        let src = |_: u64, _: Backing| SRC_TITLE;
+        let w = p.remap_waits([30, 30], [0, 0], false, &src);
+        assert_eq!(
+            w,
+            RemapWaits {
+                wait: [7, 2],
+                full: None
+            }
+        );
+        let w = p.remap_waits([30, 30], [7, 1], false, &src);
+        assert_eq!(
+            w,
+            RemapWaits {
+                wait: [0, 2],
+                full: None
+            },
+            "graphics done"
+        );
+        let w = p.remap_waits([30, 30], [8, 2], false, &src);
+        assert_eq!(
+            w,
+            RemapWaits {
+                wait: [0, 0],
+                full: None
+            },
+            "zero wait"
+        );
+        let w = p.remap_waits([5, 1], [0, 0], false, &src);
+        assert_eq!(w.wait, [5, 1], "capped at the readers");
+        assert!(p.remap_pinned(&|va| va == POOL_BASE + a));
+        assert!(!p.remap_pinned(&|va| va == POOL_BASE + b));
+        let w = p.remap_waits([30, 31], [8, 2], true, &src);
+        assert_eq!(
+            w,
+            RemapWaits {
+                wait: [30, 31],
+                full: Some(FullWhy::Pinned)
+            }
+        );
+        // No remap: no wait at all.
+        p.remap = false;
+        let w = p.remap_waits([30, 31], [0, 0], true, &src);
+        assert_eq!(
+            w,
+            RemapWaits {
+                wait: [0, 0],
+                full: None
+            }
+        );
+        std::mem::forget(p); // no handles to destroy: nothing was made
+    }
+
+    /// H30: `f`'s commands on the kit's queue in their own command pool,
+    /// waiting for `gate` to reach 1 and signalling `g` at `v`. The caller
+    /// destroys the pool once `g` reached `v` (and uses no `once` before:
+    /// it would queue behind the gate).
+    fn gated(
+        k: &Kit,
+        gate: &Timeline,
+        g: &Timeline,
+        v: u64,
+        f: impl FnOnce(vk::CommandBuffer),
+    ) -> vk::CommandPool {
+        let d = &k.dev.device;
+        let ci = vk::CommandPoolCreateInfo::default().queue_family_index(k.dev.family);
+        // SAFETY: valid create info; destroyed by the caller.
+        let pool = unsafe { d.create_command_pool(&ci, None) }.expect("command pool");
+        let ai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: our pool.
+        let cb = unsafe { d.allocate_command_buffers(&ai) }.expect("command buffer")[0];
+        // SAFETY: a fresh command buffer, recorded, ended and submitted once;
+        // its pool outlives the submission (the caller waits for `v`).
+        unsafe {
+            d.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .expect("begin");
+            f(cb);
+            d.end_command_buffer(cb).expect("end");
+            let waits = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(gate.semaphore)
+                .value(1)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let signals = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(g.semaphore)
+                .value(v)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            let si = [vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&waits)
+                .command_buffer_infos(&cbs)
+                .signal_semaphore_infos(&signals)];
+            d.queue_submit2(k.dev.queue, &si, vk::Fence::null())
+                .expect("gated submit");
+        }
+        pool
+    }
+
+    /// H30: a remap of a page whose last use has completed sends its bind
+    /// with no graphics or compute wait: it lands while both readers are
+    /// still short of their handed values, and every alias shows the right
+    /// backing's bytes.
+    #[test]
+    fn vk_gpu_h30_a_remap_of_a_retired_page_waits_for_nothing() {
+        let Some(k) = Kit::for_test() else { return };
+        if !sparse_prune_on() || !sparse_narrow_wait_on() {
+            return;
+        }
+        let mut p = pool(k);
+        let (t, g, c) = (
+            Timeline::new(&k.dev).unwrap(),
+            Timeline::new(&k.dev).unwrap(),
+            Timeline::new(&k.dev).unwrap(),
+        );
+        let got = p.back(&k.dev, &[page(31, 0), page(31, 1)]).unwrap();
+        let (b0, b1) = (got[0].1, got[1].1);
+        let va = POOL_BASE + (31 << 30);
+        let (va_b1, va_b0) = (va + 4 * PAGE, va + 8 * PAGE);
+        p.bind(&[
+            Bind { va, to: Some(b0) },
+            Bind {
+                va: va_b0,
+                to: Some(b0),
+            },
+            Bind {
+                va: va_b1,
+                to: Some(b1),
+            },
+        ]);
+        p.flush(&k.dev, &slot(k, &t, 1, (&g, 0), (&c, 0))).unwrap();
+        assert!(t.wait(&k.dev, 1, SECOND).unwrap());
+        fill(k, &p, va, PAGE, 0x1111_1111);
+        fill(k, &p, va_b1, PAGE, 0x2222_2222);
+        // Its last user was graphics value 3, which has completed.
+        p.stamp(0, 3, va - POOL_BASE, PAGE);
+        signal(k, &g, 3);
+        p.bind(&[Bind { va, to: Some(b1) }]);
+        p.prune();
+        assert!(!p.remap_pinned(&|_| false));
+        let done = [g.completed(&k.dev).unwrap(), c.completed(&k.dev).unwrap()];
+        let w = p.remap_waits([10, 12], done, false, &|_, _| SRC_TITLE);
+        assert_eq!(
+            w,
+            RemapWaits {
+                wait: [0, 0],
+                full: None
+            }
+        );
+        p.flush_with(&k.dev, &slot(k, &t, 2, (&g, 10), (&c, 12)), Some(w.wait))
+            .unwrap();
+        assert!(
+            t.wait(&k.dev, 2, SECOND).unwrap(),
+            "a retired page's remap waited for the readers"
+        );
+        // Unknown completion: a narrow wait on value 3 (reached) lands too.
+        p.stamp(0, 3, va_b0 - POOL_BASE, PAGE);
+        p.bind(&[Bind {
+            va: va_b0,
+            to: Some(b1),
+        }]);
+        p.prune();
+        let w = p.remap_waits([10, 12], [0, 0], false, &|_, _| SRC_TITLE);
+        assert_eq!(
+            w,
+            RemapWaits {
+                wait: [3, 0],
+                full: None
+            }
+        );
+        p.flush_with(&k.dev, &slot(k, &t, 3, (&g, 10), (&c, 12)), Some(w.wait))
+            .unwrap();
+        assert!(
+            t.wait(&k.dev, 3, SECOND).unwrap(),
+            "a narrow wait on a reached value"
+        );
+        for a in [va, va_b0, va_b1] {
+            assert_eq!(read(k, &p, a + 0x80, 16), word(0x2222_2222, 4), "{a:#x}");
+        }
+        // Back: b0 again at `va` (its bytes kept), then everything zero.
+        p.bind(&[Bind { va, to: Some(b0) }]);
+        p.flush(&k.dev, &slot(k, &t, 4, (&g, 3), (&c, 0))).unwrap();
+        assert!(t.wait(&k.dev, 4, SECOND).unwrap());
+        assert_eq!(read(k, &p, va, 16), word(0x1111_1111, 4));
+        p.bind(&[va, va_b0, va_b1].map(|va| Bind { va, to: None }));
+        p.flush(&k.dev, &slot(k, &t, 5, (&g, 3), (&c, 0))).unwrap();
+        assert!(t.wait(&k.dev, 5, SECOND).unwrap());
+        p.reclaim(&[b0, b1]);
+        for tl in [t, g, c] {
+            tl.destroy(&k.dev);
+        }
+        k.vvl_check().unwrap();
+    }
+
+    /// H30: a remap of a page a write still in flight reaches (as a release
+    /// prelude's hot-carry push, which no list names) waits for exactly
+    /// that write's value: not before it, and not for the later readers.
+    /// The write lands in the old backing, never in the new one.
+    #[test]
+    fn vk_gpu_h30_a_remap_waits_for_an_in_flight_push_exactly() {
+        let Some(k) = Kit::for_test() else { return };
+        if !sparse_prune_on() || !sparse_narrow_wait_on() {
+            return;
+        }
+        let mut p = pool(k);
+        let (t, g, c, gate) = (
+            Timeline::new(&k.dev).unwrap(),
+            Timeline::new(&k.dev).unwrap(),
+            Timeline::new(&k.dev).unwrap(),
+            Timeline::new(&k.dev).unwrap(),
+        );
+        let got = p.back(&k.dev, &[page(33, 0), page(33, 1)]).unwrap();
+        let (b0, b1) = (got[0].1, got[1].1);
+        let va = POOL_BASE + (33 << 30);
+        let (va_b1, va_b0) = (va + 4 * PAGE, va + 8 * PAGE);
+        p.bind(&[
+            Bind { va, to: Some(b0) },
+            Bind {
+                va: va_b0,
+                to: Some(b0),
+            },
+            Bind {
+                va: va_b1,
+                to: Some(b1),
+            },
+        ]);
+        p.flush(&k.dev, &slot(k, &t, 1, (&g, 0), (&c, 0))).unwrap();
+        assert!(t.wait(&k.dev, 1, SECOND).unwrap());
+        fill(k, &p, va, PAGE, 0x1111_1111);
+        fill(k, &p, va_b1, PAGE, 0x2222_2222);
+        // The push: written through `va`, held at the gate, graphics value 7.
+        let buffer = p.buffer;
+        let cmd_pool = gated(k, &gate, &g, 7, |cb| {
+            // SAFETY: recording; `va` is bound to b0 until the remap, which
+            // waits for value 7.
+            unsafe {
+                k.dev
+                    .device
+                    .cmd_fill_buffer(cb, buffer, va - POOL_BASE, PAGE, 0xC0FF_EE00)
+            };
+            k.dev.barrier(cb);
+        });
+        // What `stamp_given` records for it; a later reader of another page.
+        p.stamp(0, 7, va - POOL_BASE, PAGE);
+        p.stamp(0, 9, va_b1 - POOL_BASE, PAGE);
+        p.bind(&[Bind { va, to: Some(b1) }]);
+        p.prune();
+        let w = p.remap_waits([9, 4], [0, 0], false, &|_, _| SRC_TITLE);
+        assert_eq!(
+            w,
+            RemapWaits {
+                wait: [7, 0],
+                full: None
+            }
+        );
+        p.flush_with(&k.dev, &slot(k, &t, 2, (&g, 9), (&c, 4)), Some(w.wait))
+            .unwrap();
+        assert!(
+            !t.wait(&k.dev, 2, SHORT).unwrap(),
+            "the remap went before the push in flight"
+        );
+        signal(k, &gate, 1);
+        assert!(
+            t.wait(&k.dev, 2, SECOND).unwrap(),
+            "the remap waited past the push's value"
+        );
+        assert_eq!(g.completed(&k.dev).unwrap(), 7, "graphics never reached 9");
+        // SAFETY: value 7 reached: the gated command buffer is done.
+        unsafe { k.dev.device.destroy_command_pool(cmd_pool, None) };
+        assert_eq!(
+            read(k, &p, va + 0x40, 16),
+            word(0x2222_2222, 4),
+            "new backing"
+        );
+        assert_eq!(read(k, &p, va_b1, 16), word(0x2222_2222, 4));
+        assert_eq!(
+            read(k, &p, va_b0 + PAGE - 16, 16),
+            word(0xC0FF_EE00, 4),
+            "the push"
+        );
+        p.bind(&[va, va_b0, va_b1].map(|va| Bind { va, to: None }));
+        p.flush(&k.dev, &slot(k, &t, 3, (&g, 7), (&c, 0))).unwrap();
+        assert!(t.wait(&k.dev, 3, SECOND).unwrap());
+        p.reclaim(&[b0, b1]);
+        for tl in [t, g, c, gate] {
+            tl.destroy(&k.dev);
+        }
+        k.vvl_check().unwrap();
+    }
+
+    /// H30: a remap of a page a live heap descriptor pins waits for every
+    /// reader handed out (any list may reach it through the heap), here
+    /// with a write in flight through it and an unrelated small stamp.
+    #[test]
+    fn vk_gpu_h30_a_remap_of_a_pinned_page_waits_for_every_reader() {
+        let Some(k) = Kit::for_test() else { return };
+        if !sparse_prune_on() || !sparse_narrow_wait_on() {
+            return;
+        }
+        let mut p = pool(k);
+        let (t, g, c, gate) = (
+            Timeline::new(&k.dev).unwrap(),
+            Timeline::new(&k.dev).unwrap(),
+            Timeline::new(&k.dev).unwrap(),
+            Timeline::new(&k.dev).unwrap(),
+        );
+        let got = p.back(&k.dev, &[page(35, 0), page(35, 1)]).unwrap();
+        let (b0, b1) = (got[0].1, got[1].1);
+        let va = POOL_BASE + (35 << 30);
+        let (va_b1, va_b0) = (va + 4 * PAGE, va + 8 * PAGE);
+        p.bind(&[
+            Bind { va, to: Some(b0) },
+            Bind {
+                va: va_b0,
+                to: Some(b0),
+            },
+            Bind {
+                va: va_b1,
+                to: Some(b1),
+            },
+        ]);
+        p.flush(&k.dev, &slot(k, &t, 1, (&g, 0), (&c, 0))).unwrap();
+        assert!(t.wait(&k.dev, 1, SECOND).unwrap());
+        fill(k, &p, va_b1, PAGE, 0x2222_2222);
+        // A descriptor's reader, in flight at graphics value 5; no stamp of
+        // `va` says so (the heap reaches it unnamed).
+        let buffer = p.buffer;
+        let cmd_pool = gated(k, &gate, &g, 5, |cb| {
+            // SAFETY: recording; `va` stays bound to b0 until value 5.
+            unsafe {
+                k.dev
+                    .device
+                    .cmd_fill_buffer(cb, buffer, va - POOL_BASE, PAGE, 0x5EED_5EED)
+            };
+            k.dev.barrier(cb);
+        });
+        p.stamp(0, 1, va - POOL_BASE, PAGE);
+        p.bind(&[Bind { va, to: Some(b1) }]);
+        p.prune();
+        let pinned = p.remap_pinned(&|a| a == va);
+        assert!(pinned);
+        let w = p.remap_waits([5, 7], [1, 0], pinned, &|_, _| SRC_TITLE);
+        assert_eq!(
+            w,
+            RemapWaits {
+                wait: [5, 7],
+                full: Some(FullWhy::Pinned)
+            }
+        );
+        // As `MemRelease::flush_binds`: the readers' waits (`None`).
+        p.flush_with(&k.dev, &slot(k, &t, 2, (&g, 5), (&c, 7)), None)
+            .unwrap();
+        assert!(
+            !t.wait(&k.dev, 2, SHORT).unwrap(),
+            "a pinned remap didn't wait"
+        );
+        signal(k, &gate, 1);
+        assert!(g.wait(&k.dev, 5, SECOND).unwrap());
+        assert!(
+            !t.wait(&k.dev, 2, SHORT).unwrap(),
+            "a pinned remap didn't wait for compute"
+        );
+        signal(k, &c, 7);
+        assert!(t.wait(&k.dev, 2, SECOND).unwrap());
+        // SAFETY: value 5 reached: the gated command buffer is done.
+        unsafe { k.dev.device.destroy_command_pool(cmd_pool, None) };
+        assert_eq!(read(k, &p, va, 16), word(0x2222_2222, 4), "new backing");
+        assert_eq!(
+            read(k, &p, va_b0 + 0x100, 16),
+            word(0x5EED_5EED, 4),
+            "the reader's write"
+        );
+        p.bind(&[va, va_b0, va_b1].map(|va| Bind { va, to: None }));
+        p.flush(&k.dev, &slot(k, &t, 3, (&g, 5), (&c, 7))).unwrap();
+        assert!(t.wait(&k.dev, 3, SECOND).unwrap());
+        p.reclaim(&[b0, b1]);
+        for tl in [t, g, c, gate] {
+            tl.destroy(&k.dev);
+        }
+        k.vvl_check().unwrap();
+    }
+
     /// WP-M13: where the parking pages lie.
     mod parking {
         use victory_mem::{ArenaId, Class, Engine, Home, Kind, Range};
@@ -1737,7 +2562,13 @@ mod tests {
             bind(&mut q, &mut b, 5, Some(bk(0, 1)));
             bind(&mut q, &mut b, 6, Some(bk(0, 2)));
             assert_eq!(runs(&q), [(5, 2, 1, 1)], "one merged run");
-            assert_eq!(q.prune(&b), (1, false), "5 is dropped; 6 is fresh");
+            let mut remapped = Vec::new();
+            assert_eq!(
+                q.prune(&b, &mut remapped),
+                (1, false),
+                "5 is dropped; 6 is fresh"
+            );
+            assert!(remapped.is_empty());
             assert_eq!(runs(&q), [(6, 1, 1, 2)]);
             assert_eq!(b.target(bk(0, 1)), Some(5 * PAGE), "5 still shows it");
 
@@ -1745,14 +2576,17 @@ mod tests {
             bind(&mut q, &mut b, 7, None);
             bind(&mut q, &mut b, 8, Some(bk(0, 6)));
             bind(&mut q, &mut b, 8, None);
-            assert_eq!(q.prune(&b), (1, true));
+            assert_eq!(q.prune(&b, &mut remapped), (1, true));
+            assert_eq!(remapped, [(7 * PAGE, bk(0, 4))], "H30: 7 is listed");
             assert_eq!(runs(&q), [(6, 1, 1, 2), (7, 1, 9, 0)]);
             // A batch with nothing left to send is empty.
             let mut out = Vec::new();
             q.drain_into(&mut out);
             bind(&mut q, &mut b, 7, Some(bk(0, 4)));
             bind(&mut q, &mut b, 7, None);
-            assert_eq!(q.prune(&b), (1, false));
+            remapped.clear();
+            assert_eq!(q.prune(&b, &mut remapped), (1, false));
+            assert!(remapped.is_empty());
             assert!(q.is_empty());
         }
     }

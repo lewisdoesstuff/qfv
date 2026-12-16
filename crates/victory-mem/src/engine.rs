@@ -787,6 +787,11 @@ pub struct Engine {
     /// W41-2's switch for this engine: 0 the environment decides
     /// ([`crate::own::claim_4k_env`]), 1 off, 2 on ([`Engine::force_claim_4k`]).
     claim_4k: std::sync::atomic::AtomicU8,
+    /// H30 ([`Engine::set_unpin_log`]): whether [`Engine::unpin`] logs its
+    /// ranges for [`Engine::take_unpinned`] (off until the backend asks).
+    unpin_log_on: std::sync::atomic::AtomicBool,
+    /// H30: the ranges unpinned since the last [`Engine::take_unpinned`].
+    unpin_log: Mutex<Vec<Range>>,
 }
 
 /// The counters of [`Engine::claim_written`] (WP-M27), reported on the
@@ -1010,6 +1015,8 @@ impl Engine {
             tex_bypass: Default::default(),
             gpu_read: Default::default(),
             claim_4k: std::sync::atomic::AtomicU8::new(0),
+            unpin_log_on: std::sync::atomic::AtomicBool::new(false),
+            unpin_log: Mutex::new(Vec::new()),
         }
     }
 
@@ -1380,8 +1387,44 @@ impl Engine {
     }
 
     /// The heap record that named `range` was overwritten or freed.
+    ///
+    /// H30 ([`Engine::set_unpin_log`]): with the log on, `range` is logged
+    /// **before** the pin goes, under the log's lock, so a reader that sees
+    /// the page unpinned and then takes the log ([`Engine::take_unpinned`])
+    /// finds it there (its lock waits for this call to end).
     pub fn unpin(&self, range: Range) {
-        self.pages.unpin(range)
+        if self.unpin_log_on.load(std::sync::atomic::Ordering::Acquire) {
+            let mut g = locked(&self.unpin_log);
+            g.push(range);
+            self.pages.unpin(range);
+            drop(g);
+        } else {
+            self.pages.unpin(range)
+        }
+    }
+
+    /// H30 (`victory-vk`'s `VICTORY_VK_SPARSE_NARROW_WAIT`): log every
+    /// [`Engine::unpin`]'s range from now on, for [`Engine::take_unpinned`].
+    /// Turn it on before the first pin (the backend does at its start) and
+    /// take the log regularly: nothing else drains it.
+    pub fn set_unpin_log(&self, on: bool) {
+        self.unpin_log_on
+            .store(on, std::sync::atomic::Ordering::Release);
+        if !on {
+            locked(&self.unpin_log).clear();
+        }
+    }
+
+    /// H30: the ranges [`Engine::unpin`] logged since the last call (empty
+    /// with the log off). A page whose pin went is reachable through the
+    /// descriptor that held it only by card work handed out before the
+    /// unpin: the caller stamps these ranges with what is handed out now.
+    pub fn take_unpinned(&self) -> Vec<Range> {
+        let mut g = locked(&self.unpin_log);
+        if g.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut *g)
     }
 
     /// Whether every page of `range` the page table covers is pinned now
@@ -3651,6 +3694,31 @@ mod tests {
 
     const POOL: Range = Range::new(1 << 34, 1 << 30);
     const A: u64 = 1 << 34;
+
+    /// H30: with the log on, every unpin's range is logged (once, in order)
+    /// and the pin goes; off, nothing is logged and turning it off clears it.
+    #[test]
+    fn h30_unpins_are_logged_while_the_log_is_on() {
+        let e = engine();
+        let r = Range::new(A + PAGE, 0x40);
+        e.pin(r);
+        e.unpin(r);
+        assert!(e.take_unpinned().is_empty(), "off by default");
+        e.set_unpin_log(true);
+        let s = Range::new(A + 3 * PAGE, 2 * PAGE);
+        e.pin(r);
+        e.pin(s);
+        assert!(e.pages.pinned(A + PAGE));
+        e.unpin(r);
+        assert!(!e.pages.pinned(A + PAGE), "the pin went");
+        e.unpin(s);
+        assert_eq!(e.take_unpinned(), vec![r, s]);
+        assert!(e.take_unpinned().is_empty(), "taken");
+        e.pin(r);
+        e.unpin(r);
+        e.set_unpin_log(false);
+        assert!(e.take_unpinned().is_empty(), "cleared when turned off");
+    }
 
     fn engine() -> Engine {
         let e = Engine::new(POOL);

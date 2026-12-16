@@ -2321,6 +2321,16 @@ impl Shared {
     /// H29 (`mem::release::bind_after_dma_on`): whether graphics or compute
     /// still has work handed to Vulkan (`sent`) that the card has not
     /// completed (a remap's bind would wait for it).
+    /// H30: the graphics and compute values the card has reached, read now
+    /// (`vkGetSemaphoreCounterValue`; the cached value on an error): a
+    /// narrowed remap wait at or below one is dropped.
+    fn done_now(&self) -> [u64; 2] {
+        std::array::from_fn(|q| match self.tl[q].completed(&self.dev) {
+            Ok(now) => self.done[q].fetch_max(now, Ordering::AcqRel).max(now),
+            Err(_) => self.done[q].load(Ordering::Acquire),
+        })
+    }
+
     fn card_busy(&self, sent: &[u64; 3]) -> bool {
         (0..2).any(|q| {
             if sent[q] <= self.done[q].load(Ordering::Acquire) {
@@ -2965,6 +2975,7 @@ impl Shared {
                     value: t.value,
                     prev: t.prev,
                     readers: [(sems[0], readers[0]), (sems[1], readers[1])],
+                    done: self.done_now(),
                 }
             };
             // H29: a remap's bind after this release's ring DMA, while the
@@ -3028,6 +3039,7 @@ impl Shared {
                         value: t.value,
                         prev: t.prev,
                         readers: [(sems[0], given[0]), (sems[1], given[1])],
+                        done: self.done_now(),
                     }
                 };
                 mem.flush_deferred(dev, &mut p, &mut reserve)?;
@@ -3475,6 +3487,16 @@ impl Shared {
         crate::pipe::phase(crate::pipe::Phase::QueueSubmitted);
         let last = b.items[b.items.len() - 1].item.value;
         debug_assert_eq!(st.sent[qi], last);
+        // H30 (`mem::sparse::sparse_narrow_wait_on`): the sparse pool pages
+        // this batch may touch, stamped with `last` (its prelude's copies and
+        // its lists' named ranges), before any later flush reads them.
+        if let Some(mem) = &self.mem
+            && crate::mem::sparse::sparse_narrow_wait_on()
+        {
+            let sent = [st.sent[0], st.sent[1]];
+            let refs: Vec<&Recorded> = seen.iter().map(|id| st.lists[id].rec.rec()).collect();
+            mem.stamp_given(qi, last, prepared.as_ref(), &refs, sent);
+        }
         for p in &b.items {
             if let Work::Segment { list, seg } = p.item.work {
                 st.lists[&list].rec.0.pend[seg][qi].fetch_max(p.item.value, Ordering::AcqRel);
