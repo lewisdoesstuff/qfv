@@ -303,6 +303,10 @@ impl Rig {
             b1_offset: heap.texel.map_or(0, |(base, _)| base as u64),
             b1_stride: heap.texel.map_or(0, |(_, stride)| stride as u32),
             texel_null: heap.nulls[NullKind::UniformTexel.index()],
+            b2: heap.image.map_or(0, |(base, _)| heap.address + base as u64),
+            b2_offset: heap.image.map_or(0, |(base, _)| base as u64),
+            b2_stride: heap.image.map_or(0, |(_, stride)| stride as u32),
+            image_null: heap.nulls[NullKind::SampledImage.index()],
         };
         let g = Arc::new(
             GpuDesc::new(
@@ -1571,6 +1575,247 @@ fn vk_gpu_xlat_typed_views_and_dictionary_nulls_are_the_cpus_with_binding_1() {
     k.vvl_check().unwrap();
     dev.free(&a);
     r.destroy(k);
+}
+
+const S_IMG: usize = 20;
+const S_IMG_DEAD: usize = 21;
+const S_IMG_NULL: usize = 22;
+const S_IMG_OP: usize = 23;
+const S_SWEEP_FIX: usize = 24;
+const S_SWEEP_NULL: usize = 25;
+
+#[test]
+fn vk_cpu_xlat_v4_stat_indices_are_the_programs() {
+    for (i, name) in [
+        (S_IMG, "img"),
+        (S_IMG_DEAD, "img_dead"),
+        (S_IMG_NULL, "img_null"),
+        (S_IMG_OP, "img_op"),
+        (S_SWEEP_FIX, "sweep_fixed"),
+        (S_SWEEP_NULL, "sweep_null"),
+    ] {
+        assert_eq!(xl::STAT_NAMES[i], name);
+    }
+}
+
+#[test]
+fn vk_gpu_xlat_v4_texture_views_image_nulls_and_the_sweep_write_binding_2() {
+    // V4: a texture view's dictionary entry names the image table's entry:
+    // binding 0 and binding 2 get its descriptor; an image null plan is
+    // binding 0's null of its kind (binding 2's too where the card's image
+    // was); binding 2 gets the image null under any other record once it
+    // held an image. The table's changes land in the prelude: the sweep
+    // re-points (a new version) or nulls (dead) the slots holding an older
+    // version; a dead entry's new slot is the CPU's (deferred). The CPU
+    // taking an image slot back drops it in queue order: its writes of
+    // binding 0 and binding 2 land behind the card's (a LITERAL op, an IMG
+    // op after the drop), in place once they passed.
+    use xl::ImgOp;
+    let Some(k) = Kit::for_test() else { return };
+    let Some(mut r) = Rig::new(k, true, "img") else {
+        return;
+    };
+    if !r.xg().has_img() {
+        eprintln!("SKIPPED: the heap has no image array the card can write (or the switch is off)");
+        r.destroy(k);
+        return;
+    }
+    let a = patterned(k, A_BYTES, 0xa000_0000);
+    one_arena(&r, &a);
+    let pk = r.g.packing();
+    let slot = |l: u32| GROUP * GROUP_SLOTS + l;
+    r.xg().set_sweep_range(slot(0), slot(0) + GROUP_SLOTS);
+    let stride = r.xg().b2_stride() as usize;
+    let first = |v: [u8; 16]| {
+        let mut o = [0u8; 16];
+        o[..stride].copy_from_slice(&v[..stride]);
+        o
+    };
+    macro_rules! b2 {
+        ($l:expr) => {
+            r.heap.image_heap_bytes(slot($l)).unwrap()
+        };
+    }
+    let inull = r.heap.image_null_bytes();
+    let snull = r.heap.nulls[NullKind::StorageImage.index()];
+    let d = |base: u8| -> [u8; 16] { std::array::from_fn(|k| base + k as u8) };
+    let (d1, d2, d3) = (d(0x10), d(0x40), d(0x70));
+    for v in [d1, d2, d3] {
+        assert!(first(v) != first(inull) && first(v) != first(snull));
+    }
+    // The invariant the pre-filter keeps: a slot handed over holds no image.
+    for l in 0..8 {
+        r.heap.clear_image_slot(slot(l));
+    }
+    r.x().push_img(
+        ImgOp::Set {
+            i: 30,
+            ver: 1,
+            live: true,
+            bytes: d1,
+        },
+        false,
+    );
+    r.x().push_img(
+        ImgOp::Set {
+            i: 31,
+            ver: 1,
+            live: true,
+            bytes: d2,
+        },
+        false,
+    );
+    let img_entry = xl::DictEntry {
+        flags: xl::DF_IMG,
+        ..Default::default()
+    };
+    r.xg().put_dict(30, 1, &img_entry);
+    r.xg().put_dict(31, 1, &img_entry);
+    let null_of = |bytes: [u8; 16]| xl::DictEntry {
+        flags: xl::DF_NULL | xl::DF_IMG,
+        bytes,
+        ..Default::default()
+    };
+    r.xg().put_dict(32, 1, &null_of(inull));
+    r.xg().put_dict(33, 1, &null_of(snull));
+    let mut recs = vec![[0u8; 32]; GROUP_SLOTS as usize];
+    recs[0] = dict(30, 1);
+    recs[1] = dict(31, 1);
+    recs[2] = dict(32, 1);
+    recs[3] = dict(30, 1);
+    recs[4] = dict(33, 1);
+    let kind = vec![true; GROUP_SLOTS as usize];
+    macro_rules! st {
+        ($l:expr) => {
+            r.strides.mapped_entry(slot($l))
+        };
+    }
+
+    // ---- batch 1: texture views, image nulls ----
+    stage(&r, 0, 5, &recs, &kind, &[]);
+    give_img(&r, &[slot(0), slot(1), slot(3)]);
+    let v1 = r.prelude(k);
+    assert_eq!((r.b0(slot(0)), b2!(0), st!(0)), (d1, first(d1), (0, 0)));
+    assert_eq!((r.b0(slot(1)), b2!(1)), (d2, first(d2)));
+    assert_eq!((r.b0(slot(3)), b2!(3)), (d1, first(d1)));
+    assert_eq!(
+        (r.b0(slot(2)), b2!(2), st!(2)),
+        (inull, first(inull), (0, 0)),
+        "an image null"
+    );
+    assert_eq!(
+        (r.b0(slot(4)), b2!(4)),
+        (snull, first(inull)),
+        "a storage image null over a slot holding no image: binding 2 left alone"
+    );
+    let s = r.xg().take_stats();
+    assert_eq!((s[S_IMG], s[S_DNULL], s[S_IMG_NULL]), (3, 2, 0), "{s:?}");
+    r.finish(k, v1);
+
+    // ---- batch 2: records over image slots (binding 2 nulled, or the
+    // storage null's), entry 30 re-pointed: the sweep rewrites slot 3 ----
+    recs[0] = cbv(H1 + 0x100, 64);
+    recs[1] = dict(33, 1);
+    stage(&r, 0, 2, &recs, &kind, &[]);
+    r.x().push_img(
+        ImgOp::Set {
+            i: 30,
+            ver: 2,
+            live: true,
+            bytes: d3,
+        },
+        true,
+    );
+    let v2 = r.prelude(k);
+    assert_eq!(
+        (r.b0(slot(0)), b2!(0)),
+        (pk.pack(a.address + 0x100, 64).unwrap(), first(inull)),
+        "a constant buffer view over an image: binding 2 nulled"
+    );
+    assert_eq!(
+        (r.b0(slot(1)), b2!(1)),
+        (snull, first(snull)),
+        "a storage image null over an image: binding 2 its null"
+    );
+    assert_eq!(
+        (r.b0(slot(3)), b2!(3)),
+        (d3, first(d3)),
+        "re-pointed by the sweep"
+    );
+    let s = r.xg().take_stats();
+    assert_eq!(
+        (s[S_IMG_NULL], s[S_SWEEP_FIX], s[S_SWEEP_NULL]),
+        (2, 1, 0),
+        "{s:?}"
+    );
+    r.finish(k, v2);
+
+    // ---- batch 3: entry 30 dies: the sweep writes the image nulls ----
+    r.x().push_img(
+        ImgOp::Set {
+            i: 30,
+            ver: 3,
+            live: false,
+            bytes: [0; 16],
+        },
+        true,
+    );
+    let v3 = r.prelude(k);
+    assert_eq!((r.b0(slot(3)), b2!(3)), (inull, first(inull)));
+    let s = r.xg().take_stats();
+    assert_eq!((s[S_SWEEP_FIX], s[S_SWEEP_NULL]), (0, 1), "{s:?}");
+    r.finish(k, v3);
+
+    // ---- batch 4: a dead entry's record: the image nulls, the CPU's ----
+    recs[5] = dict(30, 1);
+    stage(&r, 5, 6, &recs, &kind, &[]);
+    give_img(&r, &[slot(5)]);
+    let v4 = r.prelude(k);
+    assert_eq!((r.b0(slot(5)), b2!(5)), (inull, first(inull)));
+    let s = r.xg().take_stats();
+    assert_eq!(s[S_IMG_DEAD], 1, "{s:?}");
+    r.finish(k, v4);
+
+    // ---- batch 5 and 6: the CPU takes an image slot back while its batch
+    // is pending: binding 0 behind the run, binding 2 behind the drop ----
+    recs[6] = dict(31, 1);
+    stage(&r, 6, 7, &recs, &kind, &[]);
+    give_img(&r, &[slot(6)]);
+    let v5 = r.prelude(k);
+    // (batch 4's flags were collected when its region was let go of)
+    assert!(r.x().take_deferred().contains(&slot(5)));
+    assert_eq!((r.b0(slot(6)), b2!(6)), (d2, first(d2)));
+    r.heap.write_null(slot(6), NullKind::StorageImage).unwrap();
+    assert!(
+        !r.x().img.get(slot(6)) && !r.x().gpu.get(slot(6)),
+        "the CPU's"
+    );
+    assert_eq!(b2!(6), first(d2), "nothing in place yet");
+    assert!(r.x().img_busy(slot(6), |s| r.g.core.done(s)));
+    let v6 = r.prelude(k);
+    assert_eq!((r.b0(slot(6)), b2!(6)), (snull, first(snull)));
+    let s = r.xg().take_stats();
+    assert_eq!(s[S_IMG_OP], 1, "{s:?}");
+    r.finish(k, v5);
+    r.finish(k, v6);
+    // Passed: in place at once.
+    r.heap.write_null(slot(6), NullKind::SampledImage).unwrap();
+    assert_eq!((r.b0(slot(6)), b2!(6)), (inull, first(inull)));
+    assert_eq!(
+        r.heap.image_slot_bytes(slot(6)).map(first),
+        Some(first(inull))
+    );
+    k.vvl_check().unwrap();
+    k.dev.free(&a);
+    r.destroy(k);
+}
+
+/// V4: the slots' images go to the card (the pre-filter's `give_img`).
+fn give_img(r: &Rig, slots: &[u32]) {
+    let w = r.g.core.writer();
+    for &s in slots {
+        w.give_img(s);
+    }
 }
 
 #[test]

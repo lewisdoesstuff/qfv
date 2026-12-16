@@ -58,10 +58,11 @@ pub const GROUP_SLOTS: u32 = 128;
 pub const RUN_HDR: usize = 128;
 /// A run: its header, then a record (32 bytes) per slot of its group.
 pub const RUN_BYTES: usize = RUN_HDR + GROUP_SLOTS as usize * 32;
-/// Runs of the staging ring (~69 MiB of host memory: at ~4.4k runs a
+/// Runs of the staging ring (~138 MiB of host memory: at ~4.4k runs a
 /// flush and ~1.4 GiB / 10 s, 6144 ran out on ~15k pages / 10 s with the
-/// card a few batches behind).
-pub const STAGE_RUNS: usize = 16384;
+/// card a few batches behind; V4: 16384 still ran out 1,669 times / 10 s
+/// at 4K, `fallback=213k`).
+pub const STAGE_RUNS: usize = 32768;
 /// The smallest region of runs a batch opens with.
 const MIN_XREGION: usize = 256;
 /// Entries of one arena table version.
@@ -76,9 +77,16 @@ pub const DICT_CAP: usize = 1 << 18;
 /// Bytes of one dictionary way ([`DictEntry`]: three `uvec4`s).
 pub const DICT_ENTRY: usize = 48;
 /// The program's statistics words.
-pub const STATS_WORDS: usize = 24;
-/// The program's parameters (bytes; 144 used).
+pub const STATS_WORDS: usize = 32;
+/// The program's parameters (bytes; 184 used).
 const PARAMS_BYTES: usize = 256;
+/// V4: bytes of one image table entry (`xlat.comp` `IMG_ENTRY`: the
+/// version, the flags, the descriptor).
+pub const IMG_ENTRY: usize = 32;
+/// V4: an image table entry's flag: it names a live image's view.
+pub const IMG_LIVE: u32 = 1;
+/// V4: image table versions are 16 bits (`gstate.w >> 16`), never 0.
+pub const IMG_VER_MASK: u32 = 0xffff;
 
 /// Header words of a run (`u32`s).
 pub mod hdr {
@@ -106,7 +114,7 @@ pub mod hdr {
 }
 
 /// The program's statistic words (`xlat.comp` `S_*`).
-pub const STAT_NAMES: [&str; 20] = [
+pub const STAT_NAMES: [&str; 26] = [
     "scanned",
     "unchanged",
     "cbv",
@@ -131,6 +139,16 @@ pub const STAT_NAMES: [&str; 20] = [
     "texel_null",
     "texel_op",
     "texel_moved",
+    // V4: a texture view (binding 0 and binding 2), a dead image entry's
+    // slot (the image nulls; deferred), binding 2 nulled under a record that
+    // is not a texture view, an IMG op, the sweep's slots re-pointed and
+    // nulled.
+    "img",
+    "img_dead",
+    "img_null",
+    "img_op",
+    "sweep_fixed",
+    "sweep_null",
 ];
 
 /// The card's per-slot state bits (`gstate[slot].w`).
@@ -139,12 +157,19 @@ pub const ST_KIND: u32 = 2;
 /// V3: binding 1 (the texel array) holds a texel descriptor the card or the
 /// seeding CPU wrote.
 pub const ST_TEXEL: u32 = 4;
+/// V4: binding 0 and binding 2 (the image array) hold an image descriptor
+/// the card wrote: `gstate.xyz` is its dictionary record, `gstate.w >> 16`
+/// the image table entry's version.
+pub const ST_IMG: u32 = 8;
 
 /// The op type of a strides entry write (`xlat.comp` `OP_STRIDE`).
 pub const OP_STRIDE: u32 = 8;
 /// V3: the op type of a binding 1 write (`xlat.comp` `OP_TEXEL`, two
 /// entries as a LITERAL: the descriptor's 16 bytes).
 pub const OP_TEXEL: u32 = 9;
+/// V4: the op type of a binding 2 write (`xlat.comp` `OP_IMG`, two entries
+/// as a LITERAL: the image descriptor's 16 bytes).
+pub const OP_IMG: u32 = 10;
 
 /// V3: a dictionary way's flags ([`DictEntry::flags`]).
 /// A constant buffer view (no strides entry; H19's 16-byte rows).
@@ -159,6 +184,58 @@ pub const DF_NULL: u32 = 4;
 /// With [`DF_NULL`]: the strides entry is `(stride, va)` (a zero-length
 /// buffer view), else cleared.
 pub const DF_STRIDES: u32 = 8;
+/// V4: a texture view: binding 0 and binding 2 get the image table's entry
+/// of the same index ([`ImgOp::Set`]). With [`DF_NULL`]: an image null
+/// (binding 2 gets it too where the slot held an image).
+pub const DF_IMG: u32 = 16;
+
+/// `VICTORY_VK_GPU_DESC_XLAT_IMG` (V4; on unless `0` / `off` / `false`;
+/// read once): texture views of the dictionary on the card.
+pub fn img_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        switch_on(
+            std::env::var("VICTORY_VK_GPU_DESC_XLAT_IMG")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// V4: the image table's owner (victory-gpu), told of images about to retire
+/// before `ViewCache::forget_images_held` takes their views (its entries
+/// showing one die in queue order, as the CPU path nulls the slots the view
+/// index lists). Called with no lock of the cache held.
+pub static IMG_DEAD: std::sync::OnceLock<fn(&[(vk::Image, victory_mem::GpuEpoch)])> =
+    std::sync::OnceLock::new();
+
+/// V4: one change of the card's image table or slot state, made in the
+/// prelude of the batch that seals next (queue order, before the translate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImgOp {
+    /// Image table entry `i`: its version, whether it names a live image's
+    /// view, the view's descriptor.
+    Set {
+        i: u32,
+        ver: u32,
+        live: bool,
+        bytes: [u8; 16],
+    },
+    /// The card's state of `slot` cleared (the CPU took it back from an
+    /// image: the sweep leaves it alone from here). `u32::MAX`: cancelled.
+    Drop { slot: u32 },
+}
+
+impl ImgOp {
+    /// The 32 bytes of an image table entry (`xlat.comp` `img_entry`).
+    pub fn entry_bytes(ver: u32, live: bool, bytes: &[u8; 16]) -> [u8; IMG_ENTRY] {
+        let mut out = [0u8; IMG_ENTRY];
+        out[0..4].copy_from_slice(&(ver & IMG_VER_MASK).to_le_bytes());
+        out[4..8].copy_from_slice(&(if live { IMG_LIVE } else { 0 }).to_le_bytes());
+        out[16..32].copy_from_slice(bytes);
+        out
+    }
+}
 
 /// V3: one way of the view dictionary as the card reads it (`xlat.comp`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -324,6 +401,21 @@ pub struct XCore {
     /// way `generation & 1`, 2: the CPU's).
     pub dict_state: Box<[AtomicU64]>,
     pub slots: u32,
+    /// V4: the card may hold an image in the slot (binding 0 and binding 2
+    /// its, the sweep following it): a CPU write of either goes behind the
+    /// card's, and taking the slot back clears the card's state in queue
+    /// order ([`ImgOp::Drop`]).
+    pub img: Bits,
+    /// V4: per slot, the batch serial whose prelude drops the card's state
+    /// of it (an [`ImgOp::Drop`]; 0: none pending). Until that batch is
+    /// done a sweep may still write binding 0 and binding 2.
+    pub img_at: Box<[AtomicU64]>,
+    /// V4: per slot, the last IMG op (an `OpRef`, as `tx_at`).
+    pub i2_at: Box<[AtomicU64]>,
+    /// V4: image table changes and slot drops for the next sealed batch.
+    img_ops: Mutex<Vec<ImgOp>>,
+    /// V4: the next sealed batch sweeps (an entry moved on or died).
+    sweep: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: the staging ring is shared memory written through atomics or by
@@ -345,6 +437,23 @@ pub struct XOpen {
 pub struct XSealed {
     pub start: usize,
     pub count: usize,
+}
+
+/// V4: a sealed batch's image work: the image table's changes and slot
+/// drops ([`ImgOp`]), whether it sweeps, and its IMG ops that found no room
+/// in the op ring (`(slot, words)`: binding 2's bytes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XImg {
+    pub ops: Vec<ImgOp>,
+    pub sweep: bool,
+    pub overflow: Vec<(u32, [u32; 4])>,
+}
+
+impl XImg {
+    /// Whether the batch has image work.
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty() && !self.sweep && self.overflow.is_empty()
+    }
 }
 
 impl XCore {
@@ -375,7 +484,57 @@ impl XCore {
             shape_state: (0..SHAPE_CAP).map(|_| AtomicU8::new(0)).collect(),
             dict_state: (0..DICT_CAP).map(|_| AtomicU64::new(0)).collect(),
             slots,
+            img: Bits::new(slots as usize, false),
+            img_at: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+            i2_at: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+            img_ops: Mutex::new(Vec::new()),
+            sweep: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// V4: `op` goes into the prelude of the batch that seals next (one a
+    /// writer holds open, if the caller holds one); `sweep`: the batch also
+    /// sweeps (an entry moved on or died). The op's index in the list.
+    pub fn push_img(&self, op: ImgOp, sweep: bool) -> usize {
+        if sweep {
+            self.sweep.store(true, Ordering::Release);
+        }
+        let mut v = self.img_ops.lock().unwrap_or_else(|e| e.into_inner());
+        v.push(op);
+        v.len() - 1
+    }
+
+    /// V4: the image changes for a sealed batch, and whether it sweeps.
+    /// Under B4's open write lock (no writer holds the batch).
+    pub fn take_img(&self) -> (Vec<ImgOp>, bool) {
+        let ops = std::mem::take(&mut *self.img_ops.lock().unwrap_or_else(|e| e.into_inner()));
+        let sweep = self.sweep.swap(false, Ordering::AcqRel);
+        (ops, sweep)
+    }
+
+    /// V4: whether changes are waiting for the next batch.
+    pub fn img_pending(&self) -> bool {
+        self.sweep.load(Ordering::Acquire)
+            || !self
+                .img_ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
+    /// V4: whether a batch the card has not finished may still write
+    /// `slot`'s binding 0 or binding 2 outside its group's runs (a sweep
+    /// before its drop, an IMG op): the slot is not handed to the card
+    /// again until then.
+    pub fn img_busy(&self, slot: u32, done: impl Fn(u64) -> bool) -> bool {
+        // Both hold `serial << 32 | ...` (an `OpRef`'s layout).
+        let busy = |cell: Option<&AtomicU64>| {
+            cell.is_some_and(|c| {
+                let v = c.load(Ordering::Acquire);
+                v != 0 && !done(v >> 32)
+            })
+        };
+        busy(self.img_at.get(slot as usize)) || busy(self.i2_at.get(slot as usize))
     }
 
     /// Run `idx`'s header word `w`.
@@ -405,7 +564,7 @@ impl XCore {
     /// Whether `slot`'s binding 0 shadow cannot be trusted.
     #[inline(always)]
     pub fn b0_stale(&self, slot: u32) -> bool {
-        self.gpu.get(slot) || self.stale_b0.get(slot)
+        self.gpu.get(slot) || self.stale_b0.get(slot) || self.img.get(slot)
     }
 
     /// Whether `slot`'s strides shadow cannot be trusted.
@@ -422,6 +581,7 @@ impl XCore {
             || self.stale_b0.get(slot)
             || self.stale_st.get(slot)
             || self.tx.get(slot)
+            || self.img.get(slot)
     }
 
     fn group_lock(&self, g: usize) -> u64 {
@@ -1001,6 +1161,18 @@ pub struct XlatGpu {
     heap_buffer: vk::Buffer,
     b1_offset: u64,
     b1_stride: u32,
+    /// V4: the image table (device memory, `DICT_CAP` entries of
+    /// [`IMG_ENTRY`]: written only by the prelude's updates); binding 2's
+    /// offset and stride (0: no image array: no texture views on the card).
+    img: Buf,
+    b2_offset: u64,
+    b2_stride: u32,
+    /// V4: binding 2's image null (a drop puts it back: the CPU's image
+    /// shadow of a slot it hands over holds it).
+    image_null: [u8; 16],
+    /// V4: the slots the sweep covers (`lo << 32 | hi`; the ring's, where
+    /// the pre-filter gives texture views to the card).
+    sweep_range: AtomicU64,
     /// H19's `cbv_vec4` as the program was set up with it.
     cbv_vec4: bool,
     last_stats: Mutex<[u32; STATS_WORDS]>,
@@ -1046,6 +1218,14 @@ pub struct XlatSetup {
     pub b1_offset: u64,
     pub b1_stride: u32,
     pub texel_null: [u8; 16],
+    /// V4: binding 2 (the image array): its device address (0: none), its
+    /// offset in the heap's buffer and its stride (the driver's image
+    /// descriptor size, a multiple of 4 up to 16), and the (sampled) image
+    /// null the CPU writes there for a slot holding no image.
+    pub b2: u64,
+    pub b2_offset: u64,
+    pub b2_stride: u32,
+    pub image_null: [u8; 16],
 }
 
 impl XlatGpu {
@@ -1063,6 +1243,11 @@ impl XlatGpu {
             let params = take(host_buf(dev, PARAMS_BYTES as u64, ssbo))?;
             let shapes = take(host_buf(dev, (SHAPE_CAP * 16) as u64, ssbo))?;
             let dict = take(host_buf(dev, (DICT_CAP * 2 * DICT_ENTRY) as u64, ssbo))?;
+            let img = take(dev_buf(
+                dev,
+                (DICT_CAP * IMG_ENTRY) as u64,
+                ssbo | vk::BufferUsageFlags::TRANSFER_DST,
+            ))?;
             let gstate = take(dev_buf(
                 dev,
                 u64::from(s.slots.max(1)) * 16,
@@ -1092,14 +1277,16 @@ impl XlatGpu {
                     ssbo | vk::BufferUsageFlags::TRANSFER_DST,
                 ))?);
             }
-            Ok((stage, params, shapes, dict, gstate, stats, stats_rb, ah, ad))
+            Ok((
+                stage, params, shapes, dict, img, gstate, stats, stats_rb, ah, ad,
+            ))
         })();
         let free_all = |made: &[Buf]| {
             for b in made {
                 dev.free(b);
             }
         };
-        let (stage, params, shapes, dict, gstate, stats, stats_rb, ah, ad) = match res {
+        let (stage, params, shapes, dict, img, gstate, stats, stats_rb, ah, ad) = match res {
             Ok(v) => v,
             Err(e) => {
                 free_all(&made);
@@ -1144,6 +1331,18 @@ impl XlatGpu {
         let b1 = if b1_stride != 0 { s.b1 } else { 0 };
         p[120..128].copy_from_slice(&b1.to_le_bytes());
         p[128..144].copy_from_slice(&s.texel_null);
+        // V4: binding 2, its stride, the image null, the image table.
+        let b2_stride = if s.b2 != 0 && s.b2_stride % 4 == 0 && s.b2_stride <= 16 && img_requested()
+        {
+            s.b2_stride
+        } else {
+            0
+        };
+        let b2 = if b2_stride != 0 { s.b2 } else { 0 };
+        p[144..152].copy_from_slice(&b2.to_le_bytes());
+        p[152..156].copy_from_slice(&b2_stride.to_le_bytes());
+        p[160..176].copy_from_slice(&s.image_null);
+        p[176..184].copy_from_slice(&img.address.to_le_bytes());
         // SAFETY: mapped, `PARAMS_BYTES` bytes.
         unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), params.mapped, PARAMS_BYTES) };
         // The program.
@@ -1234,6 +1433,13 @@ impl XlatGpu {
             heap_buffer: s.heap_buffer,
             b1_offset: s.b1_offset,
             b1_stride,
+            img,
+            b2_offset: s.b2_offset,
+            b2_stride,
+            image_null: s.image_null,
+            // None until the owner says (no slot may hold a card image
+            // outside it).
+            sweep_range: AtomicU64::new(0),
             cbv_vec4: s.cbv_vec4,
             last_stats: Mutex::new([0; STATS_WORDS]),
             zeroed: std::sync::atomic::AtomicBool::new(false),
@@ -1413,6 +1619,33 @@ impl XlatGpu {
         self.cbv_vec4
     }
 
+    /// V4: whether the program writes binding 2 (the heap has an image
+    /// array of a stride it handles, and `VICTORY_VK_GPU_DESC_XLAT_IMG` is
+    /// on): texture views of the dictionary may go to the card.
+    pub fn has_img(&self) -> bool {
+        self.b2_stride != 0
+    }
+
+    /// V4: binding 2's stride (0: none).
+    pub fn b2_stride(&self) -> u32 {
+        self.b2_stride
+    }
+
+    /// V4: the sweep covers slots `[lo, hi)` (the only ones that may hold
+    /// a card image).
+    pub fn set_sweep_range(&self, lo: u32, hi: u32) {
+        self.sweep_range.store(
+            u64::from(lo) << 32 | u64::from(hi.max(lo)),
+            Ordering::Release,
+        );
+    }
+
+    /// V4: the slots the sweep covers.
+    pub fn sweep_range(&self) -> (u32, u32) {
+        let v = self.sweep_range.load(Ordering::Acquire);
+        ((v >> 32) as u32, v as u32)
+    }
+
     /// The card's statistics since the last call (wrapping differences of
     /// the last copy the card made).
     pub fn take_stats(&self) -> [u64; STATS_WORDS] {
@@ -1451,6 +1684,7 @@ impl XlatGpu {
         ops: usize,
         st_overflow: &[(u32, u32, u64)],
         tx_overflow: &[(u32, [u32; 4])],
+        img: &XImg,
     ) {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -1471,12 +1705,77 @@ impl XlatGpu {
             unsafe {
                 d.cmd_fill_buffer(cb, self.gstate.buffer, 0, vk::WHOLE_SIZE, 0);
                 d.cmd_fill_buffer(cb, self.stats.buffer, 0, vk::WHOLE_SIZE, 0);
+                // V4: every image table entry dead (version 0).
+                d.cmd_fill_buffer(cb, self.img.buffer, 0, vk::WHOLE_SIZE, 0);
             }
             barrier(
                 (S::ALL_TRANSFER, A::TRANSFER_WRITE),
                 (
                     S::COMPUTE_SHADER | S::ALL_TRANSFER,
-                    A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::TRANSFER_READ,
+                    // V4: TRANSFER_WRITE too (the image table's and gstate's
+                    // updates below write what the fills wrote).
+                    A::SHADER_STORAGE_READ
+                        | A::SHADER_STORAGE_WRITE
+                        | A::TRANSFER_READ
+                        | A::TRANSFER_WRITE,
+                ),
+            );
+        }
+        // V4: the image table's changes and the slot drops, in queue order
+        // before the translate reads them (and after every earlier batch).
+        let mut img_writes = 0usize;
+        for op in &img.ops {
+            match *op {
+                ImgOp::Set {
+                    i,
+                    ver,
+                    live,
+                    bytes,
+                } if (i as usize) < DICT_CAP => {
+                    let e = ImgOp::entry_bytes(ver, live, &bytes);
+                    // SAFETY: the table has TRANSFER_DST; 32 bytes at a
+                    // 32-aligned offset inside it; outside a render pass.
+                    unsafe {
+                        d.cmd_update_buffer(cb, self.img.buffer, i as u64 * IMG_ENTRY as u64, &e)
+                    };
+                    img_writes += 1;
+                }
+                ImgOp::Drop { slot } if (slot as u64) * 16 < self.gstate.size => {
+                    // SAFETY: gstate has TRANSFER_DST; 16 bytes, 16-aligned.
+                    unsafe {
+                        d.cmd_update_buffer(
+                            cb,
+                            self.gstate.buffer,
+                            u64::from(slot) * 16,
+                            &[0u8; 16],
+                        )
+                    };
+                    // Binding 2 back to the image null: what the CPU's image
+                    // shadow held when it handed the slot over (a slot holds
+                    // no image then), so the shadow is right again from here.
+                    if self.b2_stride != 0 {
+                        // SAFETY: the heap has TRANSFER_DST; `b2_stride` bytes
+                        // (a multiple of 4) at a 4-aligned offset in binding 2.
+                        unsafe {
+                            d.cmd_update_buffer(
+                                cb,
+                                self.heap_buffer,
+                                self.b2_offset + u64::from(slot) * u64::from(self.b2_stride),
+                                &self.image_null[..self.b2_stride as usize],
+                            )
+                        };
+                    }
+                    img_writes += 1;
+                }
+                _ => {}
+            }
+        }
+        if img_writes > 0 {
+            barrier(
+                (S::ALL_TRANSFER, A::TRANSFER_WRITE),
+                (
+                    S::COMPUTE_SHADER,
+                    A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
                 ),
             );
         }
@@ -1522,7 +1821,8 @@ impl XlatGpu {
                 d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes)
             };
         };
-        if runs.count > 0 || ops > 0 {
+        let sweep = img.sweep && self.b2_stride != 0;
+        if runs.count > 0 || ops > 0 || sweep {
             // SAFETY: recording outside a render pass; the pipeline is ours.
             unsafe { d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline) };
         }
@@ -1552,11 +1852,33 @@ impl XlatGpu {
             // SAFETY: as above.
             unsafe { d.cmd_dispatch(cb, (ops as u32).div_ceil(128), 1, 1) };
         }
-        if !st_overflow.is_empty() || (!tx_overflow.is_empty() && self.b1_stride != 0) {
+        let im_overflow = !img.overflow.is_empty() && self.b2_stride != 0;
+        if !st_overflow.is_empty()
+            || (!tx_overflow.is_empty() && self.b1_stride != 0)
+            || im_overflow
+        {
             barrier(
                 (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE),
                 (S::ALL_TRANSFER, A::TRANSFER_WRITE),
             );
+        }
+        if im_overflow {
+            for &(slot, w) in &img.overflow {
+                let mut b = [0u8; 16];
+                for (k, x) in w.iter().enumerate() {
+                    b[k * 4..k * 4 + 4].copy_from_slice(&x.to_le_bytes());
+                }
+                // SAFETY: the heap has TRANSFER_DST; `b2_stride` bytes (a
+                // multiple of 4) at a 4-aligned offset inside binding 2.
+                unsafe {
+                    d.cmd_update_buffer(
+                        cb,
+                        self.heap_buffer,
+                        self.b2_offset + u64::from(slot) * u64::from(self.b2_stride),
+                        &b[..self.b2_stride as usize],
+                    )
+                };
+            }
         }
         if self.b1_stride != 0 {
             for &(slot, w) in tx_overflow {
@@ -1598,7 +1920,36 @@ impl XlatGpu {
                 }
             }
         }
-        if runs.count > 0 || ops > 0 {
+        if sweep {
+            // V4: after the translate, the ops and their overflow (a slot the
+            // CPU took back was dropped before the translate).
+            barrier(
+                (
+                    S::COMPUTE_SHADER | S::ALL_TRANSFER,
+                    A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE,
+                ),
+                (
+                    S::COMPUTE_SHADER,
+                    A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
+                ),
+            );
+            let (lo, hi) = self.sweep_range();
+            let n = hi.saturating_sub(lo);
+            if n > 0 {
+                push(Push {
+                    params: self.params.address,
+                    work: u64::from(lo),
+                    arenas,
+                    n_arenas,
+                    n,
+                    mode: 2,
+                    pad: 0,
+                });
+                // SAFETY: as above.
+                unsafe { d.cmd_dispatch(cb, n.div_ceil(128), 1, 1) };
+            }
+        }
+        if runs.count > 0 || ops > 0 || sweep {
             barrier(
                 (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE),
                 (S::ALL_TRANSFER, A::TRANSFER_READ),
@@ -1621,6 +1972,7 @@ impl XlatGpu {
             &self.params,
             &self.shapes,
             &self.dict,
+            &self.img,
             &self.gstate,
             &self.stats,
             &self.stats_rb,
@@ -1661,11 +2013,13 @@ mod tests {
         assert!(spv::GLSL.contains("const uint OP_STRIDE = 8u;"));
         assert_eq!(std::mem::size_of::<Push>(), 40);
         assert_eq!(std::mem::size_of::<ArenaEntry>(), 32);
-        assert_eq!(STAT_NAMES.len(), 20);
+        assert_eq!(STAT_NAMES.len(), 26);
         assert!(STAT_NAMES.len() <= STATS_WORDS);
         assert!(spv::GLSL.contains("const uint S_LANE = 14u;"));
         assert!(spv::GLSL.contains("const uint S_MOVED = 19u;"));
-        assert!(spv::GLSL.contains("const uint S_COUNT = 20u;"));
+        assert!(spv::GLSL.contains("const uint S_IMG = 20u;"));
+        assert!(spv::GLSL.contains("const uint S_SWEEP_NULL = 25u;"));
+        assert!(spv::GLSL.contains("const uint S_COUNT = 26u;"));
         assert!(spv::GLSL.contains("h.v[20u + word]") && spv::GLSL.contains("h.v[24u + word]"));
         assert!(spv::GLSL.contains("h.v[28u + word]"));
         assert_eq!((hdr::LIT_B0, hdr::LIT_ST, hdr::SEED_TEXEL), (20, 24, 28));
@@ -1680,6 +2034,11 @@ mod tests {
             ("DF_STRIDES", DF_STRIDES),
             ("ST_TEXEL", ST_TEXEL),
             ("OP_TEXEL", OP_TEXEL),
+            ("DF_IMG", DF_IMG),
+            ("ST_IMG", ST_IMG),
+            ("OP_IMG", OP_IMG),
+            ("IMG_LIVE", IMG_LIVE),
+            ("IMG_ENTRY", IMG_ENTRY as u32),
         ] {
             assert!(
                 spv::GLSL.contains(&format!("const uint {name} = {v}u;")),
@@ -1689,7 +2048,52 @@ mod tests {
         // The parameters: `cbv_vec4`, binding 1's stride and address, the
         // texel null, after the first 112 bytes.
         assert!(spv::GLSL.contains("uint cbv_vec4;\n    uint b1_stride;\n    uint64_t b1;"));
-        assert!(PARAMS_BYTES >= 144);
+        // V4: binding 2, its stride, the image null and the image table at
+        // 144..184 (`XlatGpu::new`'s bytes).
+        assert!(spv::GLSL.contains(
+            "uvec4 texel_null;\n    uint64_t b2;\n    uint b2_stride;\n    uint img_pad;\n    uvec4 image_null;\n    uint64_t img;\n};"
+        ));
+        assert!(PARAMS_BYTES >= 184);
+        // The image table's entry: the version (16 bits), the flags, the
+        // descriptor at 16.
+        let e = ImgOp::entry_bytes(0x1_0005, true, &[7; 16]);
+        assert_eq!(&e[0..4], &5u32.to_le_bytes());
+        assert_eq!(&e[4..8], &IMG_LIVE.to_le_bytes());
+        assert_eq!(&e[16..32], &[7u8; 16]);
+        assert_eq!(&ImgOp::entry_bytes(3, false, &[1; 16])[4..8], &[0; 4]);
+    }
+
+    #[test]
+    fn vk_cpu_xlat_image_ops_go_to_the_next_sealed_batch_and_busy_slots_wait() {
+        let (_m, x) = core(1024);
+        assert!(!x.img_pending());
+        let set = ImgOp::Set {
+            i: 3,
+            ver: 1,
+            live: true,
+            bytes: [5; 16],
+        };
+        assert_eq!(x.push_img(set, false), 0);
+        assert_eq!(x.push_img(ImgOp::Drop { slot: 9 }, true), 1);
+        assert!(x.img_pending());
+        let (ops, sweep) = x.take_img();
+        assert_eq!(ops, vec![set, ImgOp::Drop { slot: 9 }]);
+        assert!(sweep);
+        assert!(!x.img_pending());
+        assert_eq!(x.take_img(), (Vec::new(), false));
+        // A drop pending in batch 4 (`serial << 32`), an IMG op in batch 6.
+        x.img_at[9].store(4 << 32, Ordering::Release);
+        x.i2_at[10].store(6 << 32 | 1 << 30 | 12, Ordering::Release);
+        assert!(x.img_busy(9, |s| s < 4));
+        assert!(!x.img_busy(9, |s| s <= 4));
+        assert!(x.img_busy(10, |s| s <= 5));
+        assert!(!x.img_busy(10, |s| s <= 6));
+        assert!(!x.img_busy(11, |_| false), "nothing pending");
+        // The image bit counts as the card's for copies.
+        assert!(!x.owned(12));
+        x.img.set(12);
+        assert!(x.owned(12));
+        assert!(XImg::default().is_empty());
     }
 
     #[test]

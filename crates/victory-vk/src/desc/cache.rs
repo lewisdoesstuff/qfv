@@ -1259,6 +1259,12 @@ impl ViewCache {
         images: &[(vk::Image, victory_mem::GpuEpoch)],
         retire: &crate::submit::Retire,
     ) -> (Vec<(u32, NullKind)>, Vec<Tombstone>) {
+        // V4 (true Architecture A): the card's image table entries of these
+        // images die first (no lock of ours held: the hook's lock is taken
+        // before ours elsewhere).
+        if let Some(dead) = super::xlat::IMG_DEAD.get() {
+            dead(images);
+        }
         // vk-w23a: the images are dying before their views are taken, so a
         // view made of one after the take is refused ([`Self::get_born`]),
         // never cached where no retire takes it again.

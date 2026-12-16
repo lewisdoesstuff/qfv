@@ -202,7 +202,7 @@ pub fn model_op(
 // ---- telemetry -----------------------------------------------------------
 
 /// Counters since the last [`take_counts`]: see [`COUNT_NAMES`].
-pub static COUNTS: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
+pub static COUNTS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 pub const C_TRANSLATE: usize = 0;
 pub const C_NULL: usize = 1;
 pub const C_LITERAL: usize = 2;
@@ -236,7 +236,14 @@ pub const C_X_LANE_ST: usize = 24;
 pub const C_X_TEXEL_OP: usize = 25;
 pub const C_X_TEXEL_FORCE: usize = 26;
 pub const C_X_TEXEL_OVERFLOW: usize = 27;
-pub const COUNT_NAMES: [&str; 28] = [
+/// V4: CPU writes of binding 2 of a slot the card may have written (IMG
+/// ops of the open batch, in place, without room), and slots taken back
+/// from an image (their card state dropped in queue order).
+pub const C_X_IMG_OP: usize = 28;
+pub const C_X_IMG_FORCE: usize = 29;
+pub const C_X_IMG_OVERFLOW: usize = 30;
+pub const C_X_IMG_DROPS: usize = 31;
+pub const COUNT_NAMES: [&str; 32] = [
     "translate",
     "null",
     "literal",
@@ -265,6 +272,10 @@ pub const COUNT_NAMES: [&str; 28] = [
     "x_texel_op",
     "x_texel_force",
     "x_texel_overflow",
+    "x_img_op",
+    "x_img_force",
+    "x_img_overflow",
+    "x_img_drops",
 ];
 
 fn bump(i: usize, n: u64) {
@@ -272,7 +283,7 @@ fn bump(i: usize, n: u64) {
 }
 
 /// Takes the counters (zeroing them).
-pub fn take_counts() -> [u64; 28] {
+pub fn take_counts() -> [u64; 32] {
     std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed))
 }
 
@@ -667,6 +678,8 @@ struct Open {
     /// V3: TEXEL ops (binding 1) that found no room: `(slot, words)`
     /// (`u32::MAX` slot: cancelled).
     tx_overflow: Mutex<Vec<(u32, [u32; 4])>>,
+    /// V4: IMG ops (binding 2) that found no room, likewise.
+    im_overflow: Mutex<Vec<(u32, [u32; 4])>>,
 }
 
 struct BatchSlot {
@@ -694,6 +707,9 @@ pub struct Sealed {
     pub st_overflow: Vec<(u32, u32, u64)>,
     /// V3: its TEXEL ops that found no room (binding 1's words).
     pub tx_overflow: Vec<(u32, [u32; 4])>,
+    /// V4: its image table changes, slot drops, sweep and IMG ops that
+    /// found no room.
+    pub img: crate::desc::xlat::XImg,
 }
 
 /// Check samples: (op, slot, expected bytes).
@@ -780,6 +796,7 @@ impl Core {
                 x: Default::default(),
                 st_overflow: Mutex::new(Vec::new()),
                 tx_overflow: Mutex::new(Vec::new()),
+                im_overflow: Mutex::new(Vec::new()),
             }),
             open_serial: AtomicU64::new(1),
             ring: Mutex::new(Ring {
@@ -934,6 +951,10 @@ impl Core {
             if x.gpu.clear(slot) {
                 x.stale_st.set(slot);
             }
+            // V4: an image the card may hold here is dropped in queue order;
+            // a sweep before the drop may still write binding 0, so the
+            // write goes behind it (as an op) unless it rides the open run.
+            let img_pending = self.img_take(&w, x, slot);
             bump(C_X_TAKEN, 1);
             let lit = Lit::B0([lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]);
             match x.take_slot_lit(slot, w.open.serial, |s| self.done(s), lit) {
@@ -954,6 +975,7 @@ impl Core {
                 }
                 Taken::Free => {
                     x.stale_b0.clear(slot);
+                    x_pending = img_pending;
                 }
             }
         }
@@ -1029,6 +1051,9 @@ impl Core {
             if x.gpu.clear(slot) {
                 x.stale_b0.set(slot);
             }
+            // V4: the slot's image (if any) dropped (the sweep writes no
+            // strides entry: nothing to wait for here).
+            let _ = self.img_take(&w, x, slot);
             bump(C_X_TAKEN, 1);
             match x.take_slot_lit(slot, w.open.serial, |s| self.done(s), Lit::St(stride, addr)) {
                 Taken::Lane => {
@@ -1125,6 +1150,9 @@ impl Core {
                 x.stale_st.set(slot);
             }
             x.tx.clear(slot);
+            // V4: the slot's image (if any) dropped (no sweep writes binding
+            // 1: nothing to wait for here).
+            let _ = self.img_take(&w, x, slot);
             bump(C_X_TAKEN, 1);
             pending = x.take_slot(slot, w.open.serial, |s| self.done(s));
         }
@@ -1181,6 +1209,117 @@ impl Core {
         }
     }
 
+    /// V4: `slot` goes back to the CPU: an image the card may hold there is
+    /// dropped in the prelude of the open batch (its state cleared, binding 2
+    /// back to the image null: the CPU's image shadow). True while a batch
+    /// the card has not finished may still write the slot outside its
+    /// group's runs (a sweep before the drop): a CPU write of binding 0 or
+    /// binding 2 then goes behind it, as an op.
+    fn img_take(&self, w: &Writer<'_>, x: &crate::desc::xlat::XCore, slot: u32) -> bool {
+        let Some(cell) = x.img_at.get(slot as usize) else {
+            return false;
+        };
+        if x.img.clear(slot) {
+            x.push_img(crate::desc::xlat::ImgOp::Drop { slot }, false);
+            cell.store(w.open.serial << 32, Ordering::Release);
+            bump(C_X_IMG_DROPS, 1);
+            return true;
+        }
+        let v = cell.load(Ordering::Acquire);
+        if v == 0 {
+            return false;
+        }
+        if self.done(v >> 32) {
+            let _ = cell.compare_exchange(v, 0, Ordering::AcqRel, Ordering::Acquire);
+            return false;
+        }
+        true
+    }
+
+    /// V4 (true Architecture A): a CPU write of `slot`'s binding 2 (the image
+    /// array; `lo`, `hi` its 16 bytes), as [`Core::cpu_write_texel`] for
+    /// binding 1: `Plain` (the card never wrote it: the image shadow holds),
+    /// `Force` (the card's writes passed: in place) or `Routed` (an IMG op of
+    /// the open batch, behind the card's pending writes and the slot's drop).
+    /// Always `Plain` without true Architecture A.
+    pub fn cpu_write_image(&self, slot: u32, lo: u64, hi: u64) -> CpuWrite {
+        let Some(x) = &self.x else {
+            return CpuWrite::Plain;
+        };
+        let Some(cell) = x.i2_at.get(slot as usize) else {
+            return CpuWrite::Plain;
+        };
+        let pend_at = x
+            .img_at
+            .get(slot as usize)
+            .is_some_and(|c| c.load(Ordering::Acquire) != 0);
+        let stale = x.img.get(slot) || x.gpu.get(slot);
+        if !stale && !pend_at && cell.load(Ordering::Acquire) == 0 {
+            return CpuWrite::Plain;
+        }
+        let w = self.writer();
+        let mut pending = self.img_take(&w, x, slot);
+        if x.gpu.clear(slot) {
+            x.stale_b0.set(slot);
+            x.stale_st.set(slot);
+            bump(C_X_TAKEN, 1);
+            // The group's open run leaves the slot alone from here; one of
+            // an earlier batch may still write binding 2 (an image null).
+            pending |= x.take_slot(slot, w.open.serial, |s| self.done(s));
+        }
+        loop {
+            let prev = cell.load(Ordering::Acquire);
+            let ser = ref_serial(prev);
+            if !pending && (prev == 0 || (ser != w.open.serial && self.done(ser))) {
+                if prev != 0
+                    && cell
+                        .compare_exchange(prev, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                {
+                    continue;
+                }
+                if !stale && prev == 0 {
+                    return CpuWrite::Plain;
+                }
+                bump(C_X_IMG_FORCE, 1);
+                return CpuWrite::Force;
+            }
+            let words = [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32];
+            let new = match w.reserve(2) {
+                Some(idx) => {
+                    self.put(
+                        idx,
+                        [
+                            (slot & SLOT_MASK) | crate::desc::xlat::OP_IMG << TYPE_SHIFT,
+                            words[0],
+                            words[1],
+                            words[2],
+                        ],
+                    );
+                    self.put(idx + 1, [OP_PAYLOAD << TYPE_SHIFT, words[3], 0, 0]);
+                    opref(w.open.serial, REF_LITERAL, idx)
+                }
+                None => {
+                    let mut ov = w.open.im_overflow.lock().unwrap_or_else(|e| e.into_inner());
+                    ov.push((slot, words));
+                    bump(C_X_IMG_OVERFLOW, 1);
+                    opref(w.open.serial, REF_OVERFLOW, ov.len() - 1)
+                }
+            };
+            if cell
+                .compare_exchange(prev, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if ser == w.open.serial {
+                    w.cancel_img(prev);
+                }
+                bump(C_X_IMG_OP, 1);
+                return CpuWrite::Routed;
+            }
+            w.cancel_img(new);
+        }
+    }
+
     /// Seals the open batch for a release on queue `qi` whose first item
     /// signals `value`; `None` when it holds nothing. The next batch opens.
     pub fn seal(&self, qi: u32, value: u64) -> Option<Sealed> {
@@ -1197,15 +1336,32 @@ impl Core {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len();
+        let im_overflow_n = o
+            .im_overflow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let img_pending = self.x.as_ref().is_some_and(|x| x.img_pending());
         let overflow = std::mem::take(&mut *o.overflow.lock().unwrap_or_else(|e| e.into_inner()));
         if reserved == 0
             && overflow.is_empty()
             && x_reserved == 0
             && st_overflow_n == 0
             && tx_overflow_n == 0
+            && im_overflow_n == 0
+            && !img_pending
         {
             return None;
         }
+        let mut img = crate::desc::xlat::XImg::default();
+        if let Some(x) = &self.x {
+            (img.ops, img.sweep) = x.take_img();
+        }
+        img.overflow =
+            std::mem::take(&mut *o.im_overflow.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_iter()
+                .filter(|e| e.0 != u32::MAX)
+                .collect();
         let st_overflow =
             std::mem::take(&mut *o.st_overflow.lock().unwrap_or_else(|e| e.into_inner()));
         let tx_overflow =
@@ -1257,6 +1413,7 @@ impl Core {
                 .into_iter()
                 .filter(|e| e.0 != u32::MAX)
                 .collect(),
+            img,
         })
     }
 
@@ -1420,6 +1577,30 @@ impl Writer<'_> {
         }
     }
 
+    /// V4: cancels IMG op `r` if it is one of the open batch.
+    fn cancel_img(&self, r: OpRef) {
+        if r == 0 || ref_serial(r) != self.open.serial {
+            return;
+        }
+        let idx = ref_idx(r);
+        match ref_kind(r) {
+            REF_LITERAL => {
+                self.core.put(idx, [0; 4]);
+                self.core.put(idx + 1, [0; 4]);
+            }
+            _ => {
+                let mut ov = self
+                    .open
+                    .im_overflow
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = ov.get_mut(idx) {
+                    e.0 = u32::MAX;
+                }
+            }
+        }
+    }
+
     /// The open batch's serial.
     pub fn serial(&self) -> u64 {
         self.open.serial
@@ -1466,20 +1647,34 @@ impl Writer<'_> {
             texel = prev != 0 && ref_serial(prev) == self.open.serial;
             self.cancel_texel(prev);
         }
+        // V4: an IMG op of the slot is not cancelled: the caller hands over
+        // no slot whose IMG op or drop the card has not finished
+        // (`XCore::img_busy`; the ops run after the translate).
         bump(C_X_CLAIMS, 1);
         texel
     }
 
     /// True Architecture A: card slot `slot` goes back to the CPU (its record
-    /// needs the CPU path); the caller masks it in its run.
+    /// needs the CPU path); the caller masks it in its run. V4: an image the
+    /// card may hold there is dropped in this batch's prelude.
     pub fn release(&self, slot: u32) -> bool {
         let Some(x) = &self.core.x else { return false };
+        let _ = self.core.img_take(self, x, slot);
         if x.gpu.clear(slot) {
             x.stale_b0.set(slot);
             x.stale_st.set(slot);
             true
         } else {
             false
+        }
+    }
+
+    /// V4: the slot's image goes to the card in this batch (a DF_IMG record
+    /// in its group's run): a later CPU write of binding 0 or binding 2 goes
+    /// behind the card's, and taking it back drops it in queue order.
+    pub fn give_img(&self, slot: u32) {
+        if let Some(x) = &self.core.x {
+            x.img.set(slot);
         }
     }
 
@@ -1810,6 +2005,7 @@ impl GpuDesc {
                 s.count,
                 &s.st_overflow,
                 &s.tx_overflow,
+                &s.img,
             );
         } else if s.count > 0 {
             let p = Push {
@@ -2212,6 +2408,104 @@ mod tests {
             CpuWrite::Plain,
             "the shadow holds"
         );
+    }
+
+    #[test]
+    fn vk_cpu_xlat_binding_2_writes_go_behind_the_cards_image_and_its_drop() {
+        use crate::desc::xlat::{self as xl, GROUP_SLOTS, ImgOp, OP_IMG};
+        // V4: a slot the card may hold an image in (`img`): taking it back
+        // (a CPU write of binding 0) drops the card's state in the open
+        // batch's prelude, and a CPU write of binding 2 goes behind the drop
+        // as an IMG op until that batch is done; then in place, then plain.
+        let mut ring = Mem::new(MIN_REGION * 4);
+        let n = ring.mem.len() / 4;
+        let mut stage = vec![0u128; xl::STAGE_RUNS * xl::RUN_BYTES / 16];
+        // SAFETY: both outlive the core (declared first).
+        let c = unsafe {
+            Core::with_xlat(
+                ring.mem.as_mut_ptr(),
+                n,
+                1024,
+                Some(stage.as_mut_ptr().cast::<u8>()),
+            )
+        };
+        let x = c.x.as_ref().unwrap();
+        let slot = 2 * GROUP_SLOTS + 5;
+        // Never the card's: the usual write.
+        assert_eq!(c.cpu_write_image(7, 1, 2), CpuWrite::Plain);
+        // The card's, with a texture view (binding 2 its).
+        {
+            let w = c.writer();
+            let run = w.stage(2, 0, 8).unwrap();
+            assert!(!w.claim(slot));
+            run.seed(5, false, false);
+            w.give_img(slot);
+        }
+        assert!(x.img.get(slot) && x.owned(slot) && x.b0_stale(slot));
+        // Sealed and in flight: its sweep may still write the slot.
+        let s0 = c.seal(0, 10).unwrap();
+        assert!(s0.img.ops.is_empty());
+        // Taken back by a binding 0 write: dropped in the next prelude; the
+        // write goes behind the card's (a run of its group is in flight).
+        assert_eq!(c.cpu_write(slot, 0xaa, 0xbb), CpuWrite::Routed);
+        assert!(!x.img.get(slot) && !x.gpu.get(slot), "the CPU's now");
+        let open = c.open_serial();
+        assert_eq!(x.img_at[slot as usize].load(Ordering::Acquire), open << 32);
+        assert!(x.img_busy(slot, |s| c.done(s)), "not handed over again yet");
+        // Binding 2: an IMG op behind the drop.
+        assert_eq!(c.cpu_write_image(slot, 0x11, 0x22), CpuWrite::Routed);
+        let op_ref = x.i2_at[slot as usize].load(Ordering::Acquire);
+        let idx = ref_idx(op_ref);
+        assert_eq!(c.entry(idx), [slot | OP_IMG << TYPE_SHIFT, 0x11, 0, 0x22]);
+        assert_eq!(c.entry(idx + 1), [OP_PAYLOAD << TYPE_SHIFT, 0, 0, 0]);
+        // A second write in the batch replaces the first.
+        assert_eq!(c.cpu_write_image(slot, 0x33, 0x44), CpuWrite::Routed);
+        assert_eq!(c.entry(idx), [0; 4], "the first op cancelled");
+        let s1 = c.seal(0, 11).unwrap();
+        assert_eq!(s1.img.ops, vec![ImgOp::Drop { slot }]);
+        assert!(!s1.img.sweep);
+        // Sealed, not passed: still behind it (an op of the next batch).
+        assert_eq!(c.cpu_write_image(slot, 0x55, 0x66), CpuWrite::Routed);
+        let s2 = c.seal(0, 12).unwrap();
+        assert!(s2.img.ops.is_empty());
+        // Passed: in place once, then the shadow holds.
+        c.set_done([12, 0, 0]);
+        assert!(!x.img_busy(slot, |s| c.done(s)));
+        assert_eq!(c.cpu_write_image(slot, 0x77, 0x88), CpuWrite::Force);
+        assert_eq!(c.cpu_write_image(slot, 0x77, 0x88), CpuWrite::Plain);
+        assert_eq!(x.img_at[slot as usize].load(Ordering::Acquire), 0);
+        // A card slot released by a staging (its record the CPU's): dropped
+        // in that batch too.
+        {
+            let w = c.writer();
+            let run = w.stage(2, 0, 8).unwrap();
+            assert!(!w.claim(slot));
+            run.seed(5, false, false);
+            w.give_img(slot);
+        }
+        {
+            let w = c.writer();
+            assert!(w.release(slot));
+        }
+        assert!(!x.img.get(slot));
+        let s3 = c.seal(0, 13).unwrap();
+        assert_eq!(s3.img.ops, vec![ImgOp::Drop { slot }]);
+        // Binding 1 and the strides entry take the slot back too (no wait:
+        // no sweep writes them), the image dropped all the same.
+        c.set_done([13, 0, 0]);
+        {
+            let w = c.writer();
+            let run = w.stage(2, 0, 8).unwrap();
+            assert!(!w.claim(slot + 1));
+            run.seed(6, false, false);
+            w.give_img(slot + 1);
+        }
+        let _ = c.seal(0, 14).unwrap();
+        c.set_done([14, 0, 0]);
+        assert_eq!(c.cpu_write_stride(slot + 1, 4, 0x1000), CpuWrite::Force);
+        assert!(!x.img.get(slot + 1));
+        let s5 = c.seal(0, 15).unwrap();
+        assert_eq!(s5.img.ops, vec![ImgOp::Drop { slot: slot + 1 }]);
     }
 
     #[test]

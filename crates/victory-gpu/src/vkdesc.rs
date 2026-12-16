@@ -7355,6 +7355,8 @@ enum Young {
 /// alive; it takes no lock but the reverse map's.
 pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
     let Some(b) = active() else { return };
+    // V4: the card's image entries of the key, before the reverse map.
+    arch_a::img::repoint(key, t);
     // T3.1: the view table's entries of the key go to their other bank
     // (none of them is in the reverse map), before the caller retires the
     // old image.
@@ -7460,6 +7462,8 @@ pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
     if bindless::on() {
         bindless::naming(keys, &mut totals);
     }
+    // V4: the card's image entries name textures too.
+    arch_a::img::naming(keys, &mut totals);
     // A key in no bucket of `KEY_REFS` is in no shard: 0 without a lookup.
     let asked: Vec<usize> = (0..keys.len())
         .filter(|&i| {
@@ -7527,6 +7531,8 @@ const SLOTS_NAMING_SNAPSHOT_MIN: usize = 2048;
 /// `copy_views` cannot copy a dying image's descriptor into another slot
 /// between `forget_key` and `tex::retire` (runs 1463-1465 `DEVICE_LOST`).
 pub(crate) fn forget_key(key: TexKey) {
+    // V4: the card's image entries of the key die first.
+    arch_a::img::forget_key(key);
     // vk-repoint-res-cut: the shards of the key's bucket ([`KEY_SHARDS`]),
     // all held at once as before (was all 64).
     let Some(mut all_shards) = lock_key_shards(key_ref_bucket(&key)) else {
@@ -7569,6 +7575,8 @@ pub(crate) fn forget_key(key: TexKey) {
 /// `forget_key` may have run), the slots are nulled as `forget_key` does.
 /// Returns the slots handed on and the slots nulled.
 pub(crate) fn forget_key_to(old: TexKey, new: TexKey, t: &std::sync::Arc<VkTexture>) -> (u64, u64) {
+    // V4: the card's image entries of `old` first.
+    arch_a::img::forget_key_to(old, new, t);
     let Some(mut all_shards) = lock_key_shards(key_ref_bucket(&old)) else {
         return (0, 0);
     };

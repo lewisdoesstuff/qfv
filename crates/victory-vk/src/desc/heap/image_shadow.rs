@@ -110,7 +110,6 @@ impl ImageShadow {
     }
 
     /// Slots held.
-    #[cfg(test)]
     pub(super) fn slots(&self) -> usize {
         match &self.words {
             Words::Narrow(w) => w.len(),
@@ -236,6 +235,48 @@ impl ImageShadow {
                 w[i].store(lo, Ordering::Release);
                 w[i + 1].store(hi, Ordering::Release);
                 true
+            }
+        }
+    }
+
+    /// V4: `heap(lo, hi)` and the shadow, under the slot's shard lock,
+    /// whatever the shadow held (a slot whose binding 2 the card wrote: the
+    /// shadow says nothing of the heap).
+    pub(super) fn force(&self, slot: u32, lo: u64, hi: u64, heap: impl FnOnce(u64, u64)) {
+        if (slot as usize) >= self.slots() {
+            return;
+        }
+        let (lo, hi) = self.canon(lo, hi);
+        let _g = self.locks[lock_shard(slot)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        heap(lo, hi);
+        self.put(slot, lo, hi);
+    }
+
+    /// V4: the shadow alone (an IMG op of the card's batch writes the heap),
+    /// under the slot's shard lock.
+    pub(super) fn set_shadow(&self, slot: u32, lo: u64, hi: u64) {
+        if (slot as usize) >= self.slots() {
+            return;
+        }
+        let (lo, hi) = self.canon(lo, hi);
+        let _g = self.locks[lock_shard(slot)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.put(slot, lo, hi);
+    }
+
+    #[inline]
+    fn put(&self, slot: u32, lo: u64, hi: u64) {
+        let s = slot as usize;
+        match &self.words {
+            Words::Narrow(w) => w[s].store(lo as u32, Ordering::Release),
+            Words::Wide(w) => {
+                w[s * 2].store(lo, Ordering::Release);
+                w[s * 2 + 1].store(hi, Ordering::Release);
             }
         }
     }

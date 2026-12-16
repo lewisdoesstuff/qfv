@@ -2345,6 +2345,26 @@ impl Heap {
         let Some((base, stride)) = self.image else {
             return;
         };
+        // V4 (true Architecture A): a slot whose binding 2 the card may write
+        // (an image it holds, a drop or an IMG op pending) is written behind
+        // the card's writes, whatever the shadow says.
+        if let Some(g) = self.gpu.as_deref() {
+            use crate::desc::gpu::CpuWrite;
+            match g.core.cpu_write_image(slot, lo, hi) {
+                CpuWrite::Plain => {}
+                CpuWrite::Force => {
+                    self.image_shadow.force(slot, lo, hi, |lo, hi| {
+                        self.store_texel_heap(base, stride, slot, lo, hi)
+                    });
+                    return;
+                }
+                CpuWrite::Routed => {
+                    // What the slot will hold once the batch lands.
+                    self.image_shadow.set_shadow(slot, lo, hi);
+                    return;
+                }
+            }
+        }
         // vk-xlat2-1200cyc / Wave H8d: under an `image_defer` guard, inside this
         // heap's batch: single TLS lookup for both `images` and `heap`.
         let me = self as *const Heap as usize;
@@ -2422,7 +2442,37 @@ impl Heap {
     /// without the array or past the end.
     pub fn image_slot_bytes(&self, slot: u32) -> Option<[u8; 16]> {
         self.image?;
+        // V4: a slot whose binding 2 the card may have written: the heap.
+        if slot < self.slots && self.gpu.as_deref().is_some_and(|g| g.core.owned(slot)) {
+            return self.image_heap_bytes(slot);
+        }
         self.image_shadow.slot_bytes(slot)
+    }
+
+    /// V4: the image array's bytes at `slot` as the card reads them (the
+    /// mapped heap: an uncached read; checks and tests only); zeros past its
+    /// stride. `None` without the array or past the end.
+    pub fn image_heap_bytes(&self, slot: u32) -> Option<[u8; 16]> {
+        let (base, stride) = self.image?;
+        if slot >= self.slots || stride > 16 {
+            return None;
+        }
+        let mut b = [0u8; 16];
+        // SAFETY: inside the mapped buffer (`store_texel_heap`'s bounds);
+        // volatile: the card writes it.
+        unsafe {
+            let p = self.buf.mapped.add(base + slot as usize * stride as usize);
+            for (k, x) in b.iter_mut().take(stride as usize).enumerate() {
+                *x = std::ptr::read_volatile(p.add(k));
+            }
+        }
+        Some(b)
+    }
+
+    /// V4: the image null as binding 2 holds it (its first stride bytes
+    /// matter).
+    pub fn image_null_bytes(&self) -> [u8; 16] {
+        self.nulls[NullKind::SampledImage.index()]
     }
 
     /// Diagnostic (`VICTORY_VK_SLOT_AUDIT`): the image array's `slot` as the
@@ -3429,6 +3479,10 @@ impl Heap {
                 b1_offset: self.texel.map_or(0, |(base, _)| base as u64),
                 b1_stride: self.texel.map_or(0, |(_, stride)| stride as u32),
                 texel_null: self.nulls[NullKind::UniformTexel.index()],
+                b2: self.image.map_or(0, |(base, _)| self.address + base as u64),
+                b2_offset: self.image.map_or(0, |(base, _)| base as u64),
+                b2_stride: self.image.map_or(0, |(_, stride)| stride as u32),
+                image_null: self.nulls[NullKind::SampledImage.index()],
             }),
             _ => None,
         };
