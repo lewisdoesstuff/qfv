@@ -30,7 +30,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -117,6 +117,85 @@ pub fn set_pipeline_robustness(on: bool) {
 /// See [`set_pipeline_robustness`].
 pub fn pipeline_robustness() -> bool {
     PIPELINE_ROBUSTNESS.load(Ordering::Relaxed)
+}
+
+/// AMD blocker 2: how a D24S8 target of the title's made as D32S8
+/// (`fmt::d24s8_as_d32s8`, [`Raster::depth_bias_d24`]) gets D24's constant
+/// depth bias through `VK_EXT_depth_bias_control` ([`depth_bias_constant`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct D24Bias {
+    /// The float representation (`r = 1`, the factor scaled by `2^-24`);
+    /// else the forced-unorm one (`r` as for a unorm depth of the float's
+    /// 24 significant bits, the factor as it is).
+    pub float: bool,
+    /// `depthBiasExact`: the implementation may not scale `r` up.
+    pub exact: bool,
+}
+
+/// [`D24Bias`] as bits (1 on, 2 exact, 4 float); 0: not on (every NVIDIA
+/// card without the fallback, where nothing is chained).
+static D24_BIAS: AtomicU32 = AtomicU32::new(0);
+
+/// Called by `Device::new` with the representation the device turned on.
+pub fn set_d24_bias(on: Option<D24Bias>) {
+    let v = on.map_or(0, |b| 1 | u32::from(b.exact) << 1 | u32::from(b.float) << 2);
+    D24_BIAS.store(v, Ordering::Relaxed);
+}
+
+/// See [`set_d24_bias`].
+pub fn d24_bias() -> Option<D24Bias> {
+    match D24_BIAS.load(Ordering::Relaxed) {
+        0 => None,
+        v => Some(D24Bias {
+            float: v & 4 != 0,
+            exact: v & 2 != 0,
+        }),
+    }
+}
+
+/// The constant depth bias factor of a pipeline and, for a D24 target made
+/// as D32S8 on a device with a representation for it ([`d24_bias`]), the
+/// representation structure to chain to its rasterization state.
+///
+/// D3D12 (and Vulkan) scale a constant bias `B` by the target's minimum
+/// resolvable difference `r`: `2^-24` on a D24 target, but `2^(e - 23)` on a
+/// float one, `e` the exponent of the primitive's largest depth (so the
+/// same `B` is half as strong below depth 0.5, a quarter below 0.25, ...).
+/// With the float representation `r` is 1, so `B * 2^-24` (exact: a power
+/// of two) is D24's offset at every depth; with the forced-unorm one `r` is
+/// constant over the whole range, as for a unorm depth of the float's 24
+/// significant bits, so `B` stays (checked on the card:
+/// `shader::d24_bias_tests`). The slope factor and the clamp are in depth
+/// units on every format: unchanged.
+pub fn depth_bias_constant(
+    constant: f32,
+    d24: bool,
+    on: Option<D24Bias>,
+) -> (f32, Option<vk::DepthBiasRepresentationInfoEXT<'static>>) {
+    match on {
+        Some(b) if d24 => {
+            let (factor, rep) = if b.float {
+                (
+                    constant * (1.0 / 16_777_216.0),
+                    vk::DepthBiasRepresentationEXT::FLOAT,
+                )
+            } else {
+                (
+                    constant,
+                    vk::DepthBiasRepresentationEXT::LEAST_REPRESENTABLE_VALUE_FORCE_UNORM,
+                )
+            };
+            (
+                factor,
+                Some(
+                    vk::DepthBiasRepresentationInfoEXT::default()
+                        .depth_bias_representation(rep)
+                        .depth_bias_exact(b.exact),
+                ),
+            )
+        }
+        _ => (constant, None),
+    }
 }
 
 /// `rob` as the head of a `pNext` chain (a stage's, set by hand): its
@@ -501,6 +580,10 @@ pub struct Raster {
     pub fill_wireframe: bool,
     /// Depth bias: constant, clamp, slope (f32 bits).
     pub depth_bias: Option<(u32, u32, u32)>,
+    /// AMD blocker 2: the pipeline draws into a D24S8 of the title's made as
+    /// D32S8 (`fmt::d24s8_as_d32s8`): its constant bias is in D24's units
+    /// ([`depth_bias_constant`]). Always false on a card with D24S8.
+    pub depth_bias_d24: bool,
     pub depth_clip: bool,
     pub conservative: bool,
 }
@@ -2942,6 +3025,10 @@ fn build_graphics_monolithic(
     // Rasterization.
     let mut conservative = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
         .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE);
+    // AMD blocker 2: a D24 target made as D32S8 (none on a card with D24S8).
+    let mut bias_rep = r
+        .depth_bias
+        .and_then(|b| depth_bias_constant(f32::from_bits(b.0), r.depth_bias_d24, d24_bias()).1);
     let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
         .depth_clamp_enable(!r.depth_clip)
         .polygon_mode(if r.fill_wireframe {
@@ -2957,11 +3044,16 @@ fn build_graphics_monolithic(
         })
         .line_width(1.0);
     if let Some((constant, clamp, slope)) = r.depth_bias {
+        let (constant, _) =
+            depth_bias_constant(f32::from_bits(constant), r.depth_bias_d24, d24_bias());
         raster = raster
             .depth_bias_enable(true)
-            .depth_bias_constant_factor(f32::from_bits(constant))
+            .depth_bias_constant_factor(constant)
             .depth_bias_clamp(f32::from_bits(clamp))
             .depth_bias_slope_factor(f32::from_bits(slope));
+        if let Some(rep) = bias_rep.as_mut() {
+            raster = raster.push_next(rep);
+        }
     }
     if r.conservative {
         raster = raster.push_next(&mut conservative);
@@ -3343,6 +3435,10 @@ fn pre_lib(
     }
     let mut conservative = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
         .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE);
+    // AMD blocker 2: a D24 target made as D32S8 (none on a card with D24S8).
+    let mut bias_rep = r
+        .depth_bias
+        .and_then(|b| depth_bias_constant(f32::from_bits(b.0), r.depth_bias_d24, d24_bias()).1);
     let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
         // D3D12 DepthClipEnable false = no clipping, depth clamped.
         .depth_clamp_enable(!r.depth_clip)
@@ -3359,11 +3455,16 @@ fn pre_lib(
         })
         .line_width(1.0);
     if let Some((constant, clamp, slope)) = r.depth_bias {
+        let (constant, _) =
+            depth_bias_constant(f32::from_bits(constant), r.depth_bias_d24, d24_bias());
         raster = raster
             .depth_bias_enable(true)
-            .depth_bias_constant_factor(f32::from_bits(constant))
+            .depth_bias_constant_factor(constant)
             .depth_bias_clamp(f32::from_bits(clamp))
             .depth_bias_slope_factor(f32::from_bits(slope));
+        if let Some(rep) = bias_rep.as_mut() {
+            raster = raster.push_next(rep);
+        }
     }
     if r.conservative {
         raster = raster.push_next(&mut conservative);
@@ -3728,6 +3829,60 @@ mod tests {
     use crate::shader::layout::RootViewKind;
     use crate::shader::test_shaders::{POOL_ADD, TRI_FRAG, TRI_VERT};
     use crate::testkit::Kit;
+
+    /// AMD blocker 2: a D24 target made as D32S8 on a device with the float
+    /// representation gets `B * 2^-24` (D24's offset, exact) and the
+    /// structure; anything else (every NVIDIA pipeline, a real float target,
+    /// no extension) keeps the factor as it was and chains nothing.
+    #[test]
+    fn vk_cpu_d24_bias_is_scaled_only_for_an_emulated_d24_target() {
+        let float = |exact| Some(D24Bias { float: true, exact });
+        let unorm = |exact| {
+            Some(D24Bias {
+                float: false,
+                exact,
+            })
+        };
+        for b in [0.0f32, 1.0, -3.0, 1000.0, 16_777_216.0, 0.37] {
+            for exact in [false, true] {
+                let (c, rep) = depth_bias_constant(b, true, float(exact));
+                assert_eq!(c.to_bits(), (b / 16_777_216.0).to_bits(), "{b}");
+                let rep = rep.expect("a representation");
+                assert_eq!(
+                    rep.depth_bias_representation,
+                    vk::DepthBiasRepresentationEXT::FLOAT
+                );
+                assert_eq!(rep.depth_bias_exact, vk::Bool32::from(exact));
+                let (c, rep) = depth_bias_constant(b, true, unorm(exact));
+                assert_eq!(c.to_bits(), b.to_bits(), "{b}: unorm keeps the factor");
+                let rep = rep.expect("a representation");
+                assert_eq!(
+                    rep.depth_bias_representation,
+                    vk::DepthBiasRepresentationEXT::LEAST_REPRESENTABLE_VALUE_FORCE_UNORM
+                );
+                assert_eq!(rep.depth_bias_exact, vk::Bool32::from(exact));
+            }
+            for (d24, on) in [
+                (false, float(true)),
+                (false, unorm(true)),
+                (true, None),
+                (false, None),
+            ] {
+                let (c, rep) = depth_bias_constant(b, d24, on);
+                assert_eq!(c.to_bits(), b.to_bits(), "{b} {d24} {on:?}");
+                assert!(rep.is_none());
+            }
+        }
+        // 1 unit is D24's step (2^-24) as the float representation's factor.
+        assert_eq!(
+            depth_bias_constant(1.0, true, float(true)).0,
+            2f32.powi(-24)
+        );
+        // No device turns it on without the fallback.
+        if !crate::fmt::d24s8_as_d32s8() {
+            assert_eq!(d24_bias(), None);
+        }
+    }
 
     fn root(user: u32, views: Vec<(u32, RootViewKind)>, base: u32) -> RootLayout {
         RootLayout {
@@ -4213,6 +4368,7 @@ mod tests {
                 front_ccw: false,
                 fill_wireframe: false,
                 depth_bias: None,
+                depth_bias_d24: false,
                 depth_clip: true,
                 conservative: false,
             },

@@ -705,6 +705,35 @@ pub fn heap_descriptor_sizes(
     ]
 }
 
+/// Whether a depth format is a sampled depth attachment on the card
+/// (optimal tiling): what the title's depth targets need.
+fn sampled_depth_attachment(
+    instance: &ash::Instance,
+    pdev: vk::PhysicalDevice,
+    f: vk::Format,
+) -> bool {
+    // SAFETY: plain query.
+    let fp = unsafe { instance.get_physical_device_format_properties(pdev, f) };
+    fp.optimal_tiling_features.contains(
+        vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE,
+    )
+}
+
+/// AMD blocker 2: whether the title's D24S8 is made as D32S8 on this card
+/// (`fmt::d24s8_as_d32s8`): the card lacks D24S8 as a sampled depth
+/// attachment and has D32S8, or `VICTORY_VK_FORCE_D32S8=1` and it has D32S8.
+fn d24s8_fallback(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> bool {
+    let d24 = sampled_depth_attachment(instance, pdev, vk::Format::D24_UNORM_S8_UINT);
+    let d32 = sampled_depth_attachment(instance, pdev, vk::Format::D32_SFLOAT_S8_UINT);
+    let forced = crate::fmt::force_d32s8();
+    if forced && !d32 {
+        eprintln!(
+            "victory-vk: VICTORY_VK_FORCE_D32S8=1 but D32_SFLOAT_S8_UINT is no sampled depth attachment here: fallback off"
+        );
+    }
+    crate::fmt::wants_d24s8_fallback(forced, d24, d32)
+}
+
 /// What an AMD (or any non-NVIDIA) card lacks of the backend's NVIDIA
 /// shape, printed once at device creation (12-16 audit): the fixed
 /// extensions it has not, the descriptor sizes the resource heap's 16-byte
@@ -764,6 +793,7 @@ fn compat_report(
             d24s8_attachment = d24s8,
             x8d24_attachment = x8d24,
             d32s8_attachment = d32s8,
+            d24s8_fallback = crate::fmt::d24s8_as_d32s8(),
             subgroup = ?(v13.min_subgroup_size, v13.max_subgroup_size),
             pipeline_robustness = pipeline_robustness_on(enabled, feats),
             "vk: not an NVIDIA card: compatibility report"
@@ -782,9 +812,13 @@ fn compat_report(
                 "victory-vk:   BLOCKER: the resource heap's slots are 16 bytes (NVIDIA's descriptors); this card's widest view descriptor is {widest} bytes, so the heap cannot be made"
             );
         }
-        if !d24s8 {
+        if crate::fmt::d24s8_as_d32s8() {
             eprintln!(
-                "victory-vk:   BLOCKER: D24_UNORM_S8_UINT is no depth attachment here (X8_D24 {x8d24}, D32_SFLOAT_S8_UINT {d32s8}); the title's 24-bit depth targets map to it (fmt.rs)"
+                "victory-vk:   D24S8 fallback active: D24_UNORM_S8_UINT attachment {d24s8} (X8_D24 {x8d24}); the title's 24-bit depth targets (DXGI 44-47) are D32_SFLOAT_S8_UINT images (fmt.rs)"
+            );
+        } else if !d24s8 {
+            eprintln!(
+                "victory-vk:   BLOCKER: D24_UNORM_S8_UINT is no depth attachment here (X8_D24 {x8d24}, D32_SFLOAT_S8_UINT {d32s8}); the title's 24-bit depth targets map to it (fmt.rs) and D32_SFLOAT_S8_UINT can't stand in"
             );
         }
     });
@@ -1049,6 +1083,70 @@ impl Device {
                 enabled.push(n.clone());
             }
         }
+        // AMD blocker 2 (12-16): the title's D24S8 (DXGI 44-47) on
+        // D32_SFLOAT_S8_UINT where the card has no D24S8 depth attachment
+        // (AMD), or with `VICTORY_VK_FORCE_D32S8=1`; and its depth bias in
+        // D24's units through VK_EXT_depth_bias_control (outside `WANTED`,
+        // so an NVIDIA card's fixed set and pipelines are unchanged).
+        let fallback = d24s8_fallback(&instance, pdev);
+        crate::fmt::set_d24s8_as_d32s8(fallback);
+        let mut bias_feat = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
+        let bias_ctl = if fallback && has("VK_EXT_depth_bias_control") {
+            let mut have = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut have);
+            // SAFETY: a plain query into a valid chain.
+            unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+            let exact = have.depth_bias_exact == vk::TRUE;
+            // The float representation first (exact by definition), else
+            // the forced-unorm one (`shader::pipeline::depth_bias_constant`).
+            let pick = if have.float_representation == vk::TRUE {
+                Some(true)
+            } else if have.least_representable_value_force_unorm_representation == vk::TRUE {
+                Some(false)
+            } else {
+                None
+            };
+            (have.depth_bias_control == vk::TRUE)
+                .then_some(pick)
+                .flatten()
+                .map(|float| crate::shader::pipeline::D24Bias { float, exact })
+        } else {
+            None
+        };
+        if let Some(b) = bias_ctl {
+            enabled.push("VK_EXT_depth_bias_control".into());
+            bias_feat = bias_feat
+                .depth_bias_control(true)
+                .float_representation(b.float)
+                .least_representable_value_force_unorm_representation(!b.float)
+                .depth_bias_exact(b.exact);
+        }
+        if fallback {
+            tracing::warn!(
+                forced = crate::fmt::force_d32s8(),
+                depth_bias_control_ext = has("VK_EXT_depth_bias_control"),
+                depth_bias = ?bias_ctl,
+                "vk: D24S8 fallback on: DXGI 44-47 are D32_SFLOAT_S8_UINT images"
+            );
+            let bias = match bias_ctl {
+                Some(b) => format!(
+                    "yes (VK_EXT_depth_bias_control, {} representation, {})",
+                    if b.float { "float" } else { "forced-unorm" },
+                    if b.exact { "exact" } else { "not exact" }
+                ),
+                None if has("VK_EXT_depth_bias_control") => "no (VK_EXT_depth_bias_control \
+                     without the float or forced-unorm representation: a constant bias scales \
+                     with the depth's exponent, as on any D32 target)"
+                    .into(),
+                None => "no (no VK_EXT_depth_bias_control: a constant bias scales with the \
+                     depth's exponent, as on any D32 target)"
+                    .into(),
+            };
+            eprintln!(
+                "victory-vk: D24S8 fallback on (forced {}): DXGI 44-47 made as D32_SFLOAT_S8_UINT; depth bias in D24 units: {bias}",
+                crate::fmt::force_d32s8(),
+            );
+        }
         let mut pipe_stats_feat =
             vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
                 .pipeline_executable_info(true);
@@ -1167,6 +1265,10 @@ impl Device {
             dci.p_next = (&raw const pipe_stats_feat).cast();
             eprintln!("victory-vk: pipeline executable properties on (VICTORY_VK_PIPE_STATS=1)");
         }
+        if bias_ctl.is_some() {
+            bias_feat.p_next = dci.p_next as *mut c_void;
+            dci.p_next = (&raw const bias_feat).cast();
+        }
         // SAFETY: valid create info; the feature chain lives in `feats`, the
         // diagnostics config in `dcfg`, both alive for the call.
         let device = unsafe { instance.create_device(pdev, &dci, None) }
@@ -1227,6 +1329,7 @@ impl Device {
         // its stages keep the device-wide robustBufferAccess(2).
         let pipeline_robustness = pipeline_robustness_on(&enabled, &feats);
         crate::shader::pipeline::set_pipeline_robustness(pipeline_robustness);
+        crate::shader::pipeline::set_d24_bias(bias_ctl);
         if !pipeline_robustness {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {

@@ -19,6 +19,112 @@ pub struct FormatInfo {
     pub aspect: vk::ImageAspectFlags,
 }
 
+/// AMD blocker 2 (12-16): the card has no `D24_UNORM_S8_UINT` depth
+/// attachment (AMD's drivers), so DXGI 44-47 (`R24G8_TYPELESS`,
+/// `D24_UNORM_S8_UINT`, `R24_UNORM_X8_TYPELESS`, `X24_TYPELESS_G8_UINT`) are
+/// made as `D32_SFLOAT_S8_UINT`. Set once by `device::Device::new` before
+/// any image is made ([`set_d24s8_as_d32s8`]): on where the card lacks D24S8
+/// as a sampled depth attachment and has D32S8, or with
+/// `VICTORY_VK_FORCE_D32S8=1` (to try the fallback on an NVIDIA card). Off
+/// (every NVIDIA card): the table exactly as before.
+static D24S8_AS_D32S8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether DXGI 44-47 are made as `D32_SFLOAT_S8_UINT` ([`D24S8_AS_D32S8`]).
+pub fn d24s8_as_d32s8() -> bool {
+    D24S8_AS_D32S8.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// See [`D24S8_AS_D32S8`]. Called at device creation only.
+pub fn set_d24s8_as_d32s8(on: bool) {
+    D24S8_AS_D32S8.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `VICTORY_VK_FORCE_D32S8=1`: the D24S8 fallback on a card that has D24S8.
+pub fn force_d32s8() -> bool {
+    std::env::var("VICTORY_VK_FORCE_D32S8").is_ok_and(|v| v == "1")
+}
+
+/// Whether the fallback is wanted on a card: forced, or D24S8 is no sampled
+/// depth attachment while D32S8 is one (`d24_ok`, `d32_ok`: each format's
+/// optimal-tiling `DEPTH_STENCIL_ATTACHMENT | SAMPLED_IMAGE`).
+pub fn wants_d24s8_fallback(forced: bool, d24_ok: bool, d32_ok: bool) -> bool {
+    d32_ok && (forced || !d24_ok)
+}
+
+/// Whether an image of DXGI format `dxgi` made as `format` is a D24S8 of the
+/// title's on a `D32_SFLOAT_S8_UINT` image ([`d24s8_as_d32s8`]; only the
+/// fallback makes 44-47 so): its depth keeps D24's 24-bit unorm steps
+/// (copies and the twins' conversions), only its storage is float.
+pub fn emulated_d24(dxgi: u32, format: vk::Format) -> bool {
+    matches!(dxgi, 44..=47) && format == vk::Format::D32_SFLOAT_S8_UINT
+}
+
+/// The D24S8 fallback's depth value of a 24-bit unorm `u` (low 24 bits):
+/// `u / 16777215` rounded to the nearest f32, in integers (exact; the
+/// `DEPTH24F` program's `unorm24_to_f32`, `list::programs`). 0 is 0.0 and
+/// 0xffffff is 1.0; [`f32_to_unorm24`] gives `u` back for every `u`.
+pub fn unorm24_to_f32(u: u32) -> f32 {
+    const D: u64 = 0xff_ffff;
+    let u = u & 0xff_ffff;
+    if u == 0 {
+        return 0.0;
+    }
+    if u as u64 == D {
+        return 1.0;
+    }
+    // u / D = q * 2^-k with q in [2^23, 2^24]: 24 significant bits.
+    let l = 31 - u.leading_zeros();
+    let mut k = 47 - l;
+    let mut n = u64::from(u) << k;
+    let mut q = n / D;
+    if q >= 1 << 24 {
+        k -= 1;
+        n = u64::from(u) << k;
+        q = n / D;
+    }
+    // D is odd: never a tie.
+    if 2 * (n - q * D) > D {
+        q += 1;
+    }
+    f32::from_bits(((u64::from(149 - k) << 23) + q) as u32)
+}
+
+/// The D24S8 fallback's 24-bit unorm of a depth `f`: `round(clamp(f, 0, 1)
+/// * 16777215)`, halves up, in integers (exact; the `DEPTH24F` program's
+/// `f32_to_unorm24`). NaN and anything below 0 is 0; 1.0 and above
+/// 0xffffff.
+pub fn f32_to_unorm24(f: f32) -> u32 {
+    let bits = f.to_bits();
+    if bits & 0x8000_0000 != 0 || bits & 0x7fff_ffff > 0x7f80_0000 {
+        return 0;
+    }
+    if bits >= 0x3f80_0000 {
+        return 0xff_ffff;
+    }
+    let e = bits >> 23;
+    if e == 0 {
+        return 0;
+    }
+    // f = m * 2^(e - 150); f * D = m * D * 2^-s, s = 150 - e >= 24.
+    let m = u64::from((bits & 0x7f_ffff) | 0x80_0000);
+    let s = 150 - e;
+    if s > 48 {
+        return 0;
+    }
+    ((m * 0xff_ffff + (1u64 << (s - 1))) >> s) as u32
+}
+
+/// The format an image's copies are judged by: `D24_UNORM_S8_UINT` for an
+/// [`emulated_d24`] image (a D24S8 of the title's copies as one, not as the
+/// D32S8 it is made as), else `format`.
+pub fn copy_format(dxgi: u32, format: vk::Format) -> vk::Format {
+    if emulated_d24(dxgi, format) {
+        vk::Format::D24_UNORM_S8_UINT
+    } else {
+        format
+    }
+}
+
 /// The row for a DXGI format; `None` if the backend has no mapping (the
 /// caller reports it once per format and skips the view, never guesses).
 ///
@@ -31,8 +137,20 @@ pub struct FormatInfo {
 ///   it out), not the driver's.
 /// - Video, planar and legacy formats (`R1_UNORM`, the 4:2:2 packed ones,
 ///   `XR_BIAS`, 100–114, 130–132, sampler feedback) are `None`.
+/// - DXGI 44-47 are `D32_SFLOAT_S8_UINT` when [`d24s8_as_d32s8`] is on
+///   (block bytes still 4, the DXGI size).
 pub fn from_dxgi(dxgi: u32) -> Option<FormatInfo> {
+    from_dxgi_with(dxgi, d24s8_as_d32s8())
+}
+
+/// [`from_dxgi`] with the D24S8 fallback given (`d32s8`), not read.
+pub fn from_dxgi_with(dxgi: u32, d32s8: bool) -> Option<FormatInfo> {
     use vk::Format as F;
+    let d24s8 = if d32s8 {
+        F::D32_SFLOAT_S8_UINT
+    } else {
+        F::D24_UNORM_S8_UINT
+    };
     const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
     const D: vk::ImageAspectFlags = vk::ImageAspectFlags::DEPTH;
     const S: vk::ImageAspectFlags = vk::ImageAspectFlags::STENCIL;
@@ -75,9 +193,9 @@ pub fn from_dxgi(dxgi: u32) -> Option<FormatInfo> {
         42 => (F::R32_UINT, 4, (1, 1), C),
         43 => (F::R32_SINT, 4, (1, 1), C),
         // R24G8 typeless and the depth or stencil reads of it.
-        44 | 45 => (F::D24_UNORM_S8_UINT, 4, (1, 1), DS),
-        46 => (F::D24_UNORM_S8_UINT, 4, (1, 1), D),
-        47 => (F::D24_UNORM_S8_UINT, 4, (1, 1), S),
+        44 | 45 => (d24s8, 4, (1, 1), DS),
+        46 => (d24s8, 4, (1, 1), D),
+        47 => (d24s8, 4, (1, 1), S),
         48 | 49 => (F::R8G8_UNORM, 2, (1, 1), C),
         50 => (F::R8G8_UINT, 2, (1, 1), C),
         51 => (F::R8G8_SNORM, 2, (1, 1), C),
@@ -475,6 +593,90 @@ mod tests {
         assert_eq!(level_bytes(&f(20), 16, 16, 1), 16 * 16 * 8);
         // A large 3D level: no u32 overflow.
         assert_eq!(level_bytes(&f(2), 2048, 2048, 64), 2048 * 2048 * 64 * 16);
+    }
+
+    /// AMD blocker 2: the fallback changes DXGI 44-47 to D32S8 (same
+    /// aspects, the DXGI size) and nothing else; off, the table as before.
+    #[test]
+    fn vk_cpu_d24s8_fallback_maps_44_to_47_only() {
+        for dxgi in 0..=200 {
+            let (off, on) = (from_dxgi_with(dxgi, false), from_dxgi_with(dxgi, true));
+            if (44..=47).contains(&dxgi) {
+                let (off, on) = (off.unwrap(), on.unwrap());
+                assert_eq!(off.vk, F::D24_UNORM_S8_UINT, "{dxgi}");
+                assert_eq!(on.vk, F::D32_SFLOAT_S8_UINT, "{dxgi}");
+                assert_eq!(
+                    (on.dxgi, on.block_bytes, on.block, on.aspect),
+                    (off.dxgi, off.block_bytes, off.block, off.aspect),
+                    "{dxgi}"
+                );
+                assert!(emulated_d24(dxgi, on.vk));
+                assert!(!emulated_d24(dxgi, off.vk));
+                assert_eq!(copy_format(dxgi, on.vk), F::D24_UNORM_S8_UINT);
+                assert!(view_family(dxgi).is_empty());
+            } else {
+                assert_eq!(off, on, "{dxgi}");
+                if let Some(f) = on {
+                    assert!(!emulated_d24(dxgi, f.vk), "{dxgi}");
+                    assert_eq!(copy_format(dxgi, f.vk), f.vk, "{dxgi}");
+                }
+            }
+        }
+        // Set only by a device made with the fallback (not by any test): the
+        // default (every NVIDIA card) is off.
+        if !force_d32s8() {
+            assert!(!d24s8_as_d32s8());
+            assert_eq!(from_dxgi(45).unwrap().vk, F::D24_UNORM_S8_UINT);
+        }
+        assert!(wants_d24s8_fallback(false, false, true));
+        assert!(wants_d24s8_fallback(true, true, true));
+        assert!(!wants_d24s8_fallback(false, true, true));
+        assert!(!wants_d24s8_fallback(true, true, false));
+        assert!(!wants_d24s8_fallback(false, false, false));
+    }
+
+    /// AMD blocker 2: every 24-bit unorm goes to the nearest f32 of
+    /// `u / 16777215` and back exactly (all 2^24 of them); out-of-range
+    /// depths clamp.
+    #[test]
+    fn vk_cpu_unorm24_f32_round_trips_every_value() {
+        for u in 0..=0xff_ffffu32 {
+            let f = unorm24_to_f32(u);
+            let want = (f64::from(u) / 16_777_215.0) as f32;
+            assert_eq!(f.to_bits(), want.to_bits(), "u {u:#x}");
+            assert_eq!(f32_to_unorm24(f), u, "u {u:#x} f {f:e}");
+        }
+        assert_eq!(unorm24_to_f32(0xff_ffff), 1.0);
+        assert_eq!(unorm24_to_f32(0xff00_0000), 0.0, "the top byte is ignored");
+        for (f, u) in [
+            (0.0f32, 0u32),
+            (-0.0, 0),
+            (-1.0, 0),
+            (f32::NAN, 0),
+            (f32::MIN_POSITIVE / 2.0, 0),
+            (1.0, 0xff_ffff),
+            (2.0, 0xff_ffff),
+            (f32::INFINITY, 0xff_ffff),
+            (0.5, 0x80_0000),
+            (1.0 / 16_777_215.0 * 0.49, 0),
+            (1.0 / 16_777_215.0 * 0.51, 1),
+        ] {
+            assert_eq!(f32_to_unorm24(f), u, "f {f:e}");
+        }
+        // A rasterised value between two steps rounds to the nearer: the
+        // f32's exact product (48 bits: exact in f64) rounded, halves up
+        // (as `f64::round` does for a positive value). (Near 1 an f32 has ~1 value per step, so the f32 nearest
+        // a point 30% along may sit past the midpoint: the exact product
+        // decides, not the fraction.)
+        for u in [1u32, 0x12_3456, 0x7f_ffff, 0x80_0000, 0xab_cdef, 0xff_fffe] {
+            let (a, b) = (f64::from(u) / 16_777_215.0, f64::from(u + 1) / 16_777_215.0);
+            for t in [0.1, 0.3, 0.45, 0.55, 0.7, 0.9] {
+                let f = (a + (b - a) * t) as f32;
+                let want = (f64::from(f) * 16_777_215.0).round() as u32;
+                assert!(want == u || want == u + 1, "{u:#x} {t}");
+                assert_eq!(f32_to_unorm24(f), want, "{u:#x} {t} f {f:e}");
+            }
+        }
     }
 
     /// vk-lead review 1 (12-02): the X8 sRGB format is sRGB, and an image's

@@ -155,6 +155,7 @@ mod tests {
         max_wave: 64,
         view_heap_limit: 999,
         nvidia: false,
+        khr_derivatives: false,
     };
 
     /// Calls the export as the loader does: status and output bytes.

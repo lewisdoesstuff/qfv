@@ -422,7 +422,13 @@ pub(crate) fn setup_stage(ctx: &mut EmitCtx<'_>) -> Result<(), String> {
             let _ = (shader.wave_size, shader.flags & flags::WAVE_OPS);
             if shader.quad_derivatives {
                 ctx.w.capability(spv::CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_NV);
-                ctx.w.extension("SPV_NV_compute_shader_derivatives");
+                // AMD (12-16): the KHR name on a non-NVIDIA host (same
+                // capability and mode numbers); NVIDIA's words unchanged.
+                ctx.w.extension(if crate::emit::host_khr_derivatives() {
+                    "SPV_KHR_compute_shader_derivatives"
+                } else {
+                    "SPV_NV_compute_shader_derivatives"
+                });
                 ctx.w.exec_mode(spv::MODE_DERIVATIVE_GROUP_QUADS_NV, &[]);
             }
         }

@@ -21,6 +21,7 @@ const HOST: HostValues = HostValues {
     max_wave: 32,
     view_heap_limit: 0,
     nvidia: false,
+    khr_derivatives: false,
 };
 
 /// A console shader container holding one compute program: `code`, with

@@ -3253,3 +3253,85 @@ fn early_fragment_tests_only_with_the_flag_and_never_with_depth_replacing() {
         spirv_val(&words);
     }
 }
+
+/// The names of a module's `OpExtension`s, in order.
+fn extension_names(words: &[u32]) -> Vec<String> {
+    insts_of(words)
+        .iter()
+        .filter(|i| i.op == OP_EXTENSION)
+        .map(|i| {
+            let bytes: Vec<u8> = i.words[1..].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            String::from_utf8_lossy(&bytes[..end]).into_owned()
+        })
+        .collect()
+}
+
+/// AMD (12-16): a compute program with quad derivatives names
+/// `SPV_NV_compute_shader_derivatives` unless the host is not NVIDIA's
+/// (`emit::host_khr_derivatives`), then `SPV_KHR_compute_shader_derivatives`
+/// (what non-NVIDIA drivers take). Off (an NVIDIA host) the module and the
+/// translation settings are what they were; on, only the extension's words
+/// differ and the settings gain ` derivs=khr`.
+#[test]
+fn compute_derivatives_extension_follows_the_host() {
+    use crate::emit::TEST_KHR_DERIVATIVES;
+    let build = || {
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 8, 1]);
+        s.quad_derivatives = true;
+        let e = s.entry;
+        s.m.terminate(e, Term::Ret);
+        compile(&mut s, &SpirvLayout::default())
+    };
+    TEST_KHR_DERIVATIVES.set(None);
+    assert!(
+        !crate::emit::host_khr_derivatives(),
+        "no test sets the host value"
+    );
+    let nv = build();
+    let nv_settings = crate::emit::translation_settings();
+    TEST_KHR_DERIVATIVES.set(Some(false));
+    assert_eq!(build(), nv, "off: the module as before, word for word");
+    assert_eq!(crate::emit::translation_settings(), nv_settings);
+    TEST_KHR_DERIVATIVES.set(Some(true));
+    let khr = build();
+    let khr_settings = crate::emit::translation_settings();
+    TEST_KHR_DERIVATIVES.set(None);
+
+    assert!(!nv_settings.contains("derivs"), "{nv_settings}");
+    assert_eq!(khr_settings, format!("{nv_settings} derivs=khr"));
+    let (nv_ext, khr_ext) = (extension_names(&nv), extension_names(&khr));
+    assert!(
+        nv_ext.contains(&"SPV_NV_compute_shader_derivatives".to_string()),
+        "{nv_ext:?}"
+    );
+    assert!(
+        !nv_ext
+            .iter()
+            .any(|e| e.contains("KHR_compute_shader_derivatives"))
+    );
+    assert!(
+        khr_ext.contains(&"SPV_KHR_compute_shader_derivatives".to_string()),
+        "{khr_ext:?}"
+    );
+    assert!(
+        !khr_ext
+            .iter()
+            .any(|e| e.contains("NV_compute_shader_derivatives"))
+    );
+    // ComputeDerivativeGroupQuadsKHR / DerivativeGroupQuadsKHR share the NV numbers.
+    for w in [&nv, &khr] {
+        assert!(has_capability(w, 5288), "the quads capability");
+        assert_eq!(exec_mode_literals(w, 5289), Some(vec![]), "the quads mode");
+    }
+    let rest = |w: &[u32]| -> Vec<Vec<u32>> {
+        insts_of(w)
+            .iter()
+            .filter(|i| i.op != OP_EXTENSION)
+            .map(|i| i.words.to_vec())
+            .collect()
+    };
+    assert_eq!(rest(&nv), rest(&khr), "only the extension differs");
+    spirv_val(&khr);
+}

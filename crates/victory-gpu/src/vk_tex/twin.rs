@@ -624,6 +624,9 @@ impl Twin {
             return;
         }
         rec.full_barrier();
+        // AMD blocker 2: a D24 plane made as D32S8 has float depths in the
+        // buffer (`programs::DEPTH24F`: D24's steps, float storage).
+        let full_f32 = victory_vk::fmt::emulated_d24(depth.desc.dxgi, depth.format);
         for (twin, aspect, twin_bytes, depth_bytes) in sides {
             if twin_bytes != depth_bytes {
                 // A D24 plane and its R16 twin: 16-bit side at 0, 32-bit
@@ -638,7 +641,7 @@ impl Twin {
                     if into_twin {
                         rec.copy_image_to_buffer(buffer, depth.image, &full_r);
                         copy_to_compute(rec);
-                        if !rec.depth24(address, address + full, pairs, false) {
+                        if !rec.depth24_as(address, address + full, pairs, false, full_f32) {
                             return;
                         }
                         compute_to_copy(rec);
@@ -646,7 +649,7 @@ impl Twin {
                     } else {
                         rec.copy_image_to_buffer(buffer, twin.image, &half_r);
                         copy_to_compute(rec);
-                        if !rec.depth24(address, address + full, pairs, true) {
+                        if !rec.depth24_as(address, address + full, pairs, true, full_f32) {
                             return;
                         }
                         compute_to_copy(rec);
@@ -759,10 +762,12 @@ impl Twin {
         if !copies.is_empty() && !progs.is_empty() {
             rec.full_barrier();
         }
+        // AMD blocker 2: a D24 plane made as D32S8 keeps D24's steps (the
+        // program writes `to24(c) / 16777215`, what a D24 plane holds).
         let bits24 = matches!(
             depth.format,
             vk::Format::D24_UNORM_S8_UINT | vk::Format::X8_D24_UNORM_PACK32
-        );
+        ) || victory_vk::fmt::emulated_d24(depth.desc.dxgi, depth.format);
         for s in progs {
             let twin = s.0;
             let mut done = true;
