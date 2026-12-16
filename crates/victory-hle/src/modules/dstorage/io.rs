@@ -207,7 +207,10 @@ fn read_at_with(
                 OffsetHigh: (offset >> 32) as u32,
             },
         },
-        hEvent: event,
+        // The event's low bit set: the read queues no packet to a completion
+        // port the file is associated with (`batch`, whose engine would
+        // otherwise see this stack `OVERLAPPED`); waits ignore the bit.
+        hEvent: (event as usize | 1) as RawHandle,
         ..Default::default()
     };
     // The host writes `overlapped` until the read ends, so every access
