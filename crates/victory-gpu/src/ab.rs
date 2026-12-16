@@ -132,6 +132,16 @@ fn sync_switches() {
     if let Some(b) = *HOT_PREJUDGE_LEAN.get_or_init(|| bit("VICTORY_VK_HOT_PREJUDGE_LEAN")) {
         victory_mem::engine::set_hot_prejudge_lean(on(b));
     }
+    // H20: the kept effects' alias memo and the guard table's prefetching
+    // hot walks (read per release).
+    static HOT_FX_MEMO: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *HOT_FX_MEMO.get_or_init(|| bit("VICTORY_VK_HOT_FX_MEMO")) {
+        victory_mem::engine::set_hot_fx_memo(on(b));
+    }
+    static HOT_PF: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *HOT_PF.get_or_init(|| bit("VICTORY_VK_HOT_PF")) {
+        victory_mem::guard::set_hot_pf(on(b));
+    }
     // Wave 22A: victory-vk's arena resets (read per reset).
     #[cfg(feature = "vk")]
     {

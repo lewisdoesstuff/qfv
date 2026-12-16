@@ -142,6 +142,34 @@ pub fn set_hot_prejudge_lean(on: bool) {
     SET_LEAN.store(if on { 2 } else { 1 }, Relaxed);
 }
 
+static SET_MEMO: AtomicU8 = AtomicU8::new(0);
+
+/// H20 (`VICTORY_VK_HOT_FX_MEMO`, default on; `=0` off): the lean kept
+/// effects read the kept pages' aliases from the engine's
+/// [`crate::page::AliasMemo`] (one short hold of the page table's lock, a
+/// look-up only for pages new to it or whose aliases changed) instead of
+/// probing the page table's alias map for every kept page under its lock
+/// (`PageTable::filter_aliases`; run 2418: `fx_ms` 292 ms/10 s for ~700
+/// pages a release, nearly all with no watched texture). The same alias
+/// lists, so the same texture look-up and answer.
+#[inline]
+pub fn hot_fx_memo_on() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    switch(&SET_MEMO, &ENV, "VICTORY_VK_HOT_FX_MEMO")
+}
+
+/// Sets [`hot_fx_memo_on`] (the backend's in-run A/B).
+pub fn set_hot_fx_memo(on: bool) {
+    SET_MEMO.store(if on { 2 } else { 1 }, Relaxed);
+}
+
+/// H20: since the last report, the alias memo's `[from the memo, looked
+/// up, started again]`, the pre-judge verdicts' ns
+/// (`GuardTable::prejudge_hot_into` with its lock wait), and the hash
+/// time's parts in ns: `[setup (page index, slots, `PageBytes::with` until
+/// it lends the bytes), hashing, give-back (after the last share)]`.
+static M: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
 /// Since the last report: runs kept, their units, runs found changed,
 /// runs not of the kind (the old path), kept runs pushed after all, the ns
 /// of the pre-judge, of its hash and of the kept runs' effects, the calls
@@ -165,10 +193,16 @@ pub fn take_hot_prejudge_report() -> String {
     // H18b-C: units the streak re-arm sent to their re-check, and aging
     // passes that hit its cap (`crate::guard::hot_rearm_on`).
     let [rearmed, capped] = crate::guard::take_hot_rearm_counts();
+    // H20: the verdicts' time, its lock wait and hold, and the alias memo.
+    let m: [u64; 7] = std::array::from_fn(|i| M[i].swap(0, Relaxed));
+    let [_, judge_wait, judge_held] = crate::guard::take_hot_judge_counts();
     format!(
         "hot_prejudge[on={} kept={} kept_units={} changed={} other={} unkept={} ms={:.1} \
          par={} lean={} hash_ms={:.1} fx_ms={:.1} par_calls={} tex_skipped={} \
-         rearm={} rearm_streak={} rearmed={} rearm_capped={}]",
+         rearm={} rearm_streak={} rearmed={} rearm_capped={} \
+         judge_ms={:.1} judge_wait_ms={:.1} judge_held_ms={:.1} pf={} \
+         memo={} memo_hit={} memo_look={} memo_reset={} \
+         hash_setup_ms={:.1} hash_run_ms={:.1} hash_give_ms={:.1}]",
         u8::from(hot_prejudge_on()),
         c[KEPT],
         c[KEPT_UNITS],
@@ -186,6 +220,17 @@ pub fn take_hot_prejudge_report() -> String {
         crate::guard::hot_rearm_streak(),
         rearmed,
         capped,
+        m[3] as f64 / 1e6,
+        judge_wait as f64 / 1e6,
+        judge_held as f64 / 1e6,
+        u8::from(crate::guard::hot_pf_on()),
+        u8::from(hot_fx_memo_on()),
+        m[0],
+        m[1],
+        m[2],
+        m[4] as f64 / 1e6,
+        m[5] as f64 / 1e6,
+        m[6] as f64 / 1e6,
     )
 }
 
@@ -268,6 +313,12 @@ unsafe fn prefetch_run_head(
 
 /// Hashes `runs[lo..lo + out.len()]` into `out`: `None` for a run on a gone
 /// page (`base[idx[i]] == 0`) or outside its page.
+///
+/// H20 audit (`h20_bench_hash_runs`): one thread hashes the city-drive
+/// carry's ~9.6 MiB at ~19 GB/s from DRAM and ~80 GB/s from L3 on the
+/// 5600X, so the pre-judge's ~15 GB/s on up to 7 threads in game is not the
+/// hash loop's speed. A whole unit prefetched ahead across runs was 7%
+/// slower there (12% on t3's Zen 1) and was dropped.
 ///
 /// # Safety
 /// Every nonzero `base[k]` is the first of `PAGE` readable bytes of page
@@ -358,9 +409,13 @@ impl Engine {
             fill_page_index(&hot, pages, idx);
             pre.clear();
             pre.resize(n, None);
+            // H20: when the bytes were lent and when the hash ended (the
+            // hash time's setup, hashing and give-back parts).
+            let (mut t_in, mut t_out) = (t, t);
             // No engine lock is held here, and `f` calls nothing of the engine
             // (nor does the runner's work: it only reads the lent bytes).
             bytes.with(pages, &mut |ptrs| {
+                t_in = std::time::Instant::now();
                 // As addresses, so the runner's threads can read them; every
                 // share returns before the runner does, inside this call.
                 base.clear();
@@ -414,10 +469,19 @@ impl Engine {
                     // SAFETY: as above, on this thread.
                     None => unsafe { hash_runs(&hot, idx, base, 0, pre) },
                 }
+                t_out = std::time::Instant::now();
             });
-            let hash_ns = t.elapsed().as_nanos() as u64;
+            let t_end = std::time::Instant::now();
+            let hash_ns = (t_end - t).as_nanos() as u64;
             C[HASH_NS].fetch_add(hash_ns, Relaxed);
+            if t_in > t {
+                M[4].fetch_add((t_in - t).as_nanos() as u64, Relaxed);
+                M[5].fetch_add((t_out - t_in).as_nanos() as u64, Relaxed);
+                M[6].fetch_add((t_end - t_out).as_nanos() as u64, Relaxed);
+            }
+            let t_judge = std::time::Instant::now();
             self.guards.prejudge_hot_into(pre, verdicts);
+            M[3].fetch_add(t_judge.elapsed().as_nanos() as u64, Relaxed);
             // ~97% of hot runs stay kept; pre-size `kept` rather than `push`.
             let (mut push, mut kept) = (Vec::new(), Vec::with_capacity(hot.len()));
             let (mut changed, mut other) = (0u64, 0u64);
@@ -508,7 +572,11 @@ impl Engine {
     /// sorted, and scans aliases via [`crate::page::PageTable::filter_aliases`]
     /// so `inner.backed` is never probed and the 99.99%+ of aliases without a
     /// watched texture allocate or copy nothing.
-    fn kept_effects_lean_prod(&self, kept: &[PhysRange]) -> Vec<(TextureId, Range)> {
+    ///
+    /// H20 (`memo`, [`hot_fx_memo_on`]): the aliases come from the engine's
+    /// alias memo instead of `filter_aliases`; the same lists, the same
+    /// `any_at` test of each, in the same order.
+    fn kept_effects_lean_prod(&self, kept: &[PhysRange], memo: bool) -> Vec<(TextureId, Range)> {
         PREJUDGE_SCRATCH.with(|cell| {
             let mut sc = cell.borrow_mut();
             let PrejudgeScratch {
@@ -544,9 +612,32 @@ impl Engine {
                 fx_pages.push(page);
                 i = j;
             }
-            let skipped =
+            let skipped = if memo {
+                let mut m = locked(&self.hot_fx_memo);
+                self.pages.refresh_alias_memo(&mut m, fx_pages);
+                fx_hits.clear();
+                let mut skipped = 0u64;
+                for k in 0..fx_pages.len() {
+                    for &va in m.aliases(k) {
+                        if self.textures.any_at(va) {
+                            fx_hits.push((k, va));
+                        } else {
+                            skipped += 1;
+                        }
+                    }
+                }
+                let s = m.take_stats();
+                drop(m);
+                for (i, n) in s.into_iter().enumerate() {
+                    if n != 0 {
+                        M[i].fetch_add(n, Relaxed);
+                    }
+                }
+                skipped
+            } else {
                 self.pages
-                    .filter_aliases(fx_pages, |va| self.textures.any_at(va), fx_hits);
+                    .filter_aliases(fx_pages, |va| self.textures.any_at(va), fx_hits)
+            };
             C[TEX_SKIPPED].fetch_add(skipped, Relaxed);
             if fx_hits.is_empty() {
                 return Vec::new();
@@ -594,7 +685,7 @@ impl Engine {
         }
         #[cfg(not(test))]
         {
-            return self.kept_effects_lean_prod(kept);
+            return self.kept_effects_lean_prod(kept, hot_fx_memo_on());
         }
         #[cfg(test)]
         {
@@ -1388,8 +1479,13 @@ mod tests {
             assert_eq!(old, lean, "round {round}: the dirty textures");
             assert_eq!(
                 old,
-                eb.kept_effects_lean_prod(&kept),
+                eb.kept_effects_lean_prod(&kept, false),
                 "round {round}: prod lean dirty textures"
+            );
+            assert_eq!(
+                old,
+                eb.kept_effects_lean_prod(&kept, true),
+                "round {round}: prod lean dirty textures (H20 alias memo)"
             );
             if old.is_empty() {
                 none += 1;
@@ -1410,6 +1506,291 @@ mod tests {
                 .any(|(_, c)| c.written > 0),
             "written bytes were counted"
         );
+    }
+
+    /// H20 (`VICTORY_VK_HOT_PF`): the pre-judge and arm with the guard
+    /// table's prefetching walks are the old ones exactly, driven alike for
+    /// 300 submissions (as the W42-1 test, with a watched texture): the
+    /// same pushes, kept runs, dirty textures, uploads, card bytes, guard
+    /// state, carried hot runs and counters.
+    #[test]
+    fn h20_pf_is_the_old_path_exactly() {
+        let (mut a, mut b) = (Side::new(true), Side::new(true));
+        a.e.guards.force_hot_pf(false);
+        b.e.guards.force_hot_pf(true);
+        for s in [&a, &b] {
+            s.e.textures
+                .watch(TextureId(7), Range::new(BASE + PAGE + 0x2000, PAGE));
+        }
+        let mut rng = 0x0bad_5eed_1234_5678u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut kept = 0usize;
+        for frame in 1..300u32 {
+            for p in 0..PAGES {
+                for u in (0..16u32).step_by(3) {
+                    if (100..170).contains(&frame) && p == 2 && u < 9 {
+                        continue;
+                    }
+                    let v = if next() % 6 == 0 {
+                        (next() % 251) as u8
+                    } else {
+                        3
+                    };
+                    a.store(p, u, v);
+                    b.store(p, u, v);
+                }
+            }
+            let pa = a.release(frame);
+            let pb = b.release(frame);
+            assert_eq!(pa.push.runs, pb.push.runs, "frame {frame}: the pushes");
+            assert_eq!(pa.hot_kept, pb.hot_kept, "frame {frame}: the kept runs");
+            assert_eq!(pa.dirty_textures, pb.dirty_textures, "frame {frame}");
+            assert_eq!(a.uploaded, b.uploaded, "frame {frame}: the uploads");
+            assert_eq!(a.card, b.card, "frame {frame}: the card's bytes");
+            for p in 0..PAGES {
+                assert_eq!(a.e.guards.hot_state(pg(p)), b.e.guards.hot_state(pg(p)));
+            }
+            assert_eq!(locked(&a.e.carry).hot, locked(&b.e.carry).hot);
+            kept += pb.hot_kept.len();
+        }
+        let (ca, cb) = (a.e.guards.counters(), b.e.guards.counters());
+        assert_eq!(ca.hot_units, cb.hot_units);
+        assert_eq!(ca.same_value_drops, cb.same_value_drops);
+        assert!(kept > 1000, "kept {kept}");
+    }
+
+    /// An engine over `n` pages of section 1 at `BASE` (page `p` at
+    /// `BASE + p * PAGE`), the even ones also at a second alias
+    /// `BASE + (n + p) * PAGE`.
+    fn fx_engine(n: u32) -> Engine {
+        let e = Engine::new(Range::new(BASE, u64::from(4 * n) * PAGE));
+        for p in 0..n {
+            e.map(BASE + u64::from(p) * PAGE, pg(p));
+            if p % 2 == 0 {
+                e.map(BASE + u64::from(n + p) * PAGE, pg(p));
+            }
+        }
+        e
+    }
+
+    /// Each picked page's units as contiguous runs, ascending.
+    fn fx_kept(n: u32, next: &mut impl FnMut() -> u64) -> Vec<PhysRange> {
+        let mut kept: Vec<PhysRange> = Vec::new();
+        for p in 0..n {
+            if next() % 3 == 0 {
+                continue;
+            }
+            let mask = (next() & 0xffff) as u16;
+            let mut u = 0u32;
+            while u < 16 {
+                if mask & (1 << u) == 0 {
+                    u += 1;
+                    continue;
+                }
+                let s = u;
+                while u < 16 && mask & (1 << u) != 0 {
+                    u += 1;
+                }
+                kept.push(PhysRange {
+                    page: pg(p),
+                    offset: s * UNIT,
+                    len: (u - s) * UNIT,
+                });
+            }
+        }
+        kept
+    }
+
+    /// H20 (`VICTORY_VK_HOT_FX_MEMO`): the memo's lean effects are the old
+    /// effects exactly while the aliases change between releases (pages
+    /// mapped at new addresses, remapped, unmapped, a section dropped and
+    /// mapped again) and textures come and go.
+    #[test]
+    fn h20_fx_memo_follows_alias_changes() {
+        const N: u32 = 24;
+        let e = fx_engine(N);
+        let mut rng = 0x1357_9bdf_2468_ace0u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let (mut found, mut tex_id) = (0usize, 100u32);
+        for round in 0..600 {
+            // A few changes of the aliases and textures.
+            for _ in 0..next() % 4 {
+                let va = BASE + (next() % u64::from(4 * N)) * PAGE;
+                match next() % 10 {
+                    0..=4 => {
+                        e.map(va, pg((next() % u64::from(N)) as u32));
+                    }
+                    5..=7 => {
+                        e.unmap(va);
+                    }
+                    8 => {
+                        tex_id += 1;
+                        e.textures
+                            .watch(TextureId(tex_id), Range::new(va + 0x1000, 0x4000));
+                    }
+                    _ => {
+                        if tex_id > 100 {
+                            e.textures
+                                .forget(TextureId(100 + (next() % u64::from(tex_id - 99)) as u32));
+                        }
+                    }
+                }
+            }
+            if round % 150 == 149 {
+                e.pages.drop_section(SectionId(1));
+                for p in 0..N {
+                    e.map(BASE + u64::from(p) * PAGE, pg(p));
+                }
+            }
+            let kept = fx_kept(N, &mut next);
+            let old = e.kept_effects(&kept);
+            assert_eq!(
+                old,
+                e.kept_effects_lean_prod(&kept, true),
+                "round {round}: memo"
+            );
+            assert_eq!(old, e.kept_effects_lean_prod(&kept, false), "round {round}");
+            found += usize::from(!old.is_empty());
+        }
+        assert!(found > 100, "textures found in {found} rounds");
+    }
+
+    /// H20 microbenchmark: the kept runs' effects (`kept_effects_lean_prod`)
+    /// over ~700 kept pages (~2,300 units) in a 200k-page table with two
+    /// aliases a page and a few watched textures, the alias memo off and
+    /// on, caches cold (64 MiB pushed through between calls) and warm.
+    /// Release build: `h20_bench_ --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore]
+    fn h20_bench_kept_effects() {
+        const N: u32 = 100_000;
+        let e = fx_engine(N);
+        for k in 0..64u64 {
+            e.textures.watch(
+                TextureId(k as u32 + 1),
+                Range::new(BASE + (k * 1543 % u64::from(N)) * PAGE, 3 * PAGE),
+            );
+        }
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut kept: Vec<PhysRange> = Vec::new();
+        for i in 0..700u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let p = ((i * 139 + rng % 97) % u64::from(N)) as u32;
+            for u in [2u32, 6, 11] {
+                kept.push(PhysRange {
+                    page: pg(p),
+                    offset: u * UNIT,
+                    len: UNIT + (rng % 2) as u32 * UNIT,
+                });
+            }
+        }
+        kept.sort_unstable_by_key(|r| (r.page, r.offset));
+        kept.dedup_by_key(|r| (r.page, r.offset));
+        let mut buf = vec![0u8; 64 << 20];
+        let median = |mut v: Vec<u64>| {
+            v.sort_unstable();
+            v[v.len() / 2]
+        };
+        let want = e.kept_effects_lean_prod(&kept, false);
+        assert_eq!(want, e.kept_effects_lean_prod(&kept, true));
+        for cold in [true, false] {
+            let mut ns = [Vec::new(), Vec::new()];
+            for i in 0..60 {
+                let memo = i % 2 == 1;
+                if cold {
+                    for j in (0..buf.len()).step_by(64) {
+                        buf[j] = buf[j].wrapping_add(1);
+                    }
+                    std::hint::black_box(&buf);
+                } else {
+                    std::hint::black_box(e.kept_effects_lean_prod(&kept, memo));
+                }
+                let t0 = std::time::Instant::now();
+                let got = e.kept_effects_lean_prod(&kept, memo);
+                ns[usize::from(memo)].push(t0.elapsed().as_nanos() as u64);
+                assert_eq!(got, want);
+            }
+            let (off, on) = (median(ns[0].clone()), median(ns[1].clone()));
+            println!(
+                "h20 kept_effects_lean {}: {} runs, {} textures found: memo off {:.1} us, \
+                 on {:.1} us, {:.2}x",
+                if cold { "cold" } else { "warm" },
+                kept.len(),
+                want.len(),
+                off as f64 / 1e3,
+                on as f64 / 1e3,
+                off as f64 / on as f64
+            );
+        }
+    }
+
+    /// H20 audit microbenchmark: `hash_runs` on one thread over the
+    /// city-drive carry's shape (~2,300 whole 4 KiB units in ~700 runs on
+    /// 700 pages of a 44 MiB buffer), from DRAM (64 MiB pushed through
+    /// first) and from cache, in GB/s.
+    #[test]
+    #[ignore]
+    fn h20_bench_hash_runs() {
+        const NP: usize = 700;
+        let mut mem = vec![0u8; NP * PAGE as usize];
+        for (i, b) in mem.iter_mut().enumerate() {
+            *b = (i * 31 % 251) as u8;
+        }
+        let mut runs: Vec<PhysRange> = Vec::new();
+        for p in 0..NP as u32 {
+            let (first, n) = (p % 12, 3 + p % 2);
+            runs.push(PhysRange {
+                page: pg(p),
+                offset: first * UNIT,
+                len: n * UNIT,
+            });
+        }
+        let idx: Vec<usize> = (0..NP).collect();
+        let base: Vec<usize> = (0..NP)
+            .map(|k| mem.as_ptr() as usize + k * PAGE as usize)
+            .collect();
+        let bytes: u64 = runs.iter().map(|r| u64::from(r.len)).sum();
+        let mut out = vec![None; runs.len()];
+        let mut buf = vec![0u8; 64 << 20];
+        for cold in [true, false] {
+            let mut ns = Vec::new();
+            for _ in 0..40 {
+                if cold {
+                    for j in (0..buf.len()).step_by(64) {
+                        buf[j] = buf[j].wrapping_add(1);
+                    }
+                    std::hint::black_box(&buf);
+                }
+                let t0 = std::time::Instant::now();
+                // SAFETY: every `base[k]` is page `k` of `mem`, alive here.
+                unsafe { hash_runs(&runs, &idx, &base, 0, &mut out) };
+                ns.push(t0.elapsed().as_nanos() as u64);
+                std::hint::black_box(&out);
+            }
+            ns.sort_unstable();
+            let med = ns[ns.len() / 2];
+            println!(
+                "h20 hash_runs {}: {} runs {:.1} MiB in {:.1} us: {:.1} GB/s on one thread",
+                if cold { "cold" } else { "warm" },
+                runs.len(),
+                bytes as f64 / (1 << 20) as f64,
+                med as f64 / 1e3,
+                bytes as f64 / med as f64
+            );
+        }
+        assert!(out.iter().all(Option::is_some));
     }
 
     /// The W42-1 switches: 1 is off, 2 is on, and with nothing set (and no

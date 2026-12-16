@@ -643,6 +643,60 @@ impl VaSet {
     }
 }
 
+/// H20 (`VICTORY_VK_HOT_FX_MEMO`, the hot pre-judge's kept effects): the
+/// alias lists of a set of physical pages, kept current by
+/// [`PageTable::refresh_alias_memo`] through the table's log of alias
+/// changes. The kept runs' pages are the same few hundred hot pages at
+/// every release, and their aliases rarely change, so a refresh is a merge
+/// of two sorted lists with a look-up only for the pages new to the memo or
+/// changed since it was last refreshed, instead of a probe into the
+/// table's alias map (hundreds of thousands of entries, a miss each) for
+/// every page under the table's lock.
+#[derive(Default)]
+pub struct AliasMemo {
+    /// The table's `alias_seq` the memo is current at (`None`: empty).
+    seq: Option<u64>,
+    /// The pages held, ascending, and their lists: page `i`'s are
+    /// `vas[ends[i - 1]..ends[i]]` (from 0 for the first).
+    pages: Vec<PhysPage>,
+    ends: Vec<u32>,
+    vas: Vec<u64>,
+    /// Scratch of a refresh (kept for its capacity).
+    n_pages: Vec<PhysPage>,
+    n_ends: Vec<u32>,
+    n_vas: Vec<u64>,
+    changed: Vec<PhysPage>,
+    /// The last refresh's `pages[k]`'s place in `pages`.
+    want: Vec<u32>,
+    /// `[pages copied from the memo, pages looked up, memos started again]`
+    /// since the last [`take_stats`](AliasMemo::take_stats).
+    stats: [u64; 3],
+}
+
+impl AliasMemo {
+    /// The alias list (ascending) of the last refresh's `pages[k]`.
+    #[inline]
+    pub fn aliases(&self, k: usize) -> &[u64] {
+        let i = self.want[k] as usize;
+        let lo = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.vas[lo..self.ends[i] as usize]
+    }
+
+    /// Takes and zeroes `[from the memo, looked up, started again]`.
+    pub fn take_stats(&mut self) -> [u64; 3] {
+        std::mem::take(&mut self.stats)
+    }
+
+    /// The pages held (tests).
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.pages.len()
+    }
+}
+
+#[cfg(test)]
+mod alias_memo_tests;
+
 #[derive(Default)]
 struct Inner {
     /// The frame of the latest take (stamps `set_backing`).
@@ -685,9 +739,29 @@ struct Inner {
     recall_frames: u32,
     /// The frame `recall` was last pruned of expired entries.
     recall_pruned: u32,
+    /// H20 ([`AliasMemo`]): changes of `aliases` so far, and the pages of
+    /// the last ones (`alias_log[i]` is change `alias_seq - len + i`; at
+    /// most [`ALIAS_LOG_CAP`] kept).
+    alias_seq: u64,
+    alias_log: Vec<PhysPage>,
 }
 
+/// H20: the alias changes [`Inner::alias_log`] keeps (older ones are let go
+/// in halves; a memo older than what is kept starts again).
+const ALIAS_LOG_CAP: usize = 1 << 15;
+
 impl Inner {
+    /// H20: `phys`'s alias list changed (every change of `aliases` calls
+    /// this).
+    #[inline]
+    fn note_alias(&mut self, phys: PhysPage) {
+        if self.alias_log.len() >= ALIAS_LOG_CAP {
+            self.alias_log.drain(..ALIAS_LOG_CAP / 2);
+        }
+        self.alias_log.push(phys);
+        self.alias_seq += 1;
+    }
+
     /// Binds `b` at a parking page. False (counted, the first reports
     /// printed) if none is free: the backing stays orphaned.
     fn park(&mut self, b: Backing) -> bool {
@@ -742,6 +816,7 @@ impl Inner {
 
     fn add_alias(&mut self, phys: PhysPage, va: u64) {
         use std::collections::hash_map::Entry;
+        self.note_alias(phys);
         match self.aliases.entry(phys) {
             Entry::Occupied(mut e) => e.get_mut().insert_sorted(va),
             Entry::Vacant(e) => {
@@ -757,8 +832,12 @@ impl Inner {
     fn remove_alias(&mut self, phys: PhysPage, va: u64) {
         use std::collections::hash_map::Entry;
         if let Entry::Occupied(mut e) = self.aliases.entry(phys) {
-            if e.get_mut().remove_sorted(va) {
+            let emptied = e.get_mut().remove_sorted(va);
+            if emptied {
                 e.remove();
+            }
+            self.note_alias(phys);
+            if emptied {
                 self.fix_member(phys);
             }
         }
@@ -1727,6 +1806,114 @@ impl PageTable {
         skipped
     }
 
+    /// H20 ([`AliasMemo`]): makes `memo` hold the alias lists of `pages`
+    /// (ascending, each once) as they are now, in one short hold of the
+    /// lock: a page the memo holds whose list has not changed since its
+    /// last refresh is copied from the memo (the table's change log says
+    /// which changed), every other one is looked up. Afterwards
+    /// [`AliasMemo::aliases`]`(k)` is `pages[k]`'s list, exactly what
+    /// [`aliases`](Self::aliases) would return for it inside this hold.
+    pub fn refresh_alias_memo(&self, memo: &mut AliasMemo, pages: &[PhysPage]) {
+        debug_assert!(
+            pages.windows(2).all(|w| w[0] < w[1]),
+            "ascending, once each"
+        );
+        let inner = self.lock();
+        let AliasMemo {
+            seq,
+            pages: m_pages,
+            ends: m_ends,
+            vas: m_vas,
+            n_pages,
+            n_ends,
+            n_vas,
+            changed,
+            want,
+            stats,
+        } = memo;
+        changed.clear();
+        let kept = match *seq {
+            Some(s) if inner.alias_seq - s <= inner.alias_log.len() as u64 => {
+                let n = (inner.alias_seq - s) as usize;
+                changed.extend_from_slice(&inner.alias_log[inner.alias_log.len() - n..]);
+                true
+            }
+            _ => false,
+        };
+        // The common case: no alias changed and the same pages asked as the
+        // memo holds (the same hot set again). Nothing to merge or copy.
+        if kept && changed.is_empty() && m_pages.as_slice() == pages {
+            want.clear();
+            want.extend(0..pages.len() as u32);
+            stats[0] += pages.len() as u64;
+            *seq = Some(inner.alias_seq);
+            return;
+        }
+        // Too many pages carried that were not asked for: keep only this
+        // call's (the memo follows the hot set, it does not grow with it).
+        let carry = kept && m_pages.len() <= 4 * pages.len() + 4096;
+        if !carry {
+            m_pages.clear();
+            m_ends.clear();
+            m_vas.clear();
+            stats[2] += 1;
+        }
+        if changed.len() > 1 {
+            changed.sort_unstable();
+            changed.dedup();
+        }
+        n_pages.clear();
+        n_ends.clear();
+        n_vas.clear();
+        want.clear();
+        let is_changed = |c: &mut usize, p: PhysPage| -> bool {
+            while *c < changed.len() && changed[*c] < p {
+                *c += 1;
+            }
+            *c < changed.len() && changed[*c] == p
+        };
+        let (mut m, mut c, mut k) = (0usize, 0usize, 0usize);
+        // A union of the memo's pages (those not changed) and `pages`, in
+        // order; `want[k]` is `pages[k]`'s place in it.
+        while m < m_pages.len() || k < pages.len() {
+            let take_memo = k >= pages.len() || (m < m_pages.len() && m_pages[m] <= pages[k]);
+            let p = if take_memo { m_pages[m] } else { pages[k] };
+            let asked = k < pages.len() && pages[k] == p;
+            let in_memo = take_memo;
+            let fresh = in_memo && !is_changed(&mut c, p);
+            if fresh {
+                let lo = if m == 0 { 0 } else { m_ends[m - 1] as usize };
+                n_vas.extend_from_slice(&m_vas[lo..m_ends[m] as usize]);
+                if asked {
+                    stats[0] += 1;
+                }
+            } else if asked {
+                if let Some(v) = inner.aliases.get(&p) {
+                    n_vas.extend_from_slice(v.as_slice());
+                }
+                stats[1] += 1;
+            }
+            if fresh || asked {
+                if asked {
+                    want.push(n_pages.len() as u32);
+                }
+                n_pages.push(p);
+                n_ends.push(n_vas.len() as u32);
+            }
+            if in_memo {
+                m += 1;
+            }
+            if asked {
+                k += 1;
+            }
+        }
+        *seq = Some(inner.alias_seq);
+        drop(inner);
+        std::mem::swap(m_pages, n_pages);
+        std::mem::swap(m_ends, n_ends);
+        std::mem::swap(m_vas, n_vas);
+    }
+
     /// Backed physical pages with no virtual page bound to their backing (as
     /// of the queued binds), ascending. Nothing can push to, fill or copy
     /// back from such a page: the sparse pool has no address for it (WP-M13).
@@ -1958,6 +2145,7 @@ impl PageTable {
         for page in pages {
             let phys = PhysPage { section: s, page };
             if let Some(vas) = inner.aliases.remove(&phys) {
+                inner.note_alias(phys);
                 for &va in vas.as_slice() {
                     if let Some(i) = self.index(va) {
                         self.note_change(i);

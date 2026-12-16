@@ -72,6 +72,8 @@ use crate::final_class::FinalUnits;
 use crate::own::CopyBackPlan;
 use crate::{PhysPage, PhysRange, Range, TextureId};
 
+#[cfg(test)]
+mod hot_pf_tests;
 pub(crate) mod own_write;
 mod watch;
 pub use own_write::{OwnWrites, take_own_counts};
@@ -513,6 +515,75 @@ pub fn take_hot_rearm_counts() -> [u64; 2] {
     std::array::from_fn(|i| HOT_REARM_C[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// H20 (`VICTORY_VK_HOT_PF`, default on; `=0` off): the pre-judge
+/// ([`GuardTable::prejudge_hot_into`]) first finds the table entry of every
+/// page it walks, asks the CPU for the entry's lines (a prefetch) and keeps
+/// its address; then it judges the runs from those addresses, with no
+/// second look-up. The table holds every guarded page (hundreds of
+/// thousands of ~340-byte entries) and the pre-judge is the release's first
+/// visit of the hot pages: each visit was a chain of misses (the control
+/// group, the key, then the entry's lines) that the walk's own dependent
+/// branches kept from overlapping (run 2418: ~270 us a call, ~370 ns a
+/// run). The first pass has no dependent work, so its misses overlap, and
+/// the judging finds its lines in the cache. Same answer: a prefetch reads
+/// nothing architecturally, the verdicts are the old code's, and the lock is
+/// held across both passes (the map is not changed between them). Not in
+/// the arm's table step: it visits the same pages warm (microbench: a
+/// prefetch there was 9-23% slower, cold and warm).
+pub fn hot_pf_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match HOT_PF_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            *ON.get_or_init(|| std::env::var("VICTORY_VK_HOT_PF").map_or(true, |v| v.trim() != "0"))
+        }
+    }
+}
+
+/// [`hot_pf_on`]'s setting: 0 the environment decides, 1 off, 2 on.
+static HOT_PF_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`hot_pf_on`] (the backend's in-run A/B).
+pub fn set_hot_pf(on: bool) {
+    HOT_PF_SET.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// H20: `[pre-judge calls, ns waiting for the table's lock, ns holding it]`
+/// in [`GuardTable::prejudge_hot_into`] since the last
+/// [`take_hot_judge_counts`] (whether its time is the walk or the wait).
+static HOT_JUDGE_C: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Takes and zeroes `[calls, lock wait ns, lock held ns]`.
+pub fn take_hot_judge_counts() -> [u64; 3] {
+    std::array::from_fn(|i| HOT_JUDGE_C[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// H20: asks for every cache line of `g` (a hint: never faults, changes
+/// nothing).
+#[inline(always)]
+fn prefetch_guard(g: &PageGuard) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let p = (g as *const PageGuard).cast::<i8>();
+        let mut off = 0usize;
+        while off < std::mem::size_of::<PageGuard>() {
+            // SAFETY: a prefetch is a hint: it reads nothing architecturally
+            // and never faults; the address is inside `*g`.
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    p.wrapping_add(off),
+                );
+            }
+            off += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = g;
+}
+
 /// The hot policy in force for one `after_push` (read once per call).
 #[derive(Clone, Copy)]
 struct HotRule {
@@ -881,6 +952,11 @@ struct Inner {
     /// H18b-C: this table's `(on, streak, max)`, over [`hot_rearm_on`],
     /// [`hot_rearm_streak`] and [`hot_rearm_max`] (tests).
     hot_rearm_force: Option<(bool, u8, u32)>,
+    /// H20: this table's [`hot_pf_on`] (tests and benches).
+    hot_pf_force: Option<bool>,
+    /// H20: the pre-judge's entry addresses, one per page it walks (kept
+    /// for its capacity).
+    pf_scratch: Vec<usize>,
     /// This table's [`crate::w23b::on`] rule for the sequential run-open
     /// (tests; `None`: the process-wide switch, off in unit tests).
     w23b_force: Option<bool>,
@@ -1476,6 +1552,8 @@ impl GuardTable {
                 finalized: Vec::new(),
                 keep_force: None,
                 hot_rearm_force: None,
+                hot_pf_force: None,
+                pf_scratch: Vec::new(),
                 w23b_force: None,
                 w28b_force: None,
                 armed_final_force: None,
@@ -1515,6 +1593,12 @@ impl GuardTable {
     /// `max` units an aging pass), whatever the process-wide one is (tests).
     pub fn force_hot_rearm(&self, on: bool, streak: u8, max: u32) {
         self.lock().hot_rearm_force = Some((on, streak.max(1), max));
+    }
+
+    /// H20: this table's [`hot_pf_on`], whatever the process-wide one is
+    /// (tests and benches).
+    pub fn force_hot_pf(&self, on: bool) {
+        self.lock().hot_pf_force = Some(on);
     }
 
     /// This table's [`crate::finals::finals_armed`] rule, whatever the
@@ -2513,41 +2597,29 @@ impl GuardTable {
     pub fn prejudge_hot_into(&self, runs: &[Option<PrehashedRun>], out: &mut Vec<Prejudged>) {
         out.clear();
         out.reserve(runs.len());
+        let t_wait = std::time::Instant::now();
         let mut inner = self.lock();
+        let t_held = std::time::Instant::now();
         let Inner {
             pages,
             c,
             hot_rearm_force,
+            hot_pf_force,
+            pf_scratch,
             ..
         } = &mut *inner;
         // H18b-C: kept units count their unchanged streak (only with the
         // streak re-arm on: nothing else reads it).
         let count_streak = hot_rearm_force.map_or_else(hot_rearm_on, |f| f.0);
-        let mut last_page: Option<PhysPage> = None;
-        let mut last: Option<&mut PageGuard> = None;
         let mut drops = 0u64;
-        for r in runs {
-            let Some(r) = r else {
-                out.push(Prejudged::Other);
-                continue;
-            };
-            if r.run.len == 0 || r.partial != 0 || r.first >= r.end {
-                out.push(Prejudged::Other);
-                continue;
-            }
-            if last_page != Some(r.run.page) {
-                last = pages.get_mut(&r.run.page);
-                last_page = Some(r.run.page);
-            }
-            let Some(g) = last.as_deref_mut() else {
-                out.push(Prejudged::Other);
-                continue;
-            };
+        // The runs that look their page up (the others are `Other` at once).
+        let walked = |r: &PrehashedRun| r.run.len != 0 && r.partial == 0 && r.first < r.end;
+        // A walked run's verdict from its page's entry.
+        let mut judge = |g: &mut PageGuard, r: &PrehashedRun| -> Prejudged {
             let mask = unit_mask(r.run.offset, r.run.len);
             let other = g.armed | g.probe | g.rest | g.fin.fin | g.fin.pending;
             if g.protect != Protect::WriteGuard || g.hot & mask != mask || other & mask != 0 {
-                out.push(Prejudged::Other);
-                continue;
+                return Prejudged::Other;
             }
             let first = r.first as usize;
             let end = r.end as usize;
@@ -2559,12 +2631,81 @@ impl GuardTable {
                         *s = s.saturating_add(1);
                     }
                 }
-                out.push(Prejudged::Kept);
+                Prejudged::Kept
             } else {
-                out.push(Prejudged::Changed);
+                Prejudged::Changed
+            }
+        };
+        if hot_pf_force.unwrap_or_else(hot_pf_on) {
+            // H20: first every entry found (once per page, as the walk
+            // finds it: a page equal to the walked run's before it is not
+            // looked up again) and its lines asked for; then the walk, from
+            // the entries found, with no second look-up.
+            pf_scratch.clear();
+            let mut last_page: Option<PhysPage> = None;
+            for r in runs.iter().flatten().filter(|r| walked(r)) {
+                if last_page != Some(r.run.page) {
+                    last_page = Some(r.run.page);
+                    pf_scratch.push(match pages.map.get_mut(&r.run.page) {
+                        Some(g) => {
+                            prefetch_guard(g);
+                            std::ptr::from_mut(g) as usize
+                        }
+                        None => 0,
+                    });
+                }
+            }
+            let (mut next, mut cur) = (0usize, 0usize);
+            let mut last_page: Option<PhysPage> = None;
+            for r in runs {
+                let Some(r) = r.as_ref().filter(|r| walked(r)) else {
+                    out.push(Prejudged::Other);
+                    continue;
+                };
+                if last_page != Some(r.run.page) {
+                    last_page = Some(r.run.page);
+                    cur = pf_scratch[next];
+                    next += 1;
+                }
+                if cur == 0 {
+                    out.push(Prejudged::Other);
+                    continue;
+                }
+                // SAFETY: `cur` is the address of this page's entry in
+                // `pages.map`, found above under this hold of the lock
+                // (the same walked runs in the same order, so `next` meets
+                // the same pages). Nothing inserts into or removes from the
+                // map between the two passes (only this loop touches it,
+                // in place), so no entry has moved, and this is the only
+                // reference to it now.
+                let g = unsafe { &mut *(cur as *mut PageGuard) };
+                out.push(judge(g, r));
+            }
+        } else {
+            let mut last_page: Option<PhysPage> = None;
+            let mut last: Option<&mut PageGuard> = None;
+            for r in runs {
+                let Some(r) = r.as_ref().filter(|r| walked(r)) else {
+                    out.push(Prejudged::Other);
+                    continue;
+                };
+                if last_page != Some(r.run.page) {
+                    last = pages.get_mut(&r.run.page);
+                    last_page = Some(r.run.page);
+                }
+                let Some(g) = last.as_deref_mut() else {
+                    out.push(Prejudged::Other);
+                    continue;
+                };
+                out.push(judge(g, r));
             }
         }
         c.same_value_drops += drops;
+        drop(inner);
+        use std::sync::atomic::Ordering::Relaxed;
+        HOT_JUDGE_C[0].fetch_add(1, Relaxed);
+        HOT_JUDGE_C[1].fetch_add((t_held - t_wait).as_nanos() as u64, Relaxed);
+        HOT_JUDGE_C[2].fetch_add(t_held.elapsed().as_nanos() as u64, Relaxed);
     }
 
     /// W40-3 tests: a page's hot, probing and armed units, and its recorded

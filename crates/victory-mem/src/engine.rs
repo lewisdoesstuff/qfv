@@ -110,8 +110,9 @@ mod tex_bypass;
 pub use census::BackedCensus;
 pub use gpu_read::ClassCCounters;
 pub use hot_prejudge::{
-    PAR_MIN, ParRun, hot_prejudge_lean_on, hot_prejudge_on, hot_prejudge_par_on, set_hot_prejudge,
-    set_hot_prejudge_lean, set_hot_prejudge_par, take_hot_prejudge_report,
+    PAR_MIN, ParRun, hot_fx_memo_on, hot_prejudge_lean_on, hot_prejudge_on, hot_prejudge_par_on,
+    set_hot_fx_memo, set_hot_prejudge, set_hot_prejudge_lean, set_hot_prejudge_par,
+    take_hot_prejudge_report,
 };
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
@@ -762,6 +763,9 @@ pub struct Engine {
     /// hit counts. Pages hit >= 2 times are proactively streamed back by the
     /// watcher thread as soon as their GPU epoch completes.
     hot_fetch: Mutex<crate::fxhash::FxHashMap<PhysPage, u32>>,
+    /// H20 (`VICTORY_VK_HOT_FX_MEMO`): the hot pre-judge's kept pages'
+    /// aliases (`engine/hot_prejudge.rs`).
+    hot_fx_memo: Mutex<crate::page::AliasMemo>,
     /// The final class's verifier (`VICTORY_VK_FINAL_CHECK`;
     /// `final_class.rs`): each final unit's hash when it became final.
     final_check: Mutex<crate::final_class::FinalCheck>,
@@ -997,6 +1001,7 @@ impl Engine {
             claim_remapped: AtomicU64::new(0),
             claim_unbacked: AtomicU64::new(0),
             hot_fetch: Mutex::new(Default::default()),
+            hot_fx_memo: Mutex::new(Default::default()),
             final_check: Mutex::new(Default::default()),
             final_violations: Mutex::new(Vec::new()),
             final_by_source: Default::default(),
