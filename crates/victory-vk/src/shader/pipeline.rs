@@ -1700,7 +1700,12 @@ impl CompilePool {
         let raw = slot.live_opt.load(Ordering::Acquire);
         if raw != 0 {
             let f = self.shared.frame.load(Ordering::Relaxed);
-            slot.last_used.store(f, Ordering::Relaxed);
+            // H23: stored only when it changes. Every recording thread asks
+            // for the same hot pipelines all frame; a store each time moved
+            // the slot's cache line between their cores for the same value.
+            if slot.last_used.load(Ordering::Relaxed) != f {
+                slot.last_used.store(f, Ordering::Relaxed);
+            }
             if let Some(&meta) = slot.opt_meta.get() {
                 return Some(Ok(meta.with_handle(vk::Pipeline::from_raw(raw))));
             }

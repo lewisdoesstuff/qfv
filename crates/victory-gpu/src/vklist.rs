@@ -1342,6 +1342,13 @@ pub(crate) struct Side {
     /// Wave 17A: the title's structure builds not yet recorded, title order
     /// ([`Side::record_rt_op`], [`Side::flush_rt`]).
     rt_pending: Option<Vec<crate::vkrt::OwnedBuild>>,
+    /// H23: [`crate::vkpipe::rec_opt_on`] for this recording (read at its
+    /// begin, so an A/B flip never splits one).
+    rec_opt: bool,
+    /// H23: the split's marks of the draw being sampled ([`SplitMarks`]).
+    split_marks: SplitMarks,
+    /// H23: split samples taken, for the on-processor sample (1 in 8).
+    cpu_n: u32,
 }
 
 /// Wave 17A: whether an enhanced texture barrier's subresource range
@@ -1376,6 +1383,9 @@ struct Pending {
     /// kept (their roots had not changed).
     binds: u64,
     kept: u64,
+    /// H23: the split's sums and counts ([`REC_SPLIT`], indices `SP_*`),
+    /// added to the shared ones once a recording.
+    split: [u64; SP_N],
 }
 
 /// The most stages of a pipeline a [`BindMemo`] keeps masks for (vertex,
@@ -1464,12 +1474,182 @@ pub(crate) struct BindMemo {
     stages: [Option<u64>; MEMO_STAGES],
     /// The root slots of the shaders' table UAVs ([`uav_table_roots`]).
     uavs: Option<u64>,
+    /// H23: per Vulkan stage (`Stage as usize`), what the recorder's part of
+    /// the push block for that stage was last given from ([`StageKeep`]).
+    keep: [StageKeep; KEEP_STAGES],
+    /// H23: per Vulkan stage, the root slots set since its `keep` was taken.
+    since: [u64; KEEP_STAGES],
+}
+
+/// H23: Vulkan stages a [`BindMemo`] keeps a [`StageKeep`] for (every
+/// `Stage`: the recorder keeps one part of the push block per stage).
+const KEEP_STAGES: usize = 6;
+
+/// H23: root views of a stage's layout a [`StageKeep`] holds (a layout with
+/// more is never kept).
+const KEEP_VIEWS: usize = 12;
+
+/// H23 (`VICTORY_VK_REC_OPT`): the last complete binding of one Vulkan stage
+/// of a bind point. The recorder keeps each stage's arguments (its part of
+/// the push block, `Recorder::set_user_data` / `set_root_view*`) until that
+/// stage is given arguments again, whatever pipeline is bound between; a
+/// stage's arguments are a function of its shader (and translation), the
+/// part of its root layout `Args::bind_stage` reads (the user-data word
+/// count and the root views' order), the bound heaps and the root slots of
+/// [`stage_roots`]. So a stage bound again from the same shader and layout
+/// under the same heaps, none of whose slots was set since, would be given
+/// what it holds. This is T2.7's keep ([`BindMemo::keeps`]) for a stage
+/// shared between pipelines (a vertex shader drawn with several pixel
+/// shaders or states), which T2.7 keeps only when the pipeline is the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StageKeep {
+    /// The shader's address (0: nothing kept) and its translation's.
+    shader: usize,
+    translated: usize,
+    /// The heaps generation it was bound under.
+    heaps: u64,
+    /// Its [`stage_roots`].
+    mask: u64,
+    /// The layout's `user_data_words` and `root_views` (each as
+    /// [`view_word`]).
+    words: u32,
+    views: u8,
+    view: [u64; KEEP_VIEWS],
+}
+
+/// H23: a root view of a layout (register, kind) as one [`StageKeep`] word.
+fn view_word(register: u32, kind: RootViewKind) -> u64 {
+    let k = match kind {
+        RootViewKind::Cbv => 0,
+        RootViewKind::Srv => 1,
+        RootViewKind::Uav => 2,
+    };
+    (u64::from(register) << 2) | k
+}
+
+/// H23: a shader's identity for a [`StageKeep`]: its address and its
+/// translation's (`None` without a translation: never kept).
+fn shader_ids(shader: &Shader) -> Option<(usize, usize)> {
+    let t = shader.translated()?;
+    Some((std::ptr::from_ref(shader) as usize, Arc::as_ptr(t) as usize))
+}
+
+impl StageKeep {
+    /// What a complete binding of the shader `ids` ([`shader_ids`]) with
+    /// `layout` under `heaps` gave, the stage reading root slots `mask`;
+    /// `None` when it cannot be kept (a layout with more than [`KEEP_VIEWS`]
+    /// root views).
+    fn of(ids: (usize, usize), layout: &RootLayout, heaps: u64, mask: u64) -> Option<StageKeep> {
+        if ids.0 == 0 || layout.root_views.len() > KEEP_VIEWS {
+            return None;
+        }
+        let mut view = [0u64; KEEP_VIEWS];
+        for (w, &(r, k)) in view.iter_mut().zip(&layout.root_views) {
+            *w = view_word(r, k);
+        }
+        Some(StageKeep {
+            shader: ids.0,
+            translated: ids.1,
+            heaps,
+            mask,
+            words: layout.user_data_words,
+            views: layout.root_views.len() as u8,
+            view,
+        })
+    }
+
+    /// Whether binding the shader `ids` with `layout` under `heaps` would
+    /// give what this keep's binding gave (its roots unchanged is the
+    /// caller's test).
+    fn same(&self, ids: (usize, usize), layout: &RootLayout, heaps: u64) -> bool {
+        self.shader != 0
+            && (self.shader, self.translated) == ids
+            && self.heaps == heaps
+            && self.words == layout.user_data_words
+            && usize::from(self.views) == layout.root_views.len()
+            && layout
+                .root_views
+                .iter()
+                .zip(&self.view)
+                .all(|(&(r, k), &w)| view_word(r, k) == w)
+    }
 }
 
 impl BindMemo {
     /// Root slot `slot` was set to something else.
     pub(crate) fn set(&mut self, slot: u32) {
-        self.dirty |= root_bit(slot as usize);
+        let bit = root_bit(slot as usize);
+        self.dirty |= bit;
+        for s in &mut self.since {
+            *s |= bit;
+        }
+    }
+
+    /// H23: the root slots of `stage`'s binding, if the recorder holds what
+    /// binding `shader` with `layout` under `heaps` would give it now: the
+    /// stage was last bound from them and none of its slots was set since.
+    pub(crate) fn stage_keeps(
+        &self,
+        stage: Stage,
+        shader: &Shader,
+        layout: &RootLayout,
+        heaps: u64,
+    ) -> Option<u64> {
+        self.stage_keeps_ids(stage, shader_ids(shader)?, layout, heaps)
+    }
+
+    /// [`Self::stage_keeps`] of a shader by its [`shader_ids`].
+    fn stage_keeps_ids(
+        &self,
+        stage: Stage,
+        ids: (usize, usize),
+        layout: &RootLayout,
+        heaps: u64,
+    ) -> Option<u64> {
+        let s = stage as usize;
+        let k = self.keep.get(s)?;
+        (k.mask & self.since[s] == 0 && k.same(ids, layout, heaps)).then_some(k.mask)
+    }
+
+    /// H23: `stage` was just given its arguments in full from `shader` and
+    /// `layout` under `heaps`, reading root slots `mask` (`None`: it read
+    /// something else too, or missed something; never kept).
+    pub(crate) fn stage_done(
+        &mut self,
+        stage: Stage,
+        shader: &Shader,
+        layout: &RootLayout,
+        heaps: u64,
+        mask: Option<u64>,
+    ) {
+        self.stage_done_ids(stage, shader_ids(shader), layout, heaps, mask);
+    }
+
+    /// [`Self::stage_done`] of a shader by its [`shader_ids`] (`None`: none).
+    fn stage_done_ids(
+        &mut self,
+        stage: Stage,
+        ids: Option<(usize, usize)>,
+        layout: &RootLayout,
+        heaps: u64,
+        mask: Option<u64>,
+    ) {
+        let s = stage as usize;
+        if s >= KEEP_STAGES {
+            return;
+        }
+        self.keep[s] = match (ids, mask) {
+            (Some(ids), Some(m)) => StageKeep::of(ids, layout, heaps, m).unwrap_or_default(),
+            _ => StageKeep::default(),
+        };
+        self.since[s] = 0;
+    }
+
+    /// H23: what the recorder holds for `stage` is no longer known.
+    pub(crate) fn stage_forget(&mut self, stage: Stage) {
+        if let Some(k) = self.keep.get_mut(stage as usize) {
+            *k = StageKeep::default();
+        }
     }
 
     /// A bind of `pipeline` (with `stages` stages) under heaps generation
@@ -1574,6 +1754,9 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         twin_pending: Vec::new(),
         twin_fresh: Vec::new(),
         rt_pending: None,
+        rec_opt: false,
+        split_marks: SplitMarks::default(),
+        cpu_n: 0,
     };
     side.begin();
     Some(side)
@@ -1709,6 +1892,196 @@ impl Drop for RecTimer {
     }
 }
 
+// ---- H23: where `rec_draw` goes (the `vk h23 rec split (10 s)` line) ----
+
+/// H23: a draw's parts, in order (each a [`REC_SPLIT`] sum of time-stamp
+/// counter ticks of the split's samples, times their weight): the pipeline
+/// found (and the checks before it), the stages' arguments (`bind_stage`),
+/// the vertex and index buffers, the claims and notes after them, the
+/// recorder's draw (its state and the Vulkan calls), what is left.
+const SP_PIPE: usize = 0;
+const SP_BIND: usize = 1;
+const SP_IA: usize = 2;
+const SP_CLAIM: usize = 3;
+const SP_VK: usize = 4;
+const SP_TAIL: usize = 5;
+/// The sampled draws' whole ticks (weighted) and their count.
+const SP_DRAW: usize = 6;
+const SP_DRAW_N: usize = 7;
+/// The sampled dispatches' ticks (weighted) and their count.
+const SP_DISP: usize = 8;
+const SP_DISP_N: usize = 9;
+/// On-processor samples: the thread's cycles (`QueryThreadCycleTime`, less
+/// the query's own) against time-stamp ticks over the same calls.
+const SP_CPU_CYC: usize = 10;
+const SP_CPU_TSC: usize = 11;
+const SP_CPU_N: usize = 12;
+/// Stage binds kept by [`BindMemo::stage_keeps`] (across pipelines).
+const SP_KEPT_X: usize = 13;
+/// Graphics pipelines found by the 1-entry path, the list's cache, and
+/// those asked of `vkpipe::graphics` (with its wait).
+const SP_PIPE_FAST: usize = 14;
+const SP_PIPE_CACHE: usize = 15;
+const SP_PIPE_ASKED: usize = 16;
+/// Vertex slots and index buffers resolved; vertex and index sets that
+/// changed nothing (the bound views kept).
+const SP_VB_SLOTS: usize = 17;
+const SP_IB: usize = 18;
+const SP_VB_SAME: usize = 19;
+const SP_IB_SAME: usize = 20;
+const SP_N: usize = 21;
+
+/// H23: the split's shared sums (10 s, every recording thread's, added once
+/// a recording).
+static REC_SPLIT: [AtomicU64; SP_N] = [const { AtomicU64::new(0) }; SP_N];
+
+/// The processor's time-stamp counter (a few cycles, no system call).
+#[inline]
+fn tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: RDTSC has no preconditions on x86-64.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        BASE.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+}
+
+/// The calling thread's cycles so far (`QueryThreadCycleTime`).
+fn thread_cycles() -> u64 {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    let mut c = 0u64;
+    // SAFETY: the pseudo-handle of the calling thread; `c` is a valid out.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+    c
+}
+
+/// H23: which sample a call is ([`Side::split_this`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sampling {
+    None,
+    /// The split's, of this weight.
+    Split(u32),
+    /// The on-processor sample.
+    Cpu,
+}
+
+/// H23: a draw's split marks (`tsc` at each part's end; `[0]` its start),
+/// taken on the split's sample only.
+#[derive(Clone, Copy, Default)]
+struct SplitMarks {
+    on: bool,
+    at: [u64; 7],
+}
+
+impl SplitMarks {
+    #[inline]
+    fn mark(&mut self, i: usize) {
+        if self.on {
+            self.at[i] = tsc();
+        }
+    }
+}
+
+/// H23: when the split's line is next due (time-stamp ticks; 0: not yet
+/// started), and the (clock, ticks) it was last said at.
+static SPLIT_DUE: AtomicU64 = AtomicU64::new(0);
+static SPLIT_LAST: std::sync::Mutex<Option<(Instant, u64)>> = std::sync::Mutex::new(None);
+
+/// H23: says the split's line when 10 s have passed (or a replay's stats
+/// epoch moved). One relaxed load and a counter read when not due.
+fn split_log_maybe() {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let now = tsc();
+    let due = now >= SPLIT_DUE.load(Relaxed);
+    // A replay's new stats epoch says the line now (`victory_vk::stats_due`).
+    let forced = !due && victory_vk::stats_due(&SEEN);
+    if !due && !forced {
+        return;
+    }
+    let Ok(mut last) = SPLIT_LAST.try_lock() else {
+        return;
+    };
+    let clock = Instant::now();
+    let Some((then, then_tsc)) = *last else {
+        *last = Some((clock, now));
+        // Looked at again in ~1 s of a ≥1 GHz counter, then timed properly.
+        SPLIT_DUE.store(now.saturating_add(1 << 30), Relaxed);
+        return;
+    };
+    let ns = clock.duration_since(then).as_nanos() as f64;
+    let ticks = now.saturating_sub(then_tsc) as f64;
+    if ns <= 0.0 || ticks <= 0.0 {
+        return;
+    }
+    let per_ns = ticks / ns;
+    if ns < 10e9 && !forced {
+        let left = ((10e9 - ns) * per_ns) as u64;
+        SPLIT_DUE.store(now.saturating_add(left.max(1)), Relaxed);
+        return;
+    }
+    *last = Some((clock, now));
+    SPLIT_DUE.store(now.saturating_add((10e9 * per_ns) as u64), Relaxed);
+    drop(last);
+    let s: [u64; SP_N] = std::array::from_fn(|i| REC_SPLIT[i].swap(0, Relaxed));
+    let ms = |t: u64| t as f64 / per_ns / 1e6;
+    // A sample's weight is `rec_time_every` (fixed for the run): the
+    // weighted sums stand for every call, and a sampled call's mean is the
+    // sum over the weight and the samples.
+    let every = f64::from(rec_time_every());
+    let per = |t: u64, n: u64| {
+        if n == 0 {
+            0.0
+        } else {
+            t as f64 / per_ns / every / n as f64
+        }
+    };
+    let draw_w = s[SP_DRAW];
+    let disp_w = s[SP_DISP];
+    let oncpu = if s[SP_CPU_TSC] == 0 {
+        0.0
+    } else {
+        100.0 * s[SP_CPU_CYC] as f64 / s[SP_CPU_TSC] as f64
+    };
+    tracing::info!(
+        on = u8::from(crate::vkpipe::rec_opt_on()),
+        tsc_ghz = %format_args!("{per_ns:.2}"),
+        draw_ms = %format_args!("{:.0}", ms(draw_w)),
+        dispatch_ms = %format_args!("{:.0}", ms(disp_w)),
+        draw_split_ms = %format_args!(
+            "pipe={:.0} bind={:.0} ia={:.0} claim={:.0} vk={:.0} tail={:.0}",
+            ms(s[SP_PIPE]),
+            ms(s[SP_BIND]),
+            ms(s[SP_IA]),
+            ms(s[SP_CLAIM]),
+            ms(s[SP_VK]),
+            ms(s[SP_TAIL]),
+        ),
+        // Per sampled call (ns): the samples' unweighted means.
+        per_call_ns = %format_args!(
+            "draw={:.0} dispatch={:.0}",
+            per(draw_w, s[SP_DRAW_N]),
+            per(disp_w, s[SP_DISP_N]),
+        ),
+        samples = %format_args!("draws={} dispatches={} oncpu={}", s[SP_DRAW_N], s[SP_DISP_N], s[SP_CPU_N]),
+        oncpu_pct = %format_args!("{oncpu:.0}"),
+        stage_binds = %format_args!("kept_across_pipelines={}", s[SP_KEPT_X]),
+        pipes = %format_args!(
+            "fast={} list_cache={} asked={}",
+            s[SP_PIPE_FAST], s[SP_PIPE_CACHE], s[SP_PIPE_ASKED]
+        ),
+        ia = %format_args!(
+            "vb_slots_resolved={} ib_resolved={} vb_sets_same={} ib_sets_same={}",
+            s[SP_VB_SLOTS], s[SP_IB], s[SP_VB_SAME], s[SP_IB_SAME]
+        ),
+        "vk h23 rec split (10 s)"
+    );
+}
+
 impl Side {
     /// Begins a recording (`Recorder::begin`), or fails the list.
     fn begin(&mut self) {
@@ -1720,6 +2093,7 @@ impl Side {
         // alive any more).
         self.opt = record_opt_on();
         self.w28a = w28a_rec_opt();
+        self.rec_opt = crate::vkpipe::rec_opt_on();
         self.gfx_pipes.clear();
         self.last_gfx_fast = None;
         self.cmp_pipes.clear();
@@ -2110,7 +2484,18 @@ impl Side {
         self.pend.dispatches += 1;
         let every = self.time_this();
         if every == 0 {
-            self.dispatch_as(|rec| rec.dispatch(x, y, z));
+            match self.split_this() {
+                Sampling::None => self.dispatch_as(|rec| rec.dispatch(x, y, z)),
+                Sampling::Split(w) => {
+                    let t0 = tsc();
+                    self.dispatch_as(|rec| rec.dispatch(x, y, z));
+                    let d = tsc().saturating_sub(t0);
+                    let s = &mut self.pend.split;
+                    s[SP_DISP] += d * u64::from(w);
+                    s[SP_DISP_N] += 1;
+                }
+                Sampling::Cpu => self.on_cpu_sample(|s| s.dispatch_as(|rec| rec.dispatch(x, y, z))),
+            }
             return;
         }
         let t = std::time::Instant::now();
@@ -2132,6 +2517,47 @@ impl Side {
         }
     }
 
+    /// H23: whether a call [`Self::time_this`] did not time is one of the
+    /// split's samples (`Split`, of that weight: halfway between two timed
+    /// calls), or the on-processor sample (a quarter of the way, one cycle
+    /// in 8). Never the timed call, so neither sample's own reads reach
+    /// `REC_CPU_NS`.
+    #[inline]
+    fn split_this(&mut self) -> Sampling {
+        let every = rec_time_every();
+        if every < 8 {
+            return Sampling::None;
+        }
+        if self.time_tick == every / 2 {
+            return Sampling::Split(every);
+        }
+        if self.time_tick == every / 4 {
+            self.cpu_n = self.cpu_n.wrapping_add(1);
+            if self.cpu_n % 8 == 0 {
+                return Sampling::Cpu;
+            }
+        }
+        Sampling::None
+    }
+
+    /// H23: `call` with the thread's cycles and the time-stamp ticks it
+    /// took added to the on-processor sums. The cycles of one query (taken
+    /// twice in a row first) are taken off: a query's own system call is
+    /// partly counted on either side.
+    fn on_cpu_sample(&mut self, call: impl FnOnce(&mut Self)) {
+        let c0 = thread_cycles();
+        let c1 = thread_cycles();
+        let t0 = tsc();
+        call(self);
+        let t1 = tsc();
+        let c2 = thread_cycles();
+        let own = c1.saturating_sub(c0);
+        let s = &mut self.pend.split;
+        s[SP_CPU_CYC] += c2.saturating_sub(c1).saturating_sub(own);
+        s[SP_CPU_TSC] += t1.saturating_sub(t0);
+        s[SP_CPU_N] += 1;
+    }
+
     /// Adds [`Side::pend`] to the shared counters.
     fn flush_counts(&mut self) {
         let p = std::mem::take(&mut self.pend);
@@ -2150,6 +2576,13 @@ impl Side {
         if p.kept != 0 {
             count(C::StageKept, p.kept);
         }
+        // H23: the split's sums, once a recording.
+        for (c, &n) in REC_SPLIT.iter().zip(&p.split) {
+            if n != 0 {
+                c.fetch_add(n, Relaxed);
+            }
+        }
+        split_log_maybe();
     }
 
     /// A dispatch whose last call is `record`, made once the pipeline and the
@@ -2475,17 +2908,39 @@ impl Side {
                 self.res_viewport = now;
             }
         }
-        let v: Vec<vk::Viewport> = viewports.iter().map(viewport).collect();
+        // H23: on the stack (D3D12 sets at most 16; more go through a Vec).
+        let mut on_stack = [vk::Viewport::default(); STATE_ON_STACK];
+        let heap: Vec<vk::Viewport>;
+        let v: &[vk::Viewport] = if viewports.len() <= STATE_ON_STACK {
+            for (d, s) in on_stack.iter_mut().zip(viewports) {
+                *d = viewport(s);
+            }
+            &on_stack[..viewports.len()]
+        } else {
+            heap = viewports.iter().map(viewport).collect();
+            &heap
+        };
         if let Some(rec) = self.recorder() {
-            rec.set_viewports(&v);
+            rec.set_viewports(v);
         }
     }
 
     /// `RSSetScissorRects`.
     pub(crate) fn set_scissors(&mut self, rects: &[RECT]) {
-        let r: Vec<vk::Rect2D> = rects.iter().map(scissor).collect();
+        // H23: on the stack, as the viewports.
+        let mut on_stack = [vk::Rect2D::default(); STATE_ON_STACK];
+        let heap: Vec<vk::Rect2D>;
+        let r: &[vk::Rect2D] = if rects.len() <= STATE_ON_STACK {
+            for (d, s) in on_stack.iter_mut().zip(rects) {
+                *d = scissor(s);
+            }
+            &on_stack[..rects.len()]
+        } else {
+            heap = rects.iter().map(scissor).collect();
+            &heap
+        };
         if let Some(rec) = self.recorder() {
-            rec.set_scissors(&r);
+            rec.set_scissors(r);
         }
     }
 
@@ -2512,27 +2967,51 @@ impl Side {
 
     /// `IASetIndexBuffer` (none: cleared).
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.index = view.copied().unwrap_or_default();
+        let new = view.copied().unwrap_or_default();
+        let old = self.index;
+        self.index = new;
+        // H23: the same view set again changes nothing a draw resolves (the
+        // address snapshot is the recording's): the generation, and with it
+        // the bound index buffer, stay.
+        if self.rec_opt
+            && (old.address, old.size, old.format) == (new.address, new.size, new.format)
+        {
+            self.pend.split[SP_IB_SAME] += 1;
+            return;
+        }
         self.ib_gen = self.ib_gen.wrapping_add(1);
     }
 
     /// `IASetVertexBuffers` with views.
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        let mut changed = false;
         for (slot, v) in self.vertex.iter_mut().skip(start as usize).zip(views) {
+            changed |= !same_vertex(slot, v);
             *slot = *v;
+        }
+        // H23: as the index buffer's.
+        if self.rec_opt && !changed {
+            self.pend.split[SP_VB_SAME] += 1;
+            return;
         }
         self.vb_gen = self.vb_gen.wrapping_add(1);
     }
 
     /// `IASetVertexBuffers` with none: those slots are cleared.
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
+        let mut changed = false;
         for slot in self
             .vertex
             .iter_mut()
             .skip(start as usize)
             .take(count as usize)
         {
+            changed |= !same_vertex(slot, &VertexView::default());
             *slot = VertexView::default();
+        }
+        if self.rec_opt && !changed {
+            self.pend.split[SP_VB_SAME] += 1;
+            return;
         }
         self.vb_gen = self.vb_gen.wrapping_add(1);
     }
@@ -2667,7 +3146,29 @@ impl Side {
         self.pend.draws += 1;
         let every = self.time_this();
         if every == 0 {
-            self.draw_timed(draw);
+            match self.split_this() {
+                Sampling::None => self.draw_timed(draw),
+                Sampling::Split(w) => {
+                    // H23: the split's sample (its parts' marks, `SplitMarks`).
+                    self.split_marks = SplitMarks {
+                        on: true,
+                        at: [0; 7],
+                    };
+                    self.draw_timed(draw);
+                    let m = std::mem::take(&mut self.split_marks);
+                    // Only a draw that reached its end (not skipped) counts.
+                    if m.at[6] != 0 {
+                        let w = u64::from(w);
+                        let s = &mut self.pend.split;
+                        for (i, part) in m.at.windows(2).enumerate() {
+                            s[SP_PIPE + i] += part[1].saturating_sub(part[0]) * w;
+                        }
+                        s[SP_DRAW] += m.at[6].saturating_sub(m.at[0]) * w;
+                        s[SP_DRAW_N] += 1;
+                    }
+                }
+                Sampling::Cpu => self.on_cpu_sample(|s| s.draw_timed(draw)),
+            }
             return;
         }
         let t = std::time::Instant::now();
@@ -2677,6 +3178,7 @@ impl Side {
 
     /// [`Side::draw`] but its counts.
     fn draw_timed(&mut self, draw: Draw) {
+        self.split_marks.mark(0);
         self.res_draws = self.res_draws.wrapping_add(1);
         // Wave 17A: a draw may read or write anything deferred.
         self.flush_deferred();
@@ -2716,11 +3218,14 @@ impl Side {
             last_gfx_fast,
             stage_shaders,
             bake_pipe,
+            rec_opt,
+            split_marks,
             ..
         } = self;
         let b: &'static Backend = *b;
         let opt = *opt;
         let w28a = *w28a;
+        let rec_opt = *rec_opt;
         let Phase::Open(rec) = phase else {
             skip(Skip::Failed, "draw on a list that is not recording");
             return;
@@ -2795,6 +3300,7 @@ impl Side {
             && lg == *targets_gen
             && lr == ia_rects
         {
+            pend.split[SP_PIPE_FAST] += 1;
             *cached
         } else {
             let mut fmt_key = [0u32; 8];
@@ -2828,8 +3334,10 @@ impl Side {
                 None
             };
             let p = if let Some(p) = hit {
+                pend.split[SP_PIPE_CACHE] += 1;
                 p
             } else {
+                pend.split[SP_PIPE_ASKED] += 1;
                 let ticket = match crate::vkpipe::graphics(
                     vk,
                     &targets.formats,
@@ -2901,6 +3409,7 @@ impl Side {
                 }
             }
         };
+        split_marks.mark(1);
         let shaders = crate::pipeline::shaders_of(this);
         let bind_key = (*pipeline, roots_gen[0], *heaps_gen);
         let same_bind = *last_gfx_bind == Some(bind_key);
@@ -2920,6 +3429,8 @@ impl Side {
         if !same_bind {
             *last_gfx_bind = None;
             let memo_on = bind_memo_on() && !rec.crumbs_on() && !victory_vk::list::card_time::on();
+            // H23: the per-stage keep across pipelines (`BindMemo::stage_keeps`).
+            let keep_on = rec_opt && memo_on;
             partial = memo.start(memo_on, *pipeline, *heaps_gen, stages.len());
             if partial {
                 masks = memo.stages();
@@ -2968,22 +3479,47 @@ impl Side {
                     pend.kept += 1;
                     continue;
                 }
+                // H23: the recorder holds what this stage's bind would give
+                // (another pipeline bound it from the same shader and layout
+                // under these heaps, none of its roots set since): its mask,
+                // as a bind would have found it.
+                if keep_on
+                    && let Some(mask) = memo.stage_keeps(p.stage, shader, &p.root, *heaps_gen)
+                {
+                    pend.split[SP_KEPT_X] += 1;
+                    if i < MEMO_STAGES {
+                        masks[i] = Some(mask);
+                    }
+                    continue;
+                }
                 args.missed.set(false);
                 if let Err(why) = args.bind_stage(snap, rec, p.stage, shader, &p.root) {
+                    // (Nothing was given to the recorder; forgotten anyway.)
+                    memo.stage_forget(p.stage);
                     let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
                     skip_shaders(why, "draw", &hashes);
                     return;
                 }
                 pend.binds += 1;
+                let mask = if args.missed.get() {
+                    None
+                } else {
+                    shader_stage_roots(shader, opt)
+                };
                 if i < MEMO_STAGES {
-                    masks[i] = if args.missed.get() {
-                        None
-                    } else {
-                        shader_stage_roots(shader, opt)
-                    };
+                    masks[i] = mask;
+                }
+                // H23: what the recorder now holds for the stage. Taken at
+                // every bind of the recording (with `rec_opt`, fixed for it),
+                // not only when `keep_on`: `bind_memo_on` can flip inside a
+                // recording, and a keep not replaced at a bind made while it
+                // was off would describe arguments the stage no longer holds.
+                if rec_opt {
+                    memo.stage_done(p.stage, shader, &p.root, *heaps_gen, mask);
                 }
             }
         }
+        split_marks.mark(2);
         if let Some(primitive) = primitive {
             // The vertex buffers the input layout reads, and the index
             // buffer of an indexed draw (T2.7: the layout's slots found when
@@ -3014,6 +3550,7 @@ impl Side {
                         slot as u32,
                         &[(r.buffer, r.offset, u64::from(v.size), u64::from(v.stride))],
                     );
+                    pend.split[SP_VB_SLOTS] += 1;
                 }
                 *last_vb_bound = Some((used, *vb_gen));
             }
@@ -3034,9 +3571,11 @@ impl Side {
                 rec.note_named_as(Range::new(index.address, u64::from(index.size)), "index");
                 rec.set_index_buffer(r.buffer, r.offset, u64::from(index.size), ty);
                 *last_ib_bound = Some(*ib_gen);
+                pend.split[SP_IB] += 1;
             }
             rec.set_topology(primitive);
         }
+        split_marks.mark(3);
         // Wave H8e: check once whether any shader in this graphics pipeline
         // has table UAVs (95%+ of graphics pipelines have none); skips all
         // three table-UAV walks (`pooled_uavs`, `back_uavs`, `claim_table_uavs`)
@@ -3134,6 +3673,7 @@ impl Side {
             }
             *last_gfx_bind = Some(bind_key);
         }
+        split_marks.mark(4);
         rec.set_pipeline(&pipe);
         if rect {
             count(C::RectDraws, 1);
@@ -3173,6 +3713,7 @@ impl Side {
                 call.record(rec, yz_fix, audit)
             }
         }
+        split_marks.mark(5);
         // (Wave 12B: with `opt`, the diagnostics below are asked once a
         // draw whether they are on at all, not per target or shader.)
         if !opt || crate::vk_tex::alias_watch::on() {
@@ -3264,6 +3805,7 @@ impl Side {
             let ids: Vec<u64> = targets.notes.iter().map(|t| t.id).collect();
             say_tables("draw", &ids, &shaders, &roots[0], heaps);
         }
+        split_marks.mark(6);
     }
 }
 
@@ -4063,6 +4605,14 @@ pub(crate) enum Draw {
 
 /// The most colour targets a set has.
 const MAX_COLORS: usize = 8;
+
+/// H23: viewports or scissors converted on the stack (D3D12's most, 16).
+const STATE_ON_STACK: usize = 16;
+
+/// H23: whether two vertex views are the same view.
+fn same_vertex(a: &VertexView, b: &VertexView) -> bool {
+    (a.address, a.size, a.stride) == (b.address, b.size, b.stride)
+}
 
 /// The stage's name as `pipeline::Shader` keeps it.
 fn stage_name(stage: Stage) -> &'static str {
@@ -6349,6 +6899,15 @@ fn gfx_wait_limit() -> Option<Duration> {
 }
 
 fn wait_ticket_kind(b: &Backend, ticket: Ticket, graphics: bool) -> Result<Pipeline, Wait> {
+    // H23: a pipeline already made is taken as the wait's first look takes
+    // it, without the wait's clock reads and the thread's budget (a wait of
+    // no time spends none of it; a window the clock would have rolled is
+    // rolled by the next real wait just the same).
+    if crate::vkpipe::rec_opt_on()
+        && let Some(Ok(p)) = b.compile.get(ticket)
+    {
+        return Ok(p);
+    }
     let start = Instant::now();
     if wait_pipelines_on() {
         return wait_ticket_for(b, ticket, start, None);
@@ -9611,6 +10170,290 @@ mod tests {
             bound * 2 < binds,
             "the memo kept most stages: {bound} of {binds} bound"
         );
+    }
+
+    // ---- H23 (`VICTORY_VK_REC_OPT`, CPU) ------------------------------------------------------
+
+    fn h23_layout(words: u32, views: &[(u32, RootViewKind)]) -> RootLayout {
+        RootLayout {
+            user_data_words: words,
+            root_views: views.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    // A stage keep holds only for the same shader and translation, the same layout (word count
+    // and views), the same heaps, and none of its roots set since; a stage given in full with
+    // no mask, or a layout past `KEEP_VIEWS`, is never kept.
+    #[test]
+    fn vk_cpu_h23_a_stage_keep_needs_the_same_shader_layout_heaps_and_roots() {
+        let l = h23_layout(3, &[(0, RootViewKind::Cbv), (1, RootViewKind::Srv)]);
+        let mut m = BindMemo::default();
+        let ids = (0x1000, 0x2000);
+        let mask = root_bit(3) | root_bit(70);
+        assert_eq!(
+            m.stage_keeps_ids(Stage::Vertex, ids, &l, 1),
+            None,
+            "nothing kept"
+        );
+        m.stage_done_ids(Stage::Vertex, Some(ids), &l, 1, Some(mask));
+        assert_eq!(m.stage_keeps_ids(Stage::Vertex, ids, &l, 1), Some(mask));
+        // Another stage keeps its own.
+        assert_eq!(m.stage_keeps_ids(Stage::Pixel, ids, &l, 1), None);
+        assert_eq!(
+            m.stage_keeps_ids(Stage::Vertex, (0x1000, 0x2001), &l, 1),
+            None
+        );
+        assert_eq!(
+            m.stage_keeps_ids(Stage::Vertex, (0x1001, 0x2000), &l, 1),
+            None
+        );
+        assert_eq!(m.stage_keeps_ids(Stage::Vertex, ids, &l, 2), None, "heaps");
+        for other in [
+            h23_layout(4, &[(0, RootViewKind::Cbv), (1, RootViewKind::Srv)]),
+            h23_layout(3, &[(0, RootViewKind::Cbv), (1, RootViewKind::Uav)]),
+            h23_layout(3, &[(0, RootViewKind::Cbv), (2, RootViewKind::Srv)]),
+            h23_layout(3, &[(0, RootViewKind::Cbv)]),
+            h23_layout(
+                3,
+                &[
+                    (0, RootViewKind::Cbv),
+                    (1, RootViewKind::Srv),
+                    (2, RootViewKind::Srv),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                m.stage_keeps_ids(Stage::Vertex, ids, &other, 1),
+                None,
+                "{other:?}"
+            );
+        }
+        // Parts of the layout `bind_stage` does not read do not matter.
+        let mut same = l.clone();
+        same.push_base = 64;
+        same.bounded = 1;
+        assert_eq!(m.stage_keeps_ids(Stage::Vertex, ids, &same, 1), Some(mask));
+        // A root it does not read leaves it; one it reads (or any from 63 up) does not.
+        m.set(5);
+        assert_eq!(m.stage_keeps_ids(Stage::Vertex, ids, &l, 1), Some(mask));
+        m.set(90);
+        assert_eq!(m.stage_keeps_ids(Stage::Vertex, ids, &l, 1), None);
+        m.stage_done_ids(Stage::Vertex, Some(ids), &l, 1, Some(mask));
+        m.set(3);
+        assert_eq!(m.stage_keeps_ids(Stage::Vertex, ids, &l, 1), None);
+        // A complete bind of the T2.7 memo does not clear what a stage was set since.
+        m.done(1, 1, [None; MEMO_STAGES], None);
+        assert_eq!(m.stage_keeps_ids(Stage::Vertex, ids, &l, 1), None);
+        // No mask (a miss, or what roots do not say), or no translation: nothing kept.
+        m.stage_done_ids(Stage::Vertex, Some(ids), &l, 1, None);
+        assert_eq!(m.stage_keeps_ids(Stage::Vertex, ids, &l, 1), None);
+        m.stage_done_ids(Stage::Vertex, Some(ids), &l, 1, Some(mask));
+        m.stage_done_ids(Stage::Vertex, None, &l, 1, Some(mask));
+        assert_eq!(m.stage_keeps_ids(Stage::Vertex, ids, &l, 1), None);
+        // Forgotten.
+        m.stage_done_ids(Stage::Vertex, Some(ids), &l, 1, Some(mask));
+        m.stage_forget(Stage::Vertex);
+        assert_eq!(m.stage_keeps_ids(Stage::Vertex, ids, &l, 1), None);
+        // A layout with more root views than a keep holds.
+        let views: Vec<(u32, RootViewKind)> = (0..=KEEP_VIEWS as u32)
+            .map(|r| (r, RootViewKind::Srv))
+            .collect();
+        let wide = h23_layout(3, &views);
+        m.stage_done_ids(Stage::Vertex, Some(ids), &wide, 1, Some(mask));
+        assert_eq!(m.stage_keeps_ids(Stage::Vertex, ids, &wide, 1), None);
+    }
+
+    /// One stage of a model pipeline for the H23 model: its Vulkan stage, its shader (by id),
+    /// its user data and its layout.
+    type H23Stage = (Stage, usize, Vec<UserData>, RootLayout);
+
+    /// What the model recorder holds for a Vulkan stage: the shader, the layout and the words
+    /// it was last given.
+    type H23Held = Option<(usize, RootLayout, Vec<u32>)>;
+
+    /// The draw path's bind as `Side::draw_timed` makes it with H23 (`keep`) or without, over a
+    /// model recorder that keeps each Vulkan stage's arguments until that stage is given
+    /// arguments again, whatever the pipeline. Returns (stages given, stages kept by H23).
+    #[allow(clippy::too_many_arguments)]
+    fn h23_model_bind(
+        memo: &mut BindMemo,
+        last: &mut Option<(usize, u64, u64)>,
+        recorder: &mut [H23Held; KEEP_STAGES],
+        pipeline: usize,
+        generation: u64,
+        heap: u64,
+        stages: &[H23Stage],
+        roots: &[Root],
+        keep: bool,
+    ) -> (usize, usize) {
+        let key = (pipeline, generation, heap);
+        if *last == Some(key) {
+            return (0, 0);
+        }
+        *last = None;
+        let partial = memo.start(true, pipeline, heap, stages.len());
+        let mut masks = if partial {
+            memo.stages()
+        } else {
+            [None; MEMO_STAGES]
+        };
+        let (mut bound, mut kept) = (0, 0);
+        for (i, (stage, id, data, layout)) in stages.iter().enumerate() {
+            if memo.keeps(partial, i) {
+                continue;
+            }
+            let ids = (*id, *id + 1);
+            if keep && let Some(m) = memo.stage_keeps_ids(*stage, ids, layout, heap) {
+                masks[i] = Some(m);
+                kept += 1;
+                continue;
+            }
+            let words = user_words(
+                data,
+                layout.user_data_words as usize,
+                roots,
+                |_| Some(heap),
+                |_| None,
+                None,
+            )
+            .expect("no memory path")
+            .words
+            .to_vec();
+            recorder[*stage as usize] = Some((*id, layout.clone(), words));
+            bound += 1;
+            let mask = stage_roots(&stage_host(data.clone(), Vec::new(), Vec::new()));
+            masks[i] = mask;
+            memo.stage_done_ids(*stage, Some(ids), layout, heap, mask);
+        }
+        memo.done(pipeline, heap, masks, None);
+        *last = Some(key);
+        (bound, kept)
+    }
+
+    // Exactness of the keep across pipelines: over a long random run of root calls, pipeline
+    // changes between pipelines that share shaders (some with another layout for the same
+    // shader) and heap changes, the model recorder holds after every draw, for each stage of
+    // the draw's pipeline, exactly what a full bind of that stage gives; and the keep gives a
+    // good share of the stages T2.7 alone gives again.
+    #[test]
+    fn vk_cpu_h23_stage_keeps_across_pipelines_give_the_words_of_a_full_bind() {
+        let t = |slot: u8, dword: u32, i: u32| user(i, slot, RootType::Table, dword);
+        let k = |slot: u8, dword: u32, i: u32| user(i, slot, RootType::Constants, dword);
+        let l2 = h23_layout(2, &[(0, RootViewKind::Cbv)]);
+        let l3 = h23_layout(3, &[(0, RootViewKind::Cbv)]);
+        let l2b = h23_layout(2, &[(1, RootViewKind::Cbv)]);
+        // Shaders: vertex 1 and 2, pixel 10 and 11, geometry 20.
+        let vs1 = vec![k(0, 0, 0), t(1, 0, 1)];
+        let vs2 = vec![k(0, 1, 0)];
+        let ps10 = vec![t(2, 0, 0), k(3, 0, 1)];
+        let ps11 = vec![t(4, 0, 0), k(3, 1, 1), k(5, 0, 2)];
+        let gs20 = vec![k(6, 0, 0)];
+        let s = |st: Stage, id: usize, d: &Vec<UserData>, l: &RootLayout| -> H23Stage {
+            (st, id, d.clone(), l.clone())
+        };
+        let pipes: Vec<Vec<H23Stage>> = vec![
+            vec![
+                s(Stage::Vertex, 1, &vs1, &l2),
+                s(Stage::Pixel, 10, &ps10, &l2),
+            ],
+            vec![
+                s(Stage::Vertex, 1, &vs1, &l2),
+                s(Stage::Pixel, 11, &ps11, &l3),
+            ],
+            vec![
+                s(Stage::Vertex, 2, &vs2, &l2),
+                s(Stage::Pixel, 10, &ps10, &l2),
+            ],
+            vec![
+                s(Stage::Vertex, 1, &vs1, &l2),
+                s(Stage::Geometry, 20, &gs20, &l2),
+                s(Stage::Pixel, 11, &ps11, &l3),
+            ],
+            // The same vertex shader with another layout: never kept from the others.
+            vec![
+                s(Stage::Vertex, 1, &vs1, &l2b),
+                s(Stage::Pixel, 10, &ps10, &l3),
+            ],
+        ];
+        for keep in [false, true] {
+            let mut roots = Vec::new();
+            let mut generation = 0u64;
+            let mut memo = BindMemo::default();
+            let mut spare = Vec::new();
+            let mut last = None;
+            let mut rec: [H23Held; KEEP_STAGES] = Default::default();
+            let (mut pipe, mut heap) = (0usize, 0x1_0000u64);
+            let (mut bound, mut kept) = (0usize, 0usize);
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut next = |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            for _ in 0..30_000 {
+                let slot = next(7) as u32;
+                let r = RootsMut {
+                    roots: &mut roots,
+                    generation: &mut generation,
+                    memo: &mut memo,
+                    spare: &mut spare,
+                };
+                match next(12) {
+                    0..=1 => put_root(r, slot, Root::Table(0x1_0000 + 0x40 * next(4)), true),
+                    2 => put_root(r, slot, Root::View(0x9000 + next(3)), true),
+                    3..=4 => {
+                        let n = 1 + next(4) as usize;
+                        let v: Vec<u32> = (0..n).map(|_| next(3) as u32).collect();
+                        put_constants(r, slot, &v, next(2) as u32, true);
+                    }
+                    5..=9 => pipe = next(pipes.len() as u64) as usize,
+                    10 if next(16) == 0 => heap = 0x1_0000 - 0x100 * next(2),
+                    _ => {}
+                }
+                let stages = &pipes[pipe];
+                let (b, kx) = h23_model_bind(
+                    &mut memo,
+                    &mut last,
+                    &mut rec,
+                    0x100 + pipe,
+                    generation,
+                    heap,
+                    stages,
+                    &roots,
+                    keep,
+                );
+                bound += b;
+                kept += kx;
+                for (stage, id, data, layout) in stages {
+                    let full = user_words(
+                        data,
+                        layout.user_data_words as usize,
+                        &roots,
+                        |_| Some(heap),
+                        |_| None,
+                        None,
+                    )
+                    .expect("no memory path")
+                    .words
+                    .to_vec();
+                    assert_eq!(
+                        rec[*stage as usize],
+                        Some((*id, layout.clone(), full)),
+                        "keep {keep}, pipeline {pipe}, stage {stage:?}"
+                    );
+                }
+            }
+            if keep {
+                assert!(
+                    kept * 5 > bound,
+                    "the keep across pipelines kept a good share: {kept} kept, {bound} bound"
+                );
+            } else {
+                assert_eq!(kept, 0);
+            }
+        }
     }
 
     // ---- Wave 12B (`VICTORY_VK_RECORD_OPT`, CPU) ---------------------------------------------

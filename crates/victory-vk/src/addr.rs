@@ -385,6 +385,19 @@ impl AddrTable {
     /// arena glue's hook, which imports memory: tens of ms).
     pub fn resolve(&self, addr: u64, len: u64) -> std::result::Result<Resolved, Miss> {
         let (r, home) = self.ranges.lookup(addr).ok_or(Miss::Homeless(addr))?;
+        self.resolve_in(r, home, addr, len)
+    }
+
+    /// [`resolve`](Self::resolve) of `[addr, addr + len)` once its home `(r,
+    /// home)` was looked up (H23: [`resolve_open`](Self::resolve_open) looked
+    /// the range table up twice, once for the length and once here).
+    fn resolve_in(
+        &self,
+        r: Range,
+        home: victory_mem::Home,
+        addr: u64,
+        len: u64,
+    ) -> std::result::Result<Resolved, Miss> {
         let end = addr.saturating_add(len);
         if end > r.end {
             return Err(Miss::Straddles(Range { start: addr, end }));
@@ -483,7 +496,8 @@ impl AddrTable {
                 }));
             }
         }
-        self.resolve(addr, len)
+        // (The home of `addr` is the one found above: one lookup, H23.)
+        self.resolve_in(r, home, addr, len)
     }
 }
 
@@ -798,6 +812,162 @@ mod tests {
         // An open view inside the import ends where the import does.
         let r = t.resolve_open(0x7_000F_0000).unwrap();
         assert_eq!((r.offset, r.room), (0xF_0000, 0x1_0000));
+    }
+
+    // H23: `resolve_open` looks the range table up once; it answers exactly
+    // as the two-lookup form it replaced (the length from the home and the
+    // arena, then `resolve`) for every kind of address: inside, at the end
+    // of a lazily imported arena, past it, homeless, and unbound.
+    #[test]
+    fn vk_cpu_h23_open_resolve_with_one_lookup_matches_the_two_lookup_form() {
+        fn two_lookups(t: &AddrTable, addr: u64) -> std::result::Result<Resolved, Miss> {
+            let (r, home) = t.ranges.lookup(addr).ok_or(Miss::Homeless(addr))?;
+            let mut len = r.end - addr;
+            if let Some(arena) = t.arenas.get(&home.arena)
+                && let Some(offset) = home.offset.checked_add(addr - r.start)
+            {
+                len = len.min(arena.size.saturating_sub(offset));
+                if len == 0 {
+                    return Err(Miss::Straddles(Range {
+                        start: addr,
+                        end: addr + 1,
+                    }));
+                }
+            }
+            t.resolve(addr, len)
+        }
+        let home = |arena, offset| Home {
+            class: Class::Section,
+            kind: Kind::CardOnly,
+            arena: ArenaId(arena),
+            offset,
+        };
+        let mut ranges = victory_mem::RangeTable::new();
+        ranges
+            .insert(Range::new(0x7_0000_0000, 0x40_0000), home(9, 0))
+            .unwrap();
+        ranges
+            .insert(Range::new(0x7_0040_0000, 0x2_0000), home(5, 0x40_0000))
+            .unwrap();
+        // No Vulkan object for arena 6: unbound.
+        ranges
+            .insert(Range::new(0x8_0000_0000, 0x1000), home(6, 0))
+            .unwrap();
+        let mut t = AddrTable::new(std::sync::Arc::new(ranges));
+        t.add_arena(
+            ArenaId(9),
+            ArenaVk {
+                buffer: vk::Buffer::from_raw(9),
+                address: 0x9000_0000,
+                size: 0x10_0000,
+            },
+        );
+        t.add_arena(
+            ArenaId(5),
+            ArenaVk {
+                buffer: vk::Buffer::from_raw(5),
+                address: 0x1_0000_0000,
+                size: 1 << 37,
+            },
+        );
+        let addrs = [
+            0x6_FFFF_FFFF,
+            0x7_0000_0000,
+            0x7_0000_0010,
+            0x7_000F_0000,
+            0x7_000F_FFFF,
+            0x7_0010_0000,
+            0x7_0020_0000,
+            0x7_003F_FFFF,
+            0x7_0040_0000,
+            0x7_0041_0003,
+            0x7_0041_FFFF,
+            0x7_0042_0000,
+            0x8_0000_0000,
+            0x8_0000_0FFF,
+            0x8_0000_1000,
+            u64::MAX,
+        ];
+        for a in addrs {
+            assert_eq!(t.resolve_open(a), two_lookups(&t, a), "address {a:#x}");
+        }
+    }
+
+    // H23 bench (`--ignored`, release): `resolve_open` against the two-lookup form over a
+    // table of 64k homes (the title's homes are tens of thousands), random root-view addresses.
+    #[test]
+    #[ignore]
+    fn vk_cpu_h23_bench_open_resolve() {
+        fn two_lookups(t: &AddrTable, addr: u64) -> std::result::Result<Resolved, Miss> {
+            let (r, home) = t.ranges.lookup(addr).ok_or(Miss::Homeless(addr))?;
+            let mut len = r.end - addr;
+            if let Some(arena) = t.arenas.get(&home.arena)
+                && let Some(offset) = home.offset.checked_add(addr - r.start)
+            {
+                len = len.min(arena.size.saturating_sub(offset));
+            }
+            t.resolve(addr, len)
+        }
+        const HOMES: u64 = 1 << 16;
+        let mut ranges = victory_mem::RangeTable::new();
+        for i in 0..HOMES {
+            let home = Home {
+                class: Class::Section,
+                kind: Kind::CardOnly,
+                arena: ArenaId((i % 64) as u32),
+                offset: (i / 64) * 0x10_0000,
+            };
+            ranges
+                .insert(Range::new(0x1_0000_0000 + i * 0x10_0000, 0x10_0000), home)
+                .unwrap();
+        }
+        let mut t = AddrTable::new(std::sync::Arc::new(ranges));
+        for a in 0..64u32 {
+            t.add_arena(
+                ArenaId(a),
+                ArenaVk {
+                    buffer: vk::Buffer::from_raw(u64::from(a) + 1),
+                    address: 0x10_0000_0000 * (u64::from(a) + 1),
+                    size: 1 << 36,
+                },
+            );
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let addrs: Vec<u64> = (0..1 << 20)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                0x1_0000_0000 + (seed % (HOMES * 0x10_0000)) / 16 * 16
+            })
+            .collect();
+        // Best of 9 rounds each (a shared build server), the two forms alternating; random
+        // addresses (cold) and one address again and again (the binary search's lines hot).
+        let n = addrs.len() as f64;
+        for (what, hot) in [("random", false), ("same address", true)] {
+            let (mut best_two, mut best_one) = (f64::MAX, f64::MAX);
+            for _ in 0..9 {
+                let pick = |i: usize| if hot { addrs[0] } else { addrs[i] };
+                let t0 = std::time::Instant::now();
+                let mut acc = 0u64;
+                for i in 0..addrs.len() {
+                    let a = std::hint::black_box(pick(i));
+                    acc = acc.wrapping_add(two_lookups(&t, a).map_or(0, |r| r.address));
+                }
+                best_two = best_two.min(t0.elapsed().as_nanos() as f64 / n);
+                let t1 = std::time::Instant::now();
+                let mut acc2 = 0u64;
+                for i in 0..addrs.len() {
+                    let a = std::hint::black_box(pick(i));
+                    acc2 = acc2.wrapping_add(t.resolve_open(a).map_or(0, |r| r.address));
+                }
+                best_one = best_one.min(t1.elapsed().as_nanos() as f64 / n);
+                assert_eq!(acc, acc2);
+            }
+            eprintln!(
+                "h23 bench {what}: two lookups {best_two:.1} ns/op, one lookup {best_one:.1} ns/op (best of 9)"
+            );
+        }
     }
 
     // XLAT-2: a snapshot diff stamps only the homes that moved (unmapped,
