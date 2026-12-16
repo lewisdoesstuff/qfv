@@ -230,6 +230,7 @@ mod clobber;
 mod dead_drain;
 mod eager_super;
 mod feed;
+mod h31;
 mod id_map;
 pub(crate) mod mips;
 mod res_skip;
@@ -2245,6 +2246,11 @@ struct WalkBudget {
     /// A test's budget: over after this many batches.
     #[cfg(test)]
     test_batches: Option<u32>,
+    /// H31: a test's mid-batch budget: over once this many turns of a
+    /// batch started (read on the caller's thread at `begin`; the pool's
+    /// threads see the field).
+    #[cfg(test)]
+    test_mid: Option<usize>,
 }
 
 impl WalkBudget {
@@ -2257,6 +2263,7 @@ impl WalkBudget {
                 used_before: 0,
                 first: true,
                 test_batches: Some(n),
+                test_mid: TEX_BUDGET_MID_TEST.with(std::cell::Cell::get),
             };
         }
         let limit_us = tex_budget_us();
@@ -2268,6 +2275,8 @@ impl WalkBudget {
             first: false,
             #[cfg(test)]
             test_batches: None,
+            #[cfg(test)]
+            test_mid: None,
         };
         if limit_us == 0 || frame <= 600 {
             return b;
@@ -2301,6 +2310,25 @@ impl WalkBudget {
         self.used_before + t.elapsed().as_micros() as u64 >= self.limit_us
     }
 
+    /// H31 (`VICTORY_VK_TEX_BUDGET_MID`): whether a batch starts no more
+    /// turns, `done` batches done before it in this call and `started` of
+    /// its turns started. As [`Self::over`], with the same progress rule:
+    /// the frame's first batch always starts its first turn (so every frame
+    /// uploads something, however big), and only a budget that is on stops.
+    fn over_mid(&self, done: u32, started: usize) -> bool {
+        let Some(t) = self.start else {
+            return false;
+        };
+        if self.first && done == 0 && started == 0 {
+            return false;
+        }
+        #[cfg(test)]
+        if self.test_batches.is_some() {
+            return self.test_mid.is_some_and(|k| started >= k);
+        }
+        self.used_before + t.elapsed().as_micros() as u64 >= self.limit_us
+    }
+
     /// The call's time, into the frame's.
     fn end(&self) {
         #[cfg(test)]
@@ -2311,6 +2339,18 @@ impl WalkBudget {
             BUDGET_USED_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         }
     }
+}
+
+/// How a batch of the parallel walk ended ([`Textures::run_batch_par`]).
+struct BatchEnd {
+    /// The staging ring refused room: the walk stops.
+    full: bool,
+    /// H31: the budget stopped it before every turn started (the walk
+    /// stops, as a budget stop between batches).
+    mid_stop: bool,
+    /// The lowest id of a texture the batch took and never started (put
+    /// back for the next walk).
+    first_unstarted: Option<TextureId>,
 }
 
 /// The walk's next pending texture. `rotate` (a budget is on): the first at
@@ -2346,6 +2386,10 @@ thread_local! {
     /// batches; `None`: the env's).
     static TEX_BATCH_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static TEX_BUDGET_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// H31: with `TEX_BUDGET_TEST`, a batch starts no more turns once this
+    /// many started (`WalkBudget::over_mid`; `None`: never).
+    static TEX_BUDGET_MID_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
     /// A test's choice of walk (`None`: the env's).
     static TEX_PAR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEX_PAR_THREADS_TEST: std::cell::Cell<Option<usize>> =
@@ -5244,6 +5288,9 @@ impl Textures {
         let Some(card) = self.card.get() else {
             return;
         };
+        // H31: this call's wall and parts (`vk h31 tex_hook:`), counted when
+        // it ends.
+        let _h31 = h31::Call::begin();
         // This call's sequence number (the release it is part of): a swap's
         // phase 1 reads the counter before its copy is ordered, and every
         // call numbered above that is outside what the copy carries.
@@ -5253,7 +5300,7 @@ impl Textures {
         let hold = coalesce_hold_on();
         let hold_frame = crate::frame::current() as u32;
         {
-            let mut table = lock(&self.table);
+            let mut table = h31::lock_timed(&self.table);
             if !table.held.is_empty() && table.held_frame != hold_frame {
                 let held = std::mem::take(&mut table.held);
                 for (id, subs) in held {
@@ -5309,7 +5356,7 @@ impl Textures {
         let mut done = 0u32;
         let mut budget_stop = false;
         let mut cursor = if rotate {
-            lock(&self.table).budget_cursor
+            h31::lock_timed(&self.table).budget_cursor
         } else {
             0
         };
@@ -5337,7 +5384,7 @@ impl Textures {
                 let t_col = std::time::Instant::now();
                 let mut took: Vec<(Work, Option<std::sync::Weak<VkTexture>>)> = Vec::new();
                 {
-                    let mut table = lock(&self.table);
+                    let mut table = h31::lock_timed(&self.table);
                     while took.len() < batch_max {
                         let Some((id, subs)) = pop_pending(&mut table.pending, &mut cursor, rotate)
                         else {
@@ -5395,16 +5442,16 @@ impl Textures {
                     }
                     items.push((w, t));
                 }
-                TEX_HOOK_STATS
-                    .collect_ns
-                    .fetch_add(t_col.elapsed().as_nanos() as u64, Relaxed);
+                let col_ns = t_col.elapsed().as_nanos() as u64;
+                TEX_HOOK_STATS.collect_ns.fetch_add(col_ns, Relaxed);
+                h31::add(h31::C::CollectNs, col_ns);
                 if n_took == 0 {
                     break;
                 }
                 if items.is_empty() {
                     continue;
                 }
-                let full = self.run_batch_par(
+                let end = self.run_batch_par(
                     &**card,
                     rec,
                     seq,
@@ -5414,18 +5461,29 @@ impl Textures {
                     &mut back,
                     &mut deferred,
                     if hold { Some(&mut held) } else { None },
+                    &budget,
+                    done,
                 );
                 done += 1;
-                if full {
+                if end.full {
                     stopped = true;
+                }
+                if end.mid_stop {
+                    // H31: as a budget stop before the next batch; the turns
+                    // it never started are the first the next walk pops.
+                    stopped = true;
+                    budget_stop = true;
+                    if let Some(id) = end.first_unstarted {
+                        cursor = id.0;
+                    }
                 }
             }
             if !emit.is_empty() {
                 let t_emit = std::time::Instant::now();
                 emit_grouped(&**card, rec, std::mem::take(&mut emit), uploads);
-                TEX_HOOK_STATS
-                    .emit_ns
-                    .fetch_add(t_emit.elapsed().as_nanos() as u64, Relaxed);
+                let ns = t_emit.elapsed().as_nanos() as u64;
+                TEX_HOOK_STATS.emit_ns.fetch_add(ns, Relaxed);
+                h31::add(h31::C::EmitNs, ns);
             }
             if stopped {
                 for id in fresh_iter {
@@ -5599,7 +5657,7 @@ impl Textures {
         budget.end();
         let mut skipped = 0;
         {
-            let mut table = lock(&self.table);
+            let mut table = h31::lock_timed(&self.table);
             if budget_stop {
                 // The next budgeted walk starts after the last texture this
                 // one popped (W42-2: no texture waits behind ids marked
@@ -5852,7 +5910,9 @@ impl Textures {
         if self.stale_on.load(Relaxed) && self.go_stale(card, &t, &BTreeSet::new(), &ranges, true) {
             return false;
         }
+        let t_rearm = std::time::Instant::now();
         card.rearm_source(id);
+        h31::note_rearm(t_rearm.elapsed().as_nanos() as u64);
         self.counts.src_rearms.fetch_add(1, Relaxed);
         // As in `visit`: the marks of a [`BACK_EXEMPT`] texture are its
         // texback landings'.
@@ -6049,9 +6109,9 @@ impl Textures {
             }
             let t_rearm = std::time::Instant::now();
             card.rearm_source(item.id);
-            TEX_HOOK_STATS
-                .rearm_cpu_ns
-                .fetch_add(t_rearm.elapsed().as_nanos() as u64, Relaxed);
+            let rearm_ns = t_rearm.elapsed().as_nanos() as u64;
+            TEX_HOOK_STATS.rearm_cpu_ns.fetch_add(rearm_ns, Relaxed);
+            h31::note_rearm(rearm_ns);
             self.counts.src_rearms.fetch_add(1, Relaxed);
             // Main 12-03 (runs 1250/1253: the HUD glyphs drawn early in
             // the load lost, a different set each run; the sky LUTs once
@@ -6354,6 +6414,8 @@ impl Textures {
                 }
                 TEX_HOOK_STATS.items.fetch_add(1, Relaxed);
                 TEX_HOOK_STATS.bytes.fetch_add(actual_bytes, Relaxed);
+                h31::add(h31::C::Uploads, 1);
+                h31::add(h31::C::Bytes, actual_bytes);
                 if bypass {
                     TEX_HOOK_STATS
                         .hash_bypass_bytes
@@ -6447,6 +6509,13 @@ impl Textures {
     /// left in `emit` for the next batch's first thread
     /// (`VICTORY_VK_TEX_EMIT_OVERLAP`, on; `=0`: recorded here). True if the
     /// ring refused room (the walk stops).
+    ///
+    /// H31: the turns run on the texture claim pool
+    /// (`VICTORY_VK_TEX_POOL`, [`h31`]; the previous batch's card halves are
+    /// its caller's lead), and (`VICTORY_VK_TEX_BUDGET_MID`) a turn starts
+    /// only while `budget` (`done` batches before this one in the call)
+    /// allows it; turns not started go back as the ring's do, and the end
+    /// says so ([`BatchEnd`]).
     #[allow(clippy::too_many_arguments)]
     fn run_batch_par(
         &self,
@@ -6459,7 +6528,9 @@ impl Textures {
         back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
         deferred: &mut BTreeMap<TextureId, BTreeSet<u32>>,
         mut held: Option<&mut BTreeMap<TextureId, BTreeSet<u32>>>,
-    ) -> bool {
+        budget: &WalkBudget,
+        done: u32,
+    ) -> BatchEnd {
         /// One texture's turn on the pool.
         enum Out {
             Skip,
@@ -6529,10 +6600,39 @@ impl Textures {
             Vec::new()
         });
         let uploads_cell = Mutex::new(&mut *uploads);
+        // H31: whether a turn may start (the ring had room so far, and the
+        // budget allows it, `VICTORY_VK_TEX_BUDGET_MID`); counts it started.
+        let mid_on = h31::budget_mid_on();
+        let started = std::sync::atomic::AtomicUsize::new(0);
+        let mid_stopped = AtomicBool::new(false);
+        let may_start = || -> bool {
+            if ring_full.load(Relaxed) || mid_stopped.load(Relaxed) {
+                return false;
+            }
+            if mid_on && budget.over_mid(done, started.load(Relaxed)) {
+                mid_stopped.store(true, Relaxed);
+                return false;
+            }
+            started.fetch_add(1, Relaxed);
+            true
+        };
+        // The previous batch's card halves, on the walk's thread (the
+        // pool's lead, or `run_parallel`'s share 0).
+        let emit_prev = || {
+            let prev = std::mem::take(&mut *lock(&pending_emit));
+            if !prev.is_empty() {
+                let t_emit = std::time::Instant::now();
+                emit_grouped(card, rec, prev, &mut lock(&uploads_cell));
+                let ns = t_emit.elapsed().as_nanos() as u64;
+                TEX_HOOK_STATS.emit_ns.fetch_add(ns, Relaxed);
+                h31::add(h31::C::EmitNs, ns);
+            }
+        };
         let turn = |i: usize| -> Out {
             let Some((w, t)) = lock(&work[i]).take() else {
                 return Out::Skip;
             };
+            h31::add(h31::C::Turns, 1);
             let t0 = std::time::Instant::now();
             let begun = self.begin_visit_with(card, seq, w, t);
             let t1 = std::time::Instant::now();
@@ -6588,7 +6688,7 @@ impl Textures {
         if big_wc.iter().any(|&b| b) {
             let (first, rest): (Vec<usize>, Vec<usize>) = order.iter().partition(|&&i| big_wc[i]);
             for i in first {
-                if ring_full.load(Relaxed) {
+                if !may_start() {
                     break;
                 }
                 let o = turn(i);
@@ -6601,38 +6701,49 @@ impl Textures {
         }
         // Nothing left for the pool: its first thread's emit only.
         let threads = threads.min(order.len().max(1));
-        let job = |tid: usize, _nt: usize| {
-            if tid == 0 {
-                let prev = std::mem::take(&mut *lock(&pending_emit));
-                if !prev.is_empty() {
-                    let t_emit = std::time::Instant::now();
-                    emit_grouped(card, rec, prev, &mut lock(&uploads_cell));
-                    TEX_HOOK_STATS
-                        .emit_ns
-                        .fetch_add(t_emit.elapsed().as_nanos() as u64, Relaxed);
-                }
-            }
-            loop {
-                if ring_full.load(Relaxed) {
-                    break;
-                }
-                let k = next.fetch_add(1, Relaxed);
-                let Some(&i) = order.get(k) else {
-                    break;
+        if threads > 1 && h31::tex_pool_on() {
+            // H31: one share a turn, biggest first, claimed by the caller
+            // (after its lead) and the helpers that are running; the caller
+            // waits only for turns under way.
+            victory_vk::tex::pool::run_lead(order.len(), emit_prev, |s, _| {
+                let Some(&i) = order.get(s) else {
+                    return;
                 };
+                if !may_start() {
+                    return;
+                }
                 let o = turn(i);
                 *lock(&outs[i]) = Some(o);
-            }
-        };
-        if threads > 1 {
-            victory_vk::mem::release::run_parallel(threads, job);
+            });
         } else {
-            job(0, 1);
+            let job = |tid: usize, _nt: usize| {
+                if tid == 0 {
+                    emit_prev();
+                }
+                loop {
+                    let k = next.fetch_add(1, Relaxed);
+                    let Some(&i) = order.get(k) else {
+                        break;
+                    };
+                    if !may_start() {
+                        break;
+                    }
+                    let o = turn(i);
+                    *lock(&outs[i]) = Some(o);
+                }
+            };
+            if threads > 1 {
+                victory_vk::mem::release::run_parallel(threads, job);
+            } else {
+                job(0, 1);
+            }
         }
-        TEX_HOOK_STATS
-            .prep_ns
-            .fetch_add(t_prep.elapsed().as_nanos() as u64, Relaxed);
+        let prep_ns = t_prep.elapsed().as_nanos() as u64;
+        TEX_HOOK_STATS.prep_ns.fetch_add(prep_ns, Relaxed);
         TEX_HOOK_STATS.batches.fetch_add(1, Relaxed);
+        h31::add(h31::C::PoolNs, prep_ns);
+        h31::add(h31::C::Batches, 1);
+        let mid_stop = mid_stopped.load(Relaxed);
         drop(uploads_cell);
         // Emitted on the first thread (or nothing to emit).
         debug_assert!(
@@ -6693,9 +6804,9 @@ impl Textures {
             // serial order), or no overlap: recorded now.
             let t_emit = std::time::Instant::now();
             emit_grouped(card, rec, std::mem::take(&mut ready), uploads);
-            TEX_HOOK_STATS
-                .emit_ns
-                .fetch_add(t_emit.elapsed().as_nanos() as u64, Relaxed);
+            let ns = t_emit.elapsed().as_nanos() as u64;
+            TEX_HOOK_STATS.emit_ns.fetch_add(ns, Relaxed);
+            h31::add(h31::C::EmitNs, ns);
             for b in retries {
                 let outcome = card
                     .record_upload(rec, &b.cur, &b.subs, uploads)
@@ -6703,11 +6814,20 @@ impl Textures {
                 full |= self.finish_visit(card, b, outcome, back);
             }
         }
+        let first_unstarted = unstarted.iter().map(|w| w.id).min();
+        if mid_stop {
+            h31::add(h31::C::MidStops, 1);
+            h31::add(h31::C::MidDeferred, unstarted.len() as u64);
+        }
         for w in unstarted {
             self.unstart(card, seq, w, deferred);
         }
         *emit = ready;
-        full
+        BatchEnd {
+            full,
+            mid_stop,
+            first_unstarted,
+        }
     }
 
     /// The batched walk's step (`VICTORY_VK_TEX_PAR`, on): the CPU halves
