@@ -4872,6 +4872,14 @@ impl Args<'_> {
         if srv_unknown {
             crate::vk_tex::sparse_dup::note_root_unknown(address, left, hash);
         }
+        // H19 (`VICTORY_VK_ROOT_CBV_A16`): the shader reads root CBV rows
+        // `Aligned 16` with no branch, so a root CBV is always bound on 16
+        // bytes (`root_cbv_at`).
+        let at = if matches!(kind, RootViewKind::Cbv) {
+            root_cbv_at(at, victory_vk::desc::root_cbv_a16())
+        } else {
+            at
+        };
         // Main 12-03 (Neon review item 2): root SRV/UAVs below
         // minStorageBufferOffsetAlignment (16) when the shader adds no bias.
         if at % 16 != 0 && !matches!(kind, RootViewKind::Cbv) {
@@ -6130,6 +6138,32 @@ fn kind_check(roots: &[Root], shader: &Shader) {
 /// Ambient fills recorded (diagnostics).
 pub(crate) static AMBIENT_FILLS: AtomicU64 = AtomicU64::new(0);
 
+/// Root CBVs bound off 16 bytes (all time; runs 2404/2405: none in 3 laps).
+pub(crate) static ROOT_CBV_OFF16: AtomicU64 = AtomicU64::new(0);
+
+/// H19 (`VICTORY_VK_ROOT_CBV_A16`, ported from H17b-1): the address a root
+/// CBV at `at` is bound at. With `a16` (the shader's one `Aligned 16` load a
+/// row, no branch) a CBV off 16 bytes is bound at `at & !15`, so the load's
+/// promise holds and never faults (on NVIDIA a misaligned `LDG.E.128` loses
+/// the device): its rows then read from up to 12 bytes early (wrong
+/// constants, counted and warned; D3D12 puts root CBVs on 256 bytes). Without
+/// `a16`, as given (`Aligned 4`).
+fn root_cbv_at(at: u64, a16: bool) -> u64 {
+    if at & 15 == 0 {
+        return at;
+    }
+    let n = ROOT_CBV_OFF16.fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(
+            count = n,
+            address = format_args!("{at:#x}"),
+            a16,
+            "vk: a root CBV below 16-byte alignment (H19: bound at address & !15, its rows read early; VICTORY_VK_ROOT_CBV_A16=0 reads it Aligned 4)"
+        );
+    }
+    if a16 { at & !15 } else { at }
+}
+
 /// `VICTORY_VK_ROOT_VIEW_MB=n`: the most a root SRV or UAV names (and so
 /// backs on the card); unset, no cap.
 fn root_view_cap() -> u64 {
@@ -6724,6 +6758,21 @@ mod tests {
     use crate::queue::for_tests::{execute_lists, queue};
 
     const MIB: usize = 1 << 20;
+
+    #[test]
+    fn vk_cpu_root_cbvs_are_bound_on_16_bytes_for_the_aligned_load() {
+        // H19: on 16 bytes as given; off them, `& !15` with the switch (the
+        // shader's `Aligned 16` load), as given without it (`Aligned 4`).
+        for at in [0u64, 0x10, 0x1_0000_0100, 0xFFFF_FFF0] {
+            assert_eq!(root_cbv_at(at, true), at);
+            assert_eq!(root_cbv_at(at, false), at);
+        }
+        let before = ROOT_CBV_OFF16.load(Relaxed);
+        assert_eq!(root_cbv_at(0x1_0000_0104, true), 0x1_0000_0100);
+        assert_eq!(root_cbv_at(0x1_0000_010C, true), 0x1_0000_0100);
+        assert_eq!(root_cbv_at(0x1_0000_0104, false), 0x1_0000_0104);
+        assert!(ROOT_CBV_OFF16.load(Relaxed) >= before + 3);
+    }
 
     /// W40-2 `VICTORY_VK_TABLE_UAV_WRITE_SKIP`: a shader known to store to
     /// no buffer claims none of its table UAVs; one that stores, and one not

@@ -14,6 +14,8 @@ pub mod guards;
 #[cfg(test)]
 pub(crate) mod interp;
 pub mod opt;
+#[cfg(test)]
+mod skip_edges_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(pub(crate) u32);
@@ -559,6 +561,106 @@ impl Module {
         self.named.push((name.into(), nodes));
     }
 
+    /// H19 / H17c-2 (`VICTORY_SHADER_SKIP_EDGES`, on unless `=0`; the direct SPIR-V emitter calls
+    /// it before structurizing): a block with no phi and no instruction that only jumps on
+    /// (the lowering gives every forward edge into a join a block of its own, for what it
+    /// computes on that edge, and most stay empty) is left out: the block before it goes
+    /// straight on and the target's phis name that block. A loop whose exits all lead to one
+    /// join then has one exit block, as DXC's code has, not one empty block per exit. Not
+    /// where the block before already reaches the target (its two sides would be one block
+    /// with two values), nor for `entry`. Exact: no instruction moves. A block left out keeps
+    /// no way in (its terminator becomes `ret`), so only the blocks reached from `entry` are
+    /// emitted. Ported from ka1qux/clancy-larp 0d66ded (`clancy-shader` `bitcode.rs`, itself
+    /// from cool_fox 1e316adbe; GPL-3.0). Returns what it changed, to undo it.
+    pub(crate) fn skip_empty_edges(&mut self, entry: usize) -> SkippedEdges {
+        let n = self.blocks.len();
+        let mut undo = SkippedEdges::default();
+        if entry >= n {
+            return undo;
+        }
+        let reached = {
+            let mut seen = vec![false; n];
+            let mut stack = vec![entry];
+            seen[entry] = true;
+            while let Some(b) = stack.pop() {
+                for &s in successors(self.blocks[b].term).iter() {
+                    if s < n && !seen[s] {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            seen
+        };
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in successors(self.blocks[b].term).iter() {
+                if s < n {
+                    preds[s].push(b);
+                }
+            }
+        }
+        for t in 0..n {
+            if t == entry
+                || !reached[t]
+                || !self.blocks[t].phis.is_empty()
+                || !self.blocks[t].body.is_empty()
+            {
+                continue;
+            }
+            let Some(Term::Br(target)) = self.blocks[t].term else {
+                continue;
+            };
+            let [p] = preds[t][..] else { continue };
+            if target >= n
+                || target == t
+                || p == t
+                || successors(self.blocks[p].term).contains(&target)
+            {
+                continue;
+            }
+            let to = |x: usize| if x == t { target } else { x };
+            undo.terms.push((p, self.blocks[p].term));
+            self.blocks[p].term = match self.blocks[p].term {
+                Some(Term::Br(x)) => Some(Term::Br(to(x))),
+                Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
+                other => other,
+            };
+            for k in 0..self.blocks[target].phis.len() {
+                let id = self.blocks[target].phis[k];
+                if let Op::Phi(incoming) = &mut self.insts[id as usize].op
+                    && incoming.iter().any(|&(_, from)| from == t)
+                {
+                    undo.phis.push((id, incoming.clone()));
+                    for (_, from) in incoming.iter_mut() {
+                        if *from == t {
+                            *from = p;
+                        }
+                    }
+                }
+            }
+            // (no way in: never emitted)
+            preds[t].clear();
+            if let Some(k) = preds[target].iter().position(|&q| q == t) {
+                preds[target][k] = p;
+            }
+            undo.terms.push((t, self.blocks[t].term));
+            self.blocks[t].term = Some(Term::Ret);
+            undo.skipped += 1;
+        }
+        undo
+    }
+
+    /// Puts back what [`Self::skip_empty_edges`] changed (in reverse order).
+    pub(crate) fn undo_skipped_edges(&mut self, undo: SkippedEdges) {
+        for (id, incoming) in undo.phis.into_iter().rev() {
+            self.insts[id as usize].op = Op::Phi(incoming);
+        }
+        for (b, term) in undo.terms.into_iter().rev() {
+            self.blocks[b].term = term;
+        }
+    }
+
     /// The module as bitcode.
     /// Which instructions are written: every body instruction, the branch
     /// conditions, and whatever they read, transitively (a phi nothing reads
@@ -968,6 +1070,15 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             idx.iter().copied().for_each(f);
         }
     }
+}
+
+/// What [`Module::skip_empty_edges`] changed: the terminators and phis it rewrote (their
+/// earlier values, in order) and how many blocks it left out.
+#[derive(Default, Debug)]
+pub(crate) struct SkippedEdges {
+    terms: Vec<(usize, Option<Term>)>,
+    phis: Vec<(u32, Vec<(V, usize)>)>,
+    pub(crate) skipped: usize,
 }
 
 /// A block's successors (at most two), without allocating.

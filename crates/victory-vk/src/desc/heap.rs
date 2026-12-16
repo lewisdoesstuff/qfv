@@ -1834,6 +1834,8 @@ impl Heap {
         if slot >= self.slots || len == 0 || !cbv_ssbo() {
             return false;
         }
+        // H19: on 16 bytes and whole rows for the shader's `uvec4` row loads.
+        let (address, len) = crate::desc::cbv_vec4::cbv_range(address, len);
         let Some(packed) = self.fast_storage.and_then(|f| f.pack(address, len)) else {
             return false;
         };
@@ -2659,6 +2661,8 @@ impl Heap {
         let mut tmp = [0u8; 16];
         match *d {
             BufferDesc::Cbv { address, len } if len > 0 && cbv_ssbo() => {
+                // H19: on 16 bytes and whole rows for the shader's `uvec4` row loads.
+                let (address, len) = crate::desc::cbv_vec4::cbv_range(address, len);
                 if let Some(packed) = self.fast_storage.and_then(|f| f.pack(address, len)) {
                     tmp = packed;
                 } else {
@@ -3295,6 +3299,9 @@ impl Heap {
             Some("the heap's stride is not 16 bytes")
         } else if !cbv_ssbo() {
             Some("needs VICTORY_VK_CBV_SSBO on (constant buffers as storage descriptors)")
+        } else if crate::desc::cbv_vec4::heap_cbv_vec4() {
+            // (the card's packer would bind a CBV off 16 bytes as given: `cbv_vec4::cbv_range`)
+            Some("VICTORY_VK_HEAP_CBV_VEC4 is on (heap CBVs need 16-byte bases; set it =0)")
         } else if self.fast_storage.is_none() {
             Some("no verified storage descriptor packing (VICTORY_VK_FAST_BUF_DESC)")
         } else if !crate::submit::prep_wait_on() {

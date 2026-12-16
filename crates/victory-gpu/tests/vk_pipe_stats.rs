@@ -182,6 +182,8 @@ fn dump_compute_pipeline_stats() {
             0
         },
         cbv_ssbo: victory_vk::desc::cbv_ssbo(),
+        root_cbv_a16: victory_vk::desc::root_cbv_a16(),
+        cbv_vec4: victory_vk::desc::heap_cbv_vec4(),
         view_heap_limit: victory_vk::desc::NULL_VIEW_SLOT,
     };
 

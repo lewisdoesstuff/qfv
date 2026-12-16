@@ -775,6 +775,14 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     // Wave 25A (`lower/rayquery.rs`): committed ray-query getters only on a hit; on
     // unless `=0` (also keyed by `rq-miss-guard=1` below when lifting).
     "VICTORY_SHADER_RQ_MISS_GUARD",
+    // Wave H19 (all on unless `=0`/`off`): empty join edges left out before structurizing
+    // (`emit_spirv/options.rs` `skip_edges`, also ` skip-edges=1` in `options_key`); root CBV
+    // rows `Aligned 16` and heap CBV rows as one `uvec4` (`victory_vk::desc::cbv_vec4`, read by
+    // the host into `SpirvLayout`, keyed by `RootLayout::key_bytes`; named here so the warm
+    // stamp sees them).
+    "VICTORY_SHADER_SKIP_EDGES",
+    "VICTORY_VK_ROOT_CBV_A16",
+    "VICTORY_VK_HEAP_CBV_VEC4",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the

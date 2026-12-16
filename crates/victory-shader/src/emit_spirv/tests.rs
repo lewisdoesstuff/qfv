@@ -1299,7 +1299,7 @@ fn store_output(s: &mut Shader, block: usize, sig_id: u32, col: u8, value: V) {
 }
 
 /// Emits `s` and checks the result is structurally valid SPIR-V.
-fn compile(s: &mut Shader, layout: &SpirvLayout) -> Vec<u32> {
+pub(crate) fn compile(s: &mut Shader, layout: &SpirvLayout) -> Vec<u32> {
     let words = emit_shader(s, layout).unwrap_or_else(|e| panic!("emit_shader failed: {e}"));
     validate_spirv_structure(&words).unwrap_or_else(|e| panic!("invalid SPIR-V: {e}"));
     words
@@ -1309,11 +1309,11 @@ fn insts_of(words: &[u32]) -> Vec<Inst<'_>> {
     decode(words).unwrap_or_default()
 }
 
-fn count_op(words: &[u32], opcode: u16) -> usize {
+pub(crate) fn count_op(words: &[u32], opcode: u16) -> usize {
     insts_of(words).iter().filter(|i| i.op == opcode).count()
 }
 
-fn entry_model(words: &[u32]) -> Option<u32> {
+pub(crate) fn entry_model(words: &[u32]) -> Option<u32> {
     insts_of(words)
         .iter()
         .find(|i| i.op == OP_ENTRY_POINT)
@@ -2103,6 +2103,8 @@ fn corpus_check_eaaf3a4f() {
             image_binding: 2,
             texel_binding: 1,
             cbv_ssbo: false,
+            root_cbv_a16: false,
+            cbv_vec4: false,
             view_heap_limit: 1_245_184,
         };
         let (words, wave) = match super::translate_spirv(&bytes, &layout) {
@@ -2185,6 +2187,8 @@ fn corpus_sweep_200() {
             image_binding: 2,
             texel_binding: 1,
             cbv_ssbo: false,
+            root_cbv_a16: false,
+            cbv_vec4: false,
             view_heap_limit: 1_245_184,
         };
         match super::translate_spirv(&bytes, &layout) {
@@ -2864,6 +2868,8 @@ fn hot_shader_report() {
             image_binding: 2,
             texel_binding: 1,
             cbv_ssbo: false,
+            root_cbv_a16: false,
+            cbv_vec4: false,
             view_heap_limit: 1_245_184,
         };
         let (words, wave) = match super::translate_spirv(&bytes, &layout) {

@@ -141,6 +141,10 @@ pub const ON_UNLESS_ZERO: &[&str] = &[
     "VICTORY_DPP_REV_SRC1",
     "VICTORY_HALF_STRADDLE",
     "VICTORY_WATER_TILE_SLOTS",
+    // Wave H19 (`emit_spirv::options::skip_edges`, `victory_vk::desc::cbv_vec4`).
+    "VICTORY_SHADER_SKIP_EDGES",
+    "VICTORY_VK_ROOT_CBV_A16",
+    "VICTORY_VK_HEAP_CBV_VEC4",
 ];
 
 /// The translation settings' parts the backend sets (`--status` has none):

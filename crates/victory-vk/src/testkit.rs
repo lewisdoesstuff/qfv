@@ -42,6 +42,14 @@ pub enum TestView<'a> {
     },
     /// A constant buffer of these dwords.
     Cbv(&'a [u32]),
+    /// H19: a constant buffer as the backend makes one with `cbv_ssbo`: these dwords from
+    /// byte 0 of a buffer of their own (16 zero bytes after them), its storage descriptor at
+    /// `offset` bytes into it and `len` bytes long, as given (no alignment applied).
+    CbvSsbo {
+        data: &'a [u32],
+        offset: u32,
+        len: u32,
+    },
 }
 
 /// How a read-only buffer is viewed.
@@ -229,6 +237,12 @@ impl Kit {
         self.compute_waved(words, root, 0)
     }
 
+    /// H19: [`Kit::compute_spirv`] with the storage buffers robust (`robustBufferAccess2`,
+    /// as the backend makes a stage that reads a bounded root view).
+    pub fn compute_robust(&self, words: &[u32], root: &RootLayout) -> Result<Program, String> {
+        self.compute_inner(words, root, 0, true)
+    }
+
     /// [`Kit::compute_spirv`] for a program that needs a wave of `wave_size`
     /// lanes (0: any). Refused when the card has no such subgroup size.
     pub fn compute_waved(
@@ -236,6 +250,16 @@ impl Kit {
         words: &[u32],
         root: &RootLayout,
         wave_size: u32,
+    ) -> Result<Program, String> {
+        self.compute_inner(words, root, wave_size, false)
+    }
+
+    fn compute_inner(
+        &self,
+        words: &[u32],
+        root: &RootLayout,
+        wave_size: u32,
+        robust: bool,
     ) -> Result<Program, String> {
         let (lo, hi) = self.subgroups;
         if wave_size != 0 && !(lo..=hi).contains(&wave_size) {
@@ -295,8 +319,8 @@ impl Kit {
         .map_err(|e| e.to_string())?;
         let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
             .required_subgroup_size(wave_size);
-        // The kit's programs read the heap and raw addresses: not robust (D3).
-        let mut rob = crate::shader::pipeline::robustness(false);
+        // The kit's programs read the heap and raw addresses: not robust (D3), unless asked.
+        let mut rob = crate::shader::pipeline::robustness(robust);
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
@@ -474,6 +498,22 @@ impl Kit {
                             p_uniform_buffer: &info,
                         },
                         self.props.uniform_buffer_descriptor_size,
+                    );
+                }
+                TestView::CbvSsbo { data, offset, len } => {
+                    let bytes = (data.len() * 4 + 16).next_multiple_of(16) as u64;
+                    let b = owned.buf(dev.buffer(bytes, usage, host)?);
+                    owned.get(b).words().fill(0);
+                    owned.get(b).words()[..data.len()].copy_from_slice(data);
+                    let info = vk::DescriptorAddressInfoEXT::default()
+                        .address(owned.get(b).address + u64::from(offset))
+                        .range(u64::from(len.max(1)));
+                    write(
+                        vk::DescriptorType::STORAGE_BUFFER,
+                        vk::DescriptorDataEXT {
+                            p_storage_buffer: &info,
+                        },
+                        self.props.storage_buffer_descriptor_size,
                     );
                 }
                 TestView::TypedUav {

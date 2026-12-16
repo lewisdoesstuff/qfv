@@ -46,10 +46,41 @@ pub fn robust_narrow() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_ROBUST_NARROW").is_ok_and(|v| v.trim() == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`skip_edges`], for its thread only.
+    pub(crate) static TEST_SKIP_EDGES: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// H19 (`VICTORY_SHADER_SKIP_EDGES`, on unless `=0`/`off`; H17c-2's `skip_empty_edges`,
+/// ported from ka1qux/clancy-larp 0d66ded): empty forward edge blocks into joins are left
+/// out before structurizing (`bitcode::Module::skip_empty_edges`), so a loop whose exits all
+/// lead to one join has one exit block. Exact (no instruction moves); a structurizer refusal
+/// undoes it.
+pub fn skip_edges() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SKIP_EDGES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_SHADER_SKIP_EDGES").map_or(true, |v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("off"))
+        })
+    })
+}
+
 /// What the direct emitter's output depends on beyond the DXIL the host keys its SPIR-V cache
-/// by: empty with every switch off, so existing keys stay.
+/// by: empty with every switch off, so existing keys stay. (H19's CBV row loads are keyed by
+/// the host's `RootLayout::key_bytes`, from `SpirvLayout::{root_cbv_a16, cbv_vec4}`.)
 pub fn options_key() -> String {
     let mut k = String::new();
+    // H19: on by default; `=0` keeps the key of before.
+    if skip_edges() {
+        k.push_str(" skip-edges=1");
+    }
     if f16_native_any() {
         k.push_str(" f16-native=1");
     }

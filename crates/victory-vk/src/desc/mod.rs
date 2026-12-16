@@ -17,6 +17,7 @@
 /// The TLAS slot refresh program: its GLSL and SPIR-V.
 pub mod accel_refresh_spv;
 pub mod cache;
+pub mod cbv_vec4;
 pub mod gpu;
 pub mod grave;
 pub mod heap;
@@ -27,6 +28,7 @@ pub mod tic_hold;
 pub mod view_table;
 
 pub use cache::{Born, DescBytes, SamplerDesc, Tombstone, ViewCache, ViewDesc};
+pub use cbv_vec4::{heap_cbv_vec4, root_cbv_a16};
 pub use heap::{
     BufferDesc, CopyFlags, Heap, HeapAddrs, IMAGE_BINDING, NullKind, RootViewFast, RootViewLayout,
     RootViewSet, SamplerHeap, StridesTable, TEXEL_BINDING, cbv_ssbo, image_array,

@@ -301,8 +301,25 @@ impl RootLayout {
             out.extend_from_slice(b"W30rooms");
             out.extend_from_slice(&bda_rooms.to_le_bytes());
         }
+        // H19 (`desc::cbv_vec4`): root CBV rows `Aligned 16` (only where there is a root
+        // CBV) and heap CBV rows as one `uvec4`; with both off, the key of before.
+        let h19 = h19_bits(
+            crate::desc::root_cbv_a16(),
+            crate::desc::heap_cbv_vec4(),
+            root_views.iter().any(|&(_, k)| k == RootViewKind::Cbv),
+        );
+        if h19 != 0 {
+            out.extend_from_slice(b"H19cbv");
+            out.extend_from_slice(&h19.to_le_bytes());
+        }
         out
     }
+}
+
+/// H19's part of [`RootLayout::key_bytes`]: bit 0 root CBVs `Aligned 16` (in a layout with
+/// a root CBV), bit 1 heap CBVs as `uvec4` rows.
+fn h19_bits(root_a16: bool, heap_vec4: bool, has_root_cbv: bool) -> u32 {
+    u32::from(root_a16 && has_root_cbv) | u32::from(heap_vec4) << 1
 }
 
 /// Device facts the translation depends on.
@@ -479,6 +496,34 @@ mod tests {
         // cache stays valid across the dxil-spirv removal).
         let k = RootLayout::default().key_bytes();
         assert!(k.starts_with(b"RootLayout/6"));
+    }
+
+    #[test]
+    fn vk_cpu_h19_switches_key_the_layout_only_when_on() {
+        use crate::desc::cbv_vec4::TEST_SWITCHES;
+        let cbv = RootLayout::for_title(&[0], &[1], &[], 1, false);
+        let srv = RootLayout::for_title(&[], &[1], &[], 1, false);
+        let key = |l: &RootLayout, a16, vec4| {
+            TEST_SWITCHES.set(Some((a16, vec4)));
+            let k = l.key_bytes();
+            TEST_SWITCHES.set(None);
+            k
+        };
+        let ends = |k: &[u8], bits: u32| {
+            let mut tail = b"H19cbv".to_vec();
+            tail.extend_from_slice(&bits.to_le_bytes());
+            k.ends_with(&tail)
+        };
+        // Both off: no H19 part (the key of before).
+        let off = key(&cbv, false, false);
+        assert!(!off.windows(6).any(|w| w == b"H19cbv"));
+        assert!(ends(&key(&cbv, true, false), 1));
+        assert!(ends(&key(&cbv, false, true), 2));
+        assert!(ends(&key(&cbv, true, true), 3));
+        // No root CBV: the root bit is not keyed.
+        assert_eq!(key(&srv, true, false), key(&srv, false, false));
+        assert!(ends(&key(&srv, true, true), 2));
+        assert_eq!(h19_bits(true, true, false), 2);
     }
 
     #[test]

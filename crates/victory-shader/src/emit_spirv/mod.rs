@@ -20,6 +20,8 @@ pub mod textures;
 pub mod writer;
 
 #[cfg(test)]
+mod h19_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use std::cell::RefCell;
@@ -69,6 +71,14 @@ pub struct SpirvLayout {
     pub texel_binding: u32,
     /// When true heap CBVs are read as SSBOs (`VICTORY_VK_CBV_SSBO=1`).
     pub cbv_ssbo: bool,
+    /// H19 (`VICTORY_VK_ROOT_CBV_A16`, `victory_vk::desc::cbv_vec4`): a root CBV row is one
+    /// `uvec4` load `Aligned 16` (the host binds every root CBV on 16 bytes); else `Aligned 4`.
+    pub root_cbv_a16: bool,
+    /// H19 (`VICTORY_VK_HEAP_CBV_VEC4`, with `cbv_ssbo`): a heap CBV row is one `uvec4` load
+    /// from a `Block { uvec4[] }` (stride 16, `NonWritable`) view of set 0 binding 0, the same
+    /// storage descriptor as the `u32[]` view (the host puts heap CBVs on 16 bytes and whole
+    /// rows); else four `u32` loads from the `u32[]` view.
+    pub cbv_vec4: bool,
     /// Non-zero clamp ceiling for resource-heap indices (`NULL_VIEW_SLOT = 1_245_184`).
     pub view_heap_limit: u32,
 }
@@ -479,7 +489,25 @@ impl<'a> EmitCtx<'a> {
 
 /// Emits SPIR-V 1.6 words directly from a cleaned-up `Shader`.
 pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<Vec<u32>, String> {
-    let sc = cfg::structurize_and_install(shader)?;
+    // H19 (`VICTORY_SHADER_SKIP_EDGES`): empty forward edge blocks into joins left out
+    // first. Should the structurizer refuse the result, the program is structurized as it
+    // was (nothing is lost by trying).
+    let sc = if options::skip_edges() {
+        let undo = shader.m.skip_empty_edges(shader.entry);
+        if undo.skipped == 0 {
+            cfg::structurize_and_install(shader)?
+        } else {
+            match cfg::structurize_and_install(shader) {
+                Ok(sc) => sc,
+                Err(_) => {
+                    shader.m.undo_skipped_edges(undo);
+                    cfg::structurize_and_install(shader)?
+                }
+            }
+        }
+    } else {
+        cfg::structurize_and_install(shader)?
+    };
     let exec_model = stages::execution_model(shader);
     let mut w = SpirvWriter::new(exec_model);
 
@@ -528,7 +556,8 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
     let fctrl = options::module_float_controls();
     if fctrl & options::PRESERVE_F32 != 0 {
         ctx.w.capability(spv::CAP_SIGNED_ZERO_INF_NAN_PRESERVE);
-        ctx.w.exec_mode(spv::MODE_SIGNED_ZERO_INF_NAN_PRESERVE, &[32]);
+        ctx.w
+            .exec_mode(spv::MODE_SIGNED_ZERO_INF_NAN_PRESERVE, &[32]);
     }
     if fctrl & options::FTZ_F32 != 0 {
         ctx.w.capability(spv::CAP_DENORM_FLUSH_TO_ZERO);
@@ -613,8 +642,9 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
     // stage, so a heap SSBO (raw and structured views, and constant buffers read as storage
     // buffers, `cbv_ssbo`) would read garbage past a view's end instead of zero: run 2051 lost
     // the house's geometry so. (Uniform buffers, images and texel buffers are never robust.)
-    let other_ssbo =
-        ctx.heap_ssbo_var.is_some() || ctx.bounded_vars.contains_key(&resources::HEAP_WIDE_VAR);
+    let other_ssbo = ctx.heap_ssbo_var.is_some()
+        || ctx.bounded_vars.contains_key(&resources::HEAP_WIDE_VAR)
+        || ctx.bounded_vars.contains_key(&resources::HEAP_V4_VAR);
     if options::robust_narrow() && ctx.narrow_clamped > 0 && !ctx.narrow_unclamped && !other_ssbo {
         ctx.w.source_extension(options::NARROW_MARKER);
     }

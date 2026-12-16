@@ -56,6 +56,10 @@ pub(crate) const HEAP_WIDE_VAR: u32 = 0xFFFF_0010;
 const MARK_STRIDE4: u32 = 0xFFFF_0001;
 const MARK_STRIDE8: u32 = 0xFFFF_0002;
 const MARK_STRIDE16: u32 = 0xFFFF_0003;
+/// H19: the `uvec4[]` runtime array's `ArrayStride 16` (another type than the UBO's rows).
+const MARK_STRIDE16_RT: u32 = 0xFFFF_0004;
+/// H19: the `Block { uvec4[] }[]` view of set 0 binding 0 (heap CBV rows, `cbv_vec4`).
+pub(crate) const HEAP_V4_VAR: u32 = 0xFFFF_0011;
 
 // ---------------------------------------------------------------------------------------
 // dispatch
@@ -458,6 +462,30 @@ fn ensure_heap_ssbo_wide_var(ctx: &mut EmitCtx<'_>) -> u32 {
     var
 }
 
+/// H19 (`SpirvLayout::cbv_vec4`): set 0 binding 0 as `Block { uvec4[] }[]` storage buffers
+/// (stride 16, `NonWritable`): heap CBV rows, one 16-byte load each. The same storage
+/// descriptor as [`ensure_heap_ssbo_var`]'s `u32[]` view (Vulkan lets several variables of
+/// one set and binding take the descriptor's type each; the heap's `u64[]` view does too).
+/// Not `Aliased`: a constant buffer does not change while a program reads it (D3D12), and
+/// nothing is written through this view, so its loads may be cached and reordered (the
+/// microbench's mode 5, `victory_vk::bench_cbv`).
+fn ensure_heap_ssbo_v4_var(ctx: &mut EmitCtx<'_>) -> u32 {
+    if let Some(&v) = ctx.bounded_vars.get(&HEAP_V4_VAR) {
+        return v;
+    }
+    let u32_ty = ctx.w.ty_u32();
+    let v4 = ctx.w.ty_vec(u32_ty, 4);
+    let rt = ctx.w.ty_runtime_array(v4);
+    decorate_once(ctx, MARK_STRIDE16_RT, rt, spv::DEC_ARRAY_STRIDE, &[16]);
+    let blk = ctx.w.ty_struct(&[rt]);
+    ctx.w.decorate(blk, spv::DEC_BLOCK, &[]);
+    ctx.w.member_decorate(blk, 0, spv::DEC_OFFSET, &[0]);
+    let var = heap_array_var(ctx, spv::SC_STORAGE_BUFFER, blk);
+    ctx.w.decorate(var, spv::DEC_NON_WRITABLE, &[]);
+    ctx.bounded_vars.insert(HEAP_V4_VAR, var);
+    var
+}
+
 /// Set 0 binding 0 as `Block { uvec4[4096] }[]` uniform buffers (CBVs).
 pub(crate) fn ensure_heap_ubo_var(ctx: &mut EmitCtx<'_>) -> u32 {
     if let Some(v) = ctx.heap_ubo_var {
@@ -727,8 +755,48 @@ fn cbuffer_load_legacy(
                 }
             };
             let addr = bda_addr(ctx, base, row16);
-            let v = load_uvec4_at(ctx, addr, 4);
+            // H19 (`root_cbv_a16`): `Aligned 16`, one 128-bit load (the host binds every
+            // root CBV on 16 bytes: `vklist::root_cbv_at`); else `Aligned 4`.
+            let align = if ctx.layout.root_cbv_a16 { 16 } else { 4 };
+            let v = load_uvec4_at(ctx, addr, align);
             let u32_ty = ctx.w.ty_u32();
+            for (k, w) in words.iter_mut().enumerate() {
+                *w = ctx
+                    .w
+                    .emit_res(spv::OP_COMPOSITE_EXTRACT, u32_ty, &[v, k as u32]);
+            }
+        }
+        HandleKind::HeapView {
+            index_spv,
+            non_uniform,
+            ..
+        } if ctx.layout.cbv_ssbo && ctx.layout.cbv_vec4 => {
+            // H19: one access chain and one 16-byte load a row from binding 0's `uvec4[]`
+            // view (the host binds heap CBVs on 16 bytes and whole rows:
+            // `victory_vk::desc::cbv_vec4::cbv_range`). No branch.
+            let var = ensure_heap_ssbo_v4_var(ctx);
+            let u32_ty = ctx.w.ty_u32();
+            let v4 = ctx.w.ty_vec(u32_ty, 4);
+            let ptr_ty = ctx.w.ty_ptr(spv::SC_STORAGE_BUFFER, v4);
+            let heap_idx = if non_uniform {
+                ctx.w.capability(spv::CAP_SHADER_NON_UNIFORM);
+                ctx.w.capability(CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM);
+                let c = ctx.w.emit_res(spv::OP_COPY_OBJECT, u32_ty, &[index_spv]);
+                mark_nu(ctx, c, true)
+            } else {
+                index_spv
+            };
+            let zero = ctx.w.const_u32(0);
+            let row = match row_const {
+                Some(row) => ctx.w.const_u32(row),
+                None => ctx.val(args[2])?,
+            };
+            let ptr = ctx
+                .w
+                .emit_res(spv::OP_ACCESS_CHAIN, ptr_ty, &[var, heap_idx, zero, row]);
+            mark_nu(ctx, ptr, non_uniform);
+            let v = ctx.w.emit_res(spv::OP_LOAD, v4, &[ptr]);
+            mark_nu(ctx, v, non_uniform);
             for (k, w) in words.iter_mut().enumerate() {
                 *w = ctx
                     .w
