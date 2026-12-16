@@ -668,6 +668,21 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     fn rearm_source(&self, id: TextureId) {
         let _ = id;
     }
+    /// H32: [`Self::rearm_source`] for every texture of `ids` at once
+    /// (`Engine::rearm_texture_sources`: one guard-table hold, no protect
+    /// shard when nothing is due, one OS call), with the same contract:
+    /// before any byte of any of them is read. Default: one by one.
+    fn rearm_sources(&self, ids: &[TextureId]) {
+        for &id in ids {
+            self.rearm_source(id);
+        }
+    }
+    /// H32: whether the batched walk re-arms each batch's textures at once,
+    /// before its turns (`VICTORY_VK_TEX_REARM_OPT`, the engine's). Default:
+    /// no (each turn re-arms its own).
+    fn rearm_batch_on(&self) -> bool {
+        false
+    }
     /// Remove a stale texture from the engine's texture-extent index and write
     /// guards so remaps and writes to overlapping live textures stop producing
     /// phantom `dirty_textures` marks.
@@ -1122,6 +1137,12 @@ impl TexCard for BackendTexCard {
     }
     fn rearm_source(&self, id: TextureId) {
         self.backend.engine.rearm_texture_source(id);
+    }
+    fn rearm_sources(&self, ids: &[TextureId]) {
+        self.backend.engine.rearm_texture_sources(ids);
+    }
+    fn rearm_batch_on(&self) -> bool {
+        self.backend.engine.rearm_opt_on()
     }
     fn pause_source(&self, id: TextureId) {
         self.backend.engine.textures.forget(id);
@@ -2181,6 +2202,20 @@ fn class_a_wc_scratch_on() -> bool {
 /// Wave 40-5: a turn whose uncached class A source asks this much or more
 /// runs before the batch's pool, on the walk's thread.
 const WC_UNNEST_MIN: u64 = 4 << 20;
+
+/// The frame coalescing (`VICTORY_VK_TEX_COALESCE_FRAME`, on): a sampled
+/// texture re-uploaded 4+ times and already uploaded this frame is put back
+/// for a later frame by its turn ([`Begun::Back`]), with no re-arm and no
+/// read (its re-arm waits in `needs_rearm`).
+fn coalesces_now(t: &VkTexture) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON
+        .get_or_init(|| std::env::var("VICTORY_VK_TEX_COALESCE_FRAME").map_or(true, |v| v != "0"));
+    on && t.sampled_only
+        && !t.copy_src.load(Relaxed)
+        && t.reup_count.load(Relaxed) >= 4
+        && t.last_upload_frame.load(Relaxed) == crate::frame::current() as u32
+}
 
 /// `VICTORY_VK_TEX_EMIT_OVERLAP` (vk-tex-hook-round2): with
 /// [`tex_par_begin_on`], a batch's card halves are recorded by the walk's
@@ -6022,7 +6057,7 @@ impl Textures {
     ) -> Option<BatchItem> {
         // The table is held only inside `by_id`, not across the upload.
         let t = self.by_id(item.id);
-        match self.begin_visit_with(card, seq, item, t) {
+        match self.begin_visit_with(card, seq, item, t, false) {
             Begun::Item(b) => Some(b),
             Begun::Back(id, subs) => {
                 TEX_HOOK_STATS.coal_back.fetch_add(1, Relaxed);
@@ -6039,12 +6074,17 @@ impl Textures {
     /// back returned instead of added to `back`: callable on any thread
     /// (vk-tex-hook-round2: the parallel walk's pool), one texture at a
     /// time per thread, as the walk takes each texture once.
+    ///
+    /// H32: `prearmed`: the batch re-armed this texture's source already,
+    /// before any turn of it began ([`Self::prearm_batch`]), so the turn
+    /// does not again (everything else is as for any texture).
     fn begin_visit_with(
         &self,
         card: &dyn TexCard,
         seq: u64,
         item: Work,
         t: Option<Arc<VkTexture>>,
+        prearmed: bool,
     ) -> Begun {
         let Some(t) = t else {
             // Released, forgotten, or never ours (the plan may be older
@@ -6069,19 +6109,8 @@ impl Textures {
         // title's later stores to it are not seen until a slot names it
         // again (`on_named_with` queues all of it). What this call popped
         // (`item.subs`) and the dirty ranges are dropped with it.
-        let coalesce_on = {
-            static ON: OnceLock<bool> = OnceLock::new();
-            *ON.get_or_init(|| {
-                std::env::var("VICTORY_VK_TEX_COALESCE_FRAME").map_or(true, |v| v != "0")
-            })
-        };
         let cur_frame = crate::frame::current() as u32;
-        if coalesce_on
-            && t.sampled_only
-            && !t.copy_src.load(Relaxed)
-            && t.reup_count.load(Relaxed) >= 4
-            && t.last_upload_frame.load(Relaxed) == cur_frame
-        {
+        if coalesces_now(&t) {
             let mut subs = item.subs;
             {
                 let shape = t.texture();
@@ -6107,12 +6136,16 @@ impl Textures {
                     return Begun::Skip;
                 }
             }
-            let t_rearm = std::time::Instant::now();
-            card.rearm_source(item.id);
-            let rearm_ns = t_rearm.elapsed().as_nanos() as u64;
-            TEX_HOOK_STATS.rearm_cpu_ns.fetch_add(rearm_ns, Relaxed);
-            h31::note_rearm(rearm_ns);
-            self.counts.src_rearms.fetch_add(1, Relaxed);
+            // H32: a prearmed texture's re-arm was the batch's, before this
+            // turn (and every other) began; counted there.
+            if !prearmed {
+                let t_rearm = std::time::Instant::now();
+                card.rearm_source(item.id);
+                let rearm_ns = t_rearm.elapsed().as_nanos() as u64;
+                TEX_HOOK_STATS.rearm_cpu_ns.fetch_add(rearm_ns, Relaxed);
+                h31::note_rearm(rearm_ns);
+                self.counts.src_rearms.fetch_add(1, Relaxed);
+            }
             // Main 12-03 (runs 1250/1253: the HUD glyphs drawn early in
             // the load lost, a different set each run; the sky LUTs once
             // per run): a texture the card wrote (a copy, draw or clear
@@ -6516,6 +6549,60 @@ impl Textures {
     /// only while `budget` (`done` batches before this one in the call)
     /// allows it; turns not started go back as the ring's do, and the end
     /// says so ([`BatchEnd`]).
+    /// H32 (`VICTORY_VK_TEX_REARM_OPT`, on: [`TexCard::rearm_batch_on`]):
+    /// the re-arms the batch's turns would make, made at once on the walk's
+    /// thread before any turn starts ([`TexCard::rearm_sources`]: one
+    /// guard-table hold, no protect shard when nothing is due, no wait on a
+    /// busy one, one OS call), instead of one by one on the pool's threads,
+    /// where they contended for the same shards and table. Which textures:
+    /// those whose turn would re-arm (dirty, or a re-arm left waiting in
+    /// `needs_rearm`), less those the turn may let go of with no re-arm on
+    /// purpose (the frame coalescing's put-backs, a superseded one that may
+    /// go stale). Returns, per item, whether it was re-armed here (its turn
+    /// then does not again).
+    ///
+    /// **Guards before any byte is read**: every turn starts after this
+    /// returns, so each texture's re-arm comes before its read, as in its
+    /// own turn. Earlier is no weaker: a store after the re-arm faults (or,
+    /// for a unit left open, is in the marks it left) and is read by a later
+    /// visit. A turn that never starts (the ring, the budget) leaves its
+    /// texture re-armed and its `needs_rearm` as it was.
+    fn prearm_batch(
+        &self,
+        card: &dyn TexCard,
+        items: &[(Work, Option<Arc<VkTexture>>)],
+    ) -> Vec<bool> {
+        let mut pre = vec![false; items.len()];
+        if items.is_empty() || !card.rearm_batch_on() {
+            return pre;
+        }
+        let stale_on = self.stale_on.load(Relaxed);
+        let mut ids = Vec::with_capacity(items.len());
+        for (i, (w, t)) in items.iter().enumerate() {
+            let Some(t) = t else {
+                continue;
+            };
+            if !(w.dirty || t.needs_rearm.load(Relaxed)) || coalesces_now(t) {
+                continue;
+            }
+            if w.dirty && stale_on && t.superseded() {
+                continue;
+            }
+            pre[i] = true;
+            ids.push(w.id);
+        }
+        if ids.is_empty() {
+            return pre;
+        }
+        let t0 = std::time::Instant::now();
+        card.rearm_sources(&ids);
+        let ns = t0.elapsed().as_nanos() as u64;
+        TEX_HOOK_STATS.rearm_cpu_ns.fetch_add(ns, Relaxed);
+        h31::note_rearm_batch(ids.len() as u64, ns);
+        self.counts.src_rearms.fetch_add(ids.len() as u64, Relaxed);
+        pre
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_batch_par(
         &self,
@@ -6587,6 +6674,8 @@ impl Textures {
                 .collect();
             order.sort_by_key(|&i| std::cmp::Reverse(size[i]));
         }
+        // H32: the batch's re-arms, at once, before any turn reads a byte.
+        let pre = self.prearm_batch(card, &items);
         let work: Vec<Mutex<Option<(Work, Option<Arc<VkTexture>>)>>> =
             items.into_iter().map(|w| Mutex::new(Some(w))).collect();
         let outs: Vec<Mutex<Option<Out>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -6634,7 +6723,7 @@ impl Textures {
             };
             h31::add(h31::C::Turns, 1);
             let t0 = std::time::Instant::now();
-            let begun = self.begin_visit_with(card, seq, w, t);
+            let begun = self.begin_visit_with(card, seq, w, t, pre[i]);
             let t1 = std::time::Instant::now();
             TEX_HOOK_STATS
                 .begin_cpu_ns

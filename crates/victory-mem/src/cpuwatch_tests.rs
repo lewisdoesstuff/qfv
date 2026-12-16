@@ -2550,3 +2550,222 @@ fn own_stores_race_remaps_and_claims() {
     let stored: u64 = writers.into_iter().map(|h| h.join().unwrap()).sum();
     assert!(stored > 0);
 }
+
+// ---- H32: batched re-arms (`Engine::rearm_texture_sources`) ------------------
+
+/// The batch re-arms every texture of it in one protector call, before the
+/// read: a store landing just before the protection is in the read; one
+/// after faults and marks its texture for the next plan. The old path
+/// (`VICTORY_VK_TEX_REARM_OPT=0`) does the same, one call a texture.
+#[test]
+fn a_batched_re_arm_guards_every_texture_before_the_read() {
+    for opt in [true, false] {
+        let t = tenv();
+        t.e.set_rearm_opt(opt, Some(3));
+        let (a, b) = (TextureId(31), TextureId(32));
+        let (ra, rb) = (Range::new(t.va(2, 0), PAGE), Range::new(t.va(4, 0), PAGE));
+        assert!(t.e.guard_texture_source(a, &[ra]));
+        assert!(t.e.guard_texture_source(b, &[rb]));
+        t.write(t.va(2, 0), &[1]);
+        t.write(t.va(4, 0), &[1]);
+        assert_eq!(marks(&t.e).len(), 2);
+        // Stores that land just before each protection.
+        let mem = t.mem.clone();
+        *t.os.before.lock().unwrap() = Some(Box::new(move |op| {
+            if op.to == Protect::WriteGuard {
+                mem.write(op.page, 0, &[9]);
+            }
+        }));
+        let protects = *t.os.protects.lock().unwrap();
+        if opt {
+            t.e.rearm_texture_sources(&[a, b]);
+        } else {
+            t.e.rearm_texture_source(a);
+            t.e.rearm_texture_source(b);
+        }
+        *t.os.before.lock().unwrap() = None;
+        assert_eq!(
+            *t.os.protects.lock().unwrap() - protects,
+            if opt { 1 } else { 2 },
+            "one protector call for the batch"
+        );
+        assert!(t.os.all(pg(2), Protect::WriteGuard) && t.os.all(pg(4), Protect::WriteGuard));
+        assert_eq!(t.mem.read(pg(2), 0, 1)[0], 9, "the read holds the store");
+        assert_eq!(t.mem.read(pg(4), 0, 1)[0], 9);
+        assert!(marks(&t.e).is_empty(), "nothing left open");
+        // After: each store faults and marks its own texture.
+        t.write(t.va(2, 0), &[10]);
+        t.write(t.va(4, 0), &[11]);
+        let mut m = marks(&t.e);
+        m.sort_by_key(|x| x.0.0);
+        assert_eq!(m, vec![(a, ra), (b, rb)]);
+        let c = texsrc(&t);
+        assert_eq!((c.rearms, c.rearmed_units, c.busy_units), (2, 32, 0));
+    }
+}
+
+/// With every open unit resting, the re-arm changes no protection, so it
+/// takes no protect shard (a shard held elsewhere does not stop it, and it
+/// leaves nothing to a busy deferral): it marks the units again as ever.
+#[test]
+fn a_re_arm_with_nothing_due_takes_no_protect_shard() {
+    let t = tenv();
+    t.e.set_rearm_opt(true, Some(3));
+    t.e.guards.set_guard_rest_us(10_000_000, false);
+    let id = TextureId(33);
+    let r = Range::new(t.va(2, 0), PAGE);
+    assert!(t.e.guard_texture_source(id, &[r]));
+    t.write(t.va(2, 0), &[1]);
+    let _ = marks(&t.e);
+    let before = crate::engine::rearm_batch_totals();
+    {
+        // The shard of the page is busy (this thread holds it: a wait for
+        // it would never end, and a try finds it busy).
+        let _held = t.e.hold_protect_of(pg(2));
+        t.e.rearm_texture_sources(&[id]);
+    }
+    let after = crate::engine::rearm_batch_totals();
+    assert!(after[2] > before[2], "done under the table's lock only");
+    let c = texsrc(&t);
+    assert_eq!((c.rested_units, c.busy_units, c.rearms), (16, 0, 0));
+    assert!(t.os.all(pg(2), Protect::Open), "resting: open");
+    assert_eq!(marks(&t.e), vec![(id, r)], "marked again for the next plan");
+}
+
+/// A busy shard: the due units stay open and are marked, as a resting
+/// unit's are, so a store into them while open is read by the next visit
+/// (after the re-arm that arms them) and nothing is lost; past the busy
+/// limit the table refuses to leave them again (the caller waits then).
+#[test]
+fn a_busy_shard_leaves_due_units_open_and_marked() {
+    use crate::guard::DueArm;
+    let t = tenv();
+    t.e.set_rearm_opt(true, Some(2));
+    let id = TextureId(34);
+    let r = Range::new(t.va(2, 0), PAGE);
+    assert!(t.e.guard_texture_source(id, &[r]));
+    t.write(t.va(2, 0), &[1]);
+    assert_eq!(marks(&t.e), vec![(id, r)]);
+    for round in 1..=2u64 {
+        {
+            let _held = t.e.hold_protect_of(pg(2));
+            t.e.rearm_texture_sources(&[id]);
+        }
+        assert!(t.os.all(pg(2), Protect::Open), "left open, round {round}");
+        assert_eq!(texsrc(&t).busy_units, 16 * round);
+        // A store while it is open: no fault, but the texture is marked
+        // (by the busy re-arm), so the next visit reads it.
+        let faults = texsrc(&t).faults;
+        t.write(t.va(2, 0), &[1 + round as u8]);
+        assert_eq!(texsrc(&t).faults, faults);
+        assert_eq!(marks(&t.e), vec![(id, r)], "marked again, round {round}");
+    }
+    // Two busy deferrals in a row: a third is refused (nothing changes).
+    assert!(
+        t.e.guards
+            .tex_rearm_many(&[id], DueArm::Busy { max: 2 })
+            .is_none()
+    );
+    assert!(t.os.all(pg(2), Protect::Open));
+    // The shard free: armed, and the read after it holds the last store.
+    t.e.rearm_texture_sources(&[id]);
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+    assert_eq!(t.mem.read(pg(2), 0, 1)[0], 3);
+    assert!(marks(&t.e).is_empty());
+    // A store after it faults and marks as ever; the busy count started over.
+    t.write(t.va(2, 0), &[4]);
+    assert_eq!(marks(&t.e), vec![(id, r)]);
+    {
+        let _held = t.e.hold_protect_of(pg(2));
+        t.e.rearm_texture_sources(&[id]);
+    }
+    assert!(
+        t.os.all(pg(2), Protect::Open),
+        "the streak was reset by the arm"
+    );
+    t.e.rearm_texture_sources(&[id]);
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+}
+
+/// Stress: a title thread stores an increasing counter into a guarded
+/// texture, a third thread holds the page's protect shard on and off (busy
+/// deferrals), and the consumer does what the release hook does: for each
+/// plan that marks the texture, a batched re-arm, then the read. When the
+/// stores end, the consumer's last read holds the last store: no store is
+/// lost, whatever the deferrals and rests.
+#[test]
+fn serial_batched_re_arms_lose_no_store_under_busy_shards() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    for rest_us in [0u64, 300] {
+        let t = tenv();
+        t.e.set_rearm_opt(true, Some(2));
+        t.e.guards.set_guard_rest_us(rest_us, false);
+        let id = TextureId(35);
+        let r = Range::new(t.va(2, 0), 2 * PAGE);
+        assert!(t.e.guard_texture_source(id, &[r]));
+        let stop = AtomicBool::new(false);
+        let writing = AtomicBool::new(true);
+        const LAST: u32 = 3000;
+        let read = |t: &Env| u32::from_le_bytes(t.mem.read(pg(3), 8, 4).try_into().unwrap());
+        let seen = std::thread::scope(|s| {
+            // The title.
+            s.spawn(|| {
+                // As `store`, retrying as often as the consumer's re-arms
+                // close the unit between a fault and the retry.
+                let page = t.e.pages.phys_at(t.va(3, 0)).expect("mapped");
+                for v in 1..=LAST {
+                    loop {
+                        {
+                            let units = t.os.units.lock().unwrap();
+                            if units.get(&(page, 0)).copied().unwrap_or(Protect::Open)
+                                == Protect::Open
+                            {
+                                t.mem.write(page, 8, &v.to_le_bytes());
+                                break;
+                            }
+                        }
+                        let _ = t.e.on_touch(page, 8, true);
+                    }
+                    if v % 64 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                writing.store(false, SeqCst);
+            });
+            // Something else holding the shard now and then.
+            s.spawn(|| {
+                while !stop.load(SeqCst) {
+                    {
+                        let _held = t.e.hold_protect_of(pg(3));
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            // The consumer.
+            let mut last = 0u32;
+            let mut quiet = 0;
+            let mut rounds = 0u32;
+            loop {
+                rounds += 1;
+                assert!(rounds < 2_000_000, "the consumer never settled");
+                let m = marks(&t.e);
+                if m.iter().any(|x| x.0 == id) {
+                    t.e.rearm_texture_sources(&[id]);
+                    last = read(&t);
+                    quiet = 0;
+                } else if !writing.load(SeqCst) {
+                    quiet += 1;
+                    if quiet > 50 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            }
+            stop.store(true, SeqCst);
+            last
+        });
+        assert_eq!(seen, LAST, "rest {rest_us} us: the last store was read");
+        assert_eq!(read(&t), LAST);
+    }
+}

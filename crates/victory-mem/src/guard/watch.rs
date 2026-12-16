@@ -501,6 +501,9 @@ pub struct TexSourceCounters {
     /// Faults on a texture guard's unit within the rest (3 ms when the rest
     /// is off) of the re-arm that closed it: what the rest is for.
     pub quick_refaults: u64,
+    /// H32: due units a re-arm left open (and marked) because the protect
+    /// shards were busy ([`DueArm::Busy`]).
+    pub busy_units: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -626,6 +629,73 @@ struct Watch {
     /// A CPU watch's own-store map, once asked for (`own_write.rs`): reset
     /// at every change of a page under the watch.
     own: Option<std::sync::Arc<OwnWrites>>,
+    /// H32: a texture guard's re-arms in a row that left its due units open
+    /// because the protect shards were busy ([`DueArm::Busy`]); 0 after one
+    /// that armed.
+    busy: u8,
+}
+
+/// H32: what a batched re-arm ([`GuardTable::tex_rearm_many`]) does with a
+/// **due** unit: open, not pinned by a kernel write, not resting.
+pub(crate) enum DueArm<'a> {
+    /// The caller holds no protect shard: `None` (nothing changed) if any
+    /// unit is due; resting and pinned units are handled as ever.
+    NoneHeld,
+    /// The caller could not take the shards without waiting: due units stay
+    /// open and their texture is marked for them, as a resting unit's is
+    /// (the same no-lost-write argument: module docs, guard rest), unless a
+    /// guard of the batch was left so `max` times in a row (`None` then,
+    /// nothing changed: the caller waits for the shards).
+    Busy { max: u8 },
+    /// The caller holds the shards `held` says: due units are armed
+    /// (`None`, nothing changed, if one's page is not held).
+    Held(&'a dyn Fn(PhysPage) -> bool),
+}
+
+/// H32: one unit of a texture guard, as a re-arm at `now` sees it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitNow {
+    /// Not open: nothing to do.
+    Closed,
+    /// Open with no page mapped: its `OPEN` goes.
+    Unmapped,
+    /// A kernel write is under way on it: stays open.
+    Pinned,
+    /// Opened by a write fault less than its rest ago: stays open, marked.
+    Resting,
+    /// To arm.
+    Due(PhysPage, u16),
+}
+
+/// The rest a re-arm gives units (`rest`, `hot_rest`: the table's, 0 off).
+#[derive(Clone, Copy)]
+struct RestAt {
+    now: u64,
+    rest: u64,
+    hot_rest: u64,
+}
+
+fn unit_now(pins: &HashMap<(PhysPage, u8), u32>, w: &Watch, i: usize, r: RestAt) -> UnitNow {
+    let u = &w.units[i];
+    if u.flags & OPEN == 0 {
+        return UnitNow::Closed;
+    }
+    let Some((page, _, bit)) = w.locate(i) else {
+        return UnitNow::Unmapped;
+    };
+    if !pins.is_empty() && pins.contains_key(&(page, bit.trailing_zeros() as u8)) {
+        return UnitNow::Pinned;
+    }
+    // As `tex_rearm_held`: `hash` is the time a fault opened it.
+    let unit_rest = if r.hot_rest != 0 && u.flags & HOT != 0 {
+        r.hot_rest
+    } else {
+        r.rest
+    };
+    if unit_rest != 0 && u.hash != 0 && r.now.saturating_sub(u.hash) < unit_rest {
+        return UnitNow::Resting;
+    }
+    UnitNow::Due(page, bit)
 }
 
 /// vk-tex-hook-round2: one guard table's count, per texture slot
@@ -1414,6 +1484,7 @@ impl Inner {
                 opened: false,
                 open: tex.map(|_| std::sync::Arc::clone(&self.watch.open)),
                 own: None,
+                busy: 0,
             },
         );
         let mut ops = Vec::new();
@@ -2068,6 +2139,195 @@ impl GuardTable {
             return Some((Vec::new(), marks));
         }
         ws.tc.rearms += 1;
+        ws.tc.rearmed_units += arms.len() as u64;
+        for &(p, m) in &arms {
+            ws.rearmed(p, m);
+        }
+        Some((merge_ops(arms, Protect::WriteGuard), marks))
+    }
+
+    // ---- H32: batched re-arms (`Engine::rearm_texture_sources`) ------------------
+
+    /// The pages of the **due** units ([`UnitNow::Due`]) of textures `ids`:
+    /// those a re-arm would protect now, not the resting or pinned ones it
+    /// leaves open (a hint for the caller's protect shards: empty, it takes
+    /// none, [`DueArm::NoneHeld`]). Sorted, each once.
+    pub(crate) fn tex_due_pages(&self, ids: &[TextureId]) -> Vec<PhysPage> {
+        let inner = self.lock();
+        let ws = &inner.watch;
+        let r = RestAt {
+            now: now_ns(),
+            rest: ws.rest_ns,
+            hot_rest: if ws.rest_ns != 0 { ws.hot_rest_ns } else { 0 },
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(wids) = ws.tex.get(id) else {
+                continue;
+            };
+            for wid in wids {
+                let Some(w) = ws.watches.get(wid).filter(|w| w.opened) else {
+                    continue;
+                };
+                for i in 0..w.units.len() {
+                    if let UnitNow::Due(page, _) = unit_now(&ws.pins, w, i, r)
+                        && out.last() != Some(&page)
+                    {
+                        out.push(page);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// [`tex_rearm_held`](GuardTable::tex_rearm_held) for every texture of
+    /// `ids` under one hold of the table, with `due` saying what becomes of
+    /// the due units (a [`DueArm::Held`] call does exactly what
+    /// `tex_rearm_held` does for each texture). One look at the time for
+    /// the whole call, so the decision (first pass) and the change (second)
+    /// agree. `None`: nothing changed. The OS changes (merged by page over
+    /// all the textures) and the marks of the units left open are returned.
+    pub(crate) fn tex_rearm_many(
+        &self,
+        ids: &[TextureId],
+        due: DueArm<'_>,
+    ) -> Option<(Vec<GuardOp>, Vec<(TextureId, Range)>)> {
+        let mut inner = self.lock();
+        let Inner {
+            pages, watch: ws, ..
+        } = &mut *inner;
+        let r = RestAt {
+            now: now_ns(),
+            rest: ws.rest_ns,
+            hot_rest: if ws.rest_ns != 0 { ws.hot_rest_ns } else { 0 },
+        };
+        // The decision: may every due unit be handled as `due` asks?
+        for id in ids {
+            let Some(wids) = ws.tex.get(id) else {
+                continue;
+            };
+            for wid in wids {
+                let Some(w) = ws.watches.get(wid).filter(|w| w.opened) else {
+                    continue;
+                };
+                let mut any_due = false;
+                for i in 0..w.units.len() {
+                    if let UnitNow::Due(page, _) = unit_now(&ws.pins, w, i, r) {
+                        any_due = true;
+                        match &due {
+                            DueArm::NoneHeld => return None,
+                            DueArm::Held(held) if !held(page) => return None,
+                            _ => {}
+                        }
+                    }
+                }
+                if any_due
+                    && let DueArm::Busy { max } = due
+                    && w.busy >= max
+                {
+                    return None;
+                }
+            }
+        }
+        let mut arms: Vec<(PhysPage, u16)> = Vec::new();
+        let mut marks: Vec<(TextureId, Range)> = Vec::new();
+        let (mut deferred, mut rested, mut busy, mut armed_calls) = (0u64, 0u64, 0u64, 0u64);
+        let leave_due = matches!(due, DueArm::Busy { .. });
+        for id in ids {
+            let Some(wids) = ws.tex.get(id) else {
+                continue;
+            };
+            ws.tc.rearm_calls += 1;
+            let arms_before = arms.len();
+            for wid in wids {
+                let Some(w) = ws.watches.get_mut(wid) else {
+                    continue;
+                };
+                // Changing nothing for a guard with nothing opened, the
+                // slot's count never dips (`take_opened` then `set_opened`
+                // only for a guard that had it).
+                if !w.opened {
+                    continue;
+                }
+                w.take_opened();
+                let (mut left, mut w_busy, mut w_armed) = (false, false, false);
+                // The run of units left open being marked: (first, count).
+                let mut run: Option<(usize, usize)> = None;
+                for i in 0..w.units.len() {
+                    let state = unit_now(&ws.pins, w, i, r);
+                    let mark = match state {
+                        UnitNow::Closed => continue,
+                        UnitNow::Unmapped => {
+                            w.units[i].flags &= !OPEN;
+                            continue;
+                        }
+                        UnitNow::Pinned => {
+                            left = true;
+                            deferred += 1;
+                            false
+                        }
+                        UnitNow::Resting => {
+                            left = true;
+                            rested += 1;
+                            true
+                        }
+                        UnitNow::Due(_, _) if leave_due => {
+                            left = true;
+                            w_busy = true;
+                            busy += 1;
+                            true
+                        }
+                        UnitNow::Due(page, bit) => {
+                            w.units[i].flags &= !OPEN;
+                            w.units[i].hash = r.now;
+                            w_armed = true;
+                            if let Some(g) = pages.get_mut(&page)
+                                && g.protect == Protect::WriteGuard
+                            {
+                                g.armed |= bit;
+                                arms.push((page, bit));
+                            }
+                            false
+                        }
+                    };
+                    if mark {
+                        run = match run {
+                            Some((first, n)) if first + n == i => Some((first, n + 1)),
+                            Some((first, n)) => {
+                                push_unit_mark(w, first, n, &mut marks);
+                                Some((i, 1))
+                            }
+                            None => Some((i, 1)),
+                        };
+                    }
+                }
+                if let Some((first, n)) = run {
+                    push_unit_mark(w, first, n, &mut marks);
+                }
+                if left {
+                    w.set_opened();
+                }
+                if w_busy {
+                    w.busy = w.busy.saturating_add(1);
+                } else if w_armed {
+                    w.busy = 0;
+                }
+            }
+            if arms.len() > arms_before {
+                armed_calls += 1;
+            }
+        }
+        ws.tc.kernel_rearms_deferred += deferred;
+        ws.tc.rested_units += rested;
+        ws.tc.busy_units += busy;
+        ws.tc.rest_marks += marks.len() as u64;
+        if arms.is_empty() {
+            return Some((Vec::new(), marks));
+        }
+        ws.tc.rearms += armed_calls;
         ws.tc.rearmed_units += arms.len() as u64;
         for &(p, m) in &arms {
             ws.rearmed(p, m);

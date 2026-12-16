@@ -77,6 +77,7 @@ mod hot_pf_tests;
 pub(crate) mod own_write;
 mod watch;
 pub use own_write::{OwnWrites, take_own_counts};
+pub(crate) use watch::DueArm;
 #[cfg(test)]
 pub(crate) use watch::set_tex_card_whole_page;
 pub use watch::{CpuWatchCounters, TexSourceCounters};

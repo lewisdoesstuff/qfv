@@ -286,7 +286,8 @@ impl BarArena {
     /// Hands the arena to the retire queue (freed after `last`; then the
     /// range is free address space, as after [`BarArena::destroy`]).
     pub fn retire(self, dev: &Device, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
-        victory_mem::committed::note_going(self.at, self.len);
+        // H32: bracketed until the memory is freed, in the retire below.
+        let going = victory_mem::committed::going(self.at, self.len);
         let device = dev.device.clone();
         let (buffer, memory) = (self.buffer, self.memory);
         let len = self.len;
@@ -299,6 +300,7 @@ impl BarArena {
                     device.destroy_buffer(buffer, None);
                     device.free_memory(memory, None);
                 }
+                drop(going);
                 crate::vram::freed(crate::vram::Site::Bar, len);
             }),
         );
@@ -309,7 +311,8 @@ impl BarArena {
     /// WP-M7) puts back its own reservation or placeholder, as with D3D12's
     /// `place_at`.
     pub fn destroy(self, dev: &Device) {
-        victory_mem::committed::note_going(self.at, self.len);
+        // H32: bracketed until the memory is freed.
+        let going = victory_mem::committed::going(self.at, self.len);
         // SAFETY: ours, and the caller says the card is done with them.
         // Freeing the memory unmaps it, so `[at, at + len)` is free again
         // (the caller's reservation of it is the caller's to put back).
@@ -317,6 +320,7 @@ impl BarArena {
             dev.device.destroy_buffer(self.buffer, None);
             dev.device.free_memory(self.memory, None);
         }
+        drop(going);
         crate::vram::freed(crate::vram::Site::Bar, self.len);
     }
 }

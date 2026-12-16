@@ -104,6 +104,22 @@ impl Spans {
             .is_some_and(|(_, &e)| e >= end)
     }
 
+    /// Whether some span shares a byte with `[start, end)`.
+    pub fn overlaps(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        if self
+            .map
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, &e)| e > start)
+        {
+            return true;
+        }
+        self.map.range(start..end).next().is_some()
+    }
+
     /// How many spans there are.
     pub fn len(&self) -> usize {
         self.map.len()
@@ -141,7 +157,32 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_CLASS_A_FAST_COMMIT").map_or(true, |v| v != "0"))
 }
 
-static KNOWN: RwLock<Spans> = RwLock::new(Spans::new());
+/// The table's three span sets, under one lock (`KNOWN`).
+struct Known {
+    /// Commits the runtime made or passed through (module docs).
+    runtime: Spans,
+    /// H32: the title's own reservations whose every way to go is bracketed
+    /// by [`going`] ([`note_title_region`]): where the verified cache may
+    /// hold anything.
+    title: Spans,
+    /// H32: spans the OS said were committed (the verified cache, module
+    /// docs of [`verify_with`]).
+    verified: Spans,
+}
+
+static KNOWN: RwLock<Known> = RwLock::new(Known {
+    runtime: Spans::new(),
+    title: Spans::new(),
+    verified: Spans::new(),
+});
+
+fn known_read() -> std::sync::RwLockReadGuard<'static, Known> {
+    KNOWN.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn known_write() -> std::sync::RwLockWriteGuard<'static, Known> {
+    KNOWN.write().unwrap_or_else(|e| e.into_inner())
+}
 
 /// `[at, at + len)` was committed with `protect` (after the commit
 /// succeeded): known committed if `protect` reads, else forgotten (a commit
@@ -153,27 +194,16 @@ pub fn note_committed(at: u64, len: u64, protect: u32) {
     let Some((s, e)) = pages_of(at, len) else {
         return;
     };
-    let mut k = KNOWN.write().unwrap_or_else(|e| e.into_inner());
+    let mut k = known_write();
     if readable_protect(protect) {
-        k.add(s, e);
+        k.runtime.add(s, e);
     } else {
-        k.remove(s, e);
+        // Made unreadable at once by the call that just returned: the
+        // verified cache forgets it too (it saw it before the call).
+        GEN.fetch_add(1, SeqCst);
+        k.runtime.remove(s, e);
+        k.verified.remove(s, e);
     }
-}
-
-/// `[at, at + len)` is about to be decommitted, released or made
-/// unreadable (before the call that does it): no longer known.
-pub fn note_going(at: u64, len: u64) {
-    if !enabled() {
-        return;
-    }
-    let Some((s, e)) = pages_of(at, len) else {
-        return;
-    };
-    KNOWN
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(s, e);
 }
 
 /// Whether all of `[at, at + len)` is known committed and readable (empty:
@@ -182,15 +212,280 @@ pub fn known_committed(at: u64, len: u64) -> bool {
     let Some(end) = at.checked_add(len) else {
         return false;
     };
-    KNOWN
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .covers(at, end)
+    known_read().runtime.covers(at, end)
 }
 
 /// Spans in the table (diagnostics).
 pub fn known_spans() -> usize {
-    KNOWN.read().unwrap_or_else(|e| e.into_inner()).len()
+    known_read().runtime.len()
+}
+
+// ---- H32: the generation and the verified cache ------------------------------
+//
+// **Why.** Class A commit checks the table could not answer asked Windows
+// every time (`VirtualQuery`, 26-46 µs each; ~10k a 10 s at 4K, run on
+// `7265c4170`: `commit_cpu_ms` 269-470). An OS answer of "committed" is
+// cached (`verified`) so the next check of the same bytes is a lookup.
+//
+// **The generation.** Every way the runtime sees memory go is bracketed:
+// [`going`] (before the host call) bumps [`GEN`] and counts the call in
+// [`INFLIGHT`], and takes the span out of `runtime` and `verified` under
+// the table's write lock; dropping the [`Going`] it returns (after the host
+// call, whatever it returned) bumps `GEN` again and ends the count.
+//
+// **Admission** ([`verify_with`]): `GEN` is read before the OS is asked; the
+// answer is cached only if, under the write lock afterwards, no going is in
+// flight and `GEN` is unchanged. A going that started before the read and
+// ends after the check is in flight at the check; one that ends before the
+// check bumped `GEN` after the read (or ended before the read, and then the
+// OS answered after the memory went); one that starts after the read bumped
+// `GEN` (or, after the check, takes the span out under the same lock). So a
+// cached span never outlives a going the runtime sees.
+//
+// **Only tracked title memory.** What the runtime does not see go (its own
+// heap's decommits, the title's `HeapFree` through ntdll, an
+// `NtFreeVirtualMemory`) bumps nothing, so only spans inside one
+// [`note_title_region`] reservation are admitted, and only private memory
+// (no mapped view). Those regions are the title's `XMemVirtualAlloc` and
+// `VirtualAlloc` reservations; every free of them (the title's
+// `VirtualFree`/`VirtualFreeEx`, `XMemFreeDefault`'s release) goes through
+// [`going`]. A legacy unbracketed [`note_going`] turns the cache off for
+// good (`unbracketed`).
+//
+// `VICTORY_VK_COMMIT_CACHE` (on; `=0` off): off, nothing is admitted or
+// looked up (the generation is still kept).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+
+/// Bumped at the start and the end of every going (module notes above).
+static GEN: AtomicU64 = AtomicU64::new(0);
+/// Goings between their start and their end.
+static INFLIGHT: AtomicU64 = AtomicU64::new(0);
+/// A going the runtime announced without its end ([`note_going`]).
+static UNBRACKETED: AtomicBool = AtomicBool::new(false);
+
+/// The verified cache's counters ([`cache_totals`] order).
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum CacheC {
+    /// Checks the cache answered.
+    Hits,
+    /// OS answers cached.
+    Admitted,
+    /// Refused: the generation moved during the OS question.
+    RefusedGen,
+    /// Refused: a going was in flight.
+    RefusedInflight,
+    /// Refused: not inside one tracked title region, or not private.
+    RefusedUntracked,
+    /// Refused: the cache is off for good (an unbracketed going).
+    RefusedUnbracketed,
+    /// Goings that took verified bytes out.
+    Invalidations,
+}
+const CACHE_N: usize = CacheC::Invalidations as usize + 1;
+static CACHE: [AtomicU64; CACHE_N] = [const { AtomicU64::new(0) }; CACHE_N];
+
+fn cache_add(c: CacheC) {
+    CACHE[c as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The verified cache's counters, monotonic: `[hits, admitted, refused_gen,
+/// refused_inflight, refused_untracked, refused_unbracketed, invalidations]`.
+pub fn cache_totals() -> [u64; CACHE_N] {
+    std::array::from_fn(|i| CACHE[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `VICTORY_VK_COMMIT_CACHE` (on; `=0`/`off` off), with the table on.
+pub fn cache_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CACHE_TEST.with(std::cell::Cell::get) {
+        return on && enabled();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    enabled()
+        && *ON.get_or_init(|| {
+            std::env::var("VICTORY_VK_COMMIT_CACHE")
+                .map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    static CACHE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A test's choice of the cache switch on this thread (`None`: the env's).
+#[cfg(test)]
+pub fn set_cache_for_test(on: Option<bool>) {
+    CACHE_TEST.with(|c| c.set(on));
+}
+
+/// The current generation (tests and diagnostics).
+pub fn generation() -> u64 {
+    GEN.load(SeqCst)
+}
+
+/// A going under way ([`going`]); its drop ends it.
+#[must_use = "the going ends when this is dropped: keep it across the host call"]
+pub struct Going {
+    counted: bool,
+}
+
+impl Drop for Going {
+    fn drop(&mut self) {
+        if self.counted {
+            // `GEN` first: an admission that sees the count at 0 sees this.
+            GEN.fetch_add(1, SeqCst);
+            INFLIGHT.fetch_sub(1, SeqCst);
+        }
+    }
+}
+
+fn going_inner(at: u64, len: u64, release: bool) -> Going {
+    if !enabled() {
+        return Going { counted: false };
+    }
+    let mut k = known_write();
+    INFLIGHT.fetch_add(1, SeqCst);
+    GEN.fetch_add(1, SeqCst);
+    if let Some((s, e)) = pages_of(at, len) {
+        k.runtime.remove(s, e);
+        if k.verified.overlaps(s, e) {
+            k.verified.remove(s, e);
+            cache_add(CacheC::Invalidations);
+        }
+        if release {
+            k.title.remove(s, e);
+        }
+    }
+    Going { counted: true }
+}
+
+/// `[at, at + len)` is about to be decommitted or made unreadable (call it
+/// **before** the host call and keep the result until that call has
+/// returned): no longer known, and the verified cache refuses what it asks
+/// the OS meanwhile.
+pub fn going(at: u64, len: u64) -> Going {
+    going_inner(at, len, false)
+}
+
+/// As [`going`], for a release of the whole reservation: it also stops
+/// being a tracked title region ([`note_title_region`]).
+pub fn going_release(at: u64, len: u64) -> Going {
+    going_inner(at, len, true)
+}
+
+/// `[at, at + len)` is about to go, with no end announced: as [`going`],
+/// and the verified cache stays off from now on (nothing can say when the
+/// memory is gone). Use [`going`].
+pub fn note_going(at: u64, len: u64) {
+    if !enabled() {
+        return;
+    }
+    UNBRACKETED.store(true, SeqCst);
+    drop(going_inner(at, len, true));
+}
+
+/// The title reserved `[at, at + len)` with `XMemVirtualAlloc` or
+/// `VirtualAlloc` (not a placeholder, not memory the runtime maps there):
+/// every way it can go is bracketed by [`going`] / [`going_release`], so the
+/// verified cache may hold spans inside it.
+pub fn note_title_region(at: u64, len: u64) {
+    if !enabled() {
+        return;
+    }
+    let Some((s, e)) = pages_of(at, len) else {
+        return;
+    };
+    known_write().title.add(s, e);
+}
+
+/// Whether the verified cache holds all of `[at, at + len)` (counted as a
+/// hit when it does).
+pub fn verified_committed(at: u64, len: u64) -> bool {
+    if !cache_enabled() {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let hit = known_read().verified.covers(at, end);
+    if hit {
+        cache_add(CacheC::Hits);
+    }
+    hit
+}
+
+/// Why an OS answer was not cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    Off,
+    Gen,
+    Inflight,
+    Untracked,
+    Unbracketed,
+}
+
+/// Asks the OS (`os`: committed all through, and all private and readable) whether
+/// `[at, at + len)` is committed, and caches a yes when it may (the
+/// generation's rule, module notes): `(committed, None)` when cached or a
+/// no, `(true, Some(why))` when a yes was not cached.
+pub fn verify_with(
+    at: u64,
+    len: u64,
+    os: impl FnOnce(u64, u64) -> (bool, bool),
+) -> (bool, Option<Refused>) {
+    let on = cache_enabled();
+    let gen0 = GEN.load(SeqCst);
+    let (ok, private) = os(at, len);
+    if !ok {
+        return (false, None);
+    }
+    if !on {
+        return (true, Some(Refused::Off));
+    }
+    let why = admit(at, len, gen0, private);
+    if let Some(w) = why {
+        cache_add(match w {
+            Refused::Off => return (true, Some(w)),
+            Refused::Gen => CacheC::RefusedGen,
+            Refused::Inflight => CacheC::RefusedInflight,
+            Refused::Untracked => CacheC::RefusedUntracked,
+            Refused::Unbracketed => CacheC::RefusedUnbracketed,
+        });
+    } else {
+        cache_add(CacheC::Admitted);
+    }
+    (true, why)
+}
+
+/// The admission check (module notes): under the write lock, the in-flight
+/// count first, then the generation.
+fn admit(at: u64, len: u64, gen0: u64, private: bool) -> Option<Refused> {
+    let Some((s, e)) = pages_of(at, len) else {
+        return Some(Refused::Untracked);
+    };
+    let mut k = known_write();
+    if UNBRACKETED.load(SeqCst) {
+        return Some(Refused::Unbracketed);
+    }
+    if INFLIGHT.load(SeqCst) != 0 {
+        return Some(Refused::Inflight);
+    }
+    if GEN.load(SeqCst) != gen0 {
+        return Some(Refused::Gen);
+    }
+    if !private || !k.title.covers(s, e) {
+        return Some(Refused::Untracked);
+    }
+    k.verified.add(s, e);
+    None
+}
+
+/// Spans in the verified cache (diagnostics, tests).
+pub fn verified_spans() -> usize {
+    known_read().verified.len()
 }
 
 #[cfg(test)]
@@ -312,12 +607,13 @@ mod tests {
         if !enabled() {
             return;
         }
+        let _s = serial();
         let at = 0x7e00_0000_0000u64;
         note_committed(at, 0x10_0000, 0x04);
         assert!(known_committed(at, 0x10_0000));
         assert!(known_committed(at + 0x10, 0x100));
         assert!(!known_committed(at, 0x10_0001));
-        note_going(at + 0x8_0000, 1);
+        drop(going(at + 0x8_0000, 1));
         assert!(!known_committed(at, 0x10_0000));
         assert!(known_committed(at, 0x8_0000));
         assert!(known_committed(at + 0x8_1000, 0x7_f000));
@@ -329,8 +625,225 @@ mod tests {
         // Made no-access over a part.
         note_committed(at, 0x1000, 0x104);
         assert!(!known_committed(at, 0x1000));
-        note_going(at, 0x10_0000);
+        drop(going_release(at, 0x10_0000));
         assert!(!known_committed(at + 0x2000, 0x10));
         assert!(!known_committed(u64::MAX, 2));
+    }
+
+    // ---- H32: the verified cache ---------------------------------------------
+
+    /// The tests of the process-wide generation, one at a time (a going in
+    /// another test is in flight for this one's admissions).
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static S: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        S.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn yes(_: u64, _: u64) -> (bool, bool) {
+        (true, true)
+    }
+
+    #[test]
+    fn overlaps_finds_any_shared_byte() {
+        let mut s = Spans::new();
+        s.add(0x1000, 0x3000);
+        assert!(s.overlaps(0x2fff, 0x4000));
+        assert!(s.overlaps(0x0, 0x1001));
+        assert!(s.overlaps(0x1800, 0x1900));
+        assert!(!s.overlaps(0x3000, 0x4000), "touching is not sharing");
+        assert!(!s.overlaps(0x0, 0x1000));
+        assert!(!s.overlaps(0x1800, 0x1800), "empty");
+    }
+
+    /// An OS yes inside a tracked title region is cached and answers the
+    /// next check; a going over part of it takes it out at once (before the
+    /// host call), and the bytes around stay cached.
+    #[test]
+    fn a_verified_span_answers_until_a_going_takes_it_out() {
+        if !cache_enabled() {
+            return;
+        }
+        let _s = serial();
+        let at = 0x7c10_0000_0000u64;
+        let len = 0x4_0000u64;
+        note_title_region(at, 0x10_0000);
+        assert!(!verified_committed(at, len));
+        let before = cache_totals();
+        assert_eq!(verify_with(at, len, yes), (true, None), "admitted");
+        assert!(verified_committed(at, len));
+        assert!(verified_committed(at + 0x10, 0x100));
+        assert!(!verified_committed(at, len + 1), "past what was asked");
+        assert!(!known_committed(at, len), "the runtime table is apart");
+        // A decommit of one page in the middle: gone before the host call.
+        let g = going(at + 0x2_0000, 1);
+        assert!(!verified_committed(at, len), "invalidated at the going");
+        assert!(verified_committed(at, 0x2_0000));
+        assert!(verified_committed(at + 0x2_1000, 0x1_f000));
+        // While it is in flight nothing is admitted, the page or not.
+        assert_eq!(verify_with(at, len, yes), (true, Some(Refused::Inflight)));
+        drop(g);
+        assert!(!verified_committed(at, len), "the refusal cached nothing");
+        // After its end, an OS yes (recommitted) is cached again.
+        assert_eq!(verify_with(at, len, yes), (true, None));
+        assert!(verified_committed(at, len));
+        // An OS no is never cached and is no refusal.
+        drop(going(at, len));
+        assert_eq!(verify_with(at, len, |_, _| (false, true)), (false, None));
+        assert!(!verified_committed(at, len));
+        let after = cache_totals();
+        assert!(after[CacheC::Admitted as usize] - before[CacheC::Admitted as usize] >= 2);
+        assert!(after[CacheC::Invalidations as usize] > before[CacheC::Invalidations as usize]);
+        assert!(after[CacheC::RefusedInflight as usize] > before[CacheC::RefusedInflight as usize]);
+        drop(going_release(at, 0x10_0000));
+    }
+
+    /// A going that starts, or ends, while the OS is being asked makes the
+    /// answer uncacheable (the memory may be gone by the time it is
+    /// cached): the generation moved.
+    #[test]
+    fn a_going_racing_the_os_question_refuses_the_cache() {
+        if !cache_enabled() {
+            return;
+        }
+        let _s = serial();
+        let at = 0x7c20_0000_0000u64;
+        let len = 0x1_0000u64;
+        note_title_region(at, 0x10_0000);
+        // Starts and ends during the question (a decommit elsewhere too:
+        // the rule does not look at addresses).
+        let r = verify_with(at, len, |a, l| {
+            drop(going(0x7c2f_0000_0000, 0x1000));
+            yes(a, l)
+        });
+        assert_eq!(r, (true, Some(Refused::Gen)));
+        assert!(!verified_committed(at, len));
+        // Started before the question, ended during it (the OS may have
+        // answered before the host call took the memory).
+        let g = going(at, len);
+        let r = verify_with(at, len, |a, l| {
+            let ok = yes(a, l);
+            drop(g);
+            ok
+        });
+        assert_eq!(r, (true, Some(Refused::Gen)));
+        assert!(!verified_committed(at, len));
+        // Started during the question and still under way at the check.
+        let mut held = None;
+        let r = verify_with(at, len, |a, l| {
+            held = Some(going(at, len));
+            yes(a, l)
+        });
+        assert_eq!(r, (true, Some(Refused::Inflight)));
+        drop(held);
+        assert!(!verified_committed(at, len));
+        // Quiet: admitted.
+        assert_eq!(verify_with(at, len, yes), (true, None));
+        assert!(verified_committed(at, len));
+        drop(going_release(at, 0x10_0000));
+        assert!(!verified_committed(at, len));
+    }
+
+    /// Only private memory inside one tracked title region is cached; a
+    /// released region is no longer tracked; off, nothing is cached or
+    /// looked up.
+    #[test]
+    fn only_tracked_private_memory_is_cached() {
+        if !cache_enabled() {
+            return;
+        }
+        let _s = serial();
+        let at = 0x7c30_0000_0000u64;
+        // Not inside a region the title reserved (the runtime's own heap).
+        assert_eq!(
+            verify_with(at, 0x1000, yes),
+            (true, Some(Refused::Untracked))
+        );
+        note_title_region(at, 0x2_0000);
+        // Running past the region.
+        assert_eq!(
+            verify_with(at, 0x3_0000, yes),
+            (true, Some(Refused::Untracked))
+        );
+        // A mapped view (not private).
+        assert_eq!(
+            verify_with(at, 0x1000, |_, _| (true, false)),
+            (true, Some(Refused::Untracked))
+        );
+        // Released: the region goes with its spans.
+        assert_eq!(verify_with(at, 0x1000, yes), (true, None));
+        drop(going_release(at, 0x2_0000));
+        assert!(!verified_committed(at, 0x1000));
+        assert_eq!(
+            verify_with(at, 0x1000, yes),
+            (true, Some(Refused::Untracked))
+        );
+        // Off: the OS answers, nothing is cached.
+        note_title_region(at, 0x2_0000);
+        set_cache_for_test(Some(false));
+        assert_eq!(verify_with(at, 0x1000, yes), (true, Some(Refused::Off)));
+        assert!(!verified_committed(at, 0x1000));
+        set_cache_for_test(None);
+        assert!(!verified_committed(at, 0x1000));
+        drop(going_release(at, 0x2_0000));
+    }
+
+    /// Stress: one thread decommits (bracketed), leaves the memory gone for
+    /// a while, then commits it again; another asks and caches as fast as
+    /// it can. A check that sees the span cached while the memory is gone,
+    /// with no going starting or ending around the check, is a stale entry:
+    /// never.
+    #[test]
+    fn a_cached_span_never_outlives_a_racing_decommit() {
+        if !cache_enabled() {
+            return;
+        }
+        let _s = serial();
+        use std::sync::atomic::AtomicBool;
+        let at = 0x7c40_0000_0000u64;
+        let len = 0x8000u64;
+        note_title_region(at, 0x10_0000);
+        static COMMITTED: AtomicBool = AtomicBool::new(true);
+        static STOP: AtomicBool = AtomicBool::new(false);
+        COMMITTED.store(true, SeqCst);
+        STOP.store(false, SeqCst);
+        let freer = std::thread::spawn(move || {
+            for i in 0..20_000u32 {
+                {
+                    let _g = going(at + u64::from(i % 4) * 0x1000, 0x1000);
+                    COMMITTED.store(false, SeqCst);
+                    std::hint::spin_loop();
+                }
+                for _ in 0..(i % 7) {
+                    std::thread::yield_now();
+                }
+                COMMITTED.store(true, SeqCst);
+                for _ in 0..3 {
+                    std::thread::yield_now();
+                }
+            }
+            STOP.store(true, SeqCst);
+        });
+        let (mut hits, mut admitted, mut stale) = (0u64, 0u64, 0u64);
+        while !STOP.load(SeqCst) {
+            let r = verify_with(at, len, |_, _| (COMMITTED.load(SeqCst), true));
+            if r == (true, None) {
+                admitted += 1;
+            }
+            let g1 = generation();
+            let v = verified_committed(at, len);
+            let gone = !COMMITTED.load(SeqCst);
+            let g2 = generation();
+            if v {
+                hits += 1;
+            }
+            if v && gone && g1 == g2 && INFLIGHT.load(SeqCst) == 0 {
+                stale += 1;
+            }
+        }
+        freer.join().unwrap();
+        assert_eq!(stale, 0, "a cached span outlived a decommit");
+        // The race was exercised (admissions between the decommits).
+        assert!(admitted > 0, "admitted {admitted} hits {hits}");
+        drop(going_release(at, 0x10_0000));
     }
 }

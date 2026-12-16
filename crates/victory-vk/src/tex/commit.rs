@@ -47,25 +47,75 @@ pub(crate) fn take_ways() -> [u64; 3] {
 
 /// Whether `[address, address + len)` is committed memory all through, by
 /// asking the OS (one `VirtualQuery` per region it spans; Linux has no such
-/// question: true). Not cached: the title may decommit a block a texture
-/// was read from before.
+/// question: true). Not cached here (H32: [`os_committed_cached`], which the
+/// check uses, caches what it may; this one is the tests').
+#[cfg(test)]
 pub(crate) fn os_committed(address: u64, len: u64) -> bool {
+    os_query(address, len).0
+}
+
+/// The OS's answer for `[address, address + len)`: committed all through,
+/// and (H32) all of it private and readable (the verified cache's admission
+/// asks it), and the first region's allocation base (diagnostics).
+fn os_query(address: u64, len: u64) -> (bool, bool, u64) {
     if len == 0 {
-        return true;
+        return (true, false, 0);
     }
     let end = address.saturating_add(len);
     let mut at = address;
+    let (mut private, mut first_base) = (true, None);
     while at < end {
         let Some(r) = victory_mem::platform::region_of(at) else {
             // No answer (Linux): the module's contract stands.
-            return cfg!(not(windows));
+            return (cfg!(not(windows)), false, 0);
         };
         if !r.committed || r.size == 0 {
-            return false;
+            return (false, false, r.alloc_base);
         }
+        private &= r.private && r.readable;
+        first_base.get_or_insert(r.alloc_base);
         at = r.base.saturating_add(r.size);
     }
-    true
+    (true, private, first_base.unwrap_or(0))
+}
+
+/// H32 (`VICTORY_VK_COMMIT_CACHE`, on; `=0` off): [`os_committed`], and a
+/// yes is cached in [`victory_mem::committed`]'s verified cache when its
+/// generation rule allows (no decommit, release, unmap or unreadable
+/// protection the runtime sees started or ended while the OS was asked, and
+/// the bytes are private memory inside one of the title's own
+/// reservations). A yes inside memory the runtime cannot see go is never
+/// cached; the first such allocations are named once (`untracked`).
+pub(crate) fn os_committed_cached(address: u64, len: u64) -> bool {
+    let mut base = 0;
+    let (ok, why) = victory_mem::committed::verify_with(address, len, |a, l| {
+        let (ok, private, b) = os_query(a, l);
+        base = b;
+        (ok, private)
+    });
+    if why == Some(victory_mem::committed::Refused::Untracked) {
+        note_untracked(address, len, base);
+    }
+    ok
+}
+
+/// The first few allocations the cache refused as untracked, named once
+/// each (H32: where class A sources live that no tracked region holds).
+fn note_untracked(address: u64, len: u64, alloc_base: u64) {
+    static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    const MOST: usize = 16;
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= MOST || seen.contains(&alloc_base) {
+        return;
+    }
+    seen.push(alloc_base);
+    tracing::info!(
+        address = format_args!("{address:#x}"),
+        len,
+        alloc_base = format_args!("{alloc_base:#x}"),
+        n = seen.len(),
+        "vk h32 commit cache: a class A source the OS says is committed, outside the title's tracked reservations (or not private and readable): not cached"
+    );
 }
 
 /// Whether the ranges `read` (title bytes this call read in full) together
@@ -124,15 +174,21 @@ pub(crate) fn decide(
 
 /// Whether a class A texture's `[address, address + len)` is all committed,
 /// `read` being the ranges this call read in full so far ([`decide`];
-/// counted in [`take_ways`]).
+/// counted in [`take_ways`]). H32: the table's question is also put to the
+/// verified cache (its hits count as table answers in `qk`, and apart in
+/// `qc`), and the OS's yes is cached when it may be
+/// ([`os_committed_cached`]).
 pub(crate) fn class_a_committed(address: u64, len: u64, read: &[Range]) -> bool {
     let (ok, way) = decide(
         victory_mem::committed::enabled(),
         || read_covers(address, len, read),
         address,
         len,
-        victory_mem::committed::known_committed,
-        os_committed,
+        |a, l| {
+            victory_mem::committed::known_committed(a, l)
+                || victory_mem::committed::verified_committed(a, l)
+        },
+        os_committed_cached,
     );
     let slot = match way {
         Way::Empty => None,
@@ -265,11 +321,24 @@ mod tests {
         victory_mem::committed::note_committed(at, 0x2_0000, 0x04);
         assert_eq!(ask(at + 0x100, 0x1_0000), (true, Way::Table));
         assert_eq!(ask(at, 0x40_0000), (cfg!(not(windows)), Way::Os));
-        victory_mem::committed::note_going(at + 0x1_0000, 0x10);
+        drop(victory_mem::committed::going(at + 0x1_0000, 0x10));
         assert_eq!(ask(at + 0x100, 0x1_0000), (cfg!(not(windows)), Way::Os));
         assert_eq!(ask(at, 0x1_0000), (true, Way::Table));
-        victory_mem::committed::note_going(at, 0x2_0000);
+        drop(victory_mem::committed::going(at, 0x2_0000));
         assert_eq!(ask(at, 0x1_0000), (cfg!(not(windows)), Way::Os));
+    }
+
+    /// H32: the OS's yes for memory no tracked title region holds (this
+    /// test's own heap buffer) is never cached; the answer is the OS's.
+    #[test]
+    fn heap_memory_is_answered_but_never_cached() {
+        let v = vec![1u8; 0x2_0000];
+        let at = v.as_ptr() as u64;
+        assert!(os_committed_cached(at, v.len() as u64));
+        assert!(!victory_mem::committed::verified_committed(
+            at,
+            v.len() as u64
+        ));
     }
 
     /// A buffer of our own, unknown to the table, is answered by the OS.
