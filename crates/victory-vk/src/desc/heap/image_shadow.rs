@@ -21,6 +21,13 @@
 //! exists: a retired image's descriptor left in the heap while the shadow
 //! said null). An unchanged slot returns after one `Acquire` load, with no
 //! lock and no heap store.
+//!
+//! **Wide slots** (AMD Blocker 1, `super::wide`): a heap whose image
+//! descriptors are wider than 16 bytes (AMD 32/64, lavapipe 64) or one made
+//! with `VICTORY_VK_FORCE_WIDE_DESC` keeps the wide form plus `tw` tail words
+//! a slot (bytes 16 onwards). Its writes go through [`ImageShadow::store_w`]
+//! and [`ImageShadow::settle_w`], which compare, store and publish the head
+//! and the tail together under the slot's shard lock.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -59,6 +66,10 @@ pub(super) struct ImageShadow {
     /// bytes).
     mask: u32,
     locks: Box<[PaddedLock]>,
+    /// Wide slots: `tw` words a slot past the wide form's two (bytes 16..);
+    /// empty (`tw` 0) on a 16-byte heap.
+    tail: Box<[AtomicU64]>,
+    tw: usize,
 }
 
 impl ImageShadow {
@@ -93,7 +104,112 @@ impl ImageShadow {
             locks: (0..LOCK_SHARDS)
                 .map(|_| PaddedLock(Mutex::new(())))
                 .collect(),
+            tail: Box::new([]),
+            tw: 0,
         }
+    }
+
+    /// Wide slots (`super::wide`): the wide form plus `tw` tail words a slot,
+    /// written only through [`Self::store_w`] / [`Self::settle_w`].
+    pub(super) fn with_tail(slots: u32, tw: usize) -> ImageShadow {
+        let mut s = ImageShadow::with(slots, 16, false);
+        s.tail = super::zeroed_atomics(slots as usize * tw);
+        s.tw = tw;
+        s
+    }
+
+    /// Tail words a slot (0: a 16-byte shadow).
+    pub(super) fn tail_words(&self) -> usize {
+        self.tw
+    }
+
+    /// Wide slots: `slot`'s head and tail into `out` (`2 + tw` words,
+    /// `Acquire`); false past the end or on a narrow shadow.
+    #[inline]
+    pub(super) fn get_w(&self, slot: u32, out: &mut [u64]) -> bool {
+        let Words::Wide(w) = &self.words else {
+            return false;
+        };
+        let s = slot as usize;
+        let tw = self.tw;
+        if s >= w.len() / 2 || out.len() < 2 + tw {
+            return false;
+        }
+        out[0] = w[s * 2].load(Ordering::Acquire);
+        out[1] = w[s * 2 + 1].load(Ordering::Acquire);
+        for k in 0..tw {
+            out[2 + k] = self.tail[s * tw + k].load(Ordering::Acquire);
+        }
+        true
+    }
+
+    /// Wide slots: whether `slot` holds `v` (`2 + tw` words).
+    #[inline]
+    fn same_w(&self, w: &[AtomicU64], slot: usize, v: &[u64], o: Ordering) -> bool {
+        let tw = self.tw;
+        w[slot * 2].load(o) == v[0]
+            && w[slot * 2 + 1].load(o) == v[1]
+            && (0..tw).all(|k| self.tail[slot * tw + k].load(o) == v[2 + k])
+    }
+
+    /// Wide slots: [`Self::store`] of a slot's `2 + tw` words `v` (`slot` in
+    /// range: the caller checked). When the slot changes, `heap(v)` and then
+    /// the head and tail, under the slot's shard lock. Returns whether it
+    /// changed.
+    #[inline]
+    pub(super) fn store_w(&self, slot: u32, v: &[u64], heap: impl FnOnce(&[u64])) -> bool {
+        let Words::Wide(w) = &self.words else {
+            debug_assert!(false, "a wide store into a narrow image shadow");
+            return false;
+        };
+        let s = slot as usize;
+        let tw = self.tw;
+        debug_assert!(v.len() >= 2 + tw);
+        if self.same_w(w, s, v, Ordering::Acquire) {
+            return false;
+        }
+        let _g = self.locks[lock_shard(slot)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.same_w(w, s, v, Ordering::Relaxed) {
+            return false;
+        }
+        heap(&v[..2 + tw]);
+        for k in 0..tw {
+            self.tail[s * tw + k].store(v[2 + k], Ordering::Release);
+        }
+        w[s * 2].store(v[0], Ordering::Release);
+        w[s * 2 + 1].store(v[1], Ordering::Release);
+        true
+    }
+
+    /// Wide slots: [`Self::settle`], each slot's `2 + tw` words handed to
+    /// `heap(slot, words)` under its shard lock.
+    pub(super) fn settle_w(&self, slots: &mut Vec<u32>, mut heap: impl FnMut(u32, &[u64])) {
+        if slots.is_empty() {
+            return;
+        }
+        slots.sort_unstable_by_key(|&s| (lock_shard(s), s));
+        slots.dedup();
+        let mut v = [0u64; super::wide::WORDS_MAX];
+        let n = 2 + self.tw;
+        let mut i = 0;
+        while i < slots.len() {
+            let shard = lock_shard(slots[i]);
+            let _g = self.locks[shard]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while i < slots.len() && lock_shard(slots[i]) == shard {
+                let s = slots[i];
+                if self.get_w(s, &mut v[..n]) {
+                    heap(s, &v[..n]);
+                }
+                i += 1;
+            }
+        }
+        slots.clear();
     }
 
     /// Whether the shadow is the one-word form.
@@ -105,7 +221,7 @@ impl ImageShadow {
     pub(super) fn bytes(&self) -> usize {
         match &self.words {
             Words::Narrow(w) => w.len() * 4,
-            Words::Wide(w) => w.len() * 8,
+            Words::Wide(w) => w.len() * 8 + self.tail.len() * 8,
         }
     }
 
@@ -557,6 +673,98 @@ mod tests {
                 assert_eq!(heap.get(slot), heap.reduce(s.get(slot).unwrap()));
             }
             assert_eq!(heap.get(130), (0xffff_ffff, 0));
+        }
+    }
+
+    /// AMD Blocker 1: a wide slot (head and `tw` tail words) changes, skips
+    /// an unchanged store, counts a tail-only change, and settles head and
+    /// tail together.
+    #[test]
+    fn vk_cpu_wide_slots_store_and_settle_head_and_tail() {
+        for tw in [2usize, 6] {
+            let s = ImageShadow::with_tail(256, tw);
+            assert!(!s.is_narrow());
+            assert_eq!(s.tail_words(), tw);
+            assert_eq!(s.bytes(), 256 * 16 + 256 * tw * 8);
+            let n = 2 + tw;
+            let v: Vec<u64> = (0..n as u64).map(|k| 0x1000 + k).collect();
+            let mut heap: Vec<u64> = Vec::new();
+            assert!(s.store_w(9, &v, |x| heap = x.to_vec()));
+            assert_eq!(heap, v);
+            let mut got = vec![0u64; n];
+            assert!(s.get_w(9, &mut got));
+            assert_eq!(got, v);
+            // The head reader sees the head.
+            assert_eq!(s.get(9), Some((v[0], v[1])));
+            // Unchanged: no heap store.
+            assert!(!s.store_w(9, &v, |_| panic!("unchanged")));
+            // A change in the last tail word alone is a change.
+            let mut v2 = v.clone();
+            v2[n - 1] ^= 1;
+            assert!(s.store_w(9, &v2, |x| heap = x.to_vec()));
+            assert_eq!(heap, v2);
+            // Batched: the shadow now, the heap at the settle.
+            let mut listed = Vec::new();
+            for slot in [200u32, 3, 200] {
+                let w: Vec<u64> = (0..n as u64).map(|k| u64::from(slot) << 8 | k).collect();
+                if s.store_w(slot, &w, |_| {}) {
+                    listed.push(slot);
+                }
+            }
+            assert_eq!(listed, vec![200, 3]);
+            let mut stored = Vec::new();
+            s.settle_w(&mut listed, |slot, x| stored.push((slot, x.to_vec())));
+            assert!(listed.is_empty());
+            assert_eq!(stored.len(), 2);
+            for (slot, x) in stored {
+                let mut now = vec![0u64; n];
+                assert!(s.get_w(slot, &mut now));
+                assert_eq!(x, now, "slot {slot}");
+            }
+            assert!(!s.get_w(256, &mut got), "past the end");
+        }
+    }
+
+    /// Wide slots under many writers: the shadow (head and tail) and the
+    /// fake heap end equal on every slot, and no slot holds a head of one
+    /// write and the tail of another.
+    #[test]
+    fn vk_cpu_wide_slot_writers_never_tear_head_and_tail() {
+        const SLOTS: u32 = 512;
+        let tw = 6;
+        let n = 2 + tw;
+        let s = Arc::new(ImageShadow::with_tail(SLOTS, tw));
+        let heap: Arc<Vec<Mutex<Vec<u64>>>> =
+            Arc::new((0..SLOTS).map(|_| Mutex::new(vec![0; n])).collect());
+        let threads: Vec<_> = (0..6u64)
+            .map(|t| {
+                let (s, heap) = (s.clone(), heap.clone());
+                std::thread::spawn(move || {
+                    let mut x = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(t + 5);
+                    for _ in 0..30_000 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let slot = (x % u64::from(SLOTS)) as u32;
+                        // Every word of a write is the same value: a torn
+                        // slot would hold two.
+                        let val = 1 + (x >> 40) % 3;
+                        let w = vec![val; n];
+                        s.store_w(slot, &w, |v| {
+                            *heap[slot as usize].lock().unwrap() = v.to_vec()
+                        });
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let mut got = vec![0u64; n];
+        for slot in 0..SLOTS {
+            assert!(s.get_w(slot, &mut got));
+            assert!(got.iter().all(|&g| g == got[0]), "slot {slot}: {got:?}");
+            assert_eq!(*heap[slot as usize].lock().unwrap(), got, "slot {slot}");
         }
     }
 

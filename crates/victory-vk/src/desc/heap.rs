@@ -19,6 +19,13 @@
 //! **Mutable types.** The heap's mutable list is the six view types, plus
 //! `ACCELERATION_STRUCTURE_KHR` when the device has ray query (8 B on
 //! NVIDIA, inside the 16 B stride; re-review 2 L13 follow-up).
+//!
+//! **Wide slots (AMD Blocker 1).** Descriptors wider than 16 bytes (AMD's
+//! 32/64-byte images, lavapipe's 64-byte everything) or
+//! `VICTORY_VK_FORCE_WIDE_DESC=32|64` make a wide heap: each shadow keeps a
+//! tail past its 16-byte head, and every write goes through [`wide`] (one
+//! branch at each entry point; the 16-byte paths are unchanged). See that
+//! module for the layout of each binding.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -690,6 +697,10 @@ impl HeapAddrs {
 /// Binding 2's shadow and its shard locks (vk-wave4: one `u32` a slot when
 /// the driver's image descriptors are at most 4 bytes).
 mod image_shadow;
+/// AMD Blocker 1: wide slots (32/64-byte descriptors, `VICTORY_VK_FORCE_WIDE_DESC`).
+pub mod wide;
+
+pub use wide::{WIDE_MAX, force_wide_desc, wide_check_counts};
 
 // ---- vk-desc-fast-wave8: write-combined store batches ----------------------
 //
@@ -761,6 +772,9 @@ struct WcBatchState {
     /// vk-xlat2-1200cyc: binding 2's (the image array) slots whose shadow
     /// changed under an [`image_defer`] guard.
     image: Vec<u32>,
+    /// Wide slots: the settle's scratch (slot, tagged as `stored`'s, and
+    /// the words stored), for the recheck ([`wide`]).
+    wide_stored: Vec<(u32, wide::Words)>,
 }
 
 thread_local! {
@@ -775,6 +789,7 @@ thread_local! {
             strides: Vec::new(),
             strides_stored: Vec::new(),
             image: Vec::new(),
+            wide_stored: Vec::new(),
         })
     };
 }
@@ -977,6 +992,9 @@ pub struct Heap {
     /// The TLAS slot refresh's tags and program ([`Heap::record_refresh_accel`]);
     /// `None` without acceleration structures in the heap.
     tags: Option<AccelTags>,
+    /// AMD Blocker 1: the wide slots' tails and nulls ([`wide`]); `None` on
+    /// a 16-byte heap (every write takes the 16-byte path).
+    wide: Option<Box<wide::Wide>>,
 }
 
 /// Which acceleration structure each slot of binding 0 names, for the card's
@@ -1477,7 +1495,25 @@ const VIEW_TYPES: [vk::DescriptorType; 6] = [
 ];
 
 impl Heap {
+    /// The resource heap of `slots` title slots (wide slots when the card's
+    /// descriptors pass 16 bytes, or with `VICTORY_VK_FORCE_WIDE_DESC`).
     pub fn new(dev: &Device, slots: u32) -> Result<Heap> {
+        Self::new_with(dev, slots, force_wide_desc())
+    }
+
+    /// [`Self::new`] with wide shadows of `width` bytes (24..=64, a
+    /// multiple of 8) whatever the card's descriptors (tests; what
+    /// `VICTORY_VK_FORCE_WIDE_DESC` does).
+    pub fn new_force_wide(dev: &Device, slots: u32, width: usize) -> Result<Heap> {
+        if width <= 16 || width > WIDE_MAX || width % 8 != 0 {
+            return Err(Error::Other(format!(
+                "a forced wide heap slot of {width} bytes (want 24..={WIDE_MAX}, a multiple of 8)"
+            )));
+        }
+        Self::new_with(dev, slots, Some(width))
+    }
+
+    fn new_with(dev: &Device, slots: u32, force: Option<usize>) -> Result<Heap> {
         let dbuf = dev
             .dbuf
             .as_ref()
@@ -1520,12 +1556,13 @@ impl Heap {
             ),
         };
         // The acceleration structure joins the list when the device has ray
-        // query and its descriptor fits the stride.
+        // query and its descriptor fits a slot (16 bytes on NVIDIA; up to
+        // `WIDE_MAX` in a wide heap).
         let accel_size = props.acceleration_structure_descriptor_size;
         let with_accel = dev.feats.ray_query.ray_query != 0
             && dev.accel.is_some()
             && accel_size > 0
-            && accel_size as u64 <= SLOT_BYTES;
+            && accel_size <= WIDE_MAX;
         let mut types: Vec<vk::DescriptorType> = VIEW_TYPES.to_vec();
         if with_accel {
             types.push(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR);
@@ -1542,9 +1579,10 @@ impl Heap {
         .into_iter()
         .max()
         .unwrap_or(0) as u64;
-        if widest > SLOT_BYTES {
+        if widest > WIDE_MAX as u64 {
             // AMD (12-16 audit): image descriptors are 32 bytes (64 with
-            // FMASK before RDNA3); every heap path keeps 16-byte slots.
+            // FMASK before RDNA3), lavapipe's 64: wide slots hold those
+            // (`wide`); nothing wider is known.
             tracing::error!(
                 vendor = format_args!("{:#06x}", dev.props.vendor_id),
                 sampled = sizes.sampled,
@@ -1554,10 +1592,10 @@ impl Heap {
                 uniform_texel = sizes.uniform_texel,
                 storage_texel = sizes.storage_texel,
                 accel = accel_size,
-                "vk: the resource heap's slots are 16 bytes; this card's view descriptors are wider"
+                "vk: the resource heap's slots hold at most {WIDE_MAX} bytes; this card's view descriptors are wider"
             );
             eprintln!(
-                "victory-vk: no resource heap: its slots are 16 bytes (NVIDIA's descriptors), this card's widest view descriptor is {widest} bytes (sampled image {}, storage image {}, buffers {}/{}, texel {}/{})",
+                "victory-vk: no resource heap: its slots hold at most {WIDE_MAX} bytes, this card's widest view descriptor is {widest} bytes (sampled image {}, storage image {}, buffers {}/{}, texel {}/{})",
                 sizes.sampled,
                 sizes.storage_image,
                 sizes.uniform,
@@ -1565,7 +1603,9 @@ impl Heap {
                 sizes.uniform_texel,
                 sizes.storage_texel
             );
-            return Err(Error::Unsupported("a heap descriptor wider than 16 bytes"));
+            return Err(Error::Unsupported(
+                "a heap descriptor wider than the widest heap slot (64 bytes)",
+            ));
         }
         let stride = widest.max(1);
 
@@ -1574,6 +1614,28 @@ impl Heap {
         let texel_stride = sizes.uniform_texel.max(sizes.storage_texel).max(1) as u64;
         let with_image = with_texel && image_array();
         let image_stride = sizes.sampled.max(sizes.storage_image).max(1) as u64;
+        // AMD Blocker 1 (`wide`): tail words a slot of bindings 0, 1, 2. A
+        // card whose descriptors fit 16 bytes has none (the 16-byte paths),
+        // unless `VICTORY_VK_FORCE_WIDE_DESC` asks for wide shadows.
+        let natural = [
+            wide::tail_words_for(stride),
+            wide::tail_words_for(texel_stride),
+            wide::tail_words_for(image_stride),
+        ];
+        let narrow_card = natural == [0; 3];
+        let forced = force.filter(|_| narrow_card);
+        if let Some(f) = force
+            && !narrow_card
+        {
+            eprintln!(
+                "victory-vk: VICTORY_VK_FORCE_WIDE_DESC={f} ignored: this card's descriptors are wide already (strides {stride}/{texel_stride}/{image_stride})"
+            );
+        }
+        let tail_words = match forced {
+            Some(f) => [(f - 16) / 8; 3],
+            None => natural,
+        };
+        let wide_slots = forced.is_some() || !narrow_card;
         let n_bindings = if with_image {
             3
         } else if with_texel {
@@ -1663,14 +1725,14 @@ impl Heap {
                 )));
             }
         }
-        if texel_stride > SLOT_BYTES
+        if texel_stride > WIDE_MAX as u64
             || texel_base.is_some_and(|t| layout_size < t + u64::from(slots) * texel_stride)
         {
             return Err(undo(Error::Unsupported(
                 "the heap's texel array does not fit its layout",
             )));
         }
-        if image_stride > SLOT_BYTES
+        if image_stride > WIDE_MAX as u64
             || image_base.is_some_and(|t| layout_size < t + u64::from(slots) * image_stride)
         {
             return Err(undo(Error::Unsupported(
@@ -1777,17 +1839,57 @@ impl Heap {
             texel: texel_base.map(|t| (t as usize, texel_stride)),
             texel_shadow: zeroed_atomics(if with_texel { slots as usize * 2 } else { 0 }),
             image: image_base.map(|t| (t as usize, image_stride)),
-            image_shadow: if with_image {
+            image_shadow: if with_image && wide_slots {
+                image_shadow::ImageShadow::with_tail(slots, tail_words[2])
+            } else if with_image {
                 image_shadow::ImageShadow::new(slots, image_stride)
             } else {
                 image_shadow::ImageShadow::empty()
             },
-            fast_storage,
-            fast_uniform,
+            // Wide slots: no direct packers (`write_storage_inline` and
+            // `write_cbv_ssbo_inline` then refuse, and their callers ask
+            // `write_buffer_fast`, which takes the wide path).
+            fast_storage: fast_storage.filter(|_| !wide_slots),
+            fast_uniform: fast_uniform.filter(|_| !wide_slots),
             gpu: None,
             tags: None,
+            wide: wide_slots.then(|| {
+                Box::new(wide::Wide::new(
+                    slots,
+                    tail_words,
+                    with_texel,
+                    forced.is_some(),
+                ))
+            }),
         };
-        if with_accel {
+        if wide_slots {
+            heap.wide_nulls(dev);
+            let w = heap
+                .wide
+                .as_deref()
+                .map_or((0, [0; 3]), |w| (w.width, w.tw));
+            tracing::info!(
+                width = w.0,
+                tail_words = ?w.1,
+                forced = forced.is_some(),
+                strides = ?(stride, texel_stride, image_stride),
+                "vk: wide heap slots (AMD Blocker 1)"
+            );
+            eprintln!(
+                "victory-vk: wide heap slots: {} B shadows (tail words {:?}), card strides {stride}/{texel_stride}/{image_stride} B (bindings 0/1/2){}",
+                w.0,
+                w.1,
+                if forced.is_some() {
+                    " [VICTORY_VK_FORCE_WIDE_DESC: sealed tails, checked at each heap store]"
+                } else {
+                    ""
+                }
+            );
+        }
+        // The TLAS slot refresh's program steps 16 bytes a slot: on a wide
+        // card (binding 0 wider than that) it is not made, and a refresh is
+        // refused (`record_refresh_accel`), as when it could not be made.
+        if with_accel && stride == SLOT_BYTES {
             match AccelTags::new(dev, slots) {
                 Ok(t) => heap.tags = Some(t),
                 Err(e) => {
@@ -1812,6 +1914,14 @@ impl Heap {
             heap.null_bytes(dev, kind, &mut tmp);
             heap.nulls[kind.index()] = tmp;
         }
+        // Wide slots: the r1s / r1v / r1w fills below, through `wide`.
+        let narrow = match heap.wide.as_deref() {
+            Some(w) => {
+                heap.fill_w(w, image_null_fill());
+                false
+            }
+            None => true,
+        };
         // r1s (runs 1120-1138, the device losses; the black composites): on
         // NVIDIA an image's null is ff ff ff ff then zeros, and zero bytes are
         // texture header 0, a real header. A slot nothing wrote (a title
@@ -1821,7 +1931,7 @@ impl Heap {
         // bytes is dropped too (vk_gpu_a_store_through_an_image_null_read_as_
         // a_buffer_is_dropped, both cards). `VICTORY_VK_IMAGE_NULL_FILL=0`
         // leaves zeros (the A/B).
-        if image_null_fill() {
+        if narrow && image_null_fill() {
             let n = heap.nulls[NullKind::SampledImage.index()];
             if n != [0; 16] {
                 for slot in 0..slots {
@@ -1831,7 +1941,7 @@ impl Heap {
         }
         // r1v: the texel array starts as texel nulls (zero bytes on NVIDIA,
         // already there; another card's may not be).
-        if heap.texel.is_some() {
+        if narrow && heap.texel.is_some() {
             let n = heap.nulls[NullKind::UniformTexel.index()];
             if n != [0; 16] {
                 for slot in 0..slots {
@@ -1842,16 +1952,23 @@ impl Heap {
         // r1w: the image array starts as image nulls (always: zero bytes are
         // texture header 0 on NVIDIA).
         if heap.image.is_some() {
-            let n = heap.nulls[NullKind::SampledImage.index()];
-            for slot in 0..slots {
-                heap.store_image(slot, &n);
+            if narrow {
+                let n = heap.nulls[NullKind::SampledImage.index()];
+                for slot in 0..slots {
+                    heap.store_image(slot, &n);
+                }
             }
             eprintln!(
                 "victory-vk: the view heap has the image array (binding {IMAGE_BINDING}, VICTORY_VK_IMAGE_ARRAY); its shadow is {} ({} MiB, VICTORY_VK_IMAGE_SHADOW_NARROW)",
                 if heap.image_shadow.is_narrow() {
-                    "narrow, one u32 a slot"
+                    "narrow, one u32 a slot".to_string()
+                } else if heap.image_shadow.tail_words() > 0 {
+                    format!(
+                        "wide slots, two u64 and {} tail words a slot",
+                        heap.image_shadow.tail_words()
+                    )
                 } else {
-                    "wide, two u64 a slot"
+                    "wide, two u64 a slot".to_string()
                 },
                 heap.image_shadow.bytes() >> 20
             );
@@ -1878,8 +1995,9 @@ impl Heap {
         Ok(heap)
     }
 
-    /// The driver's null descriptor of `kind`.
-    fn null_bytes(&self, dev: &Device, kind: NullKind, out: &mut [u8; 16]) {
+    /// The driver's null descriptor of `kind` (its first `out.len()` bytes:
+    /// 16 for the 16-byte nulls, `WIDE_MAX` for a wide heap's).
+    fn null_bytes(&self, dev: &Device, kind: NullKind, out: &mut [u8]) {
         let Some(dbuf) = dev.dbuf.as_ref() else {
             return;
         };
@@ -1933,9 +2051,14 @@ impl Heap {
         let get = vk::DescriptorGetInfoEXT::default()
             .ty(kind.descriptor_type())
             .data(data);
+        let mut full = [0u8; WIDE_MAX];
+        let size = size.min(WIDE_MAX);
         // SAFETY: valid get info (the image info above is alive here); `size`
-        // is the driver's size for this type and fits `out`.
-        unsafe { dbuf.get_descriptor(&get, &mut out[..size.min(16)]) };
+        // is the driver's size for this type (at most `WIDE_MAX`, checked in
+        // `new`); the 16-byte nulls of a wide heap keep its head.
+        unsafe { dbuf.get_descriptor(&get, &mut full[..size]) };
+        let n = size.min(out.len());
+        out[..n].copy_from_slice(&full[..n]);
     }
 
     /// Stores 16 bytes into `slot`'s shadow and into the heap.
@@ -2009,6 +2132,7 @@ impl Heap {
     }
 
     fn store(&self, slot: u32, bytes: &[u8; 16]) {
+        debug_assert!(self.wide.is_none(), "a 16-byte store into a wide heap");
         self.untag(slot);
         let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
@@ -2088,6 +2212,9 @@ impl Heap {
     /// fence pair and a single `wc_count` update, cutting serializing fences
     /// in half on `WcBatch::drop`.
     fn settle_wc_with(&self, b: &mut WcBatchState, strides_tbl: Option<&StridesTable>) {
+        if let Some(w) = self.wide.as_deref() {
+            return self.settle_wc_w(w, b, strides_tbl);
+        }
         let has_heap = !b.slots.is_empty() || !b.texel.is_empty() || !b.image.is_empty();
         let has_strides = strides_tbl.is_some() && !b.strides.is_empty();
         if !has_heap && !has_strides {
@@ -2337,7 +2464,9 @@ impl Heap {
             // Wave 31 + Wave H8d: the slot's `ever` and `ever_coarse` bits
             // before its mirror holds a tag.
             ever_mark(&t.ever, &t.ever_coarse, slot);
-            if self.gpu.is_none() {
+            if let Some(w) = self.wide.as_deref() {
+                self.tag_store_w(w, slot);
+            } else if self.gpu.is_none() {
                 let i = slot as usize * 2;
                 let lo = self.shadow[i].load(Ordering::Relaxed);
                 let hi = self.shadow[i + 1].load(Ordering::Relaxed);
@@ -2401,6 +2530,7 @@ impl Heap {
     /// heap without one ignores it.
     #[inline]
     fn store_texel(&self, slot: u32, bytes: &[u8; 16]) {
+        debug_assert!(self.wide.is_none(), "a 16-byte store into a wide heap");
         let Some((base, stride)) = self.texel else {
             return;
         };
@@ -2454,6 +2584,7 @@ impl Heap {
     /// whether it changed and runs the WC store under its shard lock).
     #[inline]
     fn store_image_words(&self, slot: u32, lo: u64, hi: u64) {
+        debug_assert!(self.wide.is_none(), "a 16-byte store into a wide heap");
         let Some((base, stride)) = self.image else {
             return;
         };
@@ -2517,6 +2648,9 @@ impl Heap {
     /// Ensures `slot` of the image array (binding 2) holds the image null.
     #[inline]
     pub fn clear_image_slot(&self, slot: u32) {
+        if let Some(w) = self.wide.as_deref() {
+            return self.clear_image_slot_w(w, slot);
+        }
         if slot < self.slots {
             self.clear_image(slot);
         }
@@ -2531,10 +2665,9 @@ impl Heap {
         let needles: Vec<(u64, u64)> = targets
             .iter()
             .filter_map(|d| {
-                let s = d.as_slice();
-                if s.len() > 16 {
-                    return None;
-                }
+                // A wide slot's descriptor: its head (the shadow's two words;
+                // the tails are not compared, a diagnostic).
+                let s = &d.as_slice()[..d.as_slice().len().min(16)];
                 let mut tmp = [0u8; 16];
                 tmp[..s.len()].copy_from_slice(s);
                 let lo = u64::from_le_bytes(tmp[..8].try_into().unwrap());
@@ -2746,6 +2879,9 @@ impl Heap {
     /// [`BufferDesc::Texel`]), or a texel null for `None` or any other desc.
     /// A heap without the array does nothing. `Exhausted` past the end.
     pub fn write_texel(&self, dev: &Device, slot: u32, d: Option<&BufferDesc>) -> Result<()> {
+        if let Some(w) = self.wide.as_deref() {
+            return self.write_texel_w(w, dev, slot, d);
+        }
         self.check(slot)?;
         if self.texel.is_none() {
             return Ok(());
@@ -2885,6 +3021,9 @@ impl Heap {
         was_image: bool,
         had_title: bool,
     ) -> Result<Option<victory_mem::Range>> {
+        if let Some(w) = self.wide.as_deref() {
+            return self.write_buffer_w(w, dev, slot, d, title, was_image, had_title);
+        }
         self.check(slot)?;
         let dbuf = dev
             .dbuf
@@ -3021,6 +3160,9 @@ impl Heap {
         bytes: &crate::desc::DescBytes,
         had_title: bool,
     ) -> Result<Option<victory_mem::Range>> {
+        if let Some(w) = self.wide.as_deref() {
+            return self.write_image_w(w, slot, bytes, had_title);
+        }
         self.check(slot)?;
         let tmp = desc_bytes_16(bytes).ok_or(Error::Unsupported(
             "a view descriptor wider than the heap stride",
@@ -3045,6 +3187,9 @@ impl Heap {
         address: vk::DeviceAddress,
         tag: u32,
     ) -> Result<Option<victory_mem::Range>> {
+        if let Some(w) = self.wide.as_deref() {
+            return self.write_accel_w(w, dev, slot, address, tag);
+        }
         self.check(slot)?;
         if self.accel_size == 0 {
             return Err(Error::Unsupported("acceleration structures in the heap"));
@@ -3170,6 +3315,9 @@ impl Heap {
         was_image: bool,
         had_title: bool,
     ) -> Result<Option<victory_mem::Range>> {
+        if let Some(w) = self.wide.as_deref() {
+            return self.write_null_w(w, slot, kind, was_image, had_title);
+        }
         self.check(slot)?;
         let kind = if kind == NullKind::Uniform && cbv_ssbo() {
             NullKind::Storage
@@ -3236,6 +3384,9 @@ impl Heap {
             return Err(Error::Other(
                 "a copy from heap slots the card wrote (B4)".into(),
             ));
+        }
+        if let Some(w) = self.wide.as_deref() {
+            return Ok(self.copy_slots_w(w, dst, src, count, skip, flags));
         }
         let gpu = self.gpu.is_some();
         let mut held = Vec::new();
@@ -3357,6 +3508,10 @@ impl Heap {
             return Err(Error::Other(
                 "a copy from heap slots the card wrote (B4)".into(),
             ));
+        }
+        if let Some(w) = self.wide.as_deref() {
+            self.copy_slots_into_w(w, dst, src, count, skip, flags, pins, unpins);
+            return Ok(());
         }
         let gpu = self.gpu.is_some();
         let mut one = |i: u32| {
@@ -3551,6 +3706,12 @@ impl Heap {
         };
         let why = if let Some(why) = gpu_desc_vendor_refusal(dev.props.vendor_id) {
             Some(why)
+        } else if self.wide.is_some() {
+            // (VICTORY_VK_FORCE_WIDE_DESC on NVIDIA lands here: the card's
+            // programs would write heads without their tails.)
+            Some(
+                "wide heap slots (AMD Blocker 1 / VICTORY_VK_FORCE_WIDE_DESC): the card's descriptor programs write 16-byte slots",
+            )
         } else if self.stride != SLOT_BYTES {
             Some("the heap's stride is not 16 bytes")
         } else if !cbv_ssbo() {
@@ -5036,7 +5197,7 @@ mod tests {
     /// a wider one is refused.
     #[test]
     fn desc_bytes_16_keeps_the_descriptor_and_zeroes_the_rest() {
-        let bytes: [u8; 32] = std::array::from_fn(|k| 0xA0 ^ k as u8);
+        let bytes: [u8; crate::desc::DESC_BYTES_MAX] = std::array::from_fn(|k| 0xA0 ^ k as u8);
         for len in 0..=32u8 {
             let d = crate::desc::DescBytes { bytes, len };
             let got = desc_bytes_16(&d);
@@ -5153,7 +5314,8 @@ mod tests {
         // card never reads, written and read back from the mapping only.
         let len = heap.sizes.sampled.max(heap.sizes.storage_image) as u8;
         for (n, &slot) in slots.iter().enumerate() {
-            let bytes: [u8; 32] = std::array::from_fn(|j| 0x31 + j as u8 + n as u8 * 7);
+            let bytes: [u8; crate::desc::DESC_BYTES_MAX] =
+                std::array::from_fn(|j| 0x31 + j as u8 + n as u8 * 7);
             let d = crate::desc::DescBytes { bytes, len };
             heap.write_image(slot, &d).unwrap();
             let got = side_mapped(&heap, true, slot);

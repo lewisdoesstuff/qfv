@@ -29,12 +29,12 @@ pub mod view_table;
 /// True Architecture A: plain buffer descriptors decoded on the card.
 pub mod xlat;
 
-pub use cache::{Born, DescBytes, SamplerDesc, Tombstone, ViewCache, ViewDesc};
+pub use cache::{Born, DESC_BYTES_MAX, DescBytes, SamplerDesc, Tombstone, ViewCache, ViewDesc};
 pub use cbv_vec4::{heap_cbv_vec4, root_cbv_a16};
 pub use heap::{
     BufferDesc, CopyFlags, Heap, HeapAddrs, IMAGE_BINDING, NullKind, RootViewFast, RootViewLayout,
-    RootViewSet, SamplerHeap, StridesTable, TEXEL_BINDING, cbv_ssbo, image_array,
-    root_view_fast_verified, texel_array,
+    RootViewSet, SamplerHeap, StridesTable, TEXEL_BINDING, WIDE_MAX, cbv_ssbo, force_wide_desc,
+    image_array, root_view_fast_verified, texel_array, wide_check_counts,
 };
 
 /// The title's heap size; one host slot per title slot.

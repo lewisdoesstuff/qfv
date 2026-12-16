@@ -1415,10 +1415,14 @@ pub(crate) fn check(b: &Backend, slot: u32, words: [u32; 3]) {
         .get(i)
         .filter(|e| e.generation == g)
         .map_or((0, 0), |e| (e.stride, e.addr));
-    let same = b.heap.slot_bytes(slot) == b.heap.slot_bytes(vs)
-        && b.heap.texel_slot_bytes(slot) == b.heap.texel_slot_bytes(vs)
-        && b.heap.image_slot_bytes(slot) == b.heap.image_slot_bytes(vs)
-        && b.strides.get(slot) == (stride, addr);
+    // AMD Blocker 1: a wide heap's slots compare at their full width.
+    let same = if b.heap.is_wide() {
+        b.heap.slots_same(slot, vs)
+    } else {
+        b.heap.slot_bytes(slot) == b.heap.slot_bytes(vs)
+            && b.heap.texel_slot_bytes(slot) == b.heap.texel_slot_bytes(vs)
+            && b.heap.image_slot_bytes(slot) == b.heap.image_slot_bytes(vs)
+    } && b.strides.get(slot) == (stride, addr);
     if same {
         count(C_CHECK_OK, 1);
         return;

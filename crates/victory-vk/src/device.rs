@@ -685,9 +685,10 @@ fn pipeline_robustness_on(enabled: &[String], feats: &Feats) -> bool {
         && enabled.iter().any(|e| e == "VK_EXT_pipeline_robustness")
 }
 
-/// The widest view descriptor the resource heap's 16-byte slots must hold
-/// (`desc::heap::Heap::new`; NVIDIA's are 4 to 16 bytes), and the sizes it
-/// is made of, as `(name, bytes)`.
+/// The view descriptor sizes the resource heap's slots must hold
+/// (`desc::heap::Heap::new`; NVIDIA's are 4 to 16 bytes, wider ones take
+/// the wide slots of `desc::heap::wide`, up to `WIDE_MAX`), as
+/// `(name, bytes)`.
 pub fn heap_descriptor_sizes(
     p: &vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'_>,
 ) -> [(&'static str, usize); 7] {
@@ -707,8 +708,8 @@ pub fn heap_descriptor_sizes(
 
 /// What an AMD (or any non-NVIDIA) card lacks of the backend's NVIDIA
 /// shape, printed once at device creation (12-16 audit): the fixed
-/// extensions it has not, the descriptor sizes the resource heap's 16-byte
-/// slots must hold, and depth formats the title's targets map to.
+/// extensions it has not, the descriptor sizes the resource heap's slots
+/// must hold, and depth formats the title's targets map to.
 fn compat_report(
     instance: &ash::Instance,
     pdev: vk::PhysicalDevice,
@@ -777,9 +778,14 @@ fn compat_report(
             "victory-vk:   view descriptor sizes {sizes:?}, robust {robust:?}, offset alignment {}",
             db.descriptor_buffer_offset_alignment
         );
-        if widest > 16 {
+        if widest > crate::desc::heap::WIDE_MAX {
             eprintln!(
-                "victory-vk:   BLOCKER: the resource heap's slots are 16 bytes (NVIDIA's descriptors); this card's widest view descriptor is {widest} bytes, so the heap cannot be made"
+                "victory-vk:   BLOCKER: the resource heap's slots hold at most {} bytes; this card's widest view descriptor is {widest} bytes, so the heap cannot be made",
+                crate::desc::heap::WIDE_MAX
+            );
+        } else if widest > 16 {
+            eprintln!(
+                "victory-vk:   wide heap slots: the widest view descriptor is {widest} bytes (NVIDIA's are at most 16), so the heap keeps wide shadows (desc::heap::wide) and the card's descriptor writers stay off"
             );
         }
         if !d24s8 {
@@ -1728,7 +1734,7 @@ mod tests {
     #[test]
     fn vk_cpu_heap_descriptor_sizes_name_every_view_type() {
         // The compat report's widest view descriptor: AMD's 32-byte images
-        // pass the heap's 16-byte slots (the blocker it names).
+        // pass 16 bytes (the heap's wide slots hold them).
         let mut p = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
         p.sampled_image_descriptor_size = 32;
         p.storage_image_descriptor_size = 32;

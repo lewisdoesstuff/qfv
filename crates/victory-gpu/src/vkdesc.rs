@@ -3055,7 +3055,7 @@ impl xlat2::Pack for TexXlat {
             return None;
         }
         let mut bytes = victory_vk::desc::DescBytes {
-            bytes: [0; 32],
+            bytes: [0; victory_vk::desc::DESC_BYTES_MAX],
             len: n as u8,
         };
         bytes.bytes[..8].copy_from_slice(&w[1].to_le_bytes());
@@ -8391,7 +8391,8 @@ fn copy_young(b: &Backend, src: u32, dst: u32) -> bool {
     let Some(s) = b.heap.slot_bytes(src) else {
         return false;
     };
-    b.views.young_bytes(&s) && b.heap.slot_bytes(dst) != Some(s)
+    // (`slot_eq`: the full slot on a wide heap, not its first 16 bytes.)
+    b.views.young_bytes(&s) && !b.heap.slot_eq(src, dst)
 }
 
 /// vk-fix-slot-audit: copies whose destination's image was being retired
@@ -9090,7 +9091,7 @@ mod tests {
     fn vk_cpu_xlat2_texture_views_pack_whole() {
         use xlat2::{At, DenseXlat, Pack};
         let desc = |n: u8, len: u8| {
-            let mut bytes = [0u8; 32];
+            let mut bytes = [0u8; victory_vk::desc::DESC_BYTES_MAX];
             for (i, b) in bytes.iter_mut().take(usize::from(len)).enumerate() {
                 *b = n.wrapping_mul(31).wrapping_add(i as u8) | 1;
             }
@@ -9203,7 +9204,7 @@ mod tests {
             swaps: 2,
             image: vk::Handle::from_raw(0x5000),
             bytes: victory_vk::desc::DescBytes {
-                bytes: [7; 32],
+                bytes: [7; victory_vk::desc::DESC_BYTES_MAX],
                 len: 16,
             },
             unordered: false,
