@@ -42,6 +42,7 @@ use victory_decode::barrier::{Barrier as TitleBarrier, Decoded};
 use victory_mem::Range;
 use victory_vk::addr::{AddrTable, Resolved};
 use victory_vk::backend::Backend;
+use victory_vk::fmt::copy_format;
 use victory_vk::list::{ColorTarget, DepthTarget, Recorder};
 use victory_vk::sync::{ConsoleBarrier, barrier_access, barrier_sync};
 use victory_vk::tex::Texture;
@@ -1554,8 +1555,13 @@ impl Open<'_> {
         self.written(dst);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let aspect = aspects_of(s.format);
-        if !copy_compatible(s.desc.dxgi, s.format, d.format)
-            || aspects_of(d.format) != aspect
+        // AMD blocker 2: a D24S8 made as D32S8 copies as the D24S8 it is
+        // (`fmt::copy_format`): with each other, not with real D32S8s.
+        if !copy_compatible(
+            s.desc.dxgi,
+            copy_format(s.desc.dxgi, s.format),
+            copy_format(d.desc.dxgi, d.format),
+        ) || aspects_of(d.format) != aspect
             || d.desc.samples != s.desc.samples
         {
             return Err(format_refused(
@@ -1615,7 +1621,13 @@ impl Open<'_> {
         super::alias_use(self.alias, self.rec, &dt, crate::vk_alias_own::kind::COPY);
         self.written(dst.resource);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
-        let same = copy_compatible(s.desc.dxgi, s.format, d.format);
+        // AMD blocker 2: a D24S8 made as D32S8 is judged as a D24S8
+        // (`fmt::copy_format`); the copies still name the images' formats.
+        let (sf, df) = (
+            copy_format(s.desc.dxgi, s.format),
+            copy_format(d.desc.dxgi, d.format),
+        );
+        let same = copy_compatible(s.desc.dxgi, sf, df);
         let blocks = if same {
             None
         } else {
@@ -1632,7 +1644,7 @@ impl Open<'_> {
             );
             let aspect = aspect_of(s, ss)?;
             (aspect_of(d, ds)? == aspect)
-                .then(|| depth_trip_bytes(s.format, d.format, aspect))
+                .then(|| depth_trip_bytes(sf, df, aspect))
                 .flatten()
         };
         if (!same && blocks.is_none() && trip.is_none()) || d.desc.samples != s.desc.samples {
@@ -2272,6 +2284,38 @@ mod tests {
             None
         );
         assert_eq!(depth_trip_bytes(F::R32_SFLOAT, F::R32_UINT, A::COLOR), None);
+    }
+
+    /// AMD blocker 2: a D24S8 (DXGI 44-47) made as D32S8 is judged as the
+    /// D24S8 it is, so its copies are the ones a D24S8 image gets on a card
+    /// with D24S8: with another of its kind as one format; its depth never
+    /// into a real D32 or D32S8 (24-bit unorm against float); its stencil
+    /// through a buffer as before.
+    #[test]
+    fn vk_cpu_an_emulated_d24s8_copies_as_a_d24s8() {
+        use vk::Format as F;
+        use vk::ImageAspectFlags as A;
+        let emu = copy_format(45, F::D32_SFLOAT_S8_UINT);
+        assert_eq!(emu, F::D24_UNORM_S8_UINT);
+        assert_eq!(
+            copy_format(20, F::D32_SFLOAT_S8_UINT),
+            F::D32_SFLOAT_S8_UINT
+        );
+        assert_eq!(copy_format(45, F::D24_UNORM_S8_UINT), F::D24_UNORM_S8_UINT);
+        assert!(copy_compatible(
+            45,
+            emu,
+            copy_format(44, F::D32_SFLOAT_S8_UINT)
+        ));
+        assert!(!copy_compatible(45, emu, F::D32_SFLOAT_S8_UINT));
+        assert!(!copy_compatible(20, F::D32_SFLOAT_S8_UINT, emu));
+        assert_eq!(depth_trip_bytes(emu, F::D32_SFLOAT_S8_UINT, A::DEPTH), None);
+        assert_eq!(depth_trip_bytes(emu, F::D32_SFLOAT, A::DEPTH), None);
+        assert_eq!(depth_trip_bytes(F::D32_SFLOAT, emu, A::DEPTH), None);
+        assert_eq!(
+            depth_trip_bytes(emu, F::D32_SFLOAT_S8_UINT, A::STENCIL),
+            Some(1)
+        );
     }
 
     // copy, nothing else is (same block, depth, other sizes); its extent is in source texels,

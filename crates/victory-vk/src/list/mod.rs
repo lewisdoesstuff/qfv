@@ -964,55 +964,61 @@ const DEPTH24_PUSH: u32 = 24;
 
 fn depth24(d: &ash::Device) -> Option<&'static Depth24> {
     static D24: std::sync::OnceLock<Option<Depth24>> = std::sync::OnceLock::new();
-    D24.get_or_init(|| {
-        let push = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .size(DEPTH24_PUSH)];
-        // SAFETY: valid create info; kept for the process.
-        let layout = unsafe {
-            d.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
-                None,
-            )
+    D24.get_or_init(|| make_depth24(d, programs::DEPTH24))
+        .as_ref()
+}
+
+/// AMD blocker 2: [`depth24`] of `programs::DEPTH24F` (float depths on the
+/// full side; same push block).
+fn depth24f(d: &ash::Device) -> Option<&'static Depth24> {
+    static D24F: std::sync::OnceLock<Option<Depth24>> = std::sync::OnceLock::new();
+    D24F.get_or_init(|| make_depth24(d, programs::DEPTH24F))
+        .as_ref()
+}
+
+fn make_depth24(d: &ash::Device, code: &[u32]) -> Option<Depth24> {
+    let push = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .size(DEPTH24_PUSH)];
+    // SAFETY: valid create info; kept for the process.
+    let layout = unsafe {
+        d.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
+            None,
+        )
+    }
+    .map_err(|r| tracing::warn!(?r, "vk: no D24 conversion layout"))
+    .ok()?;
+    // SAFETY: SPIR-V from glslang (programs.rs).
+    let module =
+        unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None) }
+            .map_err(|r| tracing::warn!(?r, "vk: no D24 conversion module"))
+            .ok()?;
+    let mut rob = crate::shader::pipeline::robustness(false);
+    let ci = [vk::ComputePipelineCreateInfo::default()
+        .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+        .stage(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main")
+                .with_robustness(&mut rob),
+        )
+        .layout(layout)];
+    // SAFETY: valid create info; the module outlives the call.
+    let made = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
+    // SAFETY: the pipeline (if made) holds what it needs.
+    unsafe { d.destroy_shader_module(module, None) };
+    match made {
+        Ok(p) => Some(Depth24 {
+            pipeline: p[0],
+            layout,
+        }),
+        Err((_, r)) => {
+            tracing::warn!(?r, "vk: no D24 conversion pipeline");
+            None
         }
-        .map_err(|r| tracing::warn!(?r, "vk: no D24 conversion layout"))
-        .ok()?;
-        // SAFETY: SPIR-V from glslang (programs.rs).
-        let module = unsafe {
-            d.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(programs::DEPTH24),
-                None,
-            )
-        }
-        .map_err(|r| tracing::warn!(?r, "vk: no D24 conversion module"))
-        .ok()?;
-        let mut rob = crate::shader::pipeline::robustness(false);
-        let ci = [vk::ComputePipelineCreateInfo::default()
-            .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
-            .stage(
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(module)
-                    .name(c"main")
-                    .with_robustness(&mut rob),
-            )
-            .layout(layout)];
-        // SAFETY: valid create info; the module outlives the call.
-        let made = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
-        // SAFETY: the pipeline (if made) holds what it needs.
-        unsafe { d.destroy_shader_module(module, None) };
-        match made {
-            Ok(p) => Some(Depth24 {
-                pipeline: p[0],
-                layout,
-            }),
-            Err((_, r)) => {
-                tracing::warn!(?r, "vk: no D24 conversion pipeline");
-                None
-            }
-        }
-    })
-    .as_ref()
+    }
 }
 
 /// A finished segment.
@@ -6240,10 +6246,51 @@ impl Recorder {
         pairs: u32,
         to_full: bool,
     ) -> bool {
+        self.depth24_as(half, full, pairs, to_full, false)
+    }
+
+    /// AMD blocker 2: [`Self::depth24`] with the full side's depths as f32
+    /// if `full_f32` (a D24 plane made as D32S8: `programs::DEPTH24F`, D24's
+    /// steps exactly), else 24-bit unorms (`programs::DEPTH24`, as before).
+    pub fn depth24_as(
+        &mut self,
+        half: vk::DeviceAddress,
+        full: vk::DeviceAddress,
+        pairs: u32,
+        to_full: bool,
+        full_f32: bool,
+    ) -> bool {
+        self.depth24_mode(half, full, pairs, u32::from(to_full), full_f32)
+    }
+
+    /// AMD blocker 2: converts `words` raw D24 depths at `at` in place, to
+    /// the D24S8 fallback's f32 depths if `to_f32` (24-bit unorms, the top
+    /// 8 bits ignored: `fmt::unorm24_to_f32`), else back
+    /// (`fmt::f32_to_unorm24`, the top 8 bits 0): what a D24 depth aspect
+    /// copied through a buffer holds on a card with D24S8, from or for a
+    /// D32S8 one's (`programs::DEPTH24F` modes 2 and 3). Ordered by the
+    /// caller's barriers; false if the program could not be made.
+    pub fn d24_raw_f32(&mut self, at: vk::DeviceAddress, words: u32, to_f32: bool) -> bool {
+        self.depth24_mode(0, at, words, if to_f32 { 2 } else { 3 }, true)
+    }
+
+    fn depth24_mode(
+        &mut self,
+        half: vk::DeviceAddress,
+        full: vk::DeviceAddress,
+        pairs: u32,
+        mode: u32,
+        full_f32: bool,
+    ) -> bool {
         if self.fail.is_some() {
             return false;
         }
-        let Some(p) = depth24(&self.dev) else {
+        let p = if full_f32 {
+            depth24f(&self.dev)
+        } else {
+            depth24(&self.dev)
+        };
+        let Some(p) = p else {
             return false;
         };
         self.may_write = true;
@@ -6257,7 +6304,7 @@ impl Recorder {
         push[0..8].copy_from_slice(&half.to_le_bytes());
         push[8..16].copy_from_slice(&full.to_le_bytes());
         push[16..20].copy_from_slice(&pairs.to_le_bytes());
-        push[20..24].copy_from_slice(&u32::from(to_full).to_le_bytes());
+        push[20..24].copy_from_slice(&mode.to_le_bytes());
         // SAFETY: recording outside a pass; our pipeline and layout.
         unsafe {
             self.dev
@@ -7190,6 +7237,10 @@ mod tests {
     // D24 programs of `twin_copy`).
     mod twin_copy_tests;
 
+    // AMD blocker 2: the title's D24S8 on D32S8 images (`DEPTH24F`, the twin
+    // programs and the twins' buffer route on a D32S8 plane).
+    mod d32s8_tests;
+
     // Wave 19A: whole-target clears as the next pass's load op.
     mod fast_clear_tests;
 
@@ -7372,6 +7423,7 @@ mod tests {
                 front_ccw: false,
                 fill_wireframe: false,
                 depth_bias: None,
+                depth_bias_d24: false,
                 depth_clip: true,
                 conservative: false,
             },

@@ -80,13 +80,17 @@ pub type TranslateFn = unsafe extern "C" fn(
 pub type FreeFn = unsafe extern "C" fn(ptr: *mut u8, len: usize);
 
 /// The host's values the translator keeps as statics (see the crate
-/// notes): `victory_shader::emit::set_host_max_wave`, `set_view_heap_limit`
-/// and `set_host_nvidia` (ABI 3: in `host_flags`, bit 0).
+/// notes): `victory_shader::emit::set_host_max_wave`, `set_view_heap_limit`,
+/// `set_host_nvidia` (ABI 3: in `host_flags`, bit 0) and
+/// `set_host_khr_derivatives` (bit 1, AMD 12-16; a DLL that predates it
+/// ignores the bit and says settings without ` derivs=khr`, which the host
+/// reports as another configuration).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostValues {
     pub max_wave: u32,
     pub view_heap_limit: u32,
     pub nvidia: bool,
+    pub khr_derivatives: bool,
 }
 
 impl HostValues {
@@ -95,11 +99,13 @@ impl HostValues {
         victory_shader::emit::set_host_max_wave(self.max_wave);
         victory_shader::emit::set_view_heap_limit(self.view_heap_limit);
         victory_shader::emit::set_host_nvidia(self.nvidia);
+        victory_shader::emit::set_host_khr_derivatives(self.khr_derivatives);
     }
 
-    /// The exports' `host_flags`: bit 0, an NVIDIA host.
+    /// The exports' `host_flags`: bit 0, an NVIDIA host; bit 1, compute
+    /// derivatives under the KHR extension's name.
     pub fn flags(self) -> u32 {
-        u32::from(self.nvidia)
+        u32::from(self.nvidia) | (u32::from(self.khr_derivatives) << 1)
     }
 
     /// The values from the exports' arguments.
@@ -108,6 +114,7 @@ impl HostValues {
             max_wave,
             view_heap_limit,
             nvidia: host_flags & 1 != 0,
+            khr_derivatives: host_flags & 2 != 0,
         }
     }
 }

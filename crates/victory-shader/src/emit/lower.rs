@@ -1288,6 +1288,36 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HOST_KHR_DERIVATIVES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// AMD (12-16): compute programs with quad derivatives name the extension
+/// the device enables, `SPV_KHR_compute_shader_derivatives`, in place of
+/// `SPV_NV_compute_shader_derivatives` (the same capability and execution
+/// mode numbers; NVIDIA's driver takes either, other drivers the KHR one).
+/// Set by the vk host for a card that is not NVIDIA's (PCI vendor), apart
+/// from [`set_host_nvidia`] (which also needs float controls); in the
+/// translation settings only when on, so an NVIDIA host's keys and words
+/// are unchanged.
+pub fn set_host_khr_derivatives(on: bool) {
+    HOST_KHR_DERIVATIVES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_host_khr_derivatives`].
+pub fn host_khr_derivatives() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_KHR_DERIVATIVES.get() {
+        return on;
+    }
+    HOST_KHR_DERIVATIVES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`host_khr_derivatives`] on this thread, whatever was set.
+    pub(crate) static TEST_KHR_DERIVATIVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_HOST_FLOAT`: a set of [`host_float`] bits (a number), unset
 /// [`host_float::DEFAULT`] on an NVIDIA host and none elsewhere; bits past
 /// [`host_float::ALL`] are ignored.

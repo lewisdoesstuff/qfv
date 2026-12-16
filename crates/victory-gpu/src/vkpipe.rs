@@ -602,6 +602,10 @@ pub(crate) fn key_of(
             3 => false,
             v => return unknown("fill mode", v),
         },
+        // AMD blocker 2: a constant bias in D24's units on a D24S8 target
+        // made as D32S8 (`shader::pipeline::depth_bias_constant`); never on a
+        // card with D24S8.
+        depth_bias_d24: bias.is_some() && victory_vk::fmt::emulated_d24(bound.depth, depth_format),
         depth_bias: bias,
         depth_clip: r.depth_clip != 0,
         conservative: r.conservative != 0,
@@ -1844,6 +1848,7 @@ mod tests {
                 front_ccw: false,
                 fill_wireframe: false,
                 depth_bias: None,
+                depth_bias_d24: false,
                 depth_clip: true,
                 conservative: false,
             }

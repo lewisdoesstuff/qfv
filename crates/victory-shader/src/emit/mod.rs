@@ -189,7 +189,11 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
-pub use lower::{host_nvidia, set_host_max_wave, set_host_nvidia};
+#[cfg(test)]
+pub(crate) use lower::TEST_KHR_DERIVATIVES;
+pub use lower::{
+    host_khr_derivatives, host_nvidia, set_host_khr_derivatives, set_host_max_wave, set_host_nvidia,
+};
 
 /// Whether this thread's lowering writes `host_float`'s bare FMax/FMin forms (`lower.rs`,
 /// `MAX_MIN` or `MED3`): the direct SPIR-V emitter then declares float controls
@@ -934,6 +938,12 @@ pub fn translation_settings() -> String {
         // Wave 13B: only when on (unset and `=0` keep every key), so not in
         // `TRANSLATION_SWITCHES`, which would key `=0` too.
         + lower::nan_scrub::settings_key()
+        // AMD (12-16): only on a non-NVIDIA host, so NVIDIA's keys are unchanged.
+        + if lower::host_khr_derivatives() {
+            " derivs=khr"
+        } else {
+            ""
+        }
 }
 
 /// The clean-up passes that run over a translated program before it is

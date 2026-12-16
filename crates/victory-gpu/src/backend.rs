@@ -99,6 +99,17 @@ fn set_host_wave(b: &victory_vk::backend::Backend) {
     let vendor = p2.properties.vendor_id;
     let lanes = v13.max_subgroup_size;
     victory_shader::emit::set_host_max_wave(lanes);
+    // AMD (12-16): quad-derivative compute programs name the KHR extension
+    // the device enables on a card that is not NVIDIA's (in the translation
+    // settings only then: NVIDIA's keys and SPIR-V are unchanged).
+    let khr_derivatives = vendor != victory_vk::device::NVIDIA;
+    victory_shader::emit::set_host_khr_derivatives(khr_derivatives);
+    if khr_derivatives {
+        tracing::info!(
+            vendor = format_args!("{vendor:#x}"),
+            "vk: compute derivatives as SPV_KHR_compute_shader_derivatives (not an NVIDIA card)"
+        );
+    }
     // Wave 19C (`VICTORY_SHADER_W19C_OPT` bit HOST, opt-in, `w19c::HOST`): the
     // card's vendor, as the D3D12 host says it (`host.rs`). On NVIDIA the
     // translator's `host_float` default forms then apply under vk too (bare

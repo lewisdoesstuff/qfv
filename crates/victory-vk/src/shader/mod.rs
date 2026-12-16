@@ -9,3 +9,6 @@ pub mod pipeline;
 pub mod reflect;
 #[cfg(test)]
 pub(crate) mod test_shaders;
+// AMD blocker 2: a D24 target's depth bias on D32S8, on the card.
+#[cfg(test)]
+mod d24_bias_tests;
