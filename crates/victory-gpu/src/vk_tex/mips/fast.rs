@@ -50,7 +50,7 @@ pub(super) fn on() -> bool {
 }
 
 /// Rounds that may wait for the finisher besides the one it works on.
-const DEPTH: usize = 1;
+pub(super) const DEPTH: usize = 1;
 
 /// Rounds handed over while another was still being finished.
 static PIPED: AtomicU64 = AtomicU64::new(0);
@@ -80,7 +80,18 @@ impl<T: Send + 'static> Pipe<T> {
     pub(super) fn spawn(
         name: &str,
         depth: usize,
+        work: impl FnMut(T) + Send + 'static,
+    ) -> Option<Pipe<T>> {
+        Self::spawn_then(name, depth, work, || {})
+    }
+
+    /// [`Pipe::spawn`], calling `after` once each item is finished and no
+    /// longer counted in flight (H34: the worker waiting on room).
+    pub(super) fn spawn_then(
+        name: &str,
+        depth: usize,
         mut work: impl FnMut(T) + Send + 'static,
+        after: impl Fn() + Send + 'static,
     ) -> Option<Pipe<T>> {
         let (tx, rx) = sync_channel::<T>(depth);
         let flight = Arc::new(AtomicUsize::new(0));
@@ -91,6 +102,7 @@ impl<T: Send + 'static> Pipe<T> {
                 while let Ok(item) = rx.recv() {
                     work(item);
                     theirs.fetch_sub(1, Relaxed);
+                    after();
                 }
             })
             .ok()?;
@@ -115,8 +127,7 @@ impl<T: Send + 'static> Pipe<T> {
     }
 
     /// Items handed over and not yet finished.
-    #[cfg(test)]
-    fn in_flight(&self) -> usize {
+    pub(super) fn in_flight(&self) -> usize {
         self.flight.load(Relaxed)
     }
 }
@@ -127,8 +138,16 @@ pub(super) fn finisher() -> Option<&'static Pipe<super::InFlight>> {
     if !on() {
         return None;
     }
-    PIPE.get_or_init(|| Pipe::spawn("vk-mips-fin", DEPTH, super::finish_round))
-        .as_ref()
+    // H34: the worker may be waiting for room or a fuller round.
+    PIPE.get_or_init(|| {
+        Pipe::spawn_then(
+            "vk-mips-fin",
+            DEPTH,
+            super::finish_round,
+            super::finisher_done,
+        )
+    })
+    .as_ref()
 }
 
 #[cfg(test)]

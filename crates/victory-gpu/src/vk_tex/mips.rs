@@ -44,9 +44,10 @@
 //! guard, watch, policy, staleness or re-upload hashing. The CPU readers'
 //! images of its levels are detiled from the placement memory.
 
-pub(crate) mod front;
 mod fast;
+pub(crate) mod front;
 mod latency;
+mod prio;
 pub(crate) mod table;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -879,6 +880,13 @@ fn split() -> bool {
 /// Wakes the worker.
 fn wake() {
     *WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    WORK.notify_one();
+}
+
+/// H34: the finisher ended a round: a worker waiting in [`coalesce`] looks
+/// again (no work is flagged; a worker waiting for work waits on).
+fn finisher_done() {
+    let _g = WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
     WORK.notify_one();
 }
 
@@ -2393,51 +2401,16 @@ fn run_worker() {
         // W40-1: the pool's evicted blocks freed and its misses' classes
         // made ahead, here rather than on the title's threads.
         pool_service();
-        // The round: every handle's front complete change, at most 128.
-        let jobs: Vec<Job> = with_mips(|m| {
-            let mut jobs = Vec::new();
-            let mut later = VecDeque::new();
-            while let Some(handle) = m.work.pop_front() {
-                if jobs.len() >= 128 {
-                    later.push_back(handle);
-                    continue;
-                }
-                let Ok(r) = record(m, handle) else { continue };
-                if r.busy || r.ready.is_empty() {
-                    continue;
-                }
-                let Some(shape) = r.shape.clone() else {
-                    r.ready.clear();
-                    continue;
-                };
-                let Some(done) = r.ready.pop_front() else {
-                    continue;
-                };
-                r.busy = true;
-                r.begun = false;
-                let id =
-                    r.vk.as_ref()
-                        .map(|v| v.texture_id())
-                        .unwrap_or_else(|| TextureId(next_id()));
-                jobs.push(Job {
-                    handle,
-                    done,
-                    old: r.shown.as_ref().map(|s| s.image.clone()),
-                    shape,
-                    id,
-                    cpu_read: r.range.cpu_read,
-                    shifted: r.range.shifted,
-                    range_first: r.range.first,
-                });
-            }
-            m.work = later;
-            latency::round(jobs.len(), 128, m.work.len());
-            if !m.work.is_empty() {
-                // More than a round's worth: the next round at once.
-                *WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            }
-            jobs
-        });
+        let prio_on = prio::on();
+        // H34: a round worth making while the finisher is busy.
+        if prio_on {
+            coalesce();
+        }
+        // H34: which handles go first when more wait than a round takes.
+        let ranked = if prio_on { rank_queue() } else { None };
+        // The round: every handle's front complete change, at most
+        // ROUND_CAP (by [`prio::order`] when ranked, else first come).
+        let jobs: Vec<Job> = with_mips(|m| take_round(m, prio_on, ranked.as_ref()));
         if last_line.elapsed() >= Duration::from_secs(10) {
             last_line = Instant::now();
             tracing::info!("{}", line());
@@ -2451,6 +2424,208 @@ fn run_worker() {
         }
         round(jobs);
     }
+}
+
+/// The most jobs a round takes.
+const ROUND_CAP: usize = 128;
+
+/// H34 ([`prio`]): the queued handles' tiers, when more wait than a round
+/// takes and the card (its residency policy's use stamps) is there: each
+/// ready handle's [`prio::Cand`] by handle, and the frame now. Read under
+/// the records' shared lock, the stamps after it (the policy's lock is
+/// never taken under the records').
+fn rank_queue() -> Option<(HashMap<u64, prio::Cand>, u32)> {
+    let snap: Vec<(u64, Option<TextureId>, Instant)> = with_mips_ref(|m| {
+        if m.work.len() <= ROUND_CAP {
+            return Vec::new();
+        }
+        m.work
+            .iter()
+            .filter_map(|&h| {
+                let r = record_ref(m, h).ok()?;
+                if r.busy {
+                    return None;
+                }
+                let d = r.ready.front()?;
+                Some((h, r.vk.as_ref().map(|v| v.texture_id()), d.completed))
+            })
+            .collect()
+    });
+    if snap.len() <= ROUND_CAP {
+        return None;
+    }
+    let card = super::global().card.get()?.clone();
+    let ids: Vec<TextureId> = snap.iter().filter_map(|s| s.1).collect();
+    let mut uses = card.policy().last_uses(&ids).into_iter();
+    let now = card.frame();
+    let ranks = snap
+        .into_iter()
+        .map(|(h, id, completed)| {
+            let last_use = id.and_then(|_| uses.next().flatten());
+            (
+                h,
+                prio::Cand {
+                    unshown: id.is_none(),
+                    last_use,
+                    completed,
+                },
+            )
+        })
+        .collect();
+    Some((ranks, now))
+}
+
+/// H34 ([`prio::wait_for`]): waits for more complete changes while the
+/// finisher is busy and few wait, or for the finisher's room while its
+/// channel is full. Woken by [`wake`] (work queued) and by the finisher at
+/// each round's end.
+fn coalesce() {
+    let Some(pipe) = fast::finisher() else {
+        return;
+    };
+    let start = Instant::now();
+    let mut waited = false;
+    loop {
+        let queued = with_mips_ref(|m| m.work.len());
+        let Some(left) = prio::wait_for(queued, pipe.in_flight(), fast::DEPTH, start.elapsed())
+        else {
+            break;
+        };
+        waited = true;
+        // The flag is left as it is: set, the next look takes the round.
+        let flag = WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = WORK
+            .wait_timeout(flag, left.min(Duration::from_millis(2)))
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    if waited {
+        prio::note_coalesced(start.elapsed());
+    }
+}
+
+/// H34 ([`prio::superseded`]): drops every queued change of `handle` (not
+/// busy) when its live successor asks for at least each one's levels, its
+/// store holds given back; how many were dropped (0: none, all kept).
+fn prune_superseded(m: &mut Mips, handle: u64) -> usize {
+    let Ok(r) = record_ref(m, handle) else {
+        return 0;
+    };
+    if r.busy || r.successor == 0 {
+        return 0;
+    }
+    let succ = mip_record_ref(m, r.successor).ok().map(|s| s.target);
+    if !prio::superseded(succ, r.ready.iter().map(|d| d.first)) {
+        return 0;
+    }
+    let Ok(r) = record(m, handle) else {
+        return 0;
+    };
+    let dropped: Vec<Done> = r.ready.drain(..).collect();
+    for d in &dropped {
+        if let (Some(name), Some(image)) = (d.name, &d.found) {
+            m.store.release(name, image);
+        }
+    }
+    dropped.len()
+}
+
+/// The round's jobs, taken from `m.work` (the rest stay queued, in order):
+/// with `ranked`, those [`prio::order`] puts first; else first come. With
+/// `prio_on`, a superseded handle's changes are dropped ([`prio::superseded`]).
+fn take_round(
+    m: &mut Mips,
+    prio_on: bool,
+    ranked: Option<&(HashMap<u64, prio::Cand>, u32)>,
+) -> Vec<Job> {
+    // The queue's live handles with a change to take, in order.
+    let mut queue: Vec<u64> = Vec::with_capacity(m.work.len());
+    let mut seen = std::collections::HashSet::with_capacity(m.work.len());
+    while let Some(handle) = m.work.pop_front() {
+        let Ok(r) = record_ref(m, handle) else {
+            continue;
+        };
+        if r.ready.is_empty() {
+            continue;
+        }
+        if r.busy {
+            // Its `finish` queues it again.
+            continue;
+        }
+        if prio_on && !seen.insert(handle) {
+            continue;
+        }
+        if prio_on && r.successor != 0 {
+            let n = prune_superseded(m, handle);
+            if n > 0 {
+                prio::note_pruned(n);
+                continue;
+            }
+        }
+        queue.push(handle);
+    }
+    let take: Vec<usize> = match ranked {
+        Some((ranks, now)) if queue.len() > ROUND_CAP => {
+            let at = Instant::now();
+            let cands: Vec<prio::Cand> = queue
+                .iter()
+                .map(|h| {
+                    ranks.get(h).copied().unwrap_or(prio::Cand {
+                        // Queued since the ranks were read: as new.
+                        unshown: record_ref(m, *h).is_ok_and(|r| r.vk.is_none()),
+                        last_use: None,
+                        completed: at,
+                    })
+                })
+                .collect();
+            let (take, jumped) = prio::order(&cands, ROUND_CAP, *now, at);
+            prio::note_reordered(jumped);
+            take
+        }
+        _ => (0..queue.len().min(ROUND_CAP)).collect(),
+    };
+    let mut jobs = Vec::with_capacity(take.len());
+    let mut taken = take.iter().copied().peekable();
+    for (i, &handle) in queue.iter().enumerate() {
+        if taken.peek() != Some(&i) {
+            m.work.push_back(handle);
+            continue;
+        }
+        taken.next();
+        let Ok(r) = record(m, handle) else { continue };
+        if r.busy {
+            // Queued twice and taken already this round.
+            continue;
+        }
+        let Some(shape) = r.shape.clone() else {
+            r.ready.clear();
+            continue;
+        };
+        let Some(done) = r.ready.pop_front() else {
+            continue;
+        };
+        r.busy = true;
+        r.begun = false;
+        let id =
+            r.vk.as_ref()
+                .map(|v| v.texture_id())
+                .unwrap_or_else(|| TextureId(next_id()));
+        jobs.push(Job {
+            handle,
+            done,
+            old: r.shown.as_ref().map(|s| s.image.clone()),
+            shape,
+            id,
+            cpu_read: r.range.cpu_read,
+            shifted: r.range.shifted,
+            range_first: r.range.first,
+        });
+    }
+    latency::round(jobs.len(), ROUND_CAP, m.work.len());
+    if !m.work.is_empty() {
+        // More than a round's worth: the next round at once.
+        *WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+    jobs
 }
 
 /// A fresh texture id (vk_tex's counter, never reused).
@@ -4614,5 +4789,177 @@ mod tests {
         assert!(is_predecessor(b, c), "1-hop survives middle handle release");
         assert!(!is_predecessor(a, c), "2-hop stops once middle handle gone");
         release(c);
+    }
+
+    // ---- H34: the worker's order, prune and rounds (`prio`) ----------------
+
+    /// A record of texinfo `texinfo` asking for levels from `target`, with
+    /// no shape (a round takes its change and drops it: no card work), in a
+    /// [`Mips`] of the test's own.
+    fn local_record(texinfo: usize, target: u32) -> Record {
+        Record {
+            range: mip_range(texinfo, target, 0),
+            key: [0; 14],
+            shape: None,
+            shown: None,
+            vk: None,
+            target,
+            changes: VecDeque::new(),
+            next_change: 0,
+            ready: VecDeque::new(),
+            busy: false,
+            begun: false,
+            cpu_image: None,
+            loaded: None,
+            successor: 0,
+            predecessor: 0,
+        }
+    }
+
+    #[test]
+    fn a_superseded_handles_queued_changes_are_all_dropped_or_none() {
+        let mut m = Mips::default();
+        let old = insert(&mut m, local_record(7, 3));
+        let new = insert(&mut m, local_record(7, 1));
+        record(&mut m, old).ok().unwrap().successor = new;
+        let ready = |m: &mut Mips, firsts: &[u32]| {
+            let r = record(m, old).ok().unwrap();
+            r.ready = firsts.iter().map(|&f| done(f)).collect();
+        };
+        // The successor asks for levels 1.. : changes to 3 and 2 superseded.
+        ready(&mut m, &[3, 2]);
+        assert_eq!(prune_superseded(&mut m, old), 2);
+        assert!(record_ref(&m, old).ok().unwrap().ready.is_empty());
+        // One change finer than the successor's: all kept.
+        ready(&mut m, &[2, 0]);
+        assert_eq!(prune_superseded(&mut m, old), 0);
+        assert_eq!(record_ref(&m, old).ok().unwrap().ready.len(), 2);
+        // A busy handle's queue is not touched (its item is under way).
+        ready(&mut m, &[3]);
+        record(&mut m, old).ok().unwrap().busy = true;
+        assert_eq!(prune_superseded(&mut m, old), 0);
+        record(&mut m, old).ok().unwrap().busy = false;
+        // The successor gone: nothing is superseded.
+        let _ = free(&mut m, new);
+        assert_eq!(prune_superseded(&mut m, old), 0);
+        // No successor at all.
+        let lone = insert(&mut m, local_record(8, 2));
+        record(&mut m, lone).ok().unwrap().ready.push_back(done(2));
+        assert_eq!(prune_superseded(&mut m, lone), 0);
+    }
+
+    /// [`local_record`] with a shape (a 1024x1024 11-level RGBA8 2D
+    /// texture): a round makes a job of its change.
+    fn shaped_record(texinfo: usize, target: u32) -> Record {
+        let mut r = local_record(texinfo, target);
+        let mut d = [0u32; 14];
+        d[0] = 3; // TEXTURE2D
+        d[4] = 1024;
+        d[6] = 1024;
+        d[7] = 1 | (11 << 16);
+        d[8] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+        d[9] = 1;
+        r.key = desc_key(&d);
+        r.shape = shape_of(&r.key, None).map(Arc::new);
+        assert!(r.shape.is_some(), "a shape for the test description");
+        r
+    }
+
+    #[test]
+    fn a_round_drops_the_superseded_before_taking_them_only_with_prio() {
+        for prio_on in [true, false] {
+            let mut m = Mips::default();
+            let old = insert(&mut m, shaped_record(9, 2));
+            let new = insert(&mut m, shaped_record(9, 0));
+            record(&mut m, old).ok().unwrap().successor = new;
+            record(&mut m, old).ok().unwrap().ready.push_back(done(2));
+            m.work.push_back(old);
+            let jobs = take_round(&mut m, prio_on, None);
+            assert!(m.work.is_empty());
+            let r = record_ref(&m, old).ok().unwrap();
+            assert!(r.ready.is_empty());
+            if prio_on {
+                assert!(jobs.is_empty(), "superseded: no image, no item");
+                assert!(!r.busy);
+            } else {
+                assert_eq!(jobs.len(), 1, "H33: the round takes it");
+                assert!(r.busy);
+            }
+        }
+    }
+
+    /// 130 handles queued, every one with a change: a round takes 128; the
+    /// two left are the FIFO's last without ranks, the two coldest with.
+    #[test]
+    fn an_over_full_round_leaves_the_coldest_queued_when_ranked() {
+        let fill = |m: &mut Mips| -> Vec<u64> {
+            (0..ROUND_CAP + 2)
+                .map(|i| {
+                    let h = insert(m, local_record(0x100 + i, 1));
+                    record(m, h).ok().unwrap().ready.push_back(done(1));
+                    m.work.push_back(h);
+                    h
+                })
+                .collect()
+        };
+        // First come without ranks: the last two stay.
+        let mut m = Mips::default();
+        let hs = fill(&mut m);
+        let _ = take_round(&mut m, true, None);
+        assert_eq!(
+            m.work.iter().copied().collect::<Vec<_>>(),
+            vec![hs[ROUND_CAP], hs[ROUND_CAP + 1]]
+        );
+        // Ranked: the first two are cold (last used long ago), the rest on
+        // screen; the first two stay, in their order.
+        let mut m = Mips::default();
+        let hs = fill(&mut m);
+        let now = 1000;
+        let at = Instant::now();
+        let ranks: HashMap<u64, prio::Cand> = hs
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| {
+                (
+                    h,
+                    prio::Cand {
+                        unshown: false,
+                        last_use: Some(if i < 2 { 1 } else { now }),
+                        completed: at,
+                    },
+                )
+            })
+            .collect();
+        let _ = take_round(&mut m, true, Some(&(ranks, now)));
+        assert_eq!(
+            m.work.iter().copied().collect::<Vec<_>>(),
+            vec![hs[0], hs[1]]
+        );
+        // Every handle taken lost its change (no shape); the two left keep
+        // theirs.
+        assert_eq!(record_ref(&m, hs[0]).ok().unwrap().ready.len(), 1);
+        assert!(record_ref(&m, hs[2]).ok().unwrap().ready.is_empty());
+    }
+
+    #[test]
+    fn a_handle_queued_twice_gives_a_round_one_job() {
+        for prio_on in [true, false] {
+            let mut m = Mips::default();
+            let h = insert(&mut m, shaped_record(0x300, 1));
+            {
+                let r = record(&mut m, h).ok().unwrap();
+                r.ready.push_back(done(2));
+                r.ready.push_back(done(1));
+            }
+            m.work.push_back(h);
+            m.work.push_back(h);
+            let jobs = take_round(&mut m, prio_on, None);
+            assert_eq!(jobs.len(), 1, "one job a handle at a time");
+            assert_eq!(jobs[0].done.first, 2, "its oldest change first");
+            let r = record_ref(&m, h).ok().unwrap();
+            assert!(r.busy);
+            assert_eq!(r.ready.len(), 1, "its next change waits for `finish`");
+            assert!(m.work.is_empty(), "`finish` queues it again");
+        }
     }
 }

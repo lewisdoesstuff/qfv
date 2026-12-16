@@ -137,7 +137,7 @@ pub(super) fn line() -> String {
     let jobs = JOBS.swap(0, Relaxed);
     format!(
         "mips promotion latency (10 s; n mean/p50/p90/max ms): ask_to_complete={} complete_to_shown={} \
-         ask_to_shown={} rounds={rounds} jobs_a_round={:.1} jobs_max={} capped={} left_max={} {}",
+         ask_to_shown={} rounds={rounds} jobs_a_round={:.1} jobs_max={} capped={} left_max={} {} {}",
         ASK_COMPLETE.take(),
         COMPLETE_SHOWN.take(),
         ASK_SHOWN.take(),
@@ -149,7 +149,8 @@ pub(super) fn line() -> String {
         JOBS_MAX.swap(0, Relaxed),
         CAPPED.swap(0, Relaxed),
         LEFT_MAX.swap(0, Relaxed),
-        super::fast::line()
+        super::fast::line(),
+        super::prio::line()
     )
 }
 
@@ -195,9 +196,10 @@ mod tests {
         assert_eq!(h2.take(), "20 1002.5/<=8/>1066/2000.0");
     }
 
+    /// `serial_`: H34's `take_round` tests count rounds into the same
+    /// statics.
     #[test]
-    fn a_round_at_the_cap_is_counted_and_the_line_resets() {
-        // The statics are shared with nothing else in this test binary.
+    fn serial_a_round_at_the_cap_is_counted_and_the_line_resets() {
         round(10, 128, 0);
         round(128, 128, 40);
         round(30, 128, 5);
