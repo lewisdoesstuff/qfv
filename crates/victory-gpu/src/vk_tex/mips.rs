@@ -330,6 +330,16 @@ impl Pool {
         Given::Kept
     }
 
+    /// H35a: the oldest blocks of the fullest classes go to the evicted list
+    /// until the pool holds at most `limit`; how many went.
+    fn trim_to(&mut self, limit: u64) -> u64 {
+        let mut n = 0;
+        while self.bytes > limit && self.evict_one(None) {
+            n += 1;
+        }
+        n
+    }
+
     /// The evicted blocks, to free.
     fn take_evicted(&mut self) -> Vec<(usize, usize)> {
         self.evicted_bytes = 0;
@@ -432,6 +442,131 @@ fn pool_cap() -> u64 {
     })
 }
 
+/// H35a (`VICTORY_VK_MIPS_POOL_PRESSURE`, on; `=0`: the pool keeps up to
+/// [`pool_cap`] whatever the PC's memory): while the PC's free physical
+/// memory is under [`PRESSURE_LOW_MB`] (until it is back over
+/// [`PRESSURE_HIGH_MB`]) the pool keeps at most [`pressure_cap`]
+/// (`VICTORY_VK_MIPS_POOL_PRESSURE_MB`, 256), and the worker frees the rest
+/// of its idle blocks, oldest of the fullest classes first.
+///
+/// **Why.** Every 4K `city-drive` run on a69f0f0ee had 2.9-3.1 GB free, the
+/// process at 29.2-30.7 GB commit, memory compression on 0.3-0.8 of a core
+/// and 13-27 k hard faults a second, while the pool held 559-995 MB of
+/// blocks no read was using (`pooled_mb`). Idle pages of ours are what the
+/// working-set trimmer compresses first, and a pooled block taken again is
+/// only overwritten (a level lands whole before it is read): each of its
+/// compressed pages costs a decompressing fault for bytes nobody reads, as
+/// well as the compression. A freed block costs a `VirtualAlloc2` at the
+/// next miss of its class and zero-fill faults where its reads land, which
+/// the prefill moves off the title's threads for the classes that miss. With
+/// memory to spare nothing changes.
+fn pool_pressure_on() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_POOL_PRESSURE", on)
+}
+
+/// Free physical memory (MiB) under which the pool is held to
+/// [`pressure_cap`], and over which it is let go again.
+const PRESSURE_LOW_MB: u64 = 4096;
+const PRESSURE_HIGH_MB: u64 = 5120;
+/// How often the worker looks at the PC's free memory (ms).
+const PRESSURE_LOOK_MS: u64 = 500;
+
+/// The pool's most under memory pressure (`VICTORY_VK_MIPS_POOL_PRESSURE_MB`,
+/// default 256).
+fn pressure_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_VK_MIPS_POOL_PRESSURE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(256)
+            << 20
+    })
+}
+
+/// Whether the PC is short of memory (the last look), the last look (ms on
+/// [`victory_vk::pace::now_ns`]'s clock), and blocks the pressure let go.
+static POOL_PRESSED: AtomicBool = AtomicBool::new(false);
+static POOL_PRESSURE_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static POOL_PRESSURE_TRIMMED: AtomicU64 = AtomicU64::new(0);
+static POOL_PRESSURE_AVAIL_MB: AtomicU64 = AtomicU64::new(0);
+
+/// The pool's limit now: [`pool_cap`], or [`pressure_cap`] under memory
+/// pressure ([`pool_pressure_on`]).
+fn pool_limit() -> u64 {
+    pool_limit_of(
+        pool_cap(),
+        pressure_cap(),
+        pool_pressure_on() && POOL_PRESSED.load(Relaxed),
+    )
+}
+
+fn pool_limit_of(cap: u64, pressure_cap: u64, pressed: bool) -> u64 {
+    if pressed { cap.min(pressure_cap) } else { cap }
+}
+
+/// Pressure with hysteresis: on under [`PRESSURE_LOW_MB`] free, off again
+/// only over [`PRESSURE_HIGH_MB`].
+fn pressed_next(pressed: bool, avail_mb: u64) -> bool {
+    if pressed {
+        avail_mb < PRESSURE_HIGH_MB
+    } else {
+        avail_mb < PRESSURE_LOW_MB
+    }
+}
+
+/// The worker's look at the PC's free memory, at most every
+/// [`PRESSURE_LOOK_MS`].
+fn look_pressure() {
+    // Looked at whatever the pool's switch: the staging ring's trim reads it
+    // too ([`pool_limit`] applies the pool's switch).
+    let now_ms = victory_vk::pace::now_ns() / 1_000_000 + 1;
+    let last = POOL_PRESSURE_LAST_MS.load(Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < PRESSURE_LOOK_MS {
+        return;
+    }
+    POOL_PRESSURE_LAST_MS.store(now_ms, Relaxed);
+    let Some(avail_mb) = avail_phys_mb() else {
+        return;
+    };
+    POOL_PRESSURE_AVAIL_MB.store(avail_mb, Relaxed);
+    let was = POOL_PRESSED.load(Relaxed);
+    let pressed = pressed_next(was, avail_mb);
+    POOL_PRESSED.store(pressed, Relaxed);
+    // The staging ring's idle-slab trim reads the same look
+    // (`VICTORY_VK_STAGING_TRIM`).
+    victory_vk::mem::staging::set_host_pressure(pressed);
+}
+
+/// The PC's free physical memory (MiB).
+fn avail_phys_mb() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+        ok.then_some(m.ullAvailPhys >> 20)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// The pressure's part of the 10 s line.
+fn pressure_line() -> String {
+    format!(
+        "pool_pressure={} pool_limit_mb={} avail_mb={} pressure_trimmed={}",
+        u8::from(pool_pressure_on() && POOL_PRESSED.load(Relaxed)),
+        pool_limit() >> 20,
+        POOL_PRESSURE_AVAIL_MB.load(Relaxed),
+        POOL_PRESSURE_TRIMMED.swap(0, Relaxed)
+    )
+}
+
 /// `len`'s size class: 64 KiB at least, then quarter steps between powers
 /// of two (at most a quarter more than asked).
 fn class_size(len: usize) -> usize {
@@ -475,7 +610,7 @@ fn pool_give(at: usize, cap: usize) -> bool {
         let mut g = lock_pool();
         let p = g.get_or_insert_with(Pool::default);
         let before = p.evicted.len();
-        let given = p.give(at, cap, pool_cap(), pool_evict_on());
+        let given = p.give(at, cap, pool_limit(), pool_evict_on());
         (given, p.evicted.len() - before)
     };
     if evicted > 0 {
@@ -493,11 +628,19 @@ fn pooled_bytes() -> u64 {
 /// evicted blocks are freed, and blocks made ahead for the classes that
 /// missed ([`pool_prefill_on`]).
 fn pool_service() {
+    look_pressure();
+    let limit = pool_limit();
     let (plan, evicted) = {
         let mut g = lock_pool();
         let Some(p) = g.as_mut() else { return };
+        // H35a: a limit lowered by memory pressure lets the oldest blocks of
+        // the fullest classes go now (freed below, on this thread).
+        let trimmed = p.trim_to(limit);
+        if trimmed > 0 {
+            POOL_PRESSURE_TRIMMED.fetch_add(trimmed, Relaxed);
+        }
         let plan = if pool_prefill_on() {
-            p.prefill_plan(pool_cap())
+            p.prefill_plan(limit)
         } else {
             p.missed.clear();
             Vec::new()
@@ -537,7 +680,7 @@ fn pool_service() {
         let p = g.get_or_insert_with(Pool::default);
         // No eviction for a block made ahead: room was made for it.
         made.into_iter()
-            .filter(|&(at, cap)| p.give(at, cap, pool_cap(), false) == Given::Full)
+            .filter(|&(at, cap)| p.give(at, cap, pool_limit(), false) == Given::Full)
             .collect()
     };
     for (at, cap) in refused {
@@ -1098,9 +1241,10 @@ fn times_line() -> String {
     all.sort_by(|a, b| b.0.cmp(&a.0));
     let parts: Vec<String> = all.into_iter().map(|(_, s)| s).collect();
     format!(
-        "mips times (10 s; calls/ms/max ms): {} {}",
+        "mips times (10 s; calls/ms/max ms): {} {} {}",
         parts.join(" "),
-        pool_times()
+        pool_times(),
+        pressure_line()
     )
 }
 static VIEWS: AtomicU64 = AtomicU64::new(0);
@@ -2485,13 +2629,15 @@ fn coalesce() {
     };
     let start = Instant::now();
     let mut waited = false;
+    let mut full = false;
     loop {
         let queued = with_mips_ref(|m| m.work.len());
-        let Some(left) = prio::wait_for(queued, pipe.in_flight(), fast::DEPTH, start.elapsed())
-        else {
+        let flight = pipe.in_flight();
+        let Some(left) = prio::wait_for(queued, flight, fast::DEPTH, start.elapsed()) else {
             break;
         };
         waited = true;
+        full |= flight > fast::DEPTH;
         // The flag is left as it is: set, the next look takes the round.
         let flag = WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         let _ = WORK
@@ -2499,7 +2645,7 @@ fn coalesce() {
             .unwrap_or_else(|e| e.into_inner());
     }
     if waited {
-        prio::note_coalesced(start.elapsed());
+        prio::note_coalesced(start.elapsed(), full);
     }
 }
 
@@ -2542,6 +2688,9 @@ fn take_round(
     let mut seen = std::collections::HashSet::with_capacity(m.work.len());
     while let Some(handle) = m.work.pop_front() {
         let Ok(r) = record_ref(m, handle) else {
+            if prio_on {
+                prio::note_gone_queued();
+            }
             continue;
         };
         if r.ready.is_empty() {
@@ -2556,6 +2705,7 @@ fn take_round(
         }
         if prio_on && r.successor != 0 {
             let n = prune_superseded(m, handle);
+            prio::note_successor(n == 0);
             if n > 0 {
                 prio::note_pruned(n);
                 continue;
@@ -4612,6 +4762,39 @@ mod tests {
         p.evicted_bytes = EVICTED_MAX;
         p.bytes = limit;
         assert_eq!(p.give(0x7 << 32, small, limit, true), Given::Full);
+    }
+
+    /// H35a `VICTORY_VK_MIPS_POOL_PRESSURE`: under memory pressure the
+    /// limit is the pressure cap (never over the cap), with hysteresis, and
+    /// the trim lets the oldest blocks of the fullest classes go down to it.
+    #[test]
+    fn pool_pressure_limit_has_hysteresis_and_trims_to_it() {
+        assert_eq!(pool_limit_of(1024 << 20, 256 << 20, false), 1024 << 20);
+        assert_eq!(pool_limit_of(1024 << 20, 256 << 20, true), 256 << 20);
+        assert_eq!(pool_limit_of(128 << 20, 256 << 20, true), 128 << 20);
+        // On under the low mark, off only over the high one.
+        assert!(!pressed_next(false, PRESSURE_LOW_MB));
+        assert!(pressed_next(false, PRESSURE_LOW_MB - 1));
+        assert!(pressed_next(true, PRESSURE_LOW_MB + 1));
+        assert!(pressed_next(true, PRESSURE_HIGH_MB - 1));
+        assert!(!pressed_next(true, PRESSURE_HIGH_MB));
+        let (small, big) = (64usize << 10, 1usize << 20);
+        let mut p = Pool::default();
+        let cap = u64::MAX;
+        for at in [0x1, 0x2, 0x3] {
+            assert_eq!(p.give(at << 32, big, cap, true), Given::Kept);
+        }
+        for at in [0x4, 0x5] {
+            assert_eq!(p.give(at << 32, small, cap, true), Given::Kept);
+        }
+        assert_eq!(p.trim_to(u64::MAX), 0, "under the limit: nothing goes");
+        let limit = (big + 2 * small) as u64;
+        assert_eq!(p.trim_to(limit), 2);
+        assert_eq!(p.bytes, limit);
+        assert_eq!(p.evicted, vec![(0x1 << 32, big), (0x2 << 32, big)]);
+        assert_eq!(p.take(big, false), Some((0x3 << 32, big, false)));
+        assert_eq!(p.trim_to(0), 2, "an empty limit lets everything go");
+        assert_eq!(p.bytes, 0);
     }
 
     /// W40-1 `VICTORY_VK_MIPS_POOL_PREFILL`: the classes that missed are

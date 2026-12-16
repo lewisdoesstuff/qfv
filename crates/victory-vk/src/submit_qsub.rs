@@ -122,8 +122,22 @@ pub(crate) const DS_QUEUE: usize = 3;
 pub(crate) const DS_PUMP: usize = 4;
 #[cfg(test)]
 pub(crate) const DS_OTHER: usize = 5;
-const DS_NAMES: [&str; 6] = ["bind", "item", "presents", "queue", "pump", "other"];
-static DRAIN_SITES: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+/// H35a: a bind that is no remap, drained only to the last job on the
+/// transfer queue or timeline (`submit::bind_drain_part`).
+pub(crate) const DS_BIND_PART: usize = 6;
+const DS_NAMES: [&str; 7] = [
+    "bind",
+    "item",
+    "presents",
+    "queue",
+    "pump",
+    "other",
+    "bind_part",
+];
+static DRAIN_SITES: [[AtomicU64; 2]; 7] = [const { [const { AtomicU64::new(0) }; 2] }; 7];
+/// H35a: bind drains [`QsubQueue::drain_to`] found with nothing to wait for
+/// (the transfer jobs had run; the whole drain would have waited).
+static BIND_PART_FREE: AtomicU64 = AtomicU64::new(0);
 
 /// The 10 s line's text (and zeroes the counters).
 pub(crate) fn take_report(on: bool) -> String {
@@ -139,7 +153,7 @@ pub(crate) fn take_report(on: bool) -> String {
     let d: [u64; 9] = std::array::from_fn(|i| QSUB_DIAG[i].swap(0, Ordering::Relaxed));
     let j: [u64; 2] = std::array::from_fn(|i| QSUB_JOINED[i].swap(0, Ordering::Relaxed));
     format!(
-        "on={on} jobs={} submits={} flips={} drains={} drain_ms={:.1} call_ms={:.0} lock_ms={:.1} peak={} dropped={} joined={}/{} drains_by={}",
+        "on={on} jobs={} submits={} flips={} drains={} drain_ms={:.1} call_ms={:.0} lock_ms={:.1} peak={} dropped={} joined={}/{} drains_by={} bind_part_free={}",
         d[D_JOBS],
         d[D_SUBMITS],
         d[D_FLIPS],
@@ -151,7 +165,8 @@ pub(crate) fn take_report(on: bool) -> String {
         d[D_DROPPED],
         j[0],
         j[1],
-        by.join("/")
+        by.join("/"),
+        BIND_PART_FREE.swap(0, Ordering::Relaxed)
     )
 }
 
@@ -263,6 +278,33 @@ impl<T> QsubQueue<T> {
         }
         let t0 = Instant::now();
         while g.done < g.pushed && !g.dead {
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        drop(g);
+        let ns = t0.elapsed().as_nanos() as u64;
+        QSUB_DIAG[D_DRAINS].fetch_add(1, Ordering::Relaxed);
+        QSUB_DIAG[D_DRAIN_NS].fetch_add(ns, Ordering::Relaxed);
+        if let Some(c) = DRAIN_SITES.get(site) {
+            c[0].fetch_add(1, Ordering::Relaxed);
+            c[1].fetch_add(ns, Ordering::Relaxed);
+        }
+        ns
+    }
+
+    /// H35a: blocks until job `seq` (and every job before it) has finished
+    /// (or the worker is gone); the jobs behind it may still be queued.
+    /// Counted under call site `site`. Returns the ns waited (0 when it had
+    /// run; counted as free when jobs were still queued behind it).
+    pub(crate) fn drain_to(&self, seq: u64, site: usize) -> u64 {
+        let mut g = lock(&self.st);
+        if g.done >= seq || g.dead {
+            if g.done < g.pushed && !g.dead {
+                BIND_PART_FREE.fetch_add(1, Ordering::Relaxed);
+            }
+            return 0;
+        }
+        let t0 = Instant::now();
+        while g.done < seq && !g.dead {
             g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
         }
         drop(g);
@@ -404,6 +446,46 @@ pub(crate) fn run_coalesced<T>(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    // H35a: `drain_to` waits for its job and those before it only; the jobs
+    // behind it stay queued, and a job already run costs no wait.
+    #[test]
+    fn vk_cpu_h35a_qsub_drain_to_waits_for_its_job_only() {
+        let q = Arc::new(QsubQueue::<u64>::new());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (w, g) = (q.clone(), gate.clone());
+        let worker = std::thread::spawn(move || {
+            run(&w, |n| {
+                // Job 3 stands until the gate opens (a submit stuck behind
+                // a present's queue lock).
+                if n == 3 {
+                    let (m, cv) = &*g;
+                    let mut open = lock(m);
+                    while !*open {
+                        open = cv.wait(open).unwrap();
+                    }
+                }
+                Ok(())
+            });
+        });
+        for n in 1..=4 {
+            q.push(n);
+        }
+        // Job 2 runs; 3 stands: drain_to(2) returns, 3 and 4 still queued.
+        q.drain_to(2, DS_OTHER);
+        assert!(q.backlog() >= 2, "the jobs behind stay queued");
+        // A job already run: no wait.
+        assert_eq!(q.drain_to(1, DS_OTHER), 0);
+        let (m, cv) = &*gate;
+        *lock(m) = true;
+        cv.notify_all();
+        q.drain_to(4, DS_OTHER);
+        assert_eq!(q.backlog(), 0);
+        q.stop();
+        worker.join().unwrap();
+        // Once the worker is gone nothing waits.
+        assert_eq!(q.drain_to(99, DS_OTHER), 0);
+    }
 
     // H29: a run joins only the queued jobs `join` accepts, in order, up to
     // `max`; a job that does not join starts the next run; the first job

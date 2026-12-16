@@ -483,14 +483,81 @@ pub(crate) fn note_submit(cbs: impl Iterator<Item = vk::CommandBuffer>, t0: Inst
     }
 }
 
-/// A host interval of ours (`t0..t1`), while the window is open or closing.
+/// A host interval of ours (`t0..t1`): into the per-frame totals while the
+/// slow-frame line is on ([`set_frame_host`]), and onto the timeline while
+/// the window is open or closing.
 #[inline]
 pub fn host(kind: Host, t0: Instant) {
-    if !stamping() {
+    let frame = FRAME_ON.load(Relaxed);
+    if !frame && !stamping() {
         return;
     }
     let t1 = Instant::now();
-    state().host.push((kind, t0, t1));
+    if frame {
+        let ns = t1.saturating_duration_since(t0).as_nanos() as u64;
+        let i = kind as usize;
+        FRAME_NS[i].fetch_add(ns, Relaxed);
+        FRAME_MAX[i].fetch_max(ns, Relaxed);
+        FRAME_N[i].fetch_add(1, Relaxed);
+    }
+    if stamping() {
+        state().host.push((kind, t0, t1));
+    }
+}
+
+// ---- H35a: per-frame host totals for the slow-frame line ----------------------
+
+/// Every [`Host`] kind, in its `as usize` order.
+pub const HOSTS: [Host; 9] = [
+    Host::Release,
+    Host::MemBefore,
+    Host::Hook,
+    Host::BindSparse,
+    Host::QsubLock,
+    Host::QsubCall,
+    Host::PresentKhr,
+    Host::PresentGate,
+    Host::WaitPending,
+];
+
+/// Whether [`host`] keeps the per-frame totals (victory-gpu's slow-frame
+/// line, `VICTORY_VK_SLOW_FRAME_MS`).
+static FRAME_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Per [`Host`] kind since the last [`take_frame_host`]: ns in all, the
+/// longest single interval, and how many.
+static FRAME_NS: [std::sync::atomic::AtomicU64; HOSTS.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HOSTS.len()];
+static FRAME_MAX: [std::sync::atomic::AtomicU64; HOSTS.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HOSTS.len()];
+static FRAME_N: [std::sync::atomic::AtomicU64; HOSTS.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HOSTS.len()];
+
+/// Turns the per-frame host totals on or off.
+pub fn set_frame_host(on: bool) {
+    FRAME_ON.store(on, Relaxed);
+}
+
+/// A frame's host intervals per [`Host`] kind (index: `kind as usize`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameHost {
+    pub ns: [u64; HOSTS.len()],
+    pub max_ns: [u64; HOSTS.len()],
+    pub n: [u64; HOSTS.len()],
+}
+
+/// The totals since the last call (they start again). An interval that
+/// ends on another thread meanwhile lands in this frame or the next.
+pub fn take_frame_host() -> FrameHost {
+    FrameHost {
+        ns: std::array::from_fn(|i| FRAME_NS[i].swap(0, Relaxed)),
+        max_ns: std::array::from_fn(|i| FRAME_MAX[i].swap(0, Relaxed)),
+        n: std::array::from_fn(|i| FRAME_N[i].swap(0, Relaxed)),
+    }
+}
+
+/// A kind's short name for the slow-frame line.
+pub fn host_name(kind: Host) -> &'static str {
+    kind.name()
 }
 
 /// A timed span, read back.
@@ -906,6 +973,37 @@ mod tests {
             detail: String::new(),
             calls: 0,
         }
+    }
+
+    #[test]
+    fn vk_cpu_card_gap_h35a_frame_host_totals_only_with_the_switch() {
+        // The kinds' order is their `as usize` (the totals are indexed so).
+        for (i, k) in HOSTS.iter().enumerate() {
+            assert_eq!(*k as usize, i);
+        }
+        let i = Host::WaitPending as usize;
+        set_frame_host(false);
+        let _ = take_frame_host();
+        host(Host::WaitPending, Instant::now());
+        // Other tests may run `host` meanwhile, but none of them times
+        // `WaitPending` with the switch on.
+        assert_eq!(take_frame_host().n[i], 0, "off: nothing kept");
+        set_frame_host(true);
+        let t0 = Instant::now() - std::time::Duration::from_millis(3);
+        host(Host::WaitPending, t0);
+        host(Host::WaitPending, Instant::now());
+        let f = take_frame_host();
+        set_frame_host(false);
+        assert_eq!(f.n[i], 2);
+        assert!(f.max_ns[i] >= 3_000_000, "the longest one: {}", f.max_ns[i]);
+        assert!(f.ns[i] >= f.max_ns[i]);
+        let g = take_frame_host();
+        assert_eq!(
+            (g.n[i], g.ns[i], g.max_ns[i]),
+            (0, 0, 0),
+            "taken: they start again"
+        );
+        assert_eq!(host_name(Host::MemBefore), "mem_before");
     }
 
     #[test]

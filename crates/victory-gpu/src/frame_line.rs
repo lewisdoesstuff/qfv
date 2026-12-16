@@ -15,6 +15,10 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{InternalGetWindowText, SetWindowTextW};
 use windows::core::PCWSTR;
 
+/// H35a: a line for every frame past `VICTORY_VK_SLOW_FRAME_MS` (40).
+#[cfg(feature = "vk")]
+mod slow;
+
 /// Time spent in submissions since the last frame-rate line, in
 /// microseconds: preparing them on the CPU (title memory copies, texture
 /// detiling), then waiting for the GPU.
@@ -309,6 +313,8 @@ static VK_METER: Mutex<Option<Meter>> = Mutex::new(None);
 /// Counts a frame the vk backend presented into the window `hwnd` (its
 /// handle as an integer); the frame line and the caption follow once a second.
 pub(crate) fn vk_presented(hwnd: isize) {
+    #[cfg(feature = "vk")]
+    slow::presented();
     let mut meter = VK_METER.lock().unwrap_or_else(|e| e.into_inner());
     meter
         .get_or_insert_with(Meter::new)

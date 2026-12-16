@@ -67,6 +67,34 @@ use crate::submit::Retire;
 /// Ring and overflow pieces start on this boundary.
 const ALIGN: u64 = 16;
 
+/// H35a: what the bind flush that is calling its `reserve` judged its batch:
+/// `Some(true)` a remap (it waits for the card's readers of the pages it
+/// moves), `Some(false)` fresh binds only (they wait for the transfer
+/// timeline's previous value alone), `None` outside a bind flush's
+/// `reserve` (taken as a remap: the caller drains everything, as before).
+pub fn reserving_bind_remap() -> Option<bool> {
+    RESERVING_BIND.with(std::cell::Cell::get)
+}
+
+std::thread_local! {
+    static RESERVING_BIND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets [`reserving_bind_remap`] for the scope (on this thread).
+struct ReservingBind(Option<bool>);
+
+impl ReservingBind {
+    fn set(remap: bool) -> ReservingBind {
+        ReservingBind(RESERVING_BIND.with(|c| c.replace(Some(remap))))
+    }
+}
+
+impl Drop for ReservingBind {
+    fn drop(&mut self) {
+        RESERVING_BIND.with(|c| c.set(self.0));
+    }
+}
+
 /// A transfer-queue timeline value for sparse binds. Submit hands one out
 /// only when asked (`SparsePool::pending`), and makes the release's
 /// graphics/compute work wait on it. (Agreed vk-mem ↔ vk-lead 12-02.)
@@ -1153,6 +1181,8 @@ fn take_rel_sub_report() -> String {
         + " sparse_flush["
         + &super::sparse::take_flush_report()
         + "] "
+        + &super::staging::take_trim_report()
+        + " "
         + &take_w14a_report()
         + " "
         + &take_w15b_report()
@@ -1954,7 +1984,12 @@ impl MemRelease {
         if !pool.pending() {
             return Ok(None);
         }
-        let slot = reserve();
+        // H35a: `reserve` is told whether this batch remaps (it waits for
+        // the card's readers then); see [`reserving_bind_remap`].
+        let slot = {
+            let _told = ReservingBind::set(pool.remap_judged());
+            reserve()
+        };
         // H30 (`sparse::sparse_narrow_wait_on`): the remap waits only for
         // the values that may touch the pages it moves. In this order: the
         // pins first, then the unpin log (an unpin logs its range before its
@@ -3491,6 +3526,24 @@ pub(crate) mod tests {
     }
 
     // ---- 1: a newly named page ----------------------------------------------
+
+    /// H35a: the bind flush's remap judgement is seen by its `reserve` only
+    /// inside the scope, nested scopes restore the outer one, and outside
+    /// any it is `None` (the submitter then drains everything).
+    #[test]
+    fn vk_cpu_h35a_reserving_bind_remap_is_scoped() {
+        assert_eq!(super::reserving_bind_remap(), None);
+        {
+            let _a = super::ReservingBind::set(false);
+            assert_eq!(super::reserving_bind_remap(), Some(false));
+            {
+                let _b = super::ReservingBind::set(true);
+                assert_eq!(super::reserving_bind_remap(), Some(true));
+            }
+            assert_eq!(super::reserving_bind_remap(), Some(false));
+        }
+        assert_eq!(super::reserving_bind_remap(), None);
+    }
 
     #[test]
     fn vk_gpu_a_newly_named_page_is_backed_bound_and_filled_with_its_bytes() {

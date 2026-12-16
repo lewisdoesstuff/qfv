@@ -131,6 +131,86 @@ struct Slab {
     used: u64,
     /// Pieces of this slab not yet freed.
     pending: u32,
+    /// H35a: when a piece was last taken from it (the trim's idle clock).
+    last: std::time::Instant,
+}
+
+/// H35a: the PC is short of physical memory (set by victory-gpu's look at
+/// it, the `vk-mips` worker's: free under 4 GiB, until over 5 GiB).
+static HOST_PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the ring (and anything else here that sizes host memory) whether
+/// the PC is short of physical memory.
+pub fn set_host_pressure(on: bool) {
+    HOST_PRESSURE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the PC was short of physical memory at the last look.
+pub fn host_pressure() -> bool {
+    HOST_PRESSURE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// H35a (`VICTORY_VK_STAGING_TRIM`, on; `=0`: slabs live until the ring
+/// goes, as before): under host memory pressure ([`host_pressure`]) the
+/// watcher's [`StagingRing::recycle`] frees the up and down directions'
+/// trailing slabs that have held no piece for [`TRIM_IDLE`], down to
+/// [`TRIM_FLOOR`] slabs a direction.
+///
+/// **Why.** The up direction grows to its cap (`staging_up` 512 MB on
+/// a69f0f0ee's 4K `city-drive`, of `sysmem` 2,103 MB) in a burst (a load,
+/// a teleport) and never gave a slab back, with the PC at 2.9-3.1 GB free
+/// and compressing memory. A slab is filled front first ([`StagingRing::take`]
+/// goes to a later slab only when the earlier ones are full), so the
+/// trailing ones are the idle ones. **Sound:** only a slab no piece is in
+/// (`pending == 0`: every piece of it was freed after its epoch passed, or
+/// cancelled) and only from the end (pieces name slabs by index). A later
+/// burst makes slabs again, as at the start.
+fn trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_STAGING_TRIM").map_or(true, |v| v.trim() != "0"))
+}
+
+/// How long a trailing slab must have held no piece before the trim.
+const TRIM_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+/// The slabs a direction keeps.
+const TRIM_FLOOR: usize = 2;
+/// How often `recycle` looks (it runs every watcher turn).
+const TRIM_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `[slabs freed, bytes]` by the trim since the last [`take_trim_report`].
+static TRIMMED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The trim's 10 s figures (`staging_trim=on/pressure freed/MB`), zeroed.
+pub fn take_trim_report() -> String {
+    let n = TRIMMED[0].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let b = TRIMMED[1].swap(0, std::sync::atomic::Ordering::Relaxed);
+    format!(
+        "staging_trim={}/{} freed={}/{}MB",
+        u8::from(trim_on()),
+        u8::from(host_pressure()),
+        n,
+        b >> 20
+    )
+}
+
+/// The trailing slabs of `slabs` with no piece, idle for `idle` at `now`,
+/// taken off down to `floor` slabs (the caller frees them).
+fn trim_idle(
+    slabs: &mut Vec<Slab>,
+    floor: usize,
+    idle: std::time::Duration,
+    now: std::time::Instant,
+) -> Vec<Buf> {
+    let mut out = Vec::new();
+    while slabs.len() > floor {
+        let Some(s) = slabs.last() else { break };
+        if s.pending != 0 || now.saturating_duration_since(s.last) < idle {
+            break;
+        }
+        out.extend(slabs.pop().map(|s| s.buf));
+    }
+    out
 }
 
 struct Piece {
@@ -158,6 +238,8 @@ struct Inner {
     refused: [u64; 3],
     /// A `Card` slab could not be made: that direction refuses from then on.
     card_failed: bool,
+    /// H35a: the trim's last look.
+    trim_looked: Option<std::time::Instant>,
 }
 
 pub struct StagingRing {
@@ -464,6 +546,7 @@ impl StagingRing {
             in_use,
             refused,
             card_failed,
+            ..
         } = &mut *guard;
         let mut spot = None;
         for (i, s) in slabs[d].iter_mut().enumerate() {
@@ -475,6 +558,7 @@ impl StagingRing {
             if off + len <= slab {
                 s.used = off + len;
                 s.pending += 1;
+                s.last = std::time::Instant::now();
                 spot = Some((i, off));
                 break;
             }
@@ -496,6 +580,7 @@ impl StagingRing {
                     buf,
                     used: len,
                     pending: 1,
+                    last: std::time::Instant::now(),
                 });
                 (slabs[d].len() - 1, 0)
             }
@@ -586,23 +671,63 @@ impl StagingRing {
         tickets.iter().any(|t| guard.pieces.contains_key(&t.0))
     }
 
-    /// Frees the committed pieces whose epochs `done` has passed.
+    /// Frees the committed pieces whose epochs `done` has passed; under host
+    /// memory pressure, also the idle trailing slabs ([`trim_on`]).
     pub fn recycle(&self, done: victory_mem::GpuEpoch) {
-        let mut guard = self.lock();
-        let Inner {
-            slabs,
-            pieces,
-            in_use,
-            ..
-        } = &mut *guard;
-        pieces.retain(|_, p| {
-            let passed = matches!(p.epoch, Some(e) if e.passed(&done));
-            if passed {
-                release(slabs, in_use, p);
+        let trimmed = {
+            let mut guard = self.lock();
+            let Inner {
+                slabs,
+                pieces,
+                in_use,
+                trim_looked,
+                ..
+            } = &mut *guard;
+            pieces.retain(|_, p| {
+                let passed = matches!(p.epoch, Some(e) if e.passed(&done));
+                if passed {
+                    release(slabs, in_use, p);
+                }
+                !passed
+            });
+            Self::publish(in_use);
+            let now = std::time::Instant::now();
+            if trim_on()
+                && host_pressure()
+                && trim_looked.is_none_or(|t| now.saturating_duration_since(t) >= TRIM_LOOK)
+            {
+                *trim_looked = Some(now);
+                // Up and down only: the card slabs are card memory.
+                let mut out: Vec<(usize, Buf)> = Vec::new();
+                for d in 0..2 {
+                    out.extend(
+                        trim_idle(&mut slabs[d], TRIM_FLOOR, TRIM_IDLE, now)
+                            .into_iter()
+                            .map(|b| (d, b)),
+                    );
+                }
+                out
+            } else {
+                Vec::new()
             }
-            !passed
-        });
-        Self::publish(in_use);
+        };
+        // Freed outside the lock (a `vkFreeMemory` of a mapped slab may
+        // take a while); no piece is in them.
+        for (d, buf) in trimmed {
+            TRIMMED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            TRIMMED[1].fetch_add(buf.size, std::sync::atomic::Ordering::Relaxed);
+            super::hostmem::staging_slab(d, buf.size, false);
+            crate::vram::sys_freed(buf.memory);
+            super::hostmem::host_buf(buf.size, false);
+            super::hostmem::host_buf_site(buf.buffer, buf.size, None);
+            // SAFETY: ours; no piece of it is pending, so nothing the card
+            // still runs reads or writes it, and no holder has a pointer
+            // into it (`Staged` lives while its piece is pending).
+            unsafe {
+                self.device.destroy_buffer(buf.buffer, None);
+                self.device.free_memory(buf.memory, None);
+            }
+        }
     }
 
     /// (bytes taken and not yet free, `Exhausted` refusals), indexed
@@ -646,7 +771,10 @@ mod tests {
     use ash::vk;
     use victory_mem::GpuEpoch;
 
-    use super::{Direction, Staged, StagingRing};
+    use super::{
+        Buf, Direction, Slab, Staged, StagingRing, host_pressure, set_host_pressure,
+        take_trim_report, trim_idle,
+    };
     use crate::error::Error;
     use crate::testkit::Kit;
 
@@ -738,6 +866,56 @@ mod tests {
         ring.cancel(&[again.ticket]);
         ring.destroy(d);
         k.vvl_check().unwrap();
+    }
+
+    /// H35a: the trim takes only trailing slabs with no piece, idle long
+    /// enough, down to the floor; a busy or fresh slab stops it.
+    #[test]
+    fn vk_cpu_h35a_staging_trim_takes_idle_trailing_slabs_only() {
+        let now = std::time::Instant::now() + std::time::Duration::from_secs(100);
+        let old = now - std::time::Duration::from_secs(60);
+        let slab = |pending: u32, last: std::time::Instant, size: u64| Slab {
+            buf: Buf {
+                buffer: vk::Buffer::null(),
+                memory: vk::DeviceMemory::null(),
+                mapped: std::ptr::null_mut(),
+                address: 0,
+                size,
+            },
+            used: 0,
+            pending,
+            last,
+        };
+        let idle = std::time::Duration::from_secs(10);
+        // [busy, idle, idle, fresh, idle, idle]: the last two go, then the
+        // fresh one stops the trim.
+        let mut v = vec![
+            slab(1, old, 1),
+            slab(0, old, 2),
+            slab(0, old, 3),
+            slab(0, now, 4),
+            slab(0, old, 5),
+            slab(0, old, 6),
+        ];
+        let out = trim_idle(&mut v, 2, idle, now);
+        assert_eq!(out.iter().map(|b| b.size).collect::<Vec<_>>(), vec![6, 5]);
+        assert_eq!(v.len(), 4);
+        // A pending piece at the end stops it.
+        let mut v = vec![
+            slab(0, old, 1),
+            slab(0, old, 2),
+            slab(0, old, 3),
+            slab(1, old, 4),
+        ];
+        assert!(trim_idle(&mut v, 0, idle, now).is_empty());
+        // Never under the floor.
+        let mut v = vec![slab(0, old, 1), slab(0, old, 2), slab(0, old, 3)];
+        assert_eq!(trim_idle(&mut v, 2, idle, now).len(), 1);
+        assert_eq!(v.len(), 2);
+        set_host_pressure(true);
+        assert!(host_pressure());
+        assert!(take_trim_report().starts_with("staging_trim="));
+        set_host_pressure(false);
     }
 
     #[test]

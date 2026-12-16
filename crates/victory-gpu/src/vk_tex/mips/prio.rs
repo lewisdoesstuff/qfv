@@ -68,6 +68,32 @@ static PRUNED_HANDLES: AtomicU64 = AtomicU64::new(0);
 static REORDERED: AtomicU64 = AtomicU64::new(0);
 static COALESCED: AtomicU64 = AtomicU64::new(0);
 static COALESCE_US: AtomicU64 = AtomicU64::new(0);
+/// H35a: of the waits, those that waited (also) for the finisher's room
+/// with its channel full (where a send would have blocked anyway), and
+/// their time; the rest waited only the [`WINDOW`] for a fuller round.
+static COALESCED_FULL: AtomicU64 = AtomicU64::new(0);
+static COALESCE_FULL_US: AtomicU64 = AtomicU64::new(0);
+/// H35a, why `pruned` stays 0: queued handles looked at with a successor
+/// ([`superseded`] asked), and of them those whose successor asks for
+/// coarser levels than a queued change (kept); queued handles the title
+/// had released already (their changes went with the record, uncounted
+/// before).
+static SUCC_SEEN: AtomicU64 = AtomicU64::new(0);
+static SUCC_COARSER: AtomicU64 = AtomicU64::new(0);
+static GONE_QUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// A queued handle with a successor was looked at; `kept`: not superseded.
+pub(super) fn note_successor(kept: bool) {
+    SUCC_SEEN.fetch_add(1, Relaxed);
+    if kept {
+        SUCC_COARSER.fetch_add(1, Relaxed);
+    }
+}
+
+/// A queued handle had no record any more (released by the title).
+pub(super) fn note_gone_queued() {
+    GONE_QUEUED.fetch_add(1, Relaxed);
+}
 
 /// `n` queued changes of one superseded handle dropped.
 pub(super) fn note_pruned(n: usize) {
@@ -75,22 +101,33 @@ pub(super) fn note_pruned(n: usize) {
     PRUNED_HANDLES.fetch_add(1, Relaxed);
 }
 
-/// A wait for a fuller round, of `waited`.
-pub(super) fn note_coalesced(waited: Duration) {
+/// A wait for a fuller round, of `waited`; `full`: (also) for the
+/// finisher's room.
+pub(super) fn note_coalesced(waited: Duration, full: bool) {
     COALESCED.fetch_add(1, Relaxed);
     COALESCE_US.fetch_add(waited.as_micros() as u64, Relaxed);
+    if full {
+        COALESCED_FULL.fetch_add(1, Relaxed);
+        COALESCE_FULL_US.fetch_add(waited.as_micros() as u64, Relaxed);
+    }
 }
 
 /// The figures for the latency line (they start again).
 pub(super) fn line() -> String {
     format!(
-        "prio={} pruned={} pruned_handles={} prio_reordered={} coalesced_waits={} coalesce_ms={:.1}",
+        "prio={} pruned={} pruned_handles={} prio_reordered={} coalesced_waits={} coalesce_ms={:.1} \
+         coalesce_full={}/{:.1} succ_seen={} succ_coarser={} gone_queued={}",
         u8::from(on()),
         PRUNED.swap(0, Relaxed),
         PRUNED_HANDLES.swap(0, Relaxed),
         REORDERED.swap(0, Relaxed),
         COALESCED.swap(0, Relaxed),
-        COALESCE_US.swap(0, Relaxed) as f64 / 1000.0
+        COALESCE_US.swap(0, Relaxed) as f64 / 1000.0,
+        COALESCED_FULL.swap(0, Relaxed),
+        COALESCE_FULL_US.swap(0, Relaxed) as f64 / 1000.0,
+        SUCC_SEEN.swap(0, Relaxed),
+        SUCC_COARSER.swap(0, Relaxed),
+        GONE_QUEUED.swap(0, Relaxed)
     )
 }
 
@@ -293,12 +330,20 @@ mod tests {
         note_pruned(3);
         note_reordered(5);
         note_reordered(0);
-        note_coalesced(Duration::from_micros(2500));
+        note_coalesced(Duration::from_micros(2500), false);
+        note_coalesced(Duration::from_micros(4000), true);
+        note_successor(true);
+        note_successor(false);
+        note_gone_queued();
         let l = line();
         assert!(
             l.contains(
-                "pruned=3 pruned_handles=1 prio_reordered=5 coalesced_waits=1 coalesce_ms=2.5"
+                "pruned=3 pruned_handles=1 prio_reordered=5 coalesced_waits=2 coalesce_ms=6.5"
             ),
+            "{l}"
+        );
+        assert!(
+            l.contains("coalesce_full=1/4.0 succ_seen=2 succ_coarser=1 gone_queued=1"),
             "{l}"
         );
         let l = line();
@@ -306,6 +351,10 @@ mod tests {
             l.contains(
                 "pruned=0 pruned_handles=0 prio_reordered=0 coalesced_waits=0 coalesce_ms=0.0"
             ),
+            "{l}"
+        );
+        assert!(
+            l.contains("coalesce_full=0/0.0 succ_seen=0 succ_coarser=0 gone_queued=0"),
             "{l}"
         );
     }
