@@ -619,6 +619,8 @@ const HS_TEX_EMPTY: usize = 4;
 pub fn note_ring_sync(wait_ns: u64, total_ns: u64) {
     HOOK_SPLIT_NS[HS_WW_WAIT].fetch_add(wait_ns, Ordering::Relaxed);
     HOOK_SPLIT_NS[HS_RING].fetch_add(total_ns, Ordering::Relaxed);
+    HOOK_FRAME_MAX_NS[HF_WW_WAIT].fetch_max(wait_ns, Ordering::Relaxed);
+    HOOK_FRAME_MAX_NS[HF_RING].fetch_max(total_ns, Ordering::Relaxed);
 }
 
 /// H24: the glue's texture walk in the release hook took `ns`; `empty`: it
@@ -626,6 +628,54 @@ pub fn note_ring_sync(wait_ns: u64, total_ns: u64) {
 pub fn note_tex_walk(ns: u64, empty: bool) {
     let i = if empty { HS_TEX_EMPTY } else { HS_TEX };
     HOOK_SPLIT_NS[i].fetch_add(ns, Ordering::Relaxed);
+    HOOK_FRAME_MAX_NS[HF_TEX].fetch_max(ns, Ordering::Relaxed);
+}
+
+/// H35a (`VICTORY_VK_BIND_DRAIN_PART`, on; `=0`/`off`: every bind drains
+/// the whole `vk-qsub` FIFO, as before): a sparse bind batch that is no
+/// remap drains the FIFO only up to the last job that uses the transfer
+/// queue or signals the transfer timeline.
+///
+/// **Why it is sound.** Such a batch waits on the transfer timeline's
+/// previous value alone (`SparsePool::flush_with`: the card's readers are
+/// waited for only by a remap), so "no wait before its signal" and "the
+/// transfer queue's operations in order" need exactly those jobs submitted.
+/// Graphics and compute batches still queued wait on bind values already
+/// given to Vulkan (never on this one: it is reserved now), and a fresh
+/// bind was never ordered after them on the card (it does not wait for
+/// them; `vk_gpu_a_remap_waits_for_its_readers_and_a_fresh_bind_does_not`).
+/// A remap, or a `reserve` outside a bind flush, drains everything.
+///
+/// **Why.** `drains_by=bind:115:78.4ms` a 10 s on a69f0f0ee (4K
+/// `city-drive`): the release's memory half waited for every queued title
+/// batch, which waits for the graphics queue's lock while
+/// `vkQueuePresentKHR` holds it (4-7 s / 10 s of it), with the release
+/// standing under `st`.
+pub(crate) fn bind_drain_part() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_BIND_DRAIN_PART")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
+/// H35a: the longest single ring write-watch wait, ring sync and texture
+/// walk of the release hook since [`take_hook_frame_max`] (the slow-frame
+/// line's `ring_ww` / `ring_sync` / `tex_hook`). One relaxed `fetch_max`
+/// beside each add above.
+static HOOK_FRAME_MAX_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const HF_WW_WAIT: usize = 0;
+const HF_RING: usize = 1;
+const HF_TEX: usize = 2;
+
+/// [`HOOK_FRAME_MAX_NS`] as `[ring_ww_wait, ring_sync, tex_walk]` ns, taken
+/// (they start again).
+pub fn take_hook_frame_max() -> [u64; 3] {
+    std::array::from_fn(|i| HOOK_FRAME_MAX_NS[i].swap(0, Ordering::Relaxed))
 }
 
 /// H24 Cut 1 / H26 Part 2: the glue's ring write-watch prefetch
@@ -1935,6 +1985,11 @@ struct Shared {
     /// submissions go to the `vk-qsub` thread through this FIFO (pushed
     /// under `st` only). `None`: submitted inline, as before.
     qsub: Option<Arc<crate::submit_qsub::QsubQueue<QsubJob>>>,
+    /// H35a: the FIFO sequence number of the last job pushed that uses the
+    /// transfer queue or signals the transfer timeline (0: none). A bind
+    /// that is not a remap waits for that timeline's previous value alone,
+    /// so it needs only those jobs in Vulkan's hands ([`bind_drain_part`]).
+    qsub_transfer_seq: AtomicU64,
     /// H26: the swapchain's external synchronisation (`VkSwapchainKHR` in
     /// `vkAcquireNextImageKHR` and `vkQueuePresentKHR`): taken around the
     /// driver call only, by the flip's acquire (`Backend::present`, through
@@ -2017,15 +2072,47 @@ impl Shared {
     ) -> Result<()> {
         match &self.qsub {
             Some(q) => {
-                q.push(QsubJob::Submit {
+                let transfer = self.touches_transfer(&lane, &infos);
+                let seq = q.push(QsubJob::Submit {
                     lane,
                     infos,
                     what,
                     title,
                 });
+                if transfer {
+                    // Pushed under `st` only: in order.
+                    self.qsub_transfer_seq.fetch_max(seq, Ordering::Relaxed);
+                }
                 Ok(())
             }
             None => self.submit_infos(&lane, &infos, what, title),
+        }
+    }
+
+    /// H35a: whether a submission on `lane` uses the transfer queue (the
+    /// queue binds go to, or its lock) or signals the transfer timeline.
+    fn touches_transfer(&self, lane: &Lane, infos: &[QsubInfo]) -> bool {
+        let tl = self.tl[crate::submit_core::TRANSFER].semaphore;
+        lane.tq
+            || lane.queue == self.queues.transfer
+            || infos
+                .iter()
+                .any(|i| i.signals.iter().any(|s| s.semaphore == tl))
+    }
+
+    /// The drain before a sparse bind on the transfer queue (the binds'
+    /// `reserve`): everything queued, or (H35a, [`bind_drain_part`], for a
+    /// batch that is no remap) only up to the last job that uses the
+    /// transfer queue or signals its timeline.
+    fn qsub_drain_bind(&self) {
+        let Some(q) = &self.qsub else {
+            return;
+        };
+        if bind_drain_part() && crate::mem::release::reserving_bind_remap() == Some(false) {
+            let seq = self.qsub_transfer_seq.load(Ordering::Relaxed);
+            q.drain_to(seq, crate::submit_qsub::DS_BIND_PART);
+        } else {
+            q.drain_at(crate::submit_qsub::DS_BIND);
         }
     }
 
@@ -3037,7 +3124,7 @@ impl Shared {
                 // every queued submission first, so those are in Vulkan's
                 // hands (no wait before its signal). Called at most once a
                 // release, only when binds are pending.
-                self.qsub_drain(crate::submit_qsub::DS_BIND);
+                self.qsub_drain_bind();
                 // What Vulkan has (never this batch: it waits on the bind).
                 let readers = given;
                 let t = core.transfer_value();
@@ -3103,7 +3190,7 @@ impl Shared {
                     // As above: every queued submission first (the ring DMA
                     // just pushed among them), then the bind on the transfer
                     // queue, waiting on what Vulkan has.
-                    self.qsub_drain(crate::submit_qsub::DS_BIND);
+                    self.qsub_drain_bind();
                     let t = core.transfer_value();
                     TransferSlot {
                         queue: transfer,
@@ -4013,6 +4100,7 @@ impl Submitter {
             present_q: crate::submit_present::present_thread_on()
                 .then(|| Arc::new(PresentQueue::new())),
             qsub: qsub_async().then(|| Arc::new(crate::submit_qsub::QsubQueue::new())),
+            qsub_transfer_seq: AtomicU64::new(0),
             swapchain: crate::lockrank::Ranked::new(crate::lockrank::Rank::Swapchain, ()),
         });
         let weak = Arc::downgrade(&sh);

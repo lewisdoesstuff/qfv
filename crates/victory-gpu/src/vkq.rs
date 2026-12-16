@@ -476,6 +476,22 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 // bypasses the parking and never takes `CO` again. Fence polls only
 // `try_lock`.
 
+/// H35a: the coalesced flush's title-side work (ns since the start, never
+/// reset): the title entry with the texture harvest, `sync_heaps`, and the
+/// longest single `sync_heaps` since the slow-frame line last took it.
+pub(crate) static TITLE_SIDE_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub(crate) const TS_ENTRY: usize = 0;
+pub(crate) const TS_SYNC: usize = 1;
+pub(crate) const TS_SYNC_MAX: usize = 2;
+
+/// H35a: `try_push_refused` split (since the start): a poll or the stall
+/// breaker found the pipe full and left the lists parked (the title thread
+/// went on: no wait), and a `Try` push that was refused and then waited for
+/// room (the title thread stood).
+pub(crate) static REFUSED_SPLIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) const RS_SKIPPED: usize = 0;
+pub(crate) const RS_WAITED: usize = 1;
+
 #[cfg(windows)]
 mod coalesce {
     use std::cell::Cell;
@@ -817,6 +833,10 @@ mod coalesce {
             let t_sync = Instant::now();
             crate::descriptor::sync_heaps();
             let sync_ns = t_sync.elapsed().as_nanos() as u64;
+            // H35a: the slow-frame line's title-side totals (since start).
+            super::TITLE_SIDE_NS[super::TS_ENTRY].fetch_add(entry_ns, Ordering::Relaxed);
+            super::TITLE_SIDE_NS[super::TS_SYNC].fetch_add(sync_ns, Ordering::Relaxed);
+            super::TITLE_SIDE_NS[super::TS_SYNC_MAX].fetch_max(sync_ns, Ordering::Relaxed);
             (b, paired, holds, frame, entry_ns, sync_ns)
         });
         let heavy = taken.is_some();
@@ -1081,7 +1101,7 @@ mod coalesce {
                     // T2.3 v2 (C2): with the pipe full, nothing is taken
                     // (no wait for room while holding `CO`); next tick.
                     if !pipe::room() {
-                        pipe::refused();
+                        pipe::refused(false);
                         continue;
                     }
                     let c = co(&mut g);
@@ -1646,7 +1666,7 @@ mod coalesce {
                     // all (counted; the worker never waits on a title
                     // thread, so this is one job's time at most).
                     Err(job) => {
-                        refused();
+                        refused(true);
                         let r = p.push(job, kind);
                         (r.seq, r.failed)
                     }
@@ -1714,8 +1734,16 @@ mod coalesce {
         /// A poll or the breaker found no room, or a `Try` push was refused.
         static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-        pub(super) fn refused() {
+        /// `waited`: the push then waited for room (a title thread stood);
+        /// else the lists stayed parked and the caller went on (H35a split).
+        pub(super) fn refused(waited: bool) {
             REFUSED.fetch_add(1, Ordering::Relaxed);
+            let i = if waited {
+                super::super::RS_WAITED
+            } else {
+                super::super::RS_SKIPPED
+            };
+            super::super::REFUSED_SPLIT[i].fetch_add(1, Ordering::Relaxed);
         }
 
         /// The pipe's running totals (`None` with the pipe off).
@@ -1998,6 +2026,8 @@ mod coalesce {
             entry_piped: u64,
             entry_coalesced: u64,
             refused: u64,
+            /// H35a: [`super::super::REFUSED_SPLIT`].
+            refused_split: [u64; 2],
             violations: u64,
             /// The vk-par pool's `(waited, inline, nested)` (run 1670 fix).
             pool: (u64, u64, u64),
@@ -2011,6 +2041,9 @@ mod coalesce {
                 entry_piped: super::ENTRY_PIPED.load(Ordering::Relaxed),
                 entry_coalesced: super::ENTRY_COALESCED.load(Ordering::Relaxed),
                 refused: REFUSED.load(Ordering::Relaxed),
+                refused_split: std::array::from_fn(|i| {
+                    super::super::REFUSED_SPLIT[i].load(Ordering::Relaxed)
+                }),
                 violations: victory_vk::lockrank::violations(),
                 pool: victory_vk::mem::release::pool_stats(),
             }
@@ -2079,6 +2112,15 @@ mod coalesce {
                 entry_piped = n.entry_piped - n0.entry_piped,
                 entry_coalesced = n.entry_coalesced - n0.entry_coalesced,
                 try_push_refused = n.refused - n0.refused,
+                // H35a: of them, polls/breaker ticks that left the lists
+                // parked (no wait) and pushes that then waited for room.
+                try_push_split = format!(
+                    "skipped={} waited={}",
+                    n.refused_split[super::super::RS_SKIPPED]
+                        - n0.refused_split[super::super::RS_SKIPPED],
+                    n.refused_split[super::super::RS_WAITED]
+                        - n0.refused_split[super::super::RS_WAITED]
+                ),
                 lockrank = n.violations - n0.violations,
                 errors = s.errors - s0.errors,
                 inline = s.inline - s0.inline,
@@ -2120,7 +2162,7 @@ mod coalesce {
         // while holding `CO`: with the pipe full the work stays parked (the
         // next call, the age limit or the breaker takes it).
         if !pipe::room() {
-            pipe::refused();
+            pipe::refused(false);
             return;
         }
         let c = co(&mut g);
