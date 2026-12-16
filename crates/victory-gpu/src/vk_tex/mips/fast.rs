@@ -49,6 +49,24 @@ pub(super) fn on() -> bool {
     crate::toggled!("VICTORY_VK_MIPS_FAST_PROMOTE", on)
 }
 
+/// `VICTORY_VK_MIPS_EARLY_GATE` (on; `=0`: H35's late read). H36 (run
+/// 2420, 4K `city-drive`: `complete_to_shown` 41-58 ms mean, `coalesce_full`
+/// 1.0-1.5 s a 10 s): the finisher read a round's views' gate
+/// (`card.submitted()`, vk-w16b) when it came to the round, i.e. once the
+/// round before was shown, so every round waited a whole card drain
+/// (~19 ms at 95% busy: `worker_wait`) after the one before, never beside
+/// it: the finisher, not the card, set the pace (~1 round per drain:
+/// `rounds` 405-555 a 10 s), its channel stayed full, and the worker slept
+/// in `coalesce` for room. The gate only has to follow the views (every
+/// list submitted before they were made is done once it is reached), so it
+/// is read on the worker right after them: round N+1's drain runs while N
+/// waits. A later read only waits longer, so this one is as sound. The
+/// found images whose views a round made wait for the same gate on the
+/// finisher instead of blocking the worker (`gate_wait` there).
+pub(super) fn early_gate_on() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_EARLY_GATE", on)
+}
+
 /// Rounds that may wait for the finisher besides the one it works on.
 pub(super) const DEPTH: usize = 1;
 

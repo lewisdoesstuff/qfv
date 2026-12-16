@@ -2579,7 +2579,10 @@ const ROUND_CAP: usize = 128;
 /// the records' shared lock, the stamps after it (the policy's lock is
 /// never taken under the records').
 fn rank_queue() -> Option<(HashMap<u64, prio::Cand>, u32)> {
-    let snap: Vec<(u64, Option<TextureId>, Instant)> = with_mips_ref(|m| {
+    /// A queued handle: its texture (if made), and its [`prio::Cand`]
+    /// without the use stamp.
+    type Snap = (u64, Option<TextureId>, prio::Cand);
+    let snap: Vec<Snap> = with_mips_ref(|m| {
         if m.work.len() <= ROUND_CAP {
             return Vec::new();
         }
@@ -2591,7 +2594,18 @@ fn rank_queue() -> Option<(HashMap<u64, prio::Cand>, u32)> {
                     return None;
                 }
                 let d = r.ready.front()?;
-                Some((h, r.vk.as_ref().map(|v| v.texture_id()), d.completed))
+                let id = r.vk.as_ref().map(|v| v.texture_id());
+                Some((
+                    h,
+                    id,
+                    prio::Cand {
+                        unshown: id.is_none(),
+                        last_use: None,
+                        completed: d.completed,
+                        cur_first: r.shown.as_ref().map(|s| s.first),
+                        target_first: d.first,
+                    },
+                ))
             })
             .collect()
     });
@@ -2602,20 +2616,22 @@ fn rank_queue() -> Option<(HashMap<u64, prio::Cand>, u32)> {
     let ids: Vec<TextureId> = snap.iter().filter_map(|s| s.1).collect();
     let mut uses = card.policy().last_uses(&ids).into_iter();
     let now = card.frame();
+    let (mut hot, mut stale, mut none) = (0, 0, 0);
     let ranks = snap
         .into_iter()
-        .map(|(h, id, completed)| {
-            let last_use = id.and_then(|_| uses.next().flatten());
-            (
-                h,
-                prio::Cand {
-                    unshown: id.is_none(),
-                    last_use,
-                    completed,
-                },
-            )
+        .map(|(h, id, mut c)| {
+            c.last_use = id.and_then(|_| uses.next().flatten());
+            if id.is_some() {
+                match c.last_use {
+                    Some(f) if now.wrapping_sub(f) <= prio::HOT_FRAMES => hot += 1,
+                    Some(_) => stale += 1,
+                    None => none += 1,
+                }
+            }
+            (h, c)
         })
         .collect();
+    prio::note_uses(hot, stale, none);
     Some((ranks, now))
 }
 
@@ -2719,17 +2735,24 @@ fn take_round(
             let cands: Vec<prio::Cand> = queue
                 .iter()
                 .map(|h| {
-                    ranks.get(h).copied().unwrap_or(prio::Cand {
+                    ranks.get(h).copied().unwrap_or_else(|| {
                         // Queued since the ranks were read: as new.
-                        unshown: record_ref(m, *h).is_ok_and(|r| r.vk.is_none()),
-                        last_use: None,
-                        completed: at,
+                        let r = record_ref(m, *h).ok();
+                        prio::Cand {
+                            unshown: r.is_some_and(|r| r.vk.is_none()),
+                            last_use: None,
+                            completed: at,
+                            cur_first: r.and_then(|r| r.shown.as_ref().map(|s| s.first)),
+                            target_first: r
+                                .and_then(|r| r.ready.front().map(|d| d.first))
+                                .unwrap_or(u32::MAX),
+                        }
                     })
                 })
                 .collect();
-            let (take, jumped) = prio::order(&cands, ROUND_CAP, *now, at);
-            prio::note_reordered(jumped);
-            take
+            let o = prio::order(&cands, ROUND_CAP, *now, at);
+            prio::note_order(&o);
+            o.take
         }
         _ => (0..queue.len().min(ROUND_CAP)).collect(),
     };
@@ -2865,10 +2888,30 @@ fn round(jobs: Vec<Job>) {
             found_made += views_first(&*card, j.handle, i);
         }
     }
+    // H36 ([`fast::early_gate_on`]): the round's gate read here, right
+    // after its views were made (sound: every list submitted before them is
+    // before it), not when the finisher comes to the round; and the found
+    // images whose views were made wait for it on the finisher, not here.
+    let early = fast::early_gate_on() && fast::finisher().is_some();
+    let gate = (early && made + found_made > 0).then(|| card.submitted());
+    let mut gated: Vec<(Job, Arc<TexImage>)> = Vec::new();
     if found_made > 0 {
-        let wait_t = timed(Spot::worker_wait);
-        gate_wait(&*card, &direct_keys(&direct), found_made);
-        drop(wait_t);
+        if early {
+            MIPS_GATE_WAITS.fetch_add(1, Relaxed);
+            MIPS_LATE_VIEWS.fetch_add(found_made as u64, Relaxed);
+            let mut rest = Vec::with_capacity(direct.len());
+            for (j, image) in direct {
+                match image {
+                    Some(i) => gated.push((j, i)),
+                    None => rest.push((j, None)),
+                }
+            }
+            direct = rest;
+        } else {
+            let wait_t = timed(Spot::worker_wait);
+            gate_wait(&*card, &direct_keys(&direct), found_made);
+            drop(wait_t);
+        }
     }
     let finish_t = timed(Spot::worker_finish);
     for (j, image) in direct {
@@ -2876,7 +2919,7 @@ fn round(jobs: Vec<Job>) {
         finish(j.handle, image, j.done, None);
     }
     drop(finish_t);
-    if begun.is_empty() {
+    if begun.is_empty() && gated.is_empty() {
         return;
     }
     with_mips(|m| {
@@ -2886,7 +2929,10 @@ fn round(jobs: Vec<Job>) {
             }
         }
     });
-    let results = {
+    let results = if begun.is_empty() {
+        // Only found images to show once the gate is reached: no item.
+        Vec::new()
+    } else {
         let olds: Vec<Option<Arc<TexImage>>> = begun.iter().map(|j| j.old.clone()).collect();
         let items: Vec<(&tex::Texture, Prepared)> = olds
             .iter()
@@ -2912,6 +2958,8 @@ fn round(jobs: Vec<Job>) {
         begun,
         results,
         made,
+        gate,
+        gated,
     };
     match fast::finisher() {
         Some(pipe) => {
@@ -2929,6 +2977,12 @@ struct InFlight {
     begun: Vec<Job>,
     results: Vec<Result<Swap, String>>,
     made: usize,
+    /// H36 ([`fast::early_gate_on`]): the gate read on the worker right
+    /// after the round's views were made; `None`: read here (or no views).
+    gate: Option<GpuEpoch>,
+    /// H36: found images whose views the round made, shown once `gate` is
+    /// reached (before the item's epoch).
+    gated: Vec<(Job, Arc<TexImage>)>,
 }
 
 /// The round's second half: waits for the item's epoch (and the views' gate),
@@ -2939,23 +2993,51 @@ fn finish_round(flight: InFlight) {
         begun,
         results,
         made,
+        gate: early,
+        gated,
     } = flight;
     let Some(card) = super::global().card.get().cloned() else {
         // Not reachable (the first half ran with the card): shown as nothing.
-        for j in begun {
+        for j in begun.into_iter().chain(gated.into_iter().map(|g| g.0)) {
             finish(j.handle, None, j.done, None);
         }
         return;
     };
+    if !gated.is_empty() {
+        // H36: the found images first, at the gate read after their views.
+        let wait_t = timed(Spot::worker_wait);
+        if let Some(g) = early {
+            wait_gate(&*card, g, gated.len());
+        }
+        // A slot that named one of them meanwhile may want a view made now
+        // (as for the item's jobs below).
+        let late: usize = gated
+            .iter()
+            .map(|(j, i)| views_first(&*card, j.handle, i))
+            .sum();
+        if late > 0 {
+            let keys: Vec<u64> = gated.iter().map(|(j, _)| j.handle).collect();
+            gate_wait(&*card, &keys, late);
+        }
+        drop(wait_t);
+        let _finish_t = timed(Spot::worker_finish);
+        for (j, image) in gated {
+            finish(j.handle, Some((image, true)), j.done, None);
+        }
+    }
+    if begun.is_empty() {
+        return;
+    }
     let wait_t = timed(Spot::worker_wait);
     // The latest epoch of the round: every image of it is written once the
     // card has reached it. vk-w16b: and, when the round made views for its
     // re-points, every list submitted before they were made is done
-    // ([`views_first`]: read here, after them; no wait of its own).
+    // ([`views_first`]: read after them; no wait of its own). H36: read on
+    // the worker right after the views (`early`), else here.
     let gate = (made > 0).then(|| {
         MIPS_VIEWS_GATED.fetch_add(begun.len() as u64, Relaxed);
         MIPS_VIEWS_MADE.fetch_add(made as u64, Relaxed);
-        card.submitted()
+        early.unwrap_or_else(|| card.submitted())
     });
     let until: Option<GpuEpoch> = results
         .iter()
@@ -3115,11 +3197,16 @@ pub(super) fn gate_wait(card: &dyn super::TexCard, handles: &[u64], made: usize)
     MIPS_GATE_WAITS.fetch_add(1, Relaxed);
     MIPS_LATE_VIEWS.fetch_add(made as u64, Relaxed);
     let g = card.submitted();
+    wait_gate(card, g, handles.len());
+}
+
+/// Waits until the card has reached gate `g` (read after the views of `n`
+/// handles' re-points were made), bounded by [`GATE_WAIT_MAX`].
+fn wait_gate(card: &dyn super::TexCard, g: GpuEpoch, n: usize) {
     let start = Instant::now();
     while !card.wait_reached(g, 100_000_000) {
         if start.elapsed() > GATE_WAIT_MAX {
             MIPS_GATE_TIMEOUTS.fetch_add(1, Relaxed);
-            let n = handles.len();
             premise(Premise::Card, || {
                 format!(
                     "the card did not reach the views' gate of {n} handles in 10 s: re-pointed anyway"
@@ -5109,6 +5196,8 @@ mod tests {
                         unshown: false,
                         last_use: Some(if i < 2 { 1 } else { now }),
                         completed: at,
+                        cur_first: Some(3),
+                        target_first: 1,
                     },
                 )
             })
