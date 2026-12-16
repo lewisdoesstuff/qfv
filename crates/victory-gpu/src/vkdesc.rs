@@ -6089,6 +6089,45 @@ fn leave_image(b: &Backend, slot: u32, before: Option<NullKind>) {
     st(S_LV_CLEARED, t);
 }
 
+/// [`leave_image`] of `slots` (V3, true Architecture A's pre-pass: each
+/// held a plain image; in slot order): as one `leave_image` a slot, but each
+/// reverse-map shard's lock is taken once for its run of slots (a page is one
+/// shard: `REV_PAGE_SHIFT`), and the view index let go of under it in one
+/// hold of each index shard ([`victory_vk::desc::ViewCache::slots_cleared`]).
+fn leave_images(b: &Backend, slots: &[u32]) {
+    if !fixed(FIX_LEAVE) {
+        for &s in slots {
+            leave_image(b, s, Some(NullKind::SampledImage));
+        }
+        return;
+    }
+    let mut at = 0usize;
+    let mut run: Vec<u32> = Vec::new();
+    while at < slots.len() {
+        let shard = rev_shard_of(slots[at]);
+        let mut end = at + 1;
+        while end < slots.len() && rev_shard_of(slots[end]) == shard {
+            end += 1;
+        }
+        // `leave_image`'s lock-free filter, slot by slot.
+        run.clear();
+        run.extend(
+            slots[at..end]
+                .iter()
+                .copied()
+                .filter(|&s| rev_maybe_present(s) || b.views.maybe_noted(s)),
+        );
+        at = end;
+        let Some(&first) = run.first() else { continue };
+        let mut rev = rev_slot(first);
+        for &s in &run {
+            rev.remove(s);
+        }
+        b.views.slots_cleared(&run);
+        drop(rev);
+    }
+}
+
 // ---- texture views -------------------------------------------------------
 
 /// Placed R9G9B9E5 shader views resolved to the texture the title writes

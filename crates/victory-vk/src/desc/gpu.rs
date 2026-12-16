@@ -202,7 +202,7 @@ pub fn model_op(
 // ---- telemetry -----------------------------------------------------------
 
 /// Counters since the last [`take_counts`]: see [`COUNT_NAMES`].
-pub static COUNTS: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
+pub static COUNTS: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
 pub const C_TRANSLATE: usize = 0;
 pub const C_NULL: usize = 1;
 pub const C_LITERAL: usize = 2;
@@ -231,7 +231,12 @@ pub const C_X_NO_ROOM: usize = 22;
 /// in the open batch's run (`XCore::take_slot_lit`), not as ops.
 pub const C_X_LANE_B0: usize = 23;
 pub const C_X_LANE_ST: usize = 24;
-pub const COUNT_NAMES: [&str; 25] = [
+/// V3: CPU writes of binding 1 of a slot whose binding 1 the card may
+/// have written: TEXEL ops of the open batch, in place, without room.
+pub const C_X_TEXEL_OP: usize = 25;
+pub const C_X_TEXEL_FORCE: usize = 26;
+pub const C_X_TEXEL_OVERFLOW: usize = 27;
+pub const COUNT_NAMES: [&str; 28] = [
     "translate",
     "null",
     "literal",
@@ -257,6 +262,9 @@ pub const COUNT_NAMES: [&str; 25] = [
     "x_no_room",
     "x_lane_b0",
     "x_lane_st",
+    "x_texel_op",
+    "x_texel_force",
+    "x_texel_overflow",
 ];
 
 fn bump(i: usize, n: u64) {
@@ -264,7 +272,7 @@ fn bump(i: usize, n: u64) {
 }
 
 /// Takes the counters (zeroing them).
-pub fn take_counts() -> [u64; 25] {
+pub fn take_counts() -> [u64; 28] {
     std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed))
 }
 
@@ -656,6 +664,9 @@ struct Open {
     /// Strides ops that found no room: `(slot, stride, title address)`
     /// (`u32::MAX` slot: cancelled).
     st_overflow: Mutex<Vec<(u32, u32, u64)>>,
+    /// V3: TEXEL ops (binding 1) that found no room: `(slot, words)`
+    /// (`u32::MAX` slot: cancelled).
+    tx_overflow: Mutex<Vec<(u32, [u32; 4])>>,
 }
 
 struct BatchSlot {
@@ -681,6 +692,8 @@ pub struct Sealed {
     /// that found no room.
     pub runs: crate::desc::xlat::XSealed,
     pub st_overflow: Vec<(u32, u32, u64)>,
+    /// V3: its TEXEL ops that found no room (binding 1's words).
+    pub tx_overflow: Vec<(u32, [u32; 4])>,
 }
 
 /// Check samples: (op, slot, expected bytes).
@@ -766,6 +779,7 @@ impl Core {
                 overflow: Mutex::new(Vec::new()),
                 x: Default::default(),
                 st_overflow: Mutex::new(Vec::new()),
+                tx_overflow: Mutex::new(Vec::new()),
             }),
             open_serial: AtomicU64::new(1),
             ring: Mutex::new(Ring {
@@ -1084,6 +1098,89 @@ impl Core {
         }
     }
 
+    /// V3 (true Architecture A): a CPU write of `slot`'s binding 1 (the
+    /// texel array; `lo`, `hi` its 16 bytes), as [`Core::cpu_write_stride`]
+    /// for the strides entry: `Plain` (the card never wrote it: the texel
+    /// shadow holds), `Force` (the card's writes passed: in place, whatever
+    /// the shadow says) or `Routed` (a TEXEL op of the open batch, behind the
+    /// card's pending write; the slot is masked in its group's open run, so
+    /// that run's translate leaves binding 1 alone). Always `Plain` without
+    /// true Architecture A.
+    pub fn cpu_write_texel(&self, slot: u32, lo: u64, hi: u64) -> CpuWrite {
+        let Some(x) = &self.x else {
+            return CpuWrite::Plain;
+        };
+        let Some(cell) = x.tx_at.get(slot as usize) else {
+            return CpuWrite::Plain;
+        };
+        let stale = x.tx.get(slot) || x.gpu.get(slot);
+        if !stale && cell.load(Ordering::Acquire) == 0 {
+            return CpuWrite::Plain;
+        }
+        let w = self.writer();
+        let mut pending = false;
+        if stale {
+            if x.gpu.clear(slot) {
+                x.stale_b0.set(slot);
+                x.stale_st.set(slot);
+            }
+            x.tx.clear(slot);
+            bump(C_X_TAKEN, 1);
+            pending = x.take_slot(slot, w.open.serial, |s| self.done(s));
+        }
+        loop {
+            let prev = cell.load(Ordering::Acquire);
+            let ser = ref_serial(prev);
+            if !pending && (prev == 0 || (ser != w.open.serial && self.done(ser))) {
+                if prev != 0
+                    && cell
+                        .compare_exchange(prev, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                {
+                    continue;
+                }
+                if !stale && prev == 0 {
+                    return CpuWrite::Plain;
+                }
+                bump(C_X_TEXEL_FORCE, 1);
+                return CpuWrite::Force;
+            }
+            let words = [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32];
+            let new = match w.reserve(2) {
+                Some(idx) => {
+                    self.put(
+                        idx,
+                        [
+                            (slot & SLOT_MASK) | crate::desc::xlat::OP_TEXEL << TYPE_SHIFT,
+                            words[0],
+                            words[1],
+                            words[2],
+                        ],
+                    );
+                    self.put(idx + 1, [OP_PAYLOAD << TYPE_SHIFT, words[3], 0, 0]);
+                    opref(w.open.serial, REF_LITERAL, idx)
+                }
+                None => {
+                    let mut ov = w.open.tx_overflow.lock().unwrap_or_else(|e| e.into_inner());
+                    ov.push((slot, words));
+                    bump(C_X_TEXEL_OVERFLOW, 1);
+                    opref(w.open.serial, REF_OVERFLOW, ov.len() - 1)
+                }
+            };
+            if cell
+                .compare_exchange(prev, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if ser == w.open.serial {
+                    w.cancel_texel(prev);
+                }
+                bump(C_X_TEXEL_OP, 1);
+                return CpuWrite::Routed;
+            }
+            w.cancel_texel(new);
+        }
+    }
+
     /// Seals the open batch for a release on queue `qi` whose first item
     /// signals `value`; `None` when it holds nothing. The next batch opens.
     pub fn seal(&self, qi: u32, value: u64) -> Option<Sealed> {
@@ -1095,12 +1192,24 @@ impl Core {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len();
+        let tx_overflow_n = o
+            .tx_overflow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
         let overflow = std::mem::take(&mut *o.overflow.lock().unwrap_or_else(|e| e.into_inner()));
-        if reserved == 0 && overflow.is_empty() && x_reserved == 0 && st_overflow_n == 0 {
+        if reserved == 0
+            && overflow.is_empty()
+            && x_reserved == 0
+            && st_overflow_n == 0
+            && tx_overflow_n == 0
+        {
             return None;
         }
         let st_overflow =
             std::mem::take(&mut *o.st_overflow.lock().unwrap_or_else(|e| e.into_inner()));
+        let tx_overflow =
+            std::mem::take(&mut *o.tx_overflow.lock().unwrap_or_else(|e| e.into_inner()));
         let serial = o.serial;
         let count = reserved.min(o.limit - o.start);
         let slot = &self.batches[serial as usize % BATCH_SLOTS];
@@ -1141,6 +1250,10 @@ impl Core {
             overflow: overflow.into_iter().filter(|e| e.0 != u32::MAX).collect(),
             runs,
             st_overflow: st_overflow
+                .into_iter()
+                .filter(|e| e.0 != u32::MAX)
+                .collect(),
+            tx_overflow: tx_overflow
                 .into_iter()
                 .filter(|e| e.0 != u32::MAX)
                 .collect(),
@@ -1283,6 +1396,30 @@ impl Writer<'_> {
         }
     }
 
+    /// V3: cancels TEXEL op `r` if it is one of the open batch.
+    fn cancel_texel(&self, r: OpRef) {
+        if r == 0 || ref_serial(r) != self.open.serial {
+            return;
+        }
+        let idx = ref_idx(r);
+        match ref_kind(r) {
+            REF_LITERAL => {
+                self.core.put(idx, [0; 4]);
+                self.core.put(idx + 1, [0; 4]);
+            }
+            _ => {
+                let mut ov = self
+                    .open
+                    .tx_overflow
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = ov.get_mut(idx) {
+                    e.0 = u32::MAX;
+                }
+            }
+        }
+    }
+
     /// The open batch's serial.
     pub fn serial(&self) -> u64 {
         self.open.serial
@@ -1306,9 +1443,11 @@ impl Writer<'_> {
     /// True Architecture A: `slot` (the CPU's, its CPU state plain) becomes
     /// the card's: its shadows go stale, and a CPU write of it made in this
     /// batch is cancelled (the run that takes it is newer). The caller seeds
-    /// the slot in its run.
-    pub fn claim(&self, slot: u32) {
-        let Some(x) = &self.core.x else { return };
+    /// the slot in its run. True when a CPU write of binding 1 was cancelled
+    /// (V3: the caller seeds the slot as maybe holding a texel descriptor, so
+    /// the card writes binding 1 whatever the record).
+    pub fn claim(&self, slot: u32) -> bool {
+        let Some(x) = &self.core.x else { return false };
         x.gpu.set(slot);
         x.stale_b0.clear(slot);
         x.stale_st.clear(slot);
@@ -1321,7 +1460,14 @@ impl Writer<'_> {
             let prev = cell.swap(0, Ordering::AcqRel);
             self.cancel_stride(prev);
         }
+        let mut texel = false;
+        if let Some(cell) = x.tx_at.get(slot as usize) {
+            let prev = cell.swap(0, Ordering::AcqRel);
+            texel = prev != 0 && ref_serial(prev) == self.open.serial;
+            self.cancel_texel(prev);
+        }
         bump(C_X_CLAIMS, 1);
+        texel
     }
 
     /// True Architecture A: card slot `slot` goes back to the CPU (its record
@@ -1663,6 +1809,7 @@ impl GpuDesc {
                 self.ring.address + (s.start as u64) * 16,
                 s.count,
                 &s.st_overflow,
+                &s.tx_overflow,
             );
         } else if s.count > 0 {
             let p = Push {
@@ -1986,6 +2133,85 @@ mod tests {
         c.set_done([10, 0, 0]);
         c.retry_region();
         assert!(c.writer().translate(3, 0x1_0000, 0x40).is_some());
+    }
+
+    #[test]
+    fn vk_cpu_xlat_binding_1_writes_go_behind_the_cards_and_a_claim_cancels_them() {
+        use crate::desc::xlat::{self as xl, GROUP_SLOTS, OP_TEXEL};
+        // V3: the CPU's write of binding 1 of a slot whose binding 1 the
+        // card may have written (`tx`) is a TEXEL op while a run of its group
+        // may still write it, the slot masked in the open batch's run; a
+        // claim of the slot in the same batch cancels the op (and says so,
+        // for the seed); once the card's writes passed: in place.
+        let mut ring = Mem::new(MIN_REGION * 4);
+        let n = ring.mem.len() / 4;
+        let mut stage = vec![0u128; xl::STAGE_RUNS * xl::RUN_BYTES / 16];
+        // SAFETY: both outlive the core (declared first).
+        let c = unsafe {
+            Core::with_xlat(
+                ring.mem.as_mut_ptr(),
+                n,
+                1024,
+                Some(stage.as_mut_ptr().cast::<u8>()),
+            )
+        };
+        let x = c.x.as_ref().unwrap();
+        let slot = 2 * GROUP_SLOTS + 3;
+        // Never the card's: the usual write.
+        assert_eq!(c.cpu_write_texel(7, 1, 2), CpuWrite::Plain);
+        // The card's (staged in the open batch, binding 1 maybe written).
+        {
+            let w = c.writer();
+            let run = w.stage(2, 0, 8).unwrap();
+            assert!(!w.claim(slot));
+            run.seed(3, true, false);
+        }
+        x.tx.set(slot);
+        assert_eq!(c.cpu_write_texel(slot, 0x11, 0x22), CpuWrite::Routed);
+        assert!(!x.tx.get(slot) && !x.gpu.get(slot), "the CPU's now");
+        assert!(x.stale_b0.get(slot) && x.stale_st.get(slot));
+        let op_ref = x.tx_at[slot as usize].load(Ordering::Acquire);
+        assert_ne!(op_ref, 0);
+        let idx = ref_idx(op_ref);
+        assert_eq!(
+            c.entry(idx),
+            [slot | OP_TEXEL << TYPE_SHIFT, 0x11, 0, 0x22],
+            "the op: binding 1's first three words"
+        );
+        assert_eq!(c.entry(idx + 1), [OP_PAYLOAD << TYPE_SHIFT, 0, 0, 0]);
+        // A second write in the batch replaces the first.
+        assert_eq!(
+            c.cpu_write_texel(slot, 0x33, 0x4400_0000_0000_0055),
+            CpuWrite::Routed
+        );
+        assert_eq!(c.entry(idx), [0; 4], "the first op cancelled");
+        let idx2 = ref_idx(x.tx_at[slot as usize].load(Ordering::Acquire));
+        assert_eq!(c.entry(idx2 + 1)[1], 0x4400_0000);
+        // Handed to the card again in the batch: the op goes, the claim says.
+        {
+            let w = c.writer();
+            let _run = w.stage(2, 0, 8).unwrap();
+            assert!(w.claim(slot), "a binding 1 write of this batch cancelled");
+        }
+        assert_eq!(c.entry(idx2), [0; 4]);
+        assert_eq!(c.entry(idx2 + 1), [0; 4]);
+        assert_eq!(x.tx_at[slot as usize].load(Ordering::Acquire), 0);
+        // Sealed, not passed: a write goes behind it as an op of the next.
+        x.tx.set(slot);
+        let s1 = c.seal(0, 10).unwrap();
+        assert!(s1.tx_overflow.is_empty());
+        assert_eq!(c.cpu_write_texel(slot, 5, 6), CpuWrite::Routed);
+        let s2 = c.seal(0, 11).unwrap();
+        assert!((s2.start..s2.start + s2.count).any(|i| c.entry(i)[0] >> TYPE_SHIFT == OP_TEXEL));
+        // Passed: in place.
+        c.set_done([11, 0, 0]);
+        x.tx.set(slot);
+        assert_eq!(c.cpu_write_texel(slot, 7, 8), CpuWrite::Force);
+        assert_eq!(
+            c.cpu_write_texel(slot, 9, 9),
+            CpuWrite::Plain,
+            "the shadow holds"
+        );
     }
 
     #[test]

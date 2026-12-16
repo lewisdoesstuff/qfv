@@ -15,23 +15,29 @@
 //! - **The card's** (nothing else on the CPU): a record that is not ours
 //!   (zeros, garbage), a constant buffer view, a placed raw or structured
 //!   buffer view whose shape is on the card, a table entry whose plan is a
-//!   plain buffer view (the view dictionary). Class B sections too: the
-//!   sparse pool maps them linearly, and their pages are pinned at the view's
-//!   creation (`VICTORY_VK_CREATE_TIME_PIN`, required). Over a slot the card
-//!   owns: nothing at all. Over a CPU slot whose state is plain (no image,
-//!   texel, BDA record, structure, texture id): the slot is handed over
+//!   plain buffer view (the view dictionary), V3: a table entry whose plan is
+//!   a typed buffer view (its texel descriptor packed here for the card
+//!   address it resolves to, checked again at each new address table; the
+//!   card writes binding 1 too), a null plan or a zero-length view. Class B
+//!   sections too: the sparse pool maps them linearly, and their pages are
+//!   pinned at the view's creation (`VICTORY_VK_CREATE_TIME_PIN`, required).
+//!   Over a slot the card owns: nothing at all. Over a CPU slot whose state is
+//!   plain (no image, BDA record, structure, texture id; V3: a texel
+//!   descriptor in binding 1 is fine, seeded so) the slot is handed over
 //!   (seeded with whether it holds a buffer descriptor). A buffer view over a
 //!   CPU slot holding a plain image (no texel, BDA record or structure) is
 //!   handed over too, its image let go of here first (the reverse map and the
-//!   view index, binding 2's null, its title range), as the CPU path does
-//!   before it writes a buffer over an image.
-//! - **The CPU's** (masked in the run): textures, typed buffers, TLAS, an
-//!   unknown shape or a dead table entry, and any record over a CPU slot that
-//!   holds state the CPU must undo. A card slot taken back gets the CPU's
-//!   conservative state (no fingerprint, a storage buffer with a strides
-//!   entry), so the CPU path rewrites all of binding 0 and the strides entry,
-//!   in the group's open run's lane (`XCore::take_slot_lit`: the card makes
-//!   them, in single-writer order behind its earlier writes).
+//!   view index, binding 2's null, its title range; V3: one reverse-map hold
+//!   a page), as the CPU path does before it writes a buffer over an image.
+//! - **The CPU's** (masked in the run): textures, TLAS, samplers, image
+//!   nulls, an unknown shape or a dead table entry, and any record over a CPU
+//!   slot that holds state the CPU must undo. A card slot taken back gets the
+//!   CPU's conservative state (no fingerprint, a storage buffer with a strides
+//!   entry, V3: a texel descriptor when the card may have written binding 1),
+//!   so the CPU path rewrites all of binding 0 and the strides entry, in the
+//!   group's open run's lane (`XCore::take_slot_lit`: the card makes them, in
+//!   single-writer order behind its earlier writes), and binding 1 behind the
+//!   card's writes (`Core::cpu_write_texel`).
 //!
 //! The CPU slots of a page then run the CPU path once ([`sync_page_body`],
 //! inner) over the pre-filter's list, their words and fingerprints decoded.
@@ -164,7 +170,25 @@ const C_CPU_CALLS: usize = 29;
 /// VERIFY: skipped as staged again by a later batch, or deferred.
 const C_VERIFY_LATER: usize = 30;
 const C_VERIFY_DEFER: usize = 31;
-const N: usize = 32;
+/// V3: records the card takes as typed buffer views (binding 1 too); CPU
+/// slots handed over holding a texel descriptor (binding 1 the card's).
+const C_GPU_TEXEL: usize = 32;
+const C_TX_SEEDS: usize = 33;
+/// V3: what `exc_dict_texel` still holds, by the plan: a sampler, an
+/// acceleration structure, an image null, a typed view the card cannot make
+/// (no texel array, an unbound or homeless range now), anything else, a typed
+/// view whose card address moved since its entry was packed.
+const C_DX_SAMPLER: usize = 34;
+const C_DX_ACCEL: usize = 35;
+const C_DX_NULL_IMG: usize = 36;
+const C_DX_TEXEL_CPU: usize = 37;
+const C_DX_OTHER: usize = 38;
+const C_DX_MOVED: usize = 39;
+/// V3: images let go of in batches (one reverse-map hold per page).
+const C_LEAVE_BATCHES: usize = 40;
+/// VERIFY: binding 1 checked (typed views and texel nulls).
+const C_VERIFY_B1: usize = 41;
+const N: usize = 42;
 static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 #[inline]
@@ -191,48 +215,229 @@ pub(crate) fn count_repoints(slots: u64) {
 enum DictWhy {
     /// A texture view (an image descriptor).
     Img,
-    /// A typed buffer, a structure or any other view that is not a plain
-    /// buffer.
-    Texel,
+    /// Any other view the card does not make (V3: the `W_*` reason; was
+    /// mostly typed buffers before V3).
+    Texel(u8),
     /// Its generation's way is still read by a batch in flight.
     Busy,
     /// Past the card's dictionary, or the record names no live entry.
     Cap,
 }
 
+impl DictWhy {
+    /// Its tally index (`Tally::dict`).
+    fn idx(self) -> usize {
+        match self {
+            DictWhy::Img => 0,
+            DictWhy::Texel(_) => 1,
+            DictWhy::Busy => 2,
+            DictWhy::Cap => 3,
+        }
+    }
+}
+
 /// What a record over a slot needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
-    Card,
+    /// The card's; `texel`: a typed buffer view (the card writes binding 1).
+    Card {
+        texel: bool,
+    },
     Tex,
     Dict(DictWhy),
     Other,
 }
 
-/// `dict_state`'s states (`generation << 2 | state`): on the card in way
-/// `generation & 1`; the CPU's, a texture view; the CPU's, anything else.
+impl Class {
+    const PLAIN: Class = Class::Card { texel: false };
+
+    #[inline]
+    fn card(self) -> bool {
+        matches!(self, Class::Card { .. })
+    }
+}
+
+/// `dict_state`'s states (`generation << 8 | why << 2 | state`): on the
+/// card in way `generation & 1`; the CPU's, a texture view; the CPU's,
+/// anything else (`why` a `W_*` reason, or for the card's a `WC_*` kind).
 const D_CARD: u64 = 1;
 const D_IMG: u64 = 2;
 const D_OTHER: u64 = 3;
+/// The card's entries: a plain buffer view, a typed one (binding 1 too:
+/// its card address checked against the address table's sequence), a null.
+const WC_PLAIN: u8 = 0;
+const WC_TEXEL: u8 = 1;
+const WC_NULL: u8 = 2;
+/// The CPU's (counted apart in `exc_dict_texel`).
+const W_SAMPLER: u8 = 1;
+const W_ACCEL: u8 = 2;
+const W_NULL_IMG: u8 = 3;
+const W_TEXEL_CPU: u8 = 4;
+const W_OTHER: u8 = 5;
+const W_MOVED: u8 = 6;
 
-/// Whether dictionary record `words` (no plain buffer plan) names a texture
-/// view (once per entry and generation: kept in `dict_state`).
-fn dict_is_image(words: [u32; 3]) -> bool {
+#[inline]
+fn dict_word(generation: u32, why: u8, state: u64) -> u64 {
+    u64::from(generation) << 8 | u64::from(why) << 2 | state
+}
+
+/// What the pre-filter's classify reads besides the record: the backend
+/// (the heap's nulls and texel descriptors) and the sync's address table
+/// (a typed view's card address).
+#[derive(Clone, Copy)]
+struct Cx<'a> {
+    b: &'a Backend,
+    snap: &'a victory_vk::addr::AddrTable,
+}
+
+/// A dictionary record's plan as the card makes it ([`dict_plan`]).
+enum DictPlan {
+    /// The way's entry and its `WC_*` kind.
+    Entry(xl::DictEntry, u8),
+    /// The CPU's: a texture view.
+    Img,
+    /// The CPU's for this generation (`W_*`).
+    Cpu(u8),
+    /// The CPU's now, not kept (a typed view whose range does not resolve
+    /// yet: an arena the CPU path binds lazily).
+    CpuNow(u8),
+}
+
+/// The null entry of a plan of `kind` (binding 0 gets the heap's null of
+/// it; `strides`: a zero-length buffer view's `(stride, va)`).
+fn null_entry(b: &Backend, kind: NullKind, strides: Option<(u32, u64)>) -> xl::DictEntry {
+    let (stride, va) = strides.unwrap_or((0, 0));
+    xl::DictEntry {
+        va,
+        len: 0,
+        stride,
+        flags: xl::DF_NULL | if strides.is_some() { xl::DF_STRIDES } else { 0 },
+        card: 0,
+        bytes: b.heap.null_slot_bytes(kind),
+    }
+}
+
+/// The card's entry of a dictionary record whose view is not a plain
+/// buffer view with a length (`gx_of` is `None`), as the CPU path
+/// (`write_view`) writes it: a typed buffer view (texel array on) is a
+/// storage descriptor in binding 0, its texel descriptor (packed here for
+/// the card address the view resolves to under `snap`) in binding 1; a null
+/// plan, a zero-length buffer or constant buffer view is binding 0's null of
+/// its kind. Everything else stays the CPU's.
+fn dict_plan(cx: Cx<'_>, xg: &XlatGpu, words: [u32; 3]) -> DictPlan {
+    let b = cx.b;
+    let Some(view) = crate::descriptor::view_of_words(words) else {
+        return DictPlan::Cpu(W_OTHER);
+    };
     let buffer_base =
         |r: usize| crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64);
-    crate::descriptor::view_of_words(words)
-        .is_some_and(|v| matches!(plan(&v, buffer_base), Plan::Texture { .. }))
+    match plan(&view, buffer_base) {
+        Plan::Texture { .. } => DictPlan::Img,
+        Plan::Sampler => DictPlan::Cpu(W_SAMPLER),
+        Plan::Accel(_) => DictPlan::Cpu(W_ACCEL),
+        Plan::Null(kind) => match kind {
+            NullKind::Storage | NullKind::UniformTexel | NullKind::StorageTexel => {
+                DictPlan::Entry(null_entry(b, kind, None), WC_NULL)
+            }
+            _ => DictPlan::Cpu(W_NULL_IMG),
+        },
+        Plan::Cbv { address, size } => {
+            if size == 0 {
+                DictPlan::Entry(null_entry(b, NullKind::Uniform, None), WC_NULL)
+            } else {
+                DictPlan::Entry(xl::DictEntry::plain(address, size, 0, true), WC_PLAIN)
+            }
+        }
+        Plan::Buffer {
+            address,
+            len,
+            shape,
+            writable,
+            stride,
+        } => {
+            let both = b.heap.has_texel_array() && matches!(shape, Shape::Texel(_));
+            let kind = if both {
+                NullKind::Storage
+            } else {
+                buffer_kind(shape, writable)
+            };
+            if len == 0 {
+                // `write_view`: nothing resolved, the null of the kind, the
+                // strides entry as planned.
+                return DictPlan::Entry(null_entry(b, kind, Some((stride, address))), WC_NULL);
+            }
+            let Ok(len32) = u32::try_from(len) else {
+                return DictPlan::Cpu(W_OTHER);
+            };
+            match shape {
+                Shape::Storage => DictPlan::Entry(
+                    xl::DictEntry::plain(address, len32, stride, false),
+                    WC_PLAIN,
+                ),
+                Shape::Texel(format) if both && xg.has_texel() => {
+                    let Ok(r) = cx.snap.resolve(address, len) else {
+                        return DictPlan::CpuNow(W_TEXEL_CPU);
+                    };
+                    match b
+                        .heap
+                        .texel_desc_bytes(&b.dev, r.address, len, format, writable)
+                    {
+                        Some(bytes) => DictPlan::Entry(
+                            xl::DictEntry {
+                                va: address,
+                                len: len32,
+                                stride,
+                                flags: xl::DF_TEXEL,
+                                card: r.address,
+                                bytes,
+                            },
+                            WC_TEXEL,
+                        ),
+                        None => DictPlan::Cpu(W_TEXEL_CPU),
+                    }
+                }
+                Shape::Texel(_) => DictPlan::Cpu(W_TEXEL_CPU),
+            }
+        }
+    }
+}
+
+/// Per dictionary entry: the address table sequence its typed view's texel
+/// descriptor was last checked under (0: none).
+fn dict_seq() -> &'static [AtomicU64] {
+    static S: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+    S.get_or_init(|| (0..xl::DICT_CAP).map(|_| AtomicU64::new(0)).collect())
+}
+
+/// A typed view's entry `i` on the card: still packed for the card address
+/// it resolves to under `snap` (checked once per address table)? `false`:
+/// it moved (or no longer resolves): the CPU's from now on.
+fn texel_entry_holds(cx: Cx<'_>, xg: &XlatGpu, i: u32, generation: u32) -> bool {
+    let seq = cx.snap.seq();
+    let cell = &dict_seq()[i as usize];
+    if cell.load(Relaxed) == seq {
+        return true;
+    }
+    let ok = xg.dict_entry(i, generation).is_some_and(|e| {
+        cx.snap
+            .resolve(e.va, u64::from(e.len))
+            .is_ok_and(|r| r.address == e.card)
+    });
+    if ok {
+        cell.store(seq, Relaxed);
+    }
+    ok
 }
 
 /// The record's class (one or two loads; shapes and dictionary entries are
 /// put on the card the first time a record names them).
 #[inline]
-fn classify(w: &Writer<'_>, xg: &XlatGpu, x: &XCore, words: [u32; 3]) -> Class {
+fn classify(cx: Cx<'_>, w: &Writer<'_>, xg: &XlatGpu, x: &XCore, words: [u32; 3]) -> Class {
     if words[0] != crate::descriptor::VIEW_TAG {
-        return Class::Card;
+        return Class::PLAIN;
     }
     match words[2] >> 30 {
-        1 => Class::Card,
+        1 => Class::PLAIN,
         2 => {
             let (base, n) = crate::descriptor::placed_parts(words);
             if base == 0 || n as usize >= xl::SHAPE_CAP {
@@ -240,7 +445,7 @@ fn classify(w: &Writer<'_>, xg: &XlatGpu, x: &XCore, words: [u32; 3]) -> Class {
             }
             let cell = &x.shape_state[n as usize];
             match cell.load(std::sync::atomic::Ordering::Acquire) {
-                1 => Class::Card,
+                1 => Class::PLAIN,
                 2 => Class::Other,
                 _ => match crate::descriptor::placed_shape_fast(n as usize) {
                     Some(Some((offset, len, stride)))
@@ -250,7 +455,7 @@ fn classify(w: &Writer<'_>, xg: &XlatGpu, x: &XCore, words: [u32; 3]) -> Class {
                             && xg.put_shape(n as usize, offset, len as u32, stride) =>
                     {
                         cell.store(1, std::sync::atomic::Ordering::Release);
-                        Class::Card
+                        Class::PLAIN
                     }
                     Some(_) => {
                         cell.store(2, std::sync::atomic::Ordering::Release);
@@ -269,26 +474,57 @@ fn classify(w: &Writer<'_>, xg: &XlatGpu, x: &XCore, words: [u32; 3]) -> Class {
             let way = i as usize * 2 + (generation & 1) as usize;
             let cell = &x.dict_state[i as usize];
             let st = cell.load(std::sync::atomic::Ordering::Acquire);
-            if st >> 2 == u64::from(generation) && st & 3 != 0 {
+            if st >> 8 == u64::from(generation) && st & 3 != 0 {
+                let why = (st >> 2 & 0x3f) as u8;
                 match st & 3 {
                     D_CARD => {}
                     D_IMG => return Class::Dict(DictWhy::Img),
-                    _ => return Class::Dict(DictWhy::Texel),
+                    _ => return Class::Dict(DictWhy::Texel(why)),
+                }
+                if why == WC_TEXEL && !texel_entry_holds(cx, xg, i, generation) {
+                    // Its card address moved: the CPU's for this generation
+                    // (the card defers a slot it meets in a batch already).
+                    cell.store(
+                        dict_word(generation, W_MOVED, D_OTHER),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                    return Class::Dict(DictWhy::Texel(W_MOVED));
                 }
                 let use_ = &x.dict_use[way];
                 let ser = w.serial();
                 if use_.load(Relaxed) != ser {
                     use_.store(ser, Relaxed);
                 }
-                return Class::Card;
+                return Class::Card {
+                    texel: why == WC_TEXEL,
+                };
             }
-            let Some(gx) = gpu::gx_of(words) else {
-                let img = dict_is_image(words);
-                cell.store(
-                    u64::from(generation) << 2 | if img { D_IMG } else { D_OTHER },
-                    std::sync::atomic::Ordering::Release,
-                );
-                return Class::Dict(if img { DictWhy::Img } else { DictWhy::Texel });
+            let (entry, wc) = match gpu::gx_of(words) {
+                Some(gx) => {
+                    let cbv = gx.raw & 0x07 == code(NullKind::Uniform);
+                    (
+                        xl::DictEntry::plain(gx.address, gx.len, gx.stride, cbv),
+                        WC_PLAIN,
+                    )
+                }
+                None => match dict_plan(cx, xg, words) {
+                    DictPlan::Entry(e, wc) => (e, wc),
+                    DictPlan::Img => {
+                        cell.store(
+                            dict_word(generation, 0, D_IMG),
+                            std::sync::atomic::Ordering::Release,
+                        );
+                        return Class::Dict(DictWhy::Img);
+                    }
+                    DictPlan::Cpu(why) => {
+                        cell.store(
+                            dict_word(generation, why, D_OTHER),
+                            std::sync::atomic::Ordering::Release,
+                        );
+                        return Class::Dict(DictWhy::Texel(why));
+                    }
+                    DictPlan::CpuNow(why) => return Class::Dict(DictWhy::Texel(why)),
+                },
             };
             // The way the generation takes is rewritten only once the last
             // batch that named it is done.
@@ -297,24 +533,35 @@ fn classify(w: &Writer<'_>, xg: &XlatGpu, x: &XCore, words: [u32; 3]) -> Class {
             if last != 0 && !w.done(last) {
                 return Class::Dict(DictWhy::Busy);
             }
-            let cbv = gx.raw & 0x07 == code(NullKind::Uniform);
-            xg.put_dict(i, generation, gx.address, gx.len, gx.stride, cbv);
+            xg.put_dict(i, generation, &entry);
+            if wc == WC_TEXEL {
+                dict_seq()[i as usize].store(cx.snap.seq(), Relaxed);
+            }
             cell.store(
-                u64::from(generation) << 2 | D_CARD,
+                dict_word(generation, wc, D_CARD),
                 std::sync::atomic::Ordering::Release,
             );
             use_.store(w.serial(), Relaxed);
-            Class::Card
+            Class::Card {
+                texel: wc == WC_TEXEL,
+            }
         }
     }
 }
 
 /// Whether a CPU slot of kind byte `k` (and texture id `tex`) holds nothing
-/// the CPU must undo before the card writes it.
+/// the CPU must undo before the card writes it. `texel`: the card writes
+/// binding 1 (V3: a slot holding a texel descriptor is handed over too,
+/// seeded so, and the card nulls binding 1 under any other record).
 #[inline]
-fn handable(k: u8, tex: u32) -> bool {
+fn handable(k: u8, tex: u32, texel: bool) -> bool {
+    let undo = if texel {
+        HAS_REC | HAS_ACCEL
+    } else {
+        HAS_TEXEL | HAS_REC | HAS_ACCEL
+    };
     tex == 0
-        && k & (HAS_TEXEL | HAS_REC | HAS_ACCEL) == 0
+        && k & undo == 0
         && matches!(
             k & !(HAS_TITLE | HAS_STRIDE | HAS_TEXEL | HAS_REC | HAS_ACCEL),
             0 | 5 | 6
@@ -329,27 +576,20 @@ fn image_plain(k: u8) -> bool {
     k & (HAS_TEXEL | HAS_REC | HAS_ACCEL) == 0 && matches!(k & 0x07, 1 | 2)
 }
 
-/// What the CPU path does to a slot that held a plain image (kind byte `k`)
-/// before it writes a buffer over it, but the write: the reverse map and the
-/// view index let go of the slot (its texture id with them), binding 2 gets
-/// the image null, a pinned title range is forgotten (create-time pins: the
-/// view's, not the slot's).
-fn let_image_go(b: &Backend, slot: u32, k: u8) {
-    leave_image(b, slot, kind_from(k));
-    b.heap.clear_image_slot(slot);
-    if k & HAS_TITLE != 0 {
-        b.heap.clear_title(slot);
-    }
-}
-
 /// [`stage`]'s pre-pass (`hand`): of slots `first..first + n` (`rec(k)`:
 /// slot `first + k`'s record), the CPU slots holding a plain image whose
 /// record is a buffer view the card takes (changed, with `top`) are let go
-/// of ([`let_image_go`]), outside the batch's and the groups' locks; listed
-/// in slot order with the words they had, for `stage` to hand to the card.
+/// of as the CPU path does before it writes a buffer over an image, but the
+/// write: the reverse map and the view index let go of the slot (its texture
+/// id with them), binding 2 gets the image null, a pinned title range is
+/// forgotten (create-time pins: the view's, not the slot's). Outside the
+/// batch's and the groups' locks; V3: the reverse map's shard lock (and the
+/// view index's) taken once for the page's slots ([`leave_images`]), not once
+/// a slot. Listed in slot order with the words they had, for `stage` to hand
+/// to the card.
 #[allow(clippy::too_many_arguments)]
 fn let_images_go(
-    b: &Backend,
+    cx: Cx<'_>,
     g: &GpuDesc,
     xg: &XlatGpu,
     x: &XCore,
@@ -358,22 +598,22 @@ fn let_images_go(
     rec: &dyn Fn(u32) -> Option<[u8; 32]>,
     top: Option<Top>,
 ) -> Vec<(u32, [u32; 3])> {
+    let b = cx.b;
     let t = table(false);
     let mut cand: Vec<(u32, [u32; 3])> = Vec::new();
-    for k in 0..n {
-        let s = first + k;
-        let Some(meta) = t.slots.get(s as usize) else {
-            break;
-        };
+    let end = (n as usize).min(t.slots.len().saturating_sub(first as usize));
+    // One pass over the kind bytes (consecutive), the records read only for
+    // the rare plain image slots.
+    for (k, meta) in t.slots[first as usize..first as usize + end]
+        .iter()
+        .enumerate()
+    {
         if !image_plain(meta.kind.load(Relaxed)) {
             continue;
         }
+        let (k, s) = (k as u32, first + k as u32);
         let Some(r) = rec(k) else { continue };
-        let wd = [
-            u32::from_le_bytes(r[0..4].try_into().unwrap()),
-            u32::from_le_bytes(r[4..8].try_into().unwrap()),
-            u32::from_le_bytes(r[8..12].try_into().unwrap()),
-        ];
+        let wd = words32(&r);
         if wd[0] != crate::descriptor::VIEW_TAG
             || x.gpu.get(s)
             || (top.is_some() && meta.seen.load(Relaxed) == fingerprint(wd))
@@ -389,31 +629,47 @@ fn let_images_go(
         // Classified under the batch's read lock (dictionary ways are
         // stamped again by `stage` for the batch its runs go into).
         let w = g.core.writer();
-        cand.retain(|&(_, wd)| classify(&w, xg, x, wd) == Class::Card);
+        cand.retain(|&(_, wd)| classify(cx, &w, xg, x, wd).card());
     }
+    // Read again: another writer of the slot may have been first.
+    let mut kinds: Vec<u8> = Vec::with_capacity(cand.len());
     cand.retain(|&(s, _)| {
-        // Read again: another writer of the slot may have been first.
         let k8 = t.slots[s as usize]
             .kind
             .load(std::sync::atomic::Ordering::Acquire);
-        if !image_plain(k8) {
-            return false;
+        let keep = image_plain(k8);
+        if keep {
+            kinds.push(k8);
         }
-        let_image_go(b, s, k8);
-        true
+        keep
     });
+    if cand.is_empty() {
+        return cand;
+    }
+    let slots: Vec<u32> = cand.iter().map(|&(s, _)| s).collect();
+    leave_images(b, &slots);
+    add(C_LEAVE_BATCHES, 1);
+    for (&s, &k8) in slots.iter().zip(&kinds) {
+        b.heap.clear_image_slot(s);
+        if k8 & HAS_TITLE != 0 {
+            b.heap.clear_title(s);
+        }
+    }
     cand
 }
 
 /// The CPU's state of a card slot taken back: no record seen, a storage
 /// buffer with a strides entry (so the CPU path rewrites binding 0 and the
-/// entry, and lets nothing it never held go).
+/// entry, and lets nothing it never held go), and (V3) a texel descriptor
+/// when the card may have written binding 1 (so the CPU path writes binding
+/// 1 too, behind the card's write).
 #[inline]
-fn take_back(t: &Table, slot: u32) {
+fn take_back(t: &Table, x: &XCore, slot: u32) {
     if let Some(m) = t.slots.get(slot as usize) {
         m.seen.store(0, Relaxed);
+        let texel = if x.tx.get(slot) { HAS_TEXEL } else { 0 };
         m.kind.store(
-            code(NullKind::Storage) | HAS_STRIDE,
+            code(NullKind::Storage) | HAS_STRIDE | texel,
             std::sync::atomic::Ordering::Release,
         );
     }
@@ -458,6 +714,21 @@ struct Tally {
     releases: u64,
     unch: u64,
     lazy: u64,
+    /// V3: the card's typed views; slots handed over with a texel
+    /// descriptor; `exc_dict_texel` by `W_*` reason.
+    texel: u64,
+    tx_seeds: u64,
+    dx: [u64; 8],
+}
+
+impl Tally {
+    #[inline]
+    fn dict(&mut self, why: DictWhy) {
+        self.dict[why.idx()] += 1;
+        if let DictWhy::Texel(r) = why {
+            self.dx[(r as usize).min(7)] += 1;
+        }
+    }
 }
 
 /// The CPU path's top, as the pre-filter does it for a page's CPU slots.
@@ -507,6 +778,8 @@ fn stage(
     let t = table(false);
     let slots = x.slots.min(t.slots.len() as u32);
     let tag = crate::descriptor::VIEW_TAG;
+    let cx = Cx { b, snap };
+    let texel_ok = xg.has_texel();
     let mut i = 0u32;
     let t_copy = std::time::Instant::now();
     let mut copy_ns = 0u64;
@@ -517,7 +790,7 @@ fn stage(
     // invert the order).
     let torn = if hand {
         let_images_go(
-            b,
+            cx,
             g,
             xg,
             x,
@@ -560,7 +833,7 @@ fn stage(
                     let s = slot + k;
                     if w.release(s) {
                         x.take_slot(s, w.serial(), |ser| w.done(ser));
-                        take_back(t, s);
+                        take_back(t, x, s);
                         tally.releases += 1;
                     }
                     // One let go of already: the CPU path writes it whole.
@@ -615,8 +888,17 @@ fn stage(
             copy_ns += tc.elapsed().as_nanos() as u64;
             let mut gpu_word = 0u64;
             let mut gpu_word_at = u32::MAX;
-            // Hands `lane`'s slot to the card (its CPU state plain now).
-            let give = |run: &mut xl::Run<'_>, lane: u32, s: u32, kind: bool, k: u32| {
+            // Hands `lane`'s slot to the card (its CPU state plain now):
+            // `kind` whether binding 0 holds a buffer descriptor, `texel`
+            // whether binding 1 may hold a texel descriptor (V3: and the
+            // record's a typed view: the card writes binding 1 from here).
+            let give = |run: &mut xl::Run<'_>,
+                        lane: u32,
+                        s: u32,
+                        kind: bool,
+                        texel: bool,
+                        texel_rec: bool,
+                        k: u32| {
                 if is_lit(lane) {
                     // The CPU's writes the lane carried are older than this
                     // record: the card translates it instead.
@@ -626,8 +908,13 @@ fn stage(
                         run.records()[at..at + 32].copy_from_slice(&bytes);
                     }
                 }
-                w.claim(s);
-                run.seed(lane, kind);
+                // A CPU write of binding 1 this batch cancelled: binding 1
+                // may hold anything the card must null.
+                let texel = w.claim(s) || texel;
+                run.seed(lane, kind, texel);
+                if texel || texel_rec {
+                    x.tx.set(s);
+                }
                 // Forgotten while the card has the slot: whatever takes it
                 // back syncs its record again.
                 t.slots[s as usize].seen.store(0, Relaxed);
@@ -656,7 +943,7 @@ fn stage(
                     }
                     run.mask(lane);
                     if w.release(s) {
-                        take_back(t, s);
+                        take_back(t, x, s);
                         tally.releases += 1;
                     }
                     continue;
@@ -670,14 +957,17 @@ fn stage(
                 if let Some(tw) = torn_words {
                     // Classified again for this batch (a dictionary way is
                     // stamped with the serial its run goes into).
-                    if tw == wd && classify(&w, xg, x, wd) == Class::Card {
+                    if tw == wd
+                        && let Class::Card { texel } = classify(cx, &w, xg, x, wd)
+                    {
                         // A buffer view over the image let go of: the card's
                         // (binding 0 holds the image's descriptor until then:
                         // seeded as holding one).
-                        give(&mut run, lane, s, true, k);
+                        give(&mut run, lane, s, true, false, texel, k);
                         gpu_word |= 1 << (s & 63);
                         tally.img_claims += 1;
                         tally.gpu += 1;
+                        tally.texel += u64::from(texel);
                         continue;
                     }
                     // The record changed since (a copy's live bytes): the CPU
@@ -713,33 +1003,49 @@ fn stage(
                         continue;
                     }
                 }
-                let class = classify(&w, xg, x, wd);
-                if class == Class::Card {
+                let class = classify(cx, &w, xg, x, wd);
+                if let Class::Card { texel } = class {
                     if owned {
+                        // The card writes binding 1 from here (a typed view).
+                        if texel && !x.tx.get(s) {
+                            x.tx.set(s);
+                        }
                         tally.gpu += 1;
+                        tally.texel += u64::from(texel);
                         continue;
                     }
                     let meta = &t.slots[s as usize];
                     let k8 = meta.kind.load(std::sync::atomic::Ordering::Acquire);
-                    if hand && handable(k8, meta.tex.load(Relaxed)) {
+                    if hand && handable(k8, meta.tex.load(Relaxed), texel_ok) {
                         if k8 & HAS_TITLE != 0 {
                             b.heap.clear_title(s);
                         }
-                        give(&mut run, lane, s, kind_from(k8).is_some(), k);
+                        let had_texel = k8 & HAS_TEXEL != 0;
+                        give(
+                            &mut run,
+                            lane,
+                            s,
+                            kind_from(k8).is_some(),
+                            had_texel,
+                            texel,
+                            k,
+                        );
                         gpu_word |= 1 << (s & 63);
                         tally.claims += 1;
                         tally.gpu += 1;
+                        tally.texel += u64::from(texel);
+                        tally.tx_seeds += u64::from(had_texel);
                         continue;
                     }
                     tally.state += 1;
                 } else {
                     match class {
                         Class::Tex => tally.tex += 1,
-                        Class::Dict(why) => tally.dict[why as usize] += 1,
+                        Class::Dict(why) => tally.dict(why),
                         _ => tally.other += 1,
                     }
                     if owned && w.release(s) {
-                        take_back(t, s);
+                        take_back(t, x, s);
                         gpu_word &= !(1 << (s & 63));
                         tally.releases += 1;
                     }
@@ -768,10 +1074,18 @@ fn stage(
 fn count_tally(t: &Tally) {
     add(C_GPU, t.gpu);
     add(C_EXC_TEX, t.tex);
-    add(C_EXC_DICT_IMG, t.dict[DictWhy::Img as usize]);
-    add(C_EXC_DICT_TEXEL, t.dict[DictWhy::Texel as usize]);
-    add(C_EXC_DICT_BUSY, t.dict[DictWhy::Busy as usize]);
-    add(C_EXC_DICT_CAP, t.dict[DictWhy::Cap as usize]);
+    add(C_EXC_DICT_IMG, t.dict[DictWhy::Img.idx()]);
+    add(C_EXC_DICT_TEXEL, t.dict[DictWhy::Texel(0).idx()]);
+    add(C_EXC_DICT_BUSY, t.dict[DictWhy::Busy.idx()]);
+    add(C_EXC_DICT_CAP, t.dict[DictWhy::Cap.idx()]);
+    add(C_GPU_TEXEL, t.texel);
+    add(C_TX_SEEDS, t.tx_seeds);
+    add(C_DX_SAMPLER, t.dx[W_SAMPLER as usize]);
+    add(C_DX_ACCEL, t.dx[W_ACCEL as usize]);
+    add(C_DX_NULL_IMG, t.dx[W_NULL_IMG as usize]);
+    add(C_DX_TEXEL_CPU, t.dx[W_TEXEL_CPU as usize]);
+    add(C_DX_OTHER, t.dx[W_OTHER as usize] + t.dx[0]);
+    add(C_DX_MOVED, t.dx[W_MOVED as usize]);
     add(C_EXC_STATE, t.state);
     add(C_EXC_OTHER, t.other);
     add(C_CLAIMS, t.claims + t.img_claims);
@@ -788,7 +1102,7 @@ fn release_all(g: &GpuDesc, x: &XCore, slots: impl Iterator<Item = u32>) {
     for s in slots {
         if w.release(s) {
             x.take_slot(s, w.serial(), |ser| w.done(ser));
-            take_back(t, s);
+            take_back(t, x, s);
             add(C_RELEASES, 1);
         }
     }
@@ -858,7 +1172,7 @@ pub(super) fn page(
     add(C_PAGES, 1);
     add(C_SLOTS, u64::from(n));
     if verify {
-        verify_note(b, x, s, serial, first, n, &rec);
+        verify_note(b, xg, x, s, serial, first, n, &rec);
     }
     // The CPU's slots, through the CPU path: one call (a list's worth) for
     // the page, their words decoded already.
@@ -923,7 +1237,7 @@ pub(super) fn copy(b: &'static Backend, heap: &Heap, to: u32, dst: u64, count_: 
     count_tally(&tally);
     add(C_COPIES, u64::from(count_));
     if xl::verify_requested() {
-        verify_note(b, x, &snap, serial, to, count_, &rec);
+        verify_note(b, xg, x, &snap, serial, to, count_, &rec);
     }
     inner(|| {
         for it in &cpu.items {
@@ -968,7 +1282,7 @@ pub(super) fn single(b: &'static Backend, heap: &Heap, index: u32, words: [u32; 
     count_tally(&tally);
     add(C_SINGLES, 1);
     if xl::verify_requested() {
-        verify_note(b, x, &snap, serial, index, 1, &rec);
+        verify_note(b, xg, x, &snap, serial, index, 1, &rec);
     }
     // The CPU's (taken back by the staging): the caller's CPU path.
     cpu.items.is_empty()
@@ -1010,13 +1324,21 @@ fn take_deferred(
 
 // ---- VERIFY: the shadow oracle ----------------------------------------------------
 
-/// A card slot's expected outcome: (batch serial, slot, words, binding 0,
-/// strides entry).
-type Expect = (u64, u32, [u32; 3], [u8; 16], (u32, u64));
+/// What a card slot should hold: binding 0, the strides entry and (V3, with
+/// the texel array) binding 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Want {
+    b0: [u8; 16],
+    st: (u32, u64),
+    /// `None`: not checked (no texel array).
+    b1: Option<[u8; 16]>,
+}
+
+/// A card slot's expected outcome: (batch serial, slot, words, outcome).
+type Expect = (u64, u32, [u32; 3], Want);
 
 static EXPECT: Mutex<Vec<Expect>> = Mutex::new(Vec::new());
-static BAD: Mutex<Vec<(u32, [u32; 3], [u8; 16], [u8; 16], (u32, u64), (u32, u64))>> =
-    Mutex::new(Vec::new());
+static BAD: Mutex<Vec<(u32, [u32; 3], Want, Want)>> = Mutex::new(Vec::new());
 
 /// Per slot, the last batch serial a staging named it in (any lane: given
 /// to the card, translated, masked, taken back). A later batch's prelude
@@ -1032,53 +1354,123 @@ fn touched() -> &'static [AtomicU64] {
     })
 }
 
-/// The CPU path's outcome for a plain record (its resolve and packing):
-/// `None` when the card's outcome depends on the slot's earlier state (a
-/// record that is not ours) or is not plain.
+/// The CPU path's outcome for a record the card makes (`write_view`'s
+/// resolve and packing, H19's 16-byte rows for a constant buffer view when
+/// `vec4`, V3's typed views and nulls): `None` when the card's outcome
+/// depends on the slot's earlier state (a record that is not ours) or is
+/// not the card's.
 fn expected(
     b: &Backend,
     s: &victory_vk::addr::AddrTable,
+    vec4: bool,
     words: [u32; 3],
-) -> Option<([u8; 16], (u32, u64))> {
+) -> Option<Want> {
     if words[0] != crate::descriptor::VIEW_TAG {
         return None;
     }
     let null = b.heap.null_slot_bytes(NullKind::Storage);
-    let (va, len, stride, cbv) = match words[2] >> 30 {
+    // Binding 1 after any record but a typed view: the texel null.
+    let tnull = b.heap.has_texel_array().then(|| b.heap.texel_null_bytes());
+    let (va, len, stride, cbv, texel) = match words[2] >> 30 {
         1 => {
             let (a, size) = crate::descriptor::constant_addr_size(words)?;
-            (a, u64::from(size), 0, true)
+            (a, u64::from(size), 0, true, None)
         }
         2 => {
             let (a, len, stride, _) = crate::descriptor::placed_storage_inline(words)?;
-            (a, len, stride, false)
+            (a, len, stride, false, None)
         }
-        0 => {
-            let gx = gpu::gx_of(words)?;
-            let cbv = gx.raw & 0x07 == code(NullKind::Uniform);
-            (
-                gx.address,
-                u64::from(gx.len),
-                if cbv { 0 } else { gx.stride },
-                cbv,
-            )
-        }
+        0 => match gpu::gx_of(words) {
+            Some(gx) => {
+                let cbv = gx.raw & 0x07 == code(NullKind::Uniform);
+                (
+                    gx.address,
+                    u64::from(gx.len),
+                    if cbv { 0 } else { gx.stride },
+                    cbv,
+                    None,
+                )
+            }
+            None => {
+                let view = crate::descriptor::view_of_words(words)?;
+                let buffer_base = |r: usize| {
+                    crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
+                };
+                let nul = |kind: NullKind, st: (u32, u64)| Want {
+                    b0: b.heap.null_slot_bytes(kind),
+                    st,
+                    b1: tnull,
+                };
+                match plan(&view, buffer_base) {
+                    Plan::Null(
+                        k @ (NullKind::Storage | NullKind::UniformTexel | NullKind::StorageTexel),
+                    ) => return Some(nul(k, (0, 0))),
+                    Plan::Cbv { size: 0, .. } => return Some(nul(NullKind::Uniform, (0, 0))),
+                    Plan::Buffer {
+                        address,
+                        len,
+                        shape,
+                        writable,
+                        stride,
+                    } => {
+                        let both = b.heap.has_texel_array() && matches!(shape, Shape::Texel(_));
+                        let kind = if both {
+                            NullKind::Storage
+                        } else {
+                            buffer_kind(shape, writable)
+                        };
+                        if len == 0 {
+                            return Some(nul(kind, (stride, address)));
+                        }
+                        match shape {
+                            Shape::Texel(format) if both => {
+                                (address, len, stride, false, Some((format, writable)))
+                            }
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        },
         _ => return None,
     };
-    let b0 = if len == 0 {
-        null
+    let (b0, b1) = if len == 0 {
+        (null, tnull)
     } else {
         match s.resolve(va, len) {
-            Ok(r) => b.heap.pack_storage(r.address, len).unwrap_or(null),
+            Ok(r) => {
+                let b0 = match u32::try_from(len) {
+                    Ok(l) if cbv => {
+                        let (a, l) = xl::cbv_rows(vec4, r.address, l);
+                        b.heap.pack_storage(a, u64::from(l))
+                    }
+                    _ => b.heap.pack_storage(r.address, len),
+                }
+                .unwrap_or(null);
+                let b1 = match texel {
+                    Some((format, writable)) => b
+                        .heap
+                        .texel_desc_bytes(&b.dev, r.address, len, format, writable),
+                    None => tnull,
+                };
+                (b0, b1)
+            }
             Err(victory_vk::addr::Miss::Unbound(..)) => return None,
-            Err(_) => null,
+            Err(_) => (null, tnull),
         }
     };
-    Some((b0, if cbv { (0, 0) } else { (stride, va) }))
+    Some(Want {
+        b0,
+        st: if cbv { (0, 0) } else { (stride, va) },
+        b1,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_note(
     b: &Backend,
+    xg: &XlatGpu,
     x: &XCore,
     s: &victory_vk::addr::AddrTable,
     serial: u64,
@@ -1097,13 +1489,9 @@ fn verify_note(
             continue;
         }
         let Some(r) = rec(k) else { continue };
-        let words = [
-            u32::from_le_bytes(r[0..4].try_into().unwrap()),
-            u32::from_le_bytes(r[4..8].try_into().unwrap()),
-            u32::from_le_bytes(r[8..12].try_into().unwrap()),
-        ];
-        match expected(b, s, words) {
-            Some((b0, st)) => out.push((serial, slot, words, b0, st)),
+        let words = words32(&r);
+        match expected(b, s, xg.cbv_vec4(), words) {
+            Some(want) => out.push((serial, slot, words, want)),
             None => add(C_VERIFY_SKIP, 1),
         }
     }
@@ -1122,7 +1510,7 @@ fn verify_note(
     }
 }
 
-/// Expectations held at most (each ~48 bytes).
+/// Expectations held at most (each ~64 bytes).
 const VERIFY_CAP: usize = 1 << 18;
 
 /// The claimed view heap's first record (title address).
@@ -1147,15 +1535,16 @@ enum Verdict {
 
 /// An expectation of batch `ser` against the slot as it is now: `touched`
 /// its last staging's serial, `owned` whether the card has it, `same`
-/// whether the title's record is still the expectation's.
+/// whether the title's record is still the expectation's. Binding 1 is
+/// compared when the expectation has it.
 #[allow(clippy::too_many_arguments)]
 fn verdict(
     ser: u64,
     touched: u64,
     owned: bool,
     same: bool,
-    want: ([u8; 16], (u32, u64)),
-    got: ([u8; 16], (u32, u64)),
+    want: Want,
+    got: Want,
     null: [u8; 16],
 ) -> Verdict {
     if touched > ser {
@@ -1164,10 +1553,10 @@ fn verdict(
     if !owned || !same {
         return Verdict::Skip;
     }
-    if got == want {
+    if got.b0 == want.b0 && got.st == want.st && (want.b1.is_none() || got.b1 == want.b1) {
         return Verdict::Ok;
     }
-    if got.0 == null && got.1 == want.1 && want.0 != null {
+    if got.b0 == null && got.st == want.st && want.b0 != null {
         return Verdict::Deferred;
     }
     Verdict::Bad
@@ -1187,7 +1576,8 @@ fn verify_check(b: &Backend, heap_start: Option<u64>) {
         *e = keep;
         ready
     };
-    let (mut ok, mut bad, mut skip, mut later, mut deferred) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut ok, mut bad, mut skip, mut later, mut deferred, mut b1) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     // The latest expectation per slot only.
     let mut last: HashMap<u32, Expect> = HashMap::new();
     for e in ready {
@@ -1195,17 +1585,21 @@ fn verify_check(b: &Backend, heap_start: Option<u64>) {
     }
     let null = b.heap.null_slot_bytes(NullKind::Storage);
     let touch = touched();
-    for (_, (ser, slot, words, want_b0, want_st)) in last {
+    for (_, (ser, slot, words, want)) in last {
         let now = heap_start.map(|h| crate::descriptor::record_words(h + u64::from(slot) * 32));
-        let got_b0 = b.heap.slot_bytes(slot).unwrap_or_default();
-        let got_st = b.strides.mapped_entry(slot);
+        let got = Want {
+            b0: b.heap.slot_bytes(slot).unwrap_or_default(),
+            st: b.strides.mapped_entry(slot),
+            b1: want.b1.and_then(|_| b.heap.texel_heap_bytes(slot)),
+        };
+        b1 += u64::from(want.b1.is_some());
         let v = verdict(
             ser,
             touch.get(slot as usize).map_or(0, |c| c.load(Relaxed)),
             x.gpu.get(slot),
             now.is_none_or(|w| w == words),
-            (want_b0, want_st),
-            (got_b0, got_st),
+            want,
+            got,
             null,
         );
         match v {
@@ -1217,7 +1611,7 @@ fn verify_check(b: &Backend, heap_start: Option<u64>) {
                 bad += 1;
                 let mut v = BAD.lock().unwrap_or_else(|e| e.into_inner());
                 if v.len() < 16 {
-                    v.push((slot, words, want_b0, got_b0, want_st, got_st));
+                    v.push((slot, words, want, got));
                 }
             }
         }
@@ -1227,6 +1621,7 @@ fn verify_check(b: &Backend, heap_start: Option<u64>) {
     add(C_VERIFY_SKIP, skip);
     add(C_VERIFY_LATER, later);
     add(C_VERIFY_DEFER, deferred);
+    add(C_VERIFY_B1, b1);
 }
 
 // ---- the 10 s line ---------------------------------------------------------------
@@ -1245,7 +1640,7 @@ pub(crate) fn log_10s(b: &Backend) {
     let ms = |ns: u64| ns as f64 / 1e6;
     let dict = c[C_EXC_DICT_IMG] + c[C_EXC_DICT_TEXEL] + c[C_EXC_DICT_BUSY] + c[C_EXC_DICT_CAP];
     let mut line = format!(
-        "vk true-arch-a (10 s): flushes={} dirty_pages={} slots={} stage_mb={:.1} copy_ms={:.1} prefilter_ms={:.1} cpu_path_ms={:.1} cpu_calls={} gpu_slots={} cpu_unch={} cpu_lazy={} exc_cpu={} exc_tex={} exc_class_b={} exc_dict={} exc_dict_img={} exc_dict_texel={} exc_dict_busy={} exc_dict_cap={} exc_state_clr={} exc_other={} claims={} img_claims={} releases={} copies={} singles={} fallback={} deferred={} repoints={} verify_ok={} verify_mismatches={} verify_skip={} verify_later={} verify_deferred={}",
+        "vk true-arch-a (10 s): flushes={} dirty_pages={} slots={} stage_mb={:.1} copy_ms={:.1} prefilter_ms={:.1} cpu_path_ms={:.1} cpu_calls={} gpu_slots={} cpu_unch={} cpu_lazy={} exc_cpu={} exc_tex={} exc_class_b={} exc_dict={} exc_dict_img={} exc_dict_texel={} exc_dict_busy={} exc_dict_cap={} exc_state_clr={} exc_other={} claims={} img_claims={} releases={} copies={} singles={} fallback={} deferred={} repoints={} verify_ok={} verify_mismatches={} verify_skip={} verify_later={} verify_deferred={} verify_b1={} gpu_texel={} tx_seeds={} dx=[sampler={} accel={} null_img={} texel_cpu={} other={} moved={}] leave_batches={}",
         c[C_FLUSHES],
         c[C_PAGES],
         c[C_SLOTS],
@@ -1280,6 +1675,16 @@ pub(crate) fn log_10s(b: &Backend) {
         c[C_VERIFY_SKIP],
         c[C_VERIFY_LATER],
         c[C_VERIFY_DEFER],
+        c[C_VERIFY_B1],
+        c[C_GPU_TEXEL],
+        c[C_TX_SEEDS],
+        c[C_DX_SAMPLER],
+        c[C_DX_ACCEL],
+        c[C_DX_NULL_IMG],
+        c[C_DX_TEXEL_CPU],
+        c[C_DX_OTHER],
+        c[C_DX_MOVED],
+        c[C_LEAVE_BATCHES],
     );
     line.push_str(" card=[");
     for (k, name) in xl::STAT_NAMES.iter().enumerate() {
@@ -1304,9 +1709,10 @@ pub(crate) fn log_10s(b: &Backend) {
     eprintln!("{line}");
     tracing::info!("{line}");
     let bad = std::mem::take(&mut *BAD.lock().unwrap_or_else(|e| e.into_inner()));
-    for (slot, words, want, got, want_st, got_st) in bad.iter().take(8) {
+    for (slot, words, want, got) in bad.iter().take(8) {
         let msg = format!(
-            "vk true-arch-a VERIFY: slot {slot} record {words:08x?}: the CPU path makes {want:02x?} strides {want_st:x?}, the card wrote {got:02x?} strides {got_st:x?}"
+            "vk true-arch-a VERIFY: slot {slot} record {words:08x?}: the CPU path makes {:02x?} strides {:x?} binding 1 {:02x?}, the card wrote {:02x?} strides {:x?} binding 1 {:02x?}",
+            want.b0, want.st, want.b1, got.b0, got.st, got.b1
         );
         eprintln!("{msg}");
         tracing::warn!("{msg}");
@@ -1319,17 +1725,28 @@ mod tests {
 
     #[test]
     fn vk_cpu_arch_a_only_plain_cpu_state_is_handed_to_the_card() {
-        assert!(handable(0, 0));
-        assert!(handable(code(NullKind::Uniform), 0));
-        assert!(handable(code(NullKind::Storage) | HAS_STRIDE, 0));
-        assert!(handable(code(NullKind::Uniform) | HAS_TITLE, 0));
-        assert!(!handable(code(NullKind::Storage), 7), "a texture id");
-        assert!(!handable(code(NullKind::SampledImage), 0));
-        assert!(!handable(code(NullKind::StorageImage), 0));
-        assert!(!handable(code(NullKind::UniformTexel), 0));
-        assert!(!handable(code(NullKind::Storage) | HAS_TEXEL, 0));
-        assert!(!handable(code(NullKind::Storage) | HAS_REC, 0));
-        assert!(!handable(code(NullKind::SampledImage) | HAS_ACCEL, 0));
+        for texel in [false, true] {
+            assert!(handable(0, 0, texel));
+            assert!(handable(code(NullKind::Uniform), 0, texel));
+            assert!(handable(code(NullKind::Storage) | HAS_STRIDE, 0, texel));
+            assert!(handable(code(NullKind::Uniform) | HAS_TITLE, 0, texel));
+            assert!(!handable(code(NullKind::Storage), 7, texel), "a texture id");
+            assert!(!handable(code(NullKind::SampledImage), 0, texel));
+            assert!(!handable(code(NullKind::StorageImage), 0, texel));
+            assert!(!handable(code(NullKind::UniformTexel), 0, texel));
+            assert!(!handable(code(NullKind::Storage) | HAS_REC, 0, texel));
+            assert!(!handable(
+                code(NullKind::SampledImage) | HAS_ACCEL,
+                0,
+                texel
+            ));
+        }
+        // V3: a typed view's slot (a storage descriptor, its texel one in
+        // binding 1) is the card's when the card writes binding 1.
+        let typed = code(NullKind::Storage) | HAS_TEXEL | HAS_STRIDE;
+        assert!(!handable(typed, 0, false));
+        assert!(handable(typed, 0, true));
+        assert!(!handable(typed | HAS_REC, 0, true));
     }
 
     #[test]
@@ -1347,7 +1764,12 @@ mod tests {
         assert!(!image_plain(0));
         // Never both: a plain buffer slot is `handable`, an image one is not.
         for k in 0..=255u8 {
-            assert!(!(image_plain(k) && handable(k, 0)), "kind byte {k:#x}");
+            for texel in [false, true] {
+                assert!(
+                    !(image_plain(k) && handable(k, 0, texel)),
+                    "kind byte {k:#x}"
+                );
+            }
         }
     }
 
@@ -1371,26 +1793,42 @@ mod tests {
         for why in [
             DictWhy::Img,
             DictWhy::Img,
-            DictWhy::Texel,
+            DictWhy::Texel(W_SAMPLER),
+            DictWhy::Texel(W_MOVED),
+            DictWhy::Texel(W_MOVED),
             DictWhy::Busy,
             DictWhy::Cap,
         ] {
-            t.dict[why as usize] += 1;
+            t.dict(why);
         }
-        assert_eq!(t.dict, [2, 1, 1, 1]);
+        assert_eq!(t.dict, [2, 3, 1, 1]);
+        assert_eq!((t.dx[W_SAMPLER as usize], t.dx[W_MOVED as usize]), (1, 2));
         assert_eq!((D_CARD, D_IMG, D_OTHER), (1, 2, 3));
+        // `dict_state`'s words: the generation (30 bits), the reason, the
+        // state, apart.
+        let generation = xl::DICT_CAP as u32 * 4 - 3;
+        let w = dict_word(generation, W_MOVED, D_OTHER);
+        assert_eq!(
+            (w >> 8, w >> 2 & 0x3f, w & 3),
+            (u64::from(generation), 6, D_OTHER)
+        );
+        let w = dict_word(0x3fff_ffff, WC_TEXEL, D_CARD);
+        assert_eq!((w >> 8, w >> 2 & 0x3f, w & 3), (0x3fff_ffff, 1, D_CARD));
+        assert!(Class::Card { texel: true }.card() && Class::PLAIN.card());
+        assert!(!Class::Dict(DictWhy::Img).card() && !Class::Tex.card());
     }
 
     #[test]
     fn vk_cpu_arch_a_verify_skips_a_slot_a_later_batch_staged_or_the_card_deferred() {
         let null = [0u8; 16];
         let desc = [7u8; 16];
-        let want = (desc, (4, 0x1000));
+        let w = |b0: [u8; 16], st: (u32, u64)| Want { b0, st, b1: None };
+        let want = w(desc, (4, 0x1000));
         // Run 2420's three mismatches: batch N's expectation checked after a
         // later batch's prelude wrote the slot (the record went away and
         // came back in the title meanwhile).
         assert_eq!(
-            verdict(10, 11, true, true, want, (null, (0, 0)), null),
+            verdict(10, 11, true, true, want, w(null, (0, 0)), null),
             Verdict::Later
         );
         assert_eq!(
@@ -1399,28 +1837,50 @@ mod tests {
                 12,
                 true,
                 true,
-                (null, (0, 0)),
-                (desc, (1, 0x42b1fc0)),
+                w(null, (0, 0)),
+                w(desc, (1, 0x42b1fc0)),
                 null
             ),
             Verdict::Later
         );
         assert_eq!(verdict(10, 10, true, true, want, want, null), Verdict::Ok);
         assert_eq!(
-            verdict(10, 10, true, true, want, (null, (4, 0x1000)), null),
+            verdict(10, 10, true, true, want, w(null, (4, 0x1000)), null),
             Verdict::Deferred
         );
         assert_eq!(
-            verdict(10, 10, true, true, want, (null, (0, 0)), null),
+            verdict(10, 10, true, true, want, w(null, (0, 0)), null),
             Verdict::Bad
         );
         assert_eq!(
-            verdict(10, 10, false, true, want, (null, (0, 0)), null),
+            verdict(10, 10, false, true, want, w(null, (0, 0)), null),
             Verdict::Skip
         );
         assert_eq!(
-            verdict(10, 10, true, false, want, (null, (0, 0)), null),
+            verdict(10, 10, true, false, want, w(null, (0, 0)), null),
             Verdict::Skip
+        );
+        // V3: binding 1 is compared when the expectation has it (a typed
+        // view's texel descriptor, the texel null under anything else).
+        let texel = [9u8; 16];
+        let want1 = Want {
+            b1: Some(texel),
+            ..want
+        };
+        let got1 = |b1| Want { b1, ..want };
+        assert_eq!(
+            verdict(10, 10, true, true, want1, got1(Some(texel)), null),
+            Verdict::Ok
+        );
+        assert_eq!(
+            verdict(10, 10, true, true, want1, got1(Some(null)), null),
+            Verdict::Bad,
+            "a texel descriptor the card did not write"
+        );
+        assert_eq!(
+            verdict(10, 10, true, true, want, got1(Some(texel)), null),
+            Verdict::Ok,
+            "binding 1 not checked"
         );
     }
 

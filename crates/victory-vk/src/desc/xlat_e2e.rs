@@ -49,6 +49,7 @@ const S_LIT: usize = 10;
 const S_STRIDE: usize = 11;
 const S_MASKED: usize = 12;
 const S_EMPTY: usize = 13;
+const S_LANE: usize = 14;
 
 // Title homes: H1 (arena 1, the whole of buffer A), H2 (arena 2, buffer B,
 // as two adjacent sections: one linear map, as the sparse pool's class B),
@@ -70,8 +71,11 @@ const OUT_BYTES: u32 = 0x4000;
 const GROUP: u32 = 3;
 
 fn usage() -> vk::BufferUsageFlags {
+    // (V3: typed views' texel descriptors are made over them too)
     vk::BufferUsageFlags::STORAGE_BUFFER
         | vk::BufferUsageFlags::UNIFORM_BUFFER
+        | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
+        | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
         | vk::BufferUsageFlags::TRANSFER_SRC
         | vk::BufferUsageFlags::TRANSFER_DST
 }
@@ -124,6 +128,8 @@ struct Model {
     shapes: Vec<(u32, u64, u32, u32)>,
     /// Dictionary: (i, generation, va, len, stride, cbv).
     dict: Vec<(u32, u32, u64, u32, u32, bool)>,
+    /// H19: constant buffer views on 16-byte rows (`cbv_vec4::cbv_range`).
+    vec4: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +208,10 @@ impl Model {
         };
         let res = xl::model_resolve(&self.arenas, va, len);
         let b0 = match res {
+            Ok(card) if is_cbv && self.vec4 => {
+                let (a, l) = crate::desc::cbv_vec4::on_rows(card, u64::from(len));
+                self.pk.pack(a, l).unwrap()
+            }
             Ok(card) => self.pk.pack(card, u64::from(len)).unwrap(),
             Err(_) => self.null,
         };
@@ -255,6 +265,11 @@ fn timeline(dev: &crate::device::Device) -> vk::Semaphore {
 impl Rig {
     /// `None` (the test skips, saying why) without a verified packing.
     fn new(k: &Kit, lazy: bool, tag: &str) -> Option<Rig> {
+        Rig::with(k, lazy, tag, crate::desc::cbv_vec4::heap_cbv_vec4())
+    }
+
+    /// [`Rig::new`] with H19's `cbv_vec4` as given.
+    fn with(k: &Kit, lazy: bool, tag: &str, vec4: bool) -> Option<Rig> {
         let dev = &k.dev;
         let mut heap = Heap::new(dev, TITLE_SLOTS).unwrap();
         let dir = cache_dir(tag);
@@ -282,6 +297,12 @@ impl Rig {
             packing: pk,
             null_storage: heap.nulls[NullKind::Storage.index()],
             lazy,
+            cbv_vec4: vec4,
+            heap_buffer: heap.buffer,
+            b1: heap.texel.map_or(0, |(base, _)| heap.address + base as u64),
+            b1_offset: heap.texel.map_or(0, |(base, _)| base as u64),
+            b1_stride: heap.texel.map_or(0, |(_, stride)| stride as u32),
+            texel_null: heap.nulls[NullKind::UniformTexel.index()],
         };
         let g = Arc::new(
             GpuDesc::new(
@@ -387,6 +408,12 @@ impl Rig {
 /// where the CPU still has them, the others masked (given back if the card
 /// had them).
 fn stage(r: &Rig, lo: u32, hi: u32, recs: &[[u8; 32]], kind: &[bool], cpu: &[u32]) {
+    stage_tx(r, lo, hi, recs, kind, cpu, &[]);
+}
+
+/// [`stage`], the lanes in `tx` seeded as maybe holding a texel descriptor
+/// in binding 1 (V3: a CPU slot whose kind byte had `HAS_TEXEL`).
+fn stage_tx(r: &Rig, lo: u32, hi: u32, recs: &[[u8; 32]], kind: &[bool], cpu: &[u32], tx: &[u32]) {
     let w = r.g.core.writer();
     let mut run = w.stage(GROUP, lo, hi).expect("room in the staging ring");
     // Lanes carrying the CPU's writes (an earlier run of the batch) keep
@@ -409,8 +436,8 @@ fn stage(r: &Rig, lo: u32, hi: u32, recs: &[[u8; 32]], kind: &[bool], cpu: &[u32
             continue;
         }
         if !r.x().gpu.get(slot) {
-            w.claim(slot);
-            run.seed(lane, kind[lane as usize]);
+            let texel = w.claim(slot) || tx.contains(&lane);
+            run.seed(lane, kind[lane as usize], texel);
         }
     }
 }
@@ -721,7 +748,8 @@ fn vk_gpu_xlat_every_record_class_is_the_cpus_descriptor_bit_for_bit() {
             (8, 4, H3 + 0x10, 16, 4, false),
         ];
         for &(i, generation, va, len, stride, c) in &dicts {
-            r.xg().put_dict(i, generation, va, len, stride, c);
+            r.xg()
+                .put_dict(i, generation, &xl::DictEntry::plain(va, len, stride, c));
         }
         let m = Model {
             arenas,
@@ -730,6 +758,7 @@ fn vk_gpu_xlat_every_record_class_is_the_cpus_descriptor_bit_for_bit() {
             lazy,
             shapes,
             dict: dicts,
+            vec4: r.xg().cbv_vec4(),
         };
 
         // The records of lanes 0..42.
@@ -1123,7 +1152,7 @@ fn vk_gpu_xlat_cpu_writes_ride_the_open_run_and_image_slots_are_handed_over() {
     let v2 = r.prelude(k);
     let s = r.xg().take_stats();
     assert_eq!(
-        (s[S_SCANNED], s[S_UNCH], s[xl::STAT_NAMES.len() - 1]),
+        (s[S_SCANNED], s[S_UNCH], s[S_LANE]),
         (2, 1, 1),
         "lane 0 from its lane, lane 1 unchanged {:?}",
         xl::STAT_NAMES
@@ -1162,6 +1191,383 @@ fn vk_gpu_xlat_cpu_writes_ride_the_open_run_and_image_slots_are_handed_over() {
     }
     r.heap.write_buffer(dev, slot(0), &buf, None).unwrap();
     assert_eq!(r.b0(slot(0)), pk.pack(a.address + 0x300, 64).unwrap());
+    k.vvl_check().unwrap();
+    dev.free(&a);
+    r.destroy(k);
+}
+
+/// The address table of one home, H1, all of buffer `a`, made current.
+fn one_arena(r: &Rig, a: &Buf) {
+    let mut ranges = RangeTable::new();
+    ranges
+        .insert(
+            Range::new(H1, A_BYTES),
+            Home {
+                class: Class::Section,
+                kind: Kind::CardOnly,
+                arena: ArenaId(1),
+                offset: 0,
+            },
+        )
+        .unwrap();
+    let mut table = AddrTable::new(Arc::new(ranges));
+    table.add_arena(
+        ArenaId(1),
+        ArenaVk {
+            buffer: a.buffer,
+            address: a.address,
+            size: a.size,
+        },
+    );
+    let w = r.g.core.writer();
+    assert!(r.xg().set_arenas(table.seq(), &table, &|s| w.done(s)));
+}
+
+/// Sets this thread's H19 switches for the heap's CPU path (`cbv_vec4`'s
+/// tests' own), back to the process's on drop.
+struct H19(());
+
+impl H19 {
+    fn to(vec4: bool) -> H19 {
+        crate::desc::cbv_vec4::TEST_SWITCHES.set(Some((true, vec4)));
+        H19(())
+    }
+}
+
+impl Drop for H19 {
+    fn drop(&mut self) {
+        crate::desc::cbv_vec4::TEST_SWITCHES.set(None);
+    }
+}
+
+#[test]
+fn vk_gpu_xlat_h19_cbv_rows_are_cbv_vec4s_cbv_range() {
+    // H19 (`VICTORY_VK_HEAP_CBV_VEC4`): a heap constant buffer view the card
+    // writes (a constant record or a dictionary one) is bound on 16 bytes and
+    // whole rows exactly as `cbv_vec4::cbv_range` binds the CPU path's: bit
+    // for bit the bytes the heap's own `write_buffer` makes; a storage view
+    // off 16 bytes stays as given; with the switch off, as given.
+    let Some(k) = Kit::for_test() else { return };
+    for vec4 in [true, false] {
+        let _h19 = H19::to(vec4);
+        assert_eq!(crate::desc::cbv_vec4::heap_cbv_vec4(), vec4);
+        let Some(mut r) = Rig::with(k, true, if vec4 { "vec4" } else { "novec4" }, vec4) else {
+            return;
+        };
+        assert_eq!(r.xg().cbv_vec4(), vec4);
+        let dev = &k.dev;
+        let a = patterned(k, A_BYTES, 0xa000_0000);
+        one_arena(&r, &a);
+        let pk = r.g.packing();
+        // (offset in H1, length): on rows, off 4/8/12 bytes, a length
+        // inside a row, both, a long one.
+        let cases: Vec<(u64, u32)> = vec![
+            (0x100, 256),
+            (0x104, 20),
+            (0x108, 8),
+            (0x10c, 4),
+            (0x200, 20),
+            (0x300, 4),
+            (0x404, 256),
+            (0x1_0000, 0x1_0000),
+        ];
+        let mut recs = vec![[0u8; 32]; GROUP_SLOTS as usize];
+        for (l, &(off, len)) in cases.iter().enumerate() {
+            recs[l] = cbv(H1 + off, len);
+        }
+        let nc = cases.len() as u32;
+        r.xg()
+            .put_dict(9, 3, &xl::DictEntry::plain(H1 + 0x504, 36, 0, true));
+        recs[nc as usize] = dict(9, 3);
+        r.xg()
+            .put_dict(10, 3, &xl::DictEntry::plain(H1 + 0x604, 36, 4, false));
+        recs[nc as usize + 1] = dict(10, 3);
+        let kind = vec![true; GROUP_SLOTS as usize];
+        stage(&r, 0, nc + 2, &recs, &kind, &[]);
+        let v = r.prelude(k);
+        let slot = |l: u32| GROUP * GROUP_SLOTS + l;
+        let cpu_slot = 100;
+        let mut all = cases.clone();
+        all.push((0x504, 36));
+        for (l, &(off, len)) in all.iter().enumerate() {
+            let card = a.address + off;
+            let (at, n) = if vec4 {
+                crate::desc::cbv_vec4::on_rows(card, u64::from(len))
+            } else {
+                (card, u64::from(len))
+            };
+            let got = r.b0(slot(l as u32));
+            assert_eq!(got, pk.pack(at, n).unwrap(), "vec4={vec4} lane {l}");
+            assert!(
+                !vec4 || (at % 16 == 0 && n % 16 == 0),
+                "vec4={vec4} lane {l}: whole rows"
+            );
+            // The CPU path's bytes for the same view (`write_buffer`).
+            r.heap
+                .write_buffer(
+                    dev,
+                    cpu_slot,
+                    &BufferDesc::Cbv {
+                        address: card,
+                        len: u64::from(len),
+                    },
+                    None,
+                )
+                .unwrap();
+            assert_eq!(got, r.shadow(cpu_slot), "vec4={vec4} lane {l}: the CPU's");
+            assert_eq!(r.strides.mapped_entry(slot(l as u32)), (0, 0));
+        }
+        assert_eq!(
+            r.b0(slot(nc + 1)),
+            pk.pack(a.address + 0x604, 36).unwrap(),
+            "a storage view is bound as given"
+        );
+        assert_eq!(r.strides.mapped_entry(slot(nc + 1)), (4, H1 + 0x604));
+        let s = r.xg().take_stats();
+        assert_eq!((s[S_CBV], s[S_DICT], s[S_FAIL]), (u64::from(nc), 2, 0));
+        r.finish(k, v);
+        k.vvl_check().unwrap();
+        dev.free(&a);
+        r.destroy(k);
+    }
+}
+
+// V3's statistics (`xlat::STAT_NAMES`).
+const S_TEXEL: usize = 15;
+const S_DNULL: usize = 16;
+const S_TXNULL: usize = 17;
+const S_TEXOP: usize = 18;
+const S_MOVED: usize = 19;
+
+#[test]
+fn vk_gpu_xlat_typed_views_and_dictionary_nulls_are_the_cpus_with_binding_1() {
+    // V3: a typed buffer view's dictionary entry (its texel descriptor packed
+    // by the CPU) gets binding 0's storage descriptor, the strides entry and
+    // binding 1's texel descriptor bit for bit as `vkGetDescriptorEXT` made
+    // it; one packed for another card address is deferred; a null entry
+    // (a typed view's null, a zero-length buffer view) is binding 0's null
+    // and the CPU's strides entry. Binding 1 gets the texel null under any
+    // other record once it held a texel descriptor (the card's or a seeded
+    // CPU one), and is left alone otherwise. The CPU's own writes of
+    // binding 1 of such a slot land behind the card's pending ones (a TEXEL
+    // op), or in place once they passed.
+    let Some(k) = Kit::for_test() else { return };
+    let Some(mut r) = Rig::new(k, true, "texel") else {
+        return;
+    };
+    let dev = &k.dev;
+    if !r.xg().has_texel() {
+        eprintln!("SKIPPED: the heap has no texel array the card can write");
+        r.destroy(k);
+        return;
+    }
+    let a = patterned(k, A_BYTES, 0xa000_0000);
+    one_arena(&r, &a);
+    let pk = r.g.packing();
+    let null = r.heap.nulls[NullKind::Storage.index()];
+    let tnull = r.heap.texel_null_bytes();
+    let slot = |l: u32| GROUP * GROUP_SLOTS + l;
+    macro_rules! b1 {
+        ($l:expr) => {
+            r.heap.texel_heap_bytes(slot($l)).unwrap()
+        };
+    }
+    macro_rules! texel {
+        ($off:expr, $len:expr, $f:expr, $wr:expr) => {
+            r.heap
+                .texel_desc_bytes(dev, a.address + $off, $len, $f, $wr)
+                .unwrap()
+        };
+    }
+    let t20 = texel!(0x1000, 256, vk::Format::R32_SFLOAT, false);
+    let t21 = texel!(0x2000, 512, vk::Format::R8G8B8A8_UNORM, true);
+    assert_ne!(t20, tnull);
+    assert_ne!(t20, t21);
+    let typed = |va_off: u64, len: u32, card_off: u64, bytes: [u8; 16]| xl::DictEntry {
+        va: H1 + va_off,
+        len,
+        stride: 4,
+        flags: xl::DF_TEXEL,
+        card: a.address + card_off,
+        bytes,
+    };
+    r.xg().put_dict(20, 1, &typed(0x1000, 256, 0x1000, t20));
+    r.xg().put_dict(21, 1, &typed(0x2000, 512, 0x2000, t21));
+    // Packed for another card address (its arena moved since).
+    r.xg().put_dict(22, 1, &typed(0x3000, 64, 0x9000, t20));
+    let n23 = r.heap.null_slot_bytes(NullKind::UniformTexel);
+    r.xg().put_dict(
+        23,
+        1,
+        &xl::DictEntry {
+            flags: xl::DF_NULL,
+            bytes: n23,
+            ..Default::default()
+        },
+    );
+    r.xg().put_dict(
+        24,
+        1,
+        &xl::DictEntry {
+            va: H1 + 0x4000,
+            stride: 4,
+            flags: xl::DF_NULL | xl::DF_STRIDES,
+            bytes: null,
+            ..Default::default()
+        },
+    );
+    // Lanes 5 and 6: CPU slots whose binding 1 the CPU wrote a typed view's
+    // descriptor into (handed over seeded so).
+    let cpu_texel = |off: u64| BufferDesc::Texel {
+        address: a.address + off,
+        len: 64,
+        format: vk::Format::R32_SFLOAT,
+        writable: false,
+    };
+    for l in [5, 6] {
+        r.heap
+            .write_texel(dev, slot(l), Some(&cpu_texel(0x5000)))
+            .unwrap();
+        assert_eq!(b1!(l), texel!(0x5000, 64, vk::Format::R32_SFLOAT, false));
+    }
+    let mut recs = vec![[0u8; 32]; GROUP_SLOTS as usize];
+    recs[0] = dict(20, 1);
+    recs[1] = dict(21, 1);
+    recs[2] = dict(22, 1);
+    recs[3] = dict(23, 1);
+    recs[4] = dict(24, 1);
+    recs[5] = cbv(H1 + 0x100, 64);
+    recs[6] = dict(21, 1);
+    let kind = vec![true; GROUP_SLOTS as usize];
+
+    // ---- batch 1 ----
+    stage_tx(&r, 0, 7, &recs, &kind, &[], &[5, 6]);
+    // (the pre-filter marks the slots whose binding 1 the card may write)
+    for l in [0, 1, 2, 5, 6] {
+        r.x().tx.set(slot(l));
+    }
+    let v1 = r.prelude(k);
+    macro_rules! st {
+        ($l:expr) => {
+            r.strides.mapped_entry(slot($l))
+        };
+    }
+    assert_eq!(
+        (r.b0(slot(0)), st!(0), b1!(0)),
+        (
+            pk.pack(a.address + 0x1000, 256).unwrap(),
+            (4, H1 + 0x1000),
+            t20
+        ),
+        "a typed view"
+    );
+    assert_eq!(
+        (r.b0(slot(1)), st!(1), b1!(1)),
+        (
+            pk.pack(a.address + 0x2000, 512).unwrap(),
+            (4, H1 + 0x2000),
+            t21
+        ),
+        "a writable typed view"
+    );
+    assert_eq!(
+        (r.b0(slot(2)), st!(2), b1!(2)),
+        (null, (4, H1 + 0x3000), tnull),
+        "moved: deferred (the storage null, the strides entry)"
+    );
+    assert_eq!(
+        (r.b0(slot(3)), st!(3), b1!(3)),
+        (n23, (0, 0), tnull),
+        "a null"
+    );
+    assert_eq!(
+        (r.b0(slot(4)), st!(4), b1!(4)),
+        (null, (4, H1 + 0x4000), tnull),
+        "a zero-length view"
+    );
+    assert_eq!(
+        (r.b0(slot(5)), st!(5), b1!(5)),
+        (pk.pack(a.address + 0x100, 64).unwrap(), (0, 0), tnull),
+        "a constant buffer view over a seeded texel descriptor: binding 1 nulled"
+    );
+    assert_eq!(b1!(6), t21, "a typed view over a seeded texel descriptor");
+    let s = r.xg().take_stats();
+    let mut want = [0u64; xl::STATS_WORDS];
+    want[S_SCANNED] = 7;
+    want[S_TEXEL] = 3;
+    want[S_MOVED] = 1;
+    want[S_DNULL] = 2;
+    want[S_CBV] = 1;
+    want[S_TXNULL] = 1;
+    assert_eq!(s, want, "batch 1 statistics {:?}", xl::STAT_NAMES);
+    r.finish(k, v1);
+
+    // ---- batch 2: a typed view's slot gets a constant buffer view (binding
+    // 1 nulled), an unchanged one is skipped, the moved one is deferred
+    // again, a null's slot gets a typed view ----
+    recs[0] = cbv(H1 + 0x700, 32);
+    recs[3] = dict(20, 1);
+    stage(&r, 0, 4, &recs, &kind, &[]);
+    r.x().tx.set(slot(3));
+    let v2 = r.prelude(k);
+    assert_eq!(
+        (r.b0(slot(0)), st!(0), b1!(0)),
+        (pk.pack(a.address + 0x700, 32).unwrap(), (0, 0), tnull)
+    );
+    assert_eq!(b1!(1), t21, "unchanged");
+    assert_eq!(
+        (r.b0(slot(3)), st!(3), b1!(3)),
+        (
+            pk.pack(a.address + 0x1000, 256).unwrap(),
+            (4, H1 + 0x1000),
+            t20
+        )
+    );
+    let s = r.xg().take_stats();
+    let mut want = [0u64; xl::STATS_WORDS];
+    want[S_SCANNED] = 4;
+    want[S_CBV] = 1;
+    want[S_TXNULL] = 1;
+    want[S_UNCH] = 1;
+    want[S_MOVED] = 1;
+    want[S_TEXEL] = 1;
+    assert_eq!(s, want, "batch 2 statistics {:?}", xl::STAT_NAMES);
+    let d = r.x().take_deferred();
+    assert!(d.contains(&slot(2)), "the moved one is the CPU's: {d:?}");
+
+    // ---- batch 3: the CPU takes a typed view's slot back while batch 2 is
+    // pending: binding 0 and binding 1 go behind it as ops ----
+    let buf = BufferDesc::Storage {
+        address: a.address + 0x6000,
+        len: 64,
+        writable: false,
+    };
+    r.heap.write_buffer(dev, slot(1), &buf, None).unwrap();
+    r.heap.write_texel(dev, slot(1), None).unwrap();
+    assert!(!r.x().tx.get(slot(1)) && !r.x().gpu.get(slot(1)));
+    assert_eq!(b1!(1), t21, "the CPU's binding 1 waits behind the card's");
+    let v3 = r.prelude(k);
+    assert_eq!(
+        (r.b0(slot(1)), b1!(1)),
+        (pk.pack(a.address + 0x6000, 64).unwrap(), tnull)
+    );
+    let s = r.xg().take_stats();
+    assert_eq!((s[S_LIT], s[S_TEXOP]), (1, 1), "{s:?}");
+    r.finish(k, v2);
+    r.finish(k, v3);
+
+    // ---- batch 4: once the card's writes passed, in place at once ----
+    r.heap
+        .write_texel(dev, slot(3), Some(&cpu_texel(0x7000)))
+        .unwrap();
+    assert_eq!(b1!(3), texel!(0x7000, 64, vk::Format::R32_SFLOAT, false));
+    assert!(!r.x().gpu.get(slot(3)), "taken back");
+    // A card slot whose binding 1 the card never wrote: taken back, in place.
+    r.heap
+        .write_texel(dev, slot(4), Some(&cpu_texel(0x8000)))
+        .unwrap();
+    assert_eq!(b1!(4), texel!(0x8000, 64, vk::Format::R32_SFLOAT, false));
+    assert_eq!(r.heap.texel_slot_bytes(slot(4)), Some(b1!(4)));
     k.vvl_check().unwrap();
     dev.free(&a);
     r.destroy(k);

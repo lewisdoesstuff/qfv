@@ -2295,6 +2295,27 @@ impl Heap {
         let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
         let i = slot as usize * 2;
+        // V3 (true Architecture A): a slot whose binding 1 the card wrote (or
+        // will) is written in queue order behind that write, or in place over
+        // a stale shadow.
+        if let Some(g) = self.gpu.as_deref() {
+            use crate::desc::gpu::CpuWrite;
+            match g.core.cpu_write_texel(slot, lo, hi) {
+                CpuWrite::Plain => {}
+                CpuWrite::Force => {
+                    self.texel_shadow[i].store(lo, Ordering::Relaxed);
+                    self.texel_shadow[i + 1].store(hi, Ordering::Relaxed);
+                    self.store_texel_heap(base, stride, slot, lo, hi);
+                    return;
+                }
+                CpuWrite::Routed => {
+                    // What the slot will hold once the batch lands.
+                    self.texel_shadow[i].store(lo, Ordering::Relaxed);
+                    self.texel_shadow[i + 1].store(hi, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
         if self.texel_shadow[i].load(Ordering::Relaxed) == lo
             && self.texel_shadow[i + 1].load(Ordering::Relaxed) == hi
         {
@@ -2586,10 +2607,58 @@ impl Heap {
         Ok(())
     }
 
+    /// V3 (true Architecture A's dictionary): the texel descriptor bytes the
+    /// CPU path writes in binding 1 for a typed view of `len` bytes at card
+    /// `address` (a texel null for an empty range); `None` without the texel
+    /// array or descriptor buffers.
+    pub fn texel_desc_bytes(
+        &self,
+        dev: &Device,
+        address: vk::DeviceAddress,
+        len: u64,
+        format: vk::Format,
+        writable: bool,
+    ) -> Option<[u8; 16]> {
+        self.texel?;
+        let dbuf = dev.dbuf.as_ref()?;
+        Some(self.texel_bytes(dbuf, address, len, format, writable))
+    }
+
+    /// The texel null binding 1 holds for a slot with no typed view
+    /// (`write_texel`'s `None`).
+    pub fn texel_null_bytes(&self) -> [u8; 16] {
+        self.nulls[NullKind::UniformTexel.index()]
+    }
+
+    /// Binding 1's bytes at `slot` as the heap's memory holds them (the
+    /// first `stride` bytes; the card may have written them: VERIFY and
+    /// tests; slow on write-combined memory). `None` without the array or
+    /// past the end.
+    pub fn texel_heap_bytes(&self, slot: u32) -> Option<[u8; 16]> {
+        let (base, stride) = self.texel?;
+        if slot >= self.slots || stride > 16 {
+            return None;
+        }
+        let mut b = [0u8; 16];
+        // SAFETY: inside the mapped buffer (`store_texel_heap`'s bounds);
+        // volatile: the card writes it.
+        unsafe {
+            let p = self.buf.mapped.add(base + slot as usize * stride as usize);
+            for (k, x) in b.iter_mut().take(stride as usize).enumerate() {
+                *x = std::ptr::read_volatile(p.add(k));
+            }
+        }
+        Some(b)
+    }
+
     /// The texel array's bytes at `slot` (tests, the fault note); `None`
     /// without the array or past the end.
     pub fn texel_slot_bytes(&self, slot: u32) -> Option<[u8; 16]> {
         self.texel?;
+        // V3: a slot whose binding 1 the card may have written: the heap.
+        if slot < self.slots && self.gpu.as_deref().is_some_and(|g| g.core.owned(slot)) {
+            return self.texel_heap_bytes(slot);
+        }
         let i = (slot as usize).checked_mul(2)?;
         let lo = self.texel_shadow.get(i)?.load(Ordering::Relaxed);
         let hi = self.texel_shadow.get(i + 1)?.load(Ordering::Relaxed);
@@ -3322,8 +3391,10 @@ impl Heap {
             Some("the heap's stride is not 16 bytes")
         } else if !cbv_ssbo() {
             Some("needs VICTORY_VK_CBV_SSBO on (constant buffers as storage descriptors)")
-        } else if crate::desc::cbv_vec4::heap_cbv_vec4() {
-            // (the card's packer would bind a CBV off 16 bytes as given: `cbv_vec4::cbv_range`)
+        } else if crate::desc::cbv_vec4::heap_cbv_vec4() && !xlat {
+            // (B4's packer would bind a CBV off 16 bytes as given:
+            // `cbv_vec4::cbv_range`; true Architecture A's program makes its
+            // rows as that does: `xlat::cbv_rows`)
             Some("VICTORY_VK_HEAP_CBV_VEC4 is on (heap CBVs need 16-byte bases; set it =0)")
         } else if self.fast_storage.is_none() {
             Some("no verified storage descriptor packing (VICTORY_VK_FAST_BUF_DESC)")
@@ -3352,6 +3423,12 @@ impl Heap {
                 null_storage: self.nulls[NullKind::Storage.index()],
                 lazy: std::env::var("VICTORY_VK_DESC_LAZY_NOT_OURS")
                     .map_or(true, |v| v.trim() != "0"),
+                cbv_vec4: crate::desc::cbv_vec4::heap_cbv_vec4(),
+                heap_buffer: self.buffer,
+                b1: self.texel.map_or(0, |(base, _)| self.address + base as u64),
+                b1_offset: self.texel.map_or(0, |(base, _)| base as u64),
+                b1_stride: self.texel.map_or(0, |(_, stride)| stride as u32),
+                texel_null: self.nulls[NullKind::UniformTexel.index()],
             }),
             _ => None,
         };

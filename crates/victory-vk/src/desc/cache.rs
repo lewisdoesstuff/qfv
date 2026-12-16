@@ -1004,6 +1004,32 @@ impl ViewCache {
         self.occupied.set(slot, false);
     }
 
+    /// [`Self::slot_cleared`] of each of `slots`, the index shard's lock
+    /// taken once for each run of slots in one shard (consecutive slots of a
+    /// page are one: `INDEX_PAGE_SHIFT`).
+    pub fn slots_cleared(&self, slots: &[u32]) {
+        let mut at = 0usize;
+        while at < slots.len() {
+            let sh = index_shard(slots[at]);
+            let mut end = at + 1;
+            while end < slots.len() && index_shard(slots[end]) == sh {
+                end += 1;
+            }
+            let run = &slots[at..end];
+            at = end;
+            if !run.iter().any(|&s| self.occupied.maybe(s)) {
+                continue;
+            }
+            let mut ix = self.index[sh].0.lock().unwrap_or_else(|e| e.into_inner());
+            for &s in run {
+                if self.occupied.maybe(s) {
+                    ix.clear_slot(s);
+                    self.occupied.set(s, false);
+                }
+            }
+        }
+    }
+
     /// [`Self::note_slot`] for a descriptor *copied* from another slot
     /// (`vkdesc::copy_views`), whose image the copier only knows from its
     /// own books and may be on its way out: an image whose retire has taken
@@ -1984,6 +2010,35 @@ mod tests {
     /// moves it or changes its kind, a cleared slot leaves, `forget_image`
     /// returns exactly the image's slots with their kinds, and freed ids are
     /// reused without mixing images up.
+    #[test]
+    fn vk_cpu_slots_cleared_is_slot_cleared_of_each_one_lock_a_shard() {
+        // V3 (true Architecture A's batched image let-go): a page's slots
+        // and slots of other shards, some never noted, cleared in one call:
+        // the same index as `slot_cleared` of each.
+        let one = ViewCache::new();
+        let many = ViewCache::new();
+        let (a, b) = (img(0xA0), img(0xB0));
+        let far = 128 * 64 + 5;
+        let noted = [3u32, 4, 5, 127, 128, 130, far, far + 1];
+        for c in [&one, &many] {
+            for &s in &noted {
+                c.note_slot(if s % 2 == 0 { a } else { b }, s, NullKind::SampledImage);
+            }
+        }
+        let clear = [3u32, 5, 6, 127, 128, far + 1];
+        for &s in &clear {
+            one.slot_cleared(s);
+        }
+        many.slots_cleared(&clear);
+        many.slots_cleared(&[]);
+        for s in (0..260).chain(far - 2..far + 4) {
+            assert_eq!(one.slot_image(s), many.slot_image(s), "slot {s}");
+            assert_eq!(one.occupied.maybe(s), many.occupied.maybe(s), "slot {s}");
+        }
+        assert!(many.slot_image(4).is_some() && many.slot_image(far).is_some());
+        assert!(many.slot_image(5).is_none() && many.slot_image(128).is_none());
+    }
+
     #[test]
     fn compact_index_moves_clears_and_recycles_ids() {
         let cache = ViewCache::new();

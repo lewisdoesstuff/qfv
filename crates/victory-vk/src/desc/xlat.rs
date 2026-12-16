@@ -8,8 +8,15 @@
 //! words), the decode, the placed-buffer shape and view-dictionary lookups,
 //! the arena resolve (a sorted table, class B sections included: the sparse
 //! pool maps them linearly) and the verified `FastBufDesc` packing of binding
-//! 0 and the strides entry. Everything else (textures, typed buffers, TLAS,
-//! a slot whose CPU state must be torn down) stays on the CPU path.
+//! 0 and the strides entry (H19's 16-byte rows for constant buffer views:
+//! [`cbv_rows`]). V3: a typed buffer view's dictionary entry carries its texel
+//! descriptor (packed by the CPU for the card address it resolves to), which
+//! the card puts in binding 1 (the texel array) beside binding 0's storage
+//! descriptor; binding 1 gets the texel null under any other record once it
+//! held one (`ST_TEXEL`); a null plan's entry is binding 0's null. Everything
+//! else (textures, TLAS, samplers, a slot whose CPU state must be torn down)
+//! stays on the CPU path. The CPU's own writes of binding 1 of a slot the card
+//! may have written ([`XCore::tx`]) go behind the card's (TEXEL ops).
 //!
 //! **Ownership.** Each slot is the CPU's or the card's ([`XCore::gpu`]). A
 //! card slot's CPU shadows (binding 0, the strides entry, the sync's kind and
@@ -66,10 +73,12 @@ pub const ARENA_VERSIONS: usize = 3;
 pub const SHAPE_CAP: usize = 1 << 16;
 /// View-dictionary entries (two ways each, by generation parity).
 pub const DICT_CAP: usize = 1 << 18;
+/// Bytes of one dictionary way ([`DictEntry`]: three `uvec4`s).
+pub const DICT_ENTRY: usize = 48;
 /// The program's statistics words.
-pub const STATS_WORDS: usize = 16;
-/// The program's parameters (bytes).
-const PARAMS_BYTES: usize = 128;
+pub const STATS_WORDS: usize = 24;
+/// The program's parameters (bytes; 144 used).
+const PARAMS_BYTES: usize = 256;
 
 /// Header words of a run (`u32`s).
 pub mod hdr {
@@ -88,12 +97,16 @@ pub mod hdr {
     /// The lane carries a CPU write of the strides entry (its bytes 16..20:
     /// the stride, 20..28: the title address).
     pub const LIT_ST: usize = 24;
+    /// V3: a seeded lane's binding 1 (the texel array) may hold a texel
+    /// descriptor the CPU wrote (its kind byte had `HAS_TEXEL`): the card
+    /// nulls it when the slot's record is not a typed buffer view.
+    pub const SEED_TEXEL: usize = 28;
     /// Header words a run's reservation clears.
-    pub const USED: usize = 28;
+    pub const USED: usize = 32;
 }
 
 /// The program's statistic words (`xlat.comp` `S_*`).
-pub const STAT_NAMES: [&str; 15] = [
+pub const STAT_NAMES: [&str; 20] = [
     "scanned",
     "unchanged",
     "cbv",
@@ -109,14 +122,82 @@ pub const STAT_NAMES: [&str; 15] = [
     "masked",
     "empty",
     "lane",
+    // V3: a typed buffer view's binding 0 and binding 1 (its texel
+    // descriptor), a null entry of the dictionary, binding 1 nulled under a
+    // record that is not a typed view, a TEXEL op, a typed view whose card
+    // address moved since its descriptor was packed (deferred).
+    "texel",
+    "dict_null",
+    "texel_null",
+    "texel_op",
+    "texel_moved",
 ];
 
 /// The card's per-slot state bits (`gstate[slot].w`).
 pub const ST_VALID: u32 = 1;
 pub const ST_KIND: u32 = 2;
+/// V3: binding 1 (the texel array) holds a texel descriptor the card or the
+/// seeding CPU wrote.
+pub const ST_TEXEL: u32 = 4;
 
 /// The op type of a strides entry write (`xlat.comp` `OP_STRIDE`).
 pub const OP_STRIDE: u32 = 8;
+/// V3: the op type of a binding 1 write (`xlat.comp` `OP_TEXEL`, two
+/// entries as a LITERAL: the descriptor's 16 bytes).
+pub const OP_TEXEL: u32 = 9;
+
+/// V3: a dictionary way's flags ([`DictEntry::flags`]).
+/// A constant buffer view (no strides entry; H19's 16-byte rows).
+pub const DF_CBV: u32 = 1;
+/// A typed buffer view: binding 0 a storage descriptor, binding 1 the
+/// entry's packed texel descriptor (valid while the view resolves to
+/// [`DictEntry::card`]; else the slot is deferred to the CPU).
+pub const DF_TEXEL: u32 = 2;
+/// Binding 0 gets the entry's bytes as they are (a null of the plan's
+/// kind); no resolve.
+pub const DF_NULL: u32 = 4;
+/// With [`DF_NULL`]: the strides entry is `(stride, va)` (a zero-length
+/// buffer view), else cleared.
+pub const DF_STRIDES: u32 = 8;
+
+/// V3: one way of the view dictionary as the card reads it (`xlat.comp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DictEntry {
+    pub va: u64,
+    pub len: u32,
+    pub stride: u32,
+    pub flags: u32,
+    /// [`DF_TEXEL`]: the card address `bytes` were packed for.
+    pub card: u64,
+    /// [`DF_TEXEL`]: the texel descriptor; [`DF_NULL`]: binding 0's bytes.
+    pub bytes: [u8; 16],
+}
+
+impl DictEntry {
+    /// A plain buffer view of `len` bytes at title `va` (a constant buffer
+    /// view, or a storage one with `stride`).
+    pub fn plain(va: u64, len: u32, stride: u32, cbv: bool) -> DictEntry {
+        DictEntry {
+            va,
+            len,
+            stride,
+            flags: if cbv { DF_CBV } else { 0 },
+            ..Default::default()
+        }
+    }
+}
+
+/// H19 (`cbv_vec4::cbv_range`) as the card makes it for a resolved constant
+/// buffer view: on 16 bytes and whole rows when `on`.
+pub fn cbv_rows(on: bool, card: u64, len: u32) -> (u64, u32) {
+    if !on || len == 0 || (card | u64::from(len)) & 15 == 0 {
+        return (card, len);
+    }
+    let off = (card & 15) as u32;
+    // (u32 as the card's; a length within 30 bytes of 4 GiB, which no
+    // constant buffer view has, wraps there too)
+    (card - u64::from(off), len.wrapping_add(off + 15) & !15)
+}
 
 /// `VICTORY_VK_GPU_DESC_XLAT` (on unless `0` / `off` / `false`; read once).
 pub fn requested() -> bool {
@@ -220,6 +301,13 @@ pub struct XCore {
     pub stale_b0: Bits,
     /// The CPU owns the slot but its strides shadow is stale.
     pub stale_st: Bits,
+    /// V3: the card may have written the slot's binding 1 (the texel
+    /// array) since the CPU last did: its texel shadow is stale, and the
+    /// CPU's next write of binding 1 is made behind the card's
+    /// ([`super::gpu::Core::cpu_write_texel`]).
+    pub tx: Bits,
+    /// V3: per slot, the last TEXEL op (an `OpRef`).
+    pub tx_at: Box<[AtomicU64]>,
     /// Per group: its live run ([`G_LOCK`] etc.).
     groups: Box<[AtomicU64]>,
     /// Per slot: the last STRIDE op (an `OpRef`, as B4's `op_at`).
@@ -271,6 +359,8 @@ impl XCore {
             gpu: Bits::new(slots as usize, false),
             stale_b0: Bits::new(slots as usize, false),
             stale_st: Bits::new(slots as usize, false),
+            tx: Bits::new(slots as usize, false),
+            tx_at: (0..slots).map(|_| AtomicU64::new(0)).collect(),
             groups: (0..slots.div_ceil(GROUP_SLOTS))
                 .map(|_| AtomicU64::new(0))
                 .collect(),
@@ -328,7 +418,10 @@ impl XCore {
     /// destination: victory-gpu's `copy_views` stages those instead).
     #[inline]
     pub fn owned(&self, slot: u32) -> bool {
-        self.gpu.get(slot) || self.stale_b0.get(slot) || self.stale_st.get(slot)
+        self.gpu.get(slot)
+            || self.stale_b0.get(slot)
+            || self.stale_st.get(slot)
+            || self.tx.get(slot)
     }
 
     fn group_lock(&self, g: usize) -> u64 {
@@ -515,10 +608,13 @@ impl XCore {
                 // over in the old run must still be reset).
                 let seed = self.hdr(old, hdr::SEED + w).load(Ordering::Relaxed);
                 let kind = self.hdr(old, hdr::SEED_KIND + w).load(Ordering::Relaxed);
+                let texel = self.hdr(old, hdr::SEED_TEXEL + w).load(Ordering::Relaxed);
                 self.hdr(idx, hdr::SEED + w)
                     .fetch_or(seed, Ordering::Relaxed);
                 self.hdr(idx, hdr::SEED_KIND + w)
                     .fetch_or(kind & seed, Ordering::Relaxed);
+                self.hdr(idx, hdr::SEED_TEXEL + w)
+                    .fetch_or(texel & seed, Ordering::Relaxed);
                 // The old run is cancelled whole.
                 self.hdr(old, hdr::SKIP + w)
                     .store(u32::MAX, Ordering::Release);
@@ -691,22 +787,23 @@ impl Run<'_> {
     }
 
     /// The card's state of `lane`'s slot starts over (handed to the card
-    /// now): no last words, `kind` whether it holds a buffer descriptor.
+    /// now): no last words, `kind` whether it holds a buffer descriptor,
+    /// `texel` whether binding 1 may hold a texel descriptor (the card nulls
+    /// it under a record that is not a typed view).
     #[inline]
-    pub fn seed(&self, lane: u32, kind: bool) {
+    pub fn seed(&self, lane: u32, kind: bool, texel: bool) {
         let w = (lane >> 5) as usize;
         let b = 1 << (lane & 31);
         self.x
             .hdr(self.idx, hdr::SEED + w)
             .fetch_or(b, Ordering::Relaxed);
-        if kind {
-            self.x
-                .hdr(self.idx, hdr::SEED_KIND + w)
-                .fetch_or(b, Ordering::Relaxed);
-        } else {
-            self.x
-                .hdr(self.idx, hdr::SEED_KIND + w)
-                .fetch_and(!b, Ordering::Relaxed);
+        for (word, on) in [(hdr::SEED_KIND, kind), (hdr::SEED_TEXEL, texel)] {
+            let h = self.x.hdr(self.idx, word + w);
+            if on {
+                h.fetch_or(b, Ordering::Relaxed);
+            } else {
+                h.fetch_and(!b, Ordering::Relaxed);
+            }
         }
     }
 
@@ -898,6 +995,14 @@ pub struct XlatGpu {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     strides_buffer: vk::Buffer,
+    /// V3: the heap's buffer, binding 1's offset in it and its stride
+    /// (the TEXEL ops that found no room are copies there); stride 0: the
+    /// heap has no texel array (no texel entries).
+    heap_buffer: vk::Buffer,
+    b1_offset: u64,
+    b1_stride: u32,
+    /// H19's `cbv_vec4` as the program was set up with it.
+    cbv_vec4: bool,
     last_stats: Mutex<[u32; STATS_WORDS]>,
     /// The card state and statistics were zeroed (the first prelude's
     /// fill: device memory starts undefined).
@@ -929,6 +1034,18 @@ pub struct XlatSetup {
     pub packing: super::gpu::Packing,
     pub null_storage: [u8; 16],
     pub lazy: bool,
+    /// H19: heap constant buffer views on 16 bytes and whole rows
+    /// (`cbv_vec4::heap_cbv_vec4`), as `cbv_vec4::cbv_range` makes them.
+    pub cbv_vec4: bool,
+    /// V3: binding 1 (the texel array): the heap's buffer, its device
+    /// address (0: no texel array), its offset in the buffer, its stride
+    /// (the driver's texel descriptor size, a multiple of 4 up to 16) and
+    /// the texel null the CPU writes there.
+    pub heap_buffer: vk::Buffer,
+    pub b1: u64,
+    pub b1_offset: u64,
+    pub b1_stride: u32,
+    pub texel_null: [u8; 16],
 }
 
 impl XlatGpu {
@@ -945,7 +1062,7 @@ impl XlatGpu {
             let stage = take(host_buf(dev, (STAGE_RUNS * RUN_BYTES) as u64, ssbo))?;
             let params = take(host_buf(dev, PARAMS_BYTES as u64, ssbo))?;
             let shapes = take(host_buf(dev, (SHAPE_CAP * 16) as u64, ssbo))?;
-            let dict = take(host_buf(dev, (DICT_CAP * 2 * 32) as u64, ssbo))?;
+            let dict = take(host_buf(dev, (DICT_CAP * 2 * DICT_ENTRY) as u64, ssbo))?;
             let gstate = take(dev_buf(
                 dev,
                 u64::from(s.slots.max(1)) * 16,
@@ -1006,6 +1123,11 @@ impl XlatGpu {
         put64(&mut p, s.packing.hi_mask);
         put64(&mut p, super::heap::ADDRESSES_AT);
         p[72..88].copy_from_slice(&s.null_storage);
+        let b1_stride = if s.b1 != 0 && s.b1_stride % 4 == 0 && s.b1_stride <= 16 {
+            s.b1_stride
+        } else {
+            0
+        };
         let words: [u32; 8] = [
             s.packing.len_sub as u32,
             s.slots,
@@ -1013,12 +1135,15 @@ impl XlatGpu {
             u32::from(s.lazy),
             SHAPE_CAP as u32,
             DICT_CAP as u32,
-            0,
-            0,
+            u32::from(s.cbv_vec4),
+            b1_stride,
         ];
         for (i, w) in words.iter().enumerate() {
             p[88 + i * 4..92 + i * 4].copy_from_slice(&w.to_le_bytes());
         }
+        let b1 = if b1_stride != 0 { s.b1 } else { 0 };
+        p[120..128].copy_from_slice(&b1.to_le_bytes());
+        p[128..144].copy_from_slice(&s.texel_null);
         // SAFETY: mapped, `PARAMS_BYTES` bytes.
         unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), params.mapped, PARAMS_BYTES) };
         // The program.
@@ -1106,6 +1231,10 @@ impl XlatGpu {
             layout,
             pipeline,
             strides_buffer: s.strides_buffer,
+            heap_buffer: s.heap_buffer,
+            b1_offset: s.b1_offset,
+            b1_stride,
+            cbv_vec4: s.cbv_vec4,
             last_stats: Mutex::new([0; STATS_WORDS]),
             zeroed: std::sync::atomic::AtomicBool::new(false),
         })
@@ -1213,31 +1342,75 @@ impl XlatGpu {
         true
     }
 
-    /// View-dictionary entry `i` (way `generation & 1`): a plain buffer
-    /// view of `len` bytes at title `va` (a constant buffer view, or a
-    /// storage one with `stride`).
-    pub fn put_dict(&self, i: u32, generation: u32, va: u64, len: u32, stride: u32, cbv: bool) {
-        let at = (i as usize * 2 + (generation & 1) as usize) * 32;
-        if at + 32 > DICT_CAP * 64 {
+    /// View-dictionary entry `i` (way `generation & 1`): `e` (a plain
+    /// buffer view, a typed one with its packed texel descriptor, or a null).
+    pub fn put_dict(&self, i: u32, generation: u32, e: &DictEntry) {
+        let at = (i as usize * 2 + (generation & 1) as usize) * DICT_ENTRY;
+        if at + DICT_ENTRY > DICT_CAP * 2 * DICT_ENTRY {
             return;
         }
-        let w: [u32; 8] = [
-            0,
-            va as u32,
-            (va >> 32) as u32,
-            len,
-            stride,
-            u32::from(cbv),
-            0,
-            0,
-        ];
+        let mut w = [0u32; DICT_ENTRY / 4];
+        w[1] = e.va as u32;
+        w[2] = (e.va >> 32) as u32;
+        w[3] = e.len;
+        w[4] = e.stride;
+        w[5] = e.flags;
+        w[6] = e.card as u32;
+        w[7] = (e.card >> 32) as u32;
+        for k in 0..4 {
+            w[8 + k] = u32::from_le_bytes(e.bytes[k * 4..k * 4 + 4].try_into().unwrap());
+        }
         // SAFETY: mapped, inside the table; the generation word is stored
         // last (a batch only names this way once it is done being written).
         unsafe {
             let p = self.dict.mapped.add(at);
-            std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), p, 32);
+            std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), p, DICT_ENTRY);
             AtomicU32::from_ptr(p.cast::<u32>()).store(generation, Ordering::Release);
         }
+    }
+
+    /// The dictionary way entry `i`, `generation` names, as written
+    /// (`None`: the way holds another generation).
+    pub fn dict_entry(&self, i: u32, generation: u32) -> Option<DictEntry> {
+        let at = (i as usize * 2 + (generation & 1) as usize) * DICT_ENTRY;
+        if at + DICT_ENTRY > DICT_CAP * 2 * DICT_ENTRY {
+            return None;
+        }
+        let mut w = [0u32; DICT_ENTRY / 4];
+        // SAFETY: mapped, inside the table (host memory, cached).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.dict.mapped.add(at),
+                w.as_mut_ptr().cast::<u8>(),
+                DICT_ENTRY,
+            )
+        };
+        if w[0] != generation {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        for k in 0..4 {
+            bytes[k * 4..k * 4 + 4].copy_from_slice(&w[8 + k].to_le_bytes());
+        }
+        Some(DictEntry {
+            va: u64::from(w[1]) | u64::from(w[2]) << 32,
+            len: w[3],
+            stride: w[4],
+            flags: w[5],
+            card: u64::from(w[6]) | u64::from(w[7]) << 32,
+            bytes,
+        })
+    }
+
+    /// V3: whether the program writes binding 1 (the heap has a texel array
+    /// of a stride it handles): typed buffer views may go to the card.
+    pub fn has_texel(&self) -> bool {
+        self.b1_stride != 0
+    }
+
+    /// H19: whether the program puts constant buffer views on 16-byte rows.
+    pub fn cbv_vec4(&self) -> bool {
+        self.cbv_vec4
     }
 
     /// The card's statistics since the last call (wrapping differences of
@@ -1277,6 +1450,7 @@ impl XlatGpu {
         ops_addr: u64,
         ops: usize,
         st_overflow: &[(u32, u32, u64)],
+        tx_overflow: &[(u32, [u32; 4])],
     ) {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -1378,11 +1552,31 @@ impl XlatGpu {
             // SAFETY: as above.
             unsafe { d.cmd_dispatch(cb, (ops as u32).div_ceil(128), 1, 1) };
         }
-        if !st_overflow.is_empty() {
+        if !st_overflow.is_empty() || (!tx_overflow.is_empty() && self.b1_stride != 0) {
             barrier(
                 (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE),
                 (S::ALL_TRANSFER, A::TRANSFER_WRITE),
             );
+        }
+        if self.b1_stride != 0 {
+            for &(slot, w) in tx_overflow {
+                let mut b = [0u8; 16];
+                for (k, x) in w.iter().enumerate() {
+                    b[k * 4..k * 4 + 4].copy_from_slice(&x.to_le_bytes());
+                }
+                // SAFETY: the heap has TRANSFER_DST; `b1_stride` bytes (a
+                // multiple of 4) at a 4-aligned offset inside binding 1.
+                unsafe {
+                    d.cmd_update_buffer(
+                        cb,
+                        self.heap_buffer,
+                        self.b1_offset + u64::from(slot) * u64::from(self.b1_stride),
+                        &b[..self.b1_stride as usize],
+                    )
+                };
+            }
+        }
+        if !st_overflow.is_empty() {
             for &(slot, stride, addr) in st_overflow {
                 if slot >= super::heap::STRIDES_COUNT {
                     continue;
@@ -1467,12 +1661,85 @@ mod tests {
         assert!(spv::GLSL.contains("const uint OP_STRIDE = 8u;"));
         assert_eq!(std::mem::size_of::<Push>(), 40);
         assert_eq!(std::mem::size_of::<ArenaEntry>(), 32);
-        assert_eq!(STAT_NAMES.len(), 15);
+        assert_eq!(STAT_NAMES.len(), 20);
         assert!(STAT_NAMES.len() <= STATS_WORDS);
         assert!(spv::GLSL.contains("const uint S_LANE = 14u;"));
+        assert!(spv::GLSL.contains("const uint S_MOVED = 19u;"));
+        assert!(spv::GLSL.contains("const uint S_COUNT = 20u;"));
         assert!(spv::GLSL.contains("h.v[20u + word]") && spv::GLSL.contains("h.v[24u + word]"));
-        assert_eq!((hdr::LIT_B0, hdr::LIT_ST), (20, 24));
+        assert!(spv::GLSL.contains("h.v[28u + word]"));
+        assert_eq!((hdr::LIT_B0, hdr::LIT_ST, hdr::SEED_TEXEL), (20, 24, 28));
         assert!(hdr::USED * 4 <= RUN_HDR);
+        // V3's dictionary ways, flags, state bits and op type.
+        assert!(spv::GLSL.contains("const uint DICT_ENTRY = 48u;"));
+        assert_eq!(DICT_ENTRY, 48);
+        for (name, v) in [
+            ("DF_CBV", DF_CBV),
+            ("DF_TEXEL", DF_TEXEL),
+            ("DF_NULL", DF_NULL),
+            ("DF_STRIDES", DF_STRIDES),
+            ("ST_TEXEL", ST_TEXEL),
+            ("OP_TEXEL", OP_TEXEL),
+        ] {
+            assert!(
+                spv::GLSL.contains(&format!("const uint {name} = {v}u;")),
+                "{name}"
+            );
+        }
+        // The parameters: `cbv_vec4`, binding 1's stride and address, the
+        // texel null, after the first 112 bytes.
+        assert!(spv::GLSL.contains("uint cbv_vec4;\n    uint b1_stride;\n    uint64_t b1;"));
+        assert!(PARAMS_BYTES >= 144);
+    }
+
+    #[test]
+    fn vk_cpu_xlat_cbv_rows_are_h19s_cbv_range() {
+        // The card's 16-byte rows of a resolved constant buffer view are
+        // `cbv_vec4::on_rows` bit for bit, and as given with the switch off.
+        for card in [
+            0x1_0000_0100u64,
+            0x1_0000_0104,
+            0x1_0000_0108,
+            0x1_0000_010c,
+        ] {
+            for len in [0u32, 4, 12, 16, 20, 252, 256, 0x1_0000] {
+                let want = crate::desc::cbv_vec4::on_rows(card, u64::from(len));
+                let got = cbv_rows(true, card, len);
+                assert_eq!((got.0, u64::from(got.1)), want, "{card:#x} {len}");
+                assert_eq!(cbv_rows(false, card, len), (card, len));
+            }
+        }
+    }
+
+    #[test]
+    fn vk_cpu_xlat_seeds_carry_the_texel_bit_through_a_merge() {
+        let (_m, x) = core(1024);
+        let mut o = XOpen::default();
+        x.reopen(&mut o, &|_| true);
+        {
+            let r = x.stage(&o, 1, 2, 0, 64).expect("room");
+            r.seed(3, true, true);
+            r.seed(4, true, false);
+            r.seed(5, false, true);
+            r.seed(5, true, false);
+        }
+        let second = x.stage(&o, 1, 2, 32, 96).expect("room").index();
+        assert_eq!(
+            x.hdr(second, hdr::SEED).load(Ordering::Relaxed),
+            1 << 3 | 1 << 4 | 1 << 5
+        );
+        assert_eq!(
+            x.hdr(second, hdr::SEED_TEXEL).load(Ordering::Relaxed),
+            1 << 3,
+            "a reseed clears the texel bit"
+        );
+        // A run's reservation clears the texel seeds with the rest.
+        let third = x.stage(&o, 1, 5, 0, 8).expect("room").index();
+        assert_eq!(x.hdr(third, hdr::SEED_TEXEL).load(Ordering::Relaxed), 0);
+        // The texel shadow's ownership counts as the card's for copies.
+        assert!(!x.owned(9));
+        x.tx.set(9);
+        assert!(x.owned(9));
     }
 
     #[test]
@@ -1594,7 +1861,7 @@ mod tests {
             r.records()[5 * 32] = 0xaa;
             r.records()[40 * 32] = 0xbb;
             r.mask(5);
-            r.seed(40, true);
+            r.seed(40, true, false);
             r.index()
         };
         // A slot write masks the slot in the group's open run.
