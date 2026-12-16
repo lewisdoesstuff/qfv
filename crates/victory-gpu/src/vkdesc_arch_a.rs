@@ -1,0 +1,1439 @@
+//! True Architecture A (`VICTORY_VK_GPU_DESC_XLAT`, on unless `=0` / `off`):
+//! the descriptor sync's plain slots are **decoded on the card**. See
+//! `victory_vk::desc::xlat` for the card's program, the runs, the ownership
+//! bits and the ordering rules.
+//!
+//! Per dirty page of the claimed view heap ([`page`]), per 128-slot group:
+//! the page's records are copied (4 KiB, from the sync's own frozen copy of
+//! the page) into a staging run of the open batch, and a one-load pre-filter
+//! sorts each record:
+//!
+//! - **Done here** (a CPU slot, nothing to write; as the CPU path's top does
+//!   it): an unchanged record (its fingerprint seen; the texture use stamp),
+//!   a record not ours over an empty slot or (`VICTORY_VK_DESC_LAZY_NOT_OURS`)
+//!   a nonzero one over any slot (its fingerprint noted).
+//! - **The card's** (nothing else on the CPU): a record that is not ours
+//!   (zeros, garbage), a constant buffer view, a placed raw or structured
+//!   buffer view whose shape is on the card, a table entry whose plan is a
+//!   plain buffer view (the view dictionary). Class B sections too: the
+//!   sparse pool maps them linearly, and their pages are pinned at the view's
+//!   creation (`VICTORY_VK_CREATE_TIME_PIN`, required). Over a slot the card
+//!   owns: nothing at all. Over a CPU slot whose state is plain (no image,
+//!   texel, BDA record, structure, texture id): the slot is handed over
+//!   (seeded with whether it holds a buffer descriptor). A buffer view over a
+//!   CPU slot holding a plain image (no texel, BDA record or structure) is
+//!   handed over too, its image let go of here first (the reverse map and the
+//!   view index, binding 2's null, its title range), as the CPU path does
+//!   before it writes a buffer over an image.
+//! - **The CPU's** (masked in the run): textures, typed buffers, TLAS, an
+//!   unknown shape or a dead table entry, and any record over a CPU slot that
+//!   holds state the CPU must undo. A card slot taken back gets the CPU's
+//!   conservative state (no fingerprint, a storage buffer with a strides
+//!   entry), so the CPU path rewrites all of binding 0 and the strides entry,
+//!   in the group's open run's lane (`XCore::take_slot_lit`: the card makes
+//!   them, in single-writer order behind its earlier writes).
+//!
+//! The CPU slots of a page then run the CPU path once ([`sync_page_body`],
+//! inner) over the pre-filter's list, their words and fingerprints decoded.
+//!
+//! Copies (`copy_views`) into or out of card slots stage their destination
+//! records the same way; a single record (`mirror`) over a card slot is staged
+//! alone. Slots the card deferred (unbound arenas) are synced by the CPU at
+//! the next page ([`take_deferred`]).
+//!
+//! `VICTORY_VK_GPU_DESC_XLAT_VERIFY=1`: every card slot's expected binding 0
+//! and strides entry is made by the CPU path's own resolve and packing (the
+//! sync's address table snapshot) and compared with what the card wrote once
+//! its batch is done (`verify_mismatches`, the first ones in full). A slot
+//! staged again by a later batch since (whose prelude may have run already),
+//! or deferred by the card (the CPU syncs it again), is skipped.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use victory_vk::desc::gpu::{GpuDesc, Writer};
+use victory_vk::desc::xlat::{self as xl, GROUP_SLOTS, XCore, XlatGpu};
+
+use super::*;
+
+// ---- switches ------------------------------------------------------------------
+
+std::thread_local! {
+    /// Set while this thread runs the CPU path for slots the pre-filter
+    /// left to it (no staging inside).
+    static INNER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with the CPU path's own handling (no staging).
+fn inner<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let _ = INNER.try_with(|c| c.set(self.0));
+        }
+    }
+    let was = INNER.try_with(|c| c.replace(true)).unwrap_or(true);
+    let _r = Reset(was);
+    f()
+}
+
+#[inline(always)]
+fn in_inner() -> bool {
+    INNER.try_with(Cell::get).unwrap_or(true)
+}
+
+/// The card's writer, when true Architecture A runs this sync: the writer
+/// is on, create-time pins are on (class B on the card), and nothing the
+/// pre-filter does not mirror is on (the bindless view table, the sync's
+/// A/B, the view split's timers).
+#[inline]
+pub(super) fn on(b: &Backend) -> Option<(&GpuDesc, &XlatGpu, &XCore)> {
+    let g = b.heap.gpu_desc()?;
+    let xg = g.xlat.as_ref()?;
+    let x = g.core.x.as_ref()?;
+    if !crate::create_pin::on() || bindless::on() || sync_ab_mask() != 0 || view_split_on() {
+        once_off();
+        return None;
+    }
+    Some((g, xg, x))
+}
+
+fn once_off() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    once(&SAID, || {
+        let why = if !crate::create_pin::on() {
+            "VICTORY_VK_CREATE_TIME_PIN is off (class B slots pin per slot)"
+        } else if bindless::on() {
+            "the bindless view table is on"
+        } else if sync_ab_mask() != 0 {
+            "VICTORY_VK_SYNC_AB is set"
+        } else {
+            "VICTORY_VK_VIEW_SPLIT is on"
+        };
+        tracing::info!(why, "vk true-arch-a: the sync stays on the CPU");
+        eprintln!("victory-vk: true-arch-a: the sync stays on the CPU: {why}");
+    });
+}
+
+/// Whether the card owns `slot` (its sync state is stale).
+#[inline]
+pub(super) fn gpu_owned(b: &Backend, slot: u32) -> bool {
+    b.heap
+        .gpu_desc()
+        .and_then(|g| g.core.x.as_ref())
+        .is_some_and(|x| x.gpu.get(slot))
+}
+
+// ---- counters ----------------------------------------------------------------------
+
+const C_FLUSHES: usize = 0;
+const C_PAGES: usize = 1;
+const C_SLOTS: usize = 2;
+const C_STAGE_BYTES: usize = 3;
+const C_COPY_NS: usize = 4;
+const C_PREFILTER_NS: usize = 5;
+const C_GPU: usize = 6;
+const C_EXC_TEX: usize = 7;
+const C_EXC_CLASS_B: usize = 8;
+const C_EXC_STATE: usize = 9;
+const C_EXC_OTHER: usize = 10;
+const C_CLAIMS: usize = 11;
+const C_RELEASES: usize = 12;
+const C_REPOINTS: usize = 13;
+const C_FALLBACK: usize = 14;
+const C_COPIES: usize = 15;
+const C_SINGLES: usize = 16;
+const C_DEFERRED: usize = 17;
+const C_VERIFY_OK: usize = 18;
+const C_VERIFY_BAD: usize = 19;
+const C_VERIFY_SKIP: usize = 20;
+const C_CPU_NS: usize = 21;
+const C_EXC_DICT_IMG: usize = 22;
+const C_EXC_DICT_TEXEL: usize = 23;
+const C_EXC_DICT_BUSY: usize = 24;
+const C_EXC_DICT_CAP: usize = 25;
+/// Done by the pre-filter on CPU slots: unchanged records, and records not
+/// ours over an empty slot or (lazy) nonzero ones.
+const C_CPU_UNCH: usize = 26;
+const C_CPU_LAZY: usize = 27;
+/// Buffer views handed over from a CPU slot holding an image (its image
+/// let go of here).
+const C_IMG_CLAIMS: usize = 28;
+/// The CPU path's calls (one a page with CPU slots).
+const C_CPU_CALLS: usize = 29;
+/// VERIFY: skipped as staged again by a later batch, or deferred.
+const C_VERIFY_LATER: usize = 30;
+const C_VERIFY_DEFER: usize = 31;
+const N: usize = 32;
+static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+#[inline]
+fn add(i: usize, n: u64) {
+    if n != 0 {
+        COUNTS[i].fetch_add(n, Relaxed);
+    }
+}
+
+/// A sync of the heaps began (the 10 s line's `flushes`).
+pub(crate) fn count_flush() {
+    add(C_FLUSHES, 1);
+}
+
+/// A repoint's slots (the CPU path's, behind any pending card write).
+pub(crate) fn count_repoints(slots: u64) {
+    add(C_REPOINTS, slots);
+}
+
+// ---- the pre-filter ------------------------------------------------------------------
+
+/// Why a dictionary record stays on the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DictWhy {
+    /// A texture view (an image descriptor).
+    Img,
+    /// A typed buffer, a structure or any other view that is not a plain
+    /// buffer.
+    Texel,
+    /// Its generation's way is still read by a batch in flight.
+    Busy,
+    /// Past the card's dictionary, or the record names no live entry.
+    Cap,
+}
+
+/// What a record over a slot needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Card,
+    Tex,
+    Dict(DictWhy),
+    Other,
+}
+
+/// `dict_state`'s states (`generation << 2 | state`): on the card in way
+/// `generation & 1`; the CPU's, a texture view; the CPU's, anything else.
+const D_CARD: u64 = 1;
+const D_IMG: u64 = 2;
+const D_OTHER: u64 = 3;
+
+/// Whether dictionary record `words` (no plain buffer plan) names a texture
+/// view (once per entry and generation: kept in `dict_state`).
+fn dict_is_image(words: [u32; 3]) -> bool {
+    let buffer_base =
+        |r: usize| crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64);
+    crate::descriptor::view_of_words(words)
+        .is_some_and(|v| matches!(plan(&v, buffer_base), Plan::Texture { .. }))
+}
+
+/// The record's class (one or two loads; shapes and dictionary entries are
+/// put on the card the first time a record names them).
+#[inline]
+fn classify(w: &Writer<'_>, xg: &XlatGpu, x: &XCore, words: [u32; 3]) -> Class {
+    if words[0] != crate::descriptor::VIEW_TAG {
+        return Class::Card;
+    }
+    match words[2] >> 30 {
+        1 => Class::Card,
+        2 => {
+            let (base, n) = crate::descriptor::placed_parts(words);
+            if base == 0 || n as usize >= xl::SHAPE_CAP {
+                return Class::Other;
+            }
+            let cell = &x.shape_state[n as usize];
+            match cell.load(std::sync::atomic::Ordering::Acquire) {
+                1 => Class::Card,
+                2 => Class::Other,
+                _ => match crate::descriptor::placed_shape_fast(n as usize) {
+                    Some(Some((offset, len, stride)))
+                        if len > 0
+                            && len <= u64::from(u32::MAX)
+                            && offset < 1 << 62
+                            && xg.put_shape(n as usize, offset, len as u32, stride) =>
+                    {
+                        cell.store(1, std::sync::atomic::Ordering::Release);
+                        Class::Card
+                    }
+                    Some(_) => {
+                        cell.store(2, std::sync::atomic::Ordering::Release);
+                        Class::Other
+                    }
+                    None => Class::Other,
+                },
+            }
+        }
+        3 => Class::Tex,
+        _ => {
+            let (i, generation) = (words[1], words[2]);
+            if i as usize >= xl::DICT_CAP || !crate::descriptor::record_still_names(words) {
+                return Class::Dict(DictWhy::Cap);
+            }
+            let way = i as usize * 2 + (generation & 1) as usize;
+            let cell = &x.dict_state[i as usize];
+            let st = cell.load(std::sync::atomic::Ordering::Acquire);
+            if st >> 2 == u64::from(generation) && st & 3 != 0 {
+                match st & 3 {
+                    D_CARD => {}
+                    D_IMG => return Class::Dict(DictWhy::Img),
+                    _ => return Class::Dict(DictWhy::Texel),
+                }
+                let use_ = &x.dict_use[way];
+                let ser = w.serial();
+                if use_.load(Relaxed) != ser {
+                    use_.store(ser, Relaxed);
+                }
+                return Class::Card;
+            }
+            let Some(gx) = gpu::gx_of(words) else {
+                let img = dict_is_image(words);
+                cell.store(
+                    u64::from(generation) << 2 | if img { D_IMG } else { D_OTHER },
+                    std::sync::atomic::Ordering::Release,
+                );
+                return Class::Dict(if img { DictWhy::Img } else { DictWhy::Texel });
+            };
+            // The way the generation takes is rewritten only once the last
+            // batch that named it is done.
+            let use_ = &x.dict_use[way];
+            let last = use_.load(Relaxed);
+            if last != 0 && !w.done(last) {
+                return Class::Dict(DictWhy::Busy);
+            }
+            let cbv = gx.raw & 0x07 == code(NullKind::Uniform);
+            xg.put_dict(i, generation, gx.address, gx.len, gx.stride, cbv);
+            cell.store(
+                u64::from(generation) << 2 | D_CARD,
+                std::sync::atomic::Ordering::Release,
+            );
+            use_.store(w.serial(), Relaxed);
+            Class::Card
+        }
+    }
+}
+
+/// Whether a CPU slot of kind byte `k` (and texture id `tex`) holds nothing
+/// the CPU must undo before the card writes it.
+#[inline]
+fn handable(k: u8, tex: u32) -> bool {
+    tex == 0
+        && k & (HAS_TEXEL | HAS_REC | HAS_ACCEL) == 0
+        && matches!(
+            k & !(HAS_TITLE | HAS_STRIDE | HAS_TEXEL | HAS_REC | HAS_ACCEL),
+            0 | 5 | 6
+        )
+}
+
+/// Whether a CPU slot of kind byte `k` holds a plain image (sampled or
+/// storage; no texel, BDA record or structure): a buffer view over it is
+/// handed to the card once the image is let go of ([`let_image_go`]).
+#[inline]
+fn image_plain(k: u8) -> bool {
+    k & (HAS_TEXEL | HAS_REC | HAS_ACCEL) == 0 && matches!(k & 0x07, 1 | 2)
+}
+
+/// What the CPU path does to a slot that held a plain image (kind byte `k`)
+/// before it writes a buffer over it, but the write: the reverse map and the
+/// view index let go of the slot (its texture id with them), binding 2 gets
+/// the image null, a pinned title range is forgotten (create-time pins: the
+/// view's, not the slot's).
+fn let_image_go(b: &Backend, slot: u32, k: u8) {
+    leave_image(b, slot, kind_from(k));
+    b.heap.clear_image_slot(slot);
+    if k & HAS_TITLE != 0 {
+        b.heap.clear_title(slot);
+    }
+}
+
+/// [`stage`]'s pre-pass (`hand`): of slots `first..first + n` (`rec(k)`:
+/// slot `first + k`'s record), the CPU slots holding a plain image whose
+/// record is a buffer view the card takes (changed, with `top`) are let go
+/// of ([`let_image_go`]), outside the batch's and the groups' locks; listed
+/// in slot order with the words they had, for `stage` to hand to the card.
+#[allow(clippy::too_many_arguments)]
+fn let_images_go(
+    b: &Backend,
+    g: &GpuDesc,
+    xg: &XlatGpu,
+    x: &XCore,
+    first: u32,
+    n: u32,
+    rec: &dyn Fn(u32) -> Option<[u8; 32]>,
+    top: Option<Top>,
+) -> Vec<(u32, [u32; 3])> {
+    let t = table(false);
+    let mut cand: Vec<(u32, [u32; 3])> = Vec::new();
+    for k in 0..n {
+        let s = first + k;
+        let Some(meta) = t.slots.get(s as usize) else {
+            break;
+        };
+        if !image_plain(meta.kind.load(Relaxed)) {
+            continue;
+        }
+        let Some(r) = rec(k) else { continue };
+        let wd = [
+            u32::from_le_bytes(r[0..4].try_into().unwrap()),
+            u32::from_le_bytes(r[4..8].try_into().unwrap()),
+            u32::from_le_bytes(r[8..12].try_into().unwrap()),
+        ];
+        if wd[0] != crate::descriptor::VIEW_TAG
+            || x.gpu.get(s)
+            || (top.is_some() && meta.seen.load(Relaxed) == fingerprint(wd))
+        {
+            continue;
+        }
+        cand.push((s, wd));
+    }
+    if cand.is_empty() {
+        return cand;
+    }
+    {
+        // Classified under the batch's read lock (dictionary ways are
+        // stamped again by `stage` for the batch its runs go into).
+        let w = g.core.writer();
+        cand.retain(|&(_, wd)| classify(&w, xg, x, wd) == Class::Card);
+    }
+    cand.retain(|&(s, _)| {
+        // Read again: another writer of the slot may have been first.
+        let k8 = t.slots[s as usize]
+            .kind
+            .load(std::sync::atomic::Ordering::Acquire);
+        if !image_plain(k8) {
+            return false;
+        }
+        let_image_go(b, s, k8);
+        true
+    });
+    cand
+}
+
+/// The CPU's state of a card slot taken back: no record seen, a storage
+/// buffer with a strides entry (so the CPU path rewrites binding 0 and the
+/// entry, and lets nothing it never held go).
+#[inline]
+fn take_back(t: &Table, slot: u32) {
+    if let Some(m) = t.slots.get(slot as usize) {
+        m.seen.store(0, Relaxed);
+        m.kind.store(
+            code(NullKind::Storage) | HAS_STRIDE,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+/// A record's first three words.
+#[inline(always)]
+fn words32(r: &[u8; 32]) -> [u32; 3] {
+    [
+        u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
+        u32::from_le_bytes([r[4], r[5], r[6], r[7]]),
+        u32::from_le_bytes([r[8], r[9], r[10], r[11]]),
+    ]
+}
+
+/// The CPU's slots of a staging, in slot order: each with its words and
+/// fingerprint when the pre-filter decoded them (else zeros: read again;
+/// only past the card's slots, outside [`Listed`]'s decoded range).
+#[derive(Default)]
+struct Cpu {
+    items: Vec<w31::W31Item>,
+}
+
+impl Cpu {
+    #[inline]
+    fn push(&mut self, slot: u32, decoded: Option<([u32; 3], u64)>) {
+        let (words, fp) = decoded.unwrap_or(([0; 3], 0));
+        self.items.push(w31::W31Item { slot, words, fp });
+    }
+}
+
+/// Per-staging tallies.
+#[derive(Default)]
+struct Tally {
+    gpu: u64,
+    tex: u64,
+    dict: [u64; 4],
+    state: u64,
+    other: u64,
+    claims: u64,
+    img_claims: u64,
+    releases: u64,
+    unch: u64,
+    lazy: u64,
+}
+
+/// The CPU path's top, as the pre-filter does it for a page's CPU slots.
+#[derive(Clone, Copy)]
+struct Top {
+    lazy: bool,
+    resid: bool,
+    frame: u32,
+}
+
+impl Top {
+    fn now() -> Top {
+        let resid = crate::vk_tex::residency_on();
+        Top {
+            lazy: desc_lazy_not_ours_on() && ab_off() & AB_LAZY == 0,
+            resid,
+            frame: if resid {
+                crate::frame::current() as u32
+            } else {
+                0
+            },
+        }
+    }
+}
+
+/// Stages slots `first..first + n` (`rec(i)`: slot `first + i`'s 32 record
+/// bytes), group by group; `hand`: CPU slots may be handed to the card;
+/// `top`: the CPU path's top is done here for CPU slots (a page's sync: the
+/// unchanged, empty and lazy records). The CPU's slots go into `cpu`. The
+/// batch serial the runs went into; `None`: the arena table could not be
+/// made current (nothing staged).
+#[allow(clippy::too_many_arguments)]
+fn stage(
+    b: &Backend,
+    g: &GpuDesc,
+    xg: &XlatGpu,
+    x: &XCore,
+    snap: &victory_vk::addr::AddrTable,
+    first: u32,
+    n: u32,
+    rec: &dyn Fn(u32) -> Option<[u8; 32]>,
+    hand: bool,
+    top: Option<Top>,
+    cpu: &mut Cpu,
+    tally: &mut Tally,
+) -> Option<u64> {
+    let t = table(false);
+    let slots = x.slots.min(t.slots.len() as u32);
+    let tag = crate::descriptor::VIEW_TAG;
+    let mut i = 0u32;
+    let t_copy = std::time::Instant::now();
+    let mut copy_ns = 0u64;
+    let mut last_use = 0u32;
+    // Buffer views over CPU slots holding plain images: the images let go of
+    // first, outside the batch's and the groups' locks (an image writer
+    // takes the reverse map's lock, then those: `leave_image` here would
+    // invert the order).
+    let torn = if hand {
+        let_images_go(
+            b,
+            g,
+            xg,
+            x,
+            first,
+            n.min(slots.saturating_sub(first)),
+            rec,
+            top,
+        )
+    } else {
+        Vec::new()
+    };
+    let mut torn_at = 0usize;
+    let serial;
+    {
+        let w = g.core.writer();
+        serial = w.serial();
+        if !xg.set_arenas(snap.seq(), snap, &|s| w.done(s)) {
+            // The CPU path takes the page whole (those let go of too).
+            for &(ts, _) in &torn {
+                t.slots[ts as usize].seen.store(0, Relaxed);
+            }
+            return None;
+        }
+        while i < n {
+            let slot = first + i;
+            let grp = slot / GROUP_SLOTS;
+            let lane0 = slot % GROUP_SLOTS;
+            let take = (GROUP_SLOTS - lane0).min(n - i);
+            if slot >= slots {
+                for k in 0..take {
+                    cpu.push(slot + k, None);
+                }
+                i += take;
+                continue;
+            }
+            let take = take.min(slots - slot);
+            let Some(mut run) = w.stage(grp, lane0, lane0 + take) else {
+                // No room: the CPU path, the card's slots taken back.
+                for k in 0..take {
+                    let s = slot + k;
+                    if w.release(s) {
+                        x.take_slot(s, w.serial(), |ser| w.done(ser));
+                        take_back(t, s);
+                        tally.releases += 1;
+                    }
+                    // One let go of already: the CPU path writes it whole.
+                    while let Some(&(ts, _)) = torn.get(torn_at)
+                        && ts <= s
+                    {
+                        torn_at += 1;
+                        t.slots[ts as usize].seen.store(0, Relaxed);
+                    }
+                    // Decoded here (the list's slots below `slots` are); a
+                    // record past the page the CPU path skips too.
+                    if let Some(r) = rec(i + k) {
+                        let wd = words32(&r);
+                        cpu.push(s, Some((wd, fingerprint(wd))));
+                    }
+                }
+                add(C_FALLBACK, u64::from(take));
+                i += take;
+                continue;
+            };
+            let tc = std::time::Instant::now();
+            let mut words = [[0u32; 3]; GROUP_SLOTS as usize];
+            // Lanes carrying the CPU's writes from an earlier run of the
+            // batch: their bytes stay unless the slot is handed over.
+            let lit: [u32; 4] = std::array::from_fn(|w| run.lit_word(w));
+            let is_lit = |lane: u32| lit[(lane >> 5) as usize] >> (lane & 31) & 1 != 0;
+            {
+                let r = run.records();
+                for k in 0..take {
+                    let lane = lane0 + k;
+                    let at = lane as usize * 32;
+                    match rec(i + k) {
+                        Some(bytes) => {
+                            if !is_lit(lane) {
+                                r[at..at + 32].copy_from_slice(&bytes);
+                            }
+                            words[lane as usize] = [
+                                u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+                                u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                                u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+                            ];
+                        }
+                        None => {
+                            if !is_lit(lane) {
+                                r[at..at + 32].fill(0);
+                            }
+                            words[lane as usize] = [u32::MAX; 3];
+                        }
+                    }
+                }
+            }
+            copy_ns += tc.elapsed().as_nanos() as u64;
+            let mut gpu_word = 0u64;
+            let mut gpu_word_at = u32::MAX;
+            // Hands `lane`'s slot to the card (its CPU state plain now).
+            let give = |run: &mut xl::Run<'_>, lane: u32, s: u32, kind: bool, k: u32| {
+                if is_lit(lane) {
+                    // The CPU's writes the lane carried are older than this
+                    // record: the card translates it instead.
+                    run.unlit(lane);
+                    if let Some(bytes) = rec(i + k) {
+                        let at = lane as usize * 32;
+                        run.records()[at..at + 32].copy_from_slice(&bytes);
+                    }
+                }
+                w.claim(s);
+                run.seed(lane, kind);
+                // Forgotten while the card has the slot: whatever takes it
+                // back syncs its record again.
+                t.slots[s as usize].seen.store(0, Relaxed);
+            };
+            for k in 0..take {
+                let lane = lane0 + k;
+                let s = slot + k;
+                let wd = words[lane as usize];
+                // The pre-pass's slot here, if any (one it listed but that is
+                // not met here is the CPU path's, written whole).
+                let mut torn_words = None;
+                while let Some(&(ts, tw)) = torn.get(torn_at)
+                    && ts <= s
+                {
+                    torn_at += 1;
+                    if ts == s {
+                        torn_words = Some(tw);
+                    } else {
+                        t.slots[ts as usize].seen.store(0, Relaxed);
+                    }
+                }
+                if wd == [u32::MAX; 3] {
+                    // A record past the page: the CPU path skips it too.
+                    if torn_words.is_some() {
+                        t.slots[s as usize].seen.store(0, Relaxed);
+                    }
+                    run.mask(lane);
+                    if w.release(s) {
+                        take_back(t, s);
+                        tally.releases += 1;
+                    }
+                    continue;
+                }
+                if s >> 6 != gpu_word_at {
+                    gpu_word_at = s >> 6;
+                    gpu_word = x.gpu.word(s);
+                }
+                let owned = gpu_word >> (s & 63) & 1 != 0;
+                let fp = fingerprint(wd);
+                if let Some(tw) = torn_words {
+                    // Classified again for this batch (a dictionary way is
+                    // stamped with the serial its run goes into).
+                    if tw == wd && classify(&w, xg, x, wd) == Class::Card {
+                        // A buffer view over the image let go of: the card's
+                        // (binding 0 holds the image's descriptor until then:
+                        // seeded as holding one).
+                        give(&mut run, lane, s, true, k);
+                        gpu_word |= 1 << (s & 63);
+                        tally.img_claims += 1;
+                        tally.gpu += 1;
+                        continue;
+                    }
+                    // The record changed since (a copy's live bytes): the CPU
+                    // path writes it whole.
+                    t.slots[s as usize].seen.store(0, Relaxed);
+                    run.mask(lane);
+                    cpu.push(s, Some((wd, fp)));
+                    tally.state += 1;
+                    continue;
+                }
+                if !owned && let Some(top) = top {
+                    // The CPU path's top: nothing to write for these.
+                    let meta = &t.slots[s as usize];
+                    if meta.seen.load(Relaxed) == fp {
+                        // A slot left lazily under words not of ours stamps
+                        // nothing.
+                        if top.resid && wd[0] == tag {
+                            let id = meta.tex.load(Relaxed);
+                            if id != 0 && id != last_use {
+                                crate::vk_tex::note_use(victory_mem::TextureId(id), top.frame);
+                                last_use = id;
+                            }
+                        }
+                        run.mask(lane);
+                        tally.unch += 1;
+                        continue;
+                    }
+                    if wd[0] != tag && (meta.kind.load(Relaxed) == 0 || (top.lazy && wd != [0; 3]))
+                    {
+                        meta.seen.store(fp, Relaxed);
+                        run.mask(lane);
+                        tally.lazy += 1;
+                        continue;
+                    }
+                }
+                let class = classify(&w, xg, x, wd);
+                if class == Class::Card {
+                    if owned {
+                        tally.gpu += 1;
+                        continue;
+                    }
+                    let meta = &t.slots[s as usize];
+                    let k8 = meta.kind.load(std::sync::atomic::Ordering::Acquire);
+                    if hand && handable(k8, meta.tex.load(Relaxed)) {
+                        if k8 & HAS_TITLE != 0 {
+                            b.heap.clear_title(s);
+                        }
+                        give(&mut run, lane, s, kind_from(k8).is_some(), k);
+                        gpu_word |= 1 << (s & 63);
+                        tally.claims += 1;
+                        tally.gpu += 1;
+                        continue;
+                    }
+                    tally.state += 1;
+                } else {
+                    match class {
+                        Class::Tex => tally.tex += 1,
+                        Class::Dict(why) => tally.dict[why as usize] += 1,
+                        _ => tally.other += 1,
+                    }
+                    if owned && w.release(s) {
+                        take_back(t, s);
+                        gpu_word &= !(1 << (s & 63));
+                        tally.releases += 1;
+                    }
+                }
+                run.mask(lane);
+                cpu.push(s, Some((wd, fp)));
+            }
+            drop(run);
+            add(C_STAGE_BYTES, u64::from(take) * 32 + xl::RUN_HDR as u64);
+            i += take;
+        }
+    }
+    // Any the pre-pass let go of but no lane met: the CPU path's, whole.
+    for &(ts, _) in torn.get(torn_at..).unwrap_or_default() {
+        t.slots[ts as usize].seen.store(0, Relaxed);
+    }
+    add(C_COPY_NS, copy_ns);
+    add(
+        C_PREFILTER_NS,
+        (t_copy.elapsed().as_nanos() as u64).saturating_sub(copy_ns),
+    );
+    Some(serial)
+}
+
+/// Counts a staging's tallies.
+fn count_tally(t: &Tally) {
+    add(C_GPU, t.gpu);
+    add(C_EXC_TEX, t.tex);
+    add(C_EXC_DICT_IMG, t.dict[DictWhy::Img as usize]);
+    add(C_EXC_DICT_TEXEL, t.dict[DictWhy::Texel as usize]);
+    add(C_EXC_DICT_BUSY, t.dict[DictWhy::Busy as usize]);
+    add(C_EXC_DICT_CAP, t.dict[DictWhy::Cap as usize]);
+    add(C_EXC_STATE, t.state);
+    add(C_EXC_OTHER, t.other);
+    add(C_CLAIMS, t.claims + t.img_claims);
+    add(C_IMG_CLAIMS, t.img_claims);
+    add(C_RELEASES, t.releases);
+    add(C_CPU_UNCH, t.unch);
+    add(C_CPU_LAZY, t.lazy);
+}
+
+/// Card slots in `slots` go back to the CPU (a page the card cannot take).
+fn release_all(g: &GpuDesc, x: &XCore, slots: impl Iterator<Item = u32>) {
+    let t = table(false);
+    let w = g.core.writer();
+    for s in slots {
+        if w.release(s) {
+            x.take_slot(s, w.serial(), |ser| w.done(ser));
+            take_back(t, s);
+            add(C_RELEASES, 1);
+        }
+    }
+}
+
+/// `sync_page_fast`'s true Architecture A: the page's records staged for the
+/// card, its CPU slots through the CPU path. `None`: not on (or the page is
+/// not the claimed view heap's); the caller runs the CPU path as before.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn page(
+    b: &'static Backend,
+    heap: &Heap,
+    page_bytes: &[u8],
+    from: usize,
+    start: u64,
+    step: u64,
+    indices: std::ops::Range<u64>,
+    mut snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+) -> Option<(u64, u64)> {
+    if in_inner() || step != 32 || heap.samplers() || indices.is_empty() {
+        return None;
+    }
+    let (g, xg, x) = on(b)?;
+    if !claimed(heap as *const Heap as usize, false) {
+        return None;
+    }
+    take_deferred(b, heap, x, snap.as_deref_mut());
+    let first = u32::try_from(indices.start).ok()?;
+    let n = u32::try_from(indices.end - indices.start).ok()?;
+    let own_snap;
+    let s: &victory_vk::addr::AddrTable = match snap.as_deref() {
+        Some(s) => s,
+        None => {
+            own_snap = b.addr();
+            &own_snap
+        }
+    };
+    let rec = |k: u32| -> Option<[u8; 32]> {
+        let handle = start + (u64::from(first) + u64::from(k)) * step;
+        let off = (handle as usize).checked_sub(from)?;
+        page_bytes.get(off..off + 32).map(|r| r.try_into().unwrap())
+    };
+    let mut cpu = Cpu::default();
+    let mut tally = Tally::default();
+    let verify = xl::verify_requested();
+    let Some(serial) = stage(
+        b,
+        g,
+        xg,
+        x,
+        s,
+        first,
+        n,
+        &rec,
+        true,
+        Some(Top::now()),
+        &mut cpu,
+        &mut tally,
+    ) else {
+        // The arena table could not be made current: the whole page on the
+        // CPU path, the card's slots taken back first.
+        release_all(g, x, first..first + n);
+        add(C_FALLBACK, u64::from(n));
+        return None;
+    };
+    count_tally(&tally);
+    add(C_PAGES, 1);
+    add(C_SLOTS, u64::from(n));
+    if verify {
+        verify_note(b, x, s, serial, first, n, &rec);
+    }
+    // The CPU's slots, through the CPU path: one call (a list's worth) for
+    // the page, their words decoded already.
+    let (mut unch, mut chg) = (tally.gpu + tally.unch + tally.lazy, 0u64);
+    if !cpu.items.is_empty() {
+        let tc = std::time::Instant::now();
+        let hi = x.slots.min(table(false).slots.len() as u32);
+        inner(|| {
+            for items in cpu.items.chunks(w31::LIST) {
+                let (u, c) = sync_page_body(
+                    b,
+                    heap,
+                    page_bytes,
+                    from,
+                    start,
+                    step,
+                    indices.clone(),
+                    snap.as_deref_mut(),
+                    Some(Listed { items, lo: 0, hi }),
+                );
+                add(C_CPU_CALLS, 1);
+                unch += u;
+                chg += c;
+            }
+        });
+        add(C_CPU_NS, tc.elapsed().as_nanos() as u64);
+    }
+    Some((unch, chg))
+}
+
+/// `copy_views` of `count` records into slots `to..` (the title's bytes at
+/// `dst` copied already) when a source or destination slot is the card's:
+/// the destinations' records are staged like a page's. True: done.
+pub(super) fn copy(b: &'static Backend, heap: &Heap, to: u32, dst: u64, count_: u32) -> bool {
+    if in_inner() {
+        return false;
+    }
+    let Some((g, xg, x)) = on(b) else {
+        return false;
+    };
+    let rec = |k: u32| -> Option<[u8; 32]> {
+        let mut r = [0u8; 32];
+        // SAFETY: the title's destination slots, which the copy just wrote.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (dst + u64::from(k) * 32) as *const u8,
+                r.as_mut_ptr(),
+                32,
+            )
+        };
+        Some(r)
+    };
+    let mut snap = b.addr();
+    let mut cpu = Cpu::default();
+    let mut tally = Tally::default();
+    let Some(serial) = stage(
+        b, g, xg, x, &snap, to, count_, &rec, true, None, &mut cpu, &mut tally,
+    ) else {
+        release_all(g, x, to..to + count_);
+        return false;
+    };
+    count_tally(&tally);
+    add(C_COPIES, u64::from(count_));
+    if xl::verify_requested() {
+        verify_note(b, x, &snap, serial, to, count_, &rec);
+    }
+    inner(|| {
+        for it in &cpu.items {
+            if let Some(bytes) = rec(it.slot - to) {
+                sync_record_with_snap(heap, it.slot, &bytes, Some(&mut snap));
+            }
+        }
+    });
+    true
+}
+
+/// A single record over card slot `index` (`mirror`, `sync_record`): staged
+/// alone if the card can take it, else the slot goes back to the CPU (and
+/// `false`: the caller runs the CPU path, which now owns it).
+pub(super) fn single(b: &'static Backend, heap: &Heap, index: u32, words: [u32; 3]) -> bool {
+    if in_inner() || heap.samplers() || !gpu_owned(b, index) {
+        return false;
+    }
+    let Some((g, xg, x)) = on(b) else {
+        // The card owns it but the pre-filter is off now: the CPU's.
+        if let Some(g) = b.heap.gpu_desc()
+            && let Some(x) = g.core.x.as_ref()
+        {
+            release_all(g, x, std::iter::once(index));
+        }
+        return false;
+    };
+    let mut bytes = [0u8; 32];
+    for (k, w) in words.iter().enumerate() {
+        bytes[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let rec = |_k: u32| Some(bytes);
+    let snap = b.addr();
+    let mut cpu = Cpu::default();
+    let mut tally = Tally::default();
+    let Some(serial) = stage(
+        b, g, xg, x, &snap, index, 1, &rec, false, None, &mut cpu, &mut tally,
+    ) else {
+        release_all(g, x, std::iter::once(index));
+        return false;
+    };
+    count_tally(&tally);
+    add(C_SINGLES, 1);
+    if xl::verify_requested() {
+        verify_note(b, x, &snap, serial, index, 1, &rec);
+    }
+    // The CPU's (taken back by the staging): the caller's CPU path.
+    cpu.items.is_empty()
+}
+
+/// The slots the card deferred (an arena with no Vulkan object yet): synced
+/// by the CPU path, which binds the arena.
+fn take_deferred(
+    b: &'static Backend,
+    heap: &Heap,
+    x: &XCore,
+    mut snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let n = x.deferred_n.load(Relaxed);
+    if SEEN.load(Relaxed) == n {
+        return;
+    }
+    SEEN.store(n, Relaxed);
+    let slots = x.take_deferred();
+    if slots.is_empty() {
+        return;
+    }
+    add(C_DEFERRED, slots.len() as u64);
+    let Some(g) = b.heap.gpu_desc() else { return };
+    release_all(g, x, slots.iter().copied());
+    inner(|| {
+        for s in slots {
+            let handle = heap.start + u64::from(s) * 32;
+            let words = crate::descriptor::record_words(handle);
+            let mut r = [0u8; 12];
+            for (k, w) in words.iter().enumerate() {
+                r[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            sync_record_with_snap(heap, s, &r, snap.as_deref_mut());
+        }
+    });
+}
+
+// ---- VERIFY: the shadow oracle ----------------------------------------------------
+
+/// A card slot's expected outcome: (batch serial, slot, words, binding 0,
+/// strides entry).
+type Expect = (u64, u32, [u32; 3], [u8; 16], (u32, u64));
+
+static EXPECT: Mutex<Vec<Expect>> = Mutex::new(Vec::new());
+static BAD: Mutex<Vec<(u32, [u32; 3], [u8; 16], [u8; 16], (u32, u64), (u32, u64))>> =
+    Mutex::new(Vec::new());
+
+/// Per slot, the last batch serial a staging named it in (any lane: given
+/// to the card, translated, masked, taken back). A later batch's prelude
+/// may have run before an earlier expectation is checked (its batch is not
+/// done, but the card wrote the slot): such an expectation is no longer the
+/// slot's.
+fn touched() -> &'static [AtomicU64] {
+    static T: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+    T.get_or_init(|| {
+        (0..TITLE_SLOTS as usize)
+            .map(|_| AtomicU64::new(0))
+            .collect()
+    })
+}
+
+/// The CPU path's outcome for a plain record (its resolve and packing):
+/// `None` when the card's outcome depends on the slot's earlier state (a
+/// record that is not ours) or is not plain.
+fn expected(
+    b: &Backend,
+    s: &victory_vk::addr::AddrTable,
+    words: [u32; 3],
+) -> Option<([u8; 16], (u32, u64))> {
+    if words[0] != crate::descriptor::VIEW_TAG {
+        return None;
+    }
+    let null = b.heap.null_slot_bytes(NullKind::Storage);
+    let (va, len, stride, cbv) = match words[2] >> 30 {
+        1 => {
+            let (a, size) = crate::descriptor::constant_addr_size(words)?;
+            (a, u64::from(size), 0, true)
+        }
+        2 => {
+            let (a, len, stride, _) = crate::descriptor::placed_storage_inline(words)?;
+            (a, len, stride, false)
+        }
+        0 => {
+            let gx = gpu::gx_of(words)?;
+            let cbv = gx.raw & 0x07 == code(NullKind::Uniform);
+            (
+                gx.address,
+                u64::from(gx.len),
+                if cbv { 0 } else { gx.stride },
+                cbv,
+            )
+        }
+        _ => return None,
+    };
+    let b0 = if len == 0 {
+        null
+    } else {
+        match s.resolve(va, len) {
+            Ok(r) => b.heap.pack_storage(r.address, len).unwrap_or(null),
+            Err(victory_vk::addr::Miss::Unbound(..)) => return None,
+            Err(_) => null,
+        }
+    };
+    Some((b0, if cbv { (0, 0) } else { (stride, va) }))
+}
+
+fn verify_note(
+    b: &Backend,
+    x: &XCore,
+    s: &victory_vk::addr::AddrTable,
+    serial: u64,
+    first: u32,
+    n: u32,
+    rec: &dyn Fn(u32) -> Option<[u8; 32]>,
+) {
+    let touch = touched();
+    let mut out = Vec::new();
+    for k in 0..n {
+        let slot = first + k;
+        if let Some(c) = touch.get(slot as usize) {
+            c.fetch_max(serial, Relaxed);
+        }
+        if !x.gpu.get(slot) {
+            continue;
+        }
+        let Some(r) = rec(k) else { continue };
+        let words = [
+            u32::from_le_bytes(r[0..4].try_into().unwrap()),
+            u32::from_le_bytes(r[4..8].try_into().unwrap()),
+            u32::from_le_bytes(r[8..12].try_into().unwrap()),
+        ];
+        match expected(b, s, words) {
+            Some((b0, st)) => out.push((serial, slot, words, b0, st)),
+            None => add(C_VERIFY_SKIP, 1),
+        }
+    }
+    let full = {
+        let mut e = EXPECT.lock().unwrap_or_else(|e| e.into_inner());
+        if e.len() < VERIFY_CAP {
+            e.extend(out);
+        } else {
+            add(C_VERIFY_SKIP, out.len() as u64);
+        }
+        e.len() >= VERIFY_CAP / 2
+    };
+    // Checked as the batches pass, not only every 10 s (a bounded window).
+    if full {
+        verify_check(b, heap_start());
+    }
+}
+
+/// Expectations held at most (each ~48 bytes).
+const VERIFY_CAP: usize = 1 << 18;
+
+/// The claimed view heap's first record (title address).
+fn heap_start() -> Option<u64> {
+    let at = VIEWS_HEAP.load(Relaxed);
+    // SAFETY: a claimed heap stays registered while claimed.
+    (at != 0).then(|| unsafe { &*(at as *const Heap) }.start)
+}
+
+/// What [`verify_check`] makes of one expectation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Ok,
+    Bad,
+    /// No longer the slot's (written again, given back, staged later).
+    Skip,
+    Later,
+    /// The card deferred it (the storage null, the strides entry made): the
+    /// CPU syncs it again once the batch's flags are collected.
+    Deferred,
+}
+
+/// An expectation of batch `ser` against the slot as it is now: `touched`
+/// its last staging's serial, `owned` whether the card has it, `same`
+/// whether the title's record is still the expectation's.
+#[allow(clippy::too_many_arguments)]
+fn verdict(
+    ser: u64,
+    touched: u64,
+    owned: bool,
+    same: bool,
+    want: ([u8; 16], (u32, u64)),
+    got: ([u8; 16], (u32, u64)),
+    null: [u8; 16],
+) -> Verdict {
+    if touched > ser {
+        return Verdict::Later;
+    }
+    if !owned || !same {
+        return Verdict::Skip;
+    }
+    if got == want {
+        return Verdict::Ok;
+    }
+    if got.0 == null && got.1 == want.1 && want.0 != null {
+        return Verdict::Deferred;
+    }
+    Verdict::Bad
+}
+
+/// Checks the expectations whose batch is done against what the card wrote
+/// (a slot written again since, staged again, or given back to the CPU, is
+/// skipped).
+fn verify_check(b: &Backend, heap_start: Option<u64>) {
+    let Some(g) = b.heap.gpu_desc() else { return };
+    g.refresh_done();
+    let Some(x) = g.core.x.as_ref() else { return };
+    let ready: Vec<Expect> = {
+        let mut e = EXPECT.lock().unwrap_or_else(|e| e.into_inner());
+        let (ready, keep): (Vec<Expect>, Vec<Expect>) =
+            e.drain(..).partition(|(ser, ..)| g.core.done(*ser));
+        *e = keep;
+        ready
+    };
+    let (mut ok, mut bad, mut skip, mut later, mut deferred) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    // The latest expectation per slot only.
+    let mut last: HashMap<u32, Expect> = HashMap::new();
+    for e in ready {
+        last.insert(e.1, e);
+    }
+    let null = b.heap.null_slot_bytes(NullKind::Storage);
+    let touch = touched();
+    for (_, (ser, slot, words, want_b0, want_st)) in last {
+        let now = heap_start.map(|h| crate::descriptor::record_words(h + u64::from(slot) * 32));
+        let got_b0 = b.heap.slot_bytes(slot).unwrap_or_default();
+        let got_st = b.strides.mapped_entry(slot);
+        let v = verdict(
+            ser,
+            touch.get(slot as usize).map_or(0, |c| c.load(Relaxed)),
+            x.gpu.get(slot),
+            now.is_none_or(|w| w == words),
+            (want_b0, want_st),
+            (got_b0, got_st),
+            null,
+        );
+        match v {
+            Verdict::Ok => ok += 1,
+            Verdict::Skip => skip += 1,
+            Verdict::Later => later += 1,
+            Verdict::Deferred => deferred += 1,
+            Verdict::Bad => {
+                bad += 1;
+                let mut v = BAD.lock().unwrap_or_else(|e| e.into_inner());
+                if v.len() < 16 {
+                    v.push((slot, words, want_b0, got_b0, want_st, got_st));
+                }
+            }
+        }
+    }
+    add(C_VERIFY_OK, ok);
+    add(C_VERIFY_BAD, bad);
+    add(C_VERIFY_SKIP, skip);
+    add(C_VERIFY_LATER, later);
+    add(C_VERIFY_DEFER, deferred);
+}
+
+// ---- the 10 s line ---------------------------------------------------------------
+
+/// `vk true-arch-a (10 s): ...` (nothing with the writer off).
+pub(crate) fn log_10s(b: &Backend) {
+    let Some(g) = b.heap.gpu_desc() else { return };
+    let Some(xg) = g.xlat.as_ref() else { return };
+    if xl::verify_requested() {
+        verify_check(b, heap_start());
+    }
+    let c: [u64; N] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let card = xg.take_stats();
+    let core = victory_vk::desc::gpu::take_counts();
+    let ar = xg.arena_counts();
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let dict = c[C_EXC_DICT_IMG] + c[C_EXC_DICT_TEXEL] + c[C_EXC_DICT_BUSY] + c[C_EXC_DICT_CAP];
+    let mut line = format!(
+        "vk true-arch-a (10 s): flushes={} dirty_pages={} slots={} stage_mb={:.1} copy_ms={:.1} prefilter_ms={:.1} cpu_path_ms={:.1} cpu_calls={} gpu_slots={} cpu_unch={} cpu_lazy={} exc_cpu={} exc_tex={} exc_class_b={} exc_dict={} exc_dict_img={} exc_dict_texel={} exc_dict_busy={} exc_dict_cap={} exc_state_clr={} exc_other={} claims={} img_claims={} releases={} copies={} singles={} fallback={} deferred={} repoints={} verify_ok={} verify_mismatches={} verify_skip={} verify_later={} verify_deferred={}",
+        c[C_FLUSHES],
+        c[C_PAGES],
+        c[C_SLOTS],
+        c[C_STAGE_BYTES] as f64 / 1048576.0,
+        ms(c[C_COPY_NS]),
+        ms(c[C_PREFILTER_NS]),
+        ms(c[C_CPU_NS]),
+        c[C_CPU_CALLS],
+        c[C_GPU],
+        c[C_CPU_UNCH],
+        c[C_CPU_LAZY],
+        c[C_EXC_TEX] + c[C_EXC_CLASS_B] + dict + c[C_EXC_STATE] + c[C_EXC_OTHER],
+        c[C_EXC_TEX],
+        c[C_EXC_CLASS_B],
+        dict,
+        c[C_EXC_DICT_IMG],
+        c[C_EXC_DICT_TEXEL],
+        c[C_EXC_DICT_BUSY],
+        c[C_EXC_DICT_CAP],
+        c[C_EXC_STATE],
+        c[C_EXC_OTHER],
+        c[C_CLAIMS],
+        c[C_IMG_CLAIMS],
+        c[C_RELEASES],
+        c[C_COPIES],
+        c[C_SINGLES],
+        c[C_FALLBACK],
+        c[C_DEFERRED],
+        c[C_REPOINTS],
+        c[C_VERIFY_OK],
+        c[C_VERIFY_BAD],
+        c[C_VERIFY_SKIP],
+        c[C_VERIFY_LATER],
+        c[C_VERIFY_DEFER],
+    );
+    line.push_str(" card=[");
+    for (k, name) in xl::STAT_NAMES.iter().enumerate() {
+        if k > 0 {
+            line.push(' ');
+        }
+        line.push_str(&format!("{name}={}", card[k]));
+    }
+    line.push_str("] core=[");
+    let mut sep = "";
+    for (name, v) in victory_vk::desc::gpu::COUNT_NAMES.iter().zip(core) {
+        if v == 0 {
+            continue;
+        }
+        line.push_str(&format!("{sep}{name}={v}"));
+        sep = " ";
+    }
+    line.push_str(&format!(
+        "] arenas=[builds={} full={} busy={} entries={}]",
+        ar[0], ar[1], ar[2], ar[3]
+    ));
+    eprintln!("{line}");
+    tracing::info!("{line}");
+    let bad = std::mem::take(&mut *BAD.lock().unwrap_or_else(|e| e.into_inner()));
+    for (slot, words, want, got, want_st, got_st) in bad.iter().take(8) {
+        let msg = format!(
+            "vk true-arch-a VERIFY: slot {slot} record {words:08x?}: the CPU path makes {want:02x?} strides {want_st:x?}, the card wrote {got:02x?} strides {got_st:x?}"
+        );
+        eprintln!("{msg}");
+        tracing::warn!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vk_cpu_arch_a_only_plain_cpu_state_is_handed_to_the_card() {
+        assert!(handable(0, 0));
+        assert!(handable(code(NullKind::Uniform), 0));
+        assert!(handable(code(NullKind::Storage) | HAS_STRIDE, 0));
+        assert!(handable(code(NullKind::Uniform) | HAS_TITLE, 0));
+        assert!(!handable(code(NullKind::Storage), 7), "a texture id");
+        assert!(!handable(code(NullKind::SampledImage), 0));
+        assert!(!handable(code(NullKind::StorageImage), 0));
+        assert!(!handable(code(NullKind::UniformTexel), 0));
+        assert!(!handable(code(NullKind::Storage) | HAS_TEXEL, 0));
+        assert!(!handable(code(NullKind::Storage) | HAS_REC, 0));
+        assert!(!handable(code(NullKind::SampledImage) | HAS_ACCEL, 0));
+    }
+
+    #[test]
+    fn vk_cpu_arch_a_a_plain_image_slot_is_handed_over_once_let_go_of() {
+        // Fix 1b: sampled and storage images (pinned or not) are let go of
+        // and handed over; texel, BDA record and structure state is not.
+        assert!(image_plain(code(NullKind::SampledImage)));
+        assert!(image_plain(code(NullKind::StorageImage)));
+        assert!(image_plain(code(NullKind::SampledImage) | HAS_TITLE));
+        assert!(!image_plain(code(NullKind::SampledImage) | HAS_ACCEL));
+        assert!(!image_plain(code(NullKind::StorageImage) | HAS_TEXEL));
+        assert!(!image_plain(code(NullKind::SampledImage) | HAS_REC));
+        assert!(!image_plain(code(NullKind::Storage)));
+        assert!(!image_plain(code(NullKind::UniformTexel)));
+        assert!(!image_plain(0));
+        // Never both: a plain buffer slot is `handable`, an image one is not.
+        for k in 0..=255u8 {
+            assert!(!(image_plain(k) && handable(k, 0)), "kind byte {k:#x}");
+        }
+    }
+
+    #[test]
+    fn vk_cpu_arch_a_cpu_items_keep_slot_order_and_what_was_decoded() {
+        let mut c = Cpu::default();
+        c.push(7, Some(([1, 2, 3], 9)));
+        c.push(8, None);
+        c.push(130, Some(([4, 5, 6], 11)));
+        let got: Vec<(u32, [u32; 3], u64)> =
+            c.items.iter().map(|i| (i.slot, i.words, i.fp)).collect();
+        assert_eq!(
+            got,
+            vec![(7, [1, 2, 3], 9), (8, [0; 3], 0), (130, [4, 5, 6], 11)]
+        );
+    }
+
+    #[test]
+    fn vk_cpu_arch_a_dict_reasons_count_apart() {
+        let mut t = Tally::default();
+        for why in [
+            DictWhy::Img,
+            DictWhy::Img,
+            DictWhy::Texel,
+            DictWhy::Busy,
+            DictWhy::Cap,
+        ] {
+            t.dict[why as usize] += 1;
+        }
+        assert_eq!(t.dict, [2, 1, 1, 1]);
+        assert_eq!((D_CARD, D_IMG, D_OTHER), (1, 2, 3));
+    }
+
+    #[test]
+    fn vk_cpu_arch_a_verify_skips_a_slot_a_later_batch_staged_or_the_card_deferred() {
+        let null = [0u8; 16];
+        let desc = [7u8; 16];
+        let want = (desc, (4, 0x1000));
+        // Run 2420's three mismatches: batch N's expectation checked after a
+        // later batch's prelude wrote the slot (the record went away and
+        // came back in the title meanwhile).
+        assert_eq!(
+            verdict(10, 11, true, true, want, (null, (0, 0)), null),
+            Verdict::Later
+        );
+        assert_eq!(
+            verdict(
+                10,
+                12,
+                true,
+                true,
+                (null, (0, 0)),
+                (desc, (1, 0x42b1fc0)),
+                null
+            ),
+            Verdict::Later
+        );
+        assert_eq!(verdict(10, 10, true, true, want, want, null), Verdict::Ok);
+        assert_eq!(
+            verdict(10, 10, true, true, want, (null, (4, 0x1000)), null),
+            Verdict::Deferred
+        );
+        assert_eq!(
+            verdict(10, 10, true, true, want, (null, (0, 0)), null),
+            Verdict::Bad
+        );
+        assert_eq!(
+            verdict(10, 10, false, true, want, (null, (0, 0)), null),
+            Verdict::Skip
+        );
+        assert_eq!(
+            verdict(10, 10, true, false, want, (null, (0, 0)), null),
+            Verdict::Skip
+        );
+    }
+
+    #[test]
+    fn vk_cpu_arch_a_placed_parts_split_as_the_card_does() {
+        // kind 2, shape 5, base 0x12_3456_7890 (40 bits).
+        let base = 0x12_3456_7890u64;
+        let payload = 5u64 << 40 | base;
+        let words = [
+            crate::descriptor::VIEW_TAG,
+            payload as u32,
+            (payload >> 32) as u32 | 2 << 30,
+        ];
+        assert_eq!(crate::descriptor::placed_parts(words), (base, 5));
+    }
+}

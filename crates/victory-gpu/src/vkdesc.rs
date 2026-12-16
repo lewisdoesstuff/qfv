@@ -66,6 +66,11 @@ use crate::vk_tex::{TexKey, VkTexture};
 #[path = "vkdesc_gpu.rs"]
 pub(crate) mod gpu;
 
+/// True Architecture A: the sync's plain slots decoded on the card
+/// (`VICTORY_VK_GPU_DESC_XLAT`, on unless `=0`).
+#[path = "vkdesc_arch_a.rs"]
+pub(crate) mod arch_a;
+
 /// XLAT-2 (T2.1): the process-wide translated-record cache
 /// (`VICTORY_VK_XLAT2=1`).
 #[path = "vkdesc_xlat2.rs"]
@@ -95,6 +100,7 @@ pub(crate) mod w35;
 pub(crate) fn gpu_log_10s() {
     if let Some(b) = active() {
         gpu::log_10s(b);
+        arch_a::log_10s(b);
     }
     bindless::log_10s();
 }
@@ -513,8 +519,15 @@ pub(crate) fn own_copied(dst: u64, count_: u32, step: u64) {
     let tag = crate::descriptor::VIEW_TAG;
     let mut last_use = 0u32;
     let mut changed = 0u64;
+    let arch = active().filter(|b| !samplers && arch_a::on(b).is_some());
     for i in 0..count_ {
         let slot = to + i;
+        // True Architecture A: a slot the card owns was staged by the copy.
+        if let Some(b) = arch
+            && arch_a::gpu_owned(b, slot)
+        {
+            continue;
+        }
         let words = crate::descriptor::record_words(dst + u64::from(i) * step);
         if let Some(meta) = t.slots.get(slot as usize)
             && meta.seen.load(Relaxed) == fingerprint(words)
@@ -1204,6 +1217,10 @@ fn mirror_words_with_snap(
         count(EXTRA_HEAP_WRITES, 1);
         return;
     }
+    // True Architecture A: as in `sync_record_with_snap`.
+    if !samplers && arch_a::gpu_owned(b, index) && arch_a::single(b, heap, index, words) {
+        return;
+    }
     let timed = view_split_on();
     let t_look = timed.then(std::time::Instant::now);
     let view = if words[0] != crate::descriptor::VIEW_TAG {
@@ -1256,6 +1273,48 @@ pub(crate) fn sync_page_fast(
     let Some(b) = active() else {
         return (0, 0);
     };
+    // True Architecture A: the page's records staged for the card; only the
+    // CPU's slots come back here (inner).
+    if let Some(r) = arch_a::page(
+        b,
+        heap,
+        page_bytes,
+        from,
+        start,
+        step,
+        indices.clone(),
+        snap.as_deref_mut(),
+    ) {
+        return r;
+    }
+    sync_page_body(b, heap, page_bytes, from, start, step, indices, snap, None)
+}
+
+/// True Architecture A's CPU slots of a page for [`sync_page_body`]: the
+/// pre-filter's list (in slot order, at most [`w31::LIST`]), each item's
+/// words and fingerprint decoded already for slots `lo..hi` (the others are
+/// read from the page bytes); the list replaces Wave 31's scan.
+struct Listed<'a> {
+    items: &'a [w31::W31Item],
+    lo: u32,
+    hi: u32,
+}
+
+/// [`sync_page_fast`]'s CPU path: every slot of `indices`, or only the
+/// pre-filter's `listed` ones (True Architecture A: one call a page, one
+/// setup).
+#[allow(clippy::too_many_arguments)]
+fn sync_page_body(
+    b: &'static Backend,
+    heap: &Heap,
+    page_bytes: &[u8],
+    from: usize,
+    start: u64,
+    step: u64,
+    indices: std::ops::Range<u64>,
+    mut snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+    listed: Option<Listed<'_>>,
+) -> (u64, u64) {
     // Wave 31: the switch's state for this page, and the page's cycles by
     // it (the 10 s line's per-variant cost).
     let w31_t0 = tsc();
@@ -1365,7 +1424,29 @@ pub(crate) fn sync_page_fast(
     // Views of the CPU path (B4's card path and the split's timers: as
     // before).
     let mut w31_list = [const { std::mem::MaybeUninit::<w31::W31Item>::uninit() }; w31::LIST];
-    let w31_scan = if w31_want && !samplers && !timed && card.is_none() {
+    let w31_scan = if let Some(l) = listed {
+        // True Architecture A: the pre-filter did the scan's records.
+        let n = l.items.len().min(w31::LIST);
+        for (k, it) in l.items[..n].iter().enumerate() {
+            w31_list[k].write(*it);
+        }
+        meta_pf = meta_end;
+        shadow_pf = true;
+        if heap_pf {
+            for it in &l.items[..n.min(w31::SHADOW_AHEAD)] {
+                b.heap.prefetch_slot(it.slot);
+                if side_pf {
+                    prefetch_side(b, it.slot);
+                }
+            }
+        }
+        Some(w31::Scanned {
+            n,
+            scanned_lo: l.lo,
+            scanned_hi: l.hi.min(t.slots.len() as u32),
+            ..w31::Scanned::default()
+        })
+    } else if w31_want && !samplers && !timed && card.is_none() {
         let t_scan = if cyc_on { tsc() } else { 0 };
         let s = w31::scan(
             t,
@@ -2575,6 +2656,15 @@ pub(crate) fn sync_record_with_snap(
     let Some(words) = words_of(record) else {
         return false;
     };
+    // True Architecture A: a record over a slot the card owns is the card's
+    // (or the slot comes back to the CPU, its fingerprint forgotten).
+    if !heap.samplers()
+        && let Some(b) = active()
+        && arch_a::gpu_owned(b, index)
+        && arch_a::single(b, heap, index, words)
+    {
+        return true;
+    }
     let Some(meta) = table(heap.samplers()).slots.get(index as usize) else {
         count(REFUSED, 1);
         return false;
@@ -7319,6 +7409,7 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
     }
     count_tex(T_REPOINTS, 1);
     count_tex(T_REPOINTED, rewritten);
+    arch_a::count_repoints(rewritten);
 }
 
 /// WP-M25 (read only; the card-budget audit's question "does any heap slot
@@ -7996,6 +8087,14 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     let slots = u64::from(b.heap.slots.min(TITLE_SLOTS));
     if u64::from(to) + u64::from(count_) > slots || u64::from(from) + u64::from(count_) > slots {
         return false;
+    }
+    // True Architecture A: a copy out of or into slots the card owns: the
+    // destinations' records are staged as a page's are.
+    if arch_a::on(b).is_some()
+        && (b.heap.gpu_owned_any(from, count_) || b.heap.gpu_owned_any(to, count_))
+        && arch_a::copy(b, dst_heap, to, dst, count_)
+    {
+        return true;
     }
     // B4: a source slot the card wrote has no CPU copy of its descriptor
     // (the shadow is stale): each destination decodes its record instead.

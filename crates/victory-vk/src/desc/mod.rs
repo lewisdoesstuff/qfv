@@ -26,6 +26,8 @@ mod test_shaders;
 pub mod tic_flush;
 pub mod tic_hold;
 pub mod view_table;
+/// True Architecture A: plain buffer descriptors decoded on the card.
+pub mod xlat;
 
 pub use cache::{Born, DescBytes, SamplerDesc, Tombstone, ViewCache, ViewDesc};
 pub use cbv_vec4::{heap_cbv_vec4, root_cbv_a16};

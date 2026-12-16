@@ -67,10 +67,10 @@ pub(crate) fn count_copy_fallback(count_: u32) {
 /// title `address`, the slot's kind byte afterwards and its strides entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Gx {
-    address: u64,
-    len: u32,
-    raw: u8,
-    stride: u32,
+    pub(super) address: u64,
+    pub(super) len: u32,
+    pub(super) raw: u8,
+    pub(super) stride: u32,
     /// The counter it goes to ([`CBV`], [`PLACED`], [`TABLE`]).
     class: u8,
 }
@@ -155,7 +155,8 @@ impl Page {
     /// The card path for a page of the claimed view heap, when on (and the
     /// page table is not being re-checked).
     pub(super) fn open(b: &'static Backend) -> Option<Page> {
-        let g = b.heap.gpu_desc()?;
+        // True Architecture A's writer has no page table: its own path.
+        let g = b.heap.gpu_desc().filter(|g| !g.is_xlat())?;
         let cur = b.addr();
         let generation = g.sync_gen(&cur);
         if generation == 0 {
@@ -341,7 +342,7 @@ impl Page {
 /// The plan of record `words` in title terms (this thread's cache, else
 /// decoded and kept while the record names its view), if the card can
 /// write it.
-fn gx_of(words: [u32; 3]) -> Option<Gx> {
+pub(super) fn gx_of(words: [u32; 3]) -> Option<Gx> {
     let rk = crate::descriptor::record_kind(words);
     if rk == RecordKind::Constant {
         // Whole in its words: no lookup to save.
@@ -376,7 +377,8 @@ fn gx_of(words: [u32; 3]) -> Option<Gx> {
 /// null=... cpu_fallback=...`, then the ops' and the page table's
 /// counters), and CHECK's mismatches. Nothing with the card path off.
 pub(crate) fn log_10s(b: &Backend) {
-    if b.heap.gpu_desc().is_none() {
+    // True Architecture A's line is `vkdesc_arch_a::log_10s`.
+    if b.heap.gpu_desc().is_none_or(|g| g.is_xlat()) {
         return;
     }
     let ours = take_counts();

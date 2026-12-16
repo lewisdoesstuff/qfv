@@ -202,7 +202,7 @@ pub fn model_op(
 // ---- telemetry -----------------------------------------------------------
 
 /// Counters since the last [`take_counts`]: see [`COUNT_NAMES`].
-pub static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+pub static COUNTS: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
 pub const C_TRANSLATE: usize = 0;
 pub const C_NULL: usize = 1;
 pub const C_LITERAL: usize = 2;
@@ -219,7 +219,19 @@ pub const C_CHECK_OK: usize = 12;
 pub const C_CHECK_BAD: usize = 13;
 pub const C_CHECK_SKIP: usize = 14;
 pub const C_ARENA_CLEARED: usize = 15;
-pub const COUNT_NAMES: [&str; 16] = [
+/// True Architecture A: CPU writes that took a card slot back.
+pub const C_X_TAKEN: usize = 16;
+pub const C_X_STRIDE_LIT: usize = 17;
+pub const C_X_STRIDE_FORCE: usize = 18;
+pub const C_X_STRIDE_OVERFLOW: usize = 19;
+pub const C_X_RUNS: usize = 20;
+pub const C_X_CLAIMS: usize = 21;
+pub const C_X_NO_ROOM: usize = 22;
+/// True Architecture A: CPU writes of binding 0 / the strides entry carried
+/// in the open batch's run (`XCore::take_slot_lit`), not as ops.
+pub const C_X_LANE_B0: usize = 23;
+pub const C_X_LANE_ST: usize = 24;
+pub const COUNT_NAMES: [&str; 25] = [
     "translate",
     "null",
     "literal",
@@ -236,6 +248,15 @@ pub const COUNT_NAMES: [&str; 16] = [
     "check_bad",
     "check_skip",
     "arena_cleared",
+    "x_taken",
+    "x_stride_lit",
+    "x_stride_force",
+    "x_stride_overflow",
+    "x_runs",
+    "x_claims",
+    "x_no_room",
+    "x_lane_b0",
+    "x_lane_st",
 ];
 
 fn bump(i: usize, n: u64) {
@@ -243,7 +264,7 @@ fn bump(i: usize, n: u64) {
 }
 
 /// Takes the counters (zeroing them).
-pub fn take_counts() -> [u64; 16] {
+pub fn take_counts() -> [u64; 25] {
     std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed))
 }
 
@@ -630,6 +651,11 @@ struct Open {
     /// Literals that found no room: recorded with `vkCmdUpdateBuffer` after
     /// the dispatch (`u32::MAX` slot: cancelled).
     overflow: Mutex<Vec<(u32, [u32; 4])>>,
+    /// True Architecture A: the batch's staging region.
+    x: crate::desc::xlat::XOpen,
+    /// Strides ops that found no room: `(slot, stride, title address)`
+    /// (`u32::MAX` slot: cancelled).
+    st_overflow: Mutex<Vec<(u32, u32, u64)>>,
 }
 
 struct BatchSlot {
@@ -651,6 +677,10 @@ pub struct Sealed {
     pub start: usize,
     pub count: usize,
     pub overflow: Vec<(u32, [u32; 4])>,
+    /// True Architecture A: the batch's staged runs and its strides ops
+    /// that found no room.
+    pub runs: crate::desc::xlat::XSealed,
+    pub st_overflow: Vec<(u32, u32, u64)>,
 }
 
 /// Check samples: (op, slot, expected bytes).
@@ -672,7 +702,16 @@ pub struct Core {
     /// Per queue, the highest completed timeline value seen.
     done: [AtomicU64; 3],
     checks: Mutex<Vec<Sample>>,
+    /// True Architecture A's ownership bits, group runs and staging ring
+    /// ([`crate::desc::xlat`]); `None`: B4 only.
+    pub x: Option<crate::desc::xlat::XCore>,
+    /// This core's number (a thread's reserved run names it: a core made
+    /// where a dropped one was is another).
+    id: usize,
 }
+
+/// The next [`Core::id`].
+static CORE_IDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 // SAFETY: the ring is accessed through atomics only; the rest is atomics
 // and locks.
@@ -697,7 +736,25 @@ impl Core {
     /// `ring` points at `entries * 4` zeroed, 16-aligned `u32`s that outlive
     /// the core; only the card (after a seal) and this core touch them.
     pub unsafe fn new(ring: *mut u32, entries: usize, slots: u32) -> Core {
+        // SAFETY: the caller's contract.
+        unsafe { Self::with_xlat(ring, entries, slots, None) }
+    }
+
+    /// [`Core::new`] with true Architecture A's state over the staging ring
+    /// `stage` (`Some`).
+    ///
+    /// # Safety
+    /// As [`Core::new`]; `stage` as [`crate::desc::xlat::XCore::new`]'s.
+    pub unsafe fn with_xlat(
+        ring: *mut u32,
+        entries: usize,
+        slots: u32,
+        stage: Option<*mut u8>,
+    ) -> Core {
+        // SAFETY: the caller's contract.
+        let x = stage.map(|s| unsafe { crate::desc::xlat::XCore::new(s, slots) });
         let core = Core {
+            id: CORE_IDS.fetch_add(1, Ordering::Relaxed),
             ring_words: ring.cast::<AtomicU32>(),
             entries,
             op_at: zeroed_atomics(slots as usize),
@@ -707,6 +764,8 @@ impl Core {
                 limit: 0,
                 cursor: AtomicUsize::new(0),
                 overflow: Mutex::new(Vec::new()),
+                x: Default::default(),
+                st_overflow: Mutex::new(Vec::new()),
             }),
             open_serial: AtomicU64::new(1),
             ring: Mutex::new(Ring {
@@ -723,11 +782,16 @@ impl Core {
             floor: Default::default(),
             done: Default::default(),
             checks: Mutex::new(Vec::new()),
+            x,
         };
         {
             let mut o = core.open.write().unwrap_or_else(|e| e.into_inner());
             let mut r = core.ring.lock().unwrap_or_else(|e| e.into_inner());
             (o.start, o.limit) = core.region(&mut r);
+            drop(r);
+            if let Some(x) = &core.x {
+                x.reopen(&mut o.x, &|s| core.done(s));
+            }
         }
         core
     }
@@ -827,6 +891,7 @@ impl Core {
         self.op_at
             .get(slot as usize)
             .is_some_and(|r| r.load(Ordering::Acquire) != 0)
+            || self.x.as_ref().is_some_and(|x| x.owned(slot))
     }
 
     /// The op last pushed for `slot` (0: none since the CPU took it back).
@@ -841,17 +906,54 @@ impl Core {
         let Some(cell) = self.op_at.get(slot as usize) else {
             return CpuWrite::Plain;
         };
-        if cell.load(Ordering::Acquire) == 0 {
+        // True Architecture A: a slot the card owns (or whose binding 0 the
+        // card wrote last) becomes the CPU's; the write lands behind any run
+        // of its group the card has not finished.
+        let x_stale = self.x.as_ref().is_some_and(|x| x.b0_stale(slot));
+        if !x_stale && cell.load(Ordering::Acquire) == 0 {
             return CpuWrite::Plain;
         }
         let w = self.writer();
+        let mut x_pending = false;
+        if x_stale && let Some(x) = &self.x {
+            use crate::desc::xlat::{Lit, Taken};
+            if x.gpu.clear(slot) {
+                x.stale_st.set(slot);
+            }
+            bump(C_X_TAKEN, 1);
+            let lit = Lit::B0([lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]);
+            match x.take_slot_lit(slot, w.open.serial, |s| self.done(s), lit) {
+                Taken::Lane => {
+                    // The card makes it in the group's open run: the batch's
+                    // only write of binding 0 there (an op of it in this
+                    // batch goes), and the slot's later writes in the batch
+                    // find the lane again (`stale_b0` stays).
+                    x.stale_b0.set(slot);
+                    let prev = cell.swap(0, Ordering::AcqRel);
+                    w.cancel(prev);
+                    bump(C_X_LANE_B0, 1);
+                    return CpuWrite::Routed;
+                }
+                Taken::Pending => {
+                    x.stale_b0.clear(slot);
+                    x_pending = true;
+                }
+                Taken::Free => {
+                    x.stale_b0.clear(slot);
+                }
+            }
+        }
         loop {
             let prev = cell.load(Ordering::Acquire);
-            if prev == 0 {
+            if prev == 0 && !x_pending {
+                if x_stale {
+                    bump(C_FORCE, 1);
+                    return CpuWrite::Force;
+                }
                 return CpuWrite::Plain;
             }
             let ser = ref_serial(prev);
-            if ser != w.open.serial && self.done(ser) {
+            if !x_pending && ser != w.open.serial && self.done(ser) {
                 if cell
                     .compare_exchange(prev, 0, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
@@ -890,15 +992,115 @@ impl Core {
         }
     }
 
+    /// True Architecture A: a CPU write of `slot`'s strides entry (`stride`,
+    /// title address `addr`), as [`Core::cpu_write`] for binding 0: `Plain`
+    /// (the shadow holds), `Force` (in place, whatever the shadow says) or
+    /// `Routed` (a STRIDE op of the open batch, behind the card's pending
+    /// write). Always `Plain` without true Architecture A.
+    pub fn cpu_write_stride(&self, slot: u32, stride: u32, addr: u64) -> CpuWrite {
+        let Some(x) = &self.x else {
+            return CpuWrite::Plain;
+        };
+        let Some(cell) = x.st_at.get(slot as usize) else {
+            return CpuWrite::Plain;
+        };
+        let stale = x.st_stale(slot);
+        if !stale && cell.load(Ordering::Acquire) == 0 {
+            return CpuWrite::Plain;
+        }
+        let w = self.writer();
+        let mut pending = false;
+        if stale {
+            use crate::desc::xlat::{Lit, Taken};
+            if x.gpu.clear(slot) {
+                x.stale_b0.set(slot);
+            }
+            bump(C_X_TAKEN, 1);
+            match x.take_slot_lit(slot, w.open.serial, |s| self.done(s), Lit::St(stride, addr)) {
+                Taken::Lane => {
+                    // As `cpu_write`'s lane: the batch's only write of the
+                    // entry (a STRIDE op of it in this batch goes).
+                    x.stale_st.set(slot);
+                    let prev = cell.swap(0, Ordering::AcqRel);
+                    w.cancel_stride(prev);
+                    bump(C_X_LANE_ST, 1);
+                    return CpuWrite::Routed;
+                }
+                Taken::Pending => {
+                    x.stale_st.clear(slot);
+                    pending = true;
+                }
+                Taken::Free => {
+                    x.stale_st.clear(slot);
+                }
+            }
+        }
+        loop {
+            let prev = cell.load(Ordering::Acquire);
+            let ser = ref_serial(prev);
+            if !pending && (prev == 0 || (ser != w.open.serial && self.done(ser))) {
+                if prev != 0
+                    && cell
+                        .compare_exchange(prev, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                {
+                    continue;
+                }
+                if !stale && prev == 0 {
+                    return CpuWrite::Plain;
+                }
+                bump(C_X_STRIDE_FORCE, 1);
+                return CpuWrite::Force;
+            }
+            let op = [
+                (slot & SLOT_MASK) | crate::desc::xlat::OP_STRIDE << TYPE_SHIFT,
+                stride,
+                addr as u32,
+                (addr >> 32) as u32,
+            ];
+            let new = match w.reserve(1) {
+                Some(idx) => {
+                    self.put(idx, op);
+                    opref(w.open.serial, REF_SINGLE, idx)
+                }
+                None => {
+                    let mut ov = w.open.st_overflow.lock().unwrap_or_else(|e| e.into_inner());
+                    ov.push((slot, stride, addr));
+                    bump(C_X_STRIDE_OVERFLOW, 1);
+                    opref(w.open.serial, REF_OVERFLOW, ov.len() - 1)
+                }
+            };
+            if cell
+                .compare_exchange(prev, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if ser == w.open.serial {
+                    w.cancel_stride(prev);
+                }
+                bump(C_X_STRIDE_LIT, 1);
+                return CpuWrite::Routed;
+            }
+            w.cancel_stride(new);
+        }
+    }
+
     /// Seals the open batch for a release on queue `qi` whose first item
     /// signals `value`; `None` when it holds nothing. The next batch opens.
     pub fn seal(&self, qi: u32, value: u64) -> Option<Sealed> {
         let mut o = self.open.write().unwrap_or_else(|e| e.into_inner());
         let reserved = o.cursor.load(Ordering::Acquire);
+        let x_reserved = o.x.cursor.load(Ordering::Acquire);
+        let st_overflow_n = o
+            .st_overflow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
         let overflow = std::mem::take(&mut *o.overflow.lock().unwrap_or_else(|e| e.into_inner()));
-        if reserved == 0 && overflow.is_empty() {
+        if reserved == 0 && overflow.is_empty() && x_reserved == 0 && st_overflow_n == 0 {
             return None;
         }
+        let st_overflow =
+            std::mem::take(&mut *o.st_overflow.lock().unwrap_or_else(|e| e.into_inner()));
         let serial = o.serial;
         let count = reserved.min(o.limit - o.start);
         let slot = &self.batches[serial as usize % BATCH_SLOTS];
@@ -922,6 +1124,14 @@ impl Core {
             (o.start, o.limit) = self.region(&mut r);
         }
         o.cursor.store(0, Ordering::Release);
+        let runs = match &self.x {
+            Some(x) => {
+                let s = x.seal(&mut o.x, serial, &|s| self.done(s));
+                bump(C_X_RUNS, s.count as u64);
+                s
+            }
+            None => Default::default(),
+        };
         bump(C_BATCHES, 1);
         bump(C_ENTRIES, count as u64);
         Some(Sealed {
@@ -929,24 +1139,42 @@ impl Core {
             start,
             count,
             overflow: overflow.into_iter().filter(|e| e.0 != u32::MAX).collect(),
+            runs,
+            st_overflow: st_overflow
+                .into_iter()
+                .filter(|e| e.0 != u32::MAX)
+                .collect(),
         })
     }
 
     /// An open batch with no region and nothing in it looks for room again
     /// (the ring may have drained since it opened).
     pub fn retry_region(&self) {
+        let x_full = |o: &Open| {
+            self.x.is_some() && o.x.limit <= o.x.start && o.x.cursor.load(Ordering::Acquire) == 0
+        };
         {
             let o = self.open.read().unwrap_or_else(|e| e.into_inner());
-            if o.limit > o.start || o.cursor.load(Ordering::Acquire) != 0 {
+            if (o.limit > o.start || o.cursor.load(Ordering::Acquire) != 0) && !x_full(&o) {
                 return;
             }
         }
         let mut o = self.open.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = &self.x
+            && x_full(&o)
+        {
+            x.reopen(&mut o.x, &|s| self.done(s));
+        }
         if o.limit > o.start || o.cursor.load(Ordering::Acquire) != 0 {
             return;
         }
         let mut r = self.ring.lock().unwrap_or_else(|e| e.into_inner());
         (o.start, o.limit) = self.region(&mut r);
+    }
+
+    /// The open batch's serial (diagnostics).
+    pub fn open_serial(&self) -> u64 {
+        self.open_serial.load(Ordering::Acquire)
     }
 
     /// A check sample: `slot` should read `expected` once `op` landed.
@@ -997,7 +1225,7 @@ impl Writer<'_> {
         if o.limit <= o.start {
             return None;
         }
-        let me = self.core as *const Core as usize;
+        let me = self.core.id;
         let (owner, serial, next, end) = RUN.with(|c| c.get());
         if owner == me && serial == o.serial && next + n <= end {
             RUN.with(|c| c.set((owner, serial, next + n, end)));
@@ -1032,6 +1260,86 @@ impl Writer<'_> {
                 }
             }
         }
+    }
+
+    /// Cancels STRIDE op `r` if it is one of the open batch.
+    fn cancel_stride(&self, r: OpRef) {
+        if r == 0 || ref_serial(r) != self.open.serial {
+            return;
+        }
+        let idx = ref_idx(r);
+        match ref_kind(r) {
+            REF_SINGLE => self.core.put(idx, [0; 4]),
+            _ => {
+                let mut ov = self
+                    .open
+                    .st_overflow
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = ov.get_mut(idx) {
+                    e.0 = u32::MAX;
+                }
+            }
+        }
+    }
+
+    /// The open batch's serial.
+    pub fn serial(&self) -> u64 {
+        self.open.serial
+    }
+
+    /// True Architecture A: a run of the open batch for group `g`, slots
+    /// `[lo, hi)` ([`crate::desc::xlat::XCore::stage`]); `None` without it
+    /// or without room.
+    pub fn stage(&self, g: u32, lo: u32, hi: u32) -> Option<crate::desc::xlat::Run<'_>> {
+        let r = self
+            .core
+            .x
+            .as_ref()?
+            .stage(&self.open.x, self.open.serial, g, lo, hi);
+        if r.is_none() {
+            bump(C_X_NO_ROOM, 1);
+        }
+        r
+    }
+
+    /// True Architecture A: `slot` (the CPU's, its CPU state plain) becomes
+    /// the card's: its shadows go stale, and a CPU write of it made in this
+    /// batch is cancelled (the run that takes it is newer). The caller seeds
+    /// the slot in its run.
+    pub fn claim(&self, slot: u32) {
+        let Some(x) = &self.core.x else { return };
+        x.gpu.set(slot);
+        x.stale_b0.clear(slot);
+        x.stale_st.clear(slot);
+        if let Some(cell) = self.core.op_at.get(slot as usize) {
+            let prev = cell.swap(0, Ordering::AcqRel);
+            // An op of a sealed batch still lands first (queue order).
+            self.cancel(prev);
+        }
+        if let Some(cell) = x.st_at.get(slot as usize) {
+            let prev = cell.swap(0, Ordering::AcqRel);
+            self.cancel_stride(prev);
+        }
+        bump(C_X_CLAIMS, 1);
+    }
+
+    /// True Architecture A: card slot `slot` goes back to the CPU (its record
+    /// needs the CPU path); the caller masks it in its run.
+    pub fn release(&self, slot: u32) -> bool {
+        let Some(x) = &self.core.x else { return false };
+        if x.gpu.clear(slot) {
+            x.stale_b0.set(slot);
+            x.stale_st.set(slot);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether the batch `serial` names is done (dictionary ways).
+    pub fn done(&self, serial: u64) -> bool {
+        self.core.done(serial)
     }
 
     /// Makes `new` `slot`'s last op, cancelling the one it replaces in
@@ -1113,6 +1421,9 @@ pub struct GpuDesc {
     storage_null: u32,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    /// True Architecture A's card side (`VICTORY_VK_GPU_DESC_XLAT`): its
+    /// program runs the batch's ops too.
+    pub xlat: Option<crate::desc::xlat::XlatGpu>,
 }
 
 fn mapped_zeroed(dev: &Device, size: u64) -> Result<Buf> {
@@ -1142,9 +1453,22 @@ impl GpuDesc {
         nulls: &[[u8; 16]; 6],
         storage_null: u32,
         sems: [vk::Semaphore; 3],
+        xlat: Option<&crate::desc::xlat::XlatSetup>,
     ) -> Result<GpuDesc> {
         let d = &dev.device;
-        let ring = mapped_zeroed(dev, (RING_ENTRIES * 16) as u64)?;
+        let xg = match xlat {
+            Some(s) => Some(crate::desc::xlat::XlatGpu::new(dev, s)?),
+            None => None,
+        };
+        let ring = match mapped_zeroed(dev, (RING_ENTRIES * 16) as u64) {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(x) = &xg {
+                    x.destroy(dev);
+                }
+                return Err(e);
+            }
+        };
         let table = match mapped_zeroed(dev, (PAGE_ENTRIES * 8) as u64) {
             Ok(t) => t,
             Err(e) => {
@@ -1164,6 +1488,9 @@ impl GpuDesc {
             dev.free(&ring);
             dev.free(&table);
             dev.free(&nulls_buf);
+            if let Some(x) = &xg {
+                x.destroy(dev);
+            }
             e
         };
         for (i, n) in nulls.iter().enumerate() {
@@ -1223,7 +1550,14 @@ impl GpuDesc {
         };
         // SAFETY: the ring is mapped, zeroed, 16-aligned (a mapping), and
         // lives as long as `self`; the table likewise.
-        let core = unsafe { Core::new(ring.mapped.cast::<u32>(), RING_ENTRIES, slots) };
+        let core = unsafe {
+            Core::with_xlat(
+                ring.mapped.cast::<u32>(),
+                RING_ENTRIES,
+                slots,
+                xg.as_ref().map(|x| x.stage.mapped),
+            )
+        };
         // SAFETY: as above.
         let pages = unsafe { PageTable::new(table.mapped.cast::<u64>()) };
         Ok(GpuDesc {
@@ -1241,7 +1575,13 @@ impl GpuDesc {
             storage_null,
             layout,
             pipeline,
+            xlat: xg,
         })
+    }
+
+    /// Whether this is true Architecture A's writer (B4's page path is off).
+    pub fn is_xlat(&self) -> bool {
+        self.xlat.is_some()
     }
 
     /// The packing the program does.
@@ -1308,11 +1648,23 @@ impl GpuDesc {
         barrier(
             (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE),
             (
-                S::COMPUTE_SHADER,
-                A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
+                S::COMPUTE_SHADER | S::ALL_TRANSFER,
+                A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE,
             ),
         );
-        if s.count > 0 {
+        if let Some(x) = &self.xlat {
+            // True Architecture A: the staged runs, then the ops (the CPU's
+            // own writes behind pending card writes; never of a slot a run of
+            // this batch writes), with one program.
+            x.record(
+                cb,
+                s.serial,
+                s.runs,
+                self.ring.address + (s.start as u64) * 16,
+                s.count,
+                &s.st_overflow,
+            );
+        } else if s.count > 0 {
             let p = Push {
                 ops: self.ring.address + (s.start as u64) * 16,
                 pages: self.table.address,
@@ -1387,6 +1739,9 @@ impl GpuDesc {
         dev.free(&self.ring);
         dev.free(&self.table);
         dev.free(&self.nulls);
+        if let Some(x) = &self.xlat {
+            x.destroy(dev);
+        }
     }
 }
 

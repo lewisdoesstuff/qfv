@@ -393,10 +393,12 @@ impl Backend {
         let waiter = engine.clone();
         submit.set_wait_read(Box::new(move |at, out| waiter.read_for_wait(at, out)));
         // B4 (`VICTORY_VK_GPU_DESC=1`): plain buffer descriptors written on
-        // the card, in each release's prelude.
+        // the card, in each release's prelude. True Architecture A
+        // (`VICTORY_VK_GPU_DESC_XLAT`, the default unless `=0`): decoded from
+        // the title's records there too (`crate::desc::xlat`).
         let mut heap = heap;
-        if crate::desc::gpu::requested() {
-            match heap.enable_gpu_desc(&dev, submit.timeline_semaphores()) {
+        if crate::desc::gpu::requested() || crate::desc::xlat::requested() {
+            match heap.enable_gpu_desc(&dev, submit.timeline_semaphores(), Some(&strides)) {
                 Ok(true) => {
                     if let Some(g) = heap.gpu_desc_shared() {
                         submit.set_gpu_desc(g);
@@ -404,8 +406,8 @@ impl Backend {
                 }
                 Ok(false) => {}
                 Err(e) => {
-                    tracing::warn!(error = %e, "vk: VICTORY_VK_GPU_DESC=1 could not start");
-                    eprintln!("victory-vk: VICTORY_VK_GPU_DESC=1 could not start: {e}");
+                    tracing::warn!(error = %e, "vk: the card's descriptor writer could not start");
+                    eprintln!("victory-vk: the card's descriptor writer could not start: {e}");
                 }
             }
         }

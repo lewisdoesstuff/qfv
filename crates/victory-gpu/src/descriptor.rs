@@ -694,6 +694,8 @@ fn sync_heaps_vk() {
     // Arch A Step 2: create-time pins let go of late (one load when none
     // waits).
     crate::create_pin::tick();
+    // True Architecture A: the 10 s line's flush count.
+    crate::vkdesc::arch_a::count_flush();
     ensure_vk_sync_thread();
     crate::sync_join::register_mem_runner();
     if vk_sync_bg_threads() == 0 {
@@ -2644,6 +2646,41 @@ pub(crate) fn placed_storage_inline(words: [u32; 3]) -> Option<(u64, u64, u32, b
         }
         PlacedFast::Texture | PlacedFast::Other => None,
     }
+}
+
+/// True Architecture A: placed shape `n` as the card's shape table holds it:
+/// `None` while the number has no shape yet; `Some(None)` for a shape that
+/// is no raw or structured buffer view (a texture, a typed buffer, an empty
+/// view); `Some(Some((offset, len, stride)))` otherwise.
+#[cfg(feature = "vk")]
+pub(crate) fn placed_shape_fast(n: usize) -> Option<Option<(u64, u64, u32)>> {
+    use std::sync::atomic::Ordering::Acquire;
+    let chunk = PLACED_FAST_SHARED.get(n / SHAPE_CHUNK)?.load(Acquire);
+    if chunk.is_null() {
+        return None;
+    }
+    // SAFETY: a chunk, once made, is never freed.
+    match unsafe { &*chunk }[n % SHAPE_CHUNK].get()? {
+        &PlacedFast::Storage {
+            offset,
+            len,
+            stride,
+            ..
+        } => Some(Some((offset, len, stride))),
+        PlacedFast::Texture | PlacedFast::Other => Some(None),
+    }
+}
+
+/// True Architecture A: a placed record's payload split as the card splits
+/// it: (base address, shape number).
+#[cfg(feature = "vk")]
+#[inline(always)]
+pub(crate) fn placed_parts(words: [u32; 3]) -> (u64, u64) {
+    let p = payload(words[1], words[2]);
+    (
+        p & ((1 << PLACED_ADDRESS_BITS) - 1),
+        p >> PLACED_ADDRESS_BITS,
+    )
 }
 
 /// H18b-A: the placed resource's address a placed **buffer** view's record

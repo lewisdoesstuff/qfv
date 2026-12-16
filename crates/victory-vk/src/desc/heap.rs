@@ -1578,11 +1578,12 @@ impl Heap {
         // B4: the card's program stores into binding 0 (through its device
         // address); only with the switch, so the default heap is as before.
         // The TLAS slot refresh (`accel_refresh_spv::GLSL`) stores into it too.
-        let gpu_usage = if crate::desc::gpu::requested() || with_accel {
-            vk::BufferUsageFlags::STORAGE_BUFFER
-        } else {
-            vk::BufferUsageFlags::empty()
-        };
+        let gpu_usage =
+            if crate::desc::gpu::requested() || crate::desc::xlat::requested() || with_accel {
+                vk::BufferUsageFlags::STORAGE_BUFFER
+            } else {
+                vk::BufferUsageFlags::empty()
+            };
         // M9: in ReBAR card memory when it can be (`desc_heap_vram`): the
         // CPU only writes it (reads use the shadows).
         let (buf, vram) = heap_buffer(
@@ -3291,10 +3292,32 @@ impl Heap {
     /// constant buffers as storage descriptors, a verified packing, the
     /// submitter's prelude waits). `sems`: the submitter's three timelines
     /// (their values say when a batch landed). False: off (said why).
-    pub fn enable_gpu_desc(&mut self, dev: &Device, sems: [vk::Semaphore; 3]) -> Result<bool> {
-        if !crate::desc::gpu::requested() || self.gpu.is_some() {
+    pub fn enable_gpu_desc(
+        &mut self,
+        dev: &Device,
+        sems: [vk::Semaphore; 3],
+        strides: Option<&StridesTable>,
+    ) -> Result<bool> {
+        let xlat = crate::desc::xlat::requested() && strides.is_some();
+        if !(crate::desc::gpu::requested() || xlat) || self.gpu.is_some() {
             return Ok(self.gpu.is_some());
         }
+        // True Architecture A needs the heap in card memory (ReBAR: the
+        // program's stores stay on the card) besides what B4 needs.
+        if xlat && !crate::desc::gpu::requested() && !self.vram && !crate::desc::xlat::forced() {
+            tracing::info!(
+                "vk: VICTORY_VK_GPU_DESC_XLAT is off: the view heap is not in card memory (desc_heap_vram=false)"
+            );
+            eprintln!(
+                "victory-vk: VICTORY_VK_GPU_DESC_XLAT is off: the view heap is not in card memory"
+            );
+            return Ok(false);
+        }
+        let what = if xlat {
+            "VICTORY_VK_GPU_DESC_XLAT"
+        } else {
+            "VICTORY_VK_GPU_DESC=1"
+        };
         let why = if self.stride != SLOT_BYTES {
             Some("the heap's stride is not 16 bytes")
         } else if !cbv_ssbo() {
@@ -3312,12 +3335,25 @@ impl Heap {
             None
         };
         if let Some(why) = why {
-            tracing::warn!(why, "vk: VICTORY_VK_GPU_DESC=1 is off");
-            eprintln!("victory-vk: VICTORY_VK_GPU_DESC=1 is off: {why}");
+            tracing::info!(why, "vk: {what} is off");
+            eprintln!("victory-vk: {what} is off: {why}");
             return Ok(false);
         }
         let Some(pk) = self.fast_storage.map(FastBufDesc::packing) else {
             return Ok(false);
+        };
+        let setup = match (xlat, strides) {
+            (true, Some(st)) => Some(crate::desc::xlat::XlatSetup {
+                b0: self.address + self.base as u64,
+                slots: self.slots.min(crate::desc::TITLE_SLOTS),
+                strides: st.address,
+                strides_buffer: st.buffer,
+                packing: pk,
+                null_storage: self.nulls[NullKind::Storage.index()],
+                lazy: std::env::var("VICTORY_VK_DESC_LAZY_NOT_OURS")
+                    .map_or(true, |v| v.trim() != "0"),
+            }),
+            _ => None,
         };
         let g = crate::desc::gpu::GpuDesc::new(
             dev,
@@ -3329,17 +3365,34 @@ impl Heap {
             &self.nulls,
             NullKind::Storage.index() as u32,
             sems,
+            setup.as_ref(),
         )?;
-        self.gpu = Some(std::sync::Arc::new(g));
+        let g = std::sync::Arc::new(g);
+        if let (true, Some(st)) = (xlat, strides) {
+            st.attach_gpu(g.clone());
+        }
+        self.gpu = Some(g);
         tracing::info!(
             packing = ?pk,
             check = crate::desc::gpu::check_requested(),
-            "vk: VICTORY_VK_GPU_DESC=1: plain buffer descriptors are written on the card"
+            "vk: {what}: plain buffer descriptors are written on the card"
         );
-        eprintln!(
-            "victory-vk: VICTORY_VK_GPU_DESC=1: plain buffer descriptors are written on the card"
-        );
+        eprintln!("victory-vk: {what}: plain buffer descriptors are written on the card");
         Ok(true)
+    }
+
+    /// True Architecture A: the slot no longer names a class B title range
+    /// (handed to the card; with create-time pins the range is the view
+    /// handle's, not the slot's).
+    pub fn clear_title(&self, slot: u32) {
+        if slot < self.slots {
+            let _ = self.swap_title(slot, None);
+        }
+    }
+
+    /// Whether binding 0 is in card memory (ReBAR).
+    pub fn in_vram(&self) -> bool {
+        self.vram
     }
 
     /// The card's descriptor writer, when on.
@@ -3762,6 +3815,10 @@ pub struct StridesTable {
     strides_shadow: Box<[AtomicU32]>,
     /// The CPU's copy of the title addresses (`STRIDES_COUNT`).
     addresses_shadow: Box<[AtomicU64]>,
+    /// True Architecture A: the card writes entries too; a CPU write of a
+    /// slot the card owns or may still write goes through its batch
+    /// ([`crate::desc::gpu::Core::cpu_write_stride`]).
+    gpu: std::sync::OnceLock<std::sync::Arc<crate::desc::gpu::GpuDesc>>,
 }
 
 /// Entries in each table (victory-shader `SLOT_STRIDES_COUNT`).
@@ -3802,7 +3859,26 @@ impl StridesTable {
             bytes,
             strides_shadow: zeroed_atomics32(STRIDES_COUNT as usize),
             addresses_shadow: zeroed_atomics(STRIDES_COUNT as usize),
+            gpu: std::sync::OnceLock::new(),
         })
+    }
+
+    /// True Architecture A: the card's writer, whose batches order this
+    /// table's CPU writes behind the card's (once, at start-up).
+    pub fn attach_gpu(&self, g: std::sync::Arc<crate::desc::gpu::GpuDesc>) {
+        let _ = self.gpu.set(g);
+    }
+
+    /// `slot`'s entry as the card has it (the mapping; a slow read of card
+    /// memory: tests and the oracle).
+    pub fn mapped_entry(&self, slot: u32) -> (u32, u64) {
+        if slot >= STRIDES_COUNT {
+            return (0, 0);
+        }
+        (
+            self.stride_word(slot).load(Ordering::Relaxed),
+            self.address_word(slot).load(Ordering::Relaxed),
+        )
     }
 
     /// The stride word of `slot` in the shadow.
@@ -3869,10 +3945,31 @@ impl StridesTable {
         if slot >= STRIDES_COUNT {
             return;
         }
-        // Title threads write disjoint slots: load, compare, store is enough
-        // (and keeps an unchanged slot read-only in the cache).
         let ss = self.stride_shadow(slot);
         let sa = self.address_shadow(slot);
+        // True Architecture A: an entry the card wrote (or will) is written
+        // behind it in queue order, or in place over a stale shadow.
+        if let Some(g) = self.gpu.get() {
+            use crate::desc::gpu::CpuWrite;
+            match g.core.cpu_write_stride(slot, stride, title_address) {
+                CpuWrite::Plain => {}
+                CpuWrite::Force => {
+                    ss.store(stride, Ordering::Relaxed);
+                    sa.store(title_address, Ordering::Relaxed);
+                    self.stride_word(slot).store(stride, Ordering::Relaxed);
+                    self.address_word(slot)
+                        .store(title_address, Ordering::Relaxed);
+                    return;
+                }
+                CpuWrite::Routed => {
+                    ss.store(stride, Ordering::Relaxed);
+                    sa.store(title_address, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+        // Title threads write disjoint slots: load, compare, store is enough
+        // (and keeps an unchanged slot read-only in the cache).
         let new_stride = ss.load(Ordering::Relaxed) != stride;
         let new_address = sa.load(Ordering::Relaxed) != title_address;
         if !(new_stride || new_address) {
@@ -4048,6 +4145,15 @@ impl StridesTable {
         if slot >= STRIDES_COUNT {
             return (0, 0);
         }
+        // True Architecture A: the card's entry where the shadow is stale.
+        if self
+            .gpu
+            .get()
+            .and_then(|g| g.core.x.as_ref())
+            .is_some_and(|x| x.st_stale(slot))
+        {
+            return self.mapped_entry(slot);
+        }
         (
             self.stride_shadow(slot).load(Ordering::Relaxed),
             self.address_shadow(slot).load(Ordering::Relaxed),
@@ -4078,6 +4184,21 @@ impl StridesTable {
         let room = STRIDES_COUNT - dst.max(src).min(STRIDES_COUNT);
         let count = count.min(room);
         if count == 0 || dst == src {
+            return;
+        }
+        // True Architecture A: each destination through `set` (its ordering
+        // behind the card's writes), from the source's entry as the card has
+        // it where the shadow is stale.
+        if self.gpu.get().is_some_and(|g| g.core.x.is_some()) {
+            let one = |i: u32| {
+                let (sv, av) = self.get(src + i);
+                self.set(dst + i, sv, av);
+            };
+            if dst <= src || u64::from(dst) >= u64::from(src) + u64::from(count) {
+                (0..count).for_each(one);
+            } else {
+                (0..count).rev().for_each(one);
+            }
             return;
         }
         let one = |i: u32| {
@@ -4118,6 +4239,11 @@ impl StridesTable {
         free_heap_buffer(dev, &self.buf, self.vram);
     }
 }
+
+/// True Architecture A's card tests (the heap's fields).
+#[cfg(test)]
+#[path = "xlat_e2e.rs"]
+mod xlat_e2e;
 
 #[cfg(test)]
 mod tests {

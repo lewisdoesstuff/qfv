@@ -1,0 +1,1697 @@
+//! True Architecture A (`VICTORY_VK_GPU_DESC_XLAT`, on unless `=0` / `off`):
+//! the view heap's plain buffer descriptors **decoded on the card** from the
+//! title's own 32-byte records, not by the CPU sync. The sync copies each
+//! dirty 4 KiB page of records (one 128-slot *group*) into a staging run and
+//! runs a one-load-per-record pre-filter; the card's program ([`spv`],
+//! `xlat.comp`) does what the CPU did for every slot the pre-filter left to
+//! it: the unchanged-slot skip (its own `gstate` copy of each slot's last
+//! words), the decode, the placed-buffer shape and view-dictionary lookups,
+//! the arena resolve (a sorted table, class B sections included: the sparse
+//! pool maps them linearly) and the verified `FastBufDesc` packing of binding
+//! 0 and the strides entry. Everything else (textures, typed buffers, TLAS,
+//! a slot whose CPU state must be torn down) stays on the CPU path.
+//!
+//! **Ownership.** Each slot is the CPU's or the card's ([`XCore::gpu`]). A
+//! card slot's CPU shadows (binding 0, the strides entry, the sync's kind and
+//! fingerprint) are stale; the card's `gstate` is the truth. The pre-filter
+//! hands a CPU slot to the card (seeding its state) when its record is plain
+//! and the slot holds nothing the CPU must undo; any CPU write of a card slot
+//! takes it back (`stale_b0` / `stale_st`: the next write of that part is
+//! made whatever the shadow says).
+//!
+//! **One writer per slot per batch.** A group has at most one live run per
+//! batch: a second staging of the group merges the first into it and cancels
+//! it. A CPU write of a slot whose group has a run in the open batch that
+//! covers the slot masks the slot in that run and goes into its lane (binding
+//! 0's bytes, the strides entry: [`XCore::take_slot_lit`]); the card makes it
+//! in the translate, behind every earlier run of the group. One whose group's
+//! run is in a sealed batch the card has not finished (or does not cover the
+//! slot) goes into the batch as an op (LITERAL for binding 0, STRIDE for the
+//! strides entry, the B4 ring), so it lands after the run in queue order; else
+//! it is made in place. So in a batch a slot is written by the translate (its
+//! record or its lane's CPU writes) or by its ops, never both, and the two
+//! dispatches need no barrier between them.
+//!
+//! **Deferred.** A record whose address lies in an arena with no Vulkan object
+//! yet (lazy class A) cannot be resolved on the card: the program writes the
+//! storage null and flags the slot; once the batch is done the CPU collects
+//! the flags ([`XCore::take_deferred`]) and syncs those slots itself (binding
+//! the arena), as the CPU path does at once.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+#[path = "xlat_spv.rs"]
+pub mod spv;
+
+/// Slots of a group (a 4 KiB page of 32-byte records).
+pub const GROUP_SLOTS: u32 = 128;
+/// A run's header (bytes): see [`hdr`].
+pub const RUN_HDR: usize = 128;
+/// A run: its header, then a record (32 bytes) per slot of its group.
+pub const RUN_BYTES: usize = RUN_HDR + GROUP_SLOTS as usize * 32;
+/// Runs of the staging ring (~69 MiB of host memory: at ~4.4k runs a
+/// flush and ~1.4 GiB / 10 s, 6144 ran out on ~15k pages / 10 s with the
+/// card a few batches behind).
+pub const STAGE_RUNS: usize = 16384;
+/// The smallest region of runs a batch opens with.
+const MIN_XREGION: usize = 256;
+/// Entries of one arena table version.
+pub const ARENA_CAP: usize = 1 << 16;
+/// Arena table versions (a version is rewritten only after the last batch
+/// that read it is done).
+pub const ARENA_VERSIONS: usize = 3;
+/// Placed-buffer shapes the card's table holds.
+pub const SHAPE_CAP: usize = 1 << 16;
+/// View-dictionary entries (two ways each, by generation parity).
+pub const DICT_CAP: usize = 1 << 18;
+/// The program's statistics words.
+pub const STATS_WORDS: usize = 16;
+/// The program's parameters (bytes).
+const PARAMS_BYTES: usize = 128;
+
+/// Header words of a run (`u32`s).
+pub mod hdr {
+    pub const GROUP: usize = 0;
+    pub const LO: usize = 1;
+    pub const HI: usize = 2;
+    /// Set by the card in a batch's first run when any run of it deferred.
+    pub const ANY_DEFERRED: usize = 3;
+    pub const SKIP: usize = 4;
+    pub const SEED: usize = 8;
+    pub const SEED_KIND: usize = 12;
+    pub const DEFERRED: usize = 16;
+    /// The lane carries a CPU write of binding 0 (its bytes 0..16) for the
+    /// card to make in place of a translate ([`super::XCore::take_slot_lit`]).
+    pub const LIT_B0: usize = 20;
+    /// The lane carries a CPU write of the strides entry (its bytes 16..20:
+    /// the stride, 20..28: the title address).
+    pub const LIT_ST: usize = 24;
+    /// Header words a run's reservation clears.
+    pub const USED: usize = 28;
+}
+
+/// The program's statistic words (`xlat.comp` `S_*`).
+pub const STAT_NAMES: [&str; 15] = [
+    "scanned",
+    "unchanged",
+    "cbv",
+    "placed",
+    "dict",
+    "null",
+    "keep",
+    "fail",
+    "deferred",
+    "dict_bad",
+    "literal",
+    "stride",
+    "masked",
+    "empty",
+    "lane",
+];
+
+/// The card's per-slot state bits (`gstate[slot].w`).
+pub const ST_VALID: u32 = 1;
+pub const ST_KIND: u32 = 2;
+
+/// The op type of a strides entry write (`xlat.comp` `OP_STRIDE`).
+pub const OP_STRIDE: u32 = 8;
+
+/// `VICTORY_VK_GPU_DESC_XLAT` (on unless `0` / `off` / `false`; read once).
+pub fn requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("VICTORY_VK_GPU_DESC_XLAT").ok().as_deref()))
+}
+
+/// `VICTORY_VK_GPU_DESC_XLAT=force` (diagnostics and tests): on even with
+/// the view heap in host memory (no ReBAR: the card's stores cross the
+/// bus, slower, the same bytes).
+pub fn forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_GPU_DESC_XLAT")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("force"))
+    })
+}
+
+/// The switch's value: on unless `0` / `off` / `false`.
+pub fn switch_on(v: Option<&str>) -> bool {
+    v.is_none_or(|v| {
+        let v = v.trim();
+        !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// `VICTORY_VK_GPU_DESC_XLAT_VERIFY=1` (default off): the shadow oracle
+/// (victory-gpu `vkdesc_arch_a`).
+pub fn verify_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_GPU_DESC_XLAT_VERIFY").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+// ---- bit sets ----------------------------------------------------------------
+
+/// One atomic bit a slot.
+pub struct Bits(Box<[AtomicU64]>);
+
+impl Bits {
+    pub fn new(n: usize, set: bool) -> Bits {
+        let v = if set { u64::MAX } else { 0 };
+        Bits((0..n.div_ceil(64)).map(|_| AtomicU64::new(v)).collect())
+    }
+
+    #[inline(always)]
+    pub fn get(&self, i: u32) -> bool {
+        self.0
+            .get(i as usize >> 6)
+            .is_some_and(|w| w.load(Ordering::Acquire) >> (i & 63) & 1 != 0)
+    }
+
+    /// The 64 bits holding `i` (its word).
+    #[inline(always)]
+    pub fn word(&self, i: u32) -> u64 {
+        self.0
+            .get(i as usize >> 6)
+            .map_or(0, |w| w.load(Ordering::Acquire))
+    }
+
+    /// Sets bit `i`; whether it was clear.
+    #[inline]
+    pub fn set(&self, i: u32) -> bool {
+        self.0.get(i as usize >> 6).is_some_and(|w| {
+            let m = 1u64 << (i & 63);
+            w.fetch_or(m, Ordering::AcqRel) & m == 0
+        })
+    }
+
+    /// Clears bit `i`; whether it was set.
+    #[inline]
+    pub fn clear(&self, i: u32) -> bool {
+        self.0.get(i as usize >> 6).is_some_and(|w| {
+            let m = 1u64 << (i & 63);
+            w.fetch_and(!m, Ordering::AcqRel) & m != 0
+        })
+    }
+}
+
+// ---- the CPU side of the batches ---------------------------------------------
+
+/// A group's live run: `serial` (low 31 bits) `<< 32 | run index`, and
+/// [`G_LOCK`]. 0: none.
+const G_LOCK: u64 = 1 << 63;
+const G_SERIAL_MASK: u64 = (1 << 31) - 1;
+
+/// The staging ring's batches in flight: (serial, first run, runs).
+struct XRing {
+    head: usize,
+    inflight: VecDeque<(u64, usize, usize)>,
+}
+
+/// True Architecture A's batch state beside B4's [`super::gpu::Core`].
+pub struct XCore {
+    /// The staging ring (mapped, `STAGE_RUNS * RUN_BYTES` bytes).
+    stage: *mut u8,
+    /// The card owns the slot (its shadows are stale).
+    pub gpu: Bits,
+    /// The CPU owns the slot but its binding 0 shadow is stale.
+    pub stale_b0: Bits,
+    /// The CPU owns the slot but its strides shadow is stale.
+    pub stale_st: Bits,
+    /// Per group: its live run ([`G_LOCK`] etc.).
+    groups: Box<[AtomicU64]>,
+    /// Per slot: the last STRIDE op (an `OpRef`, as B4's `op_at`).
+    pub st_at: Box<[AtomicU64]>,
+    ring: Mutex<XRing>,
+    /// Slots the card could not resolve (unbound arenas), for the CPU.
+    deferred: Mutex<Vec<u32>>,
+    pub deferred_n: AtomicU64,
+    /// Per dictionary way: the last batch serial a record named it in.
+    pub dict_use: Box<[AtomicU64]>,
+    /// Per shape: 0 unknown, 1 on the card, 2 the CPU's.
+    pub shape_state: Box<[AtomicU8]>,
+    /// Per dictionary entry: `generation << 2 | state` (1: on the card in
+    /// way `generation & 1`, 2: the CPU's).
+    pub dict_state: Box<[AtomicU64]>,
+    pub slots: u32,
+}
+
+// SAFETY: the staging ring is shared memory written through atomics or by
+// the one thread holding its group's lock; the rest is atomics and locks.
+unsafe impl Send for XCore {}
+// SAFETY: as above.
+unsafe impl Sync for XCore {}
+
+/// The open batch's staging region (part of B4's `Open`).
+#[derive(Default)]
+pub struct XOpen {
+    pub start: usize,
+    pub limit: usize,
+    pub cursor: AtomicUsize,
+}
+
+/// A sealed batch's runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XSealed {
+    pub start: usize,
+    pub count: usize,
+}
+
+impl XCore {
+    /// # Safety
+    /// `stage` points at `STAGE_RUNS * RUN_BYTES` mapped, 16-aligned bytes
+    /// that outlive the core; only the card (after a seal) and this core
+    /// touch them.
+    pub unsafe fn new(stage: *mut u8, slots: u32) -> XCore {
+        XCore {
+            stage,
+            // Every slot starts as the CPU's.
+            gpu: Bits::new(slots as usize, false),
+            stale_b0: Bits::new(slots as usize, false),
+            stale_st: Bits::new(slots as usize, false),
+            groups: (0..slots.div_ceil(GROUP_SLOTS))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            st_at: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+            ring: Mutex::new(XRing {
+                head: 0,
+                inflight: VecDeque::new(),
+            }),
+            deferred: Mutex::new(Vec::new()),
+            deferred_n: AtomicU64::new(0),
+            dict_use: (0..DICT_CAP * 2).map(|_| AtomicU64::new(0)).collect(),
+            shape_state: (0..SHAPE_CAP).map(|_| AtomicU8::new(0)).collect(),
+            dict_state: (0..DICT_CAP).map(|_| AtomicU64::new(0)).collect(),
+            slots,
+        }
+    }
+
+    /// Run `idx`'s header word `w`.
+    #[inline(always)]
+    pub fn hdr(&self, idx: usize, w: usize) -> &AtomicU32 {
+        debug_assert!(idx < STAGE_RUNS && w < RUN_HDR / 4);
+        // SAFETY: inside the ring (`new`'s contract); 4-aligned.
+        unsafe { AtomicU32::from_ptr(self.stage.add(idx * RUN_BYTES + w * 4).cast::<u32>()) }
+    }
+
+    /// Run `idx`'s record bytes (`GROUP_SLOTS * 32`).
+    ///
+    /// # Safety
+    /// The caller holds the run's group lock (or the run is not live yet).
+    #[allow(clippy::mut_from_ref)]
+    #[inline(always)]
+    pub unsafe fn records(&self, idx: usize) -> &mut [u8] {
+        // SAFETY: inside the ring; the caller's contract.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.stage.add(idx * RUN_BYTES + RUN_HDR),
+                GROUP_SLOTS as usize * 32,
+            )
+        }
+    }
+
+    /// Whether `slot`'s binding 0 shadow cannot be trusted.
+    #[inline(always)]
+    pub fn b0_stale(&self, slot: u32) -> bool {
+        self.gpu.get(slot) || self.stale_b0.get(slot)
+    }
+
+    /// Whether `slot`'s strides shadow cannot be trusted.
+    #[inline(always)]
+    pub fn st_stale(&self, slot: u32) -> bool {
+        self.gpu.get(slot) || self.stale_st.get(slot)
+    }
+
+    /// Whether any shadow of `slot` cannot be trusted (a copy's source or
+    /// destination: victory-gpu's `copy_views` stages those instead).
+    #[inline]
+    pub fn owned(&self, slot: u32) -> bool {
+        self.gpu.get(slot) || self.stale_b0.get(slot) || self.stale_st.get(slot)
+    }
+
+    fn group_lock(&self, g: usize) -> u64 {
+        let cell = &self.groups[g];
+        loop {
+            let v = cell.load(Ordering::Acquire);
+            if v & G_LOCK == 0
+                && cell
+                    .compare_exchange_weak(v, v | G_LOCK, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return v;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn group_unlock(&self, g: usize, v: u64) {
+        self.groups[g].store(v & !G_LOCK, Ordering::Release);
+    }
+
+    /// The full serial of a group word's low 31 bits, as of `open`.
+    fn serial_of(v: u64, open: u64) -> u64 {
+        let low = (v >> 32) & G_SERIAL_MASK;
+        let back = (open & G_SERIAL_MASK).wrapping_sub(low) & G_SERIAL_MASK;
+        open.saturating_sub(back)
+    }
+
+    /// The CPU is to write `slot` (its card write, if any, may be pending):
+    /// masks the slot in its group's open run; returns whether a run of the
+    /// group may still write it (`done` judges sealed serials).
+    pub fn take_slot(&self, slot: u32, open: u64, done: impl Fn(u64) -> bool) -> bool {
+        let g = (slot / GROUP_SLOTS) as usize;
+        if g >= self.groups.len() {
+            return false;
+        }
+        let v = self.group_lock(g);
+        let pending = if v == 0 {
+            false
+        } else {
+            let ser = Self::serial_of(v, open);
+            if ser == open {
+                let idx = (v & 0xffff_ffff) as usize;
+                let lane = slot % GROUP_SLOTS;
+                self.hdr(idx, hdr::SKIP + (lane >> 5) as usize)
+                    .fetch_or(1 << (lane & 31), Ordering::AcqRel);
+                true
+            } else {
+                !done(ser)
+            }
+        };
+        self.group_unlock(g, v);
+        pending
+    }
+
+    /// [`Self::take_slot`] for a CPU write `lit` of `slot` (binding 0 or the
+    /// strides entry): when its group's run is in the open batch and covers
+    /// the slot, the write goes into the slot's lane (masked: no translate)
+    /// and the card makes it in that run, in single-writer order behind
+    /// every earlier run of the group ([`Taken::Lane`]); else as
+    /// `take_slot` says ([`Taken::Pending`]: behind a run the card has not
+    /// finished, as an op; [`Taken::Free`]: in place). The caller holds the
+    /// open batch (a writer) for `open`.
+    pub fn take_slot_lit(
+        &self,
+        slot: u32,
+        open: u64,
+        done: impl Fn(u64) -> bool,
+        lit: Lit,
+    ) -> Taken {
+        let g = (slot / GROUP_SLOTS) as usize;
+        if g >= self.groups.len() {
+            return Taken::Free;
+        }
+        let v = self.group_lock(g);
+        let out = if v == 0 {
+            Taken::Free
+        } else {
+            let ser = Self::serial_of(v, open);
+            if ser == open {
+                let idx = (v & 0xffff_ffff) as usize;
+                let lane = slot % GROUP_SLOTS;
+                let (w, bit) = ((lane >> 5) as usize, 1u32 << (lane & 31));
+                self.hdr(idx, hdr::SKIP + w).fetch_or(bit, Ordering::AcqRel);
+                let lo = self.hdr(idx, hdr::LO).load(Ordering::Relaxed);
+                let hi = self.hdr(idx, hdr::HI).load(Ordering::Relaxed);
+                if lane >= lo && lane < hi {
+                    // SAFETY: under the group's lock; the open batch's run
+                    // (the card reads it only once sealed).
+                    let r = unsafe { self.records(idx) };
+                    let at = lane as usize * 32;
+                    match lit {
+                        Lit::B0(x) => {
+                            for (k, word) in x.iter().enumerate() {
+                                r[at + k * 4..at + k * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                            }
+                            self.hdr(idx, hdr::LIT_B0 + w)
+                                .fetch_or(bit, Ordering::AcqRel);
+                        }
+                        Lit::St(stride, address) => {
+                            r[at + 16..at + 20].copy_from_slice(&stride.to_le_bytes());
+                            r[at + 20..at + 28].copy_from_slice(&address.to_le_bytes());
+                            self.hdr(idx, hdr::LIT_ST + w)
+                                .fetch_or(bit, Ordering::AcqRel);
+                        }
+                    }
+                    Taken::Lane
+                } else {
+                    Taken::Pending
+                }
+            } else if done(ser) {
+                Taken::Free
+            } else {
+                Taken::Pending
+            }
+        };
+        self.group_unlock(g, v);
+        out
+    }
+
+    /// Reserves a run of the open batch for group `g`, slots `[lo, hi)` of
+    /// it, merging the group's earlier run of the batch (which is cancelled)
+    /// and holding the group's lock until [`Run`] drops. `None`: no room.
+    pub fn stage(&self, o: &XOpen, open: u64, g: u32, lo: u32, hi: u32) -> Option<Run<'_>> {
+        if o.limit <= o.start || g as usize >= self.groups.len() || lo >= hi || hi > GROUP_SLOTS {
+            return None;
+        }
+        let n = o.cursor.fetch_add(1, Ordering::AcqRel);
+        if o.start + n >= o.limit {
+            return None;
+        }
+        let idx = o.start + n;
+        for w in 0..hdr::USED {
+            self.hdr(idx, w).store(0, Ordering::Relaxed);
+        }
+        let v = self.group_lock(g as usize);
+        let (mut rlo, mut rhi) = (lo, hi);
+        if v != 0 && Self::serial_of(v, open) == open {
+            // Merge the group's earlier run of this batch into this one.
+            let old = (v & 0xffff_ffff) as usize;
+            let (olo, ohi) = (
+                self.hdr(old, hdr::LO).load(Ordering::Relaxed),
+                self.hdr(old, hdr::HI).load(Ordering::Relaxed),
+            );
+            // SAFETY: both runs are under this group's lock.
+            let (src, dst) = unsafe { (self.records(old), self.records(idx)) };
+            let old_lit: [u32; 4] = std::array::from_fn(|w| {
+                self.hdr(old, hdr::LIT_B0 + w).load(Ordering::Relaxed)
+                    | self.hdr(old, hdr::LIT_ST + w).load(Ordering::Relaxed)
+            });
+            for lane in olo..ohi {
+                // A lane the new run covers is its own, but for the CPU's
+                // writes the old run carried (the caller keeps them unless
+                // it hands the slot to the card).
+                if lane >= lo && lane < hi && old_lit[(lane >> 5) as usize] >> (lane & 31) & 1 == 0
+                {
+                    continue;
+                }
+                let at = lane as usize * 32;
+                dst[at..at + 32].copy_from_slice(&src[at..at + 32]);
+            }
+            for w in 0..4 {
+                for which in [hdr::LIT_B0, hdr::LIT_ST] {
+                    let lit = self.hdr(old, which + w).load(Ordering::Relaxed);
+                    self.hdr(idx, which + w).fetch_or(lit, Ordering::Relaxed);
+                }
+            }
+            for w in 0..4 {
+                let lane_mask = |l: u32, h: u32| -> u32 {
+                    let mut m = 0u32;
+                    for b in 0..32 {
+                        let lane = w as u32 * 32 + b;
+                        if lane >= l && lane < h {
+                            m |= 1 << b;
+                        }
+                    }
+                    m
+                };
+                let outside = lane_mask(olo, ohi) & !lane_mask(lo, hi);
+                let skip = self.hdr(old, hdr::SKIP + w).load(Ordering::Relaxed) & outside;
+                self.hdr(idx, hdr::SKIP + w)
+                    .fetch_or(skip, Ordering::Relaxed);
+                // Every lane's seed goes on (the card's state of a slot handed
+                // over in the old run must still be reset).
+                let seed = self.hdr(old, hdr::SEED + w).load(Ordering::Relaxed);
+                let kind = self.hdr(old, hdr::SEED_KIND + w).load(Ordering::Relaxed);
+                self.hdr(idx, hdr::SEED + w)
+                    .fetch_or(seed, Ordering::Relaxed);
+                self.hdr(idx, hdr::SEED_KIND + w)
+                    .fetch_or(kind & seed, Ordering::Relaxed);
+                // The old run is cancelled whole.
+                self.hdr(old, hdr::SKIP + w)
+                    .store(u32::MAX, Ordering::Release);
+            }
+            // ... and empty: its workgroup reads nothing (no lane live, no
+            // seed: this run took them).
+            self.hdr(old, hdr::HI).store(olo, Ordering::Release);
+            rlo = rlo.min(olo);
+            rhi = rhi.max(ohi);
+            // Lanes of the union neither run covers: left alone.
+            for lane in rlo..rhi {
+                let in_new = lane >= lo && lane < hi;
+                let in_old = lane >= olo && lane < ohi;
+                if !in_new && !in_old {
+                    self.hdr(idx, hdr::SKIP + (lane >> 5) as usize)
+                        .fetch_or(1 << (lane & 31), Ordering::Relaxed);
+                }
+            }
+        }
+        self.hdr(idx, hdr::GROUP).store(g, Ordering::Relaxed);
+        self.hdr(idx, hdr::LO).store(rlo, Ordering::Relaxed);
+        self.hdr(idx, hdr::HI).store(rhi, Ordering::Relaxed);
+        let mine = ((open & G_SERIAL_MASK) << 32) | idx as u64;
+        Some(Run {
+            x: self,
+            g,
+            idx,
+            word: mine,
+        })
+    }
+
+    /// The staging region the next batch takes: `(start, limit)`. Under
+    /// the ring's lock; pops the batches `done` says passed, collecting
+    /// their deferred slots.
+    fn region(&self, r: &mut XRing, done: &dyn Fn(u64) -> bool) -> (usize, usize) {
+        while let Some(&(s, start, count)) = r.inflight.front() {
+            if !done(s) {
+                break;
+            }
+            r.inflight.pop_front();
+            if count > 0 && self.hdr(start, hdr::ANY_DEFERRED).load(Ordering::Acquire) != 0 {
+                self.collect_deferred(start, count);
+            }
+        }
+        let n = STAGE_RUNS;
+        let Some(&(_, tail, _)) = r.inflight.front() else {
+            r.head = 0;
+            return (0, n);
+        };
+        let head = r.head;
+        if head > tail {
+            if n - head >= MIN_XREGION {
+                return (head, n);
+            }
+            if tail >= MIN_XREGION {
+                r.head = 0;
+                return (0, tail);
+            }
+            (head, head)
+        } else if head < tail && tail - head >= MIN_XREGION {
+            (head, tail)
+        } else {
+            (head, head)
+        }
+    }
+
+    fn collect_deferred(&self, start: usize, count: usize) {
+        let mut out = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+        for idx in start..start + count {
+            let g = self.hdr(idx, hdr::GROUP).load(Ordering::Relaxed);
+            for w in 0..4 {
+                let mut m = self.hdr(idx, hdr::DEFERRED + w).load(Ordering::Acquire);
+                while m != 0 {
+                    let b = m.trailing_zeros();
+                    m &= m - 1;
+                    let slot = g * GROUP_SLOTS + w as u32 * 32 + b;
+                    if out.len() < 1 << 20 {
+                        out.push(slot);
+                    }
+                    self.deferred_n.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Seals the open staging region (`o`) of batch `serial`; opens the
+    /// next one. Under B4's open write lock.
+    pub fn seal(&self, o: &mut XOpen, serial: u64, done: &dyn Fn(u64) -> bool) -> XSealed {
+        let reserved = o.cursor.load(Ordering::Acquire);
+        let count = reserved.min(o.limit.saturating_sub(o.start));
+        let start = o.start;
+        let mut r = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        if count > 0 {
+            r.inflight.push_back((serial, start, count));
+            r.head = start + count;
+        }
+        (o.start, o.limit) = self.region(&mut r, done);
+        o.cursor.store(0, Ordering::Release);
+        XSealed { start, count }
+    }
+
+    /// The first region (at start-up) or a retry on a full ring.
+    pub fn reopen(&self, o: &mut XOpen, done: &dyn Fn(u64) -> bool) {
+        if o.limit > o.start || o.cursor.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let mut r = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        (o.start, o.limit) = self.region(&mut r, done);
+    }
+
+    /// Takes the slots the card deferred (their batches are done).
+    pub fn take_deferred(&self) -> Vec<u32> {
+        let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *d)
+    }
+}
+
+/// A CPU write carried in a run's lane ([`XCore::take_slot_lit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lit {
+    /// Binding 0's 16 bytes (as four little-endian words).
+    B0([u32; 4]),
+    /// The strides entry: (stride, title address).
+    St(u32, u64),
+}
+
+/// Where a CPU write of a slot goes ([`XCore::take_slot_lit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// No run of the slot's group may still write it: in place.
+    Free,
+    /// A run the card has not finished may: as an op of the open batch
+    /// (lands behind it in queue order).
+    Pending,
+    /// Into the slot's lane of the open batch's run (the card makes it).
+    Lane,
+}
+
+/// A staged run, holding its group's lock.
+pub struct Run<'a> {
+    x: &'a XCore,
+    g: u32,
+    idx: usize,
+    word: u64,
+}
+
+impl Run<'_> {
+    /// The group's first slot.
+    pub fn first_slot(&self) -> u32 {
+        self.g * GROUP_SLOTS
+    }
+
+    /// The run's index in the staging ring.
+    pub fn index(&self) -> usize {
+        self.idx
+    }
+
+    /// The run's record bytes (a record per lane, 32 bytes each).
+    pub fn records(&mut self) -> &mut [u8] {
+        // SAFETY: this run holds its group's lock.
+        unsafe { self.x.records(self.idx) }
+    }
+
+    /// The card leaves `lane` alone (the CPU writes it).
+    #[inline]
+    pub fn mask(&self, lane: u32) {
+        self.x
+            .hdr(self.idx, hdr::SKIP + (lane >> 5) as usize)
+            .fetch_or(1 << (lane & 31), Ordering::Relaxed);
+    }
+
+    /// The card's state of `lane`'s slot starts over (handed to the card
+    /// now): no last words, `kind` whether it holds a buffer descriptor.
+    #[inline]
+    pub fn seed(&self, lane: u32, kind: bool) {
+        let w = (lane >> 5) as usize;
+        let b = 1 << (lane & 31);
+        self.x
+            .hdr(self.idx, hdr::SEED + w)
+            .fetch_or(b, Ordering::Relaxed);
+        if kind {
+            self.x
+                .hdr(self.idx, hdr::SEED_KIND + w)
+                .fetch_or(b, Ordering::Relaxed);
+        } else {
+            self.x
+                .hdr(self.idx, hdr::SEED_KIND + w)
+                .fetch_and(!b, Ordering::Relaxed);
+        }
+    }
+
+    /// Lanes `32 * w..32 * w + 32` carrying a CPU write (a bit a lane).
+    #[inline]
+    pub fn lit_word(&self, w: usize) -> u32 {
+        self.x
+            .hdr(self.idx, hdr::LIT_B0 + w)
+            .load(Ordering::Relaxed)
+            | self
+                .x
+                .hdr(self.idx, hdr::LIT_ST + w)
+                .load(Ordering::Relaxed)
+    }
+
+    /// `lane` carries no CPU write any more (its slot is handed to the card:
+    /// the caller copies its record in and seeds it).
+    #[inline]
+    pub fn unlit(&self, lane: u32) {
+        let (w, b) = ((lane >> 5) as usize, !(1u32 << (lane & 31)));
+        self.x
+            .hdr(self.idx, hdr::LIT_B0 + w)
+            .fetch_and(b, Ordering::Relaxed);
+        self.x
+            .hdr(self.idx, hdr::LIT_ST + w)
+            .fetch_and(b, Ordering::Relaxed);
+    }
+
+    /// Whether `lane` is masked.
+    pub fn masked(&self, lane: u32) -> bool {
+        self.x
+            .hdr(self.idx, hdr::SKIP + (lane >> 5) as usize)
+            .load(Ordering::Relaxed)
+            >> (lane & 31)
+            & 1
+            != 0
+    }
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        // The group's live run is this one from here on.
+        self.x.group_unlock(self.g as usize, self.word);
+    }
+}
+
+// ---- the arena table ---------------------------------------------------------
+
+/// One entry of the card's arena table (`xlat.comp` `Arena`): title
+/// `[start, end)` resolves to `card + (va - start)`; `flags` 1: no Vulkan
+/// object yet (deferred).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaEntry {
+    pub start: u64,
+    pub end: u64,
+    pub card: u64,
+    pub flags: u32,
+    pub pad: u32,
+}
+
+pub const A_UNBOUND: u32 = 1;
+
+/// The arena table of an address table (`AddrTable::homes` and its
+/// arenas), sorted, as `AddrTable::resolve` resolves: a bound home is
+/// valid up to the end of its home or of its arena's object, whichever is
+/// first. Adjacent homes of one arena at contiguous offsets are one entry
+/// (the sparse pool's class B sections: one linear map).
+pub fn arena_entries(t: &crate::addr::AddrTable, out: &mut Vec<ArenaEntry>) {
+    out.clear();
+    for (r, arena, offset) in t.homes() {
+        let e = match t.arena_vk(arena) {
+            Some(a) => {
+                let Some(card) = a.address.checked_add(offset) else {
+                    continue;
+                };
+                let end = r
+                    .end
+                    .min(r.start.saturating_add(a.size.saturating_sub(offset)));
+                if end <= r.start {
+                    continue;
+                }
+                ArenaEntry {
+                    start: r.start,
+                    end,
+                    card,
+                    flags: 0,
+                    pad: 0,
+                }
+            }
+            None => ArenaEntry {
+                start: r.start,
+                end: r.end,
+                card: 0,
+                flags: A_UNBOUND,
+                pad: 0,
+            },
+        };
+        out.push(e);
+    }
+    out.sort_by_key(|e| e.start);
+    // Merge what resolves as one linear map.
+    let mut merged: Vec<ArenaEntry> = Vec::with_capacity(out.len());
+    for e in out.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && last.flags == 0
+            && e.flags == 0
+            && last.end == e.start
+            && last.card.checked_add(last.end - last.start) == Some(e.card)
+        {
+            last.end = e.end;
+            continue;
+        }
+        merged.push(e);
+    }
+    *out = merged;
+}
+
+/// [`arena_entries`]'s resolve, in Rust (tests and the oracle): the card
+/// address of `[va, va + len)`, `Err(true)` deferred, `Err(false)` failed.
+pub fn model_resolve(t: &[ArenaEntry], va: u64, len: u32) -> std::result::Result<u64, bool> {
+    if len == 0 {
+        return Err(false);
+    }
+    let first = t.partition_point(|e| e.start <= va);
+    if first == 0 {
+        return Err(false);
+    }
+    let e = t[first - 1];
+    if va >= e.end || u64::from(len) > e.end - va {
+        return Err(false);
+    }
+    if e.flags & A_UNBOUND != 0 {
+        return Err(true);
+    }
+    Ok(e.card + (va - e.start))
+}
+
+// ---- Vulkan ------------------------------------------------------------------
+
+use ash::vk;
+
+use crate::device::{Buf, Device};
+use crate::error::{Error, Result};
+
+/// The program's push constants (`xlat.comp` `Push`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Push {
+    params: u64,
+    work: u64,
+    arenas: u64,
+    n_arenas: u32,
+    n: u32,
+    mode: u32,
+    pad: u32,
+}
+
+/// The arena table versions: which is current and which batches read them.
+struct Versions {
+    cur: Option<usize>,
+    seq: [u64; ARENA_VERSIONS],
+    n: [u32; ARENA_VERSIONS],
+    /// The last batch serial that dispatched with each.
+    last: [u64; ARENA_VERSIONS],
+    /// Built on the host, not copied to the card yet.
+    dirty: [bool; ARENA_VERSIONS],
+    builds: u64,
+    full: u64,
+    busy: u64,
+    scratch: Vec<ArenaEntry>,
+}
+
+/// The card side of true Architecture A.
+pub struct XlatGpu {
+    device: ash::Device,
+    pub stage: Buf,
+    params: Buf,
+    shapes: Buf,
+    dict: Buf,
+    gstate: Buf,
+    stats: Buf,
+    stats_rb: Buf,
+    arena_host: [Buf; ARENA_VERSIONS],
+    arena_dev: [Buf; ARENA_VERSIONS],
+    versions: Mutex<Versions>,
+    /// The current arena table's sequence number (0: none yet).
+    cur_seq: AtomicU64,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    strides_buffer: vk::Buffer,
+    last_stats: Mutex<[u32; STATS_WORDS]>,
+    /// The card state and statistics were zeroed (the first prelude's
+    /// fill: device memory starts undefined).
+    zeroed: std::sync::atomic::AtomicBool,
+}
+
+fn host_buf(dev: &Device, size: u64, usage: vk::BufferUsageFlags) -> Result<Buf> {
+    let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let buf = dev
+        .buffer(size, usage, host | vk::MemoryPropertyFlags::HOST_CACHED)
+        .or_else(|_| dev.buffer(size, usage, host))
+        .map_err(Error::Other)?;
+    // SAFETY: mapped, `size` bytes, ours.
+    unsafe { std::ptr::write_bytes(buf.mapped, 0, size as usize) };
+    Ok(buf)
+}
+
+fn dev_buf(dev: &Device, size: u64, usage: vk::BufferUsageFlags) -> Result<Buf> {
+    dev.buffer(size, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        .map_err(Error::Other)
+}
+
+/// What [`XlatGpu::new`] needs of the heap and the strides table.
+pub struct XlatSetup {
+    pub b0: u64,
+    pub slots: u32,
+    pub strides: u64,
+    pub strides_buffer: vk::Buffer,
+    pub packing: super::gpu::Packing,
+    pub null_storage: [u8; 16],
+    pub lazy: bool,
+}
+
+impl XlatGpu {
+    pub fn new(dev: &Device, s: &XlatSetup) -> Result<XlatGpu> {
+        let d = &dev.device;
+        let ssbo = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let mut made: Vec<Buf> = Vec::new();
+        let mut take = |r: Result<Buf>| -> Result<Buf> {
+            let b = r?;
+            made.push(Buf { ..b });
+            Ok(b)
+        };
+        let res = (|| -> Result<_> {
+            let stage = take(host_buf(dev, (STAGE_RUNS * RUN_BYTES) as u64, ssbo))?;
+            let params = take(host_buf(dev, PARAMS_BYTES as u64, ssbo))?;
+            let shapes = take(host_buf(dev, (SHAPE_CAP * 16) as u64, ssbo))?;
+            let dict = take(host_buf(dev, (DICT_CAP * 2 * 32) as u64, ssbo))?;
+            let gstate = take(dev_buf(
+                dev,
+                u64::from(s.slots.max(1)) * 16,
+                ssbo | vk::BufferUsageFlags::TRANSFER_DST,
+            ))?;
+            let stats = take(dev_buf(
+                dev,
+                (STATS_WORDS * 4) as u64,
+                ssbo | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            ))?;
+            let stats_rb = take(host_buf(
+                dev,
+                (STATS_WORDS * 4) as u64,
+                vk::BufferUsageFlags::TRANSFER_DST,
+            ))?;
+            let mut ah = Vec::new();
+            let mut ad = Vec::new();
+            for _ in 0..ARENA_VERSIONS {
+                ah.push(take(host_buf(
+                    dev,
+                    (ARENA_CAP * 32) as u64,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                ))?);
+                ad.push(take(dev_buf(
+                    dev,
+                    (ARENA_CAP * 32) as u64,
+                    ssbo | vk::BufferUsageFlags::TRANSFER_DST,
+                ))?);
+            }
+            Ok((stage, params, shapes, dict, gstate, stats, stats_rb, ah, ad))
+        })();
+        let free_all = |made: &[Buf]| {
+            for b in made {
+                dev.free(b);
+            }
+        };
+        let (stage, params, shapes, dict, gstate, stats, stats_rb, ah, ad) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                free_all(&made);
+                return Err(e);
+            }
+        };
+        // The parameters (`xlat.comp` `Params`).
+        let mut p = [0u8; PARAMS_BYTES];
+        let mut at = 0usize;
+        let mut put64 = |p: &mut [u8; PARAMS_BYTES], v: u64| {
+            p[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            at += 8;
+        };
+        put64(&mut p, gstate.address);
+        put64(&mut p, shapes.address);
+        put64(&mut p, dict.address);
+        put64(&mut p, s.b0);
+        put64(&mut p, s.strides);
+        put64(&mut p, stats.address);
+        put64(&mut p, s.packing.lo_mask);
+        put64(&mut p, s.packing.hi_mask);
+        put64(&mut p, super::heap::ADDRESSES_AT);
+        p[72..88].copy_from_slice(&s.null_storage);
+        let words: [u32; 8] = [
+            s.packing.len_sub as u32,
+            s.slots,
+            super::heap::STRIDES_COUNT,
+            u32::from(s.lazy),
+            SHAPE_CAP as u32,
+            DICT_CAP as u32,
+            0,
+            0,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            p[88 + i * 4..92 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // SAFETY: mapped, `PARAMS_BYTES` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), params.mapped, PARAMS_BYTES) };
+        // The program.
+        let fail = |e: Error| {
+            free_all(&made);
+            e
+        };
+        // SAFETY: valid create info; the words are SPIR-V (`spv`).
+        let module = unsafe {
+            d.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&spv::SPIRV),
+                None,
+            )
+        }
+        .map_err(|r| fail(Error::vk("vkCreateShaderModule (gpu desc xlat)", r)))?;
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(std::mem::size_of::<Push>() as u32)];
+        // SAFETY: valid create info.
+        let layout = match unsafe {
+            d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
+                None,
+            )
+        } {
+            Ok(l) => l,
+            Err(r) => {
+                // SAFETY: made above, unused.
+                unsafe { d.destroy_shader_module(module, None) };
+                return Err(fail(Error::vk("vkCreatePipelineLayout (gpu desc xlat)", r)));
+            }
+        };
+        let stage_ci = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        let mut ci = [vk::ComputePipelineCreateInfo::default()
+            .stage(stage_ci)
+            .layout(layout)];
+        let mut rob = crate::shader::pipeline::robustness(false);
+        ci[0].stage.p_next = (&raw mut rob).cast::<std::ffi::c_void>();
+        // SAFETY: valid create info.
+        let made_p = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
+        // SAFETY: not needed after pipeline creation.
+        unsafe { d.destroy_shader_module(module, None) };
+        let pipeline = match made_p {
+            Ok(p) => p[0],
+            Err((_, r)) => {
+                // SAFETY: made above, unused.
+                unsafe { d.destroy_pipeline_layout(layout, None) };
+                return Err(fail(Error::vk(
+                    "vkCreateComputePipelines (gpu desc xlat)",
+                    r,
+                )));
+            }
+        };
+        let mut ah = ah.into_iter();
+        let mut ad = ad.into_iter();
+        let arena_host: [Buf; ARENA_VERSIONS] = std::array::from_fn(|_| ah.next().unwrap());
+        let arena_dev: [Buf; ARENA_VERSIONS] = std::array::from_fn(|_| ad.next().unwrap());
+        Ok(XlatGpu {
+            device: d.clone(),
+            stage,
+            params,
+            shapes,
+            dict,
+            gstate,
+            stats,
+            stats_rb,
+            arena_host,
+            arena_dev,
+            versions: Mutex::new(Versions {
+                cur: None,
+                seq: [0; ARENA_VERSIONS],
+                n: [0; ARENA_VERSIONS],
+                last: [0; ARENA_VERSIONS],
+                dirty: [false; ARENA_VERSIONS],
+                builds: 0,
+                full: 0,
+                busy: 0,
+                scratch: Vec::new(),
+            }),
+            cur_seq: AtomicU64::new(0),
+            layout,
+            pipeline,
+            strides_buffer: s.strides_buffer,
+            last_stats: Mutex::new([0; STATS_WORDS]),
+            zeroed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Makes the arena table of address table `t` (sequence `seq`) current
+    /// if it is not; `false` when it cannot be (too many entries, or every
+    /// other version is still read by a batch in flight): the caller leaves
+    /// the page to the CPU.
+    pub fn set_arenas(
+        &self,
+        seq: u64,
+        t: &crate::addr::AddrTable,
+        done: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        // Only forward: a page synced with an older table (a slower thread)
+        // keeps the newer one current (sequence numbers only grow; a batch
+        // records with the current table, so the newer one resolves every
+        // run of it). Lock-free when current.
+        if self.cur_seq.load(Ordering::Acquire) >= seq {
+            return true;
+        }
+        let mut v = self.versions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = v.cur
+            && v.seq[c] >= seq
+        {
+            return true;
+        }
+        let free =
+            (0..ARENA_VERSIONS).find(|&i| Some(i) != v.cur && (v.last[i] == 0 || done(v.last[i])));
+        let Some(i) = free else {
+            v.busy += 1;
+            return false;
+        };
+        let mut scratch = std::mem::take(&mut v.scratch);
+        arena_entries(t, &mut scratch);
+        if scratch.len() > ARENA_CAP {
+            v.full += 1;
+            v.scratch = scratch;
+            return false;
+        }
+        // SAFETY: mapped, `ARENA_CAP * 32` bytes; `ArenaEntry` is plain data
+        // of 32 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                scratch.as_ptr().cast::<u8>(),
+                self.arena_host[i].mapped,
+                scratch.len() * 32,
+            )
+        };
+        v.n[i] = scratch.len() as u32;
+        v.seq[i] = seq;
+        v.dirty[i] = true;
+        v.last[i] = 0;
+        v.cur = Some(i);
+        v.builds += 1;
+        v.scratch = scratch;
+        self.cur_seq.store(seq, Ordering::Release);
+        true
+    }
+
+    /// The current arena table's entries (tests, the oracle).
+    pub fn arena_snapshot(&self) -> Vec<ArenaEntry> {
+        let v = self.versions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = v.cur else { return Vec::new() };
+        let n = v.n[c] as usize;
+        let mut out = vec![ArenaEntry::default(); n];
+        // SAFETY: mapped; `n <= ARENA_CAP` entries written by `set_arenas`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.arena_host[c].mapped,
+                out.as_mut_ptr().cast::<u8>(),
+                n * 32,
+            )
+        };
+        out
+    }
+
+    /// `[builds, full, busy, entries]` of the arena table.
+    pub fn arena_counts(&self) -> [u64; 4] {
+        let v = self.versions.lock().unwrap_or_else(|e| e.into_inner());
+        [
+            v.builds,
+            v.full,
+            v.busy,
+            v.cur.map_or(0, |c| u64::from(v.n[c])),
+        ]
+    }
+
+    /// Placed-buffer shape `n` on the card: the view's offset from the
+    /// record's base, its length and strides-table stride.
+    pub fn put_shape(&self, n: usize, offset: u64, len: u32, stride: u32) -> bool {
+        if n >= SHAPE_CAP {
+            return false;
+        }
+        let w = [offset as u32, (offset >> 32) as u32, len, stride];
+        // SAFETY: mapped, `SHAPE_CAP * 16` bytes; 16-aligned.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                w.as_ptr().cast::<u8>(),
+                self.shapes.mapped.add(n * 16),
+                16,
+            )
+        };
+        true
+    }
+
+    /// View-dictionary entry `i` (way `generation & 1`): a plain buffer
+    /// view of `len` bytes at title `va` (a constant buffer view, or a
+    /// storage one with `stride`).
+    pub fn put_dict(&self, i: u32, generation: u32, va: u64, len: u32, stride: u32, cbv: bool) {
+        let at = (i as usize * 2 + (generation & 1) as usize) * 32;
+        if at + 32 > DICT_CAP * 64 {
+            return;
+        }
+        let w: [u32; 8] = [
+            0,
+            va as u32,
+            (va >> 32) as u32,
+            len,
+            stride,
+            u32::from(cbv),
+            0,
+            0,
+        ];
+        // SAFETY: mapped, inside the table; the generation word is stored
+        // last (a batch only names this way once it is done being written).
+        unsafe {
+            let p = self.dict.mapped.add(at);
+            std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), p, 32);
+            AtomicU32::from_ptr(p.cast::<u32>()).store(generation, Ordering::Release);
+        }
+    }
+
+    /// The card's statistics since the last call (wrapping differences of
+    /// the last copy the card made).
+    pub fn take_stats(&self) -> [u64; STATS_WORDS] {
+        let mut now = [0u32; STATS_WORDS];
+        // SAFETY: mapped, `STATS_WORDS * 4` bytes (the card's last copy).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.stats_rb.mapped.cast::<u32>(),
+                now.as_mut_ptr(),
+                STATS_WORDS,
+            )
+        };
+        let mut last = self.last_stats.lock().unwrap_or_else(|e| e.into_inner());
+        let out = std::array::from_fn(|i| u64::from(now[i].wrapping_sub(last[i])));
+        *last = now;
+        out
+    }
+
+    /// The card's state of `slot` (tests: a read of device memory needs a
+    /// copy; this reads nothing and is for the CPU model only).
+    pub fn gstate_buffer(&self) -> (vk::Buffer, u64) {
+        (self.gstate.buffer, self.gstate.address)
+    }
+
+    /// Records the batch's work into `cb` (the prelude): the arena table's
+    /// upload if it changed, the translate dispatch over `runs`, the ops
+    /// dispatch over B4's `ops` region, the strides ops that found no room,
+    /// the statistics copy. The caller's barriers surround it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        cb: vk::CommandBuffer,
+        serial: u64,
+        runs: XSealed,
+        ops_addr: u64,
+        ops: usize,
+        st_overflow: &[(u32, u32, u64)],
+    ) {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let d = &self.device;
+        let barrier = |src: (S, A), dst: (S, A)| {
+            let m = [vk::MemoryBarrier2::default()
+                .src_stage_mask(src.0)
+                .src_access_mask(src.1)
+                .dst_stage_mask(dst.0)
+                .dst_access_mask(dst.1)];
+            // SAFETY: `cb` is recording (the caller's contract).
+            unsafe {
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&m))
+            };
+        };
+        if !self.zeroed.swap(true, Ordering::AcqRel) {
+            // SAFETY: both ours, TRANSFER_DST; outside a render pass.
+            unsafe {
+                d.cmd_fill_buffer(cb, self.gstate.buffer, 0, vk::WHOLE_SIZE, 0);
+                d.cmd_fill_buffer(cb, self.stats.buffer, 0, vk::WHOLE_SIZE, 0);
+            }
+            barrier(
+                (S::ALL_TRANSFER, A::TRANSFER_WRITE),
+                (
+                    S::COMPUTE_SHADER | S::ALL_TRANSFER,
+                    A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::TRANSFER_READ,
+                ),
+            );
+        }
+        let (arenas, n_arenas) = {
+            let mut v = self.versions.lock().unwrap_or_else(|e| e.into_inner());
+            match v.cur {
+                Some(c) => {
+                    if v.dirty[c] && v.n[c] > 0 && runs.count > 0 {
+                        let r = [vk::BufferCopy::default().size(u64::from(v.n[c]) * 32)];
+                        // SAFETY: both buffers ours; outside a render pass.
+                        unsafe {
+                            d.cmd_copy_buffer(
+                                cb,
+                                self.arena_host[c].buffer,
+                                self.arena_dev[c].buffer,
+                                &r,
+                            )
+                        };
+                        barrier(
+                            (S::ALL_TRANSFER, A::TRANSFER_WRITE),
+                            (S::COMPUTE_SHADER, A::SHADER_STORAGE_READ),
+                        );
+                        v.dirty[c] = false;
+                    }
+                    if runs.count > 0 {
+                        v.last[c] = serial;
+                    }
+                    (self.arena_dev[c].address, v.n[c])
+                }
+                None => (0, 0),
+            }
+        };
+        let push = |p: Push| {
+            // SAFETY: `Push` is plain data.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&p as *const Push).cast::<u8>(),
+                    std::mem::size_of::<Push>(),
+                )
+            };
+            // SAFETY: recording; the layout is ours.
+            unsafe {
+                d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes)
+            };
+        };
+        if runs.count > 0 || ops > 0 {
+            // SAFETY: recording outside a render pass; the pipeline is ours.
+            unsafe { d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline) };
+        }
+        if runs.count > 0 {
+            push(Push {
+                params: self.params.address,
+                work: self.stage.address + (runs.start * RUN_BYTES) as u64,
+                arenas,
+                n_arenas,
+                n: runs.count as u32,
+                mode: 0,
+                pad: 0,
+            });
+            // SAFETY: as above.
+            unsafe { d.cmd_dispatch(cb, runs.count as u32, 1, 1) };
+        }
+        if ops > 0 {
+            push(Push {
+                params: self.params.address,
+                work: ops_addr,
+                arenas,
+                n_arenas,
+                n: ops as u32,
+                mode: 1,
+                pad: 0,
+            });
+            // SAFETY: as above.
+            unsafe { d.cmd_dispatch(cb, (ops as u32).div_ceil(128), 1, 1) };
+        }
+        if !st_overflow.is_empty() {
+            barrier(
+                (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE),
+                (S::ALL_TRANSFER, A::TRANSFER_WRITE),
+            );
+            for &(slot, stride, addr) in st_overflow {
+                if slot >= super::heap::STRIDES_COUNT {
+                    continue;
+                }
+                // SAFETY: the strides table has TRANSFER_DST; 4-aligned.
+                unsafe {
+                    d.cmd_update_buffer(
+                        cb,
+                        self.strides_buffer,
+                        u64::from(slot) * 4,
+                        &stride.to_le_bytes(),
+                    );
+                    d.cmd_update_buffer(
+                        cb,
+                        self.strides_buffer,
+                        super::heap::ADDRESSES_AT + u64::from(slot) * 8,
+                        &addr.to_le_bytes(),
+                    );
+                }
+            }
+        }
+        if runs.count > 0 || ops > 0 {
+            barrier(
+                (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE),
+                (S::ALL_TRANSFER, A::TRANSFER_READ),
+            );
+            let r = [vk::BufferCopy::default().size((STATS_WORDS * 4) as u64)];
+            // SAFETY: both ours; outside a render pass.
+            unsafe { d.cmd_copy_buffer(cb, self.stats.buffer, self.stats_rb.buffer, &r) };
+        }
+    }
+
+    /// Frees the objects (no work may use them any more).
+    pub fn destroy(&self, dev: &Device) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            dev.device.destroy_pipeline(self.pipeline, None);
+            dev.device.destroy_pipeline_layout(self.layout, None);
+        }
+        for b in [
+            &self.stage,
+            &self.params,
+            &self.shapes,
+            &self.dict,
+            &self.gstate,
+            &self.stats,
+            &self.stats_rb,
+        ] {
+            dev.free(b);
+        }
+        for b in self.arena_host.iter().chain(&self.arena_dev) {
+            dev.free(b);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Mem(Vec<u128>);
+
+    fn core(slots: u32) -> (Mem, XCore) {
+        let mut m = Mem(vec![0u128; STAGE_RUNS * RUN_BYTES / 16]);
+        // SAFETY: the memory outlives the core in each test (returned with it).
+        let x = unsafe { XCore::new(m.0.as_mut_ptr().cast::<u8>(), slots) };
+        (m, x)
+    }
+
+    #[test]
+    fn vk_cpu_xlat_spirv_is_from_this_glsl() {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in spv::GLSL.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        assert_eq!(h, spv::GLSL_HASH, "regenerate xlat_spv.rs from its GLSL");
+        assert_eq!(spv::SPIRV[0], 0x0723_0203);
+        assert!(spv::GLSL.contains("const uint RUN_BYTES = 4224u;"));
+        assert_eq!(RUN_BYTES, 4224);
+        assert!(spv::GLSL.contains("const uint RUN_HDR = 128u;"));
+        assert!(spv::GLSL.contains("const uint OP_STRIDE = 8u;"));
+        assert_eq!(std::mem::size_of::<Push>(), 40);
+        assert_eq!(std::mem::size_of::<ArenaEntry>(), 32);
+        assert_eq!(STAT_NAMES.len(), 15);
+        assert!(STAT_NAMES.len() <= STATS_WORDS);
+        assert!(spv::GLSL.contains("const uint S_LANE = 14u;"));
+        assert!(spv::GLSL.contains("h.v[20u + word]") && spv::GLSL.contains("h.v[24u + word]"));
+        assert_eq!((hdr::LIT_B0, hdr::LIT_ST), (20, 24));
+        assert!(hdr::USED * 4 <= RUN_HDR);
+    }
+
+    #[test]
+    fn vk_cpu_xlat_cpu_writes_go_into_the_open_runs_lane_and_survive_a_merge() {
+        let (_m, x) = core(1024);
+        let mut o = XOpen::default();
+        x.reopen(&mut o, &|_| true);
+        let open = 1;
+        let g = 2u32;
+        let slot = |lane: u32| g * GROUP_SLOTS + lane;
+        // No run of the group: in place.
+        assert_eq!(
+            x.take_slot_lit(slot(5), open, |_| true, Lit::B0([1, 2, 3, 4])),
+            Taken::Free
+        );
+        let first = {
+            let mut r = x.stage(&o, open, g, 0, 64).expect("room");
+            r.records()[5 * 32..5 * 32 + 32].fill(0xee);
+            r.records()[40 * 32..40 * 32 + 32].fill(0xdd);
+            r.index()
+        };
+        // Covered by the open run: the lane (masked) carries the writes.
+        assert_eq!(
+            x.take_slot_lit(slot(5), open, |_| false, Lit::B0([1, 2, 3, 4])),
+            Taken::Lane
+        );
+        assert_eq!(
+            x.take_slot_lit(slot(5), open, |_| false, Lit::St(16, 0x1234_5678_9abc)),
+            Taken::Lane
+        );
+        assert_eq!(
+            x.take_slot_lit(slot(40), open, |_| false, Lit::St(4, 0x40)),
+            Taken::Lane
+        );
+        // Outside the run's lanes: behind it, as an op.
+        assert_eq!(
+            x.take_slot_lit(slot(100), open, |_| false, Lit::B0([9; 4])),
+            Taken::Pending
+        );
+        let lane_bytes = |idx: usize, lane: usize| -> [u8; 32] {
+            // SAFETY: the test's own runs, no other thread.
+            let r = unsafe { x.records(idx) };
+            r[lane * 32..lane * 32 + 32].try_into().unwrap()
+        };
+        let b5 = lane_bytes(first, 5);
+        assert_eq!(&b5[0..4], &1u32.to_le_bytes());
+        assert_eq!(&b5[12..16], &4u32.to_le_bytes());
+        assert_eq!(&b5[16..20], &16u32.to_le_bytes());
+        assert_eq!(&b5[20..28], &0x1234_5678_9abcu64.to_le_bytes());
+        assert_eq!(x.hdr(first, hdr::LIT_B0).load(Ordering::Relaxed), 1 << 5);
+        assert_eq!(
+            x.hdr(first, hdr::LIT_ST).load(Ordering::Relaxed),
+            1 << 5,
+            "lane 5's strides entry"
+        );
+        assert_eq!(
+            x.hdr(first, hdr::LIT_ST + 1).load(Ordering::Relaxed),
+            1 << 8
+        );
+        assert!(x.hdr(first, hdr::SKIP).load(Ordering::Relaxed) & 1 << 5 != 0);
+        // A second run of the group covering lane 5 but not lane 40: both
+        // literals carried (lane 5's bytes too, though the new run covers it).
+        let second = {
+            let r = x.stage(&o, open, g, 0, 32).expect("room");
+            assert_eq!(r.lit_word(0), 1 << 5);
+            assert_eq!(r.lit_word(1), 1 << 8);
+            r.unlit(7);
+            assert_eq!(r.lit_word(0), 1 << 5, "unlit of a lane without one");
+            r.index()
+        };
+        assert_eq!(lane_bytes(second, 5), b5);
+        assert_eq!(lane_bytes(second, 40)[16..20], 4u32.to_le_bytes());
+        assert_eq!(x.hdr(second, hdr::HI).load(Ordering::Relaxed), 64);
+        // A third run hands lane 5 to the card: its literal goes.
+        {
+            let r = x.stage(&o, open, g, 0, 8).expect("room");
+            r.unlit(5);
+            assert_eq!(r.lit_word(0), 0);
+            assert_eq!(r.lit_word(1), 1 << 8);
+        }
+        // Sealed and pending: ops again; done: in place.
+        let _ = x.seal(&mut o, open, &|_| false);
+        assert_eq!(
+            x.take_slot_lit(slot(5), 2, |_| false, Lit::B0([0; 4])),
+            Taken::Pending
+        );
+        assert_eq!(
+            x.take_slot_lit(slot(5), 2, |_| true, Lit::B0([0; 4])),
+            Taken::Free
+        );
+        // A new run's header starts without literals.
+        let third = x.stage(&o, 2, g, 0, 8).expect("room").index();
+        assert_eq!(x.hdr(third, hdr::LIT_B0).load(Ordering::Relaxed), 0);
+        assert_eq!(x.hdr(third, hdr::LIT_ST + 1).load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn vk_cpu_xlat_bits_set_and_clear() {
+        let b = Bits::new(200, false);
+        assert!(!b.get(130));
+        assert!(b.set(130));
+        assert!(!b.set(130));
+        assert!(b.get(130));
+        assert!(b.clear(130));
+        assert!(!b.clear(130));
+        let s = Bits::new(70, true);
+        assert!(s.get(69));
+    }
+
+    #[test]
+    fn vk_cpu_xlat_a_second_run_of_a_group_merges_the_first_and_cancels_it() {
+        let (_m, x) = core(1024);
+        let mut o = XOpen::default();
+        x.reopen(&mut o, &|_| true);
+        assert_eq!((o.start, o.limit), (0, STAGE_RUNS));
+        let open = 1;
+        let first = {
+            let mut r = x.stage(&o, open, 3, 0, 64).expect("room");
+            r.records()[5 * 32] = 0xaa;
+            r.records()[40 * 32] = 0xbb;
+            r.mask(5);
+            r.seed(40, true);
+            r.index()
+        };
+        // A slot write masks the slot in the group's open run.
+        assert!(x.take_slot(3 * 128 + 7, open, |_| false));
+        assert!(x.hdr(first, hdr::SKIP).load(Ordering::Relaxed) & (1 << 7) != 0);
+        // The second run: lanes 32..96; the first's lanes 0..32 carried over.
+        let second = {
+            let mut r = x.stage(&o, open, 3, 32, 96).expect("room");
+            assert_eq!(r.records()[5 * 32], 0xaa, "a lane only the first run had");
+            assert_eq!(
+                r.records()[40 * 32],
+                0,
+                "a lane the new run covers: its own"
+            );
+            assert!(r.masked(5) && r.masked(7), "the first run's masks outside");
+            assert!(!r.masked(40));
+            r.index()
+        };
+        assert_eq!(x.hdr(second, hdr::LO).load(Ordering::Relaxed), 0);
+        assert_eq!(x.hdr(second, hdr::HI).load(Ordering::Relaxed), 96);
+        assert_eq!(
+            x.hdr(second, hdr::SEED + 1).load(Ordering::Relaxed),
+            1 << 8,
+            "seed of 40"
+        );
+        for w in 0..4 {
+            assert_eq!(
+                x.hdr(first, hdr::SKIP + w).load(Ordering::Relaxed),
+                u32::MAX
+            );
+        }
+        assert_eq!(
+            x.hdr(first, hdr::HI).load(Ordering::Relaxed),
+            x.hdr(first, hdr::LO).load(Ordering::Relaxed),
+            "the cancelled run is empty"
+        );
+        // Sealed and not done: a write is pending behind it, not masked.
+        let s = x.seal(&mut o, open, &|_| false);
+        assert_eq!(s, XSealed { start: 0, count: 2 });
+        assert!(x.take_slot(3 * 128 + 50, 2, |ser| ser != 1));
+        assert!(!x.take_slot(3 * 128 + 50, 2, |_| true), "done: in place");
+        assert!(!x.take_slot(4 * 128, 2, |_| false), "a group never staged");
+    }
+
+    #[test]
+    fn vk_cpu_xlat_regions_wrap_and_collect_deferred_slots() {
+        let (_m, x) = core(1 << 16);
+        let mut o = XOpen::default();
+        x.reopen(&mut o, &|_| true);
+        let mut done_up_to = 0u64;
+        for serial in 1..40u64 {
+            for k in 0..300u32 {
+                let g = (serial as u32 * 300 + k) % 512;
+                if let Some(r) = x.stage(&o, serial, g, 0, 128) {
+                    if serial == 3 && k == 0 {
+                        x.hdr(r.index(), hdr::DEFERRED + 2)
+                            .store(1 << 4, Ordering::Relaxed);
+                        x.hdr(r.index(), hdr::ANY_DEFERRED)
+                            .store(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            if serial > 4 {
+                done_up_to = serial - 4;
+            }
+            let d = done_up_to;
+            let s = x.seal(&mut o, serial, &|ser| ser <= d);
+            assert!(s.start + s.count <= STAGE_RUNS);
+        }
+        let got = x.take_deferred();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0] % 128, 64 + 4);
+    }
+
+    #[test]
+    fn vk_cpu_xlat_model_resolve_is_addr_tables() {
+        let t = vec![
+            ArenaEntry {
+                start: 0x1000,
+                end: 0x3000,
+                card: 0x10_0000,
+                flags: 0,
+                pad: 0,
+            },
+            ArenaEntry {
+                start: 0x8000,
+                end: 0x9000,
+                card: 0,
+                flags: A_UNBOUND,
+                pad: 0,
+            },
+        ];
+        assert_eq!(model_resolve(&t, 0x1000, 16), Ok(0x10_0000));
+        assert_eq!(model_resolve(&t, 0x2ff0, 16), Ok(0x10_1ff0));
+        assert_eq!(model_resolve(&t, 0x2ff0, 17), Err(false), "past the end");
+        assert_eq!(model_resolve(&t, 0x800, 4), Err(false), "homeless");
+        assert_eq!(model_resolve(&t, 0x8100, 4), Err(true), "unbound");
+        assert_eq!(model_resolve(&t, 0x1000, 0), Err(false));
+    }
+}

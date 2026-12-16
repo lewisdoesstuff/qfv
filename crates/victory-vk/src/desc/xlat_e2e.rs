@@ -1,0 +1,1451 @@
+//! True Architecture A on the card (`VICTORY_VK_GPU_DESC_XLAT`): the heap's
+//! tests of `xlat.comp` (a child of `heap.rs`, for the heap's fields).
+//!
+//! * every record class the card decodes (constant buffer views, placed raw
+//!   and structured views, dictionary entries, zero and foreign records,
+//!   misaligned, homeless, straddling, unbound and zero-length views) is the
+//!   CPU's descriptor and strides entry bit for bit (the Rust model of
+//!   `vkdesc.rs` `sync_page_fast`'s plain paths: `model_resolve`, the
+//!   heap's packing, the storage null);
+//! * an unchanged record is skipped, a changed one rewritten, a merged run
+//!   keeps its earlier records, a masked slot is left alone, and the CPU's
+//!   own writes of card slots (binding 0 and strides) land behind the
+//!   card's pending ones;
+//! * a compute and a graphics program read the descriptors the card wrote
+//!   (and store through one);
+//! * without card memory (or with `VICTORY_VK_GPU_DESC_XLAT=0`) the heap
+//!   stays the CPU's.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ash::vk;
+use victory_mem::{ArenaId, Class, Home, Kind, Range, RangeTable};
+
+use super::*;
+use crate::addr::{AddrTable, ArenaVk};
+use crate::desc::TITLE_SLOTS;
+use crate::desc::gpu::{GpuDesc, Packing};
+use crate::desc::xlat::{self as xl, ArenaEntry, GROUP_SLOTS, XlatSetup};
+use crate::device::Buf;
+use crate::testkit::Kit;
+
+/// "vVIE": a view record's first word (victory-gpu `VIEW_TAG`).
+const TAG: u32 = 0x4549_5676;
+const GEN_MASK: u32 = 0x3fff_ffff;
+
+// The program's statistics (`xlat::STAT_NAMES`).
+const S_SCANNED: usize = 0;
+const S_UNCH: usize = 1;
+const S_CBV: usize = 2;
+const S_PLACED: usize = 3;
+const S_DICT: usize = 4;
+const S_NULL: usize = 5;
+const S_KEEP: usize = 6;
+const S_FAIL: usize = 7;
+const S_DEFER: usize = 8;
+const S_DICT_BAD: usize = 9;
+const S_LIT: usize = 10;
+const S_STRIDE: usize = 11;
+const S_MASKED: usize = 12;
+const S_EMPTY: usize = 13;
+
+// Title homes: H1 (arena 1, the whole of buffer A), H2 (arena 2, buffer B,
+// as two adjacent sections: one linear map, as the sparse pool's class B),
+// H3 (arena 3, no Vulkan object: deferred), H4 (arena 1 again, at an
+// offset).
+const H1: u64 = 0x10_0000_0000;
+const H2: u64 = 0x20_0000_0000;
+const H3: u64 = 0x30_0000_0000;
+const H4: u64 = 0x38_0000_0000;
+const A_BYTES: u64 = 1 << 20;
+const B_BYTES: u64 = 128 << 10;
+const H4_OFFSET: u64 = 0x4_0000;
+/// The program's output region of buffer A (a placed view the card
+/// translated: the programs store through it).
+const OUT_AT: u64 = 0x8_0000;
+const OUT_BYTES: u32 = 0x4000;
+
+/// The 128-slot group the runs stage (slots 384..512).
+const GROUP: u32 = 3;
+
+fn usage() -> vk::BufferUsageFlags {
+    vk::BufferUsageFlags::STORAGE_BUFFER
+        | vk::BufferUsageFlags::UNIFORM_BUFFER
+        | vk::BufferUsageFlags::TRANSFER_SRC
+        | vk::BufferUsageFlags::TRANSFER_DST
+}
+
+fn host() -> vk::MemoryPropertyFlags {
+    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+}
+
+fn rec(w: [u32; 3]) -> [u8; 32] {
+    let mut r = [0u8; 32];
+    for (i, x) in w.iter().enumerate() {
+        r[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+    }
+    // The record's other words (the CPU's, never read by the card).
+    r[12..16].copy_from_slice(&0x5eed_5eedu32.to_le_bytes());
+    r
+}
+
+/// A constant buffer view record (kind 1).
+fn cbv(va: u64, len: u32) -> [u8; 32] {
+    let code: u64 = if len < 1 << 14 {
+        u64::from(len)
+    } else {
+        assert_eq!(len % 256, 0);
+        u64::from(len >> 8) | 1 << 14
+    };
+    let p = va | code << 47;
+    rec([TAG, p as u32, 1 << 30 | ((p >> 32) as u32 & GEN_MASK)])
+}
+
+/// A placed view record (kind 2): `base` and shape `n`.
+fn placed(base: u64, n: u32) -> [u8; 32] {
+    let p = base | u64::from(n) << 40;
+    rec([TAG, p as u32, 2 << 30 | ((p >> 32) as u32 & GEN_MASK)])
+}
+
+/// A dictionary record (kind 0): entry `i`, generation `generation`.
+fn dict(i: u32, generation: u32) -> [u8; 32] {
+    rec([TAG, i, generation & GEN_MASK])
+}
+
+/// What the CPU's sync writes for a record, in Rust (the plain paths of
+/// `sync_page_fast`, as `xlat.comp` decodes them).
+struct Model {
+    arenas: Vec<ArenaEntry>,
+    pk: Packing,
+    null: [u8; 16],
+    lazy: bool,
+    /// Placed shapes: (n, offset, len, stride).
+    shapes: Vec<(u32, u64, u32, u32)>,
+    /// Dictionary: (i, generation, va, len, stride, cbv).
+    dict: Vec<(u32, u32, u64, u32, u32, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Want {
+    /// Binding 0's new bytes (`None`: left as it was).
+    b0: Option<[u8; 16]>,
+    /// The strides entry's new (stride, title address) (`None`: as it was).
+    st: Option<(u32, u64)>,
+    /// Whether the slot holds a buffer descriptor afterwards (`ST_KIND`).
+    kind: bool,
+    /// The program's category.
+    cat: usize,
+}
+
+impl Model {
+    fn want(&self, r: &[u8; 32], kind: bool) -> Want {
+        let w = |i: usize| u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap());
+        let (w0, w1, w2) = (w(0), w(1), w(2));
+        if w0 != TAG {
+            if self.lazy && (w0 | w1 | w2) != 0 {
+                return Want {
+                    b0: None,
+                    st: None,
+                    kind,
+                    cat: S_KEEP,
+                };
+            }
+            if kind {
+                return Want {
+                    b0: Some(self.null),
+                    st: Some((0, 0)),
+                    kind: false,
+                    cat: S_NULL,
+                };
+            }
+            return Want {
+                b0: None,
+                st: None,
+                kind: false,
+                cat: S_EMPTY,
+            };
+        }
+        let payload = u64::from(w2 & GEN_MASK) << 32 | u64::from(w1);
+        let (va, len, stride, is_cbv, cat) = match w2 >> 30 {
+            1 => {
+                let va = payload & ((1 << 47) - 1);
+                let code = (payload >> 47) as u32;
+                let len = if code >> 14 == 0 {
+                    code
+                } else {
+                    (code & 0x3fff) << 8
+                };
+                (va, len, 0, true, S_CBV)
+            }
+            2 => {
+                let base = payload & ((1 << 40) - 1);
+                let n = (payload >> 40) as u32;
+                let (off, len, stride) = self
+                    .shapes
+                    .iter()
+                    .find(|s| s.0 == n)
+                    .map_or((0, 0, 0), |s| (s.1, s.2, s.3));
+                (base + off, len, stride, false, S_PLACED)
+            }
+            _ => match self.dict.iter().find(|d| d.0 == w1 && d.1 == w2).copied() {
+                Some((_, _, va, len, stride, c)) => (va, len, stride, c, S_DICT),
+                None => {
+                    return Want {
+                        b0: Some(self.null),
+                        st: Some((0, 0)),
+                        kind: true,
+                        cat: S_DICT_BAD,
+                    };
+                }
+            },
+        };
+        let res = xl::model_resolve(&self.arenas, va, len);
+        let b0 = match res {
+            Ok(card) => self.pk.pack(card, u64::from(len)).unwrap(),
+            Err(_) => self.null,
+        };
+        let st = if is_cbv { (0, 0) } else { (stride, va) };
+        let cat = match res {
+            Ok(_) => cat,
+            Err(true) => S_DEFER,
+            Err(false) => S_FAIL,
+        };
+        Want {
+            b0: Some(b0),
+            st: Some(st),
+            kind: true,
+            cat,
+        }
+    }
+}
+
+/// A heap with the card's descriptor writer, true Architecture A on (made
+/// as `Heap::enable_gpu_desc` makes it, whatever the switches and the
+/// heap's memory say), and a
+/// timeline the host signals for the batches' completion.
+struct Rig {
+    heap: Heap,
+    samplers: SamplerHeap,
+    strides: StridesTable,
+    g: Arc<GpuDesc>,
+    sem: vk::Semaphore,
+    value: u64,
+    dir: PathBuf,
+}
+
+fn cache_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("vk-xlat-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn timeline(dev: &crate::device::Device) -> vk::Semaphore {
+    let mut ty = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(0);
+    // SAFETY: valid create info; destroyed by the test.
+    unsafe {
+        dev.device
+            .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None)
+    }
+    .unwrap()
+}
+
+impl Rig {
+    /// `None` (the test skips, saying why) without a verified packing.
+    fn new(k: &Kit, lazy: bool, tag: &str) -> Option<Rig> {
+        let dev = &k.dev;
+        let mut heap = Heap::new(dev, TITLE_SLOTS).unwrap();
+        let dir = cache_dir(tag);
+        let samplers = SamplerHeap::new(dev, 2048, &dir).unwrap();
+        let strides = StridesTable::new(dev).unwrap();
+        // The card writes binding 0 by address wherever it is: in host
+        // memory (no ReBAR, as t3) only slower. `Heap::enable_gpu_desc`
+        // keeps true Architecture A off there (the fallback test); these
+        // tests make the writer whatever the switch and the memory say.
+        eprintln!("xlat rig: desc_heap_vram={}", heap.vram);
+        let Some(pk) = heap.fast_storage.map(FastBufDesc::packing) else {
+            eprintln!("SKIPPED: the view heap has no verified storage descriptor packing");
+            heap.destroy(dev);
+            samplers.destroy(dev);
+            strides.destroy(dev);
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        };
+        let sem = timeline(dev);
+        let setup = XlatSetup {
+            b0: heap.address + heap.base as u64,
+            slots: heap.slots.min(TITLE_SLOTS),
+            strides: strides.address,
+            strides_buffer: strides.buffer,
+            packing: pk,
+            null_storage: heap.nulls[NullKind::Storage.index()],
+            lazy,
+        };
+        let g = Arc::new(
+            GpuDesc::new(
+                dev,
+                heap.buffer,
+                heap.address + heap.base as u64,
+                heap.base as u64,
+                heap.slots,
+                pk,
+                &heap.nulls,
+                NullKind::Storage.index() as u32,
+                [sem, vk::Semaphore::null(), vk::Semaphore::null()],
+                Some(&setup),
+            )
+            .unwrap(),
+        );
+        assert!(g.is_xlat());
+        heap.gpu = Some(g.clone());
+        strides.attach_gpu(g.clone());
+        Some(Rig {
+            heap,
+            samplers,
+            strides,
+            g,
+            sem,
+            value: 0,
+            dir,
+        })
+    }
+
+    fn xg(&self) -> &xl::XlatGpu {
+        self.g.xlat.as_ref().unwrap()
+    }
+
+    fn x(&self) -> &xl::XCore {
+        self.g.core.x.as_ref().unwrap()
+    }
+
+    /// Seals the open batch into a prelude of its own and runs it (the
+    /// batch is not done until [`Rig::finish`]). Its timeline value.
+    fn prelude(&mut self, k: &Kit) -> u64 {
+        self.value += 1;
+        let v = self.value;
+        let g = self.g.clone();
+        let mut wrote = false;
+        k.dev
+            .once(|cb| {
+                wrote = g.record(cb, 0, v);
+                k.dev.host_read_barrier(cb);
+            })
+            .unwrap();
+        assert!(wrote, "batch {v} recorded nothing");
+        v
+    }
+
+    /// The batch of timeline value `v` is done (the host signals it).
+    fn finish(&self, k: &Kit, v: u64) {
+        // SAFETY: our timeline; `v` is past its value.
+        unsafe {
+            k.dev.device.signal_semaphore(
+                &vk::SemaphoreSignalInfo::default()
+                    .semaphore(self.sem)
+                    .value(v),
+            )
+        }
+        .unwrap();
+        self.g.refresh_done();
+    }
+
+    fn b0(&self, slot: u32) -> [u8; 16] {
+        self.heap.mapped_bytes(slot)
+    }
+
+    /// The CPU's copy of binding 0 (what the slot holds once its writes
+    /// land; `Heap::slot_bytes` reads the heap for a slot the card may
+    /// still write).
+    fn shadow(&self, slot: u32) -> [u8; 16] {
+        let i = slot as usize * 2;
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&self.heap.shadow[i].load(Ordering::Relaxed).to_le_bytes());
+        out[8..].copy_from_slice(
+            &self.heap.shadow[i + 1]
+                .load(Ordering::Relaxed)
+                .to_le_bytes(),
+        );
+        out
+    }
+
+    fn destroy(self, k: &Kit) {
+        let dev = &k.dev;
+        // SAFETY: idle (every `once` waited).
+        unsafe { dev.device.destroy_semaphore(self.sem, None) };
+        drop(self.g);
+        self.heap.destroy(dev);
+        self.samplers.destroy(dev);
+        self.strides.destroy(dev);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// One staging of `[lo, hi)` of [`GROUP`], as `vkdesc_arch_a::stage` does
+/// it: records copied, the card's lanes claimed (seeded with their kind)
+/// where the CPU still has them, the others masked (given back if the card
+/// had them).
+fn stage(r: &Rig, lo: u32, hi: u32, recs: &[[u8; 32]], kind: &[bool], cpu: &[u32]) {
+    let w = r.g.core.writer();
+    let mut run = w.stage(GROUP, lo, hi).expect("room in the staging ring");
+    // Lanes carrying the CPU's writes (an earlier run of the batch) keep
+    // their bytes.
+    let lit: [u32; 4] = std::array::from_fn(|w| run.lit_word(w));
+    {
+        let b = run.records();
+        for lane in lo..hi {
+            let l = lane as usize;
+            if lit[l >> 5] >> (lane & 31) & 1 == 0 {
+                b[l * 32..l * 32 + 32].copy_from_slice(&recs[l]);
+            }
+        }
+    }
+    for lane in lo..hi {
+        let slot = GROUP * GROUP_SLOTS + lane;
+        if cpu.contains(&lane) {
+            run.mask(lane);
+            w.release(slot);
+            continue;
+        }
+        if !r.x().gpu.get(slot) {
+            w.claim(slot);
+            run.seed(lane, kind[lane as usize]);
+        }
+    }
+}
+
+/// Programs that read binding 0 through the heap: `out[at + i] =
+/// raw[out[i]].w[1]` over `n` slots, `out` the heap's slot `out_s`.
+struct Reader {
+    layout: vk::PipelineLayout,
+    compute: vk::Pipeline,
+    graphics: vk::Pipeline,
+}
+
+impl Reader {
+    fn new(k: &Kit, heap: &Heap, samplers: &SamplerHeap) -> Reader {
+        let d = &k.dev.device;
+        let sets = [heap.set_layout, samplers.set_layout];
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT)
+            .size(12)];
+        // SAFETY: valid create infos; destroyed by `destroy`.
+        let layout = unsafe {
+            d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&sets)
+                    .push_constant_ranges(&push),
+                None,
+            )
+        }
+        .unwrap();
+        let module = |words: &[u32]| {
+            // SAFETY: SPIR-V from glslang (the source beside the words).
+            unsafe {
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
+            }
+            .unwrap()
+        };
+        let (cm, vm, fm) = (module(READ_COMP), module(READ_VERT), module(READ_FRAG));
+        // Not robust, as the title's heap-only programs (D3): the chain is
+        // read by the create calls only, while `rob` is alive.
+        let mut rob = crate::shader::pipeline::robustness(false);
+        let rob_p = (&raw mut rob).cast::<std::ffi::c_void>();
+        let mut ci = [vk::ComputePipelineCreateInfo::default()
+            .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(cm)
+                    .name(c"main"),
+            )
+            .layout(layout)];
+        ci[0].stage.p_next = rob_p;
+        // SAFETY: valid create info.
+        let compute = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) }
+            .map_err(|(_, e)| e)
+            .unwrap()[0];
+        let mut stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vm)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fm)
+                .name(c"main"),
+        ];
+        for st in &mut stages {
+            st.p_next = rob_p;
+        }
+        let vi = vk::PipelineVertexInputStateCreateInfo::default();
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vp = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rs = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let cbs = vk::PipelineColorBlendStateCreateInfo::default();
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let mut rendering = vk::PipelineRenderingCreateInfo::default();
+        let gci = [vk::GraphicsPipelineCreateInfo::default()
+            .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+            .stages(&stages)
+            .vertex_input_state(&vi)
+            .input_assembly_state(&ia)
+            .viewport_state(&vp)
+            .rasterization_state(&rs)
+            .multisample_state(&ms)
+            .color_blend_state(&cbs)
+            .dynamic_state(&ds)
+            .layout(layout)
+            .push_next(&mut rendering)];
+        // SAFETY: valid create info; no attachments (the fragment program
+        // only stores).
+        let graphics =
+            unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &gci, None) }
+                .map_err(|(_, e)| e)
+                .unwrap()[0];
+        // SAFETY: the pipelines hold what they need.
+        unsafe {
+            for m in [cm, vm, fm] {
+                d.destroy_shader_module(m, None);
+            }
+        }
+        Reader {
+            layout,
+            compute,
+            graphics,
+        }
+    }
+
+    /// Runs both programs over `n` slots listed at `out[0..n]`: compute's
+    /// reads land at `out[1024..]`, graphics' at `out[2048..]`.
+    fn run(&self, k: &Kit, heap: &Heap, samplers: &SamplerHeap, out_s: u32, n: u32) {
+        let dev = &k.dev;
+        let d = &dev.device;
+        let c: Vec<u8> = [out_s, n, 1024]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let gfx: Vec<u8> = [out_s, n, 2048]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let stages = vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT;
+        dev.once(|cb| {
+            // SAFETY: recording; every object is alive until the wait.
+            unsafe {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.compute);
+            }
+            heap.bind(
+                dev,
+                samplers,
+                cb,
+                self.layout,
+                vk::PipelineBindPoint::COMPUTE,
+            );
+            // SAFETY: as above; the range is the layout's.
+            unsafe {
+                d.cmd_push_constants(cb, self.layout, stages, 0, &c);
+                d.cmd_dispatch(cb, n.div_ceil(64), 1, 1);
+            }
+            dev.barrier(cb);
+            let area = vk::Rect2D::default().extent(vk::Extent2D {
+                width: 1,
+                height: 1,
+            });
+            // SAFETY: as above; no attachments, one pixel.
+            unsafe {
+                d.cmd_begin_rendering(
+                    cb,
+                    &vk::RenderingInfo::default()
+                        .render_area(area)
+                        .layer_count(1),
+                );
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.graphics);
+            }
+            heap.bind(
+                dev,
+                samplers,
+                cb,
+                self.layout,
+                vk::PipelineBindPoint::GRAPHICS,
+            );
+            // SAFETY: as above.
+            unsafe {
+                d.cmd_push_constants(cb, self.layout, stages, 0, &gfx);
+                d.cmd_set_viewport(
+                    cb,
+                    0,
+                    &[vk::Viewport::default()
+                        .width(1.0)
+                        .height(1.0)
+                        .max_depth(1.0)],
+                );
+                d.cmd_set_scissor(cb, 0, &[area]);
+                d.cmd_draw(cb, 3, 1, 0, 0);
+                d.cmd_end_rendering(cb);
+            }
+            dev.host_read_barrier(cb);
+        })
+        .unwrap();
+    }
+
+    fn destroy(self, k: &Kit) {
+        let d = &k.dev.device;
+        // SAFETY: idle (`once` waited).
+        unsafe {
+            d.destroy_pipeline(self.compute, None);
+            d.destroy_pipeline(self.graphics, None);
+            d.destroy_pipeline_layout(self.layout, None);
+        }
+    }
+}
+
+/// Fills `b` with `tag | word index` and returns it.
+fn patterned(k: &Kit, bytes: u64, tag: u32) -> Buf {
+    let b = k.dev.buffer(bytes, usage(), host()).unwrap();
+    for (i, w) in b.words().iter_mut().enumerate() {
+        *w = tag | i as u32;
+    }
+    b
+}
+
+/// The word a program reads at `w[1]` of a view at card address `card`.
+fn word_at(a: &Buf, b: &Buf, card: u64) -> u32 {
+    let at = card + 4;
+    for buf in [a, b] {
+        if at >= buf.address && at + 4 <= buf.address + buf.size {
+            return buf.words()[((at - buf.address) / 4) as usize];
+        }
+    }
+    panic!("{card:#x} is in neither buffer")
+}
+
+#[test]
+fn vk_gpu_xlat_every_record_class_is_the_cpus_descriptor_bit_for_bit() {
+    let Some(k) = Kit::for_test() else { return };
+    for lazy in [true, false] {
+        let Some(mut r) = Rig::new(k, lazy, if lazy { "lazy" } else { "eager" }) else {
+            return;
+        };
+        let dev = &k.dev;
+        let a = patterned(k, A_BYTES, 0xa000_0000);
+        let b = patterned(k, B_BYTES, 0xb000_0000);
+
+        // The address table: four homes, three arenas bound.
+        let mut ranges = RangeTable::new();
+        let home = |id, offset| Home {
+            class: Class::Section,
+            kind: Kind::CardOnly,
+            arena: ArenaId(id),
+            offset,
+        };
+        ranges.insert(Range::new(H1, A_BYTES), home(1, 0)).unwrap();
+        ranges.insert(Range::new(H2, 64 << 10), home(2, 0)).unwrap();
+        ranges
+            .insert(Range::new(H2 + (64 << 10), 64 << 10), home(2, 64 << 10))
+            .unwrap();
+        ranges.insert(Range::new(H3, 64 << 10), home(3, 0)).unwrap();
+        ranges
+            .insert(Range::new(H4, 64 << 10), home(1, H4_OFFSET))
+            .unwrap();
+        let mut table = AddrTable::new(Arc::new(ranges));
+        for (id, buf) in [(1, &a), (2, &b)] {
+            table.add_arena(
+                ArenaId(id),
+                ArenaVk {
+                    buffer: buf.buffer,
+                    address: buf.address,
+                    size: buf.size,
+                },
+            );
+        }
+        let w = r.g.core.writer();
+        assert!(r.xg().set_arenas(table.seq(), &table, &|s| w.done(s)));
+        drop(w);
+        let arenas = r.xg().arena_snapshot();
+        let want_arenas = vec![
+            ArenaEntry {
+                start: H1,
+                end: H1 + A_BYTES,
+                card: a.address,
+                flags: 0,
+                pad: 0,
+            },
+            ArenaEntry {
+                start: H2,
+                end: H2 + B_BYTES,
+                card: b.address,
+                flags: 0,
+                pad: 0,
+            },
+            ArenaEntry {
+                start: H3,
+                end: H3 + (64 << 10),
+                card: 0,
+                flags: xl::A_UNBOUND,
+                pad: 0,
+            },
+            ArenaEntry {
+                start: H4,
+                end: H4 + (64 << 10),
+                card: a.address + H4_OFFSET,
+                flags: 0,
+                pad: 0,
+            },
+        ];
+        assert_eq!(arenas, want_arenas, "the sections of arena 2 are one entry");
+
+        // Shapes and dictionary entries (the pre-filter writes them).
+        let shapes = vec![
+            (3, 0x40, 512, 0),
+            (4, 0x80, 1024, 16),
+            (5, 0xf_ff00, 0x200, 4),
+            (6, 0, OUT_BYTES, 0),
+        ];
+        for &(n, off, len, stride) in &shapes {
+            assert!(r.xg().put_shape(n as usize, off, len, stride));
+        }
+        let dicts = vec![
+            (5, 7, H2 + 0xfff0, 64, 4, false),
+            (6, 2, H1 + 0x2000, 128, 0, true),
+            (8, 4, H3 + 0x10, 16, 4, false),
+        ];
+        for &(i, generation, va, len, stride, c) in &dicts {
+            r.xg().put_dict(i, generation, va, len, stride, c);
+        }
+        let m = Model {
+            arenas,
+            pk: r.g.packing(),
+            null: r.heap.nulls[NullKind::Storage.index()],
+            lazy,
+            shapes,
+            dict: dicts,
+        };
+
+        // The records of lanes 0..42.
+        let mut recs = vec![[0u8; 32]; GROUP_SLOTS as usize];
+        recs[0] = cbv(H1 + 0x100, 256);
+        recs[1] = cbv(H1 + 0x104, 20); // misaligned
+        recs[2] = cbv(H1 + 0x1_0000, 0x1_0000); // a long one (code 1 << 14)
+        recs[3] = placed(H1 + 0x1000, 3); // raw
+        recs[4] = placed(H1 + 0x2000, 4); // structured
+        recs[5] = placed(H1, 5); // past its home's end: null, strides kept
+        recs[6] = dict(5, 7); // across arena 2's two sections
+        recs[7] = dict(6, 2); // a constant buffer view's entry
+        recs[8] = dict(5, 9); // a generation the dictionary does not have
+        recs[9] = dict(8, 4); // unbound: deferred
+        recs[10] = cbv(0x50_0000_0000, 64); // homeless
+        recs[11] = cbv(H3 + 0x20, 64); // unbound: deferred
+        // 12, 13: zero records (12 held a buffer descriptor, 13 did not).
+        recs[14] = rec([1, 2, 3]); // not ours: kept when lazy
+        recs[15] = cbv(H4 + 0x40, 64); // an arena at an offset
+        // 16: the CPU's (masked).
+        recs[16] = cbv(H1 + 0x600, 64);
+        recs[17] = cbv(H1 + 0x300, 0); // zero length: null
+        for lane in 18..41 {
+            recs[lane] = cbv(H1 + 0x400 * lane as u64, 64);
+        }
+        recs[41] = placed(H1 + OUT_AT, 6); // the programs' output
+        const N: u32 = 42;
+        let mut kind = vec![true; GROUP_SLOTS as usize];
+        kind[13] = false;
+        let slot = |lane: u32| GROUP * GROUP_SLOTS + lane;
+
+        // What the CPU wrote before: 13, 14 and 16 hold a storage view of B.
+        let cpu_desc = |len| BufferDesc::Storage {
+            address: b.address,
+            len,
+            writable: false,
+        };
+        for lane in [13, 14, 16] {
+            r.heap
+                .write_buffer(dev, slot(lane), &cpu_desc(64), None)
+                .unwrap();
+            r.strides.set(slot(lane), 0, 0);
+        }
+        let mut b0_now: Vec<[u8; 16]> = (0..N).map(|l| r.b0(slot(l))).collect();
+        let mut st_now: Vec<(u32, u64)> = (0..N).map(|l| r.strides.mapped_entry(slot(l))).collect();
+        let mut kind_now = kind.clone();
+
+        // ---- batch 1: every class, one lane the CPU's ----
+        stage(&r, 0, N, &recs, &kind, &[16]);
+        // The CPU writes its lane in the same batch (in place: the card
+        // never had it).
+        r.heap
+            .write_buffer(dev, slot(16), &cpu_desc(128), None)
+            .unwrap();
+        let v1 = r.prelude(k);
+        let stats = r.xg().take_stats();
+        let mut want_stats = [0u64; xl::STATS_WORDS];
+        want_stats[S_SCANNED] = u64::from(N);
+        want_stats[S_MASKED] = 1;
+        b0_now[16] = r.shadow(slot(16));
+        assert_eq!(Some(b0_now[16]), r.heap.pack_storage(b.address, 128));
+        for lane in 0..N {
+            let l = lane as usize;
+            let got = (r.b0(slot(lane)), r.strides.mapped_entry(slot(lane)));
+            if lane == 16 {
+                assert_eq!(got.0, b0_now[l], "lazy={lazy} lane 16: the CPU's write");
+                continue;
+            }
+            let wnt = m.want(&recs[l], kind_now[l]);
+            want_stats[wnt.cat] += 1;
+            if let Some(x) = wnt.b0 {
+                b0_now[l] = x;
+            }
+            if let Some(x) = wnt.st {
+                st_now[l] = x;
+            }
+            kind_now[l] = wnt.kind;
+            assert_eq!(
+                got,
+                (b0_now[l], st_now[l]),
+                "lazy={lazy} lane {lane} ({:?}): binding 0 and strides",
+                wnt
+            );
+        }
+        assert_eq!(
+            stats,
+            want_stats,
+            "lazy={lazy} batch 1 statistics {:?}",
+            xl::STAT_NAMES
+        );
+        assert_eq!(want_stats[S_DEFER], 2);
+        assert_eq!(want_stats[S_DICT_BAD], 1);
+        assert_eq!(want_stats[S_FAIL], 3, "homeless, past the end, zero length");
+        // Nothing deferred is handed back before its batch is done.
+        assert!(r.x().take_deferred().is_empty());
+
+        // ---- the CPU writes two card slots while batch 1 is pending ----
+        let lit = cpu_desc(256);
+        r.heap.write_buffer(dev, slot(0), &lit, None).unwrap();
+        let lit_bytes = r.shadow(slot(0));
+        assert_eq!(Some(lit_bytes), r.heap.pack_storage(b.address, 256));
+        assert_eq!(
+            r.b0(slot(0)),
+            b0_now[0],
+            "lazy={lazy}: a CPU write of a card slot waits behind the card's"
+        );
+        assert_ne!(lit_bytes, b0_now[0]);
+        r.strides.set(slot(4), 8, 0x1234_5670);
+        assert_eq!(r.strides.mapped_entry(slot(4)), st_now[4]);
+        assert_eq!(r.strides.get(slot(4)), (8, 0x1234_5670), "the CPU's view");
+        assert!(!r.x().gpu.get(slot(0)) && !r.x().gpu.get(slot(4)));
+        r.finish(k, v1);
+
+        // ---- batch 2: unchanged records skipped, changed ones rewritten,
+        // the run merged with an earlier one of the batch ----
+        recs[3] = cbv(H1 + 0x500, 32);
+        recs[30] = placed(H1 + 0x3000, 4);
+        stage(&r, 0, 20, &recs, &kind_now, &[0, 4, 16]);
+        stage(&r, 10, N, &recs, &kind_now, &[16]);
+        let v2 = r.prelude(k);
+        let stats = r.xg().take_stats();
+        let mut want_stats = [0u64; xl::STATS_WORDS];
+        want_stats[S_SCANNED] = u64::from(N);
+        want_stats[S_MASKED] = 3;
+        want_stats[S_LIT] = 1;
+        want_stats[S_STRIDE] = 1;
+        b0_now[0] = lit_bytes;
+        st_now[4] = (8, 0x1234_5670);
+        for lane in 0..N {
+            let l = lane as usize;
+            let got = (r.b0(slot(lane)), r.strides.mapped_entry(slot(lane)));
+            if ![0, 4, 16].contains(&lane) {
+                // Changed, deferred (no words kept) and a bad generation
+                // (none kept either) are translated again.
+                let wnt = if [3, 30, 8, 9, 11].contains(&lane) {
+                    m.want(&recs[l], kind_now[l])
+                } else {
+                    Want {
+                        b0: None,
+                        st: None,
+                        kind: kind_now[l],
+                        cat: S_UNCH,
+                    }
+                };
+                want_stats[wnt.cat] += 1;
+                if let Some(x) = wnt.b0 {
+                    b0_now[l] = x;
+                }
+                if let Some(x) = wnt.st {
+                    st_now[l] = x;
+                }
+                kind_now[l] = wnt.kind;
+            }
+            assert_eq!(
+                got,
+                (b0_now[l], st_now[l]),
+                "lazy={lazy} batch 2 lane {lane}: binding 0 and strides"
+            );
+        }
+        assert_eq!(
+            stats,
+            want_stats,
+            "lazy={lazy} batch 2 statistics {:?}",
+            xl::STAT_NAMES
+        );
+        assert_eq!(
+            want_stats[S_DEFER], 2,
+            "a deferred slot is translated again"
+        );
+        // Batch 1's deferred slots came back when batch 2 sealed (batch 1
+        // done).
+        let mut d = r.x().take_deferred();
+        d.sort_unstable();
+        d.dedup();
+        assert_eq!(d, vec![slot(9), slot(11)], "lazy={lazy}: deferred slots");
+        r.finish(k, v2);
+
+        // ---- programs read what the card wrote, and store through it ----
+        let read: Vec<u32> = (0..N)
+            .filter(|&l| ![1, 5, 8, 9, 10, 11, 12, 13, 14, 17, 41].contains(&l))
+            .collect();
+        let out_s = slot(41);
+        let out =
+            &mut a.words()[(OUT_AT / 4) as usize..((OUT_AT + u64::from(OUT_BYTES)) / 4) as usize];
+        out.fill(0);
+        for (i, &l) in read.iter().enumerate() {
+            out[i] = slot(l);
+        }
+        let reader = Reader::new(k, &r.heap, &r.samplers);
+        reader.run(k, &r.heap, &r.samplers, out_s, read.len() as u32);
+        let out = &a.words()[(OUT_AT / 4) as usize..((OUT_AT + u64::from(OUT_BYTES)) / 4) as usize];
+        for (i, &l) in read.iter().enumerate() {
+            let card = if l == 0 || l == 16 {
+                b.address
+            } else {
+                let (va, len) = match l {
+                    3 => (H1 + 0x500, 32),
+                    4 => (H1 + 0x2000 + 0x80, 1024),
+                    30 => (H1 + 0x3000 + 0x80, 1024),
+                    6 => (H2 + 0xfff0, 64),
+                    7 => (H1 + 0x2000, 128),
+                    2 => (H1 + 0x1_0000, 0x1_0000),
+                    15 => (H4 + 0x40, 64),
+                    l => (H1 + 0x400 * u64::from(l), 64),
+                };
+                xl::model_resolve(&m.arenas, va, len).unwrap()
+            };
+            let want = word_at(&a, &b, card);
+            assert_eq!(
+                (out[1024 + i], out[2048 + i]),
+                (want, want),
+                "lazy={lazy} lane {l}: the compute and graphics reads"
+            );
+        }
+        k.vvl_check().unwrap();
+        reader.destroy(k);
+        dev.free(&a);
+        dev.free(&b);
+        r.destroy(k);
+    }
+}
+
+#[test]
+fn vk_gpu_xlat_a_cpu_write_after_the_batch_landed_is_in_place() {
+    // The card's batch done: the CPU's write of its slot (binding 0 and
+    // strides) goes in place at once, no op; a slot claimed again after it
+    // is the card's again.
+    let Some(k) = Kit::for_test() else { return };
+    let Some(mut r) = Rig::new(k, true, "inplace") else {
+        return;
+    };
+    let dev = &k.dev;
+    let a = patterned(k, A_BYTES, 0xa000_0000);
+    let mut ranges = RangeTable::new();
+    ranges
+        .insert(
+            Range::new(H1, A_BYTES),
+            Home {
+                class: Class::Section,
+                kind: Kind::CardOnly,
+                arena: ArenaId(1),
+                offset: 0,
+            },
+        )
+        .unwrap();
+    let mut table = AddrTable::new(Arc::new(ranges));
+    table.add_arena(
+        ArenaId(1),
+        ArenaVk {
+            buffer: a.buffer,
+            address: a.address,
+            size: a.size,
+        },
+    );
+    let w = r.g.core.writer();
+    assert!(r.xg().set_arenas(table.seq(), &table, &|s| w.done(s)));
+    drop(w);
+    let pk = r.g.packing();
+    let mut recs = vec![[0u8; 32]; GROUP_SLOTS as usize];
+    recs[0] = cbv(H1 + 0x100, 256);
+    let kind = vec![true; GROUP_SLOTS as usize];
+    let slot = GROUP * GROUP_SLOTS;
+    stage(&r, 0, 1, &recs, &kind, &[]);
+    let v1 = r.prelude(k);
+    assert_eq!(r.b0(slot), pk.pack(a.address + 0x100, 256).unwrap());
+    r.finish(k, v1);
+    let _ = r.xg().take_stats();
+    // Done: in place.
+    let d = BufferDesc::Storage {
+        address: a.address + 0x200,
+        len: 64,
+        writable: false,
+    };
+    r.heap.write_buffer(dev, slot, &d, None).unwrap();
+    assert_eq!(r.b0(slot), r.shadow(slot));
+    assert_eq!(r.b0(slot), pk.pack(a.address + 0x200, 64).unwrap());
+    r.strides.set(slot, 4, H1 + 0x200);
+    assert_eq!(r.strides.mapped_entry(slot), (4, H1 + 0x200));
+    // Claimed again with the same record: translated again (seeded), not
+    // skipped as unchanged.
+    stage(&r, 0, 1, &recs, &kind, &[]);
+    let v2 = r.prelude(k);
+    let s = r.xg().take_stats();
+    assert_eq!((s[S_CBV], s[S_UNCH]), (1, 0));
+    assert_eq!(r.b0(slot), pk.pack(a.address + 0x100, 256).unwrap());
+    assert_eq!(r.strides.mapped_entry(slot), (0, 0));
+    r.finish(k, v2);
+    k.vvl_check().unwrap();
+    dev.free(&a);
+    r.destroy(k);
+}
+
+#[test]
+fn vk_gpu_xlat_cpu_writes_ride_the_open_run_and_image_slots_are_handed_over() {
+    // Fix 2: a card slot taken back by the CPU (a texture over it) while its
+    // group has a run in the open batch: the CPU's binding 0 and strides
+    // writes go into that run's lane (no LITERAL / STRIDE op, nothing in
+    // place), land behind the card's pending write of an earlier batch, the
+    // last one of the batch wins, and a second run of the group keeps them.
+    // Fix 1b: a CPU slot holding an image handed to the card (seeded as
+    // holding a descriptor) gets the buffer's descriptor, or the storage
+    // null for a zero record.
+    use crate::desc::gpu as core_counts;
+    let Some(k) = Kit::for_test() else { return };
+    let Some(mut r) = Rig::new(k, true, "lanes") else {
+        return;
+    };
+    let dev = &k.dev;
+    let a = patterned(k, A_BYTES, 0xa000_0000);
+    let mut ranges = RangeTable::new();
+    ranges
+        .insert(
+            Range::new(H1, A_BYTES),
+            Home {
+                class: Class::Section,
+                kind: Kind::CardOnly,
+                arena: ArenaId(1),
+                offset: 0,
+            },
+        )
+        .unwrap();
+    let mut table = AddrTable::new(Arc::new(ranges));
+    table.add_arena(
+        ArenaId(1),
+        ArenaVk {
+            buffer: a.buffer,
+            address: a.address,
+            size: a.size,
+        },
+    );
+    let w = r.g.core.writer();
+    assert!(r.xg().set_arenas(table.seq(), &table, &|s| w.done(s)));
+    drop(w);
+    let pk = r.g.packing();
+    let null = r.heap.nulls[NullKind::Storage.index()];
+    let image_null = r.heap.nulls[NullKind::SampledImage.index()];
+    let slot = |lane: u32| GROUP * GROUP_SLOTS + lane;
+    let mut recs = vec![[0u8; 32]; GROUP_SLOTS as usize];
+    recs[0] = cbv(H1 + 0x100, 256);
+    recs[1] = cbv(H1 + 0x200, 64);
+    let kind = vec![true; GROUP_SLOTS as usize];
+
+    // ---- batch 1: lanes 0 and 1 the card's; not done yet ----
+    stage(&r, 0, 2, &recs, &kind, &[]);
+    let v1 = r.prelude(k);
+    let card0 = pk.pack(a.address + 0x100, 256).unwrap();
+    assert_eq!(r.b0(slot(0)), card0);
+    let _ = r.xg().take_stats();
+    let _ = core_counts::take_counts();
+
+    // ---- batch 2: lane 0 taken back (a texture over it) ----
+    stage(&r, 0, 2, &recs, &kind, &[0]);
+    assert!(!r.x().gpu.get(slot(0)) && r.x().gpu.get(slot(1)));
+    let buf = BufferDesc::Storage {
+        address: a.address + 0x300,
+        len: 64,
+        writable: false,
+    };
+    r.heap.write_buffer(dev, slot(0), &buf, None).unwrap();
+    r.strides.set(slot(0), 4, H1 + 0x300);
+    // The image's write, last in the batch (its null stands in for it: an
+    // image kind's bytes in binding 0), and the strides entry cleared.
+    r.heap.write_null(slot(0), NullKind::SampledImage).unwrap();
+    r.strides.clear(slot(0));
+    let c = core_counts::take_counts();
+    assert_eq!(
+        (c[core_counts::C_X_LANE_B0], c[core_counts::C_X_LANE_ST]),
+        (2, 2),
+        "both writes of each part in the lane"
+    );
+    for (name, i) in [
+        ("literal", core_counts::C_LITERAL),
+        ("overflow", core_counts::C_OVERFLOW),
+        ("force", core_counts::C_FORCE),
+        ("x_stride_lit", core_counts::C_X_STRIDE_LIT),
+        ("x_stride_force", core_counts::C_X_STRIDE_FORCE),
+        ("x_stride_overflow", core_counts::C_X_STRIDE_OVERFLOW),
+    ] {
+        assert_eq!(c[i], 0, "no {name}");
+    }
+    assert_eq!(
+        r.b0(slot(0)),
+        card0,
+        "nothing in place while the card's write is pending"
+    );
+    assert_eq!(r.shadow(slot(0)), image_null, "the CPU's view");
+    assert_eq!(r.strides.get(slot(0)), (0, 0));
+    // A second run of the group in the batch (lane 0 still the CPU's):
+    // the lane's writes stay.
+    stage(&r, 0, 2, &recs, &kind, &[0]);
+    let v2 = r.prelude(k);
+    let s = r.xg().take_stats();
+    assert_eq!(
+        (s[S_SCANNED], s[S_UNCH], s[xl::STAT_NAMES.len() - 1]),
+        (2, 1, 1),
+        "lane 0 from its lane, lane 1 unchanged {:?}",
+        xl::STAT_NAMES
+    );
+    assert_eq!((s[S_LIT], s[S_STRIDE], s[S_MASKED]), (0, 0, 0));
+    assert_eq!(r.b0(slot(0)), image_null);
+    assert_eq!(r.strides.mapped_entry(slot(0)), (0, 0));
+    assert_eq!(r.b0(slot(1)), pk.pack(a.address + 0x200, 64).unwrap());
+
+    // ---- batch 3: lanes 2 and 3 hold images (the CPU's, in place), then
+    // are handed to the card with a buffer view and a zero record ----
+    for lane in [2, 3] {
+        r.heap
+            .write_null(slot(lane), NullKind::SampledImage)
+            .unwrap();
+        assert_eq!(r.b0(slot(lane)), image_null);
+    }
+    recs[2] = cbv(H1 + 0x400, 128);
+    let _ = core_counts::take_counts();
+    stage(&r, 2, 4, &recs, &kind, &[]);
+    let v3 = r.prelude(k);
+    let s = r.xg().take_stats();
+    assert_eq!((s[S_CBV], s[S_NULL]), (1, 1));
+    assert_eq!(r.b0(slot(2)), pk.pack(a.address + 0x400, 128).unwrap());
+    assert_eq!(r.strides.mapped_entry(slot(2)), (0, 0));
+    assert_eq!(r.b0(slot(3)), null);
+    let c = core_counts::take_counts();
+    assert_eq!(
+        (c[core_counts::C_LITERAL], c[core_counts::C_X_STRIDE_LIT]),
+        (0, 0)
+    );
+
+    // ---- done: a CPU write of the lane's slot is in place again ----
+    for v in [v1, v2, v3] {
+        r.finish(k, v);
+    }
+    r.heap.write_buffer(dev, slot(0), &buf, None).unwrap();
+    assert_eq!(r.b0(slot(0)), pk.pack(a.address + 0x300, 64).unwrap());
+    k.vvl_check().unwrap();
+    dev.free(&a);
+    r.destroy(k);
+}
+
+#[test]
+fn vk_gpu_xlat_falls_back_without_card_memory_or_the_switch() {
+    // `Heap::enable_gpu_desc`: true Architecture A only with the heap in
+    // card memory (and on unless `VICTORY_VK_GPU_DESC_XLAT=0`); otherwise
+    // nothing of the card's writer is made and the CPU's writes are read as
+    // before.
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let b4 = crate::desc::gpu::requested();
+    for force_ram in [true, false] {
+        let mut heap = Heap::new(dev, TITLE_SLOTS).unwrap();
+        let dir = cache_dir(if force_ram { "ram" } else { "vram" });
+        let samplers = SamplerHeap::new(dev, 2048, &dir).unwrap();
+        let strides = StridesTable::new(dev).unwrap();
+        let vram = heap.vram;
+        if force_ram {
+            heap.vram = false;
+        }
+        let sem = timeline(dev);
+        let on = heap
+            .enable_gpu_desc(
+                dev,
+                [sem, vk::Semaphore::null(), vk::Semaphore::null()],
+                Some(&strides),
+            )
+            .unwrap();
+        let want = xl::requested()
+            && ((!force_ram && vram) || xl::forced())
+            && heap.fast_storage.is_some()
+            && crate::submit::prep_wait_on();
+        if !b4 {
+            assert_eq!(
+                on,
+                want,
+                "force_ram={force_ram} vram={vram} requested={}",
+                xl::requested()
+            );
+            assert_eq!(heap.gpu.is_some(), want);
+        }
+        assert_eq!(heap.gpu_desc().is_some_and(|g| g.is_xlat()), want);
+        eprintln!(
+            "xlat fallback: requested={} force_ram={force_ram} vram={vram}: on={on}",
+            xl::requested()
+        );
+        // The CPU path: a storage view read by the compute program.
+        let a = patterned(k, 64 << 10, 0xc000_0000);
+        let out_s = 700;
+        heap.write_buffer(
+            dev,
+            out_s,
+            &BufferDesc::Storage {
+                address: a.address + OUT_AT / 16,
+                len: OUT_BYTES as u64,
+                writable: true,
+            },
+            None,
+        )
+        .unwrap();
+        heap.write_buffer(
+            dev,
+            701,
+            &BufferDesc::Storage {
+                address: a.address + 0x100,
+                len: 64,
+                writable: false,
+            },
+            None,
+        )
+        .unwrap();
+        let o = (OUT_AT / 16 / 4) as usize;
+        a.words()[o] = 701;
+        let reader = Reader::new(k, &heap, &samplers);
+        reader.run(k, &heap, &samplers, out_s, 1);
+        let want = a.words()[(0x100 + 4) / 4];
+        assert_eq!(
+            (a.words()[o + 1024], a.words()[o + 2048]),
+            (want, want),
+            "force_ram={force_ram}: the CPU's descriptors are read"
+        );
+        k.vvl_check().unwrap();
+        reader.destroy(k);
+        dev.free(&a);
+        if force_ram {
+            heap.vram = vram;
+        }
+        heap.destroy(dev);
+        samplers.destroy(dev);
+        strides.destroy(dev);
+        // SAFETY: idle (every `once` waited).
+        unsafe { dev.device.destroy_semaphore(sem, None) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn vk_cpu_xlat_the_switch_is_on_unless_0_off_or_false() {
+    for (v, on) in [
+        (None, true),
+        (Some("1"), true),
+        (Some(""), true),
+        (Some("0"), false),
+        (Some(" off "), false),
+        (Some("FALSE"), false),
+        (Some("force"), true),
+    ] {
+        assert_eq!(xl::switch_on(v), on, "{v:?}");
+    }
+}
+
+/// ```glsl
+/// #version 460
+/// #extension GL_EXT_nonuniform_qualifier : require
+/// layout(local_size_x = 64) in;
+/// layout(set = 0, binding = 0, std430) buffer Raw { uint w[]; } raw[];
+/// layout(push_constant) uniform P { uint out_s; uint n; uint at; } p;
+/// void main() {
+///     uint i = gl_GlobalInvocationID.x;
+///     if (i >= p.n) {
+///         return;
+///     }
+///     uint s = raw[p.out_s].w[i];
+///     raw[p.out_s].w[p.at + i] = raw[nonuniformEXT(s)].w[1];
+/// }
+/// ```
+const READ_COMP: &[u32] = &[
+    0x07230203, 0x00010600, 0x0008000b, 0x0000003a, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
+    0x000014b5, 0x00020011, 0x000014b6, 0x00020011, 0x000014bc, 0x0006000b, 0x00000001, 0x4c534c47,
+    0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0008000f, 0x00000005,
+    0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x00000013, 0x00000023, 0x00060010, 0x00000004,
+    0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00030003, 0x00000002, 0x000001cc, 0x00080004,
+    0x455f4c47, 0x6e5f5458, 0x6e756e6f, 0x726f6669, 0x75715f6d, 0x66696c61, 0x00726569, 0x00040005,
+    0x00000004, 0x6e69616d, 0x00000000, 0x00030005, 0x00000008, 0x00000069, 0x00080005, 0x0000000b,
+    0x475f6c67, 0x61626f6c, 0x766e496c, 0x7461636f, 0x496e6f69, 0x00000044, 0x00030005, 0x00000011,
+    0x00000050, 0x00050006, 0x00000011, 0x00000000, 0x5f74756f, 0x00000073, 0x00040006, 0x00000011,
+    0x00000001, 0x0000006e, 0x00040006, 0x00000011, 0x00000002, 0x00007461, 0x00030005, 0x00000013,
+    0x00000070, 0x00030005, 0x0000001e, 0x00000073, 0x00030005, 0x00000020, 0x00776152, 0x00040006,
+    0x00000020, 0x00000000, 0x00000077, 0x00030005, 0x00000023, 0x00776172, 0x00040047, 0x0000000b,
+    0x0000000b, 0x0000001c, 0x00030047, 0x00000011, 0x00000002, 0x00050048, 0x00000011, 0x00000000,
+    0x00000023, 0x00000000, 0x00050048, 0x00000011, 0x00000001, 0x00000023, 0x00000004, 0x00050048,
+    0x00000011, 0x00000002, 0x00000023, 0x00000008, 0x00040047, 0x0000001f, 0x00000006, 0x00000004,
+    0x00030047, 0x00000020, 0x00000002, 0x00050048, 0x00000020, 0x00000000, 0x00000023, 0x00000000,
+    0x00040047, 0x00000023, 0x00000021, 0x00000000, 0x00040047, 0x00000023, 0x00000022, 0x00000000,
+    0x00030047, 0x00000033, 0x000014b4, 0x00030047, 0x00000034, 0x000014b4, 0x00030047, 0x00000035,
+    0x000014b4, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006,
+    0x00000020, 0x00000000, 0x00040020, 0x00000007, 0x00000007, 0x00000006, 0x00040017, 0x00000009,
+    0x00000006, 0x00000003, 0x00040020, 0x0000000a, 0x00000001, 0x00000009, 0x0004003b, 0x0000000a,
+    0x0000000b, 0x00000001, 0x0004002b, 0x00000006, 0x0000000c, 0x00000000, 0x00040020, 0x0000000d,
+    0x00000001, 0x00000006, 0x0005001e, 0x00000011, 0x00000006, 0x00000006, 0x00000006, 0x00040020,
+    0x00000012, 0x00000009, 0x00000011, 0x0004003b, 0x00000012, 0x00000013, 0x00000009, 0x00040015,
+    0x00000014, 0x00000020, 0x00000001, 0x0004002b, 0x00000014, 0x00000015, 0x00000001, 0x00040020,
+    0x00000016, 0x00000009, 0x00000006, 0x00020014, 0x00000019, 0x0003001d, 0x0000001f, 0x00000006,
+    0x0003001e, 0x00000020, 0x0000001f, 0x0003001d, 0x00000021, 0x00000020, 0x00040020, 0x00000022,
+    0x0000000c, 0x00000021, 0x0004003b, 0x00000022, 0x00000023, 0x0000000c, 0x0004002b, 0x00000014,
+    0x00000024, 0x00000000, 0x00040020, 0x00000028, 0x0000000c, 0x00000006, 0x0004002b, 0x00000014,
+    0x0000002d, 0x00000002, 0x0004002b, 0x00000006, 0x00000037, 0x00000040, 0x0004002b, 0x00000006,
+    0x00000038, 0x00000001, 0x0006002c, 0x00000009, 0x00000039, 0x00000037, 0x00000038, 0x00000038,
+    0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b,
+    0x00000007, 0x00000008, 0x00000007, 0x0004003b, 0x00000007, 0x0000001e, 0x00000007, 0x00050041,
+    0x0000000d, 0x0000000e, 0x0000000b, 0x0000000c, 0x0004003d, 0x00000006, 0x0000000f, 0x0000000e,
+    0x0003003e, 0x00000008, 0x0000000f, 0x0004003d, 0x00000006, 0x00000010, 0x00000008, 0x00050041,
+    0x00000016, 0x00000017, 0x00000013, 0x00000015, 0x0004003d, 0x00000006, 0x00000018, 0x00000017,
+    0x000500ae, 0x00000019, 0x0000001a, 0x00000010, 0x00000018, 0x000300f7, 0x0000001c, 0x00000000,
+    0x000400fa, 0x0000001a, 0x0000001b, 0x0000001c, 0x000200f8, 0x0000001b, 0x000100fd, 0x000200f8,
+    0x0000001c, 0x00050041, 0x00000016, 0x00000025, 0x00000013, 0x00000024, 0x0004003d, 0x00000006,
+    0x00000026, 0x00000025, 0x0004003d, 0x00000006, 0x00000027, 0x00000008, 0x00070041, 0x00000028,
+    0x00000029, 0x00000023, 0x00000026, 0x00000024, 0x00000027, 0x0004003d, 0x00000006, 0x0000002a,
+    0x00000029, 0x0003003e, 0x0000001e, 0x0000002a, 0x00050041, 0x00000016, 0x0000002b, 0x00000013,
+    0x00000024, 0x0004003d, 0x00000006, 0x0000002c, 0x0000002b, 0x00050041, 0x00000016, 0x0000002e,
+    0x00000013, 0x0000002d, 0x0004003d, 0x00000006, 0x0000002f, 0x0000002e, 0x0004003d, 0x00000006,
+    0x00000030, 0x00000008, 0x00050080, 0x00000006, 0x00000031, 0x0000002f, 0x00000030, 0x0004003d,
+    0x00000006, 0x00000032, 0x0000001e, 0x00040053, 0x00000006, 0x00000033, 0x00000032, 0x00070041,
+    0x00000028, 0x00000034, 0x00000023, 0x00000033, 0x00000024, 0x00000015, 0x0004003d, 0x00000006,
+    0x00000035, 0x00000034, 0x00070041, 0x00000028, 0x00000036, 0x00000023, 0x0000002c, 0x00000024,
+    0x00000031, 0x0003003e, 0x00000036, 0x00000035, 0x000100fd, 0x00010038,
+];
+
+/// ```glsl
+/// #version 460
+/// void main() {
+///     vec2 v = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
+///     gl_Position = vec4(v * 2.0 - 1.0, 0.0, 1.0);
+/// }
+/// ```
+const READ_VERT: &[u32] = &[
+    0x07230203, 0x00010600, 0x0008000b, 0x0000002b, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0007000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000c, 0x0000001d, 0x00030003,
+    0x00000002, 0x000001cc, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00030005, 0x00000009,
+    0x00000076, 0x00060005, 0x0000000c, 0x565f6c67, 0x65747265, 0x646e4978, 0x00007865, 0x00060005,
+    0x0000001b, 0x505f6c67, 0x65567265, 0x78657472, 0x00000000, 0x00060006, 0x0000001b, 0x00000000,
+    0x505f6c67, 0x7469736f, 0x006e6f69, 0x00070006, 0x0000001b, 0x00000001, 0x505f6c67, 0x746e696f,
+    0x657a6953, 0x00000000, 0x00070006, 0x0000001b, 0x00000002, 0x435f6c67, 0x4470696c, 0x61747369,
+    0x0065636e, 0x00070006, 0x0000001b, 0x00000003, 0x435f6c67, 0x446c6c75, 0x61747369, 0x0065636e,
+    0x00030005, 0x0000001d, 0x00000000, 0x00040047, 0x0000000c, 0x0000000b, 0x0000002a, 0x00030047,
+    0x0000001b, 0x00000002, 0x00050048, 0x0000001b, 0x00000000, 0x0000000b, 0x00000000, 0x00050048,
+    0x0000001b, 0x00000001, 0x0000000b, 0x00000001, 0x00050048, 0x0000001b, 0x00000002, 0x0000000b,
+    0x00000003, 0x00050048, 0x0000001b, 0x00000003, 0x0000000b, 0x00000004, 0x00020013, 0x00000002,
+    0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007,
+    0x00000006, 0x00000002, 0x00040020, 0x00000008, 0x00000007, 0x00000007, 0x00040015, 0x0000000a,
+    0x00000020, 0x00000001, 0x00040020, 0x0000000b, 0x00000001, 0x0000000a, 0x0004003b, 0x0000000b,
+    0x0000000c, 0x00000001, 0x0004002b, 0x0000000a, 0x0000000e, 0x00000001, 0x0004002b, 0x0000000a,
+    0x00000010, 0x00000002, 0x00040017, 0x00000017, 0x00000006, 0x00000004, 0x00040015, 0x00000018,
+    0x00000020, 0x00000000, 0x0004002b, 0x00000018, 0x00000019, 0x00000001, 0x0004001c, 0x0000001a,
+    0x00000006, 0x00000019, 0x0006001e, 0x0000001b, 0x00000017, 0x00000006, 0x0000001a, 0x0000001a,
+    0x00040020, 0x0000001c, 0x00000003, 0x0000001b, 0x0004003b, 0x0000001c, 0x0000001d, 0x00000003,
+    0x0004002b, 0x0000000a, 0x0000001e, 0x00000000, 0x0004002b, 0x00000006, 0x00000020, 0x40000000,
+    0x0004002b, 0x00000006, 0x00000022, 0x3f800000, 0x0004002b, 0x00000006, 0x00000025, 0x00000000,
+    0x00040020, 0x00000029, 0x00000003, 0x00000017, 0x00050036, 0x00000002, 0x00000004, 0x00000000,
+    0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000008, 0x00000009, 0x00000007, 0x0004003d,
+    0x0000000a, 0x0000000d, 0x0000000c, 0x000500c4, 0x0000000a, 0x0000000f, 0x0000000d, 0x0000000e,
+    0x000500c7, 0x0000000a, 0x00000011, 0x0000000f, 0x00000010, 0x0004006f, 0x00000006, 0x00000012,
+    0x00000011, 0x0004003d, 0x0000000a, 0x00000013, 0x0000000c, 0x000500c7, 0x0000000a, 0x00000014,
+    0x00000013, 0x00000010, 0x0004006f, 0x00000006, 0x00000015, 0x00000014, 0x00050050, 0x00000007,
+    0x00000016, 0x00000012, 0x00000015, 0x0003003e, 0x00000009, 0x00000016, 0x0004003d, 0x00000007,
+    0x0000001f, 0x00000009, 0x0005008e, 0x00000007, 0x00000021, 0x0000001f, 0x00000020, 0x00050050,
+    0x00000007, 0x00000023, 0x00000022, 0x00000022, 0x00050083, 0x00000007, 0x00000024, 0x00000021,
+    0x00000023, 0x00050051, 0x00000006, 0x00000026, 0x00000024, 0x00000000, 0x00050051, 0x00000006,
+    0x00000027, 0x00000024, 0x00000001, 0x00070050, 0x00000017, 0x00000028, 0x00000026, 0x00000027,
+    0x00000025, 0x00000022, 0x00050041, 0x00000029, 0x0000002a, 0x0000001d, 0x0000001e, 0x0003003e,
+    0x0000002a, 0x00000028, 0x000100fd, 0x00010038,
+];
+
+/// ```glsl
+/// #version 460
+/// #extension GL_EXT_nonuniform_qualifier : require
+/// layout(set = 0, binding = 0, std430) buffer Raw { uint w[]; } raw[];
+/// layout(push_constant) uniform P { uint out_s; uint n; uint at; } p;
+/// void main() {
+///     for (uint i = 0u; i < p.n; i++) {
+///         uint s = raw[p.out_s].w[i];
+///         raw[p.out_s].w[p.at + i] = raw[nonuniformEXT(s)].w[1];
+///     }
+/// }
+/// ```
+const READ_FRAG: &[u32] = &[
+    0x07230203, 0x00010600, 0x0008000b, 0x00000035, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
+    0x000014b5, 0x00020011, 0x000014b6, 0x00020011, 0x000014bc, 0x0006000b, 0x00000001, 0x4c534c47,
+    0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x00000004,
+    0x00000004, 0x6e69616d, 0x00000000, 0x00000012, 0x0000001f, 0x00030010, 0x00000004, 0x00000007,
+    0x00030003, 0x00000002, 0x000001cc, 0x00080004, 0x455f4c47, 0x6e5f5458, 0x6e756e6f, 0x726f6669,
+    0x75715f6d, 0x66696c61, 0x00726569, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00030005,
+    0x00000008, 0x00000069, 0x00030005, 0x00000010, 0x00000050, 0x00050006, 0x00000010, 0x00000000,
+    0x5f74756f, 0x00000073, 0x00040006, 0x00000010, 0x00000001, 0x0000006e, 0x00040006, 0x00000010,
+    0x00000002, 0x00007461, 0x00030005, 0x00000012, 0x00000070, 0x00030005, 0x0000001a, 0x00000073,
+    0x00030005, 0x0000001c, 0x00776152, 0x00040006, 0x0000001c, 0x00000000, 0x00000077, 0x00030005,
+    0x0000001f, 0x00776172, 0x00030047, 0x00000010, 0x00000002, 0x00050048, 0x00000010, 0x00000000,
+    0x00000023, 0x00000000, 0x00050048, 0x00000010, 0x00000001, 0x00000023, 0x00000004, 0x00050048,
+    0x00000010, 0x00000002, 0x00000023, 0x00000008, 0x00040047, 0x0000001b, 0x00000006, 0x00000004,
+    0x00030047, 0x0000001c, 0x00000002, 0x00050048, 0x0000001c, 0x00000000, 0x00000023, 0x00000000,
+    0x00040047, 0x0000001f, 0x00000021, 0x00000000, 0x00040047, 0x0000001f, 0x00000022, 0x00000000,
+    0x00030047, 0x0000002f, 0x000014b4, 0x00030047, 0x00000030, 0x000014b4, 0x00030047, 0x00000031,
+    0x000014b4, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006,
+    0x00000020, 0x00000000, 0x00040020, 0x00000007, 0x00000007, 0x00000006, 0x0004002b, 0x00000006,
+    0x00000009, 0x00000000, 0x0005001e, 0x00000010, 0x00000006, 0x00000006, 0x00000006, 0x00040020,
+    0x00000011, 0x00000009, 0x00000010, 0x0004003b, 0x00000011, 0x00000012, 0x00000009, 0x00040015,
+    0x00000013, 0x00000020, 0x00000001, 0x0004002b, 0x00000013, 0x00000014, 0x00000001, 0x00040020,
+    0x00000015, 0x00000009, 0x00000006, 0x00020014, 0x00000018, 0x0003001d, 0x0000001b, 0x00000006,
+    0x0003001e, 0x0000001c, 0x0000001b, 0x0003001d, 0x0000001d, 0x0000001c, 0x00040020, 0x0000001e,
+    0x0000000c, 0x0000001d, 0x0004003b, 0x0000001e, 0x0000001f, 0x0000000c, 0x0004002b, 0x00000013,
+    0x00000020, 0x00000000, 0x00040020, 0x00000024, 0x0000000c, 0x00000006, 0x0004002b, 0x00000013,
+    0x00000029, 0x00000002, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
+    0x00000005, 0x0004003b, 0x00000007, 0x00000008, 0x00000007, 0x0004003b, 0x00000007, 0x0000001a,
+    0x00000007, 0x0003003e, 0x00000008, 0x00000009, 0x000200f9, 0x0000000a, 0x000200f8, 0x0000000a,
+    0x000400f6, 0x0000000c, 0x0000000d, 0x00000000, 0x000200f9, 0x0000000e, 0x000200f8, 0x0000000e,
+    0x0004003d, 0x00000006, 0x0000000f, 0x00000008, 0x00050041, 0x00000015, 0x00000016, 0x00000012,
+    0x00000014, 0x0004003d, 0x00000006, 0x00000017, 0x00000016, 0x000500b0, 0x00000018, 0x00000019,
+    0x0000000f, 0x00000017, 0x000400fa, 0x00000019, 0x0000000b, 0x0000000c, 0x000200f8, 0x0000000b,
+    0x00050041, 0x00000015, 0x00000021, 0x00000012, 0x00000020, 0x0004003d, 0x00000006, 0x00000022,
+    0x00000021, 0x0004003d, 0x00000006, 0x00000023, 0x00000008, 0x00070041, 0x00000024, 0x00000025,
+    0x0000001f, 0x00000022, 0x00000020, 0x00000023, 0x0004003d, 0x00000006, 0x00000026, 0x00000025,
+    0x0003003e, 0x0000001a, 0x00000026, 0x00050041, 0x00000015, 0x00000027, 0x00000012, 0x00000020,
+    0x0004003d, 0x00000006, 0x00000028, 0x00000027, 0x00050041, 0x00000015, 0x0000002a, 0x00000012,
+    0x00000029, 0x0004003d, 0x00000006, 0x0000002b, 0x0000002a, 0x0004003d, 0x00000006, 0x0000002c,
+    0x00000008, 0x00050080, 0x00000006, 0x0000002d, 0x0000002b, 0x0000002c, 0x0004003d, 0x00000006,
+    0x0000002e, 0x0000001a, 0x00040053, 0x00000006, 0x0000002f, 0x0000002e, 0x00070041, 0x00000024,
+    0x00000030, 0x0000001f, 0x0000002f, 0x00000020, 0x00000014, 0x0004003d, 0x00000006, 0x00000031,
+    0x00000030, 0x00070041, 0x00000024, 0x00000032, 0x0000001f, 0x00000028, 0x00000020, 0x0000002d,
+    0x0003003e, 0x00000032, 0x00000031, 0x000200f9, 0x0000000d, 0x000200f8, 0x0000000d, 0x0004003d,
+    0x00000006, 0x00000033, 0x00000008, 0x00050080, 0x00000006, 0x00000034, 0x00000033, 0x00000014,
+    0x0003003e, 0x00000008, 0x00000034, 0x000200f9, 0x0000000a, 0x000200f8, 0x0000000c, 0x000100fd,
+    0x00010038,
+];
