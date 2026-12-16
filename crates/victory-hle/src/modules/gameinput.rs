@@ -244,6 +244,60 @@ fn overlay_pad(pad: &mut PadState, add: PadState) {
     }
 }
 
+/// Minimum hold for ultra-short raw key-down taps (such as `pynput`'s 0 ms
+/// `press+release` in `luna-benchmark-studio`) that already released before
+/// `GetAsyncKeyState` polled them (~3 frames at 60 fps).
+const TAP_HOLD: Duration = Duration::from_millis(50);
+
+/// Latches keys that received a raw key-down event and already released before
+/// the `GetAsyncKeyState` sweep ran, without adding release lag to keys that
+/// are still physically held.
+#[derive(Default)]
+struct TapLatch {
+    entries: Vec<(u8, Instant)>,
+}
+
+impl TapLatch {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn latch(&mut self, down_mask: [u64; 4], allowed: &[u8], held: &[u8], now: Instant) {
+        self.entries.retain(|&(_, until)| now < until);
+        // Any key physically held right now needs no synthetic latch (avoid
+        // adding release lag to normal key presses).
+        if !held.is_empty() {
+            self.entries.retain(|&(vk, _)| !held.contains(&vk));
+        }
+        if down_mask == [0; 4] {
+            return;
+        }
+        let until = now + TAP_HOLD;
+        for &vk in allowed {
+            if (0x10..=0x12).contains(&vk) || held.contains(&vk) {
+                continue;
+            }
+            let idx = usize::from(vk);
+            if (down_mask[idx / 64] & (1u64 << (idx % 64))) != 0 {
+                if let Some(slot) = self.entries.iter_mut().find(|(k, _)| *k == vk) {
+                    slot.1 = until;
+                } else {
+                    self.entries.push((vk, until));
+                }
+            }
+        }
+    }
+
+    fn merge_into(&mut self, now: Instant, dst: &mut Vec<u8>) {
+        self.entries.retain(|&(_, until)| now < until);
+        for &(vk, _) in &self.entries {
+            if !dst.contains(&vk) {
+                dst.push(vk);
+            }
+        }
+    }
+}
+
 /// Whether physical and HID pads are polled (`VICTORY_PADS=0`/`off`/`false`:
 /// keyboard stand-in pad only; bench runs set this so stray HID devices such
 /// as wheels or analog keyboards cannot steal pad slot 0).
@@ -1432,6 +1486,9 @@ mod host {
         /// The keys the last sweep found held, and when it ran.
         swept: Vec<u8>,
         swept_at: Option<Instant>,
+        /// Ultra-short raw key-down taps held for [`TAP_HOLD`] so 0 ms
+        /// synthetic taps still register on 60 Hz title menus.
+        taps: super::TapLatch,
         /// Scan codes by virtual key, as looked up (0: not yet).
         scans: [u32; 256],
         /// A real pad was used this poll (mouse look hands back to it).
@@ -1449,6 +1506,7 @@ mod host {
                 foreground: 0,
                 swept: Vec::new(),
                 swept_at: None,
+                taps: super::TapLatch::default(),
                 scans: [0; 256],
                 pad_used: false,
                 look: Default::default(),
@@ -1459,8 +1517,9 @@ mod host {
     impl Host {
         /// The keys held, as of a fresh sweep when one is due (a key went
         /// down or up, or [`KEY_SWEEP`] passed), else as last swept.
-        fn held(&mut self) -> &[u8] {
+        fn held(&mut self, raw_downs: [u64; 4], now: Instant) -> &[u8] {
             let due = super::mouse::take_key_event()
+                || raw_downs != [0; 4]
                 || self.swept_at.is_none_or(|t| t.elapsed() >= KEY_SWEEP);
             if due {
                 // Left/right modifier keys only, as devices report them; no
@@ -1487,12 +1546,14 @@ mod host {
                     (0x08..=0xFE_u8).collect()
                 };
                 self.swept = all
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .filter(|vk| !(0x10..=0x12).contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
-                self.swept_at = Some(Instant::now());
+                self.taps.latch(raw_downs, &all, &self.swept, now);
+                self.swept_at = Some(now);
             }
             &self.swept
         }
@@ -1589,19 +1650,23 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
+            let raw_downs = super::mouse::take_raw_key_downs();
+            let now = Instant::now();
             self.foreground = foreground();
             if self.foreground != 0 {
                 let held: Vec<u8> = self
-                    .held()
+                    .held(raw_downs, now)
                     .iter()
                     .copied()
                     .filter(|vk| !down.contains(vk))
                     .collect();
                 down.extend(held);
+                self.taps.merge_into(now, &mut down);
             } else {
-                // Swept afresh when focus comes back.
+                // Swept afresh when focus comes back; discard background taps.
                 self.swept.clear();
                 self.swept_at = None;
+                self.taps.clear();
             }
             down.into_iter()
                 .map(|vk| KeyState {
@@ -1910,6 +1975,39 @@ mod tests {
         assert!(pads_enabled_val(Some("1")));
         assert!(!pads_enabled_val(Some("0")));
         assert!(!pads_enabled_val(Some("off")));
+    }
+
+    #[test]
+    fn tap_latch_holds_zero_ms_synthetic_enter_without_lagging_held_keys() {
+        let mut latch = TapLatch::default();
+        let t0 = Instant::now();
+        let mut mask = [0u64; 4];
+        // Enter (0x0D) and W (0x57) both saw raw key-downs, but Enter already
+        // released before GetAsyncKeyState polled while W is still held.
+        mask[0] |= 1u64 << 0x0D;
+        mask[1] |= 1u64 << (b'W' - 64);
+        latch.latch(mask, &QUIET_KEYS, &[b'W'], t0);
+
+        let mut out = vec![b'W'];
+        latch.merge_into(t0 + Duration::from_millis(20), &mut out);
+        assert_eq!(out, vec![b'W', 0x0D]);
+
+        // Once W is released, it was never latched (zero release lag).
+        let mut out_after_w_up = Vec::new();
+        latch.merge_into(t0 + Duration::from_millis(25), &mut out_after_w_up);
+        assert_eq!(out_after_w_up, vec![0x0D]);
+
+        // After TAP_HOLD (50 ms), Enter expires cleanly.
+        let mut out_expired = Vec::new();
+        latch.merge_into(t0 + TAP_HOLD, &mut out_expired);
+        assert!(out_expired.is_empty());
+
+        // Focus loss clears pending taps immediately.
+        latch.latch(mask, &QUIET_KEYS, &[], t0);
+        latch.clear();
+        let mut out_cleared = Vec::new();
+        latch.merge_into(t0 + Duration::from_millis(5), &mut out_cleared);
+        assert!(out_cleared.is_empty());
     }
 
     /// Mouse look turns the stand-in pad's right stick, or the first real

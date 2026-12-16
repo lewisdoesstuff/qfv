@@ -206,12 +206,14 @@ pub(super) fn look_stick(
 }
 
 #[cfg(windows)]
-pub(super) use os::{Capture, Raw, release_now, take_key_event, wanted};
+pub(super) use os::{Capture, Raw, release_now, take_key_event, take_raw_key_downs, wanted};
 
 #[cfg(windows)]
 mod os {
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{
+        AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+    };
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -233,6 +235,15 @@ mod os {
 
     /// A key went down or up since the poll last looked.
     static KEY_EVENT: AtomicBool = AtomicBool::new(false);
+    /// Raw keyboard key-down bitmask (256 virtual-key bits) since the poll last
+    /// looked, so ultra-short synthetic taps (e.g. `pynput` press+release with
+    /// 0 ms hold) are never missed by `GetAsyncKeyState` polling.
+    static RAW_KEY_DOWNS: [AtomicU64; 4] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
     /// F10 went down (lets the mouse go).
     static F10: AtomicBool = AtomicBool::new(false);
     /// Another thread asks the mouse to be let go (Alt+Enter).
@@ -252,6 +263,17 @@ mod os {
     /// Whether a key went down or up since the last call.
     pub(in super::super) fn take_key_event() -> bool {
         KEY_EVENT.swap(false, Relaxed)
+    }
+
+    /// Takes and clears the 256-bit mask of virtual keys that saw a raw
+    /// key-down event since the last call.
+    pub(in super::super) fn take_raw_key_downs() -> [u64; 4] {
+        [
+            RAW_KEY_DOWNS[0].swap(0, Relaxed),
+            RAW_KEY_DOWNS[1].swap(0, Relaxed),
+            RAW_KEY_DOWNS[2].swap(0, Relaxed),
+            RAW_KEY_DOWNS[3].swap(0, Relaxed),
+        ]
     }
 
     /// Asks the poll to let the mouse go (from any thread).
@@ -339,8 +361,14 @@ mod os {
                 // SAFETY: a keyboard packet.
                 let k = unsafe { raw.data.keyboard };
                 KEY_EVENT.store(true, Relaxed);
-                if k.VKey == VK_F10 && u32::from(k.Flags) & wm::RI_KEY_BREAK == 0 {
-                    F10.store(true, Relaxed);
+                if u32::from(k.Flags) & wm::RI_KEY_BREAK == 0 {
+                    if k.VKey == VK_F10 {
+                        F10.store(true, Relaxed);
+                    }
+                    if k.VKey < 256 {
+                        let vk = usize::from(k.VKey);
+                        RAW_KEY_DOWNS[vk / 64].fetch_or(1u64 << (vk % 64), Relaxed);
+                    }
                 }
             }
             RIM_TYPEMOUSE if CAPTURED.load(Relaxed) => {
