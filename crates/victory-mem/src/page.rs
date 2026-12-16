@@ -739,6 +739,10 @@ struct Inner {
     recall_frames: u32,
     /// The frame `recall` was last pruned of expired entries.
     recall_pruned: u32,
+    /// H29: a bind queued since the last take moves a virtual page off a
+    /// real backing (a remap: the backend's flush of it waits for the card's
+    /// readers). [`PageTable::remap_queued`].
+    remap_queued: bool,
     /// H20 ([`AliasMemo`]): changes of `aliases` so far, and the pages of
     /// the last ones (`alias_log[i]` is change `alias_seq - len + i`; at
     /// most [`ALIAS_LOG_CAP`] kept).
@@ -853,6 +857,7 @@ impl Inner {
         }
         *slot = encode_backing(to);
         if let Some(old) = cur {
+            self.remap_queued = true;
             self.rev.edit(old, |s| {
                 if s.vas.as_mut().is_some_and(|v| v.swap_remove(va)) {
                     s.vas = None;
@@ -1618,7 +1623,44 @@ impl PageTable {
 
     /// Takes the queued binds, in the order they were queued.
     pub fn take_binds(&self) -> Vec<Bind> {
-        std::mem::take(&mut self.lock().binds)
+        let mut inner = self.lock();
+        inner.remap_queued = false;
+        std::mem::take(&mut inner.binds)
+    }
+
+    /// H29: whether a bind queued since the last take moves a virtual page
+    /// off a real backing (a remap). The budget's reclaim sends its zero
+    /// binds (remaps too) with a batch that holds one already, so they add
+    /// no wait for the card's readers of their own. A hint: the backend's
+    /// batch may still drop a remap that a later bind undid.
+    pub fn remap_queued(&self) -> bool {
+        self.lock().remap_queued
+    }
+
+    /// H29: of `pages` (a cold list [`cold`](Self::cold) gave a little
+    /// earlier), the ones that are cold still, by `cold`'s rule: backed,
+    /// last named before `now - frames`, no alias pinned. In `pages`' order.
+    /// [`clear_backing`](Self::clear_backing) checks names and pins again in
+    /// its own hold of the lock.
+    pub fn still_cold(&self, pages: &[PhysPage], now: u32, frames: u32) -> Vec<PhysPage> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .copied()
+            .filter(|phys| {
+                let Some(info) = inner.backed.get(phys) else {
+                    return false;
+                };
+                let age = now.wrapping_sub(info.stamp);
+                if age <= frames || age >= 0x8000_0000 {
+                    return false;
+                }
+                !inner
+                    .aliases
+                    .get(phys)
+                    .is_some_and(|vas| vas.as_slice().iter().any(|&va| self.pinned(va)))
+            })
+            .collect()
     }
 
     /// [`take_binds`](PageTable::take_binds), and in the same hold of the
@@ -1635,6 +1677,7 @@ impl PageTable {
         let mut merged = ranges.to_vec();
         crate::log::union_ranges(&mut merged);
         let mut inner = self.lock();
+        inner.remap_queued = false;
         let binds = std::mem::take(&mut inner.binds);
         let mut runs = Vec::new();
         for r in merged {

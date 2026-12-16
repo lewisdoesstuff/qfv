@@ -1788,6 +1788,21 @@ impl Drop for FlipTicket {
 // `submit_qsub`). `PresentOp` already crosses to the `vk-present` thread.
 unsafe impl Send for QsubJob {}
 
+impl QsubJob {
+    /// H29: whether `next`, queued right behind `prev`, may go to Vulkan in
+    /// the same `vkQueueSubmit2`: both are submissions to the same queue
+    /// under the same locks (a flip never joins: it must follow its blit's
+    /// call).
+    fn joins(prev: &QsubJob, next: &QsubJob) -> bool {
+        match (prev, next) {
+            (QsubJob::Submit { lane: a, .. }, QsubJob::Submit { lane: b, .. }) => {
+                a.queue == b.queue && a.gfx == b.gfx && a.tq == b.tq && a.cq == b.cq
+            }
+            _ => false,
+        }
+    }
+}
+
 impl QsubInfo {
     /// The info over this one's arrays.
     fn info(&self) -> vk::SubmitInfo2<'_> {
@@ -1999,6 +2014,48 @@ impl Shared {
                 Ok(())
             }
             None => self.submit_infos(&lane, &infos, what, title),
+        }
+    }
+
+    /// H29 (`submit_qsub::run_coalesced`): the `vk-qsub` thread's step for
+    /// a run of jobs. One job is [`qsub_job`](Self::qsub_job); several are
+    /// submissions to one lane ([`QsubJob::joins`]), made in one
+    /// `vkQueueSubmit2` with their infos in FIFO order.
+    fn qsub_jobs(&self, mut jobs: Vec<QsubJob>) -> std::result::Result<(), String> {
+        if jobs.len() == 1 {
+            return self.qsub_job(jobs.pop().expect("one job"));
+        }
+        let mut lane = None;
+        let mut what = "vkQueueSubmit2 (coalesced)";
+        let mut title = false;
+        let mut infos = Vec::new();
+        for job in jobs {
+            match job {
+                QsubJob::Submit {
+                    lane: l,
+                    infos: i,
+                    what: w,
+                    title: t,
+                } => {
+                    if lane.is_none() {
+                        lane = Some(l);
+                        what = w;
+                    }
+                    title |= t;
+                    infos.extend(i);
+                }
+                // `joins` never puts a flip in a run of several.
+                QsubJob::Flip(t) => {
+                    debug_assert!(false, "a flip in a coalesced run");
+                    drop(t);
+                }
+            }
+        }
+        match lane {
+            Some(lane) => self
+                .submit_infos(&lane, &infos, what, title)
+                .map_err(|e| e.to_string()),
+            None => Ok(()),
         }
     }
 
@@ -2259,6 +2316,24 @@ impl Shared {
             Some(e) => Err(Error::Other(format!("an earlier submission failed: {e}"))),
             None => Ok(()),
         }
+    }
+
+    /// H29 (`mem::release::bind_after_dma_on`): whether graphics or compute
+    /// still has work handed to Vulkan (`sent`) that the card has not
+    /// completed (a remap's bind would wait for it).
+    fn card_busy(&self, sent: &[u64; 3]) -> bool {
+        (0..2).any(|q| {
+            if sent[q] <= self.done[q].load(Ordering::Acquire) {
+                return false;
+            }
+            match self.tl[q].completed(&self.dev) {
+                Ok(now) => {
+                    self.done[q].fetch_max(now, Ordering::AcqRel);
+                    sent[q] > now
+                }
+                Err(_) => false,
+            }
+        })
     }
 
     fn completed(&self) -> Result<GpuEpoch> {
@@ -2892,8 +2967,11 @@ impl Shared {
                     readers: [(sems[0], readers[0]), (sems[1], readers[1])],
                 }
             };
+            // H29: a remap's bind after this release's ring DMA, while the
+            // card has work to drain (`bind_after_dma_on`).
+            let defer_remap = crate::mem::release::bind_after_dma_on() && self.card_busy(&given);
             let t_before = std::time::Instant::now();
-            let mut p = mem.before_opts(dev, &refs, frame, skip_hot, &mut reserve)?;
+            let mut p = mem.before_opts(dev, &refs, frame, skip_hot, defer_remap, &mut reserve)?;
             cg::host(cg::Host::MemBefore, t_before);
             p.skip_ring_sync = skip_ring;
             p.queue_idx = qi as u8;
@@ -2932,6 +3010,30 @@ impl Shared {
             let copies = p.ring_copies.take();
             if !zero.is_empty() || copies.is_some() {
                 ring_dma = Some(self.ring_dma(d, core, sent, &zero, copies.as_ref())?);
+            }
+            // H29: the remap binds `before` left queued, now behind the ring
+            // DMA on the transfer timeline and ahead of this batch (its waits
+            // are built below from `binds_at`).
+            {
+                let given = *sent;
+                let mut reserve = || {
+                    // As above: every queued submission first (the ring DMA
+                    // just pushed among them), then the bind on the transfer
+                    // queue, waiting on what Vulkan has.
+                    self.qsub_drain(crate::submit_qsub::DS_BIND);
+                    let t = core.transfer_value();
+                    TransferSlot {
+                        queue: transfer,
+                        semaphore: sems[2],
+                        value: t.value,
+                        prev: t.prev,
+                        readers: [(sems[0], given[0]), (sems[1], given[1])],
+                    }
+                };
+                mem.flush_deferred(dev, &mut p, &mut reserve)?;
+            }
+            if let Some(v) = p.binds_at {
+                sent[2] = sent[2].max(v);
             }
             SUBMIT_SUB_NS[0].fetch_add(t_hook.elapsed().as_nanos() as u64, Ordering::Relaxed);
             crate::pace::add_since(crate::pace::P::ReleaseHookNs, t_hook);
@@ -3808,7 +3910,13 @@ impl Submitter {
                 .spawn(move || {
                     // As the submitting thread it stands in for.
                     crate::set_current_thread_priority(1);
-                    crate::submit_qsub::run(&q, |job| w.qsub_job(job))
+                    // H29: adjacent submissions to one queue in one call.
+                    crate::submit_qsub::run_coalesced(
+                        &q,
+                        crate::submit_qsub::qsub_coalesce_max(),
+                        QsubJob::joins,
+                        |jobs| w.qsub_jobs(jobs),
+                    )
                 })
                 .map_err(|e| Error::Other(format!("vk-qsub thread: {e}")))?;
             s.qsubber = Some(t);

@@ -3591,7 +3591,44 @@ impl Engine {
         limit: usize,
     ) -> (Vec<(PhysPage, Backing)>, Vec<PhysPage>) {
         let cold = self.pages.cold(now, frames, limit);
-        let split = self.owners.split_reclaim(&cold);
+        self.reclaim_cold_pages(&cold)
+    }
+
+    /// H29 (the budget's reclaim in chunks): of `candidates` (a list
+    /// [`PageTable::cold`] gave a little earlier, in its order), the ones
+    /// still cold by the same rule ([`PageTable::still_cold`]) are reclaimed
+    /// as [`reclaim_sections`](Self::reclaim_sections) reclaims its own:
+    /// CPU-owned ones lose their backing now, card-owned ones are returned for
+    /// a copy-back first.
+    ///
+    /// [`PageTable::cold`]: crate::page::PageTable::cold
+    /// [`PageTable::still_cold`]: crate::page::PageTable::still_cold
+    pub fn reclaim_pages(
+        &self,
+        now: u32,
+        frames: u32,
+        candidates: &[PhysPage],
+    ) -> (Vec<(PhysPage, Backing)>, Vec<PhysPage>) {
+        if candidates.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let cold = self.pages.still_cold(candidates, now, frames);
+        self.reclaim_cold_pages(&cold)
+    }
+
+    /// H29: whether a bind queued since the last take is a remap
+    /// ([`PageTable::remap_queued`](crate::page::PageTable::remap_queued)).
+    pub fn remap_queued(&self) -> bool {
+        self.pages.remap_queued()
+    }
+
+    /// The reclaim of `cold` (cold, unpinned backed pages): see
+    /// [`reclaim_sections`](Self::reclaim_sections).
+    fn reclaim_cold_pages(&self, cold: &[PhysPage]) -> (Vec<(PhysPage, Backing)>, Vec<PhysPage>) {
+        if cold.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let split = self.owners.split_reclaim(cold);
         let freed = self.pages.clear_backing(&split.now);
         let pages: Vec<PhysPage> = freed.iter().map(|(p, _)| *p).collect();
         for p in &pages {
@@ -3636,6 +3673,46 @@ mod tests {
             section: SectionId(1),
             page,
         }
+    }
+
+    /// H29: `reclaim_pages` reclaims only the candidates still cold (one
+    /// named since the scan keeps its backing), zero-binds every address of
+    /// each, and the queued remap shows in `remap_queued` until the take.
+    #[test]
+    fn h29_reclaim_pages_takes_only_candidates_still_cold() {
+        let e = engine();
+        e.map(A, pg(0));
+        e.map(A + PAGE, pg(1));
+        e.map(A + 2 * PAGE, pg(0)); // a second alias of page 0
+        let plan = e.begin_submission(1, &[Range::new(A, 2 * PAGE)]);
+        assert_eq!(plan.back.len(), 2);
+        let b0 = Backing { block: 0, page: 1 };
+        let b1 = Backing { block: 0, page: 2 };
+        e.backed(pg(0), b0);
+        e.backed(pg(1), b1);
+        e.take_binds();
+        assert!(!e.remap_queued(), "fresh binds are no remap");
+        let cold = e.pages.cold(100, 30, 8);
+        assert_eq!(cold, vec![pg(0), pg(1)]);
+        // Page 1 is named again after the scan.
+        let _ = e.begin_submission(90, &[Range::new(A + PAGE, 4)]);
+        assert_eq!(e.pages.still_cold(&cold, 100, 30), vec![pg(0)]);
+        let (freed, card) = e.reclaim_pages(100, 30, &cold);
+        assert_eq!(freed, vec![(pg(0), b0)]);
+        assert!(card.is_empty());
+        assert!(e.pages.backing(pg(0)).is_none());
+        assert_eq!(e.pages.backing(pg(1)), Some(b1));
+        assert!(e.remap_queued(), "the zero binds move addresses off b0");
+        let mut zeroed: Vec<u64> = e
+            .take_binds()
+            .into_iter()
+            .filter(|b| b.to.is_none())
+            .map(|b| b.va)
+            .collect();
+        zeroed.sort_unstable();
+        assert_eq!(zeroed, vec![A, A + 2 * PAGE], "every alias of page 0");
+        assert!(!e.remap_queued(), "the take clears it");
+        assert_eq!(e.reclaim_pages(100, 30, &[]), (Vec::new(), Vec::new()));
     }
 
     #[test]

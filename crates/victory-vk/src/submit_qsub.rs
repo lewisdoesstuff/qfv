@@ -60,6 +60,43 @@ pub(crate) fn qsub_async_env() -> bool {
     })
 }
 
+/// H29 (`VICTORY_VK_QSUB_COALESCE`, on by default; `=0` / `off` off): the
+/// worker takes the jobs queued right behind the one in hand that go to the
+/// same queue (up to [`COALESCE_MAX`], never past another queue's job or a
+/// flip) and gives them to Vulkan in **one** `vkQueueSubmit2` whose submit
+/// infos are theirs, in FIFO order (run 2420: ~4,400 calls / 10 s, ~13 a
+/// frame, ~0.24 ms each).
+///
+/// **Why it is sound.** The infos of one call are submitted in their order
+/// on that one queue, exactly as the separate calls were: each info's waits
+/// name values signalled by an earlier info of the call or by a submission
+/// made before it (the FIFO's order, module notes), so there is still never
+/// a wait before its signal, and every timeline's values are still
+/// submitted in increasing order. Only jobs already queued are joined: the
+/// first job in hand never waits for a later one. Nothing else reads a job
+/// before it is submitted (drains wait for the whole FIFO), and a failed
+/// call fails the jobs it carried, as the first failure of a run of
+/// separate calls failed every job after it.
+pub(crate) fn qsub_coalesce_max() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        match std::env::var("VICTORY_VK_QSUB_COALESCE")
+            .as_deref()
+            .map(str::trim)
+        {
+            Ok("0") | Ok("off") => 1,
+            _ => COALESCE_MAX,
+        }
+    })
+}
+
+/// The most jobs one coalesced `vkQueueSubmit2` carries.
+pub(crate) const COALESCE_MAX: usize = 16;
+
+/// H29: `[calls that carried more than one job, jobs those calls carried]`
+/// (the 10 s line's `joined=`).
+pub(crate) static QSUB_JOINED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// The 10 s line's counters: `[jobs, submits, flips, drains, ns drained,
 /// ns in vkQueueSubmit2 (all jobs), ns waiting for the lane locks, peak
 /// depth, jobs dropped after a failure]`.
@@ -100,8 +137,9 @@ pub(crate) fn take_report(on: bool) -> String {
         })
         .collect();
     let d: [u64; 9] = std::array::from_fn(|i| QSUB_DIAG[i].swap(0, Ordering::Relaxed));
+    let j: [u64; 2] = std::array::from_fn(|i| QSUB_JOINED[i].swap(0, Ordering::Relaxed));
     format!(
-        "on={on} jobs={} submits={} flips={} drains={} drain_ms={:.1} call_ms={:.0} lock_ms={:.1} peak={} dropped={} drains_by={}",
+        "on={on} jobs={} submits={} flips={} drains={} drain_ms={:.1} call_ms={:.0} lock_ms={:.1} peak={} dropped={} joined={}/{} drains_by={}",
         d[D_JOBS],
         d[D_SUBMITS],
         d[D_FLIPS],
@@ -111,6 +149,8 @@ pub(crate) fn take_report(on: bool) -> String {
         d[D_LOCK_NS] as f64 / 1e6,
         d[D_PEAK],
         d[D_DROPPED],
+        j[0],
+        j[1],
         by.join("/")
     )
 }
@@ -247,13 +287,25 @@ impl<T> QsubQueue<T> {
         self.cv.notify_all();
     }
 
-    /// The worker's next job (FIFO) and whether an earlier one failed;
-    /// `None` once stopped and empty.
-    fn pop(&self) -> Option<(T, bool)> {
+    /// The worker's next job (FIFO) and, behind it (H29), the queued jobs
+    /// `join` accepts (each against the one before it), up to `max` in all;
+    /// and whether an earlier one failed. Never waits for a job beyond the
+    /// first. `None` once stopped and empty.
+    fn pop_run(&self, max: usize, join: &impl Fn(&T, &T) -> bool) -> Option<(Vec<T>, bool)> {
         let mut g = lock(&self.st);
         loop {
-            if let Some(it) = g.items.pop_front() {
-                return Some((it, g.failed));
+            if let Some(first) = g.items.pop_front() {
+                let mut run = vec![first];
+                if !g.failed {
+                    while run.len() < max {
+                        let Some(next) = g.items.front() else { break };
+                        if !join(run.last().expect("non-empty"), next) {
+                            break;
+                        }
+                        run.push(g.items.pop_front().expect("front was Some"));
+                    }
+                }
+                return Some((run, g.failed));
             }
             if g.stop {
                 return None;
@@ -262,9 +314,10 @@ impl<T> QsubQueue<T> {
         }
     }
 
-    fn finish(&self, failed: Option<String>) {
+    /// `n` jobs finished (one run's: a coalesced call carries several).
+    fn finish_n(&self, n: u64, failed: Option<String>) {
         let mut g = lock(&self.st);
-        g.done += 1;
+        g.done += n;
         if let Some(e) = failed {
             g.failed = true;
             g.parked.get_or_insert(e);
@@ -295,7 +348,27 @@ impl<T> QsubQueue<T> {
 /// The `vk-qsub` thread's loop: each job in order through `submit`. After a
 /// failure every later job is dropped unsubmitted. Exits once stopped and
 /// empty; a panic in `submit` marks the queue dead (waiters go on).
+#[cfg(test)]
 pub(crate) fn run<T>(q: &QsubQueue<T>, mut submit: impl FnMut(T) -> Result<(), String>) {
+    run_coalesced(
+        q,
+        1,
+        |_: &T, _: &T| false,
+        |mut jobs| submit(jobs.pop().expect("a run holds a job")),
+    )
+}
+
+/// H29 ([`qsub_coalesce_max`]): [`run`], taking each job with the queued
+/// ones right behind it that `join` accepts (each against the one before
+/// it), at most `max` together, through `submit_many` (FIFO order kept
+/// inside the run). A run that fails fails every job it carried; after a
+/// failure every later job is dropped unsubmitted, as in [`run`].
+pub(crate) fn run_coalesced<T>(
+    q: &QsubQueue<T>,
+    max: usize,
+    join: impl Fn(&T, &T) -> bool,
+    mut submit_many: impl FnMut(Vec<T>) -> Result<(), String>,
+) {
     struct Dead<'a, T>(&'a QsubQueue<T>);
     impl<T> Drop for Dead<'_, T> {
         fn drop(&mut self) {
@@ -303,18 +376,24 @@ pub(crate) fn run<T>(q: &QsubQueue<T>, mut submit: impl FnMut(T) -> Result<(), S
         }
     }
     let _dead = Dead(q);
-    while let Some((job, failed)) = q.pop() {
+    let max = max.max(1);
+    while let Some((jobs, failed)) = q.pop_run(max, &join) {
+        let n = jobs.len() as u64;
         if failed {
-            drop(job);
-            QSUB_DIAG[D_DROPPED].fetch_add(1, Ordering::Relaxed);
-            q.finish(None);
+            drop(jobs);
+            QSUB_DIAG[D_DROPPED].fetch_add(n, Ordering::Relaxed);
+            q.finish_n(n, None);
             continue;
         }
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| submit(job)));
+        if n > 1 {
+            QSUB_JOINED[0].fetch_add(1, Ordering::Relaxed);
+            QSUB_JOINED[1].fetch_add(n, Ordering::Relaxed);
+        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| submit_many(jobs)));
         match r {
-            Ok(r) => q.finish(r.err()),
+            Ok(r) => q.finish_n(n, r.err()),
             Err(p) => {
-                q.finish(Some("the vk-qsub thread panicked".into()));
+                q.finish_n(n, Some("the vk-qsub thread panicked".into()));
                 std::panic::resume_unwind(p);
             }
         }
@@ -325,6 +404,107 @@ pub(crate) fn run<T>(q: &QsubQueue<T>, mut submit: impl FnMut(T) -> Result<(), S
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    // H29: a run joins only the queued jobs `join` accepts, in order, up to
+    // `max`; a job that does not join starts the next run; the first job
+    // never waits for one behind it.
+    #[test]
+    fn vk_cpu_h29_qsub_coalesce_joins_adjacent_jobs_in_order() {
+        let q = Arc::new(QsubQueue::<(u8, u64)>::new());
+        // Queue 0: jobs 1-3, queue 1: job 4, queue 0: jobs 5-9 (max 3).
+        for (lane, n) in [
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 4),
+            (0, 5),
+            (0, 6),
+            (0, 7),
+            (0, 8),
+            (0, 9),
+        ] {
+            q.push((lane, n));
+        }
+        q.stop();
+        let runs = Arc::new(Mutex::new(Vec::<Vec<u64>>::new()));
+        let r = runs.clone();
+        run_coalesced(
+            &q,
+            3,
+            |a: &(u8, u64), b: &(u8, u64)| a.0 == b.0,
+            move |jobs| {
+                r.lock().unwrap().push(jobs.iter().map(|j| j.1).collect());
+                Ok(())
+            },
+        );
+        assert_eq!(
+            *runs.lock().unwrap(),
+            vec![vec![1, 2, 3], vec![4], vec![5, 6, 7], vec![8, 9]]
+        );
+        assert_eq!(q.backlog(), 0);
+        assert_eq!(q.take_failed(), None);
+    }
+
+    // H29: a failed run fails its jobs; every later job is dropped, and a
+    // drain still ends.
+    #[test]
+    fn vk_cpu_h29_qsub_coalesce_a_failed_run_drops_the_rest() {
+        let q = Arc::new(QsubQueue::<u64>::new());
+        for n in 1..=6 {
+            q.push(n);
+        }
+        q.stop();
+        let seen = Arc::new(Mutex::new(Vec::<Vec<u64>>::new()));
+        let s = seen.clone();
+        run_coalesced(
+            &q,
+            2,
+            |_: &u64, _: &u64| true,
+            move |jobs| {
+                let first = jobs[0];
+                s.lock().unwrap().push(jobs);
+                if first == 3 {
+                    Err("run 3-4 failed".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![vec![1, 2], vec![3, 4]]);
+        assert_eq!(q.take_failed().as_deref(), Some("run 3-4 failed"));
+        assert_eq!(q.backlog(), 0);
+        q.drain();
+    }
+
+    // H29: with the worker running, jobs pushed while it is busy are joined;
+    // the pushes' order is kept across runs.
+    #[test]
+    fn vk_cpu_h29_qsub_coalesce_keeps_push_order_with_a_live_worker() {
+        let q = Arc::new(QsubQueue::<u64>::new());
+        let log = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let w = {
+            let (q, log) = (q.clone(), log.clone());
+            std::thread::spawn(move || {
+                run_coalesced(
+                    &q,
+                    COALESCE_MAX,
+                    |_: &u64, _: &u64| true,
+                    |jobs| {
+                        std::thread::sleep(Duration::from_micros(200));
+                        log.lock().unwrap().extend(jobs);
+                        Ok(())
+                    },
+                )
+            })
+        };
+        for n in 1..=300 {
+            q.push(n);
+        }
+        q.drain();
+        assert_eq!(*log.lock().unwrap(), (1..=300).collect::<Vec<_>>());
+        q.stop();
+        w.join().unwrap();
+    }
 
     fn spawn(
         q: &Arc<QsubQueue<u64>>,

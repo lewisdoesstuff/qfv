@@ -754,6 +754,22 @@ impl SparsePool {
         !self.queue.is_empty()
     }
 
+    /// H29: whether the queued batch, flushed now, would be a remap (wait for
+    /// the card's readers): what [`prune`](SparsePool::prune) would judge,
+    /// without pruning (a second prune of one batch would judge against the
+    /// queued binds, not the card's). Read only.
+    pub fn remap_judged(&self) -> bool {
+        if self.remap {
+            return true;
+        }
+        sparse_prune_on()
+            && self
+                .queue
+                .before
+                .iter()
+                .any(|(off, was)| was.is_some() && self.bound.at.get(off).copied() != *was)
+    }
+
     /// `VICTORY_VK_SPARSE_PRUNE`: drops the queued binds that leave their
     /// page as this batch found it, and judges whether the batch remaps by
     /// the pages it changes. Called before [`pending`](SparsePool::pending)

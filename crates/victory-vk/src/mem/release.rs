@@ -250,6 +250,9 @@ pub struct Prepared {
     /// The transfer timeline value the release's sparse binds signal
     /// (`None`: no binds this release).
     pub binds_at: Option<u64>,
+    /// H29: `before` left this release's remap binds queued in the pool;
+    /// [`MemRelease::flush_deferred`] sends them and sets `binds_at`.
+    bind_deferred: bool,
     /// Textures whose title bytes a write touched (the plan's): the glue
     /// re-uploads them (`tex::dirty_subresources`, `tex::record_upload`).
     pub dirty_textures: Vec<(TextureId, Range)>,
@@ -548,6 +551,12 @@ fn reclaim_cold(
             rv_ring = %crate::list::rv_ring::report(frame),
             class_c_tex = %t32_class_c(engine),
             sub_phases = %take_rel_sub_report(),
+            h29 = %format_args!(
+                "reclaim_chunk[{}] bind_after_dma={}/{}",
+                take_chunk_report(),
+                BIND_AFTER_DMA[0].swap(0, Ordering::Relaxed),
+                BIND_AFTER_DMA[1].swap(0, Ordering::Relaxed),
+            ),
             w35 = %format_args!(
                 "{} held_mb={} idle_ticks={} idle_busy={}",
                 crate::desc::tic_hold::w35_report(),
@@ -569,7 +578,19 @@ fn reclaim_cold(
     } else {
         (cfg.max_pages as u64 * PAGE) * 2
     };
-    if !cfg.on || pool_free >= trigger {
+    if !cfg.on {
+        return Vec::new();
+    }
+    // H29: a scan's cold pages are reclaimed a chunk a release.
+    let chunk = reclaim_chunk_pages();
+    if chunk > 0
+        && let Some(freed) = reclaim_chunk(engine, frame, cfg.frames, pool_free, trigger, chunk)
+    {
+        let n = freed.len() as u64;
+        PAGES.fetch_add(n, Ordering::Relaxed);
+        return freed;
+    }
+    if pool_free >= trigger {
         return Vec::new();
     }
     let next = NEXT_MS.load(Ordering::Relaxed);
@@ -604,6 +625,36 @@ fn reclaim_cold(
         let refill = ((2 * cfg.reserve).saturating_sub(pool_free) / PAGE).max(1) as usize;
         want = want.min(refill);
     }
+    if chunk > 0 {
+        // H29: the scan once; its pages go a chunk a release from here.
+        let cold = engine.pages.cold(frame, cfg.frames, want);
+        let found = cold.len();
+        tracing::info!(
+            frame,
+            usage_mb = b.device_usage >> 20,
+            budget_mb = b.device_budget >> 20,
+            pool_free_mb = pool_free >> 20,
+            want,
+            found,
+            chunk,
+            total_freed_mb = (PAGES.load(Ordering::Relaxed) * PAGE) >> 20,
+            card_total = CARD_LEFT.load(Ordering::Relaxed),
+            "vk memory path: budget reclaim of cold pages (chunked scan)"
+        );
+        if cold.is_empty() {
+            NEXT_MS.store(now_ms + 1000, Ordering::Relaxed);
+            return Vec::new();
+        }
+        {
+            let mut c = lock_chunk_cache();
+            c.pages = cold.into();
+            c.frame = frame;
+        }
+        let freed =
+            reclaim_chunk(engine, frame, cfg.frames, pool_free, trigger, chunk).unwrap_or_default();
+        PAGES.fetch_add(freed.len() as u64, Ordering::Relaxed);
+        return freed;
+    }
     let (freed, card) = engine.reclaim_sections(frame, cfg.frames, want);
     if freed.is_empty() {
         // Back off empty scans (250 -> 1000 ms) so hot streaming windows don't
@@ -624,6 +675,156 @@ fn reclaim_cold(
         "vk memory path: budget reclaim of cold pages"
     );
     freed
+}
+
+/// H29 (`VICTORY_VK_BIND_AFTER_DMA`, on by default; `=0` / `off` off): a
+/// release whose sparse binds hold a remap, while the card still has work
+/// in flight, sends them after its ring DMA instead of before it.
+///
+/// Why (run 2420's `[tx:ring_dma]` gaps, `waited` up to 12 ms; run 2418:
+/// 423 of 447 bind flushes were remaps): every operation on the transfer
+/// timeline waits for the one before it (L2), and a remap waits for every
+/// graphics and compute value handed to Vulkan (its readers). Flushed
+/// first, the remap held the ring DMA behind the card's whole backlog, and
+/// the batch waits for both: DMA after drain. Flushed after the DMA, the DMA
+/// runs while the card drains, and the batch waits for the bind only.
+///
+/// Why it is sound: only the order of two operations on the transfer
+/// timeline changes, and the batch still waits for both (`binds_at` and
+/// `ring_tx`). The ring DMA writes the VRAM ring, never the sparse pool, and
+/// reads nothing a bind changes. The release's copies into the pool pick
+/// their targets from the pool's binds as queued (`SparsePool::target`,
+/// already updated by `bind`) and run in the prelude, after `binds_at`. The
+/// bind keeps its waits: its readers are taken when it is flushed (a
+/// superset: more work may be in Vulkan's hands by then), and the previous
+/// transfer value. Nothing between `before` and the flush uses the transfer
+/// queue but the ring DMA (the submitter's lock is held throughout), and
+/// the flush comes before the batch's waits are built.
+pub fn bind_after_dma_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_BIND_AFTER_DMA")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
+/// H29: `[remap flushes deferred, deferred flushes sent]` (the 10 s line's
+/// `bind_after_dma=`).
+pub(crate) static BIND_AFTER_DMA: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// H29 (`VICTORY_VK_RECLAIM_CHUNK_PAGES`, default 128 = 8 MiB; `0` the old
+/// one-shot reclaim): the budget's reclaim in chunks (run 2420: 72 reclaims
+/// in one lap, each ~4,090 pages / 256 MiB in one release: its scan, unback,
+/// `VirtualProtect`s and zero binds stalled `vk-pipe-submit` 5-27 ms, and the
+/// zero binds, being remaps, made the card wait for every reader first).
+///
+/// The scan ([`PageTable::cold`]) runs as before (at most every 250 ms, the
+/// same trigger and the same `want`), but its pages are kept and reclaimed
+/// at most `chunk` a release, each chunk checked cold again
+/// ([`victory_mem::Engine::reclaim_pages`]). A chunk goes only with a release
+/// whose binds already hold a remap ([`victory_mem::Engine::remap_queued`]):
+/// that batch waits for the card's readers anyway, so the chunk's zero binds
+/// add no wait of their own (run 2418: 423 of 447 flushes held a remap).
+/// When the free list is under a quarter of the reserve, a chunk goes with
+/// any release. The kept pages are dropped once the free list holds twice
+/// the trigger, or after [`CHUNK_MAX_FRAMES`].
+///
+/// Sound as the one-shot reclaim is: the same pages by the same rule, the
+/// same zero binds and frees through the release that takes them, each page
+/// checked cold, unpinned and unnamed in the same hold of the page table's
+/// lock that clears it (`PageTable::clear_backing`). Only the time of each
+/// page's reclaim moves.
+///
+/// [`PageTable::cold`]: victory_mem::page::PageTable::cold
+fn reclaim_chunk_pages() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_RECLAIM_CHUNK_PAGES")
+            .ok()
+            .and_then(|v| match v.trim() {
+                "off" => Some(0),
+                s => s.parse::<usize>().ok(),
+            })
+            .unwrap_or(128)
+            .min(1 << 20)
+    })
+}
+
+/// H29: frames a scan's pages are kept for its chunks.
+const CHUNK_MAX_FRAMES: u32 = 120;
+
+/// H29: a scan's pages not reclaimed yet, oldest-first as the scan gave
+/// them, and the frame of the scan.
+struct ChunkCache {
+    pages: std::collections::VecDeque<PhysPage>,
+    frame: u32,
+}
+
+/// The one kept scan (the release path is one thread at a time; the lock
+/// is a leaf).
+fn lock_chunk_cache() -> MutexGuard<'static, ChunkCache> {
+    static CACHE: Mutex<ChunkCache> = Mutex::new(ChunkCache {
+        pages: std::collections::VecDeque::new(),
+        frame: 0,
+    });
+    CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// H29 counters, since the last [`take_chunk_report`]: `[chunks, pages
+/// asked, pages freed, card-owned left, chunks that rode a remap, urgent
+/// chunks, releases that waited for a remap, scans dropped unfinished]`.
+static CHUNK_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn take_chunk_report() -> String {
+    let s: [u64; 8] = std::array::from_fn(|i| CHUNK_STATS[i].swap(0, Ordering::Relaxed));
+    format!(
+        "chunks={} asked={} freed={} card_left={} rode={} urgent={} waited={} dropped={}",
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]
+    )
+}
+
+/// H29: the next chunk of the kept scan, if one is kept (`None`: nothing
+/// kept, the caller goes on to its trigger). `Some(empty)` when this release
+/// is not the one to take it (no remap in its binds and the free list is not
+/// low).
+fn reclaim_chunk(
+    engine: &victory_mem::Engine,
+    frame: u32,
+    frames: u32,
+    pool_free: u64,
+    trigger: u64,
+    chunk: usize,
+) -> Option<Vec<(PhysPage, Backing)>> {
+    let mut c = lock_chunk_cache();
+    if c.pages.is_empty() {
+        return None;
+    }
+    let age = frame.wrapping_sub(c.frame);
+    if age > CHUNK_MAX_FRAMES || pool_free >= 2 * trigger {
+        CHUNK_STATS[7].fetch_add(1, Ordering::Relaxed);
+        c.pages.clear();
+        return None;
+    }
+    let urgent = pool_free < trigger / 4;
+    let rode = engine.remap_queued();
+    if !rode && !urgent {
+        CHUNK_STATS[6].fetch_add(1, Ordering::Relaxed);
+        return Some(Vec::new());
+    }
+    let n = chunk.min(c.pages.len());
+    let take: Vec<PhysPage> = c.pages.drain(..n).collect();
+    drop(c);
+    let (freed, card) = engine.reclaim_pages(frame, frames, &take);
+    CHUNK_STATS[0].fetch_add(1, Ordering::Relaxed);
+    CHUNK_STATS[1].fetch_add(n as u64, Ordering::Relaxed);
+    CHUNK_STATS[2].fetch_add(freed.len() as u64, Ordering::Relaxed);
+    CHUNK_STATS[3].fetch_add(card.len() as u64, Ordering::Relaxed);
+    CHUNK_STATS[if rode { 4 } else { 5 }].fetch_add(1, Ordering::Relaxed);
+    Some(freed)
 }
 
 /// Reclaim churn (`sub_phases ... reback=<pages>/<reclaimed>`): pages the
@@ -1591,6 +1792,27 @@ impl MemRelease {
         Ok(Some(slot.value))
     }
 
+    /// H29: the remap binds `before_opts` left queued (`p`'s), sent now in
+    /// one flush on the transfer timeline, after whatever the caller put
+    /// there since (the release's ring DMA); sets `p.binds_at`. A no-op when
+    /// nothing was left. `reserve` as for `before`.
+    pub fn flush_deferred(
+        &self,
+        dev: &Device,
+        p: &mut Prepared,
+        reserve: &mut dyn FnMut() -> TransferSlot,
+    ) -> Result<()> {
+        if !p.bind_deferred {
+            return Ok(());
+        }
+        let t_flush = std::time::Instant::now();
+        p.bind_deferred = false;
+        p.binds_at = self.flush_binds(dev, reserve)?;
+        BIND_AFTER_DMA[1].fetch_add(1, Ordering::Relaxed);
+        REL_SUB_NS[11].fetch_add(t_flush.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Step 1 of the module doc for `lists` (in release order). `reserve`
     /// gives a transfer timeline value; call it at most once, and only if
     /// the sparse pool has binds pending.
@@ -1601,17 +1823,23 @@ impl MemRelease {
         frame: u32,
         reserve: &mut dyn FnMut() -> TransferSlot,
     ) -> Result<Prepared> {
-        self.before_opts(dev, lists, frame, false, reserve)
+        self.before_opts(dev, lists, frame, false, false, reserve)
     }
 
     /// Wave 50: `skip_hot` skips re-hashing `carry.hot` on back-to-back batches
     /// in the same `pump_batches` call whose queue already flushed hot units.
+    ///
+    /// H29 (`defer_remap_flush`, [`bind_after_dma_on`]): when the batch's
+    /// binds hold a remap, they are not flushed here: the caller sends them
+    /// with [`flush_deferred`](Self::flush_deferred) once the release's ring
+    /// DMA is on the transfer timeline (see there), before the batch.
     pub fn before_opts(
         &self,
         dev: &Device,
         lists: &[&Recorded],
         frame: u32,
         skip_hot: bool,
+        defer_remap_flush: bool,
         reserve: &mut dyn FnMut() -> TransferSlot,
     ) -> Result<Prepared> {
         let _t = Meter(&BEFORE_NS, std::time::Instant::now());
@@ -2149,12 +2377,23 @@ impl MemRelease {
         }
 
         // The binds in one flush (the transfer queue is touched only here).
+        // H29: a remap batch, when the caller asks, is left queued for its
+        // `flush_deferred` (nothing below reads `binds_at`).
         let t_flush = std::time::Instant::now();
-        let binds_at = match self.flush_binds(dev, reserve) {
-            Ok(at) => at,
-            Err(e) => {
-                sink.abort();
-                return Err(e);
+        let bind_deferred = defer_remap_flush && {
+            let pool = lock_pool(&self.sparse);
+            pool.pending() && pool.remap_judged()
+        };
+        let binds_at = if bind_deferred {
+            BIND_AFTER_DMA[0].fetch_add(1, Ordering::Relaxed);
+            None
+        } else {
+            match self.flush_binds(dev, reserve) {
+                Ok(at) => at,
+                Err(e) => {
+                    sink.abort();
+                    return Err(e);
+                }
             }
         };
         REL_SUB_NS[11].fetch_add(t_flush.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2254,6 +2493,7 @@ impl MemRelease {
         Ok(Prepared {
             base,
             binds_at,
+            bind_deferred,
             dirty_textures: plan.dirty_textures,
             counters,
             uploads: Vec::new(),
@@ -3801,5 +4041,188 @@ pub(crate) mod tests {
         rig.submit(&prep);
         rig.after(prep, &[&list]);
         rig.finish();
+    }
+
+    // ---- H29 ---------------------------------------------------------------
+
+    impl Rig {
+        /// [`Rig::before`] with `before_opts`' `defer_remap_flush`.
+        fn before_deferring(&self, lists: &[&Recorded]) -> Prepared {
+            self.frame.set(self.frame.get() + 1);
+            let mut reserve = self.reserve();
+            self.rel
+                .before_opts(
+                    &self.k.dev,
+                    lists,
+                    self.frame.get(),
+                    false,
+                    true,
+                    &mut reserve,
+                )
+                .expect("before")
+        }
+    }
+
+    /// H29 (`bind_after_dma_on`): a batch with no remap is flushed inside
+    /// `before` even when deferring is asked; a remap batch is left queued
+    /// (no transfer value taken) until `flush_deferred`, which sends it, sets
+    /// `binds_at`, and the page then shows its new bytes at the remapped
+    /// address.
+    #[test]
+    fn vk_gpu_h29_a_remap_bind_waits_for_flush_deferred_and_lands() {
+        let Some(k) = Kit::for_test() else { return };
+        let rig = Rig::new(k, 52, RING, false);
+        // The pool is the test binary's: a release of nothing first sends
+        // whatever an earlier test left queued in it.
+        let warm = rig.before(&[]);
+        rig.submit(&warm);
+        rig.after(warm, &[]);
+        rig.page_at(0, 0, 1);
+        let list = recorded(&[Range::new(rig.va(0), 0x40)], &[]);
+
+        // A fresh backing: not a remap, flushed at once.
+        let prep = rig.before_deferring(&[&list]);
+        assert!(!prep.bind_deferred, "no remap: nothing deferred");
+        assert_eq!(prep.binds_at, Some(rig.last_bind_value()));
+        rig.submit(&prep);
+        rig.after(prep, &[&list]);
+        same(
+            &rig.pool_read(rig.va(0), PAGE),
+            &pattern(1, PAGE as usize),
+            "p0",
+        );
+
+        // The title maps another page at the same address: its bind moves
+        // the address off p0's backing (a remap).
+        let p1 = rig.phys(1);
+        rig.bytes.put(p1, pattern(2, PAGE as usize));
+        rig.engine.map(rig.va(0), p1);
+        let reserves = rig.reserves();
+        let mut prep = rig.before_deferring(&[&list]);
+        assert!(prep.bind_deferred, "a remap batch is left for the flush");
+        assert_eq!(prep.binds_at, None);
+        assert_eq!(rig.reserves(), reserves, "no transfer value taken yet");
+        {
+            let pool = rig.pool.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(pool.pending() && pool.remap_judged(), "still queued");
+        }
+        let mut reserve = rig.reserve();
+        rig.rel
+            .flush_deferred(&k.dev, &mut prep, &mut reserve)
+            .expect("flush");
+        drop(reserve);
+        assert!(!prep.bind_deferred);
+        assert_eq!(prep.binds_at, Some(rig.last_bind_value()));
+        assert_eq!(rig.reserves(), reserves + 1, "one value for the binds");
+        // A second call is a no-op.
+        let mut reserve = rig.reserve();
+        rig.rel
+            .flush_deferred(&k.dev, &mut prep, &mut reserve)
+            .expect("flush");
+        drop(reserve);
+        assert_eq!(rig.reserves(), reserves + 1);
+        rig.submit(&prep);
+        rig.after(prep, &[&list]);
+        same(
+            &rig.pool_read(rig.va(0), PAGE),
+            &pattern(2, PAGE as usize),
+            "p1 at va 0",
+        );
+        rig.finish();
+    }
+
+    /// H29 (`reclaim_chunk`): a kept scan goes a chunk at a time, only with a
+    /// release whose binds hold a remap or when the free list is low; each
+    /// chunk is checked cold again; a scan too old is dropped.
+    #[test]
+    fn vk_cpu_h29_reclaim_chunk_rides_remaps_and_drops_stale_scans() {
+        const A: u64 = 1 << 34;
+        let e = Engine::new(Range::new(A, 1 << 30));
+        e.edit_ranges(|t| {
+            t.insert(
+                Range::new(A, 1 << 30),
+                Home {
+                    class: Class::Section,
+                    kind: Kind::CardOnly,
+                    arena: ARENA,
+                    offset: 0,
+                },
+            )
+            .unwrap()
+        });
+        let pg = |n: u32| PhysPage {
+            section: SectionId(900),
+            page: n,
+        };
+        for n in 0..8u32 {
+            e.map(A + u64::from(n) * PAGE, pg(n));
+        }
+        let plan = e.begin_submission(1, &[Range::new(A, 8 * PAGE)]);
+        assert_eq!(plan.back.len(), 8);
+        for n in 0..8u32 {
+            e.backed(pg(n), Backing { block: 0, page: n });
+        }
+        e.take_binds();
+        assert!(!e.remap_queued());
+        // Page 7 is named again at frame 95: not cold at 100 any more.
+        let _ = e.begin_submission(95, &[Range::new(A + 7 * PAGE, 4)]);
+        e.take_binds();
+
+        let trigger = 128u64 << 20;
+        let cold = e.pages.cold(100, 30, 8);
+        assert_eq!(cold.len(), 7, "pages 0-6 are cold");
+        {
+            let mut c = lock_chunk_cache();
+            c.pages = cold.into();
+            c.frame = 100;
+        }
+        // No remap queued, free list not low: the release is not the one.
+        assert_eq!(
+            reclaim_chunk(&e, 100, 30, trigger / 2, trigger, 3),
+            Some(vec![])
+        );
+        assert_eq!(lock_chunk_cache().pages.len(), 7);
+        // Low free list: a chunk goes anyway.
+        let got = reclaim_chunk(&e, 100, 30, trigger / 8, trigger, 3).expect("kept");
+        assert_eq!(got.len(), 3);
+        // Its zero binds are remaps: the next chunk rides them.
+        assert!(e.remap_queued());
+        let got = reclaim_chunk(&e, 101, 30, trigger / 2, trigger, 3).expect("kept");
+        assert_eq!(got.len(), 3);
+        let binds = e.take_binds();
+        assert_eq!(
+            binds.iter().filter(|b| b.to.is_none()).count(),
+            6,
+            "a zero bind per reclaimed page"
+        );
+        assert!(!e.remap_queued(), "the take clears it");
+        // Page 6, named meanwhile, is not reclaimed from the kept list.
+        let _ = e.begin_submission(102, &[Range::new(A + 6 * PAGE, 4)]);
+        let got = reclaim_chunk(&e, 102, 30, trigger / 8, trigger, 3).expect("kept");
+        assert!(got.is_empty(), "page 6 is not cold now: {got:?}");
+        assert!(lock_chunk_cache().pages.is_empty());
+        assert_eq!(
+            reclaim_chunk(&e, 103, 30, 0, trigger, 3),
+            None,
+            "nothing kept"
+        );
+        // A scan too old (or a full free list) is dropped.
+        {
+            let mut c = lock_chunk_cache();
+            c.pages = vec![pg(0)].into();
+            c.frame = 103;
+        }
+        assert_eq!(
+            reclaim_chunk(&e, 103 + CHUNK_MAX_FRAMES + 1, 30, 0, trigger, 3),
+            None
+        );
+        assert!(lock_chunk_cache().pages.is_empty());
+        {
+            let mut c = lock_chunk_cache();
+            c.pages = vec![pg(0)].into();
+            c.frame = 103;
+        }
+        assert_eq!(reclaim_chunk(&e, 104, 30, 2 * trigger, trigger, 3), None);
+        assert!(lock_chunk_cache().pages.is_empty());
     }
 }
