@@ -194,6 +194,20 @@ pub fn take_trim_report() -> String {
     )
 }
 
+/// `VICTORY_VK_STAGING_DOWN_MAX_SLABS` (1..=16, default 2 = 128 MiB): cap on
+/// download staging slabs (`Direction::Down`). Live 4K playtests held 320-448
+/// MiB of `staging_down` slabs while peak in-use was <= 22 MiB.
+fn down_max_slabs() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_STAGING_DOWN_MAX_SLABS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=16).contains(n))
+            .unwrap_or(2)
+    })
+}
+
 /// The trailing slabs of `slabs` with no piece, idle for `idle` at `now`,
 /// taken off down to `floor` slabs (the caller frees them).
 fn trim_idle(
@@ -528,9 +542,11 @@ impl StagingRing {
         }
         let d = dir_index(dir);
         let align = align.max(1);
-        // The `Card` direction's own cap, in slabs (at least one).
+        // The `Card` and `Down` directions have their own caps, in slabs.
         let max_slabs = if card {
             card_slabs()
+        } else if dir == Direction::Down {
+            down_max_slabs().min(self.max_slabs as usize).max(1)
         } else {
             self.max_slabs as usize
         };

@@ -7500,14 +7500,15 @@ impl Textures {
                     r.evict_pick_ms = if started { 0 } else { now_ms.max(1) };
                 }
                 // Only trim mip-handle `kept_mb` when normal eviction actually
-                // ran dry (or usage crossed 94% of device budget). Steady-state
+                // ran dry (or usage crossed 97% of device budget). Steady-state
                 // touches at HIGH are handled by normal cold-texture shrinks;
                 // note `card.pressure()` is `usage - LOW` (~917 MiB at HIGH),
-                // so trimming on `pressure > 0` ratchets kept down to 512 MB
-                // and causes massive dstorage re-reads (runs 2034/2037).
+                // and a 94% acute threshold tripped constantly during normal 4K
+                // driving (usage ~13.2-13.6 / 14.0 GB), ratcheting kept down to
+                // 512 MB and causing ~87k evictions / +2.7 GB dstorage re-reads.
                 let rd = card.reading();
                 let acute_budget = rd.budget.device_budget > 0
-                    && rd.budget.device_usage > (rd.budget.device_budget * 94 / 100);
+                    && rd.budget.device_usage > (rd.budget.device_budget * 97 / 100);
                 let evict_exhausted = picked && want > 0 && !started && q.is_empty();
                 if evict_exhausted || acute_budget {
                     kept_trim_pressure = Some(want);

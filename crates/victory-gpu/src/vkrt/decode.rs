@@ -71,6 +71,21 @@ pub(super) fn read_transform3x4(va: u64) -> Option<[f32; 12]> {
         .then_some(m)
 }
 
+/// `VICTORY_VK_RT_FAST_COMMIT` (on by default; `=0` off): check
+/// `victory_mem::committed::known_committed` (O(log n), no syscall) before
+/// asking Windows with `VirtualQuery` in [`readable_len`]. Dense city frames
+/// refit ~120 BLAS/frame (~247k decodes / 10 s), where `VirtualProtect`
+/// write-guard fragmentation caused ~642k `VirtualQuery` calls / 10 s (~1.2 s
+/// CPU). `known_committed` tracks committed, readable title spans only and
+/// removes pages before `VirtualFree` or unreadable `VirtualProtect`.
+fn fast_commit_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_RT_FAST_COMMIT")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
 /// Readable byte length starting at `addr` (up to `max_bytes`): committed,
 /// not `PAGE_NOACCESS` or `PAGE_GUARD`, region by region.
 pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
@@ -101,6 +116,10 @@ pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
 
     if addr == 0 || max_bytes == 0 {
         return 0;
+    }
+    if fast_commit_on() && victory_mem::committed::known_committed(addr, max_bytes) {
+        rt10(R_VQ_MEMO, 1);
+        return max_bytes;
     }
     let mut total = 0u64;
     let mut cur = addr;
@@ -169,7 +188,7 @@ thread_local! {
 }
 
 /// At most this many regions are remembered per batch (a short scan).
-const MEMO_CAP: usize = 64;
+const MEMO_CAP: usize = 512;
 
 /// `Some(Some(end))`: `at` is in a remembered readable region ending at
 /// `end`; `Some(None)`: in a remembered unreadable one; `None`: not known.

@@ -460,26 +460,34 @@ fn pool_cap() -> u64 {
 /// next miss of its class and zero-fill faults where its reads land, which
 /// the prefill moves off the title's threads for the classes that miss. With
 /// memory to spare nothing changes.
+/// `VICTORY_VK_MIPS_POOL_PRESSURE` (on by default; `=0` off): while the PC's
+/// free physical memory is under [`PRESSURE_LOW_MB`] (2048 MiB, until back
+/// over [`PRESSURE_HIGH_MB`] = 3072 MiB) the pool trims idle blocks down to
+/// [`pressure_cap`] (`VICTORY_VK_MIPS_POOL_PRESSURE_MB`, default 512 MiB).
+/// Tighter than the original 4096 / 256 MiB H35a thresholds (which caused
+/// `pool_miss` stalls at 3 GB free), so normal 4K runs keep the full 1024 MiB
+/// pool while acute RAM pressure (< 2 GB free, before Windows paging hits)
+/// hands 512 MiB back immediately.
 fn pool_pressure_on() -> bool {
-    crate::toggled!("VICTORY_VK_MIPS_POOL_PRESSURE")
+    crate::toggled!("VICTORY_VK_MIPS_POOL_PRESSURE", on)
 }
 
 /// Free physical memory (MiB) under which the pool is held to
 /// [`pressure_cap`], and over which it is let go again.
-const PRESSURE_LOW_MB: u64 = 4096;
-const PRESSURE_HIGH_MB: u64 = 5120;
+const PRESSURE_LOW_MB: u64 = 2048;
+const PRESSURE_HIGH_MB: u64 = 3072;
 /// How often the worker looks at the PC's free memory (ms).
 const PRESSURE_LOOK_MS: u64 = 500;
 
 /// The pool's most under memory pressure (`VICTORY_VK_MIPS_POOL_PRESSURE_MB`,
-/// default 256).
+/// default 512).
 fn pressure_cap() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("VICTORY_VK_MIPS_POOL_PRESSURE_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
+            .unwrap_or(512)
             << 20
     })
 }
@@ -2649,11 +2657,12 @@ fn coalesce() {
     loop {
         let queued = with_mips_ref(|m| m.work.len());
         let flight = pipe.in_flight();
-        let Some(left) = prio::wait_for(queued, flight, fast::DEPTH, start.elapsed()) else {
+        let depth = fast::pipe_depth();
+        let Some(left) = prio::wait_for(queued, flight, depth, start.elapsed()) else {
             break;
         };
         waited = true;
-        full |= flight > fast::DEPTH;
+        full |= flight > depth;
         // The flag is left as it is: set, the next look takes the round.
         let flag = WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         let _ = WORK

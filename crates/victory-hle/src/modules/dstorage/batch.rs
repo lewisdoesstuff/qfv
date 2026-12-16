@@ -88,7 +88,7 @@ pub(super) struct Config {
     /// Reads in flight at most (`VICTORY_DSTORAGE_IO_QD`, 1-256, default 8).
     pub(super) qd: usize,
     /// Bytes of buffers held by reads in flight or done and not yet taken
-    /// (`VICTORY_DSTORAGE_IO_MB`, 4-512, default 8 MiB). One read alone
+    /// (`VICTORY_DSTORAGE_IO_MB`, 4-512, default 12 MiB). One read alone
     /// may pass it.
     pub(super) cap: usize,
     /// Pending reads of one file are merged (`VICTORY_DSTORAGE_IO_COALESCE`,
@@ -105,7 +105,7 @@ pub(super) struct Config {
 
 impl Config {
     fn from_env() -> Config {
-        let cap = (env_num("VICTORY_DSTORAGE_IO_MB", 8, 4..=512) as usize) << 20;
+        let cap = (env_num("VICTORY_DSTORAGE_IO_MB", 12, 4..=512) as usize) << 20;
         let span = env_num("VICTORY_DSTORAGE_IO_SPAN_KB", 1024, 64..=16384) << 10;
         Config {
             qd: env_num("VICTORY_DSTORAGE_IO_QD", 8, 1..=256) as usize,
@@ -122,7 +122,7 @@ const WINDOW: usize = 64;
 /// Buffers come in powers of two from this size ...
 const GRAIN: usize = 64 << 10;
 /// ... and idle ones are kept up to this many bytes in all.
-pub(super) const IDLE_MAX_BYTES: usize = 8 << 20;
+pub(super) const IDLE_MAX_BYTES: usize = 4 << 20;
 /// Completion packets harvested by one wait at most.
 const HARVEST: usize = 64;
 

@@ -97,12 +97,20 @@ fn bench() -> Option<&'static Bench> {
 
 /// Route recorder output path (`VICTORY_BENCH_RECORD=<file.route>`, off when
 /// unset): press F9 in game to start/stop recording a driving/camera route.
+/// Strips matching surrounding quotes (`"..."` / `'...'`) so launcher
+/// `extra_env` entries like `VICTORY_BENCH_RECORD="D:\...\foo.route"` work.
 pub fn record_path() -> Option<&'static Path> {
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
     PATH.get_or_init(|| {
-        std::env::var_os("VICTORY_BENCH_RECORD")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+        let raw = std::env::var("VICTORY_BENCH_RECORD").ok()?;
+        let s = raw.trim();
+        let s = s
+            .strip_prefix('"')
+            .and_then(|t| t.strip_suffix('"'))
+            .or_else(|| s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')))
+            .unwrap_or(s)
+            .trim();
+        (!s.is_empty()).then(|| PathBuf::from(s))
     })
     .as_deref()
 }

@@ -67,8 +67,23 @@ pub(super) fn early_gate_on() -> bool {
     crate::toggled!("VICTORY_VK_MIPS_EARLY_GATE", on)
 }
 
-/// Rounds that may wait for the finisher besides the one it works on.
-pub(super) const DEPTH: usize = 1;
+/// Default rounds that may wait for the finisher besides the one it works on.
+pub(super) const DEPTH: usize = 3;
+
+/// `VICTORY_VK_MIPS_PIPE_DEPTH` (1..=8, default [`DEPTH`] = 3): rounds that
+/// may wait for the finisher besides the one it works on. Depth 1 stalled
+/// `vk-mips` for ~1.5 s / 10 s in `coalesce_full` during fast driving bursts
+/// when `vk-mips-fin` waited on 35-48 ms GPU frames.
+pub(super) fn pipe_depth() -> usize {
+    static D: OnceLock<usize> = OnceLock::new();
+    *D.get_or_init(|| {
+        std::env::var("VICTORY_VK_MIPS_PIPE_DEPTH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=8).contains(n))
+            .unwrap_or(DEPTH)
+    })
+}
 
 /// Rounds handed over while another was still being finished.
 static PIPED: AtomicU64 = AtomicU64::new(0);
@@ -160,7 +175,7 @@ pub(super) fn finisher() -> Option<&'static Pipe<super::InFlight>> {
     PIPE.get_or_init(|| {
         Pipe::spawn_then(
             "vk-mips-fin",
-            DEPTH,
+            pipe_depth(),
             super::finish_round,
             super::finisher_done,
         )

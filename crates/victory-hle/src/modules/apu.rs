@@ -410,37 +410,59 @@ fn run_with(
     }
 }
 
-/// `VICTORY_AUDIO_PRIORITY` (on by default; `=0` off): our audio decoding
-/// threads (the "victory apu" workers here and the "victory XMA decoder" in
-/// `audio.rs`) run at `THREAD_PRIORITY_BELOW_NORMAL`. AMD uProf at canal-pan
-/// (wave 11): Opus and XMA decoding took 17.6% of the process's cycles, about
-/// a core, and at normal priority they competed with the title's render
-/// workers and our submit chain on equal terms. Their work has slack (the
-/// title keeps a packet's result pending and an XMA ring holds several
-/// blocks), so below normal they take the processors the title leaves idle;
-/// Windows' starvation boost still runs one that has waited about 4 s.
-/// The 5 s `apu:` line's `dequeue_pending/s` shows a title waiting on us.
+/// `VICTORY_AUDIO_PRIORITY` (default `above_normal`; `0`/`normal`: normal,
+/// `below`/`low`: `THREAD_PRIORITY_BELOW_NORMAL`): our audio decoding threads
+/// (the "victory apu" workers here, the "victory XMA decoder" in `audio.rs`,
+/// and the DSP convolver in `dsp.rs`) default to `THREAD_PRIORITY_ABOVE_NORMAL`
+/// (still below `VICTORY_RECORD_PRIORITY`'s `HIGHEST`) so they do not starve
+/// behind title workers, `vk-par`, and `dstorage` when dense outdoor driving
+/// saturates the CPU (playtest 2026-12-16: 2 `BELOW_NORMAL` workers hit 210 ms
+/// pending age and crackled audio).
 /// Applied once, at each thread's start, like `VICTORY_DSTORAGE_PRIORITY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioPriority {
+    AboveNormal,
+    Normal,
+    BelowNormal,
+}
+
+fn parse_audio_priority(raw: Option<&str>) -> AudioPriority {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "1" | "above" | "above_normal" | "high" | "on") => {
+            AudioPriority::AboveNormal
+        }
+        Some("0" | "off" | "normal") => AudioPriority::Normal,
+        Some("below" | "low" | "below_normal") => AudioPriority::BelowNormal,
+        Some(_) => AudioPriority::AboveNormal,
+    }
+}
+
 pub(crate) fn audio_thread_below_normal() {
-    static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_AUDIO_PRIORITY").is_none_or(|v| v != "0");
+    static MODE: OnceLock<AudioPriority> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_AUDIO_PRIORITY").ok();
+        let mode = parse_audio_priority(raw.as_deref());
         tracing::info!(
-            below_normal = on,
+            priority = ?mode,
             "audio decoding threads' priority (VICTORY_AUDIO_PRIORITY)"
         );
-        on
+        mode
     });
-    if !on {
-        return;
-    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_BELOW_NORMAL,
         };
-        // SAFETY: a plain call on our own thread's pseudo-handle.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        let prio = match mode {
+            AudioPriority::AboveNormal => Some(THREAD_PRIORITY_ABOVE_NORMAL),
+            AudioPriority::Normal => None,
+            AudioPriority::BelowNormal => Some(THREAD_PRIORITY_BELOW_NORMAL),
+        };
+        if let Some(p) = prio {
+            // SAFETY: a plain call on our own thread's pseudo-handle.
+            unsafe { SetThreadPriority(GetCurrentThread(), p) };
+        }
     }
 }
 
@@ -462,7 +484,7 @@ fn workers() -> &'static [Sender<Job>] {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|n| (1..=16).contains(n))
-            .unwrap_or(2);
+            .unwrap_or(4);
         (0..n)
             .map(|i| {
                 let (send, receive) = channel::<Job>();
@@ -996,7 +1018,13 @@ mod tests {
             // SAFETY: a plain struct; zero is a valid value of each field.
             let mut result: ApuResult = unsafe { std::mem::zeroed() };
             let mut stream = None;
-            run_with(&mut stream, on(0), 0, &Command::Activate { channels: 2 }, &mut result);
+            run_with(
+                &mut stream,
+                on(0),
+                0,
+                &Command::Activate { channels: 2 },
+                &mut result,
+            );
             let (mut step, mut out) = (0, Vec::new());
             for (i, play) in plays.iter().enumerate() {
                 if i > 0 {
@@ -1005,7 +1033,13 @@ mod tests {
                 for packet in play.iter() {
                     let mut pcm = vec![0f32; 1920];
                     let command = process_command(0, 0, packet, &mut pcm);
-                    run_with(&mut stream, on(step), 0, &Command::Process(command), &mut result);
+                    run_with(
+                        &mut stream,
+                        on(step),
+                        0,
+                        &Command::Process(command),
+                        &mut result,
+                    );
                     let error = result.error;
                     assert_eq!(error, S_OK);
                     step += 1;

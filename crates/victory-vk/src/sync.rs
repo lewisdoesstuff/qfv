@@ -1694,6 +1694,11 @@ fn report_fault() {
         "victory-vk: fault addresses by binding ({binds} binds, {unbinds} unbinds, {unmatched} unmatched):"
     );
     for a in &addrs {
+        // Instruction-pointer kinds (4..=6: UNKNOWN/INVALID/FAULT) point into
+        // driver-internal shader code, not VkDeviceMemory bindings.
+        if matches!(a.kind, 4..=6) {
+            continue;
+        }
         let p = a.precision.max(1);
         let lo = a.address & !(p - 1);
         eprint!("{}", crate::addr_report::describe(lo, lo.saturating_add(p)));

@@ -56,27 +56,28 @@ pub(crate) fn os_committed(address: u64, len: u64) -> bool {
 
 /// The OS's answer for `[address, address + len)`: committed all through,
 /// and (H32) all of it private and readable (the verified cache's admission
-/// asks it), and the first region's allocation base (diagnostics).
-fn os_query(address: u64, len: u64) -> (bool, bool, u64) {
+/// asks it), plus the first region's allocation base and size (diagnostics).
+fn os_query(address: u64, len: u64) -> (bool, bool, u64, u64) {
     if len == 0 {
-        return (true, false, 0);
+        return (true, false, 0, 0);
     }
     let end = address.saturating_add(len);
     let mut at = address;
-    let (mut private, mut first_base) = (true, None);
+    let (mut private, mut first) = (true, None);
     while at < end {
         let Some(r) = victory_mem::platform::region_of(at) else {
             // No answer (Linux): the module's contract stands.
-            return (cfg!(not(windows)), false, 0);
+            return (cfg!(not(windows)), false, 0, 0);
         };
         if !r.committed || r.size == 0 {
-            return (false, false, r.alloc_base);
+            return (false, false, r.alloc_base, r.size);
         }
         private &= r.private && r.readable;
-        first_base.get_or_insert(r.alloc_base);
+        first.get_or_insert((r.alloc_base, r.size));
         at = r.base.saturating_add(r.size);
     }
-    (true, private, first_base.unwrap_or(0))
+    let (base, region_size) = first.unwrap_or((0, 0));
+    (true, private, base, region_size)
 }
 
 /// H32 (`VICTORY_VK_COMMIT_CACHE`, on; `=0` off): [`os_committed`], and a
@@ -88,20 +89,24 @@ fn os_query(address: u64, len: u64) -> (bool, bool, u64) {
 /// cached; the first such allocations are named once (`untracked`).
 pub(crate) fn os_committed_cached(address: u64, len: u64) -> bool {
     let mut base = 0;
+    let mut region_size = 0;
+    let mut priv_read = false;
     let (ok, why) = victory_mem::committed::verify_with(address, len, |a, l| {
-        let (ok, private, b) = os_query(a, l);
+        let (ok, private, b, rsz) = os_query(a, l);
         base = b;
+        region_size = rsz;
+        priv_read = private;
         (ok, private)
     });
     if why == Some(victory_mem::committed::Refused::Untracked) {
-        note_untracked(address, len, base);
+        note_untracked(address, len, base, region_size, priv_read);
     }
     ok
 }
 
 /// The first few allocations the cache refused as untracked, named once
 /// each (H32: where class A sources live that no tracked region holds).
-fn note_untracked(address: u64, len: u64, alloc_base: u64) {
+fn note_untracked(address: u64, len: u64, alloc_base: u64, region_size: u64, priv_read: bool) {
     static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
     const MOST: usize = 16;
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -113,6 +118,8 @@ fn note_untracked(address: u64, len: u64, alloc_base: u64) {
         address = format_args!("{address:#x}"),
         len,
         alloc_base = format_args!("{alloc_base:#x}"),
+        region_size,
+        priv_read,
         n = seen.len(),
         "vk h32 commit cache: a class A source the OS says is committed, outside the title's tracked reservations (or not private and readable): not cached"
     );
