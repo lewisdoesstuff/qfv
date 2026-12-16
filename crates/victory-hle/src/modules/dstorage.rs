@@ -31,6 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
+mod batch;
 mod io;
 pub(crate) mod prof;
 mod w27b;
@@ -152,11 +153,14 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    // Reads of it issued ahead (`batch`) once the handle is on the port.
+    let iocp = io::on() && batch::associate(file.as_raw_handle() as usize);
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
         File {
             file,
             overlapped: io::on(),
+            iocp,
         },
     );
     WALLS_FILES
@@ -279,6 +283,60 @@ struct File {
     /// Opened with `FILE_FLAG_OVERLAPPED` (`io`): read with `io::read_at`
     /// only, never through `std` (which cannot wait for such a read).
     overlapped: bool,
+    /// Associated with `batch`'s completion port: its requests' reads are
+    /// issued ahead when they are submitted.
+    iocp: bool,
+}
+
+/// A reference on our file object at `file`, for a read of it in flight
+/// (`batch`): its handle stays open until the read ends.
+fn file_hold(file: usize) {
+    add_ref_instance(file as *const Instance<File>);
+}
+
+/// Lets go of [`file_hold`]'s reference.
+fn file_release(file: usize) {
+    release(file as *mut Instance<File>);
+}
+
+/// The read `batch` issues ahead for request `seq` of lane `lane` (priority
+/// `class`), just submitted, if it qualifies: from a file on the engine's
+/// port, with options a worker reads its source for, and no larger than the
+/// engine reads whole. Anything else is read by its worker, as before.
+fn prefetch_want(
+    engine: &batch::Engine,
+    request: &Request,
+    lane: u64,
+    class: usize,
+    seq: u64,
+) -> Option<batch::Want> {
+    let options = request.options;
+    if options & MEMORY_SOURCE != 0
+        || options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0
+        || request.source.is_null()
+        || request.destination.is_null()
+        || request.source_size == 0
+        || u64::from(request.source_size) > engine.config().span
+        || (options & (ZLIB | BCPACK) == 0 && request.source_size > request.destination_size)
+    {
+        return None;
+    }
+    request.offset.checked_add(u64::from(request.source_size))?;
+    // SAFETY: a file source names our file object, which the title holds
+    // until the request completes.
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if !file.iocp {
+        return None;
+    }
+    Some(batch::Want {
+        seq,
+        lane,
+        class,
+        handle: file.file.as_raw_handle() as usize,
+        file: request.source as usize,
+        offset: request.offset,
+        len: request.source_size,
+    })
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -397,6 +455,60 @@ struct Lanes {
     /// Starts a worker left to the running ones at [`active_max`] (since
     /// the last 10 s line).
     capped: u64,
+    /// Wakes a submit left out because the bound had no room for them
+    /// ([`Scheduler::wake`], since the last 10 s line).
+    wakes_saved: u64,
+}
+
+/// `VICTORY_DSTORAGE_WAKE_TRIM` (on unless `0`): a submit wakes no more
+/// workers than [`active_max`] leaves room for. Woken past the bound, a
+/// worker only took the lanes' lock to count itself capped and wait again,
+/// contending with the workers that run (the `lock_waits` of Wave 27B's
+/// line); the running ones take the rest of the reads as they finish.
+fn wake_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_WAKE_TRIM").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// What finished reads wrote through views of our own and has not been told
+/// yet, kept as each request left it: merged only when told
+/// ([`Gathered::merged`], outside the lanes' lock), so a finish holds the
+/// lock for a push rather than a merge of page maps.
+#[derive(Default)]
+struct Gathered {
+    parts: Vec<super::xmem::Written>,
+    /// Requests (or windows) in it.
+    adds: u64,
+}
+
+impl Gathered {
+    fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    fn push(&mut self, written: super::xmem::Written) {
+        if !written.is_empty() {
+            self.adds += written.counts().0;
+            self.parts.push(written);
+        }
+    }
+
+    /// Moves all of `other` behind what this holds.
+    fn append(&mut self, other: &mut Gathered) {
+        self.adds += std::mem::take(&mut other.adds);
+        self.parts.append(&mut other.parts);
+    }
+
+    /// One `Written`, in order (call without the lanes' lock).
+    fn merged(self) -> super::xmem::Written {
+        let mut all = super::xmem::Written::default();
+        for written in self.parts {
+            all.merge(written);
+        }
+        all
+    }
 }
 
 /// Wave 18B (`victory_gpu::w18b_opt`, lap-flippable): at most
@@ -440,12 +552,12 @@ struct Lane {
     closed: bool,
     /// `VICTORY_VK_DS_BATCH_NOTIFY`: what finished reads wrote through
     /// views of our own, not yet told, and since when.
-    written: super::xmem::Written,
+    written: Gathered,
     written_since: Option<std::time::Instant>,
     /// Ready to go, in this order ([`Scheduler::settle`]): the writes told,
     /// then the status entries written (in queue order), by one thread at
     /// a time (`flushing`), outside the lanes' lock.
-    ready_written: super::xmem::Written,
+    ready_written: Gathered,
     ready_statuses: Vec<(Status, HRESULT)>,
     flushing: bool,
 }
@@ -493,6 +605,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     gpu_done: VecDeque::new(),
                     active: 0,
                     capped: 0,
+                    wakes_saved: 0,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -611,7 +724,7 @@ impl Scheduler {
             let written = std::mem::take(&mut lane.ready_written);
             let statuses = std::mem::take(&mut lane.ready_statuses);
             drop(lanes);
-            tell_batch(written);
+            tell_batch(written.merged());
             BATCH[3].fetch_add(statuses.len() as u64, Ordering::Relaxed);
             for (status, hr) in &statuses {
                 status.entry().store(*hr, Ordering::Release);
@@ -628,13 +741,21 @@ impl Scheduler {
     /// Wakes workers for `reads` reads just submitted (all of them when
     /// reads run one at a time, or there are as many reads as workers),
     /// letting the lock go first.
-    fn wake(&self, lanes: MutexGuard<'_, Lanes>, reads: usize) {
+    fn wake(&self, mut lanes: MutexGuard<'_, Lanes>, reads: usize) {
         let workers = lanes.workers;
+        // With `VICTORY_DSTORAGE_WAKE_TRIM`, no more than the bound leaves
+        // room for.
+        let room = match active_max() {
+            Some(max) if wake_trim() => max.saturating_sub(lanes.active),
+            _ => workers,
+        };
+        let wakes = reads.min(room);
+        lanes.wakes_saved += (reads.min(workers) - wakes.min(workers)) as u64;
         drop(lanes);
-        if !io::on() || reads >= workers {
+        if !io::on() || (reads >= workers && room >= workers) {
             self.work.notify_all();
         } else {
-            (0..reads).for_each(|_| self.work.notify_one());
+            (0..wakes).for_each(|_| self.work.notify_one());
         }
     }
 }
@@ -767,9 +888,15 @@ fn work(scheduler: &'static Scheduler) {
         if batch_notify() {
             GATHER.set(Some(super::xmem::Written::default()));
         }
+        // Its read may have been issued ahead (`batch`): taken where the
+        // request reads its source; dropped after if it was not.
+        if job.request.options & MEMORY_SOURCE == 0 {
+            batch::claim(job.seq, job.request.offset, job.request.source as usize);
+        }
         RUNNING_READS.fetch_add(1, Ordering::Relaxed);
         let result = execute(&job.request);
         RUNNING_READS.fetch_sub(1, Ordering::Relaxed);
+        batch::unclaim();
         let written = GATHER.take().unwrap_or_default();
         // `VICTORY_VK_GPU_BCPACK`: read (and inflated), its lane stage
         // handed to the card's next batch; the request stays running.
@@ -1756,9 +1883,11 @@ impl Lanes {
             // Wave 18B: the bound now (0: none) and the starts it left to
             // the running workers.
             let bound = format!(
-                " active_max={} capped={}",
+                " active_max={} capped={} wake_trim={} wakes_saved={}",
                 active_max().unwrap_or(0),
-                std::mem::take(&mut self.capped)
+                std::mem::take(&mut self.capped),
+                u8::from(wake_trim()),
+                std::mem::take(&mut self.wakes_saved)
             );
             tracing::info!(
                 "dstorage: last {:.1} s reqs={} mb={:.0} {}{}{}{}{}",
@@ -1779,6 +1908,8 @@ impl Lanes {
                 "{}",
                 w27b::line(info_elapsed, frames, victory_gpu::w27b_ds_opt())
             );
+            // The reads issued ahead (`batch`), over the same 10 s.
+            tracing::info!("{}", batch::line(info_elapsed));
             self.info = Default::default();
         }
         let since = *self.since.get_or_insert(started);
@@ -1871,7 +2002,7 @@ impl Lanes {
                 if lane.written.is_empty() {
                     lane.written_since = Some(std::time::Instant::now());
                 }
-                lane.written.merge(written);
+                lane.written.push(written);
             }
             lane.flush();
             return Default::default();
@@ -1914,6 +2045,10 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let mut reads = 0;
+        // Reads `batch` issues ahead, handed over before any worker can
+        // start them (still under the lanes' lock).
+        let engine = batch::engine();
+        let mut wants = Vec::new();
         let mut commands = if explicit {
             std::mem::take(&mut lane.held)
         } else {
@@ -1934,6 +2069,11 @@ impl Lanes {
             self.next_seq += 1;
             match command {
                 Command::Read(request) => {
+                    if let Some(engine) = engine
+                        && let Some(want) = prefetch_want(engine, &request, id, class, seq)
+                    {
+                        wants.push(want);
+                    }
                     lane.reads.push_back((seq, request));
                     reads += 1;
                 }
@@ -1941,6 +2081,11 @@ impl Lanes {
             }
         }
         lane.flush();
+        if let Some(engine) = engine
+            && !wants.is_empty()
+        {
+            engine.want(wants);
+        }
         reads
     }
 }
@@ -1990,8 +2135,8 @@ impl Lane {
             let old = self
                 .written_since
                 .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(50));
-            if idle || old || self.written.counts().0 >= 1024 {
-                self.ready_written.merge(std::mem::take(&mut self.written));
+            if idle || old || self.written.adds >= 1024 {
+                self.ready_written.append(&mut self.written);
                 self.written_since = None;
             }
         }
@@ -2019,7 +2164,7 @@ impl Lane {
                 // Every read before it has finished and left its writes in
                 // `written`: they are told first.
                 if !self.written.is_empty() {
-                    self.ready_written.merge(std::mem::take(&mut self.written));
+                    self.ready_written.append(&mut self.written);
                     self.written_since = None;
                 }
                 self.ready_statuses.push((status, hr));
@@ -2081,6 +2226,12 @@ fn close_lane(id: u64) {
     lane.held.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
+    // Reads issued ahead for what will never start (`batch`): dropped (one
+    // in flight lets its buffer and file go when it ends).
+    if let Some(engine) = batch::engine() {
+        let running = &lane.running;
+        engine.forget(id, |seq| running.contains(&seq));
+    }
     while lanes
         .lanes
         .get(&id)
@@ -2098,8 +2249,8 @@ fn close_lane(id: u64) {
     drop(lanes);
     if let Some(mut lane) = lane {
         let mut written = std::mem::take(&mut lane.ready_written);
-        written.merge(std::mem::take(&mut lane.written));
-        tell_batch(written);
+        written.append(&mut lane.written);
+        tell_batch(written.merged());
         for (status, hr) in std::mem::take(&mut lane.ready_statuses) {
             status.entry().store(hr, Ordering::Release);
         }
@@ -2327,8 +2478,9 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
             if !bounce {
                 return read_into(request, out).map(|()| size);
             }
-            let data = io::reused_prefix(&mut buffers.source, size);
-            read_into(request, data)?;
+            // (Bytes read ahead are copied in from their read's buffer.)
+            let mut held = None;
+            let data = read_source(request, &mut buffers.source, &mut held)?;
             prof::timed(Phase::Copy, size, || out.copy_from_slice(data));
             Ok(size)
         })
@@ -2344,8 +2496,9 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
     } else {
         None
     };
-    let source =
-        read_source(request, &mut buffers.source).map_err(|hr| fail(hr, "reading the source"))?;
+    let mut held = None;
+    let source = read_source(request, &mut buffers.source, &mut held)
+        .map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let packed = io::reused_prefix(
@@ -2678,16 +2831,34 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file into `buffer`.
-fn read_source<'a>(request: &Request, buffer: &'a mut Vec<u8>) -> Result<&'a [u8], HRESULT> {
+/// A request's source: borrowed from memory, borrowed from the read `batch`
+/// issued ahead for it (kept in `held`), or read from the file into
+/// `buffer` (what a read ahead brought short of the whole copied in first).
+fn read_source<'a>(
+    request: &Request,
+    buffer: &'a mut Vec<u8>,
+    held: &'a mut Option<batch::Got>,
+) -> Result<&'a [u8], HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         return Ok(unsafe { std::slice::from_raw_parts(request.source.cast(), size) });
     }
+    let started = std::time::Instant::now();
+    let Some(got) = batch::take_for(request.offset, request.source as usize) else {
+        let bytes = io::reused_prefix(buffer, size);
+        read_file(request, bytes, 0, started)?;
+        return Ok(bytes);
+    };
+    if got.len() == size {
+        read_noted(started, size, size);
+        return Ok(held.insert(got).bytes());
+    }
     let bytes = io::reused_prefix(buffer, size);
-    read_into(request, bytes)?;
+    let n = got.len().min(size);
+    bytes[..n].copy_from_slice(&got.bytes()[..n]);
+    drop(got);
+    read_file(request, bytes, n, started)?;
     Ok(bytes)
 }
 
@@ -2705,10 +2876,36 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         });
         return Ok(());
     }
+    let started = std::time::Instant::now();
+    // What `batch` read ahead for it, copied in.
+    let mut done = 0;
+    if let Some(got) = batch::take_for(request.offset, request.source as usize) {
+        done = got.len().min(out.len());
+        out[..done].copy_from_slice(&got.bytes()[..done]);
+    }
+    read_file(request, out, done, started)
+}
+
+/// A file read's figures: `bytes` asked for, `read` of them read, since
+/// `started` (the wait for a read issued ahead included).
+fn read_noted(started: std::time::Instant, bytes: usize, read: usize) {
+    READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    prof::add(Phase::Read, started.elapsed(), bytes);
+    w27b::add(w27b::C::ReadBytes, read as u64);
+    // The stats overlay's `IO` (one relaxed add).
+    victory_gpu::io_meter::note_read(read as u64);
+}
+
+/// Fills `out` from the request's file, its first `done` bytes already
+/// there: the end of the file before `out` is full fails the request.
+fn read_file(
+    request: &Request,
+    out: &mut [u8],
+    mut done: usize,
+    started: std::time::Instant,
+) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; the title keeps it open.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let started = std::time::Instant::now();
-    let mut done = 0;
     let result = loop {
         if done == out.len() {
             break Ok(());
@@ -2731,11 +2928,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Err(hr) => break Err(hr),
         }
     };
-    READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    prof::add(Phase::Read, started.elapsed(), out.len());
-    w27b::add(w27b::C::ReadBytes, done as u64);
-    // The stats overlay's `IO` (one relaxed add).
-    victory_gpu::io_meter::note_read(done as u64);
+    read_noted(started, out.len(), done);
     result
 }
 
@@ -3279,6 +3472,7 @@ mod tests {
             gpu_done: VecDeque::new(),
             active: 0,
             capped: 0,
+            wakes_saved: 0,
         }
     }
 
@@ -3820,6 +4014,188 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
         assert_eq!(out, [0; 16]);
+    }
+
+    /// Our file object's state.
+    fn file_state(file: *mut c_void) -> &'static mut File {
+        // SAFETY: a file object `open` made, alive while the test holds it.
+        unsafe { &mut (*file.cast::<Instance<File>>()).state }
+    }
+
+    fn queue_id(queue: *mut c_void) -> u64 {
+        // SAFETY: a queue object `new_queue` made.
+        unsafe { (*queue.cast::<Instance<Queue>>()).state.id }
+    }
+
+    /// Many small raw and zlib reads of one file at adjacent offsets (read
+    /// ahead, merged), memory sources between them, and status entries
+    /// between those: every byte lands, every status entry in order. With
+    /// `ahead` false, the file is not on the port: each worker reads its own
+    /// request, as with `VICTORY_DSTORAGE_IO_BATCH=0`.
+    fn mixed_queue(ahead: bool) {
+        let plain = pattern(64 * 1024);
+        let packed = compress_zlib(&plain);
+        let mut contents = pattern(400_000);
+        let zlib_at = contents.len();
+        contents.extend_from_slice(&packed);
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+        if !ahead {
+            file_state(file).iocp = false;
+        }
+        assert_eq!(file_state(file).iocp, ahead && batch::on());
+        let (queue, array) = (new_queue(0), status_array(4));
+        const RAW: usize = 48;
+        let mut raws: Vec<Vec<u8>> = (0..RAW).map(|_| vec![0u8; 4000]).collect();
+        let mut zlibs: Vec<Vec<u8>> = (0..2).map(|_| vec![0u8; plain.len()]).collect();
+        let mut mems: Vec<Vec<u8>> = (0..3).map(|_| vec![0u8; plain.len()]).collect();
+        let wanted = batch::engine().map(|e| e.stats.wanted.load(Ordering::Relaxed));
+        for (i, out) in raws.iter_mut().enumerate() {
+            // 4,000 bytes every 4,096: small gaps, out of order by halves.
+            let k = (i * 25) % RAW;
+            let r = request(
+                0,
+                out.as_mut_ptr().cast(),
+                4000,
+                file,
+                (k * 4096) as u64,
+                4000,
+            );
+            enqueue(queue, &r);
+            if i % 16 == 15 {
+                enqueue_status(queue, array, (i / 16) as u32);
+            }
+            if i % 20 == 0 {
+                let m = &mut mems[i / 20];
+                let r = request(
+                    ZLIB | MEMORY_SOURCE,
+                    m.as_mut_ptr().cast(),
+                    plain.len(),
+                    packed.as_ptr().cast(),
+                    0,
+                    packed.len(),
+                );
+                enqueue(queue, &r);
+            }
+        }
+        for (j, out) in zlibs.iter_mut().enumerate() {
+            let at = (zlib_at + j * packed.len()) as u64;
+            let r = request(
+                ZLIB,
+                out.as_mut_ptr().cast(),
+                plain.len(),
+                file,
+                at,
+                packed.len(),
+            );
+            enqueue(queue, &r);
+        }
+        enqueue_status(queue, array, 3);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 3), S_OK);
+        for index in 0..3 {
+            assert_eq!(result(array, index), S_OK);
+        }
+        for (i, out) in raws.iter().enumerate() {
+            let k = ((i * 25) % RAW) * 4096;
+            assert_eq!(out[..], contents[k..k + 4000], "raw {i}");
+        }
+        assert!(zlibs.iter().chain(&mems).all(|o| *o == plain));
+        if let (Some(e), Some(before)) = (batch::engine(), wanted) {
+            let now = e.stats.wanted.load(Ordering::Relaxed);
+            if ahead {
+                assert!(now >= before + (RAW + 2) as u64, "{before} -> {now}");
+            }
+        }
+        if let Some(e) = batch::engine() {
+            assert_eq!(e.entries_of(queue_id(queue)), 0, "every read taken");
+        }
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn io_batch_reads_ahead_and_statuses_land_in_order() {
+        mixed_queue(true);
+    }
+
+    #[test]
+    fn io_batch_off_for_a_file_reads_as_before() {
+        mixed_queue(false);
+    }
+
+    /// Which requests are read ahead: file sources on the port, within the
+    /// engine's span, with options a worker reads for; not memory sources,
+    /// unknown options, raw ones larger than their destination, or a file
+    /// off the port.
+    #[test]
+    fn io_batch_reads_ahead_only_what_a_worker_would_read() {
+        let Some(engine) = batch::engine() else {
+            return;
+        };
+        let (_dir, file) = file_with(&pattern(64));
+        let mut out = [0u8; 16];
+        let dst = out.as_mut_ptr().cast();
+        let want = |r: &Request| prefetch_want(engine, r, 0, 1, 0).is_some();
+        assert!(want(&request(0, dst, 16, file, 8, 16)));
+        assert!(want(&request(ZLIB, dst, 16, file, 8, 64)));
+        assert!(
+            !want(&request(0, dst, 16, file, 8, 17)),
+            "larger than its destination"
+        );
+        assert!(
+            !want(&request(1 << 5, dst, 16, file, 8, 16)),
+            "unknown option"
+        );
+        assert!(!want(&request(MEMORY_SOURCE, dst, 16, file, 8, 16)));
+        assert!(!want(&request(0, dst, 16, file, 8, 0)), "empty");
+        assert!(
+            !want(&request(0, dst, 16, file, u64::MAX - 4, 16)),
+            "past the end"
+        );
+        let span = engine.config().span as usize;
+        assert!(
+            !want(&request(ZLIB, dst, 16, file, 0, span + 1)),
+            "past the span"
+        );
+        let w = prefetch_want(engine, &request(0, dst, 16, file, 8, 16), 3, 2, 77).unwrap();
+        assert_eq!((w.seq, w.lane, w.class, w.offset, w.len), (77, 3, 2, 8, 16));
+        file_state(file).iocp = false;
+        assert!(!want(&request(0, dst, 16, file, 8, 16)), "off the port");
+    }
+
+    /// A queue closed with reads issued ahead and not started: closing
+    /// returns, nothing completes, and the reads are dropped.
+    #[test]
+    fn io_batch_a_closed_queue_drops_its_reads_ahead() {
+        let contents = pattern(1 << 20);
+        let (_dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let id = queue_id(queue);
+        let mut outs: Vec<Vec<u8>> = (0..100).map(|_| vec![0u8; 8192]).collect();
+        for (i, out) in outs.iter_mut().enumerate() {
+            let r = request(
+                0,
+                out.as_mut_ptr().cast(),
+                8192,
+                file,
+                (i * 8192) as u64,
+                8192,
+            );
+            enqueue(queue, &r);
+        }
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        void(queue, 0x40);
+        if let Some(e) = batch::engine() {
+            assert_eq!(e.entries_of(id), 0);
+        }
+        // What ran before the close landed whole; the rest is untouched.
+        for (i, out) in outs.iter().enumerate() {
+            assert!(
+                *out == contents[i * 8192..][..8192] || out.iter().all(|&b| b == 0),
+                "read {i} landed in part"
+            );
+        }
     }
 
     #[test]
