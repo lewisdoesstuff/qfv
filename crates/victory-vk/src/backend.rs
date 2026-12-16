@@ -117,6 +117,12 @@ impl Flip {
     pub fn format(&self) -> vk::Format {
         self.sc.format
     }
+
+    /// H26: the flip's run-ahead this swapchain allows
+    /// (`Swapchain::present_ahead`).
+    pub fn present_ahead(&self) -> u64 {
+        self.sc.present_ahead()
+    }
 }
 
 /// The title's back buffer for a flip: an image in `GENERAL` (its first
@@ -674,6 +680,15 @@ impl Backend {
         // has returned before this acquire (swapchain sync) and before
         // `take_stale` reads its result. A no-op with the thread off.
         //
+        // H26 (`VICTORY_VK_PRESENT_WAIT_BEFORE_KHR`, on; `=0` off): the
+        // `vk-present` thread holds each flip until the card has run its
+        // blit, so waiting here for the previous one held the title (and
+        // the next frame's lists, and the card) for the rest of the card's
+        // frame. Instead up to `present_ahead` flips (1 with 5 images) may
+        // still be un-issued: the acquire takes the `swapchain` lock against
+        // the thread's `vkQueuePresentKHR`, and the images the title holds
+        // stay within what the spec lets it hold (`present_ahead_for`).
+        //
         // Frame pacing (12-09, `VICTORY_VK_PRESENT_SKIP`, on; `=0` off): the
         // driver's `vkQueuePresentKHR` blocks for 13-60 ms on many frames
         // (windowed, IMMEDIATE and MAILBOX alike; worse as video memory
@@ -684,10 +699,15 @@ impl Backend {
         // present thread shows a newer one once the driver lets it.
         let skip = crate::submit::present_skip();
         let limit = if skip { PRESENT_SKIP_NS } else { FLIP_WAIT_NS };
+        let ahead = if crate::submit::present_wait_before_khr() {
+            f.sc.present_ahead()
+        } else {
+            0
+        };
         let th = std::time::Instant::now();
         let issued = self
             .submit
-            .wait_presents_issued(std::time::Duration::from_nanos(limit));
+            .wait_presents_issued(std::time::Duration::from_nanos(limit), ahead);
         crate::pace::add_since(crate::pace::P::FlipHandoffNs, th);
         if !issued {
             if skip {
@@ -746,7 +766,14 @@ impl Backend {
                 f.stale = false;
             }
             let ta = std::time::Instant::now();
-            let got = f.sc.acquire_within(&self.dev, ACQUIRE_NS);
+            // H26: the swapchain's external synchronisation against the
+            // `vk-present` thread's `vkQueuePresentKHR` (a flip may still
+            // be in its hand: the run-ahead, or one released behind title
+            // work). Around the driver call only.
+            let got = {
+                let _sc = self.submit.lock_swapchain();
+                f.sc.acquire_within(&self.dev, ACQUIRE_NS)
+            };
             crate::pace::add_since(crate::pace::P::FlipAcquireNs, ta);
             let got = match got {
                 Err(e) if lost(&e) => {

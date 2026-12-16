@@ -5,20 +5,29 @@
 //!   the order its batches went to Vulkan (`Shared::pump`), so presents are
 //!   issued in submission order whichever thread pumped them. Pushing never
 //!   blocks.
-//! - **Run-ahead of one.** `Backend::present` (through
-//!   `Submitter::wait_presents_issued`) waits before its acquire until every
-//!   queued present has returned from `vkQueuePresentKHR`: acquire and
-//!   present both need the swapchain externally synchronised, and the
-//!   previous present's out-of-date result must be seen first. So the title
-//!   leaves flip N in the thread's hands and blocks at flip N+1 only if N is
-//!   still un-issued (unlike async submit's unbounded run-ahead, run 1581).
+//! - **Bounded run-ahead.** `Backend::present` (through
+//!   `Submitter::wait_presents_issued`) waits before its acquire until at
+//!   most `ahead` flips are announced and not yet returned from
+//!   `vkQueuePresentKHR` (unlike async submit's unbounded run-ahead, run
+//!   1581). `ahead` is 0 with `VICTORY_VK_PRESENT_WAIT_BEFORE_KHR=0` (the
+//!   old run-ahead of one), else what the swapchain's spare images allow
+//!   (`Swapchain::present_ahead`, 1 with 5 images). A flip is *announced*
+//!   when the submitter hands it on (into the `vk-qsub` FIFO, or here), so
+//!   one still in that FIFO counts; a flip the FIFO drops is *abandoned*.
+//! - **Wait before the driver (H26).** The thread waits for the flip's blit
+//!   on the host (`vkWaitSemaphores`, no lock held) before it calls
+//!   `vkQueuePresentKHR`, so the call finds `done` signalled and returns at
+//!   once instead of blocking in the driver for the rest of the frame
+//!   (4K: 22 ms a flip, run of e9910beea). Acquire and present both need
+//!   the swapchain externally synchronised: both take the submitter's
+//!   `swapchain` leaf lock around the driver call only.
 //! - **Drain.** Anything that touches the swapchain or idles the device
 //!   (`with_idle`, `with_queue`) takes `st` (no new pushes), drains here
 //!   (every pushed present issued and returned), then takes `gfx_queue`.
-//! - **Locks.** The `vk-present` thread takes only `gfx_queue` (a leaf) and
-//!   this queue's own lock, never `st`, so draining under `st` cannot
-//!   deadlock. A failure is parked here and folded into `st.failed` by the
-//!   next pump.
+//! - **Locks.** The `vk-present` thread takes only the `swapchain` leaf lock,
+//!   then `gfx_queue` (the last leaf), and this queue's own lock, never
+//!   `st`, so draining under `st` cannot deadlock. A failure is parked here
+//!   and folded into `st.failed` by the next pump.
 
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -39,6 +48,9 @@ struct PqState<T> {
     /// in neither `items` nor `issued` are in the thread's hand).
     pushed: u64,
     issued: u64,
+    /// H26: flips announced ([`PresentQueue::announce`]) and not yet pushed
+    /// or abandoned: still in the `vk-qsub` FIFO.
+    announced: u64,
     stop: bool,
     /// The worker has exited (stopped or panicked): nobody waits on it.
     dead: bool,
@@ -62,6 +74,7 @@ impl<T> PresentQueue<T> {
                 items: VecDeque::new(),
                 pushed: 0,
                 issued: 0,
+                announced: 0,
                 stop: false,
                 dead: false,
                 failed: None,
@@ -81,19 +94,48 @@ impl<T> PresentQueue<T> {
         n
     }
 
-    /// Pushed and not yet returned from the driver.
-    pub(crate) fn unissued(&self) -> u64 {
-        let g = lock(&self.st);
-        g.pushed - g.issued
+    /// H26: a flip on its way here (into the `vk-qsub` FIFO): it counts as
+    /// un-issued from now on, until [`push_announced`](Self::push_announced)
+    /// hands it over or [`abandon`](Self::abandon) drops it.
+    pub(crate) fn announce(&self) {
+        lock(&self.st).announced += 1;
     }
 
-    /// Blocks while more than `ahead` presents are un-issued (the title's
-    /// hand-off wait). Returns the ns waited. Stops waiting if the worker is
-    /// gone, or after `limit` (then the caller just goes on).
+    /// [`push`](Self::push) of a flip [`announce`](Self::announce)d earlier.
+    pub(crate) fn push_announced(&self, item: T) -> u64 {
+        let mut g = lock(&self.st);
+        g.announced = g.announced.saturating_sub(1);
+        g.items.push_back(item);
+        g.pushed += 1;
+        let n = g.pushed;
+        drop(g);
+        self.cv.notify_all();
+        n
+    }
+
+    /// An announced flip that never comes (the `vk-qsub` FIFO dropped it
+    /// after a failure, or its worker is gone): nobody waits for it.
+    pub(crate) fn abandon(&self) {
+        let mut g = lock(&self.st);
+        g.announced = g.announced.saturating_sub(1);
+        drop(g);
+        self.cv.notify_all();
+    }
+
+    /// Announced or pushed, and not yet returned from the driver.
+    pub(crate) fn unissued(&self) -> u64 {
+        let g = lock(&self.st);
+        g.pushed - g.issued + g.announced
+    }
+
+    /// Blocks while more than `ahead` presents are un-issued (announced
+    /// included; the title's hand-off wait). Returns the ns waited. Stops
+    /// waiting if the worker is gone, or after `limit` (then the caller just
+    /// goes on).
     pub(crate) fn wait_ahead(&self, ahead: u64, limit: Duration) -> u64 {
         let t0 = Instant::now();
         let mut g = lock(&self.st);
-        while g.pushed - g.issued > ahead && !g.dead {
+        while g.pushed - g.issued + g.announced > ahead && !g.dead {
             let left = limit.saturating_sub(t0.elapsed());
             if left.is_zero() {
                 break;
@@ -262,6 +304,63 @@ mod tests {
         // previous present is still in hand: some wait happened.
         assert!(waited > 0);
         q.drain();
+        assert_eq!(q.unissued(), 0);
+        q.stop();
+        w.join().unwrap();
+    }
+
+    // H26: with `ahead = 1` the title leaves flip N in the thread's hands
+    // while N-1 is still there (the thread waits for its blit, as the
+    // present's wait before the driver does): it never waits as long as
+    // only one is un-issued, and never has more than two.
+    #[test]
+    fn vk_cpu_present_thread_run_ahead_of_k_lets_the_title_go_on() {
+        let q = Arc::new(PresentQueue::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let gfx = Arc::new(Mutex::new(()));
+        let w = spawn(&q, &log, &gfx, Duration::from_millis(3));
+        let mut went_on = 0;
+        for n in 1..=10u64 {
+            let before = q.unissued();
+            q.wait_ahead(1, Duration::from_secs(5));
+            let left = q.unissued();
+            assert!(left <= 1, "frame {n}: {left} un-issued after the hand-off");
+            if before == 1 && left == 1 {
+                went_on += 1;
+            }
+            q.push(n);
+            assert!(q.unissued() <= 2, "frame {n}: {} un-issued", q.unissued());
+        }
+        // Each present takes 3 ms and the title none: from the second frame
+        // on it finds the previous one still in hand and goes on.
+        assert!(went_on > 0, "the title never ran a flip ahead");
+        q.drain();
+        assert_eq!(*log.lock().unwrap(), (1..=10).collect::<Vec<_>>());
+        q.stop();
+        w.join().unwrap();
+    }
+
+    // H26: an announced flip (still in the `vk-qsub` FIFO) counts as
+    // un-issued for the hand-off; pushing it hands it to the thread, and
+    // abandoning it (the FIFO dropped it) releases the waiter.
+    #[test]
+    fn vk_cpu_present_thread_counts_announced_and_abandoned_flips() {
+        let q = Arc::new(PresentQueue::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let gfx = Arc::new(Mutex::new(()));
+        let w = spawn(&q, &log, &gfx, Duration::from_micros(100));
+        q.announce();
+        q.announce();
+        assert_eq!(q.unissued(), 2);
+        let ns = q.wait_ahead(1, Duration::from_millis(20));
+        assert!(ns >= 15_000_000, "waited only {ns} ns for two announced");
+        assert_eq!(q.unissued(), 2);
+        q.push_announced(1);
+        q.drain();
+        assert_eq!(*log.lock().unwrap(), vec![1]);
+        assert_eq!(q.unissued(), 1, "the other is still announced");
+        q.abandon();
+        assert!(q.wait_ahead(0, Duration::from_secs(5)) < 1_000_000_000);
         assert_eq!(q.unissued(), 0);
         q.stop();
         w.join().unwrap();

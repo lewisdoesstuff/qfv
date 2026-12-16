@@ -955,6 +955,13 @@ fn meter_present() {
     // card-base stock is on (`=0` off; vk-tic-rt-alloc-opt, epoch-gated).
     victory_vk::submit::set_present_gate(crate::toggled!("VICTORY_VK_PRESENT_GATE"));
     victory_vk::submit::set_present_skip(crate::toggled!("VICTORY_VK_PRESENT_SKIP"));
+    // H26: the present's wait before the driver and the flip's run-ahead
+    // (on; `=0` / `off` off: the A/B bit, or the environment's own reading,
+    // which also takes `off`).
+    victory_vk::submit::set_present_wait_before_khr(
+        crate::toggled!("VICTORY_VK_PRESENT_WAIT_BEFORE_KHR", on)
+            && victory_vk::submit::present_wait_before_khr_env(),
+    );
     victory_vk::mem::cardbase::set_stock(crate::toggled!("VICTORY_VK_CARD_BASE_STOCK", on));
     let Some(hwnd) = attached_window() else {
         return;

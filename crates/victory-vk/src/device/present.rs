@@ -337,6 +337,14 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
 
 pub struct Swapchain {
     /// One per swapchain image: signalled when rendering into it is done.
+    ///
+    /// H26: indexed by image, so a flip's `done` is free again whenever its
+    /// image comes back from an acquire, however many flips run ahead of the
+    /// driver: an image is acquired again only after its last
+    /// `vkQueuePresentKHR` was called (until then the title owns it) and the
+    /// presentation engine let it go, which its wait on `done` came before.
+    /// So the blit that signals `done` again never meets a pending signal or
+    /// an unfinished wait on it.
     pub render_done: Vec<vk::Semaphore>,
     /// One per frame in flight: signalled when the image is acquired.
     pub acquired: Vec<vk::Semaphore>,
@@ -347,6 +355,9 @@ pub struct Swapchain {
     pub extent: vk::Extent2D,
     /// Frame counter: which `acquired` semaphore the next acquire takes.
     next: usize,
+    /// The surface's `minImageCount` when the swapchain was made (H26:
+    /// how many images the title may hold acquired, [`Swapchain::present_ahead`]).
+    min_images: u32,
     /// Whether vsync was asked for (kept so a re-made swapchain matches).
     vsync: bool,
 }
@@ -400,6 +411,14 @@ impl Swapchain {
             }
             Err(r) => Err(Error::vk("vkAcquireNextImageKHR", r)),
         }
+    }
+
+    /// H26: how many flips the title may leave un-presented (handed to the
+    /// submitter, `vkQueuePresentKHR` not yet called) when it acquires the
+    /// next image, beyond the one flip that may still be held behind title
+    /// work: [`present_ahead_for`] of this swapchain.
+    pub fn present_ahead(&self) -> u64 {
+        present_ahead_for(self.images.len() as u32, self.min_images)
     }
 
     /// [`Swapchain::acquire`] for the submitter's flips: waits at most
@@ -541,6 +560,7 @@ impl Swapchain {
             format: made.format,
             extent: made.extent,
             next: 0,
+            min_images: made.min_images,
             vsync,
         })
     }
@@ -564,6 +584,7 @@ impl Swapchain {
         self.images = made.images;
         self.format = made.format;
         self.extent = made.extent;
+        self.min_images = made.min_images;
         Ok(())
     }
 
@@ -592,6 +613,35 @@ struct Made {
     images: Vec<vk::Image>,
     format: vk::Format,
     extent: vk::Extent2D,
+    min_images: u32,
+}
+
+/// H26: the run-ahead `Backend::present` allows before its acquire (flips
+/// announced and not yet presented), for a swapchain of `images` on a
+/// surface whose `minImageCount` is `min`, at most 2.
+///
+/// The spec lets the title hold at most `images - min` images acquired and
+/// not yet presented and still be sure an acquire returns. At an acquire the
+/// title holds the announced flips not yet presented (at most the run-ahead,
+/// waited down to it), plus at most one flip not yet announced (held behind
+/// title work in the submitter: the pacing waited for frame N-2, so only
+/// N-1 can be), plus the one it acquires: `ahead + 2 <= images - min`. With
+/// the usual `min` of 2: 3 images give 0 (the old run-ahead of one), 5 give 1.
+pub fn present_ahead_for(images: u32, min: u32) -> u64 {
+    u64::from(images.saturating_sub(min).saturating_sub(2).min(2))
+}
+
+/// The swapchain images asked for (`VICTORY_VK_SWAPCHAIN_IMAGES`, at least
+/// 2; default 5, and at least `min + 3` so [`present_ahead_for`] gives the
+/// flip a run-ahead of one (H26), was 3), then at least `min + 1` and at
+/// most `max` (0: no limit).
+fn image_count(env: Option<&str>, min: u32, max: u32) -> u32 {
+    let want = env
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n >= 2)
+        .unwrap_or_else(|| (min + 3).max(5));
+    let count = (min + 1).max(want);
+    if max != 0 { count.min(max) } else { count }
 }
 
 /// Makes a swapchain on `surface` at `want` (clamped to the surface's
@@ -630,18 +680,15 @@ fn make(
     .into_iter()
     .find(|a| caps.supported_composite_alpha.contains(*a))
     .ok_or(Error::Unsupported("swapchain composite alpha"))?;
-    // One more than the minimum (at least 3, the production profile of runs
-    // 2072..2089; tunable via `VICTORY_VK_SWAPCHAIN_IMAGES`): extra swapchain headroom reduces
-    // `vkQueuePresentKHR` stalls on Windows NVIDIA WDDM.
-    let want_images = std::env::var("VICTORY_VK_SWAPCHAIN_IMAGES")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|&n| n >= 2)
-        .unwrap_or(3);
-    let mut count = (caps.min_image_count + 1).max(want_images);
-    if caps.max_image_count != 0 {
-        count = count.min(caps.max_image_count);
-    }
+    // One more than the minimum, and 5 by default (tunable via
+    // `VICTORY_VK_SWAPCHAIN_IMAGES`; 3 in the production profile of runs
+    // 2072..2089): H26's run-ahead needs the spare images
+    // ([`present_ahead_for`]).
+    let count = image_count(
+        std::env::var("VICTORY_VK_SWAPCHAIN_IMAGES").ok().as_deref(),
+        caps.min_image_count,
+        caps.max_image_count,
+    );
     let extent = pick_extent(&caps, want);
     let info = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
@@ -666,10 +713,11 @@ fn make(
         .map_err(|r| Error::vk("vkGetSwapchainImagesKHR", r))?;
     // r1w (main, run 1148's flicker): what the swapchain is.
     eprintln!(
-        "victory-vk: swapchain made: {} images (asked {count}; the surface's min {} max {}), {:?} {:?}, {:?}, extent {}x{} (asked {}x{}), vsync {vsync}",
+        "victory-vk: swapchain made: {} images (asked {count}; the surface's min {} max {}; flip run-ahead {}), {:?} {:?}, {:?}, extent {}x{} (asked {}x{}), vsync {vsync}",
         images.len(),
         caps.min_image_count,
         caps.max_image_count,
+        present_ahead_for(images.len() as u32, caps.min_image_count),
         format.format,
         format.color_space,
         mode,
@@ -683,6 +731,7 @@ fn make(
         images,
         format: format.format,
         extent,
+        min_images: caps.min_image_count,
     })
 }
 
@@ -812,6 +861,36 @@ mod tests {
         // Twice the cut rows plus one is the least that is cut.
         assert_eq!(covered(100, 17, &all).len(), MAX_BANDS);
         assert_eq!(covered(100, 16, &all), [(0, 16, 0)]);
+    }
+
+    // H26: the run-ahead keeps every acquire within the images the spec
+    // lets the title hold (`ahead + 2 <= images - min`), and the default
+    // count leaves room for a run-ahead of one.
+    #[test]
+    fn vk_cpu_present_ahead_fits_the_images_the_title_may_hold() {
+        assert_eq!(present_ahead_for(3, 2), 0, "the old run-ahead of one");
+        assert_eq!(present_ahead_for(4, 2), 0);
+        assert_eq!(present_ahead_for(5, 2), 1);
+        assert_eq!(present_ahead_for(6, 2), 2);
+        assert_eq!(present_ahead_for(9, 2), 2, "at most 2");
+        assert_eq!(present_ahead_for(2, 3), 0, "never below 0");
+        for images in 2..10 {
+            for min in 1..5 {
+                let a = present_ahead_for(images, min);
+                assert!(a == 0 || a + 2 <= u64::from(images - min));
+            }
+        }
+        // Defaults: 5 (min 2), min + 3 for a larger min; an explicit count
+        // wins but stays within the surface's limits.
+        assert_eq!(image_count(None, 2, 0), 5);
+        assert_eq!(image_count(None, 3, 8), 6);
+        assert_eq!(image_count(None, 2, 4), 4);
+        assert_eq!(present_ahead_for(image_count(None, 2, 0), 2), 1);
+        assert_eq!(present_ahead_for(image_count(None, 3, 0), 3), 1);
+        assert_eq!(image_count(Some("3"), 2, 0), 3);
+        assert_eq!(image_count(Some(" 6 "), 2, 0), 6);
+        assert_eq!(image_count(Some("1"), 2, 0), 5, "under 2: the default");
+        assert_eq!(image_count(Some("2"), 2, 0), 3, "at least min + 1");
     }
 
     #[test]

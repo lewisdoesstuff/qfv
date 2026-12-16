@@ -255,7 +255,9 @@ pub struct Hang {
 pub type HangHook = Box<dyn Fn(&Hang) + Send + Sync>;
 
 struct St {
-    jobs: VecDeque<(PipeJob, JobKind)>,
+    /// Queued jobs, their kind, and a flush's ring write-watch stamp
+    /// ([`job_ring_stamp`]; 0 for a light job).
+    jobs: VecDeque<(PipeJob, JobKind, u64)>,
     /// Flush jobs queued or running.
     heavy_out: usize,
     /// Jobs pushed and jobs finished (`drain` and `wait_done` wait on these;
@@ -364,9 +366,19 @@ impl PipeQueue {
     }
 
     /// Pushes a job of `kind` (a flush waits for room first).
+    ///
+    /// H26 Part 2: a flush is stamped for the ring's write-watch first
+    /// (`submit::ring_ww_mark`, which also starts the glue's early drain),
+    /// before it waits for room: every ring byte its lists read is written
+    /// by now, so the drain overlaps the flush ahead of it on the worker.
     pub fn push(&self, job: PipeJob, kind: JobKind) -> Pushed {
+        let stamp = if kind.heavy() {
+            crate::submit::ring_ww_mark()
+        } else {
+            0
+        };
         if self.on_worker() {
-            return self.inline(job);
+            return self.inline(job, stamp);
         }
         if kind.heavy() {
             crate::lockrank::may_wait_on_pipe("push_flush");
@@ -379,26 +391,28 @@ impl PipeQueue {
             st = self.wait_while(st, "push_flush", |s| s.heavy_out >= depth);
             st.stats.wait_ns += t.elapsed().as_nanos() as u64;
         }
-        self.enqueue(st, job, kind)
+        self.enqueue(st, job, kind, stamp)
     }
 
     /// Pushes a flush job if there is room now; otherwise hands it back
     /// (never waits). `Ok`: an earlier job's failure not yet reported.
     pub fn try_push_flush(&self, job: PipeJob) -> Result<Option<String>, PipeJob> {
         if self.on_worker() {
-            return Ok(self.inline(job).failed);
+            return Ok(self.inline(job, crate::submit::ring_ww_mark()).failed);
         }
         let mut st = self.inner.lock();
         if st.heavy_out >= self.inner.depth {
             st.stats.refused += 1;
             return Err(job);
         }
-        Ok(self.enqueue(st, job, JobKind::Flush).failed)
+        // H26: stamped only once taken (a refused flush comes back later).
+        let stamp = crate::submit::ring_ww_mark();
+        Ok(self.enqueue(st, job, JobKind::Flush, stamp).failed)
     }
 
-    fn inline(&self, job: PipeJob) -> Pushed {
+    fn inline(&self, job: PipeJob, stamp: u64) -> Pushed {
         // A nested call from a running job: it is part of that job.
-        let r = run_one(job);
+        let r = with_ring_stamp(stamp, || run_one(job));
         let mut st = self.inner.lock();
         st.stats.inline += 1;
         if let Err(e) = r {
@@ -411,7 +425,13 @@ impl PipeQueue {
         }
     }
 
-    fn enqueue(&self, mut st: MutexGuard<'_, St>, job: PipeJob, kind: JobKind) -> Pushed {
+    fn enqueue(
+        &self,
+        mut st: MutexGuard<'_, St>,
+        job: PipeJob,
+        kind: JobKind,
+        stamp: u64,
+    ) -> Pushed {
         if kind.heavy() {
             st.stats.flushes += 1;
             st.heavy_out += 1;
@@ -421,7 +441,7 @@ impl PipeQueue {
         }
         st.pushed += 1;
         let seq = st.pushed;
-        st.jobs.push_back((job, kind));
+        st.jobs.push_back((job, kind, stamp));
         let failed = st.failed.take();
         drop(st);
         self.inner.cv.notify_all();
@@ -603,6 +623,28 @@ impl Drop for PipeQueue {
     }
 }
 
+thread_local! {
+    /// H26 Part 2: the ring write-watch stamp of the job running on this
+    /// thread (0: none).
+    static JOB_STAMP: Cell<u64> = const { Cell::new(0) };
+}
+
+/// H26 Part 2: the ring write-watch stamp of the pipe job running on this
+/// thread, taken when its flush was pushed (0: none, or not on the worker):
+/// `Submitter::execute_batches_then_signal` stamps its lists with it.
+pub fn job_ring_stamp() -> u64 {
+    JOB_STAMP.with(Cell::get)
+}
+
+/// Runs `f` with [`job_ring_stamp`] at `stamp` (a nested job's own, put
+/// back after).
+pub(crate) fn with_ring_stamp<R>(stamp: u64, f: impl FnOnce() -> R) -> R {
+    let before = JOB_STAMP.with(|c| c.replace(stamp));
+    let r = f();
+    JOB_STAMP.with(|c| c.set(before));
+    r
+}
+
 fn run_one(job: PipeJob) -> Result<(), String> {
     match catch_unwind(AssertUnwindSafe(job)) {
         Ok(r) => r,
@@ -619,7 +661,7 @@ fn run_one(job: PipeJob) -> Result<(), String> {
 
 fn work(inner: &Inner) {
     loop {
-        let (job, kind) = {
+        let (job, kind, stamp) = {
             let mut st = inner.lock();
             loop {
                 if let Some(j) = st.jobs.pop_front() {
@@ -634,7 +676,7 @@ fn work(inner: &Inner) {
         };
         phase(Phase::JobStart);
         let t = Instant::now();
-        let r = run_one(job);
+        let r = with_ring_stamp(stamp, || run_one(job));
         let ns = t.elapsed().as_nanos() as u64;
         phase(Phase::JobEnd);
         let mut st = inner.lock();
@@ -1224,6 +1266,75 @@ mod tests {
             assert_eq!(p.outstanding(), 0);
             assert_eq!(p.heavy_out(), 0);
         }
+    }
+
+    // H26 Part 2: a flush job sees the ring write-watch stamp taken when it
+    // was pushed (before its room wait: stamps grow in push order, and the
+    // sequence had reached it before the job ran); a light job, or code off
+    // the worker, sees none; a nested flush sees its own, then the outer
+    // one's again.
+    #[test]
+    fn vk_cpu_pipe_flush_jobs_carry_their_push_stamp() {
+        let p = q(1);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for i in 0..6u32 {
+            let s = seen.clone();
+            let kind = if i % 3 == 2 {
+                JobKind::Light
+            } else {
+                JobKind::Flush
+            };
+            p.push(
+                Box::new(move || {
+                    let mine = job_ring_stamp();
+                    s.lock()
+                        .unwrap()
+                        .push((kind, mine, crate::submit::ring_ww_seq()));
+                    Ok(())
+                }),
+                kind,
+            );
+        }
+        assert_eq!(p.drain(), None);
+        assert_eq!(job_ring_stamp(), 0, "off the worker");
+        let seen = seen.lock().unwrap().clone();
+        let mut last = 0;
+        for &(kind, stamp, seq) in &seen {
+            if kind == JobKind::Light {
+                assert_eq!(stamp, 0, "a light job has no stamp");
+                continue;
+            }
+            assert!(stamp > last, "stamps grow in push order: {seen:?}");
+            assert!(seq >= stamp, "the sequence reached the stamp");
+            last = stamp;
+        }
+        // Nested: an inline flush on the worker has its own stamp, then the
+        // outer job's again.
+        let p = Arc::new(p);
+        let got = Arc::new(Mutex::new((0, 0, 0)));
+        let (pp, g) = (p.clone(), got.clone());
+        p.push(
+            Box::new(move || {
+                let outer = job_ring_stamp();
+                let inner = Arc::new(Mutex::new(0));
+                let i2 = inner.clone();
+                pp.push(
+                    Box::new(move || {
+                        *i2.lock().unwrap() = job_ring_stamp();
+                        Ok(())
+                    }),
+                    JobKind::Flush,
+                );
+                let inner = *inner.lock().unwrap();
+                *g.lock().unwrap() = (outer, inner, job_ring_stamp());
+                Ok(())
+            }),
+            JobKind::Flush,
+        );
+        assert_eq!(p.drain(), None);
+        let (outer, inner, after) = *got.lock().unwrap();
+        assert!(outer != 0 && inner > outer, "{outer} {inner}");
+        assert_eq!(after, outer, "the outer stamp is back after the nested job");
     }
 
     impl PipeQueue {

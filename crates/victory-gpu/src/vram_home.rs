@@ -195,10 +195,11 @@ struct RingDirtyHub {
     /// and the verifier's rest (`desc_rest`) instead of `desc_dirty` pages.
     desc_fed: Vec<victory_mem::Range>,
     desc_rest: Vec<victory_mem::Range>,
-    /// H24 Cut 1: the generation of the last whole-ring drain the
-    /// `vk-ring-ww` helper made ([`ring_prefetch_kick`]), until a VRAM take
-    /// consumes it (0: none).
-    prefetched: u64,
+    /// H24 Cut 1 / H26 Part 2: the ring write-watch sequence
+    /// (`victory_vk::submit::ring_ww_seq`) the latest whole-ring drain of
+    /// the `vk-ring-ww` helper read before its `GetWriteWatch`
+    /// ([`ring_prefetch_kick`]; 0: none yet). Only grows.
+    prefetched_seq: u64,
 }
 
 /// Ranked `Hub` (T2.3 v2, `victory_vk::lockrank`): its holder's thread id is
@@ -228,7 +229,7 @@ fn init_vk_ring_dirty_hub(at: usize, size: usize) {
         feed: crate::heap_feed::FeedState::new(at as u64, size as u64),
         desc_fed: Vec::new(),
         desc_rest: Vec::new(),
-        prefetched: 0,
+        prefetched_seq: 0,
     });
 }
 
@@ -552,29 +553,44 @@ pub(crate) fn ring_ww_line() -> String {
 /// H24 Cut 1 (`VICTORY_VK_RING_WW_ASYNC`, on by default; `=0` / `off` off):
 /// the VRAM ring copy's whole-ring `GetWriteWatch` (run 2420: 2,000 a 10 s,
 /// ~0.45 ms each, ~900 ms on `vk-pipe-submit` inside the release hook) runs
-/// on the `vk-ring-ww` helper, started at the beginning of the release's
-/// memory half ([`ring_prefetch_kick`], from the submitter's
-/// `set_ring_prefetch_hook`) and overlapped with it; the hook's take then
-/// turns the drained bits into spans with no syscall
-/// ([`take_vk_ring_vram_dirty_spans_prefetched`]).
+/// on the `vk-ring-ww` helper ([`ring_prefetch_kick`], from the submitter's
+/// `set_ring_prefetch_hook`); the hook's take then turns the drained bits
+/// into spans with no syscall ([`take_vk_ring_vram_dirty_spans_prefetched`]).
+///
+/// **H26 Part 2: when the drain starts.** H24 kicked it at the start of the
+/// release's memory half, a few µs before the hook's take, so the take
+/// waited for nearly all of it (720p: `ring_ww_wait_ms` 1,136 of `ww_ms`
+/// 1,159 / 10 s; 4K: 597 of 610). Now each flush is stamped
+/// (`victory_vk::submit::ring_ww_seq`) on the title's thread as it goes to
+/// the pipe, and the drain starts there ([`RingPrefetch::Early`]): it runs
+/// while `vk-pipe-submit` is still busy with the flush before it. A drain
+/// covers every list stamped before it read the sequence; the release asks
+/// for a drain covering the newest stamp of any list the submitter has
+/// ([`RingPrefetch::Release`], `need`), and only kicks one itself when no
+/// drain asked for since covers it (a list executed off the pipe).
 ///
 /// **Why it is sound.** A drain only moves the kernel's write-watch bits
 /// into both bitmaps (`desc_dirty`, `vram_dirty`); nothing is lost whoever
 /// drains, when: the bits stay in `vram_dirty` until a VRAM take turns them
-/// into spans. The kick comes after the pump picked this release's batches,
-/// so after every `ExecuteCommandLists` of their lists: every ring byte
-/// those lists read was written before the drain (the title writes a list's
-/// ring data before it executes the list), and so is in `vram_dirty` when
-/// the take runs. A page written between the drain and the take is the
-/// next take's (its kernel bit stays set), as a page written between the
-/// take and the card's copy was before. A drain that is never consumed (the
-/// release failed before its hook) leaves its bits for the next take; a
-/// take whose prefetch is not done in [`PREFETCH_WAIT`] drains itself, as
-/// before.
+/// into spans. A list is stamped once every ring byte it reads is written
+/// (the title writes a list's ring data before it executes the list; the
+/// stamp is taken after the flush that carries the list left the title's
+/// `ExecuteCommandLists`), and a drain reads the sequence (`SeqCst`) right
+/// before its `GetWriteWatch`, under the hub lock: a drain that read at
+/// least a list's stamp saw that list's pages, so they were in `vram_dirty`
+/// when it finished. The take of a release may skip its own syscall when
+/// the hub's latest drain read at least `need`: every page of every list of
+/// the pump is then in `vram_dirty`, or was taken by an earlier take whose
+/// copy the card runs first (every batch waits for the last ring DMA on the
+/// transfer timeline), exactly as before. A page written after the drain
+/// is a later take's (its kernel bit stays set). A take whose drain is not
+/// done in [`PREFETCH_WAIT`] drains itself, as before.
 ///
 /// **Locks.** The helper takes only the hub (a leaf) and the prefetch
 /// state's own mutex, never both at once; the take waits on the prefetch
-/// state (holding the submitter's `st`, which no hub holder waits for).
+/// state (holding the submitter's `st`, which no hub holder waits for). An
+/// early kick (a title thread, maybe under the pipe's lock) takes only the
+/// prefetch state's mutex.
 #[cfg(all(windows, feature = "vk"))]
 pub(crate) fn ring_ww_async() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -593,28 +609,37 @@ pub(crate) fn ring_ww_async() -> bool {
 const PREFETCH_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The prefetch requests: the last generation asked for and the last one
-/// drained (the helper drains the latest asked, so `done` may skip some).
+/// drained (the helper drains the latest asked, so `done` may skip some);
+/// the ring write-watch sequence when the last drain was asked for (that
+/// drain covers every stamp up to it) and the one the last finished drain
+/// read before its `GetWriteWatch`.
 #[cfg(all(windows, feature = "vk"))]
 struct Prefetch {
     req: u64,
     done: u64,
+    req_seq: u64,
+    done_seq: u64,
 }
 
 #[cfg(all(windows, feature = "vk"))]
-static PREFETCH: std::sync::Mutex<Prefetch> = std::sync::Mutex::new(Prefetch { req: 0, done: 0 });
+static PREFETCH: std::sync::Mutex<Prefetch> = std::sync::Mutex::new(Prefetch {
+    req: 0,
+    done: 0,
+    req_seq: 0,
+    done_seq: 0,
+});
 #[cfg(all(windows, feature = "vk"))]
 static PREFETCH_CV: std::sync::Condvar = std::sync::Condvar::new();
-/// The generations handed out.
+/// The ring write-watch sequence the current release's take needs a drain
+/// of (0: none; [`RingPrefetch::Release`]'s `need`). Set and taken on the
+/// releasing thread, under `st`.
 #[cfg(all(windows, feature = "vk"))]
-static PREFETCH_GEN: AtomicU64 = AtomicU64::new(0);
-/// The generation the current release kicked (0: none); the release's take
-/// consumes it. Set and taken on the releasing thread, under `st`.
+static PREFETCH_NEED: AtomicU64 = AtomicU64::new(0);
+/// `[release kicks, helper drains, ns in them, takes that used a prefetch,
+/// ns takes waited for one, takes whose wait ran out, early kicks (H26),
+/// takes whose drain was done already (H26)]` since the last line.
 #[cfg(all(windows, feature = "vk"))]
-static PREFETCH_KICKED: AtomicU64 = AtomicU64::new(0);
-/// `[kicks, helper drains, ns in them, takes that used a prefetch, ns takes
-/// waited for one, takes whose wait ran out]` since the last line.
-#[cfg(all(windows, feature = "vk"))]
-static PREFETCH_DIAG: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static PREFETCH_DIAG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 #[cfg(all(windows, feature = "vk"))]
 fn prefetch_lock() -> std::sync::MutexGuard<'static, Prefetch> {
@@ -624,14 +649,16 @@ fn prefetch_lock() -> std::sync::MutexGuard<'static, Prefetch> {
 /// The prefetch's part of the ring line (and zeroes it).
 #[cfg(all(windows, feature = "vk"))]
 fn prefetch_report() -> String {
-    let d: [u64; 6] = std::array::from_fn(|i| PREFETCH_DIAG[i].swap(0, Relaxed));
+    let d: [u64; 8] = std::array::from_fn(|i| PREFETCH_DIAG[i].swap(0, Relaxed));
     format!(
-        "ww_async=on={} kicks={} drains={} drain_ms={:.0} used={} ring_ww_wait_ms={:.1} timeouts={}",
+        "ww_async=on={} kicks={} early_kicks={} drains={} drain_ms={:.0} used={} ready={} ring_ww_wait_ms={:.1} timeouts={}",
         ring_ww_async(),
         d[0],
+        d[6],
         d[1],
         d[2] as f64 / 1e6,
         d[3],
+        d[7],
         d[4] as f64 / 1e6,
         d[5]
     )
@@ -663,55 +690,100 @@ fn prefetch_loop() {
             g.req
         };
         let t = std::time::Instant::now();
-        {
+        let seq = {
             let mut h = VK_RING_DIRTY_HUB.lock();
+            // H26: the sequence first (`SeqCst`), then the kernel's bits:
+            // every list stamped up to `seq` wrote its pages before this.
+            let seq = victory_vk::submit::ring_ww_seq();
             if let Some(hub) = h.as_mut() {
                 hub.drain_os();
-                hub.prefetched = gen_;
+                hub.prefetched_seq = hub.prefetched_seq.max(seq);
             }
-        }
+            seq
+        };
         let ns = t.elapsed().as_nanos() as u64;
         PREFETCH_DIAG[1].fetch_add(1, Relaxed);
         PREFETCH_DIAG[2].fetch_add(ns, Relaxed);
         RING_WW[RW_VRAM_PREFETCH].fetch_add(1, Relaxed);
         RING_WW_NS[RW_VRAM_PREFETCH].fetch_add(ns, Relaxed);
-        prefetch_lock().done = gen_;
+        {
+            let mut g = prefetch_lock();
+            g.done = gen_;
+            g.done_seq = g.done_seq.max(seq);
+        }
         PREFETCH_CV.notify_all();
     }
 }
 
-/// The submitter's hook at the start of each release's memory half
-/// (`victory_vk::submit::set_ring_prefetch_hook`): `want` when this release
-/// syncs the ring. Starts the helper's whole-ring drain (see
-/// [`ring_ww_async`]) and notes its generation for the release's take, or
-/// notes none. Never blocks; takes only the prefetch state's mutex.
+/// Whether drains go to the helper (on, a ring, the helper running).
 #[cfg(all(windows, feature = "vk"))]
-pub(crate) fn ring_prefetch_kick(want: bool) {
-    if !want || !ring_ww_async() || VK_RING[1].load(Relaxed) == 0 || !prefetch_helper() {
-        PREFETCH_KICKED.store(0, Relaxed);
-        return;
-    }
-    let gen_ = PREFETCH_GEN.fetch_add(1, Relaxed) + 1;
-    prefetch_lock().req = gen_;
-    PREFETCH_CV.notify_all();
-    PREFETCH_KICKED.store(gen_, Relaxed);
-    PREFETCH_DIAG[0].fetch_add(1, Relaxed);
+fn prefetch_active() -> bool {
+    ring_ww_async() && VK_RING[1].load(Relaxed) != 0 && prefetch_helper()
 }
 
+/// Asks the helper for a drain that covers every stamp up to the sequence
+/// now, unless one asked for since covers `need`. Whether it asked.
+#[cfg(all(windows, feature = "vk"))]
+fn prefetch_request(need: u64) -> bool {
+    let mut g = prefetch_lock();
+    if g.req_seq >= need {
+        return false;
+    }
+    g.req += 1;
+    // Read under the lock: a drain asked for later reads a later sequence.
+    g.req_seq = victory_vk::submit::ring_ww_seq();
+    drop(g);
+    PREFETCH_CV.notify_all();
+    true
+}
+
+/// The submitter's hook (`victory_vk::submit::set_ring_prefetch_hook`):
+/// [`RingPrefetch::Early`] as a flush goes to the pipe (a drain for it
+/// starts now), [`RingPrefetch::Release`] at the start of each release's
+/// memory half (`want` when it syncs the ring; a drain that covers `need`
+/// is asked for unless one already is, and noted for the release's take,
+/// or none is). Never blocks; takes only the prefetch state's mutex.
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn ring_prefetch_kick(k: RingPrefetch) {
+    match k {
+        RingPrefetch::Early { stamp } => {
+            if prefetch_active() && prefetch_request(stamp) {
+                PREFETCH_DIAG[6].fetch_add(1, Relaxed);
+            }
+        }
+        RingPrefetch::Release { want, need } => {
+            if !want || need == 0 || !prefetch_active() {
+                PREFETCH_NEED.store(0, Relaxed);
+                return;
+            }
+            if prefetch_request(need) {
+                PREFETCH_DIAG[0].fetch_add(1, Relaxed);
+            }
+            PREFETCH_NEED.store(need, Relaxed);
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "vk"))]
+use victory_vk::submit::RingPrefetch;
+
 /// [`take_vk_ring_vram_dirty_spans`] for the release hook: waits (at most
-/// [`PREFETCH_WAIT`]) for the drain this release kicked, then takes the
-/// spans with no syscall of its own; with none kicked (or the wait run
-/// out), as before. Also returns the ns it waited.
+/// [`PREFETCH_WAIT`]) for a drain that covers this release's `need`, then
+/// takes the spans with no syscall of its own; with none asked (or the wait
+/// run out), as before. Also returns the ns it waited.
 #[cfg(all(windows, feature = "vk"))]
 pub(crate) fn take_vk_ring_vram_dirty_spans_prefetched() -> (Vec<(u64, u64)>, u64) {
-    let kicked = PREFETCH_KICKED.swap(0, Relaxed);
-    if kicked == 0 {
+    let need = PREFETCH_NEED.swap(0, Relaxed);
+    if need == 0 {
         return (take_vk_ring_vram_dirty_spans_for(0), 0);
     }
     let t = std::time::Instant::now();
     let ready = {
         let mut g = prefetch_lock();
-        while g.done < kicked {
+        if g.done_seq >= need {
+            PREFETCH_DIAG[7].fetch_add(1, Relaxed);
+        }
+        while g.done_seq < need {
             let left = PREFETCH_WAIT.saturating_sub(t.elapsed());
             if left.is_zero() {
                 break;
@@ -721,7 +793,7 @@ pub(crate) fn take_vk_ring_vram_dirty_spans_prefetched() -> (Vec<(u64, u64)>, u6
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
-        g.done >= kicked
+        g.done_seq >= need
     };
     let waited = t.elapsed().as_nanos() as u64;
     PREFETCH_DIAG[4].fetch_add(waited, Relaxed);
@@ -729,7 +801,7 @@ pub(crate) fn take_vk_ring_vram_dirty_spans_prefetched() -> (Vec<(u64, u64)>, u6
         PREFETCH_DIAG[5].fetch_add(1, Relaxed);
     }
     (
-        take_vk_ring_vram_dirty_spans_for(if ready { kicked } else { 0 }),
+        take_vk_ring_vram_dirty_spans_for(if ready { need } else { 0 }),
         waited,
     )
 }
@@ -766,12 +838,12 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
     take_vk_ring_vram_dirty_spans_for(0)
 }
 
-/// [`take_vk_ring_vram_dirty_spans`]; `prefetched` (non-zero): the
-/// generation of a whole-ring drain the `vk-ring-ww` helper finished for
-/// this take (H24 Cut 1, [`ring_ww_async`]): when the hub still holds it
-/// (or a later one), the kernel is not asked again.
+/// [`take_vk_ring_vram_dirty_spans`]; `need` (non-zero): the ring
+/// write-watch sequence a whole-ring drain of the `vk-ring-ww` helper must
+/// have read for this take (H24 Cut 1 / H26, [`ring_ww_async`]): when the
+/// hub's latest one did, the kernel is not asked again.
 #[cfg(all(windows, feature = "vk"))]
-fn take_vk_ring_vram_dirty_spans_for(prefetched: u64) -> Vec<(u64, u64)> {
+fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<(u64, u64)> {
     let mut g = VK_RING_DIRTY_HUB.lock();
     let Some(hub) = g.as_mut() else {
         return Vec::new();
@@ -782,11 +854,10 @@ fn take_vk_ring_vram_dirty_spans_for(prefetched: u64) -> Vec<(u64, u64)> {
     };
     let end = hub.base.saturating_add(hub.len);
     let t_ww = std::time::Instant::now();
-    let path = if prefetched != 0 && hub.prefetched >= prefetched {
-        // H24 Cut 1: the helper drained the whole ring after this release's
-        // batches were picked (`ring_ww_async`): every page they need is in
-        // `vram_dirty` already.
-        hub.prefetched = 0;
+    let path = if need != 0 && hub.prefetched_seq >= need {
+        // H24 Cut 1 / H26: the helper drained the whole ring after every
+        // list of this pump was stamped (`ring_ww_async`): every page they
+        // need is in `vram_dirty` already (or was taken before).
         hub.desc_drained_end = 0;
         hub.desc_drained_at = None;
         PREFETCH_DIAG[3].fetch_add(1, Relaxed);
@@ -1084,15 +1155,17 @@ mod tests {
         unsafe { VirtualFree(base as *mut core::ffi::c_void, 0, MEM_RELEASE) };
     }
 
-    /// H24 Cut 1 over a real `MEM_WRITE_WATCH` ring: each round the title
-    /// writes pages (before its ECL), the release kicks the `vk-ring-ww`
-    /// prefetch, the title goes on writing (after the kick), and the hook's
-    /// take uses the prefetch (no syscall of its own). Every page written
-    /// before the kick is in that take; a page written after it is in this
-    /// take or the next. A kick never taken (a release that failed before its
-    /// hook) loses nothing: the next take has its pages. A release that does
-    /// not sync the ring (`want` false) takes as before. `serial_`: the hub
-    /// and the ring bounds are process-global.
+    /// H24 Cut 1 / H26 Part 2 over a real `MEM_WRITE_WATCH` ring: each
+    /// round the title writes pages for one or two flushes, each stamped
+    /// (`ring_ww_stamp`) as it goes to the pipe, most with the early kick;
+    /// the title goes on writing (after the stamps), and the release asks
+    /// for a drain covering the newest stamp (`need`) and takes, using the
+    /// prefetch when it covers that (no syscall of its own). Every page
+    /// written before a stamp the take needs is in that take; a page written
+    /// after it is in this take or the next. A stamp never taken (a release
+    /// that failed before its hook) loses nothing: the next take has its
+    /// pages. A release that does not sync the ring (`want` false) takes as
+    /// before. `serial_`: the hub and the ring bounds are process-global.
     #[cfg(all(windows, feature = "vk"))]
     #[test]
     fn serial_vk_ring_ww_prefetch_misses_no_page() {
@@ -1148,26 +1221,41 @@ mod tests {
             got
         };
         let used0 = PREFETCH_DIAG[3].load(Relaxed);
-        // Pages the takes still owe: written before a kick whose take never
-        // came, or after a kick.
+        let ready0 = PREFETCH_DIAG[7].load(Relaxed);
+        // Pages the takes still owe: written before a stamp whose take never
+        // came, or after a stamp.
         let mut owed: BTreeSet<usize> = BTreeSet::new();
         let mut kicked_takes = 0u64;
         for round in 0..80 {
             let mut before = BTreeSet::new();
-            for _ in 0..rnd(200) + 1 {
-                let p = rnd(pages as u64) as usize;
-                write(p);
-                before.insert(p);
+            let mut need = 0;
+            // One flush, or two stamped before the release (the pipe ran
+            // behind): the pump's need is the newer stamp.
+            for _ in 0..1 + rnd(2) {
+                for _ in 0..rnd(200) + 1 {
+                    let p = rnd(pages as u64) as usize;
+                    write(p);
+                    before.insert(p);
+                }
+                need = victory_vk::submit::ring_ww_stamp();
+                if rnd(4) != 0 {
+                    ring_prefetch_kick(RingPrefetch::Early { stamp: need });
+                }
             }
             let mode = rnd(6);
             if mode == 0 {
-                // The release failed before its hook: kicked, never taken.
-                ring_prefetch_kick(true);
+                // The release failed before its hook: stamped, never taken.
+                ring_prefetch_kick(RingPrefetch::Release { want: true, need });
                 owed.extend(before);
                 continue;
             }
             let want = mode != 1;
-            ring_prefetch_kick(want);
+            if rnd(3) == 0 {
+                // `vk-pipe-submit` still busy with the flush before: the
+                // early drain is done by the release.
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            ring_prefetch_kick(RingPrefetch::Release { want, need });
             // The title goes on past its ECL while the helper drains.
             let mut after = BTreeSet::new();
             for _ in 0..rnd(40) {
@@ -1198,6 +1286,10 @@ mod tests {
         assert!(
             PREFETCH_DIAG[3].load(Relaxed) > used0,
             "no take used a prefetch ({kicked_takes} kicked)"
+        );
+        assert!(
+            PREFETCH_DIAG[7].load(Relaxed) > ready0,
+            "no take found its early drain done"
         );
         VK_RING[0].store(0, Relaxed);
         VK_RING[1].store(0, Relaxed);

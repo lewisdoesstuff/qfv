@@ -142,6 +142,16 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
         sampled: false,
     };
     let flipped = |e: GpuEpoch| h.wait_epoch(e, 10_000_000_000).unwrap();
+    // H26: the `vk-present` thread presents a flip once the card has run
+    // its blit (the wait before the driver): its count moves a moment after
+    // the flip's value passes.
+    let presented = |n: u64| {
+        let t0 = Instant::now();
+        while b.submit.flips().0 < n && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        b.submit.flips().0
+    };
 
     // Six flips, paced (the seventh call's pacing waits for the fifth).
     let (flips0, errors0) = b.submit.flips();
@@ -153,6 +163,7 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
         }
     }
     assert!(flipped(last));
+    assert_eq!(presented(flips0 + 6), flips0 + 6, "six presents");
     assert_eq!(
         b.submit.flips(),
         (flips0 + 6, errors0),
@@ -173,6 +184,41 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
 
     f.vvl_check()
         .unwrap_or_else(|e| panic!("after the six flips: {e}"));
+    // H26: back to back with the wait before the driver (the run-ahead
+    // the swapchain allows), then without it (the old run-ahead of one):
+    // never skipped, every one presented once, the title never holding
+    // more flips un-presented than allowed, VVL (and sync VVL) clean: the
+    // `done` semaphores (one per image) and the `acquired` ones (two, paced
+    // to frame N-2) are each free again when reused.
+    let ahead = b.flip.lock().unwrap().as_ref().unwrap().present_ahead();
+    let mut frame = 100;
+    let mut flips_n = flips0 + 6;
+    for (on, n) in [(true, 24u64), (false, 6)] {
+        crate::submit::set_present_wait_before_khr(on);
+        let allowed = if on { ahead } else { 0 };
+        let mut most = 0;
+        for _ in 0..n {
+            match b.present(frame, src()).unwrap() {
+                Presented::Queued(e) => last = e,
+                Presented::Skipped(why) => panic!("frame {frame} (on {on}) skipped: {why}"),
+            }
+            frame += 1;
+            // Right after the hand-off: what was left, plus the flip just
+            // queued (it may not be handed on yet).
+            most = most.max(b.submit.presents_unissued());
+        }
+        assert!(
+            most <= allowed + 2,
+            "on {on}: {most} flips un-presented with a run-ahead of {allowed}"
+        );
+        assert!(flipped(last));
+        flips_n += n;
+        assert_eq!(presented(flips_n), flips_n, "on {on}: every flip presented");
+        f.vvl_check()
+            .unwrap_or_else(|e| panic!("after the back-to-back flips (on {on}): {e}"));
+    }
+    crate::submit::set_present_wait_before_khr(true);
+    let flips0 = flips_n - 6;
     // Held: a flip behind a title value wait is not presented until it is met.
     let slot = b.fences.take(0).unwrap();
     b.submit
@@ -202,6 +248,7 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
     };
     assert!(flipped(e));
     assert_eq!(b.flip.lock().unwrap().as_ref().unwrap().extent(), before);
+    assert_eq!(presented(flips0 + 8), flips0 + 8);
     assert_eq!(b.submit.flips(), (flips0 + 8, errors0));
 
     f.vvl_check()

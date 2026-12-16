@@ -55,12 +55,17 @@ pub enum Rank {
     Hub,
     /// The backend's address map.
     Addr,
+    /// H26: the swapchain's external synchronisation
+    /// (`submit::Shared::swapchain`): the flip's acquire and the
+    /// `vk-present` thread's `vkQueuePresentKHR`; only `gfx_queue` is taken
+    /// under it.
+    Swapchain,
     /// The graphics queue's leaf lock (`submit::Shared::gfx_queue`).
     GfxQueue,
 }
 
 /// Ranks there are.
-pub const RANKS: usize = 11;
+pub const RANKS: usize = 12;
 
 impl Rank {
     pub const ALL: [Rank; RANKS] = [
@@ -74,6 +79,7 @@ impl Rank {
         Rank::RevShard,
         Rank::Hub,
         Rank::Addr,
+        Rank::Swapchain,
         Rank::GfxQueue,
     ];
 
@@ -89,6 +95,7 @@ impl Rank {
             Rank::RevShard => "rev",
             Rank::Hub => "hub",
             Rank::Addr => "addr",
+            Rank::Swapchain => "swapchain",
             Rank::GfxQueue => "gfx_queue",
         }
     }

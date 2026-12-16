@@ -531,6 +531,62 @@ fn present_gate() -> bool {
     }
 }
 
+/// H26 `VICTORY_VK_PRESENT_WAIT_BEFORE_KHR` (on by default; `=0` / `off`
+/// off): the `vk-present` thread waits on the host for each flip's blit
+/// (the graphics timeline at the flip's value, no lock held) before it
+/// calls `vkQueuePresentKHR`, and `Backend::present` lets the title run
+/// [`Swapchain::present_ahead`](crate::device::present::Swapchain::present_ahead)
+/// flips ahead of the driver instead of none.
+///
+/// **Why** (4K city-drive, e9910beea): NVIDIA's `vkQueuePresentKHR` blocked
+/// until the flip's `done` semaphore signalled (`pres_gpu waited=342/352`,
+/// `pres_khr_ms` 7.0-8.2 s / 10 s, 22 ms a flip), and the title's next flip
+/// waited for that call before its acquire (`present_handoff_ms` 2.5-3.8 s
+/// / 10 s, 7.5-10.7 ms a frame), so the next frame's lists reached the card
+/// late: 7.6-12.4 ms of idle card after each flip's blit. The present gate
+/// alone (run 1866) only moved the wait to the hand-off; the run-ahead is
+/// what lets the title go on. victory-gpu sets it every frame (the in-run
+/// A/B flips it); unset, the environment's.
+static PRESENT_WAIT_BEFORE_KHR: AtomicU8 = AtomicU8::new(2);
+
+/// Sets [`PRESENT_WAIT_BEFORE_KHR`] (takes effect at the next flip).
+pub fn set_present_wait_before_khr(on: bool) {
+    PRESENT_WAIT_BEFORE_KHR.store(u8::from(on), Ordering::Relaxed);
+}
+
+/// What the environment says of [`PRESENT_WAIT_BEFORE_KHR`] (on unless
+/// `0`, `off` or `false`), read once.
+pub fn present_wait_before_khr_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_PRESENT_WAIT_BEFORE_KHR")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off") | Ok("false")
+        )
+    })
+}
+
+/// Whether [`PRESENT_WAIT_BEFORE_KHR`] is on now.
+pub fn present_wait_before_khr() -> bool {
+    match PRESENT_WAIT_BEFORE_KHR.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = present_wait_before_khr_env();
+            // A setter that raced this keeps its value.
+            let _ = PRESENT_WAIT_BEFORE_KHR.compare_exchange(
+                2,
+                u8::from(on),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            PRESENT_WAIT_BEFORE_KHR.load(Ordering::Relaxed) == 1
+        }
+    }
+}
+
 /// Sub-phase ns totals (10 s): `[on_release_hook, vk_queue_submit2, mem_after,
 /// present, bg_wait_semaphores, present_wait_epoch]`.
 static SUBMIT_SUB_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -569,16 +625,60 @@ pub fn note_tex_walk(ns: u64, empty: bool) {
     HOOK_SPLIT_NS[i].fetch_add(ns, Ordering::Relaxed);
 }
 
-/// H24 Cut 1: called at the start of each release that runs the memory
-/// half, before `MemRelease::before`, with whether this release syncs the
-/// ring (`!skip_ring`). The glue starts the ring's write-watch drain on a
-/// helper there (`VICTORY_VK_RING_WW_ASYNC`). Set once; cheap, never blocks,
-/// takes no lock ranked before the ring hub.
-static RING_PREFETCH_HOOK: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+/// H24 Cut 1 / H26 Part 2: the glue's ring write-watch prefetch
+/// (`VICTORY_VK_RING_WW_ASYNC`), told when a drain may start and what the
+/// release's take needs. Set once; cheap, never blocks, takes no lock
+/// ranked before the ring hub.
+static RING_PREFETCH_HOOK: std::sync::OnceLock<fn(RingPrefetch)> = std::sync::OnceLock::new();
+
+/// What [`RING_PREFETCH_HOOK`] is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingPrefetch {
+    /// H26: a flush was just stamped ([`ring_ww_seq`] reached `stamp`) on
+    /// the title's thread as it went to the pipe: every ring byte its lists
+    /// read is written. A drain that starts now covers them, and runs while
+    /// `vk-pipe-submit` still works on the flush before it.
+    Early { stamp: u64 },
+    /// At the start of each release that runs the memory half, before
+    /// `MemRelease::before`: `want` when this release syncs the ring
+    /// (`!skip_ring`), and the newest stamp of any list given to the
+    /// submitter so far (`need`; every list of this pump has one at most
+    /// that). The take of this release may use a drain that started at a
+    /// seq of at least `need`.
+    Release { want: bool, need: u64 },
+}
 
 /// Sets the [`RING_PREFETCH_HOOK`] (the first call wins).
-pub fn set_ring_prefetch_hook(f: fn(bool)) {
+pub fn set_ring_prefetch_hook(f: fn(RingPrefetch)) {
     let _ = RING_PREFETCH_HOOK.set(f);
+}
+
+/// H26 Part 2: the ring write-watch sequence. A list's stamp is taken
+/// once every ring byte it reads is written (its flush going to the pipe,
+/// or its `execute`); a write-watch drain that reads this counter (at
+/// least the stamp) before its `GetWriteWatch` sees those bytes' pages.
+static RING_WW_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The current ring write-watch sequence (a drain reads it right before its
+/// `GetWriteWatch`; `SeqCst`, so a stamp it sees happened before the call).
+pub fn ring_ww_seq() -> u64 {
+    RING_WW_SEQ.load(Ordering::SeqCst)
+}
+
+/// A new stamp (see [`RING_WW_SEQ`]): take it only once every ring byte
+/// the lists it stands for read is written.
+pub fn ring_ww_stamp() -> u64 {
+    RING_WW_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// H26: a stamp for a flush on its way to the pipe, and the early drain
+/// ([`RingPrefetch::Early`]).
+pub(crate) fn ring_ww_mark() -> u64 {
+    let stamp = ring_ww_stamp();
+    if let Some(kick) = RING_PREFETCH_HOOK.get() {
+        kick(RingPrefetch::Early { stamp });
+    }
+    stamp
 }
 /// vk-submit-gpu-bubble (12-10), per queue (graphics, compute, transfer),
 /// the 10 s line: `[vkQueueSubmit2 calls, submit infos, command buffers,
@@ -670,10 +770,12 @@ fn submit_max_ahead() -> u64 {
     })
 }
 
-/// Default of [`submit_max_ahead`]: ~3/4 of a city-drive frame (~210 graphics
-/// items) so `vk-pipe-submit` overlaps cleanly with the GPU instead of
-/// stalling mid-frame while staying well below WDDM queue saturation.
-const SUBMIT_MAX_AHEAD: u64 = 160;
+/// Default of [`submit_max_ahead`]: ~1.5 city-drive frames (~210 graphics
+/// items each). H26 (4K city-drive, e9910beea): 350 against 160 cut p50
+/// 28.4 -> 27.6 ms, `submit_ms` 17.9 -> 13.5 ms a frame and `pace.wait_ms`
+/// 804 -> 0 ms / 10 s: at 160 `vk-pipe-submit` slept mid-frame while the
+/// card still had work, and the next frame reached it late.
+const SUBMIT_MAX_AHEAD: u64 = 320;
 
 /// How far one paced wait drains the queue, in % of the cap
 /// (`VICTORY_VK_SUBMIT_PACE_LOW`, 1..=99, default 85): it sleeps until at
@@ -768,6 +870,24 @@ static MERGE_DIAG: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PRESENT_HANDOFF_NS: AtomicU64 = AtomicU64::new(0);
 /// Wave 24: `[calls, before_pending, waited_gpu, total_gap]` around `vkQueuePresentKHR`.
 static PRES_GPU_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// H26: ns the `vk-present` thread waited on the host for flips' blits
+/// before `vkQueuePresentKHR` (the wait before the driver, or the present
+/// gate), the 10 s line's `pres_wait_tl_ms`.
+static PRES_WAIT_TL_NS: AtomicU64 = AtomicU64::new(0);
+/// H26: ns waited for the `swapchain` lock, by the flip's acquire and by
+/// the `vk-present` thread (`pres_sc_lock_ms`).
+static PRES_SC_LOCK_NS: AtomicU64 = AtomicU64::new(0);
+/// H26: `[peak, sum, samples]` of the flips still un-issued when the
+/// title's hand-off returned (`pres_handoff_left`), and the last run-ahead
+/// it was allowed.
+static PRES_HANDOFF_LEFT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static PRES_HANDOFF_AHEAD: AtomicU64 = AtomicU64::new(0);
+
+/// H26: ns waited for the `swapchain` lock (the 10 s line's
+/// `pres_sc_lock_ms`).
+pub(crate) fn add_swapchain_lock_ns(ns: u64) {
+    PRES_SC_LOCK_NS.fetch_add(ns, Ordering::Relaxed);
+}
 
 /// Records main-thread `wait_epoch` time inside `Backend::present`.
 pub(crate) fn add_present_wait_ns(ns: u64) {
@@ -902,6 +1022,9 @@ fn maybe_log_submit_sub() {
             let pb = PRES_GPU_DIAG[1].swap(0, Ordering::Relaxed);
             let pg = PRES_GPU_DIAG[2].swap(0, Ordering::Relaxed);
             let pgap = PRES_GPU_DIAG[3].swap(0, Ordering::Relaxed);
+            let pwt = PRES_WAIT_TL_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let psl = PRES_SC_LOCK_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let pleft = take_ahead(&PRES_HANDOFF_LEFT);
             let qn: [[u64; 4]; 3] = std::array::from_fn(|q| {
                 std::array::from_fn(|k| QSUB_COUNT[q][k].swap(0, Ordering::Relaxed))
             });
@@ -959,6 +1082,18 @@ fn maybe_log_submit_sub() {
                 pres_khr_ms = %format_args!("{pk:.0}"),
                 present_handoff_ms = %format_args!("{ph:.0}"),
                 pres_gpu = %format_args!("waited={pg}/{pc} pending={pb} gap={pgap}"),
+                // H26: the wait before the driver (`present_wait_before_khr`):
+                // the `vk-present` thread's host wait for the blits, the
+                // swapchain lock's waits, and the flips still un-issued
+                // when the title's hand-off returned (peak/mean; run-ahead
+                // allowed).
+                pres_wbk = %format_args!(
+                    "on={} ahead={} pres_wait_tl_ms={pwt:.0} pres_sc_lock_ms={psl:.1} handoff_left={}/{:.2}",
+                    present_wait_before_khr(),
+                    PRES_HANDOFF_AHEAD.load(Ordering::Relaxed),
+                    pleft.0,
+                    pleft.1
+                ),
                 clamps = %format_args!(
                     "hoisted={ch} inline={ci} direct={cd} part={cpart} part_splits={csplit} part_batches={cbatch} part_on={}",
                     crate::list::part_clamps_on()
@@ -1201,6 +1336,11 @@ struct State {
     /// The decisions (holdback, waits, batches, placement): `submit_core`.
     core: Core,
     lists: HashMap<u64, ListRec>,
+    /// H26 Part 2: the newest ring write-watch stamp ([`ring_ww_seq`]) of
+    /// any list given to the submitter: every list of a pump was stamped
+    /// at most this, so a drain from at least it covers the pump's ring
+    /// sync ([`RingPrefetch::Release`]).
+    ww_seq_max: u64,
     waiters: Vec<Waiter>,
     /// The first failure; every later call returns it.
     failed: Option<String>,
@@ -1583,7 +1723,25 @@ enum QsubJob {
     },
     /// A flip whose blit is in the submission just before: handed to the
     /// `vk-present` thread.
-    Flip(usize, crate::device::present::PresentOp),
+    Flip(FlipTicket),
+}
+
+/// H26: a flip in the `vk-qsub` FIFO, announced to the present queue
+/// (`PresentQueue::announce`) when it was pushed: handed on by
+/// [`Shared::qsub_job`], or, if the FIFO drops it (a failure, or its worker
+/// is gone), abandoned on drop, so the title's hand-off never waits for it.
+struct FlipTicket {
+    qi: usize,
+    op: crate::device::present::PresentOp,
+    pq: Option<Arc<PresentQueue<(usize, crate::device::present::PresentOp)>>>,
+}
+
+impl Drop for FlipTicket {
+    fn drop(&mut self) {
+        if let Some(pq) = self.pq.take() {
+            pq.abandon();
+        }
+    }
 }
 
 // SAFETY: plain Vulkan handles and values; every `p_next` in the infos is
@@ -1712,9 +1870,15 @@ struct Shared {
     /// submissions go to the `vk-qsub` thread through this FIFO (pushed
     /// under `st` only). `None`: submitted inline, as before.
     qsub: Option<Arc<crate::submit_qsub::QsubQueue<QsubJob>>>,
-    /// H24: the FIFO's sequence number of the last flip pushed (stored under
-    /// `st`); `wait_presents_issued` waits for the FIFO up to it.
-    flip_seq: AtomicU64,
+    /// H26: the swapchain's external synchronisation (`VkSwapchainKHR` in
+    /// `vkAcquireNextImageKHR` and `vkQueuePresentKHR`): taken around the
+    /// driver call only, by the flip's acquire (`Backend::present`, through
+    /// [`Submitter::lock_swapchain`]) and by the `vk-present` thread, never
+    /// across the present's wait for its blit. Lock order: `swapchain` ->
+    /// `gfx_queue`; nothing else is taken under it. A swapchain re-make or
+    /// drop runs under `with_idle`, which has drained every present first
+    /// (and is on the flip's own thread), so it needs no lock of its own.
+    swapchain: crate::lockrank::Ranked<()>,
 }
 
 impl Shared {
@@ -1798,11 +1962,11 @@ impl Shared {
             } => self
                 .submit_infos(&lane, &infos, what, title)
                 .map_err(|e| e.to_string()),
-            QsubJob::Flip(qi, op) => {
+            QsubJob::Flip(mut t) => {
                 crate::submit_qsub::QSUB_DIAG[crate::submit_qsub::D_FLIPS]
                     .fetch_add(1, Ordering::Relaxed);
-                if let Some(pq) = &self.present_q {
-                    pq.push((qi, op));
+                if let Some(pq) = t.pq.take() {
+                    pq.push_announced((t.qi, t.op));
                 }
                 Ok(())
             }
@@ -1813,9 +1977,9 @@ impl Shared {
     /// under `st` (nothing new is pushed) before using a queue directly or
     /// relying on `sent` being in Vulkan's hands; the `vk-qsub` thread never
     /// takes `st`, so this ends. A no-op with the thread off.
-    fn qsub_drain(&self) {
+    fn qsub_drain(&self, site: usize) {
         if let Some(q) = &self.qsub {
-            q.drain();
+            q.drain_at(site);
         }
     }
 
@@ -1966,9 +2130,17 @@ impl Shared {
         // title's next lists wait, the card goes idle, and the frame is
         // 13-29 ms long. Waiting for the blit here first (no driver lock
         // held) leaves the present nothing to block on.
-        if present_gate() && op.value != 0 {
+        //
+        // H26 (`present_wait_before_khr`, on): the same wait, every flip, so
+        // the driver call returns at once; the title meanwhile runs flips
+        // ahead (`Backend::present`). The blit's value was handed to Vulkan
+        // before this flip reached the thread (the `vk-qsub` FIFO keeps it
+        // behind its submission), so the wait ends by itself; it is bounded
+        // anyway (`PRESENT_GATE_NS`, then the present goes as before).
+        if (present_gate() || present_wait_before_khr()) && op.value != 0 {
             let t_gate = std::time::Instant::now();
             let _ = self.tl[qi].wait(&self.dev, op.value, PRESENT_GATE_NS)?;
+            PRES_WAIT_TL_NS.fetch_add(t_gate.elapsed().as_nanos() as u64, Ordering::Relaxed);
             crate::pace::add_since(crate::pace::P::PresentGateNs, t_gate);
         }
         let sent_last = self.tl[qi].completed(&self.dev).unwrap_or(0);
@@ -1978,10 +2150,17 @@ impl Shared {
                 .load(Ordering::Acquire)
                 .saturating_sub(sent_last),
         );
+        // H26: the swapchain's external synchronisation against the flip's
+        // acquire (lock order: `swapchain`, then `gfx_queue`).
+        let t_sc = std::time::Instant::now();
+        let sc = lock(&self.swapchain);
+        add_swapchain_lock_ns(t_sc.elapsed().as_nanos() as u64);
         let lk = locked.then(|| self.lock_present());
         let t_khr = std::time::Instant::now();
+        // SAFETY: see above; `op.swapchain` is used under `swapchain`.
         let res = unsafe { fns.queue_present(queue, &info) };
         drop(lk);
+        drop(sc);
         PRES_KHR_NS.fetch_add(t_khr.elapsed().as_nanos() as u64, Ordering::Relaxed);
         crate::pace::add_since(crate::pace::P::PresKhrNs, t_khr);
         crate::pace::add(crate::pace::P::PresKhrCalls, 1);
@@ -2343,10 +2522,15 @@ impl Shared {
         match (&self.present_q, &self.qsub, r) {
             // H24: behind their blits' submissions in the `vk-qsub` FIFO,
             // which hands them to the `vk-present` thread in this order.
-            (Some(_), Some(q), Ok(flips)) => {
+            // H26: announced now, so the title's hand-off counts them.
+            (Some(pq), Some(q), Ok(flips)) => {
                 for (qi, op) in flips {
-                    let n = q.push(QsubJob::Flip(qi, op));
-                    self.flip_seq.store(n, Ordering::Release);
+                    pq.announce();
+                    q.push(QsubJob::Flip(FlipTicket {
+                        qi,
+                        op,
+                        pq: Some(pq.clone()),
+                    }));
                 }
                 Ok(Vec::new())
             }
@@ -2362,7 +2546,7 @@ impl Shared {
             // the blits must be in Vulkan's hands first.
             (None, Some(_), Ok(flips)) => {
                 if !flips.is_empty() {
-                    self.qsub_drain();
+                    self.qsub_drain(crate::submit_qsub::DS_PUMP);
                     self.fold_qsub_failed(st);
                     if let Some(e) = &st.failed {
                         return Err(Error::Other(format!("an earlier submission failed: {e}")));
@@ -2381,7 +2565,7 @@ impl Shared {
         // H24: first the flips still in the `vk-qsub` FIFO (and the
         // submissions ahead of them), so every flip pushed is in the present
         // thread's queue.
-        self.qsub_drain();
+        self.qsub_drain(crate::submit_qsub::DS_PRESENTS);
         if let Some(pq) = &self.present_q {
             pq.drain();
         }
@@ -2588,6 +2772,7 @@ impl Shared {
         if let Some(mem) = &self.mem
             && !mem_lists.is_empty()
         {
+            let ww_need = st.ww_seq_max;
             let State {
                 core, lists, sent, ..
             } = &mut *st;
@@ -2604,9 +2789,14 @@ impl Shared {
             let transfer = self.queues.transfer;
             // H24 Cut 1: the ring's write-watch drain starts now, on the
             // glue's helper, beside the memory half below (only when this
-            // release syncs the ring; told either way).
+            // release syncs the ring; told either way). H26: unless one
+            // that covers every list of this pump was started already,
+            // when the flush went to the pipe (`RingPrefetch::Early`).
             if let Some(kick) = RING_PREFETCH_HOOK.get() {
-                kick(!skip_ring);
+                kick(RingPrefetch::Release {
+                    want: !skip_ring,
+                    need: ww_need,
+                });
             }
             // The binds are flushed inside `before`, always signalling
             // (agreed 12-02), so the value is handed as soon as it is given.
@@ -2617,7 +2807,7 @@ impl Shared {
                 // every queued submission first, so those are in Vulkan's
                 // hands (no wait before its signal). Called at most once a
                 // release, only when binds are pending.
-                self.qsub_drain();
+                self.qsub_drain(crate::submit_qsub::DS_BIND);
                 // What Vulkan has (never this batch: it waits on the bind).
                 let readers = given;
                 let t = core.transfer_value();
@@ -3501,7 +3691,7 @@ impl Submitter {
             present_q: crate::submit_present::present_thread_on()
                 .then(|| Arc::new(PresentQueue::new())),
             qsub: qsub_async().then(|| Arc::new(crate::submit_qsub::QsubQueue::new())),
-            flip_seq: AtomicU64::new(0),
+            swapchain: crate::lockrank::Ranked::new(crate::lockrank::Rank::Swapchain, ()),
         });
         let weak = Arc::downgrade(&sh);
         crate::sync::set_fault_dump(Box::new(move || fault_dump(&weak)));
@@ -3726,6 +3916,14 @@ impl Submitter {
     ) -> Result<(GpuEpoch, Vec<GpuEpoch>)> {
         let sh = &*self.sh;
         let qi = queue as usize;
+        // H26 Part 2: these lists' ring write-watch stamp: the pipe job's,
+        // taken as the flush went to the pipe (and its early drain kicked
+        // then); else now (every ring byte they read is written: they are
+        // being executed).
+        let ww_seq = match crate::pipe::job_ring_stamp() {
+            0 => ring_ww_stamp(),
+            s => s,
+        };
         // vk-submit-pace: off the lock, before this execution's work goes out.
         sh.pace(qi);
         let mut st = lock(&sh.st);
@@ -3797,6 +3995,7 @@ impl Submitter {
                             SIM_DIAG[3].fetch_add(1, Ordering::Relaxed);
                         }
                         exec.0.resv[qi].store(last, Ordering::Release);
+                        st.ww_seq_max = st.ww_seq_max.max(ww_seq);
                         st.lists.insert(
                             id,
                             ListRec {
@@ -3894,35 +4093,50 @@ impl Submitter {
         r
     }
 
-    /// T1.4: blocks until every present queued for the `vk-present` thread
-    /// has returned from `vkQueuePresentKHR` (at most `limit`; `false` if it
-    /// ran out). `Backend::present` calls it before its acquire: acquire and
-    /// present both need the swapchain externally synchronised, and a
-    /// present's out-of-date result must be in `take_stale` by then. So the
-    /// title runs one present ahead at most. `true` at once with the thread
-    /// off.
-    pub fn wait_presents_issued(&self, limit: std::time::Duration) -> bool {
+    /// T1.4: blocks until at most `ahead` flips handed on by the submitter
+    /// (in the `vk-qsub` FIFO, queued for the `vk-present` thread, or in its
+    /// hand) have not yet returned from `vkQueuePresentKHR` (at most
+    /// `limit`; `false` if it ran out). `Backend::present` calls it before
+    /// its acquire. `true` at once with the thread off.
+    ///
+    /// `ahead` 0 (`VICTORY_VK_PRESENT_WAIT_BEFORE_KHR=0`) is the old run-ahead
+    /// of one: the previous present has returned, its out-of-date result is
+    /// in `take_stale`. H26: with the wait before the driver a flip sits in
+    /// the thread's hand until the card has run its blit, so `Backend::present`
+    /// passes the swapchain's spare images (`Swapchain::present_ahead`) and
+    /// the title goes on; the acquire and the present are kept apart by the
+    /// `swapchain` lock instead ([`Submitter::lock_swapchain`]), and an
+    /// out-of-date result is seen a flip later (an acquire of an out-of-date
+    /// swapchain says so itself).
+    pub fn wait_presents_issued(&self, limit: std::time::Duration, ahead: u64) -> bool {
         let Some(pq) = &self.sh.present_q else {
             return true;
         };
-        // H24: a flip still in the `vk-qsub` FIFO is not in the present
-        // thread's queue yet: wait for the FIFO up to the last flip pushed.
-        let mut ns = 0;
-        if let Some(q) = &self.sh.qsub {
-            let seq = self.sh.flip_seq.load(Ordering::Acquire);
-            if seq != 0 {
-                ns = q.wait_seq(seq, limit);
-            }
-        }
-        let left = limit.saturating_sub(std::time::Duration::from_nanos(ns));
-        ns += pq.wait_ahead(0, left);
+        // H24/H26: a flip still in the `vk-qsub` FIFO was announced to the
+        // present queue when it was pushed, so it counts here too.
+        let ns = pq.wait_ahead(ahead, limit);
         PRESENT_HANDOFF_NS.fetch_add(ns, Ordering::Relaxed);
-        let fifo_done = self
-            .sh
-            .qsub
-            .as_ref()
-            .is_none_or(|q| q.finished(self.sh.flip_seq.load(Ordering::Acquire)));
-        fifo_done && pq.unissued() == 0
+        let left = pq.unissued();
+        note_ahead(&PRES_HANDOFF_LEFT, left);
+        PRES_HANDOFF_AHEAD.store(ahead, Ordering::Relaxed);
+        left <= ahead
+    }
+
+    /// H26: the swapchain's external synchronisation, for the flip's
+    /// `vkAcquireNextImageKHR` (`Backend::present`) against the `vk-present`
+    /// thread's `vkQueuePresentKHR`. Hold it around the driver call only;
+    /// take no submitter lock under it.
+    pub fn lock_swapchain(&self) -> crate::lockrank::RankedGuard<'_, ()> {
+        let t0 = std::time::Instant::now();
+        let g = lock(&self.sh.swapchain);
+        add_swapchain_lock_ns(t0.elapsed().as_nanos() as u64);
+        g
+    }
+
+    /// H26: flips handed on and not yet returned from `vkQueuePresentKHR`
+    /// (0 with the present thread off).
+    pub fn presents_unissued(&self) -> u64 {
+        self.sh.present_q.as_ref().map_or(0, |pq| pq.unissued())
     }
 
     /// Whether a present since the last call found the swapchain suboptimal
@@ -4321,7 +4535,7 @@ impl SubmitHandle {
         let mut st = lock(&sh.st);
         // H24: it is submitted here, directly, waiting on handed values:
         // every queued submission first (under `st`, nothing new comes).
-        sh.qsub_drain();
+        sh.qsub_drain(crate::submit_qsub::DS_ITEM);
         sh.fold_qsub_failed(&mut st);
         sh.check(&st)?;
         // The queue it will run on, before recording: a copy-lane item of
@@ -4448,7 +4662,7 @@ impl SubmitHandle {
         let _st = lock(&self.sh.st);
         // H24: every queued submission made first (`f` may wait on or follow
         // anything handed), before any queue lock.
-        self.sh.qsub_drain();
+        self.sh.qsub_drain(crate::submit_qsub::DS_QUEUE);
         // Transfer: the copy lane itself (`Queues::transfer`).
         let lane = self.sh.lane(queue as usize, true);
         if lane.gfx {
@@ -4523,6 +4737,128 @@ mod tests {
         set_present_gate(true);
         set_present_skip(true);
         assert!(present_gate() && present_skip());
+    }
+
+    // H26: the wait before the driver follows the glue's setting each
+    // frame (the in-run A/B), and the environment's reading takes `0`,
+    // `off` and `false`. Left on (the default) for the other tests.
+    #[test]
+    fn vk_cpu_present_wait_before_khr_follows_the_glue() {
+        set_present_wait_before_khr(false);
+        assert!(!present_wait_before_khr());
+        set_present_wait_before_khr(true);
+        assert!(present_wait_before_khr());
+    }
+
+    /// H26 Part 2: every [`RingPrefetch`] the submitter told the glue (a
+    /// process-wide recorder: the hook is set once).
+    static PREFETCH_SEEN: Mutex<Vec<RingPrefetch>> = Mutex::new(Vec::new());
+
+    fn record_prefetch(k: RingPrefetch) {
+        let mut g = PREFETCH_SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        if g.len() > 4096 {
+            g.clear();
+        }
+        g.push(k);
+    }
+
+    // H26 Part 2 on the card: a release with a memory half asks the glue
+    // for a ring drain covering every list it may carry: `need` is at least
+    // the stamp of the pipe job its lists came in (taken at that job's push,
+    // with the early kick), and for lists executed off the pipe at least
+    // the sequence when they were executed. VVL clean.
+    #[test]
+    fn vk_gpu_h26_release_need_covers_the_stamps_of_its_lists() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        set_ring_prefetch_hook(record_prefetch);
+        if RING_PREFETCH_HOOK.get() != Some(&(record_prefetch as fn(RingPrefetch))) {
+            eprintln!("note: another prefetch hook is set; nothing to check");
+            return;
+        }
+        let mr =
+            crate::mem::release::tests::Rig::new(k, 62, crate::mem::release::tests::RING, false);
+        let mem = MemRelease::new(mr.engine.clone(), mr.staging.clone(), mr.pool.clone());
+        let r = rig_with(k, Some(mem), None);
+        let releases = |from: usize| -> Vec<u64> {
+            PREFETCH_SEEN.lock().unwrap()[from..]
+                .iter()
+                .filter_map(|p| match *p {
+                    RingPrefetch::Release { need, .. } => Some(need),
+                    RingPrefetch::Early { .. } => None,
+                })
+                .collect()
+        };
+        for round in 0..4u32 {
+            let i = round as usize;
+            // As the pipe does: stamped (and the early drain kicked) as the
+            // flush is pushed, the lists executed in the job.
+            let from = PREFETCH_SEEN.lock().unwrap().len();
+            let stamp = ring_ww_mark();
+            assert!(
+                PREFETCH_SEEN.lock().unwrap()[from..].contains(&RingPrefetch::Early { stamp }),
+                "round {round}: the early kick"
+            );
+            let (title, card) = r.at(i);
+            let l = r.list(
+                dev,
+                vec![(
+                    None,
+                    vec![ValueWrite {
+                        address: title,
+                        gpu: card,
+                        value: u64::from(round + 1),
+                        wide: false,
+                    }],
+                    &|_| {},
+                )],
+            );
+            let e = crate::pipe::with_ring_stamp(stamp, || {
+                r.s.submit(dev, QueueKind::Graphics, vec![l], 0).unwrap()
+            });
+            assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap(), "round {round} ran");
+            let needs = releases(from);
+            assert!(
+                !needs.is_empty(),
+                "round {round}: a release with a memory half"
+            );
+            assert!(
+                needs.iter().all(|&n| n >= stamp),
+                "round {round}: need {needs:?} below the job's stamp {stamp}"
+            );
+            // Off the pipe: stamped as it is executed.
+            let from = PREFETCH_SEEN.lock().unwrap().len();
+            let seq0 = ring_ww_seq();
+            let (title, card) = r.at(i + 8);
+            let l = r.list(
+                dev,
+                vec![(
+                    None,
+                    vec![ValueWrite {
+                        address: title,
+                        gpu: card,
+                        value: u64::from(round + 1),
+                        wide: false,
+                    }],
+                    &|_| {},
+                )],
+            );
+            let e = r.s.submit(dev, QueueKind::Graphics, vec![l], 0).unwrap();
+            assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+            let needs = releases(from);
+            assert!(!needs.is_empty());
+            assert!(
+                needs.iter().all(|&n| n > seq0),
+                "round {round}: need {needs:?} not past {seq0}"
+            );
+            assert_eq!(r.get(i), round + 1);
+            assert_eq!(r.get(i + 8), round + 1);
+        }
+        r.end(dev);
+        mr.finish();
+        k.vvl_check().unwrap();
     }
 
     // vk-lead 12-02: the wait check (`given`): a wait on a value Vulkan has is fine; one beyond

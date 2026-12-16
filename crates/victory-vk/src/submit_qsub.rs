@@ -32,7 +32,8 @@
 //! - **Flips.** A flip goes to the `vk-present` thread through the FIFO,
 //!   right behind the submission that signals its binary semaphore, so a
 //!   present never waits on a semaphore whose signal is not yet submitted.
-//!   `wait_presents_issued` waits for the FIFO up to the last flip first.
+//!   H26: the flip is announced to the present queue when it is pushed
+//!   here (`wait_presents_issued` counts it) and abandoned if dropped.
 //! - **Failures.** A failed submission is parked here and folded into
 //!   `st.failed` by the next pump or drain; every later job is dropped
 //!   unsubmitted (it may wait on the failed one), as the synchronous path
@@ -41,7 +42,9 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
 /// Whether the release's submissions go to the `vk-qsub` thread
 /// (`VICTORY_VK_QSUB_ASYNC`, read once; tests force it per submitter).
@@ -71,11 +74,34 @@ pub(crate) const D_LOCK_NS: usize = 6;
 pub(crate) const D_PEAK: usize = 7;
 pub(crate) const D_DROPPED: usize = 8;
 
+/// H26 (Part 3), the drains by call site: the sparse binds' `reserve`
+/// inside the memory half, `run_item` (copy-backs and other items),
+/// `drain_presents` (`with_idle`, `with_queue` on graphics), `with_queue`,
+/// a pump's flips with no present thread, anything else. `[drains, ns]`.
+pub(crate) const DS_BIND: usize = 0;
+pub(crate) const DS_ITEM: usize = 1;
+pub(crate) const DS_PRESENTS: usize = 2;
+pub(crate) const DS_QUEUE: usize = 3;
+pub(crate) const DS_PUMP: usize = 4;
+#[cfg(test)]
+pub(crate) const DS_OTHER: usize = 5;
+const DS_NAMES: [&str; 6] = ["bind", "item", "presents", "queue", "pump", "other"];
+static DRAIN_SITES: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+
 /// The 10 s line's text (and zeroes the counters).
 pub(crate) fn take_report(on: bool) -> String {
+    let by: Vec<String> = DRAIN_SITES
+        .iter()
+        .zip(DS_NAMES)
+        .map(|(c, name)| {
+            let n = c[0].swap(0, Ordering::Relaxed);
+            let ns = c[1].swap(0, Ordering::Relaxed);
+            format!("{name}:{n}:{:.1}ms", ns as f64 / 1e6)
+        })
+        .collect();
     let d: [u64; 9] = std::array::from_fn(|i| QSUB_DIAG[i].swap(0, Ordering::Relaxed));
     format!(
-        "on={on} jobs={} submits={} flips={} drains={} drain_ms={:.1} call_ms={:.0} lock_ms={:.1} peak={} dropped={}",
+        "on={on} jobs={} submits={} flips={} drains={} drain_ms={:.1} call_ms={:.0} lock_ms={:.1} peak={} dropped={} drains_by={}",
         d[D_JOBS],
         d[D_SUBMITS],
         d[D_FLIPS],
@@ -84,7 +110,8 @@ pub(crate) fn take_report(on: bool) -> String {
         d[D_CALL_NS] as f64 / 1e6,
         d[D_LOCK_NS] as f64 / 1e6,
         d[D_PEAK],
-        d[D_DROPPED]
+        d[D_DROPPED],
+        by.join("/")
     )
 }
 
@@ -151,13 +178,6 @@ impl<T> QsubQueue<T> {
         n
     }
 
-    /// Whether job `seq` (and every job before it) has finished, or the
-    /// worker is gone (`0`: true).
-    pub(crate) fn finished(&self, seq: u64) -> bool {
-        let g = lock(&self.st);
-        g.done >= seq || g.dead
-    }
-
     /// Pushed and not yet finished.
     pub(crate) fn backlog(&self) -> u64 {
         let g = lock(&self.st);
@@ -165,7 +185,9 @@ impl<T> QsubQueue<T> {
     }
 
     /// Blocks until job `seq` (and so every job before it) has finished, or
-    /// the worker is gone, or `limit` ran out. Returns the ns waited.
+    /// the worker is gone, or `limit` ran out. Returns the ns waited. (H26:
+    /// the title's hand-off counts announced flips instead.)
+    #[cfg(test)]
     pub(crate) fn wait_seq(&self, seq: u64, limit: Duration) -> u64 {
         let t0 = Instant::now();
         let mut g = lock(&self.st);
@@ -187,7 +209,14 @@ impl<T> QsubQueue<T> {
     /// No limit: the caller (under `st`) is about to use a queue itself. The
     /// worker takes no lock the caller may hold, so this always ends.
     /// Returns the ns waited (0 when nothing was queued).
+    #[cfg(test)]
     pub(crate) fn drain(&self) -> u64 {
+        self.drain_at(DS_OTHER)
+    }
+
+    /// [`drain`](Self::drain) from call site `site` (`DS_*`, the 10 s
+    /// line's `drains_by`).
+    pub(crate) fn drain_at(&self, site: usize) -> u64 {
         let mut g = lock(&self.st);
         if g.done >= g.pushed || g.dead {
             return 0;
@@ -200,6 +229,10 @@ impl<T> QsubQueue<T> {
         let ns = t0.elapsed().as_nanos() as u64;
         QSUB_DIAG[D_DRAINS].fetch_add(1, Ordering::Relaxed);
         QSUB_DIAG[D_DRAIN_NS].fetch_add(ns, Ordering::Relaxed);
+        if let Some(c) = DRAIN_SITES.get(site) {
+            c[0].fetch_add(1, Ordering::Relaxed);
+            c[1].fetch_add(ns, Ordering::Relaxed);
+        }
         ns
     }
 

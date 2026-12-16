@@ -34,7 +34,6 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_ARENA_KEEP_EMPTY", "0"),
     ("VICTORY_VK_PIPE_EVICT_FRAMES", "18000"),
     ("VICTORY_VK_FETCH_BATCH", "1"),
-    ("VICTORY_VK_SWAPCHAIN_IMAGES", "3"),
     ("VICTORY_CLWB_RECORD", "0"),
     ("VICTORY_CLWB_DIRTY", "0"),
     ("VICTORY_VK_ECL_COALESCE_MAX", "8"),
@@ -548,6 +547,8 @@ mod tests {
             "VICTORY_VK_RT_TLAS_BATCH",
             "VICTORY_VK_PRESENT_DEDICATED_QUEUE",
             "VICTORY_VK_RES_BEGIN_CAP",
+            // H26: victory's own default is 5 (the flip's run-ahead).
+            "VICTORY_VK_SWAPCHAIN_IMAGES",
             "VICTORY_APU_ASYNC",
         ] {
             assert_eq!(get_default(gone), None, "{gone}");
