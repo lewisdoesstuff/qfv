@@ -413,6 +413,11 @@ impl Title {
         self.call(FOCUS_PUT, &cells);
     }
 
+    /// Where the picture is seen from.
+    fn seen_from(&self) -> [f32; 3] {
+        vec_of(self.call(SEEN_FROM, &[]))
+    }
+
     /// Where the picture is seen from, towards (degrees), and how wide.
     fn view(&self) -> ([f32; 3], [f32; 3], f32) {
         let towards = vec_of(self.call(SEEN_TOWARDS, &[2])).map(f32::to_degrees);
@@ -853,6 +858,16 @@ fn step_camera(t: &Title) {
             }
         },
         (Some(v), Some(n)) => {
+            let guard = super::fly::guard_on();
+            // The scripts run dozens of times a frame and each run calls
+            // here: the camera and the focus are put once per engine frame
+            // and clock tick, not once per run. The gate comes first: the
+            // flown place is worked out (a retimed spline) once a frame, not
+            // on every one of the ~14 runs of the title's own thread.
+            if guard && !c.gate.fresh(super::engine_clock()) {
+                c.stats.dups += 1;
+                return;
+            }
             // For `fly=` paths, sample on this simulation thread 1:1 with the
             // title's sim clock so camera motion vectors never beat against
             // the async present thread (eliminates 1-frame TAA/foliage shimmer).
@@ -863,17 +878,15 @@ fn step_camera(t: &Title) {
             } else {
                 v
             };
-            let guard = super::fly::guard_on();
-            // The scripts run dozens of times a frame and each run calls
-            // here: the camera and the focus are put once per engine frame
-            // and clock tick, not once per run.
-            if guard && !c.gate.fresh(super::engine_clock()) {
-                c.stats.dups += 1;
-                return;
-            }
             t.put_camera(n, &v);
             t.focus(v.at);
             c.stats.put(v.at);
+            // What the title's camera has done since the last put: with a
+            // stutter (no update, then two) a temporal filter sees motion
+            // that is not there (`fly` module doc).
+            if c.flying && super::fly::seen_on() {
+                c.stats.seen(t.seen_from());
+            }
             c.recent.push(v.at);
             let now = Instant::now();
             if c.flying && c.stats_at.is_none_or(|s| now - s >= STATS_EVERY) {

@@ -137,7 +137,7 @@ pub(super) fn line() -> String {
     let jobs = JOBS.swap(0, Relaxed);
     format!(
         "mips promotion latency (10 s; n mean/p50/p90/max ms): ask_to_complete={} complete_to_shown={} \
-         ask_to_shown={} rounds={rounds} jobs_a_round={:.1} jobs_max={} capped={} left_max={}",
+         ask_to_shown={} rounds={rounds} jobs_a_round={:.1} jobs_max={} capped={} left_max={} {}",
         ASK_COMPLETE.take(),
         COMPLETE_SHOWN.take(),
         ASK_SHOWN.take(),
@@ -148,7 +148,8 @@ pub(super) fn line() -> String {
         },
         JOBS_MAX.swap(0, Relaxed),
         CAPPED.swap(0, Relaxed),
-        LEFT_MAX.swap(0, Relaxed)
+        LEFT_MAX.swap(0, Relaxed),
+        super::fast::line()
     )
 }
 

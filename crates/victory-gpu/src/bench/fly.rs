@@ -65,6 +65,12 @@ pub fn smooth_on() -> bool {
     crate::toggled!("VICTORY_BENCH_FLY_SMOOTH", on)
 }
 
+/// `VICTORY_BENCH_CAM_SEEN` (on; `=0`: the picture's camera is not read after
+/// each put, and the stats line has no `seen_` figures).
+pub fn seen_on() -> bool {
+    crate::toggled!("VICTORY_BENCH_CAM_SEEN", on)
+}
+
 /// `VICTORY_BENCH_CAM_GUARD` (on; `=0`: every call puts the camera, the
 /// re-show looks at the latest place only, no lap-seam check).
 pub fn guard_on() -> bool {
@@ -334,7 +340,32 @@ pub struct PutStats {
     pub max_step: f32,
     /// Steps of more than [`JUMP_M`] (a seam jump, not flight).
     pub jumps: u64,
+    /// What the title showed ([`PutStats::seen`], once a put): looks taken,
+    /// looks where the picture's camera had not moved since the one before
+    /// (the camera was not updated between two puts), and looks where it
+    /// moved by more than [`SEEN_BIG`] of a put's step (two updates for one
+    /// put). The title's pipeline makes either one a camera that steps 0
+    /// and 2x in turn, which a temporal filter reads as motion that is not.
+    pub seen_n: u64,
+    pub seen_same: u64,
+    pub seen_big: u64,
+    /// The longest step (m) the picture's camera made between two looks.
+    pub seen_max: f32,
+    /// A running mean of the puts' steps (m), the measure of those.
+    step_ema: f32,
     last: Option<[f32; 3]>,
+    seen_last: Option<[f32; 3]>,
+}
+
+/// A look's step above this many puts' steps is a double step.
+pub const SEEN_BIG: f32 = 1.8;
+/// A look's step below this many puts' steps is no step.
+pub const SEEN_SAME: f32 = 0.1;
+/// The mean's weight for the newest step.
+const EMA_NEW: f32 = 0.1;
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
 /// A step of more than this (m) between two puts is a jump, not flight (a
@@ -349,31 +380,69 @@ impl PutStats {
             reshows: 0,
             max_step: 0.0,
             jumps: 0,
+            seen_n: 0,
+            seen_same: 0,
+            seen_big: 0,
+            seen_max: 0.0,
+            step_ema: 0.0,
             last: None,
+            seen_last: None,
         }
     }
 
     pub fn put(&mut self, at: [f32; 3]) {
         self.puts += 1;
         if let Some(p) = self.last {
-            let step =
-                ((at[0] - p[0]).powi(2) + (at[1] - p[1]).powi(2) + (at[2] - p[2]).powi(2)).sqrt();
+            let step = dist(at, p);
             self.max_step = self.max_step.max(step);
             if step > JUMP_M {
                 self.jumps += 1;
+            } else if self.step_ema == 0.0 {
+                self.step_ema = step;
+            } else {
+                self.step_ema += EMA_NEW * (step - self.step_ema);
             }
         }
         self.last = Some(at);
     }
 
+    /// The place the picture's camera is at, read after a put: its step
+    /// since the last look against the puts' mean step.
+    pub fn seen(&mut self, at: [f32; 3]) {
+        if let Some(p) = self.seen_last {
+            let step = dist(at, p);
+            // A moving camera only: a stopped one has nothing to compare.
+            if self.step_ema > 0.05 && step <= JUMP_M {
+                self.seen_n += 1;
+                self.seen_max = self.seen_max.max(step);
+                if step < SEEN_SAME * self.step_ema {
+                    self.seen_same += 1;
+                } else if step > SEEN_BIG * self.step_ema {
+                    self.seen_big += 1;
+                }
+            }
+        }
+        self.seen_last = Some(at);
+    }
+
     /// The line's fields; the window starts again (the last place stays).
     pub fn take(&mut self) -> String {
         let s = format!(
-            "puts={} dups={} reshows={} max_step_m={:.2} jumps={}",
-            self.puts, self.dups, self.reshows, self.max_step, self.jumps
+            "puts={} dups={} reshows={} max_step_m={:.2} jumps={} seen_n={} seen_same={} seen_big={} seen_max_m={:.2}",
+            self.puts,
+            self.dups,
+            self.reshows,
+            self.max_step,
+            self.jumps,
+            self.seen_n,
+            self.seen_same,
+            self.seen_big,
+            self.seen_max
         );
         *self = PutStats {
             last: self.last,
+            seen_last: self.seen_last,
+            step_ema: self.step_ema,
             ..PutStats::default()
         };
         s
@@ -381,6 +450,8 @@ impl PutStats {
 
     pub fn forget_place(&mut self) {
         self.last = None;
+        self.seen_last = None;
+        self.step_ema = 0.0;
     }
 }
 
@@ -695,6 +766,43 @@ mod tests {
         }
         assert!(r.nearest([0.0, 0.0, 0.0]) > 100.0);
         assert!(r.nearest([199.0, 0.0, 0.0]) < 0.01);
+    }
+
+    /// A camera the title updates once a put shows a step each look; one it
+    /// updates 0 and 2 times in turn shows the pattern the filter reads as
+    /// motion, and the line counts it.
+    #[test]
+    fn put_stats_count_a_picture_camera_that_stutters() {
+        let mut even = PutStats::default();
+        for i in 0..200 {
+            let at = [0.0, i as f32 * 1.0, 0.0];
+            even.put(at);
+            // The picture's camera is the previous put's place.
+            even.seen([0.0, (i as f32 - 1.0).max(0.0), 0.0]);
+        }
+        // (The first look has no put step to compare with yet.)
+        assert!(even.seen_same <= 1 && even.seen_big == 0, "{even:?}");
+        assert!(even.seen_n >= 190);
+        let mut odd = PutStats::default();
+        let mut shown = 0.0f32;
+        for i in 0..200 {
+            odd.put([0.0, i as f32, 0.0]);
+            // Not updated, then updated twice.
+            if i % 2 == 1 {
+                shown = i as f32;
+            }
+            odd.seen([0.0, shown, 0.0]);
+        }
+        assert!(odd.seen_same > 20, "{}", odd.seen_same);
+        assert!(odd.seen_big > 20, "{}", odd.seen_big);
+        let line = odd.take();
+        assert!(
+            line.contains("seen_same=") && line.contains("seen_big="),
+            "{line}"
+        );
+        // The window starts again; the mean and the look carry over.
+        odd.seen([0.0, 199.0, 0.0]);
+        assert!(odd.take().contains("seen_n=1 "));
     }
 
     #[test]

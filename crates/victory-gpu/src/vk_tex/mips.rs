@@ -45,6 +45,7 @@
 //! images of its levels are detiled from the placement memory.
 
 pub(crate) mod front;
+mod fast;
 mod latency;
 pub(crate) mod table;
 
@@ -55,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use victory_mem::{GpuEpoch, TextureId};
-use victory_vk::mem::residency::Prepared;
+use victory_vk::mem::residency::{Prepared, Swap};
 use victory_vk::tex;
 
 use super::{TexImage, TexKey, Textures, VkTexture};
@@ -2578,6 +2579,49 @@ fn round(jobs: Vec<Job>) {
         let _t = timed(Spot::worker_begin);
         card.swaps_begin_mips(items)
     };
+    drop(fakes);
+    // The round's second half (the card's epoch, the views' gate, the shows)
+    // runs on the finisher while this thread takes the next round
+    // ([`fast`]); with `VICTORY_VK_MIPS_FAST_PROMOTE=0`, right here.
+    let flight = InFlight {
+        begun,
+        results,
+        made,
+    };
+    match fast::finisher() {
+        Some(pipe) => {
+            if let Some(back) = pipe.send(flight) {
+                finish_round(back);
+            }
+        }
+        None => finish_round(flight),
+    }
+}
+
+/// A round whose item went out: its jobs, the item's results (one a job) and
+/// the views made ahead of the re-points.
+struct InFlight {
+    begun: Vec<Job>,
+    results: Vec<Result<Swap, String>>,
+    made: usize,
+}
+
+/// The round's second half: waits for the item's epoch (and the views' gate),
+/// then shows each job's image. Jobs of a round are shown together, in the
+/// order the rounds went out.
+fn finish_round(flight: InFlight) {
+    let InFlight {
+        begun,
+        results,
+        made,
+    } = flight;
+    let Some(card) = super::global().card.get().cloned() else {
+        // Not reachable (the first half ran with the card): shown as nothing.
+        for j in begun {
+            finish(j.handle, None, j.done, None);
+        }
+        return;
+    };
     let wait_t = timed(Spot::worker_wait);
     // The latest epoch of the round: every image of it is written once the
     // card has reached it. vk-w16b: and, when the round made views for its
@@ -2607,7 +2651,6 @@ fn round(jobs: Vec<Job>) {
         }
     }
     drop(wait_t);
-    drop(fakes);
     // vk-w16b: a slot that named a handle while the round waited may want a
     // view made now; if so, one more gate before any of the shows.
     let late: usize = begun
