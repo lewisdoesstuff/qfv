@@ -1912,6 +1912,279 @@ fn vk_gpu_xlat_falls_back_without_card_memory_or_the_switch() {
     }
 }
 
+/// H25: a rig with one bound home (`H1`, buffer A) and shape 3, its
+/// statistics direct (host-visible, H25) or copied (as before), the
+/// override reset when the rig is made.
+fn bench_rig(k: &Kit, direct: bool, tag: &str) -> Option<(Rig, Buf)> {
+    xl::STATS_DIRECT_TEST.store(if direct { 1 } else { 2 }, Ordering::Relaxed);
+    let r = Rig::new(k, false, tag);
+    xl::STATS_DIRECT_TEST.store(0, Ordering::Relaxed);
+    let r = r?;
+    assert_eq!(r.xg().stats_direct(), direct);
+    let a = patterned(k, A_BYTES, 0xa000_0000);
+    let mut ranges = RangeTable::new();
+    ranges
+        .insert(
+            Range::new(H1, A_BYTES),
+            Home {
+                class: Class::Section,
+                kind: Kind::CardOnly,
+                arena: ArenaId(1),
+                offset: 0,
+            },
+        )
+        .unwrap();
+    let mut table = AddrTable::new(Arc::new(ranges));
+    table.add_arena(
+        ArenaId(1),
+        ArenaVk {
+            buffer: a.buffer,
+            address: a.address,
+            size: a.size,
+        },
+    );
+    let w = r.g.core.writer();
+    assert!(r.xg().set_arenas(table.seq(), &table, &|s| w.done(s)));
+    drop(w);
+    assert!(r.xg().put_shape(3, 0x40, 512, 0));
+    Some((r, a))
+}
+
+/// H25: stages every lane of groups `first..first + n` with the card's
+/// records of round `round` (even lanes a constant buffer view, odd ones a
+/// placed view, all inside `H1`); a lane the card does not have yet is
+/// claimed and seeded.
+fn bench_stage(r: &Rig, first: u32, n: u32, round: u64) {
+    let w = r.g.core.writer();
+    for g in first..first + n {
+        let mut run = w
+            .stage(g, 0, GROUP_SLOTS)
+            .expect("room in the staging ring");
+        {
+            let b = run.records();
+            for lane in 0..GROUP_SLOTS {
+                let i = u64::from(g * GROUP_SLOTS + lane);
+                let off = (i * 256 + round * 16) % (A_BYTES - 0x1000);
+                let rec = if lane % 2 == 0 {
+                    cbv(H1 + off, 64)
+                } else {
+                    placed(H1 + off, 3)
+                };
+                let l = lane as usize;
+                b[l * 32..l * 32 + 32].copy_from_slice(&rec);
+            }
+        }
+        for lane in 0..GROUP_SLOTS {
+            let slot = g * GROUP_SLOTS + lane;
+            if !r.x().gpu.get(slot) {
+                let texel = w.claim(slot);
+                run.seed(lane, false, texel);
+            }
+        }
+    }
+}
+
+/// H25: [`Rig::prelude`] between two timestamps; its card time in µs.
+fn timed_prelude(k: &Kit, r: &mut Rig, pool: vk::QueryPool) -> (u64, f64) {
+    let (v, t) = timed_prelude_split(k, r, pool, false);
+    (v, t[0])
+}
+
+/// [`timed_prelude`]; with `split` also the time before the translate
+/// dispatch, the dispatch and the time after it (µs).
+fn timed_prelude_split(k: &Kit, r: &mut Rig, pool: vk::QueryPool, split: bool) -> (u64, [f64; 4]) {
+    r.value += 1;
+    let v = r.value;
+    let g = r.g.clone();
+    let d = &k.dev.device;
+    // SAFETY: host reset of our pool's queries (no work uses them).
+    unsafe { d.reset_query_pool(pool, 0, 4) };
+    if split {
+        *xl::H25_SPLIT_TEST.lock().unwrap() = Some(pool);
+    }
+    let mut wrote = false;
+    k.dev
+        .once(|cb| {
+            // SAFETY: recording; the queries were reset above.
+            unsafe { d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, pool, 0) };
+            wrote = g.record(cb, 0, v);
+            // SAFETY: as above.
+            unsafe { d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, pool, 1) };
+            k.dev.host_read_barrier(cb);
+        })
+        .unwrap();
+    *xl::H25_SPLIT_TEST.lock().unwrap() = None;
+    assert!(wrote, "batch {v} recorded nothing");
+    let n = if split { 4 } else { 2 };
+    let mut t = [0u64; 4];
+    // SAFETY: written by the finished submission.
+    unsafe {
+        d.get_query_pool_results(
+            pool,
+            0,
+            &mut t[..n],
+            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+        )
+    }
+    .unwrap();
+    let us = |a: u64, b: u64| {
+        b.saturating_sub(a) as f64 * f64::from(k.dev.props.limits.timestamp_period) / 1e3
+    };
+    let total = us(t[0], t[1]);
+    if split {
+        (v, [total, us(t[0], t[2]), us(t[2], t[3]), us(t[3], t[1])])
+    } else {
+        (v, [total, 0.0, 0.0, 0.0])
+    }
+}
+
+fn timestamp_pool(k: &Kit) -> vk::QueryPool {
+    // SAFETY: valid create info; destroyed by the caller.
+    unsafe {
+        k.dev.device.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(4),
+            None,
+        )
+    }
+    .unwrap()
+}
+
+#[test]
+fn vk_gpu_xlat_h25_statistics_direct_and_copied_count_alike() {
+    // H25 (`VICTORY_VK_XLAT_STATS_DIRECT`): the statistics read where the
+    // card writes them (no copy, no barrier for it) are the copied ones:
+    // a first batch translates every lane, a second finds them unchanged,
+    // a third translates them again.
+    let Some(k) = Kit::for_test() else { return };
+    const FIRST: u32 = 8;
+    const N: u32 = 6;
+    let lanes = u64::from(N * GROUP_SLOTS);
+    for direct in [true, false] {
+        let Some((mut r, a)) = bench_rig(k, direct, if direct { "h25d" } else { "h25c" }) else {
+            return;
+        };
+        let pool = timestamp_pool(k);
+        let _ = r.xg().take_stats();
+        for (round, unchanged) in [(0, false), (0, true), (1, false)] {
+            bench_stage(&r, FIRST, N, round);
+            let (v, us) = timed_prelude(k, &mut r, pool);
+            let s = r.xg().take_stats();
+            eprintln!("h25 stats direct={direct} round={round} unchanged={unchanged}: {us:.1} us");
+            assert_eq!(s[S_SCANNED], lanes, "direct={direct} round {round}: {s:?}");
+            if unchanged {
+                assert_eq!(s[S_UNCH], lanes, "direct={direct}: {s:?}");
+            } else {
+                assert_eq!(
+                    (s[S_CBV], s[S_PLACED], s[S_UNCH]),
+                    (lanes / 2, lanes / 2, 0),
+                    "direct={direct} round {round}: {s:?}"
+                );
+            }
+            r.finish(k, v);
+        }
+        k.vvl_check().unwrap();
+        // SAFETY: idle (every `once` waited).
+        unsafe { k.dev.device.destroy_query_pool(pool, None) };
+        k.dev.free(&a);
+        r.destroy(k);
+    }
+}
+
+#[test]
+#[ignore = "bench: run by name on the card (t3-gpu-test.sh)"]
+fn vk_gpu_xlat_h25_bench_prelude_card_time() {
+    // H25: a prelude's card time (`GpuDesc::record`: its barriers, the
+    // translate dispatch over `N` full runs, the statistics) with the
+    // statistics direct and copied, alternating, for batches that
+    // translate every lane and batches that find every lane unchanged.
+    // In-game 4K (15aea1ee8): ~1,000-1,200 runs a frame in ~5-6 batches.
+    // Both rigs live at once and take turns every round (the card's clocks
+    // drift between short submissions: a rig after the other would compare
+    // clock states, not preludes).
+    let Some(k) = Kit::for_test() else { return };
+    const FIRST: u32 = 16;
+    let n: u32 = std::env::var("H25_BENCH_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(192);
+    let rounds: u64 = std::env::var("H25_BENCH_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    let med = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        (v[v.len() / 2], v[0], v[v.len() * 9 / 10])
+    };
+    // rig 0: the statistics copied (as before); rig 1: direct (H25).
+    let mut rigs = Vec::new();
+    for direct in [false, true] {
+        match bench_rig(k, direct, if direct { "h25bd" } else { "h25bc" }) {
+            Some(r) => rigs.push(r),
+            None => {
+                for (r, a) in rigs {
+                    k.dev.free(&a);
+                    r.destroy(k);
+                }
+                return;
+            }
+        }
+    }
+    let pool = timestamp_pool(k);
+    // [rig][changed, unchanged]
+    let mut t: Vec<[Vec<f64>; 2]> = (0..rigs.len()).map(|_| Default::default()).collect();
+    // `H25_SPLIT=1`: [rig][changed, unchanged][before, dispatch, after].
+    let split = std::env::var("H25_SPLIT").is_ok_and(|v| v == "1");
+    let mut parts: Vec<[[Vec<f64>; 3]; 2]> = (0..rigs.len()).map(|_| Default::default()).collect();
+    for round in 0..rounds {
+        // Even rounds new records, odd rounds the same again; the rig that
+        // goes first turns every two rounds.
+        let mut order: Vec<usize> = (0..rigs.len()).collect();
+        order.rotate_left((round / 2) as usize % rigs.len());
+        for i in order {
+            let (r, _) = &mut rigs[i];
+            bench_stage(r, FIRST, n, round / 2);
+            let (v, us) = timed_prelude_split(k, r, pool, split);
+            if round >= 2 {
+                let c = (round % 2) as usize;
+                t[i][c].push(us[0]);
+                for p in 0..3 {
+                    parts[i][c][p].push(us[p + 1]);
+                }
+            }
+            r.finish(k, v);
+        }
+    }
+    if split {
+        for (i, p) in parts.iter_mut().enumerate() {
+            for (c, name) in ["translate-all", "unchanged"].iter().enumerate() {
+                let m: Vec<f64> = p[c].iter_mut().map(|v| med(v).0).collect();
+                eprintln!(
+                    "h25 split rig={i} {name}: before dispatch {:.1} us, dispatch {:.1} us, after {:.1} us",
+                    m[0], m[1], m[2]
+                );
+            }
+        }
+    }
+    for (i, (r, _)) in rigs.iter().enumerate() {
+        let s = r.xg().take_stats();
+        assert!(s[S_UNCH] > 0 && s[S_CBV] > 0, "{s:?}");
+        let (cm, cmin, c90) = med(&mut t[i][0]);
+        let (sm, smin, s90) = med(&mut t[i][1]);
+        eprintln!(
+            "h25 bench rig={i} stats_direct={} runs={n} rounds={rounds}: translate-all median {cm:.1} us (min {cmin:.1}, p90 {c90:.1}); unchanged median {sm:.1} us (min {smin:.1}, p90 {s90:.1})",
+            r.xg().stats_direct()
+        );
+    }
+    // SAFETY: idle (every `once` waited).
+    unsafe { k.dev.device.destroy_query_pool(pool, None) };
+    for (r, a) in rigs {
+        k.dev.free(&a);
+        r.destroy(k);
+    }
+}
+
 #[test]
 fn vk_cpu_xlat_the_switch_is_on_unless_0_off_or_false() {
     for (v, on) in [

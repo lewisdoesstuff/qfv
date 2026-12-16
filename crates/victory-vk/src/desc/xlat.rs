@@ -202,6 +202,40 @@ pub fn img_requested() -> bool {
     })
 }
 
+/// H25 `VICTORY_VK_XLAT_STATS_DIRECT` (on unless `0` / `off` / `false`;
+/// read once per [`XlatGpu`]): the program's statistics live in
+/// host-visible memory (card memory the host maps where there is some) and
+/// the host reads them there, so a prelude no longer ends its work with a
+/// compute-to-transfer barrier and a copy of them (one wait of the card on
+/// its own work less per batch: ~5-6 a frame). `=0`: card memory and the
+/// copy, as before.
+pub fn stats_direct_requested() -> bool {
+    #[cfg(test)]
+    {
+        let o = STATS_DIRECT_TEST.load(Ordering::Relaxed);
+        if o != 0 {
+            return o == 1;
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        switch_on(
+            std::env::var("VICTORY_VK_XLAT_STATS_DIRECT")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Tests: [`stats_direct_requested`] forced (1 on, 2 off, 0 the switch).
+#[cfg(test)]
+pub(crate) static STATS_DIRECT_TEST: AtomicU8 = AtomicU8::new(0);
+
+/// H25 bench (`H25_SPLIT=1`): timestamps 2 and 3 of this pool around the
+/// translate dispatch (what of a prelude's card time is the dispatch).
+#[cfg(test)]
+pub(crate) static H25_SPLIT_TEST: Mutex<Option<vk::QueryPool>> = Mutex::new(None);
+
 /// V4: the image table's owner (victory-gpu), told of images about to retire
 /// before `ViewCache::forget_images_held` takes their views (its entries
 /// showing one die in queue order, as the CPU path nulls the slots the view
@@ -1145,8 +1179,12 @@ pub struct XlatGpu {
     shapes: Buf,
     dict: Buf,
     gstate: Buf,
+    /// The program's statistics (host-visible and read there with
+    /// [`stats_direct_requested`]).
     stats: Buf,
-    stats_rb: Buf,
+    /// Without [`stats_direct_requested`]: the host's copy of `stats`, made
+    /// at the end of each prelude.
+    stats_rb: Option<Buf>,
     arena_host: [Buf; ARENA_VERSIONS],
     arena_dev: [Buf; ARENA_VERSIONS],
     versions: Mutex<Versions>,
@@ -1253,16 +1291,37 @@ impl XlatGpu {
                 u64::from(s.slots.max(1)) * 16,
                 ssbo | vk::BufferUsageFlags::TRANSFER_DST,
             ))?;
-            let stats = take(dev_buf(
-                dev,
-                (STATS_WORDS * 4) as u64,
-                ssbo | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-            ))?;
-            let stats_rb = take(host_buf(
-                dev,
-                (STATS_WORDS * 4) as u64,
-                vk::BufferUsageFlags::TRANSFER_DST,
-            ))?;
+            let stats_bytes = (STATS_WORDS * 4) as u64;
+            let (stats, stats_rb) = if stats_direct_requested() {
+                // H25: card memory the host maps (ReBAR) where there is
+                // some, else host memory; the first prelude's fill zeroes
+                // it as before.
+                let usage = ssbo | vk::BufferUsageFlags::TRANSFER_DST;
+                let mapped_card = vk::MemoryPropertyFlags::DEVICE_LOCAL
+                    | vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT;
+                let b = match dev.buffer(stats_bytes, usage, mapped_card) {
+                    Ok(b) => {
+                        // SAFETY: mapped, `stats_bytes` bytes, ours.
+                        unsafe { std::ptr::write_bytes(b.mapped, 0, stats_bytes as usize) };
+                        Ok(b)
+                    }
+                    Err(_) => host_buf(dev, stats_bytes, usage),
+                };
+                (take(b)?, None)
+            } else {
+                let stats = take(dev_buf(
+                    dev,
+                    stats_bytes,
+                    ssbo | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                ))?;
+                let rb = take(host_buf(
+                    dev,
+                    stats_bytes,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                ))?;
+                (stats, Some(rb))
+            };
             let mut ah = Vec::new();
             let mut ad = Vec::new();
             for _ in 0..ARENA_VERSIONS {
@@ -1647,17 +1706,16 @@ impl XlatGpu {
     }
 
     /// The card's statistics since the last call (wrapping differences of
-    /// the last copy the card made).
+    /// the counters as the host sees them: the card's own, or its last copy
+    /// without [`stats_direct_requested`]).
     pub fn take_stats(&self) -> [u64; STATS_WORDS] {
+        let src = self.stats_rb.as_ref().unwrap_or(&self.stats);
         let mut now = [0u32; STATS_WORDS];
-        // SAFETY: mapped, `STATS_WORDS * 4` bytes (the card's last copy).
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.stats_rb.mapped.cast::<u32>(),
-                now.as_mut_ptr(),
-                STATS_WORDS,
-            )
-        };
+        for (i, w) in now.iter_mut().enumerate() {
+            // SAFETY: mapped, `STATS_WORDS * 4` bytes; each word is 4-aligned
+            // (read one at a time: the card may be adding to it).
+            *w = unsafe { std::ptr::read_volatile(src.mapped.cast::<u32>().add(i)) };
+        }
         let mut last = self.last_stats.lock().unwrap_or_else(|e| e.into_inner());
         let out = std::array::from_fn(|i| u64::from(now[i].wrapping_sub(last[i])));
         *last = now;
@@ -1836,8 +1894,20 @@ impl XlatGpu {
                 mode: 0,
                 pad: 0,
             });
+            #[cfg(test)]
+            let split = *H25_SPLIT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            if let Some(q) = split {
+                // SAFETY: the bench's pool, reset by it.
+                unsafe { d.cmd_write_timestamp2(cb, S::ALL_COMMANDS, q, 2) };
+            }
             // SAFETY: as above.
             unsafe { d.cmd_dispatch(cb, runs.count as u32, 1, 1) };
+            #[cfg(test)]
+            if let Some(q) = split {
+                // SAFETY: as above.
+                unsafe { d.cmd_write_timestamp2(cb, S::ALL_COMMANDS, q, 3) };
+            }
         }
         if ops > 0 {
             push(Push {
@@ -1949,15 +2019,25 @@ impl XlatGpu {
                 unsafe { d.cmd_dispatch(cb, n.div_ceil(128), 1, 1) };
             }
         }
-        if runs.count > 0 || ops > 0 || sweep {
+        // H25: with the statistics in host-visible memory the caller's
+        // closing barrier (to `HOST_READ`) is all the host needs.
+        if let Some(rb) = &self.stats_rb
+            && (runs.count > 0 || ops > 0 || sweep)
+        {
             barrier(
                 (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE),
                 (S::ALL_TRANSFER, A::TRANSFER_READ),
             );
             let r = [vk::BufferCopy::default().size((STATS_WORDS * 4) as u64)];
             // SAFETY: both ours; outside a render pass.
-            unsafe { d.cmd_copy_buffer(cb, self.stats.buffer, self.stats_rb.buffer, &r) };
+            unsafe { d.cmd_copy_buffer(cb, self.stats.buffer, rb.buffer, &r) };
         }
+    }
+
+    /// Whether the statistics are read where the card writes them
+    /// ([`stats_direct_requested`] when this was made).
+    pub fn stats_direct(&self) -> bool {
+        self.stats_rb.is_none()
     }
 
     /// Frees the objects (no work may use them any more).
@@ -1975,8 +2055,10 @@ impl XlatGpu {
             &self.img,
             &self.gstate,
             &self.stats,
-            &self.stats_rb,
         ] {
+            dev.free(b);
+        }
+        if let Some(b) = &self.stats_rb {
             dev.free(b);
         }
         for b in self.arena_host.iter().chain(&self.arena_dev) {

@@ -1765,6 +1765,9 @@ pub struct GpuDesc {
     /// True Architecture A's card side (`VICTORY_VK_GPU_DESC_XLAT`): its
     /// program runs the batch's ops too.
     pub xlat: Option<crate::desc::xlat::XlatGpu>,
+    /// H25 (`VICTORY_VK_CARD_TIME`): the card time of each prelude's view
+    /// heap writes ([`GpuDesc::record`]), reported as its own line.
+    clock: Option<Mutex<crate::list::card_time::PreludeClock>>,
 }
 
 fn mapped_zeroed(dev: &Device, size: u64) -> Result<Buf> {
@@ -1917,6 +1920,16 @@ impl GpuDesc {
             layout,
             pipeline,
             xlat: xg,
+            clock: crate::list::card_time::on()
+                .then(|| {
+                    crate::list::card_time::PreludeClock::new(
+                        d,
+                        crate::list::card_time::PRELUDE_DESC,
+                        f64::from(dev.props.limits.timestamp_period),
+                    )
+                })
+                .flatten()
+                .map(Mutex::new),
         })
     }
 
@@ -1973,6 +1986,14 @@ impl GpuDesc {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let d = &self.device;
+        // H25: the span's card time (`VICTORY_VK_CARD_TIME`), its barriers
+        // included.
+        let timed = self.clock.as_ref().and_then(|c| {
+            c.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .begin(d, cb)
+                .map(|pair| (c, pair))
+        });
         let barrier = |src: (S, A), dst: (S, A)| {
             let m = [vk::MemoryBarrier2::default()
                 .src_stage_mask(src.0)
@@ -2069,6 +2090,9 @@ impl GpuDesc {
                     | A::HOST_WRITE,
             ),
         );
+        if let Some((c, pair)) = timed {
+            c.lock().unwrap_or_else(|e| e.into_inner()).end(d, cb, pair);
+        }
         true
     }
 
@@ -2084,6 +2108,11 @@ impl GpuDesc {
         dev.free(&self.nulls);
         if let Some(x) = &self.xlat {
             x.destroy(dev);
+        }
+        if let Some(c) = &self.clock {
+            c.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .destroy(&dev.device);
         }
     }
 }

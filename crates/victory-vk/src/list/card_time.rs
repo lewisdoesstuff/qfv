@@ -25,6 +25,12 @@ pub(crate) const RT: u64 = u64::MAX - 2;
 /// The recorder's own work right after an `external` call (its state and
 /// pass re-emitted, the barriers after it).
 pub(crate) const OWN_AFTER_RT: u64 = u64::MAX - 3;
+/// H25: the view heap's card writes in a release prelude (B4 / true
+/// Architecture A, `desc::gpu::GpuDesc::record`: its barriers, the
+/// translate, ops and sweep dispatches). A prelude is outside every list's
+/// marks, so this is charged apart ([`PreludeClock`]) and not counted in
+/// the lists' busy total.
+pub(crate) const PRELUDE_DESC: u64 = u64::MAX - 4;
 /// The recorder's own commands by kind ([`own_op`]): `OWN_OPS - op`.
 const OWN_OPS: u64 = u64::MAX - 16;
 /// Kinds of [`crate::sync::CrumbOp`] (it has 9).
@@ -425,6 +431,109 @@ impl Marks {
     }
 }
 
+/// Prelude spans a [`PreludeClock`] keeps (two timestamps each): a span's
+/// pair is read back when the clock comes round to it again, ~1024
+/// preludes (seconds) later.
+const PRELUDE_PAIRS: usize = 1024;
+
+/// H25: card time of work recorded outside the lists (a release prelude's
+/// view heap writes), charged to one label. A timestamp at `ALL_COMMANDS`
+/// before the span (it lands when everything before it is done) and one
+/// after it.
+pub(crate) struct PreludeClock {
+    pool: vk::QueryPool,
+    label: u64,
+    period_ns: f64,
+    used: Vec<bool>,
+    next: usize,
+}
+
+impl PreludeClock {
+    pub(crate) fn new(d: &ash::Device, label: u64, period_ns: f64) -> Option<PreludeClock> {
+        let ci = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(PRELUDE_PAIRS as u32 * 2);
+        // SAFETY: a valid create info; destroyed by `destroy`.
+        let pool = unsafe { d.create_query_pool(&ci, None) }.ok()?;
+        // SAFETY: `hostQueryReset` is enabled (device.rs); the pool is new.
+        unsafe { d.reset_query_pool(pool, 0, PRELUDE_PAIRS as u32 * 2) };
+        Some(PreludeClock {
+            pool,
+            label,
+            period_ns,
+            used: vec![false; PRELUDE_PAIRS],
+            next: 0,
+        })
+    }
+
+    /// Opens a span in `cb` (recording): its pair, or `None` (not timed:
+    /// the pair's last span has not landed yet). Charges the pair's last
+    /// span first.
+    pub(crate) fn begin(&mut self, d: &ash::Device, cb: vk::CommandBuffer) -> Option<u32> {
+        let i = self.next;
+        self.next = (i + 1) % PRELUDE_PAIRS;
+        let first = i as u32 * 2;
+        if self.used[i] {
+            let mut t = [0u64; 2];
+            // SAFETY: the pair's queries; no WAIT (NOT_READY: still pending,
+            // or never submitted).
+            let ok = unsafe {
+                d.get_query_pool_results(self.pool, first, &mut t, vk::QueryResultFlags::TYPE_64)
+            }
+            .is_ok();
+            if !ok {
+                return None;
+            }
+            if t[1] >= t[0] {
+                charge(
+                    self.label,
+                    (t[1] - t[0]) as f64 * self.period_ns / 1e6,
+                    self.period_ns,
+                );
+            }
+        }
+        // SAFETY: the pair's last span (if any) has landed; reset on the
+        // host before its next use.
+        unsafe {
+            d.reset_query_pool(self.pool, first, 2);
+            d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.pool, first);
+        }
+        self.used[i] = true;
+        Some(i as u32)
+    }
+
+    /// Closes span `pair` (from [`Self::begin`] on the same `cb`).
+    pub(crate) fn end(&self, d: &ash::Device, cb: vk::CommandBuffer, pair: u32) {
+        // SAFETY: recording; the pair was reset by `begin`.
+        unsafe {
+            d.cmd_write_timestamp2(
+                cb,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                self.pool,
+                pair * 2 + 1,
+            )
+        };
+    }
+
+    pub(crate) fn destroy(&self, d: &ash::Device) {
+        // SAFETY: no work may use the pool any more (the owner's contract).
+        unsafe { d.destroy_query_pool(self.pool, None) };
+    }
+}
+
+/// `ms` of card time to `label`, outside the lists' busy total (the next
+/// report shows it).
+fn charge(label: u64, ms: f64, period_ns: f64) {
+    let _ = PERIOD_NS.set(period_ns);
+    if ms > 1000.0 {
+        return;
+    }
+    let mut b = books().lock().unwrap_or_else(|e| e.into_inner());
+    let e = b.by_label.entry(label).or_default();
+    e.0 += ms;
+    e.1 += 1;
+}
+
 fn report(b: &mut Books, secs: f64) {
     let mut v: Vec<(u64, f64, u64)> = b.by_label.iter().map(|(k, e)| (*k, e.0, e.1)).collect();
     v.sort_by(|x, y| y.1.total_cmp(&x.1));
@@ -450,6 +559,7 @@ fn report(b: &mut Books, secs: f64) {
         let name = match *label {
             l if is_own(l) => own_name(l),
             RT => "(vkrt: BLAS/TLAS builds)".to_string(),
+            PRELUDE_DESC => "(prelude: view heap card writes, not in busy)".to_string(),
             0 => "(untagged)".to_string(),
             l => b.names.get(&l).cloned().unwrap_or_default(),
         };
@@ -467,4 +577,44 @@ fn report(b: &mut Books, secs: f64) {
     b.busy_ms = 0.0;
     b.lists = 0;
     b.dropped = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::Kit;
+
+    #[test]
+    fn vk_gpu_card_time_h25_prelude_clock_charges_each_span_once_round() {
+        // H25: a span's pair is read back (charged to the clock's label,
+        // outside the lists' busy total) when the clock comes round to it,
+        // and reused after a host reset.
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev.device;
+        const LABEL: u64 = u64::MAX - 5;
+        let period = f64::from(k.dev.props.limits.timestamp_period);
+        let mut c = PreludeClock::new(d, LABEL, period).unwrap();
+        let charged = || {
+            let b = books().lock().unwrap();
+            (b.by_label.get(&LABEL).copied(), b.busy_ms)
+        };
+        let busy0 = charged().1;
+        let spans = PRELUDE_PAIRS + 3;
+        for _ in 0..spans {
+            k.dev
+                .once(|cb| {
+                    let pair = c.begin(d, cb).expect("every earlier span landed");
+                    c.end(d, cb, pair);
+                })
+                .unwrap();
+        }
+        let (got, busy) = charged();
+        let (ms, calls) = got.expect("charged");
+        assert_eq!(calls, 3, "the first three pairs came round");
+        assert!((0.0..1.0).contains(&ms), "{ms} ms for three empty spans");
+        assert_eq!(busy, busy0, "not in the lists' busy total");
+        k.vvl_check().unwrap();
+        books().lock().unwrap().by_label.remove(&LABEL);
+        c.destroy(d);
+    }
 }
