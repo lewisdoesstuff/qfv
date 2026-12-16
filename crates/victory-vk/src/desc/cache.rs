@@ -13,7 +13,7 @@
 //!   them, returning the slots to null first.
 //! - Thread use: title threads call [`ViewCache::get`] and
 //!   [`ViewCache::note_slot`] at once. Hits take no exclusive lock;
-//!   descriptor bytes come back **by value** ([`DescBytes`], 32 bytes), so
+//!   descriptor bytes come back **by value** ([`DescBytes`], 64 bytes), so
 //!   no reference into the cache escapes its lock (re-review 2 E2c).
 //! - Halves twin views (`HALVES_AS_BITS`, L17): **none needed** (U3, 12-02:
 //!   every live view in the house and mission1 logs is shown as it is).
@@ -37,13 +37,20 @@ use crate::desc::heap::NullKind;
 use crate::device::Device;
 use crate::error::{Error, Result};
 
+/// The room of [`DescBytes`]: the widest view descriptor a heap slot holds
+/// (`heap::WIDE_MAX`: AMD's 32/64-byte images, lavapipe's 64).
+pub const DESC_BYTES_MAX: usize = 64;
+
 /// A descriptor's bytes, copied out (the largest descriptor this card
-/// writes into the heap fits: 16 B mutable stride on NVIDIA; 32 B room).
+/// writes into the heap fits: 4 B images on NVIDIA, 32/64 B on AMD and
+/// lavapipe; [`DESC_BYTES_MAX`] room).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DescBytes {
-    pub bytes: [u8; 32],
+    pub bytes: [u8; DESC_BYTES_MAX],
     pub len: u8,
 }
+
+const _: () = assert!(DESC_BYTES_MAX == super::heap::WIDE_MAX);
 
 impl DescBytes {
     pub fn as_slice(&self) -> &[u8] {
@@ -1697,13 +1704,13 @@ fn descriptor_bytes(dev: &Device, view: vk::ImageView, storage: bool) -> Result<
             },
         )
     };
-    if size == 0 || size > 32 {
-        return Err(Error::Unsupported("a view descriptor wider than 32 bytes"));
+    if size == 0 || size > DESC_BYTES_MAX {
+        return Err(Error::Unsupported("a view descriptor wider than 64 bytes"));
     }
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; DESC_BYTES_MAX];
     let get = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
     // SAFETY: valid get info (`info` is alive here); the slice is the driver's
-    // size for this type, at most 32 bytes.
+    // size for this type, at most `DESC_BYTES_MAX` bytes.
     unsafe { dbuf.get_descriptor(&get, &mut bytes[..size]) };
     Ok(DescBytes {
         bytes,
@@ -2485,7 +2492,7 @@ mod tests {
         let cache = ViewCache::new();
         let d = |n: u8| {
             let mut b = DescBytes {
-                bytes: [0; 32],
+                bytes: [0; DESC_BYTES_MAX],
                 len: 4,
             };
             b.bytes[0] = n;

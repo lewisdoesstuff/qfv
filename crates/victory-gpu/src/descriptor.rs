@@ -1152,6 +1152,22 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                 let bs: [u64; 4] = std::array::from_fn(|i| BG_SPLIT[i].swap(0, Relaxed));
                 // vk-desc-fast-wave8: the pages' write-combined batches.
                 let wc = victory_vk::desc::heap::wc_batch_counts();
+                // AMD Blocker 1 (`VICTORY_VK_FORCE_WIDE_DESC`): the wide
+                // heap's sealed-tail checks; `bad` must stay 0.
+                let wide = victory_vk::desc::wide_check_counts();
+                if wide[0] != 0 {
+                    tracing::info!(
+                        checked = wide[0],
+                        bad = wide[1],
+                        "vk wide heap slots (VICTORY_VK_FORCE_WIDE_DESC): heap stores checked (10 s)"
+                    );
+                    if wide[1] != 0 {
+                        eprintln!(
+                            "victory-gpu: VICTORY_VK_FORCE_WIDE_DESC: {} of {} wide heap stores had a tail that was not their head's seal (10 s)",
+                            wide[1], wide[0]
+                        );
+                    }
+                }
                 // vk-take-pin-batch: the ring's drains and key sets made `Big`.
                 let ring_ww = crate::vram_home::ring_ww_line();
                 let kb = crate::vkdesc::KEY_SETS_BIG.swap(0, Relaxed);

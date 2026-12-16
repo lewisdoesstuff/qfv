@@ -1398,7 +1398,7 @@ fn xlat2_texture_entries_drop_on_a_swap_or_a_release_of_their_own_texture() {
     use crate::vkdesc::TexXlat;
     let (t, card) = setup();
     let bytes = victory_vk::desc::DescBytes {
-        bytes: [3; 32],
+        bytes: [3; victory_vk::desc::DESC_BYTES_MAX],
         len: 16,
     };
     let a = partial(&t, &card, 1, 2);
