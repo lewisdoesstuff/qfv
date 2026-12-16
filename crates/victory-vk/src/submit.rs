@@ -554,16 +554,19 @@ pub fn set_present_wait_before_khr(on: bool) {
     PRESENT_WAIT_BEFORE_KHR.store(u8::from(on), Ordering::Relaxed);
 }
 
-/// What the environment says of [`PRESENT_WAIT_BEFORE_KHR`] (on unless
-/// `0`, `off` or `false`), read once.
+/// What the environment says of [`PRESENT_WAIT_BEFORE_KHR`] (off unless
+/// `1`, `on` or `true`: 4K A/B on Windows NVIDIA showed waiting on `tl[GFX]`
+/// before `vkQueuePresentKHR` serialized behind DWM's ~14 ms present block
+/// and added `Shared::swapchain` lock contention, +2.5 ms mean / +8.4 ms p99),
+/// read once.
 pub fn present_wait_before_khr_env() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
+        matches!(
             std::env::var("VICTORY_VK_PRESENT_WAIT_BEFORE_KHR")
                 .as_deref()
                 .map(str::trim),
-            Ok("0") | Ok("off") | Ok("false")
+            Ok("1") | Ok("on") | Ok("true")
         )
     })
 }
