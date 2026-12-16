@@ -256,7 +256,7 @@ pub struct Sample {
 }
 
 impl Path {
-    fn leg_m(&self, i: usize) -> f64 {
+    pub(super) fn leg_m(&self, i: usize) -> f64 {
         let (a, b) = (self.waypoints[i].at, self.waypoints[i + 1].at);
         (0..3)
             .map(|k| (f64::from(b[k]) - f64::from(a[k])).powi(2))
@@ -264,7 +264,7 @@ impl Path {
             .sqrt()
     }
 
-    fn total_m(&self) -> f64 {
+    pub(super) fn total_m(&self) -> f64 {
         (0..self.waypoints.len() - 1).map(|i| self.leg_m(i)).sum()
     }
 
@@ -277,7 +277,7 @@ impl Path {
     ///   uniform speed that covers the whole path in `seg_seconds`
     ///   (`total_m / seg_seconds`). With no distance at all, the legs share
     ///   `seg_seconds` equally.
-    fn leg_s(&self, i: usize, seg_seconds: f64, total_m: f64) -> f64 {
+    pub(super) fn leg_s(&self, i: usize, seg_seconds: f64, total_m: f64) -> f64 {
         let d = self.leg_m(i);
         let speed = self.waypoints[..=i].iter().rev().find_map(|w| w.speed);
         match speed {
@@ -336,12 +336,12 @@ impl Path {
 }
 
 /// An angle in degrees brought into [-180, 180).
-fn wrap_deg(a: f32) -> f32 {
+pub(super) fn wrap_deg(a: f32) -> f32 {
     (a + 180.0).rem_euclid(360.0) - 180.0
 }
 
 /// The signed turn from `a` to `b` the short way, in [-180, 180].
-fn short_deg(a: f32, b: f32) -> f32 {
+pub(super) fn short_deg(a: f32, b: f32) -> f32 {
     let d = (b - a).rem_euclid(360.0);
     if d > 180.0 { d - 360.0 } else { d }
 }

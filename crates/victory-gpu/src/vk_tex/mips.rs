@@ -45,6 +45,7 @@
 //! images of its levels are detiled from the placement memory.
 
 pub(crate) mod front;
+mod latency;
 pub(crate) mod table;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -743,11 +744,16 @@ struct Change {
     found: Option<Arc<TexImage>>,
     /// What of its region has landed, when its last read did.
     landed: BTreeMap<usize, usize>,
+    /// When the title asked for it ([`latency`]).
+    asked: Instant,
 }
 
 /// A complete change, for the worker, in order.
 struct Done {
     id: u64,
+    /// When the title asked, and when the change was complete ([`latency`]).
+    asked: Instant,
+    completed: Instant,
     first: u32,
     new: (u32, u32),
     region: Option<Arc<Memory>>,
@@ -1329,6 +1335,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         name,
         found,
         landed: BTreeMap::new(),
+        asked: Instant::now(),
     });
 }
 
@@ -1969,6 +1976,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) -> Option
         }
         return Some(Done {
             id: c.id,
+            asked: c.asked,
+            completed: Instant::now(),
             first: c.first,
             new: c.new,
             region: None,
@@ -2044,6 +2053,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) -> Option
     }
     Some(Done {
         id: c.id,
+        asked: c.asked,
+        completed: Instant::now(),
         first: c.first,
         new: c.new,
         region: c.region,
@@ -2419,6 +2430,7 @@ fn run_worker() {
                 });
             }
             m.work = later;
+            latency::round(jobs.len(), 128, m.work.len());
             if !m.work.is_empty() {
                 // More than a round's worth: the next round at once.
                 *WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -2429,6 +2441,9 @@ fn run_worker() {
             last_line = Instant::now();
             tracing::info!("{}", line());
             tracing::info!("{}", times_line());
+            if latency::on() {
+                tracing::info!("{}", latency::line());
+            }
         }
         if jobs.is_empty() {
             continue;
@@ -3003,6 +3018,7 @@ fn finish(handle: u64, image: Option<(Arc<TexImage>, bool)>, done: Done, cpu: Op
     }
     drop(replaced);
     drop(old);
+    latency::note(done.asked, done.completed);
     drop(done);
 }
 
@@ -4059,6 +4075,8 @@ mod tests {
     fn done(first: u32) -> Done {
         Done {
             id: 0,
+            asked: Instant::now(),
+            completed: Instant::now(),
             first,
             new: (first, first),
             region: None,

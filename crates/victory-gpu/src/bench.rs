@@ -28,6 +28,7 @@
 //! A `fly=<path>` segment ([`route`]) moves the title's script camera along
 //! the path by the route clock, every present, and counts as `moving=1`.
 
+pub mod fly;
 pub mod record;
 pub mod route;
 #[cfg(windows)]
@@ -175,6 +176,20 @@ static START_ENGINE: AtomicU64 = AtomicU64::new(0);
 static PAUSED: AtomicU64 = AtomicU64::new(0);
 /// A teleport is under way: the route holds nothing on the pad.
 static IN_GAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The segment the present thread has open ([`fly::open_code`]; 0: none).
+/// The title's thread flies only that one (`fly::may_fly`): the route clock
+/// moves into the next lap's segment before the present thread sees it.
+static OPEN_SEG: AtomicU64 = AtomicU64::new(0);
+
+/// The title's engine frame and clock (ms), read together; none off the
+/// title's build.
+#[cfg(windows)]
+fn engine_clock() -> Option<(u32, u32)> {
+    Some((
+        title_u32(TIMERS[ENGINE_TIMER] + 4)?,
+        title_u32(TIMERS[ENGINE_TIMER])?,
+    ))
+}
 
 /// Seconds since the route's start on its clock: wall seconds, or with
 /// `clock sim` the title's engine clock; teleports not taken out.
@@ -535,6 +550,7 @@ pub(crate) fn presented() {
             let same =
                 matches!((&*seg, at), (Some(g), Some(a)) if g.at.lap == a.lap && g.at.seg == a.seg);
             if !same {
+                OPEN_SEG.store(0, Relaxed);
                 if let Some(done) = seg.take() {
                     close(b, done, now, start, presents);
                 }
@@ -667,6 +683,12 @@ fn live_fly_cam() -> Option<title::Cam> {
     }
     let wall_s = micros(Instant::now()).saturating_sub(start) as f64 / 1e6;
     let at = b.route.at(route_s(wall_s), b.laps)?;
+    // The route clock may be a frame ahead of the present thread (a lap's
+    // seam): only a segment it has opened is flown; the camera holds still
+    // until then (`fly` module doc).
+    if fly::guard_on() && !fly::may_fly(OPEN_SEG.load(Relaxed), at.lap, at.seg) {
+        return None;
+    }
     let seg = &b.route.segs[at.seg];
     let path = seg.fly?;
     fly_cam(b, path, at.into, seg.seconds)
@@ -677,7 +699,11 @@ fn live_fly_cam() -> Option<title::Cam> {
 #[cfg(windows)]
 fn fly_cam(b: &Bench, path: usize, into_s: f64, seg_seconds: f64) -> Option<title::Cam> {
     let p = &b.route.paths[path];
-    let s = p.sample(into_s, seg_seconds);
+    let s = if fly::smooth_on() {
+        fly::sample(p, into_s, seg_seconds)
+    } else {
+        p.sample(into_s, seg_seconds)
+    };
     Some(title::Cam {
         at: resolve(p.rel, s.at)?,
         towards: s.towards,
@@ -711,6 +737,7 @@ fn open(b: &Bench, at: route::At, now: Instant, start: Instant, presents: u64) -
                 .or_else(|| fly_cam(b, seg.fly?, 0.0, seg.seconds)),
         );
     }
+    OPEN_SEG.store(fly::open_code(at.lap, at.seg), Relaxed);
     if let Some(p) = b.route.segs[at.seg].fly {
         let (path, secs) = (&b.route.paths[p], b.route.segs[at.seg].seconds);
         if path.duration_s(secs) > secs {
