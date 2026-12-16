@@ -461,7 +461,7 @@ fn pool_cap() -> u64 {
 /// the prefill moves off the title's threads for the classes that miss. With
 /// memory to spare nothing changes.
 fn pool_pressure_on() -> bool {
-    crate::toggled!("VICTORY_VK_MIPS_POOL_PRESSURE", off)
+    crate::toggled!("VICTORY_VK_MIPS_POOL_PRESSURE")
 }
 
 /// Free physical memory (MiB) under which the pool is held to
