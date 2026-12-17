@@ -53,12 +53,15 @@ pub(crate) mod rung05;
 pub mod shader;
 pub mod submit;
 pub(crate) mod submit_core;
+pub mod submit_hold;
 pub(crate) mod submit_present;
 pub(crate) mod submit_pump;
 pub(crate) mod submit_qsub;
 pub mod sync;
 pub mod testkit;
 pub mod tex;
+#[cfg(all(test, windows))]
+mod tex_wc_bench;
 pub mod vram;
 /// Wave 36 (`VICTORY_VK_W36_OPT`): the switch, its counters and the
 /// background drop of retired structure sets.
@@ -135,5 +138,44 @@ pub(crate) fn set_current_thread_priority(prio: i32) {
     #[cfg(not(windows))]
     {
         let _ = prio;
+    }
+}
+
+/// The gating chain's Windows priority (`vk-pipe-submit`, `vk-qsub`,
+/// `vk-present`, `vk-submit-watch`, `vk-ring-ww`): `VICTORY_VK_SUBMIT_PRIO`,
+/// default 2 (`THREAD_PRIORITY_HIGHEST`, priority 10, level with the title's
+/// job threads); also `15` (time critical, for A/B) or `1` (the old
+/// `ABOVE_NORMAL`, 9). Any other value reads as the default.
+pub fn submit_thread_priority() -> i32 {
+    static P: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *P.get_or_init(|| parse_submit_prio(std::env::var("VICTORY_VK_SUBMIT_PRIO").ok().as_deref()))
+}
+
+/// [`submit_thread_priority`]'s reading of the switch's value.
+pub fn parse_submit_prio(v: Option<&str>) -> i32 {
+    match v.map(str::trim).and_then(|s| s.parse::<i32>().ok()) {
+        Some(p @ (-2..=2 | 15)) => p,
+        _ => 2,
+    }
+}
+
+/// Sets the calling thread to [`submit_thread_priority`] (unless
+/// `VICTORY_VK_THREAD_PRIORITY=0`).
+pub fn raise_gating_thread() {
+    set_current_thread_priority(submit_thread_priority());
+}
+
+#[cfg(test)]
+mod submit_prio_tests {
+    #[test]
+    fn submit_prio_values() {
+        use super::parse_submit_prio as p;
+        assert_eq!(p(None), 2);
+        assert_eq!(p(Some("2")), 2);
+        assert_eq!(p(Some(" 15 ")), 15);
+        assert_eq!(p(Some("1")), 1);
+        assert_eq!(p(Some("0")), 0);
+        assert_eq!(p(Some("7")), 2);
+        assert_eq!(p(Some("x")), 2);
     }
 }

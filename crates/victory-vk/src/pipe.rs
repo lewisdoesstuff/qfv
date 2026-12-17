@@ -29,7 +29,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
@@ -117,10 +117,12 @@ pub enum Phase {
     Present,
     /// The job returned.
     JobEnd,
+    /// A flush job's pump is held (`submit_hold`; `st` not held).
+    Hold,
 }
 
 impl Phase {
-    const ALL: [Phase; 15] = [
+    const ALL: [Phase; 16] = [
         Phase::Idle,
         Phase::JobStart,
         Phase::ExecTaken,
@@ -136,6 +138,7 @@ impl Phase {
         Phase::Wait,
         Phase::Present,
         Phase::JobEnd,
+        Phase::Hold,
     ];
 
     pub fn name(self) -> &'static str {
@@ -155,6 +158,7 @@ impl Phase {
             Phase::Wait => "queue_wait",
             Phase::Present => "present",
             Phase::JobEnd => "job_end",
+            Phase::Hold => "pump_hold",
         }
     }
 
@@ -168,6 +172,13 @@ thread_local! {
     /// worker's closure holds the queue's `Inner` for as long as the thread
     /// runs jobs, so the pointer outlives every [`phase`] call.
     static WORKER_PHASE: Cell<*const AtomicU32> = const { Cell::new(std::ptr::null()) };
+    /// On a `PipeQueue` worker: its queue's `Inner` (null elsewhere), for
+    /// [`hold_wait`]; lives as `WORKER_PHASE` does.
+    static WORKER_INNER: Cell<*const Inner> = const { Cell::new(std::ptr::null()) };
+    /// Jobs run inline on this worker, nested in the running one.
+    static INLINE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// When the running job was pushed (`None` off a worker or inline).
+    static JOB_PUSHED_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Notes where the worker is (no-op off a worker: the submitter runs on
@@ -255,9 +266,9 @@ pub struct Hang {
 pub type HangHook = Box<dyn Fn(&Hang) + Send + Sync>;
 
 struct St {
-    /// Queued jobs, their kind, and a flush's ring write-watch stamp
-    /// ([`job_ring_stamp`]; 0 for a light job).
-    jobs: VecDeque<(PipeJob, JobKind, u64)>,
+    /// Queued jobs, their kind, a flush's ring write-watch stamp
+    /// ([`job_ring_stamp`]; 0 for a light job), and when each was pushed.
+    jobs: VecDeque<(PipeJob, JobKind, u64, Instant)>,
     /// Flush jobs queued or running.
     heavy_out: usize,
     /// Jobs pushed and jobs finished (`drain` and `wait_done` wait on these;
@@ -270,6 +281,8 @@ struct St {
     /// The first failure not yet handed to a caller.
     failed: Option<String>,
     stats: PipeStats,
+    /// Drains and `wait_done`s waiting now (a held pump goes: [`hold_wait`]).
+    waiting: u32,
 }
 
 struct Inner {
@@ -316,6 +329,7 @@ impl PipeQueue {
                 closed: false,
                 failed: None,
                 stats: PipeStats::default(),
+                waiting: 0,
             }),
             cv: Condvar::new(),
             depth: depth.max(1),
@@ -329,11 +343,13 @@ impl PipeQueue {
             .name(name.into())
             .spawn(move || {
                 WORKER_PHASE.with(|c| c.set(&w.phase));
+                WORKER_INNER.with(|c| c.set(Arc::as_ptr(&w)));
                 w.worker_tid
                     .store(crate::lockrank::os_tid(), Ordering::Relaxed);
                 setup();
                 work(&w);
                 WORKER_PHASE.with(|c| c.set(std::ptr::null()));
+                WORKER_INNER.with(|c| c.set(std::ptr::null()));
             })?;
         let worker_id = worker.thread().id();
         Ok(PipeQueue {
@@ -412,7 +428,9 @@ impl PipeQueue {
 
     fn inline(&self, job: PipeJob, stamp: u64) -> Pushed {
         // A nested call from a running job: it is part of that job.
+        INLINE_DEPTH.with(|c| c.set(c.get() + 1));
         let r = with_ring_stamp(stamp, || run_one(job));
+        INLINE_DEPTH.with(|c| c.set(c.get() - 1));
         let mut st = self.inner.lock();
         st.stats.inline += 1;
         if let Err(e) = r {
@@ -441,10 +459,12 @@ impl PipeQueue {
         }
         st.pushed += 1;
         let seq = st.pushed;
-        st.jobs.push_back((job, kind, stamp));
+        st.jobs.push_back((job, kind, stamp, Instant::now()));
         let failed = st.failed.take();
         drop(st);
         self.inner.cv.notify_all();
+        // After the job is in: a held pump on the worker sees it.
+        wake_holds();
         Pushed { seq, failed }
     }
 
@@ -544,7 +564,13 @@ impl PipeQueue {
         if st.done < target {
             st.stats.drained += 1;
             let t = Instant::now();
+            // A held pump on the worker goes now: someone waits for it.
+            st.waiting += 1;
+            drop(st);
+            wake_holds();
+            st = self.inner.lock();
             st = self.wait_while(st, "drain", |s| s.done < target);
+            st.waiting -= 1;
             st.stats.drain_ns += t.elapsed().as_nanos() as u64;
         }
         st.failed.take()
@@ -563,7 +589,12 @@ impl PipeQueue {
         if st.done < seq {
             st.stats.done_waited += 1;
             let t = Instant::now();
+            st.waiting += 1;
+            drop(st);
+            wake_holds();
+            st = self.inner.lock();
             st = self.wait_while(st, "wait_done", |s| s.done < seq);
+            st.waiting -= 1;
             st.stats.done_wait_ns += t.elapsed().as_nanos() as u64;
         }
         st.failed.take()
@@ -645,6 +676,118 @@ pub(crate) fn with_ring_stamp<R>(stamp: u64, f: impl FnOnce() -> R) -> R {
     r
 }
 
+// ---- pump hold (`submit_hold`, `VICTORY_VK_PUMP_HOLD`) ----------------------
+
+/// How a [`hold_wait`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldEnd {
+    /// A job that pumps (a flush, a queue `Signal` or `Wait`, a present) is
+    /// queued behind the running one: its pump can carry this one's work.
+    Follows,
+    /// Something else woke it (another job kind, a drain or `wait_done`, a
+    /// title thread starting to wait, [`nudge_hold`]), or it can't hold here
+    /// (not on a worker, a nested job, the queue closing).
+    Nudged,
+    /// The deadline passed.
+    Timeout,
+}
+
+/// Bumped by every [`nudge_hold`].
+static HOLD_GEN: AtomicU64 = AtomicU64::new(0);
+/// Bumped by every wake (pushes, drains, nudges): a hold that saw it move
+/// looks at its queue again before it waits.
+static HOLD_WAKES: AtomicU64 = AtomicU64::new(0);
+/// [`hold_wait`]s waiting now (so wakes notify).
+static HOLDING: AtomicU32 = AtomicU32::new(0);
+static HOLD_MX: Mutex<()> = Mutex::new(());
+static HOLD_CV: Condvar = Condvar::new();
+
+/// Wakes the [`hold_wait`]s in progress to look at their queues again
+/// (cheap when none is: one load).
+fn wake_holds() {
+    HOLD_WAKES.fetch_add(1, Ordering::SeqCst);
+    if HOLDING.load(Ordering::SeqCst) != 0 {
+        let _g = HOLD_MX.lock().unwrap_or_else(|e| e.into_inner());
+        HOLD_CV.notify_all();
+    }
+}
+
+/// Ends every [`hold_wait`] in progress: the glue calls it when a title
+/// thread starts to wait on a fence or an event (the held work may carry
+/// what it waits for). One atomic add and one load when none is held.
+pub fn nudge_hold() {
+    HOLD_GEN.fetch_add(1, Ordering::SeqCst);
+    wake_holds();
+}
+
+/// Whether the calling thread is a worker running a job of its own (not a
+/// nested one): where a pump may be held.
+pub fn may_hold() -> bool {
+    !WORKER_INNER.with(Cell::get).is_null() && INLINE_DEPTH.with(Cell::get) == 0
+}
+
+/// When the running job was pushed ([`may_hold`] threads only).
+pub fn job_pushed_at() -> Option<Instant> {
+    JOB_PUSHED_AT.with(Cell::get)
+}
+
+/// The [`nudge_hold`] generation: read it before deciding to hold (before
+/// looking at what title threads wait for), and pass it to [`hold_wait`],
+/// so a nudge after that look ends the hold.
+pub fn hold_gen() -> u64 {
+    HOLD_GEN.load(Ordering::SeqCst)
+}
+
+/// On the worker, within a job: waits until a job is queued behind it, a
+/// drain or `wait_done` of its queue starts, a [`nudge_hold`] since `g0`
+/// ([`hold_gen`]), or `deadline`, whichever is first. Never waits off a
+/// worker or in a nested job.
+pub fn hold_wait(deadline: Instant, g0: u64) -> HoldEnd {
+    if !may_hold() {
+        return HoldEnd::Nudged;
+    }
+    let inner = WORKER_INNER.with(Cell::get);
+    // Counted before anything is looked at: a wake after this notifies (or
+    // moves `HOLD_WAKES`); the queue's state before it is seen below.
+    HOLDING.fetch_add(1, Ordering::SeqCst);
+    let end = loop {
+        let w0 = HOLD_WAKES.load(Ordering::SeqCst);
+        {
+            // SAFETY: set by this worker's closure to its own queue's
+            // `Inner`, which it holds while it runs jobs (`WORKER_INNER`).
+            let st = unsafe { &*inner }.lock();
+            if let Some(j) = st.jobs.front() {
+                break if j.1 != JobKind::Light {
+                    HoldEnd::Follows
+                } else {
+                    HoldEnd::Nudged
+                };
+            }
+            if st.closed || st.waiting > 0 {
+                break HoldEnd::Nudged;
+            }
+        }
+        if HOLD_GEN.load(Ordering::SeqCst) != g0 {
+            break HoldEnd::Nudged;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break HoldEnd::Timeout;
+        }
+        // A wake after the look above moved `HOLD_WAKES` (look again), or
+        // finds this thread waiting (its notify takes `HOLD_MX` first).
+        let g = HOLD_MX.lock().unwrap_or_else(|e| e.into_inner());
+        if HOLD_WAKES.load(Ordering::SeqCst) != w0 {
+            continue;
+        }
+        let _ = HOLD_CV
+            .wait_timeout(g, deadline - now)
+            .unwrap_or_else(|e| e.into_inner());
+    };
+    HOLDING.fetch_sub(1, Ordering::SeqCst);
+    end
+}
+
 fn run_one(job: PipeJob) -> Result<(), String> {
     match catch_unwind(AssertUnwindSafe(job)) {
         Ok(r) => r,
@@ -661,7 +804,7 @@ fn run_one(job: PipeJob) -> Result<(), String> {
 
 fn work(inner: &Inner) {
     loop {
-        let (job, kind, stamp) = {
+        let (job, kind, stamp, pushed_at) = {
             let mut st = inner.lock();
             loop {
                 if let Some(j) = st.jobs.pop_front() {
@@ -676,7 +819,9 @@ fn work(inner: &Inner) {
         };
         phase(Phase::JobStart);
         let t = Instant::now();
+        JOB_PUSHED_AT.with(|c| c.set(Some(pushed_at)));
         let r = with_ring_stamp(stamp, || run_one(job));
+        JOB_PUSHED_AT.with(|c| c.set(None));
         let ns = t.elapsed().as_nanos() as u64;
         phase(Phase::JobEnd);
         let mut st = inner.lock();
@@ -1346,5 +1491,116 @@ mod tests {
                 st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    //! Pump hold (`submit_hold`): [`hold_wait`] on the worker.
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// One hold test at a time (nudges are process-wide).
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static M: Mutex<()> = Mutex::new(());
+        M.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `f` as a job on a fresh queue's worker; its result.
+    fn on_worker<R: Send + 'static>(
+        q: &PipeQueue,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> mpsc::Receiver<R> {
+        let (tx, rx) = mpsc::channel();
+        q.push_flush(Box::new(move || {
+            let _ = tx.send(f());
+            Ok(())
+        }));
+        rx
+    }
+
+    #[test]
+    fn vk_cpu_hold_wait_is_off_the_worker_a_no_op() {
+        let _s = serial();
+        assert!(!may_hold());
+        let t = Instant::now();
+        assert_eq!(
+            hold_wait(t + Duration::from_secs(5), hold_gen()),
+            HoldEnd::Nudged
+        );
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn vk_cpu_hold_wait_times_out_then_ends_on_a_queued_flush() {
+        let _s = serial();
+        let q = PipeQueue::new("hold-test", 4, || {}).unwrap();
+        // Nothing comes: the deadline ends it, bounded.
+        let rx = on_worker(&q, || {
+            let t = Instant::now();
+            let end = hold_wait(t + Duration::from_millis(20), hold_gen());
+            (end, t.elapsed(), may_hold(), job_pushed_at().is_some())
+        });
+        let (end, took, may, pushed) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(end, HoldEnd::Timeout);
+        assert!(took >= Duration::from_millis(19) && took < Duration::from_secs(2));
+        assert!(may && pushed);
+        // A flush pushed behind the holding job ends it with `Follows`.
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let rx = on_worker(&q, move || {
+            let _ = go_tx.send(());
+            let t = Instant::now();
+            (
+                hold_wait(t + Duration::from_secs(5), hold_gen()),
+                t.elapsed(),
+            )
+        });
+        go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        q.push_flush(Box::new(|| Ok(())));
+        let (end, took) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(end, HoldEnd::Follows);
+        assert!(took < Duration::from_secs(2));
+        q.drain();
+    }
+
+    #[test]
+    fn vk_cpu_hold_wait_ends_on_a_nudge_and_never_nested() {
+        let _s = serial();
+        let q = PipeQueue::new("hold-nudge", 4, || {}).unwrap();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let rx = on_worker(&q, move || {
+            let _ = go_tx.send(());
+            let t = Instant::now();
+            (
+                hold_wait(t + Duration::from_secs(5), hold_gen()),
+                t.elapsed(),
+            )
+        });
+        go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        nudge_hold();
+        let (end, took) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(end, HoldEnd::Nudged);
+        assert!(took < Duration::from_secs(2));
+        // A job pushed from the worker runs inline: no hold there.
+        let qa = std::sync::Arc::new(q);
+        let q2 = qa.clone();
+        let rx = on_worker(&qa, move || {
+            let (tx, rx) = mpsc::channel();
+            q2.push_flush(Box::new(move || {
+                let _ = tx.send((
+                    may_hold(),
+                    hold_wait(Instant::now() + Duration::from_secs(5), hold_gen()),
+                ));
+                Ok(())
+            }));
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        });
+        let (may, end) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!may);
+        assert_eq!(end, HoldEnd::Nudged);
+        qa.drain();
     }
 }

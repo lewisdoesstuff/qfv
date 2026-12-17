@@ -742,6 +742,116 @@ fn heap_usage(dev: &Device, heap: u32) -> Option<u64> {
     Some(budget.heap_usage[heap as usize])
 }
 
+/// One `vkQueueBindSparse` of the pool's buffer, built under the pool's lock
+/// ([`SparsePool::prepare_flush`]) and made by [`call`](Self::call): its
+/// binds, its waits (a remap's readers, the transfer timeline's previous
+/// value) and the transfer value it signals.
+pub struct BindCall {
+    queue: vk::Queue,
+    buffer: vk::Buffer,
+    binds: Vec<vk::SparseMemoryBind>,
+    wait: [vk::Semaphore; 3],
+    wait_values: [u64; 3],
+    n: usize,
+    signal: vk::Semaphore,
+    value: u64,
+}
+
+// SAFETY: plain Vulkan handles and values (no `p_next`); the buffer and the
+// memory the binds name stay alive until the transfer value it signals has
+// passed (a block is freed only after the release epoch that waits on it).
+unsafe impl Send for BindCall {}
+
+impl BindCall {
+    /// The transfer value it signals.
+    pub fn value(&self) -> u64 {
+        self.value
+    }
+
+    /// Makes the call on the transfer queue (under `transfer_queue`).
+    pub fn call(self, dev: &Device) -> Result<()> {
+        let bb = [vk::SparseBufferMemoryBindInfo::default()
+            .buffer(self.buffer)
+            .binds(&self.binds)];
+        let signal = [self.signal];
+        let signal_values = [self.value];
+        let mut timeline =
+            vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values);
+        let mut info = vk::BindSparseInfo::default().signal_semaphores(&signal);
+        if !self.binds.is_empty() {
+            info = info.buffer_binds(&bb);
+        }
+        let n = self.n;
+        if n > 0 {
+            info = info.wait_semaphores(&self.wait[..n]);
+            timeline = timeline.wait_semaphore_values(&self.wait_values[..n]);
+        }
+        let info = [info.push_next(&mut timeline)];
+        let t_lock = Instant::now();
+        let _tq = dev.transfer_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let t_call = Instant::now();
+        flush_stat(5, (t_call - t_lock).as_nanos() as u64);
+        // SAFETY: our buffer and the memory the binds name (all alive
+        // until `destroy`, and past this value); `transfer_queue`
+        // serializes the transfer queue across SparsePool, Submitter, and
+        // `tex::make_image_aliased`.
+        let r = unsafe {
+            dev.device
+                .queue_bind_sparse(self.queue, &info, vk::Fence::null())
+        };
+        flush_stat(6, t_call.elapsed().as_nanos() as u64);
+        // H28: on the card timeline's host intervals (window only).
+        crate::list::card_gap::host(crate::list::card_gap::Host::BindSparse, t_call);
+        r.map_err(|r| Error::vk("vkQueueBindSparse", r))
+    }
+}
+
+/// `VICTORY_VK_QSUB_BINDS` (on unless `=0`): the memory half's binds go to
+/// the `vk-qsub` FIFO ([`BindCall`]s in [`take_bind_outbox`]) instead of a
+/// drain of it and a call on `vk-pipe-submit`.
+pub fn qsub_binds_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_QSUB_BINDS")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
+thread_local! {
+    /// Whether this thread's bind flushes go to [`BIND_OUTBOX`] (the
+    /// submitter, around a memory half, with `vk-qsub` on).
+    static BIND_OUTBOX_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BIND_OUTBOX: std::cell::RefCell<Vec<BindCall>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with this thread's bind flushes queued ([`take_bind_outbox`])
+/// instead of made.
+pub(crate) fn with_bind_outbox<R>(f: impl FnOnce() -> R) -> R {
+    let was = BIND_OUTBOX_ON.with(|c| c.replace(true));
+    let r = f();
+    BIND_OUTBOX_ON.with(|c| c.set(was));
+    r
+}
+
+/// Whether this thread's bind flushes are queued now.
+pub(crate) fn bind_outbox_on() -> bool {
+    BIND_OUTBOX_ON.with(std::cell::Cell::get)
+}
+
+/// Queues `call` in this thread's outbox.
+pub(crate) fn post_bind(call: BindCall) {
+    BIND_OUTBOX.with(|b| b.borrow_mut().push(call));
+}
+
+/// This thread's queued bind calls, in order.
+pub(crate) fn take_bind_outbox() -> Vec<BindCall> {
+    BIND_OUTBOX.with(|b| std::mem::take(&mut *b.borrow_mut()))
+}
+
 impl SparsePool {
     /// The pool buffer and the condition-1 pre-touch (module doc), sent on
     /// `dev.queues.transfer` and waited for here. Fails if the card can't
@@ -1375,6 +1485,14 @@ impl SparsePool {
         slot: &TransferSlot,
         waits: Option<[u64; 2]>,
     ) -> Result<()> {
+        self.prepare_flush(slot, waits).call(dev)
+    }
+
+    /// [`flush_with`](Self::flush_with)'s bookkeeping, under the pool's
+    /// lock: the queued binds taken and the batch spent; the driver call is
+    /// [`BindCall::call`] (made now, or by `vk-qsub` in FIFO order,
+    /// `VICTORY_VK_QSUB_BINDS`).
+    pub fn prepare_flush(&mut self, slot: &TransferSlot, waits: Option<[u64; 2]>) -> BindCall {
         let mut binds = Vec::new();
         // A batch not pruned yet (a caller that skipped `prune`): judged
         // now, as `prune` would.
@@ -1392,9 +1510,6 @@ impl SparsePool {
         flush_stat(7, zr);
         flush_stat(8, zp);
         flush_stat(4, u64::from(self.remap));
-        let bb = [vk::SparseBufferMemoryBindInfo::default()
-            .buffer(self.buffer)
-            .binds(&binds)];
         // What to wait for: the readers of a remap, and always the transfer
         // timeline's previous value (`prev == 0` is already reached: a
         // timeline starts at 0), so every operation on the transfer queue
@@ -1417,42 +1532,20 @@ impl SparsePool {
             (wait[n], wait_values[n]) = (slot.semaphore, slot.prev);
             n += 1;
         }
-        let signal = [slot.semaphore];
-        let signal_values = [slot.value];
-        let mut timeline =
-            vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values);
-        let mut info = vk::BindSparseInfo::default().signal_semaphores(&signal);
-        if !binds.is_empty() {
-            info = info.buffer_binds(&bb);
-        }
-        if n > 0 {
-            info = info.wait_semaphores(&wait[..n]);
-            timeline = timeline.wait_semaphore_values(&wait_values[..n]);
-        }
-        let info = [info.push_next(&mut timeline)];
-        let t_lock = Instant::now();
-        let sent = {
-            let _tq = dev.transfer_queue.lock().unwrap_or_else(|e| e.into_inner());
-            let t_call = Instant::now();
-            flush_stat(5, (t_call - t_lock).as_nanos() as u64);
-            // SAFETY: our buffer and the memory the binds name (all alive
-            // until `destroy`); `transfer_queue` serializes the transfer
-            // queue across SparsePool, Submitter, and
-            // `tex::make_image_aliased`.
-            let r = unsafe {
-                dev.device
-                    .queue_bind_sparse(slot.queue, &info, vk::Fence::null())
-            };
-            flush_stat(6, t_call.elapsed().as_nanos() as u64);
-            // H28: on the card timeline's host intervals (window only).
-            crate::list::card_gap::host(crate::list::card_gap::Host::BindSparse, t_call);
-            r
-        };
-        // Sent or failed, the batch is spent (the value is reserved either
-        // way; a failure is fatal to the release).
+        // The batch is spent once taken (the value is reserved, and the
+        // call is always made; a failure is fatal to the release).
         self.remap = false;
         self.remapped.clear();
-        sent.map_err(|r| Error::vk("vkQueueBindSparse", r))
+        BindCall {
+            queue: slot.queue,
+            buffer: self.buffer,
+            binds,
+            wait,
+            wait_values,
+            n,
+            signal: slot.semaphore,
+            value: slot.value,
+        }
     }
 
     pub fn destroy(self, dev: &Device) {

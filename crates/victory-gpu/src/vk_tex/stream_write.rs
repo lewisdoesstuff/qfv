@@ -39,6 +39,18 @@
 //! turns this off. The 10 s split counts `hash_bypass_n` (visits not
 //! hashed for it) and `hash_bypass_mb` (bytes they staged), and each
 //! texture of `top=` its bypassed visits (`bp=`).
+//!
+//! **High-change textures** (`VICTORY_VK_TEX_HASH_SKIP_HIGH_CHG`, on; `=0`
+//! off; seg1 card-gap plan #5, run 2420): at ~26-30 game fps the video
+//! planes change on nearly every upload (75% of their stripes, uploaded
+//! every frame, ~1.9 GB / 10 s), yet one rare repeated frame (a skip) reset
+//! the streak, so they were hashed for good (class B `h=716-819 ms` / 10 s).
+//! With the switch a skip only takes [`SKIP_CREDIT`] off the streak: a
+//! texture whose uploads skip less than about one time in
+//! `SKIP_CREDIT + 1` reaches [`WASTE_LIMIT`] and goes unhashed for a run
+//! (then probes, as above). A partial upload still resets it (its stripes
+//! paid). At 60 fps a 30 fps video skips every other upload and never
+//! bypasses.
 
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
@@ -51,6 +63,14 @@ pub(crate) const WASTE_LIMIT: u32 = 16;
 /// Uploads not hashed after the streak reaches [`WASTE_LIMIT`], before the
 /// probe.
 pub(crate) const BYPASS_RUN: u32 = 32;
+/// High-change rule: what a skip takes off the wasted streak.
+pub(crate) const SKIP_CREDIT: u32 = 4;
+
+/// `VICTORY_VK_TEX_HASH_SKIP_HIGH_CHG` (on; `=0` off; flips in-run with
+/// `VICTORY_AB`).
+pub(crate) fn high_chg_on() -> bool {
+    crate::toggled!("VICTORY_VK_TEX_HASH_SKIP_HIGH_CHG", on)
+}
 
 /// `VICTORY_VK_TEX_HASH_ADAPTIVE` (on; `=0` off).
 pub(crate) fn on() -> bool {
@@ -71,8 +91,10 @@ pub(crate) enum Step {
 /// What a hashed re-upload's hash bought.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Seen {
-    /// A subresource skipped, or one staged in part.
+    /// A subresource staged in part.
     Useful,
+    /// A subresource skipped (and none staged in part).
+    Skipped,
     /// Nothing skipped or in part, and a subresource with a digest changed.
     Wasted,
     /// Nothing to compare with (no subresource staged had a digest).
@@ -95,14 +117,17 @@ pub(crate) fn decide(state: u32) -> (Step, u32) {
     }
 }
 
-/// The state after a hashed re-upload that saw `seen`.
-pub(crate) fn observe(state: u32, seen: Seen) -> u32 {
+/// The state after a hashed re-upload that saw `seen` (`high`: the
+/// high-change rule, [`high_chg_on`]).
+pub(crate) fn observe(state: u32, seen: Seen, high: bool) -> u32 {
     if state >= WASTE_LIMIT {
         // Not a hashed upload's state (a bypass run is under way).
         return state;
     }
     match seen {
         Seen::Useful => 0,
+        Seen::Skipped if high => state.saturating_sub(SKIP_CREDIT),
+        Seen::Skipped => 0,
         Seen::Wasted => state + 1,
         Seen::Neutral => state,
     }
@@ -111,8 +136,10 @@ pub(crate) fn observe(state: u32, seen: Seen) -> u32 {
 /// [`Seen`] of a hashed re-upload: `skipped` subresources skipped,
 /// `part_subs` staged in part, `missed` a staged one had a digest.
 pub(crate) fn seen_of(skipped: usize, part_subs: u32, missed: bool) -> Seen {
-    if skipped > 0 || part_subs > 0 {
+    if part_subs > 0 {
         Seen::Useful
+    } else if skipped > 0 {
+        Seen::Skipped
     } else if missed {
         Seen::Wasted
     } else {
@@ -134,8 +161,9 @@ pub(crate) fn step(state: &AtomicU32) -> Step {
 
 /// [`observe`] on a texture's state.
 pub(crate) fn note(state: &AtomicU32, seen: Seen) {
+    let high = high_chg_on();
     let _ = state.fetch_update(Relaxed, Relaxed, |s| {
-        let next = observe(s, seen);
+        let next = observe(s, seen, high);
         (next != s).then_some(next)
     });
 }
@@ -146,11 +174,15 @@ mod tests {
 
     /// Runs `n` hashed uploads that all saw `seen` (each first asks
     /// [`decide`], which must say `Hash`).
-    fn hashed(mut s: u32, n: u32, seen: Seen) -> u32 {
+    fn hashed(s: u32, n: u32, seen: Seen) -> u32 {
+        hashed_hc(s, n, seen, false)
+    }
+
+    fn hashed_hc(mut s: u32, n: u32, seen: Seen, high: bool) -> u32 {
         for _ in 0..n {
             let (st, next) = decide(s);
             assert_eq!(st, Step::Hash, "state {s}");
-            s = observe(next, seen);
+            s = observe(next, seen, high);
         }
         s
     }
@@ -187,7 +219,7 @@ mod tests {
         let (st, s) = decide(at_probe());
         assert_eq!(st, Step::Hash);
         // The probe's own upload: no digests to compare with (neutral).
-        let s = observe(s, Seen::Neutral);
+        let s = observe(s, Seen::Neutral, false);
         // The next one skips: the streak is gone and many wasted hashes
         // are needed again before another run.
         let s = hashed(s, 1, Seen::Useful);
@@ -199,7 +231,7 @@ mod tests {
     #[test]
     fn probe_changed_bypasses_another_run() {
         let (_, s) = decide(at_probe());
-        let s = observe(s, Seen::Neutral);
+        let s = observe(s, Seen::Neutral, false);
         // Changed again: straight into another full run.
         let mut s = hashed(s, 1, Seen::Wasted);
         for i in 0..BYPASS_RUN {
@@ -213,12 +245,14 @@ mod tests {
     #[test]
     fn useful_hashes_never_bypass() {
         // A video plane: changed, changed, repeated frame (a skip), ...
-        let mut s = 0;
-        for _ in 0..1000 {
-            s = hashed(s, 2, Seen::Wasted);
-            s = hashed(s, 1, Seen::Useful);
+        for high in [false, true] {
+            let mut s = 0;
+            for _ in 0..1000 {
+                s = hashed_hc(s, 2, Seen::Wasted, high);
+                s = hashed_hc(s, 1, Seen::Skipped, high);
+            }
+            assert_eq!(s, 0, "high {high}");
         }
-        assert_eq!(s, 0);
         // A texture that changes every time but goes in part.
         assert_eq!(hashed(0, 1000, Seen::Useful), 0);
         // Neutral uploads neither build nor break a streak.
@@ -226,9 +260,38 @@ mod tests {
         assert_eq!(hashed(s, 100, Seen::Neutral), 3);
     }
 
+    /// High-change rule: a texture that skips one upload in eight still
+    /// reaches the limit; without the rule each skip resets it.
+    #[test]
+    fn rare_skips_bypass_with_the_high_change_rule() {
+        let run = |high: bool| {
+            let mut s = 0;
+            for _ in 0..100 {
+                for _ in 0..7 {
+                    if decide(s).0 == Step::Bypass {
+                        return true;
+                    }
+                    s = hashed_hc(s, 1, Seen::Wasted, high);
+                }
+                if decide(s).0 == Step::Bypass {
+                    return true;
+                }
+                s = hashed_hc(s, 1, Seen::Skipped, high);
+            }
+            false
+        };
+        assert!(run(true));
+        assert!(!run(false));
+        // A partial upload still resets the streak under the rule.
+        let s = hashed_hc(0, 10, Seen::Wasted, true);
+        assert_eq!(hashed_hc(s, 1, Seen::Useful, true), 0);
+        assert_eq!(hashed_hc(s, 1, Seen::Skipped, true), 10 - SKIP_CREDIT);
+    }
+
     #[test]
     fn seen_of_ranks_skip_and_partial_over_miss() {
-        assert_eq!(seen_of(1, 0, true), Seen::Useful);
+        assert_eq!(seen_of(1, 0, true), Seen::Skipped);
+        assert_eq!(seen_of(1, 1, true), Seen::Useful);
         assert_eq!(seen_of(0, 1, true), Seen::Useful);
         assert_eq!(seen_of(0, 0, true), Seen::Wasted);
         assert_eq!(seen_of(0, 0, false), Seen::Neutral);

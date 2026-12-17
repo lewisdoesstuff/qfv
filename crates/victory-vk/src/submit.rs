@@ -1277,6 +1277,7 @@ fn maybe_log_submit_sub() {
                 in_flight_peak = %format_args!("{}/{}/{}", ah[0].0, ah[1].0, ah[2].0),
                 in_flight_mean = %format_args!("{:.0}/{:.0}/{:.0}", ah[0].1, ah[1].1, ah[2].1),
                 pres_ahead = %format_args!("peak={} mean={:.0}", pa.0, pa.1),
+                pump_hold = %crate::submit_hold::report(),
                 "vk submit split outside release_before (10 s totals)"
             );
         }
@@ -1473,6 +1474,11 @@ struct State {
     /// timeline; every value up to it is in Vulkan's hands (or the FIFO).
     ring_tx: u64,
     ring_waited: [u64; 3],
+    /// Pump hold (`submit_hold`): the deadline of the hold in progress (no
+    /// pump has run since it began; the watcher pumps only after it), and
+    /// when the oldest flush job whose work it holds was pushed.
+    hold_until: Option<std::time::Instant>,
+    hold_from: Option<std::time::Instant>,
 }
 
 /// H17a: where a release prelude is done, for the waits of other queues
@@ -1820,6 +1826,10 @@ enum QsubJob {
     /// A flip whose blit is in the submission just before: handed to the
     /// `vk-present` thread.
     Flip(FlipTicket),
+    /// `VICTORY_VK_QSUB_BINDS`: the memory half's sparse bind
+    /// (`vkQueueBindSparse` on the transfer queue), behind every submission
+    /// its waits name; never joined with another job.
+    Bind(crate::mem::sparse::BindCall),
 }
 
 /// H26: a flip in the `vk-qsub` FIFO, announced to the present queue
@@ -2148,6 +2158,11 @@ impl Shared {
                     debug_assert!(false, "a flip in a coalesced run");
                     drop(t);
                 }
+                // Nor a bind (its value must be signalled all the same).
+                QsubJob::Bind(call) => {
+                    debug_assert!(false, "a bind in a coalesced run");
+                    call.call(&self.dev).map_err(|e| e.to_string())?;
+                }
             }
         }
         match lane {
@@ -2177,7 +2192,41 @@ impl Shared {
                 }
                 Ok(())
             }
+            QsubJob::Bind(call) => {
+                crate::submit_qsub::QSUB_BINDS.fetch_add(1, Ordering::Relaxed);
+                call.call(&self.dev).map_err(|e| e.to_string())
+            }
         }
+    }
+
+    /// `VICTORY_VK_QSUB_BINDS`: whether this submitter's memory halves queue
+    /// their binds into the `vk-qsub` FIFO (no `qsub_drain_bind`).
+    fn qsub_binds(&self) -> bool {
+        self.qsub.is_some() && crate::mem::sparse::qsub_binds_on()
+    }
+
+    /// The bind calls this thread's memory half queued
+    /// (`sparse::take_bind_outbox`), into the `vk-qsub` FIFO in order (under
+    /// `st`: behind every submission `sent` counts). Made now without the
+    /// thread.
+    fn post_binds(&self) -> Result<()> {
+        let calls = crate::mem::sparse::take_bind_outbox();
+        let mut first_err = None;
+        for call in calls {
+            match &self.qsub {
+                Some(q) => {
+                    let seq = q.push(QsubJob::Bind(call));
+                    // On the transfer queue and timeline (H35a's partial drain).
+                    self.qsub_transfer_seq.fetch_max(seq, Ordering::Relaxed);
+                }
+                None => {
+                    if let Err(e) = call.call(&self.dev) {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// H24: every queued submission made (and queued flip handed on). Call
@@ -2808,12 +2857,56 @@ impl Shared {
         }
     }
 
+    /// Pump hold (`submit_hold`): why the flush job's pump must go now, or
+    /// `None` to hold it.
+    fn hold_deny(&self, st: &State) -> Option<crate::submit_hold::Deny> {
+        use crate::submit_hold::{Deny, Look};
+        if st.failed.is_some() {
+            return Some(Deny::Off);
+        }
+        let mut present_held = false;
+        let mut sig_words: Vec<usize> = Vec::new();
+        let mut waited_signal = false;
+        for it in st.core.held_items() {
+            match it.work {
+                Work::Present { .. } => present_held = true,
+                Work::Signal { slot, value } => {
+                    sig_words.push(slot.cpu as usize);
+                    waited_signal |= st.waiters.iter().any(|w| {
+                        w.slot.id == slot.id
+                            && w.slot.generation == slot.generation
+                            && w.value <= value
+                    });
+                }
+                _ => {}
+            }
+        }
+        if !waited_signal && !sig_words.is_empty() {
+            waited_signal = crate::submit_hold::title_sleeps_on(&sig_words);
+        }
+        let done: [u64; 3] = std::array::from_fn(|q| self.done[q].load(Ordering::Acquire));
+        let look = Look {
+            backlog_ns: crate::submit_hold::backlog_ns(&st.sent, &done),
+            present_held,
+            waited_signal,
+            deadline_passed: st
+                .hold_until
+                .is_some_and(|d| std::time::Instant::now() >= d),
+        };
+        crate::submit_hold::decide(&look, crate::submit_hold::hold_ns())
+    }
+
     /// Gives every queue's releasable head items to Vulkan, until nothing
     /// moves. Returns any `PresentOp`s to flip *after* dropping `st` via
     /// [`flip_presents`](Self::flip_presents). A failure is kept: every later
     /// call returns it.
     fn pump(&self, st: &mut State) -> Result<Vec<(usize, crate::device::present::PresentOp)>> {
         crate::pipe::phase(crate::pipe::Phase::Pump);
+        // Whoever pumps hands out what a hold kept back.
+        st.hold_until = None;
+        if let Some(from) = st.hold_from.take() {
+            crate::submit_hold::note_latency(from.elapsed().as_nanos() as u64);
+        }
         if let Some(pq) = &self.present_q
             && let Some(e) = pq.take_failed()
         {
@@ -3118,13 +3211,19 @@ impl Shared {
             // The binds are flushed inside `before`, always signalling
             // (agreed 12-02), so the value is handed as soon as it is given.
             let given = *sent;
+            // `VICTORY_VK_QSUB_BINDS`: the bind goes into the `vk-qsub` FIFO
+            // behind every submission `given` counts (FIFO order is the
+            // drain's guarantee), and `vkQueueBindSparse` runs there.
+            let qbinds = self.qsub_binds();
             let mut reserve = || {
                 // H24: the bind goes to the transfer queue directly, waiting
                 // on `given` and the transfer timeline's previous value:
                 // every queued submission first, so those are in Vulkan's
                 // hands (no wait before its signal). Called at most once a
                 // release, only when binds are pending.
-                self.qsub_drain_bind();
+                if !qbinds {
+                    self.qsub_drain_bind();
+                }
                 // What Vulkan has (never this batch: it waits on the bind).
                 let readers = given;
                 let t = core.transfer_value();
@@ -3141,7 +3240,17 @@ impl Shared {
             // card has work to drain (`bind_after_dma_on`).
             let defer_remap = crate::mem::release::bind_after_dma_on() && self.card_busy(&given);
             let t_before = std::time::Instant::now();
-            let mut p = mem.before_opts(dev, &refs, frame, skip_hot, defer_remap, &mut reserve)?;
+            let r = if qbinds {
+                crate::mem::sparse::with_bind_outbox(|| {
+                    mem.before_opts(dev, &refs, frame, skip_hot, defer_remap, &mut reserve)
+                })
+            } else {
+                mem.before_opts(dev, &refs, frame, skip_hot, defer_remap, &mut reserve)
+            };
+            // Queued even when `before` failed: its value is reserved.
+            let posted = self.post_binds();
+            let mut p = r?;
+            posted?;
             cg::host(cg::Host::MemBefore, t_before);
             p.skip_ring_sync = skip_ring;
             p.queue_idx = qi as u8;
@@ -3189,8 +3298,11 @@ impl Shared {
                 let mut reserve = || {
                     // As above: every queued submission first (the ring DMA
                     // just pushed among them), then the bind on the transfer
-                    // queue, waiting on what Vulkan has.
-                    self.qsub_drain_bind();
+                    // queue, waiting on what Vulkan has (or, with
+                    // `VICTORY_VK_QSUB_BINDS`, behind them in the FIFO).
+                    if !qbinds {
+                        self.qsub_drain_bind();
+                    }
                     let t = core.transfer_value();
                     TransferSlot {
                         queue: transfer,
@@ -3201,7 +3313,16 @@ impl Shared {
                         done: self.done_now(),
                     }
                 };
-                mem.flush_deferred(dev, &mut p, &mut reserve)?;
+                let r = if qbinds {
+                    crate::mem::sparse::with_bind_outbox(|| {
+                        mem.flush_deferred(dev, &mut p, &mut reserve)
+                    })
+                } else {
+                    mem.flush_deferred(dev, &mut p, &mut reserve)
+                };
+                let posted = self.post_binds();
+                r?;
+                posted?;
             }
             if let Some(v) = p.binds_at {
                 sent[2] = sent[2].max(v);
@@ -3862,6 +3983,8 @@ fn watch(sh: Arc<Shared>) {
     let mut was_dry = [true; 3];
     // The completed values at the last look ([`COMPLETED_HOOK`]).
     let mut was_done = [0u64; 3];
+    // Pump hold: the card's ns per item, per queue.
+    let mut rate = crate::submit_hold::RateMeter::new();
     while !sh.stop.load(Ordering::Acquire) {
         let done = match sh.completed() {
             Ok(done) => {
@@ -3896,8 +4019,12 @@ fn watch(sh: Arc<Shared>) {
             st.core.completed(done.0);
             let mut flips = Vec::new();
             if st.core.any_held() {
-                // A failure is kept in `failed` for the title's next call.
-                if let Ok(ops) = sh.pump(&mut st) {
+                // Pump hold: not before its deadline (the held flush job's
+                // own pump, or the next one, hands its work out).
+                if st.hold_until.is_some_and(|d| std::time::Instant::now() < d) {
+                    crate::submit_hold::note_watch_skip();
+                } else if let Ok(ops) = sh.pump(&mut st) {
+                    // A failure is kept in `failed` for the title's next call.
                     flips = ops;
                 }
                 sh.dump_stuck(&mut st, done);
@@ -3906,6 +4033,7 @@ fn watch(sh: Arc<Shared>) {
             let busy = st.core.any_held() || !st.waiters.is_empty();
             (busy, st.core.handed(), st.core.blocked_heads(), flips)
         };
+        rate.note(&handed, &done.0);
         let _ = sh.flip_presents(flips);
         note_card_idle(&handed, &done.0);
         let edges = dry_edges(&mut was_dry, &handed, &done.0);
@@ -4109,8 +4237,9 @@ impl Submitter {
         let watcher = std::thread::Builder::new()
             .name("vk-submit-watch".into())
             .spawn(move || {
-                // Wave 35: keep epoch retire + copy-back prefetch above normal (prio 9).
-                crate::set_current_thread_priority(1);
+                // Wave 35: keep epoch retire + copy-back prefetch raised
+                // (`VICTORY_VK_SUBMIT_PRIO`, default HIGHEST).
+                crate::raise_gating_thread();
                 watch(w)
             })
             .map_err(|e| Error::Other(format!("watcher thread: {e}")))?;
@@ -4127,7 +4256,7 @@ impl Submitter {
                 .name("vk-qsub".into())
                 .spawn(move || {
                     // As the submitting thread it stands in for.
-                    crate::set_current_thread_priority(1);
+                    crate::raise_gating_thread();
                     // H29: adjacent submissions to one queue in one call.
                     crate::submit_qsub::run_coalesced(
                         &q,
@@ -4150,7 +4279,7 @@ impl Submitter {
                 .name("vk-present".into())
                 .spawn(move || {
                     // As the title's submitting thread it stands in for.
-                    crate::set_current_thread_priority(1);
+                    crate::raise_gating_thread();
                     crate::submit_present::run(&pq, |(qi, op)| {
                         if let Some(pres_q) = dedicated {
                             w.queue_present_on(qi, pres_q, &op, false)
@@ -4439,7 +4568,48 @@ impl Submitter {
         if !signals.is_empty() {
             note_single_pump(signals.len());
         }
-        let r = sh.pump(&mut st).map(|flips| {
+        // Pump hold (`submit_hold`): with the card well ahead, the next
+        // pumping job may carry this work (one memory half for both).
+        let carried = if crate::submit_hold::on() && crate::pipe::may_hold() {
+            // Before the look at title waiters: a nudge after it ends the hold.
+            let g0 = crate::pipe::hold_gen();
+            let pushed = crate::pipe::job_pushed_at();
+            if let Some(p) = pushed {
+                st.hold_from = Some(st.hold_from.map_or(p, |f| f.min(p)));
+            }
+            match sh.hold_deny(&st) {
+                Some(d) => {
+                    crate::submit_hold::note_deny(d);
+                    false
+                }
+                None => {
+                    let deadline = *st.hold_until.get_or_insert_with(|| {
+                        std::time::Instant::now() + crate::submit_hold::wait()
+                    });
+                    drop(st);
+                    let t = std::time::Instant::now();
+                    crate::pipe::phase(crate::pipe::Phase::Hold);
+                    let end = crate::pipe::hold_wait(deadline, g0);
+                    st = lock(&sh.st);
+                    crate::pipe::phase(crate::pipe::Phase::ExecLocked);
+                    // Carried only if no pump ran meanwhile (it took the
+                    // hold) and nothing now forbids it.
+                    let carried = end == crate::pipe::HoldEnd::Follows
+                        && st.hold_until.is_some()
+                        && sh.hold_deny(&st).is_none();
+                    crate::submit_hold::note_hold(end, t.elapsed(), carried);
+                    carried
+                }
+            }
+        } else {
+            false
+        };
+        let r = if carried {
+            Ok(Vec::new())
+        } else {
+            sh.pump(&mut st)
+        };
+        let r = r.map(|flips| {
             let sigs: Vec<GpuEpoch> = sig_values.iter().map(|&v| epoch_with(&st, qi, v)).collect();
             (epoch_with(&st, qi, last), sigs, flips)
         });
@@ -4649,6 +4819,8 @@ impl Submitter {
             });
             st.kick = true;
         }
+        // A held pump may carry the signal this waits for: it goes now.
+        crate::pipe::nudge_hold();
         self.sh.cv.notify_all();
         self.sh.fire_waiters();
     }

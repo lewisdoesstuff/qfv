@@ -584,7 +584,7 @@ pub(crate) fn ring_ww_line() -> String {
 /// copy the card runs first (every batch waits for the last ring DMA on the
 /// transfer timeline), exactly as before. A page written after the drain
 /// is a later take's (its kernel bit stays set). A take whose drain is not
-/// done in [`PREFETCH_WAIT`] drains itself, as before.
+/// done in [`prefetch_wait`] drains itself, as before.
 ///
 /// **Locks.** The helper takes only the hub (a leaf) and the prefetch
 /// state's own mutex, never both at once; the take waits on the prefetch
@@ -604,9 +604,20 @@ pub(crate) fn ring_ww_async() -> bool {
     })
 }
 
-/// The longest a take waits for its prefetch before draining itself.
+/// The longest a take waits for its prefetch before draining itself:
+/// `VICTORY_VK_RING_WW_WAIT_US`, default 2,000 (was 100 ms: a helper not
+/// yet scheduled on a busy CPU held `vk-pipe-submit` 10-25 ms, run 2420).
 #[cfg(all(windows, feature = "vk"))]
-const PREFETCH_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+fn prefetch_wait() -> std::time::Duration {
+    static W: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        let us = std::env::var("VICTORY_VK_RING_WW_WAIT_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(2_000);
+        std::time::Duration::from_micros(us)
+    })
+}
 
 /// The prefetch requests: the last generation asked for and the last one
 /// drained (the helper drains the latest asked, so `done` may skip some);
@@ -651,7 +662,7 @@ fn prefetch_lock() -> std::sync::MutexGuard<'static, Prefetch> {
 fn prefetch_report() -> String {
     let d: [u64; 8] = std::array::from_fn(|i| PREFETCH_DIAG[i].swap(0, Relaxed));
     format!(
-        "ww_async=on={} kicks={} early_kicks={} drains={} drain_ms={:.0} used={} ready={} ring_ww_wait_ms={:.1} timeouts={}",
+        "ww_async=on={} kicks={} early_kicks={} drains={} drain_ms={:.0} used={} ready={} ring_ww_wait_ms={:.1} timeouts={} wait_cap_us={}",
         ring_ww_async(),
         d[0],
         d[6],
@@ -660,7 +671,8 @@ fn prefetch_report() -> String {
         d[3],
         d[7],
         d[4] as f64 / 1e6,
-        d[5]
+        d[5],
+        prefetch_wait().as_micros()
     )
 }
 
@@ -681,6 +693,10 @@ fn prefetch_helper() -> bool {
 
 #[cfg(all(windows, feature = "vk"))]
 fn prefetch_loop() {
+    // `vk-pipe-submit` waits on this thread: at the gating chain's priority
+    // (`VICTORY_VK_SUBMIT_PRIO`, default HIGHEST), not NORMAL under the
+    // title's job threads (run 2420: 10-25 ms waits on a busy CPU).
+    victory_vk::raise_gating_thread();
     loop {
         let gen_ = {
             let mut g = prefetch_lock();
@@ -768,7 +784,7 @@ pub(crate) fn ring_prefetch_kick(k: RingPrefetch) {
 use victory_vk::submit::RingPrefetch;
 
 /// [`take_vk_ring_vram_dirty_spans`] for the release hook: waits (at most
-/// [`PREFETCH_WAIT`]) for a drain that covers this release's `need`, then
+/// [`prefetch_wait`]) for a drain that covers this release's `need`, then
 /// takes the spans with no syscall of its own; with none asked (or the wait
 /// run out), as before. Also returns the ns it waited.
 #[cfg(all(windows, feature = "vk"))]
@@ -784,7 +800,7 @@ pub(crate) fn take_vk_ring_vram_dirty_spans_prefetched() -> (Vec<(u64, u64)>, u6
             PREFETCH_DIAG[7].fetch_add(1, Relaxed);
         }
         while g.done_seq < need {
-            let left = PREFETCH_WAIT.saturating_sub(t.elapsed());
+            let left = prefetch_wait().saturating_sub(t.elapsed());
             if left.is_zero() {
                 break;
             }

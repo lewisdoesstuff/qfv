@@ -1612,6 +1612,9 @@ mod coalesce {
                 let depth = super::env_u64("VICTORY_VK_PIPE_DEPTH", 8).clamp(1, 32) as usize;
                 match PipeQueue::new("vk-pipe-submit", depth, || {
                     super::IN_FLUSH.with(|c| c.set(true));
+                    // The gating chain's priority (`VICTORY_VK_SUBMIT_PRIO`,
+                    // default HIGHEST), before cores notes it.
+                    victory_vk::raise_gating_thread();
                     // Wave 29: its kept core and priority from the start.
                     crate::cores::place_current();
                 }) {
@@ -1627,6 +1630,7 @@ mod coalesce {
                         tracing::info!(
                             depth,
                             hang_ms,
+                            submit_prio = victory_vk::submit_thread_priority(),
                             lock_rank = victory_vk::lockrank::checking(),
                             "vk: pipelined submit v2 on: coalesced \
                              flushes are submitted on vk-pipe-submit; queue and CPU waits do \

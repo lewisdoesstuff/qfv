@@ -101,6 +101,9 @@ pub(crate) static QSUB_JOINED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2]
 /// ns in vkQueueSubmit2 (all jobs), ns waiting for the lane locks, peak
 /// depth, jobs dropped after a failure]`.
 pub(crate) static QSUB_DIAG: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// `VICTORY_VK_QSUB_BINDS`: sparse binds made on the thread (the 10 s line's
+/// `binds=`).
+pub(crate) static QSUB_BINDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) const D_JOBS: usize = 0;
 pub(crate) const D_SUBMITS: usize = 1;
 pub(crate) const D_FLIPS: usize = 2;
@@ -153,7 +156,7 @@ pub(crate) fn take_report(on: bool) -> String {
     let d: [u64; 9] = std::array::from_fn(|i| QSUB_DIAG[i].swap(0, Ordering::Relaxed));
     let j: [u64; 2] = std::array::from_fn(|i| QSUB_JOINED[i].swap(0, Ordering::Relaxed));
     format!(
-        "on={on} jobs={} submits={} flips={} drains={} drain_ms={:.1} call_ms={:.0} lock_ms={:.1} peak={} dropped={} joined={}/{} drains_by={} bind_part_free={}",
+        "on={on} jobs={} submits={} flips={} drains={} drain_ms={:.1} call_ms={:.0} lock_ms={:.1} peak={} dropped={} joined={}/{} drains_by={} bind_part_free={} binds={} qsub_binds={}",
         d[D_JOBS],
         d[D_SUBMITS],
         d[D_FLIPS],
@@ -166,7 +169,9 @@ pub(crate) fn take_report(on: bool) -> String {
         j[0],
         j[1],
         by.join("/"),
-        BIND_PART_FREE.swap(0, Ordering::Relaxed)
+        BIND_PART_FREE.swap(0, Ordering::Relaxed),
+        QSUB_BINDS.swap(0, Ordering::Relaxed),
+        crate::mem::sparse::qsub_binds_on()
     )
 }
 

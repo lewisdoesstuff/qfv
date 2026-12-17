@@ -2838,6 +2838,7 @@ impl TexHookStats {
             hash_skip_n,
             hashed_mb,
             hash_adaptive = stream_write::on(),
+            hash_high_chg = stream_write::high_chg_on(),
             hash_bypass_n,
             hash_bypass_mb,
             narrow_mb,

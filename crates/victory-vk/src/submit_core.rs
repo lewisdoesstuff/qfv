@@ -186,6 +186,11 @@ impl Core {
         self.q.iter().any(|q| !q.held.is_empty())
     }
 
+    /// Every queue's items not yet given out (pump hold's look).
+    pub fn held_items(&self) -> impl Iterator<Item = &Item> {
+        self.q.iter().flat_map(|q| q.held.iter())
+    }
+
     /// The epoch of value `v` on `qi`: `v` there and the other queues'
     /// handed values (the guarantee to vk-mem, 12-02).
     pub fn epoch_with(&self, qi: usize, v: u64) -> [u64; 3] {

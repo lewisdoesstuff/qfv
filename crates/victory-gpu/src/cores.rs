@@ -968,8 +968,19 @@ mod sys {
         // Only the threads raised are ever given a priority (others may
         // change their own: the texture audit does).
         if t.raise {
+            // The submitting threads at the gating chain's level
+            // (`VICTORY_VK_SUBMIT_PRIO`, default HIGHEST), the rest above
+            // normal at least.
+            #[cfg(feature = "vk")]
+            let floor = if t.role == Role::Submit {
+                victory_vk::submit_thread_priority().max(THREAD_PRIORITY_ABOVE_NORMAL)
+            } else {
+                THREAD_PRIORITY_ABOVE_NORMAL
+            };
+            #[cfg(not(feature = "vk"))]
+            let floor = THREAD_PRIORITY_ABOVE_NORMAL;
             let prio = if p.raise {
-                t.priority.max(THREAD_PRIORITY_ABOVE_NORMAL)
+                t.priority.max(floor)
             } else {
                 t.priority
             };

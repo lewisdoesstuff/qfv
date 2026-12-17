@@ -156,7 +156,11 @@ pub fn install(
         Ok(()) => {
             INSTALLED.store(true, Ordering::Release);
             #[cfg(feature = "vk")]
-            victory_vk::submit::set_completed_hook(wake_sleepers);
+            {
+                victory_vk::submit::set_completed_hook(wake_sleepers);
+                // Pump hold: a held title `Signal` someone sleeps on goes.
+                victory_vk::submit_hold::set_title_sleep_words(sleep_words);
+            }
             tracing::info!(
                 "fence wait: the title's wait at +{:#x} sleeps on the fence word ({NAME}; from clancy-larp)",
                 site.rva
@@ -187,6 +191,9 @@ impl Sleeping {
             w.compare_exchange(0, addr, Ordering::SeqCst, Ordering::Relaxed)
                 .is_ok()
         });
+        // A held pump (vk `submit_hold`) may carry this word's signal.
+        #[cfg(feature = "vk")]
+        victory_vk::pipe::nudge_hold();
         Sleeping(entry)
     }
 }
@@ -213,6 +220,20 @@ pub(crate) fn wake(addr: *const AtomicU64) {
     if SLEEPERS.load(Ordering::Relaxed) != 0 {
         // SAFETY: an address is only a key here; nothing is read through it.
         unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(addr.cast()) };
+    }
+}
+
+/// The words title threads sleep on now (vk `submit_hold`'s look).
+#[cfg(feature = "vk")]
+fn sleep_words(f: &mut dyn FnMut(usize)) {
+    if SLEEPERS.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    for w in &WAITING {
+        let addr = w.load(Ordering::Acquire);
+        if addr != 0 {
+            f(addr);
+        }
     }
 }
 

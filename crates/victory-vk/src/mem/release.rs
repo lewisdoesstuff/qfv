@@ -2010,7 +2010,14 @@ impl MemRelease {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         let w = pool.remap_waits(readers, slot.done, pinned, &|_, was| src.of(was));
-        pool.flush_with(dev, &slot, w.full.is_none().then_some(w.wait))?;
+        let call = pool.prepare_flush(&slot, w.full.is_none().then_some(w.wait));
+        if crate::mem::sparse::bind_outbox_on() {
+            // `VICTORY_VK_QSUB_BINDS`: the submitter moves it into the
+            // `vk-qsub` FIFO, behind every submission `reserve` counted.
+            crate::mem::sparse::post_bind(call);
+        } else {
+            call.call(dev)?;
+        }
         Ok(Some(slot.value))
     }
 
