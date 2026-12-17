@@ -3662,6 +3662,45 @@ fn next_kept_cap_w27b(
     (gentle.max(held), gentle < held)
 }
 
+/// W4 (`VICTORY_VK_KEPT_GROW_HOLD`, on; `=0`: the cap grows back to
+/// [`kept_cap`] after every trim, as before): once VRAM pressure has
+/// trimmed the kept side, the cap grows back only to
+/// [`kept_ceiling_after_pressure`] (Wave 27B's held floor), never to the
+/// full cap again.
+///
+/// **Why.** 4K `dock-walk` (runs 2420 / 2423, 33df421ed / 955908b8a): the
+/// cap saw-toothed 1024 -> 1536 -> 1024 MiB all run. Each climb (64 MiB a
+/// 500 ms tick with no pressure) filled the card to the residency high
+/// watermark (13.85 of 15.1 GB); the title's own allocations then pushed
+/// WDDM to page, the process committed +1.2 GB and took 21-23 k page
+/// faults a second (4-6 k otherwise), the card idled 4.1 ms a frame behind
+/// the starved CPU (1.8-1.9 otherwise), and that lap's seg1 ran 34.2-35.1
+/// ms against 32.5-33.0 for a lap the cap stayed at 1 GiB; then the
+/// pressure trimmed it back to 1 GiB, which is what the kept side holds
+/// between climbs anyway. A card that never feels pressure keeps the
+/// full cap.
+fn kept_grow_hold_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_VK_KEPT_GROW_HOLD").is_none_or(|v| v != "0");
+        tracing::info!(
+            on,
+            "mips: W4 kept grow hold (after VRAM pressure the kept cap regrows to 1 GiB at most)"
+        );
+        on
+    })
+}
+
+/// The most the kept cap grows back to (bytes; `u64::MAX` until the first
+/// pressure under [`kept_grow_hold_on`]).
+static KEPT_CEILING: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// [`KEPT_CEILING`] once the pressure has come: the held floor (never over
+/// the cap).
+fn kept_ceiling_after_pressure(max_cap: u64) -> u64 {
+    max_cap.min(W27B_HELD_FLOOR)
+}
+
 fn next_kept_cap(cur_cap: u64, max_cap: u64, kept_bytes: u64, pressure_bytes: u64) -> u64 {
     let floor = max_cap.min(KEPT_TRIM_FLOOR_BYTES);
     if pressure_bytes > 0 {
@@ -3698,11 +3737,17 @@ pub(crate) fn note_vram_pressure(pressure_bytes: u64, now_ms: u64, acute: bool) 
     let cur = KEPT_DYNAMIC_CAP.load(Relaxed).min(max_cap);
     if pressure_bytes == 0 {
         KEPT_TRIM_PRESSURED.store(0, Relaxed);
-        if cur < max_cap {
-            let next = next_kept_cap(cur, max_cap, 0, 0);
+        let grow_to = max_cap.min(KEPT_CEILING.load(Relaxed));
+        if cur < grow_to {
+            let next = next_kept_cap(cur, grow_to, 0, 0);
             KEPT_DYNAMIC_CAP.store(next, Relaxed);
         }
         return;
+    }
+    if w27b && kept_grow_hold_on() {
+        // W4: past the first pressure the cap grows back to the held floor
+        // at most (see `kept_grow_hold_on`).
+        KEPT_CEILING.fetch_min(kept_ceiling_after_pressure(max_cap), Relaxed);
     }
     // W27B: a trigger long after the last one starts a new row.
     let last_trigger = KEPT_TRIM_LAST_TRIGGER_MS.swap(now_ms.max(1), Relaxed);
@@ -4348,6 +4393,29 @@ mod tests {
         let c3 = next_kept_cap(c2, max, 512 << 20, 0);
         assert_eq!(c3, (512 + 64) << 20);
         assert_eq!(next_kept_cap(max, max, max, 0), max);
+    }
+
+    // W4: after pressure the cap regrows to the held floor at most; a cap
+    // under it still recovers to it.
+    #[test]
+    fn kept_cap_regrows_only_to_the_held_floor_after_pressure() {
+        let max: u64 = 1536 << 20;
+        let ceiling = kept_ceiling_after_pressure(max);
+        assert_eq!(ceiling, 1024 << 20);
+        // A small cap is never raised by the ceiling.
+        assert_eq!(kept_ceiling_after_pressure(512 << 20), 512 << 20);
+        let grow_to = max.min(ceiling);
+        let mut c: u64 = 768 << 20;
+        for _ in 0..64 {
+            c = next_kept_cap(c, grow_to, 0, 0);
+        }
+        assert_eq!(c, ceiling);
+        // Without a pressure seen (ceiling u64::MAX) the full cap comes back.
+        let mut c: u64 = 768 << 20;
+        for _ in 0..64 {
+            c = next_kept_cap(c, max.min(u64::MAX), 0, 0);
+        }
+        assert_eq!(c, max);
     }
 
     // Wave 11B: the gentle trim steps 128 MiB a tick whatever the pressure,
