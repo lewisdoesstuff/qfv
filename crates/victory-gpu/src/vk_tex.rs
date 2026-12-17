@@ -7054,6 +7054,7 @@ impl Textures {
         // The submit path's switches, as the in-run A/B has them now (each
         // takes effect from the next pump; a plain run reads the default).
         victory_vk::submit::set_pump_mem(crate::toggled!("VICTORY_VK_PUMP_MEM", on));
+        victory_vk::submit_hold::set_pump_hold(crate::toggled!("VICTORY_VK_PUMP_HOLD", on));
         victory_mem::guard::set_keep_open(crate::toggled!("VICTORY_VK_KEEP_OPEN", on));
         victory_vk::tex::set_class_a_wc_scratch(class_a_wc_scratch_on());
         // H24: the submitter's 10 s `hook_split` (the ring sync with its

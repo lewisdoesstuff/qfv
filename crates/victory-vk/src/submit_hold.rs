@@ -37,17 +37,33 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// The switch (on unless `=0` / `off`).
+/// The switch (on unless `=0` / `off`), or what [`set_pump_hold`] said
+/// last (the glue's in-run A/B).
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("VICTORY_VK_PUMP_HOLD")
-                .as_deref()
-                .map(str::trim),
-            Ok("0") | Ok("off")
-        )
-    })
+    match SET.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| {
+                !matches!(
+                    std::env::var("VICTORY_VK_PUMP_HOLD")
+                        .as_deref()
+                        .map(str::trim),
+                    Ok("0") | Ok("off")
+                )
+            })
+        }
+    }
+}
+
+/// 0: the environment decides; 1: off; 2: on.
+static SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`on`] from the glue's in-run A/B switch (called at each release;
+/// a flush job reads it as it decides).
+pub fn set_pump_hold(on: bool) {
+    SET.store(if on { 2 } else { 1 }, Relaxed);
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
