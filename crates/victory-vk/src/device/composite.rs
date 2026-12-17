@@ -56,6 +56,7 @@ use ash::vk;
 
 use crate::device::Device;
 use crate::error::{Error, Result};
+use crate::shader::pipeline::WithRobustness;
 
 /// `VICTORY_VK_PRESENT_PLANES`: a present's interface plane is laid over the
 /// picture (on; `=0` off: plane 0 alone, as before). Read once.
@@ -355,15 +356,19 @@ impl Composite {
             return Some(p);
         }
         let d = &self.dev.device;
+        let mut rob_vs = crate::shader::pipeline::robustness(false);
+        let mut rob_fs = crate::shader::pipeline::robustness(false);
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
                 .module(self.vs)
-                .name(c"main"),
+                .name(c"main")
+                .with_robustness(&mut rob_vs),
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(self.fs)
-                .name(c"main"),
+                .name(c"main")
+                .with_robustness(&mut rob_fs),
         ];
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
