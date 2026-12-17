@@ -5,6 +5,8 @@
 
 pub mod cache;
 pub mod layout;
+// Guard-tree simplification (`VICTORY_SHADER_GUARD_SIMPLIFY`).
+pub mod guard_simplify;
 // Mesh output store placement (`VICTORY_SHADER_MESH_HOIST`).
 pub mod mesh_hoist;
 pub mod pipeline;

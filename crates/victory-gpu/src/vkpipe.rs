@@ -939,6 +939,7 @@ fn root_to_spirv_layout(root: &RootLayout) -> victory_shader::emit_spirv::SpirvL
 mod test_spirv;
 
 /// What a stage's SPIR-V is made from.
+#[derive(Clone, Copy)]
 enum Source<'a> {
     /// A title program: its console container, which the direct emitter reads,
     /// and its host DXIL, which only keys the translation cache (the key is
@@ -1037,6 +1038,91 @@ fn mesh_hoist(words: Vec<u32>) -> Vec<u32> {
     out
 }
 
+/// [`revision`] or [`mesh_revision`] with `guard_simplify::KEY_SALT`: the
+/// key of a stage the guard-tree pass rewrote (and, with no SPIR-V, the
+/// mark that the pass left that stage as it was).
+fn guard_revision(mesh: bool) -> &'static str {
+    use victory_vk::shader::guard_simplify::KEY_SALT;
+    static REV: OnceLock<String> = OnceLock::new();
+    static MESH: OnceLock<String> = OnceLock::new();
+    if mesh {
+        MESH.get_or_init(|| format!("{}{KEY_SALT}", mesh_revision()))
+    } else {
+        REV.get_or_init(|| format!("{}{KEY_SALT}", revision()))
+    }
+}
+
+/// Stages the guard-tree pass looked at (past its gate), those it changed,
+/// their bool tree nodes before and after, the pass runs made (not read
+/// from the cache) and their microseconds.
+static GUARD: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// `s` with its guard trees simplified (`victory_vk::shader::guard_simplify`)
+/// and the key it goes by when the pass changed it, else `s` itself and
+/// `None`. A stage the gate lets in is looked up under `salted()`: the
+/// cache keeps its rewrite there, or an entry with no words when the pass
+/// left it as it was, so the pass runs once per stage. Logged for the first
+/// run and every 50th.
+fn guard_simplify(
+    b: &Backend,
+    s: Spirv,
+    salted: impl FnOnce() -> Key,
+) -> (Spirv, Option<[u8; 32]>) {
+    use victory_vk::shader::guard_simplify as gs;
+    if !gs::gated(&s.words) {
+        return (s, None);
+    }
+    GUARD[0].fetch_add(1, Ordering::Relaxed);
+    let key = salted();
+    if let Some(hit) = b.cache.get(&key) {
+        if hit.words.is_empty() {
+            return (s, None);
+        }
+        GUARD[1].fetch_add(1, Ordering::Relaxed);
+        return (hit, Some(key.0));
+    }
+    let t = std::time::Instant::now();
+    let made = gs::simplify(&s.words);
+    let us = t.elapsed().as_micros() as u64;
+    let n = GUARD[4].fetch_add(1, Ordering::Relaxed) + 1;
+    GUARD[5].fetch_add(us, Ordering::Relaxed);
+    let (out, stored, key_out) = match made {
+        Some((words, st)) => {
+            GUARD[1].fetch_add(1, Ordering::Relaxed);
+            GUARD[2].fetch_add(u64::from(st.nodes_before), Ordering::Relaxed);
+            GUARD[3].fetch_add(u64::from(st.nodes_after), Ordering::Relaxed);
+            let out = Spirv {
+                words,
+                wave_size: s.wave_size,
+            };
+            (out, None, Some(key.0))
+        }
+        None => {
+            let mark = Spirv {
+                words: Vec::new(),
+                wave_size: s.wave_size,
+            };
+            (s, Some(mark), None)
+        }
+    };
+    if let Err(e) = b.cache.put(&key, stored.as_ref().unwrap_or(&out)) {
+        tracing::debug!(error = %e, "vk: guard-simplified translation not cached");
+    }
+    if n == 1 || n.is_multiple_of(50) {
+        tracing::info!(
+            runs = n,
+            gated = GUARD[0].load(Ordering::Relaxed),
+            changed = GUARD[1].load(Ordering::Relaxed),
+            nodes_before = GUARD[2].load(Ordering::Relaxed),
+            nodes_after = GUARD[3].load(Ordering::Relaxed),
+            total_us = GUARD[5].load(Ordering::Relaxed),
+            last_us = us,
+            "vk guard simplify (VICTORY_SHADER_GUARD_SIMPLIFY=0 off): bool guard trees rewritten smaller"
+        );
+    }
+    (out, key_out)
+}
+
 /// SPIR-V for one stage from the direct emitter (`victory-shader`'s
 /// `emit_spirv`; the only route since stage 1 of the 12-11 cleanup removed
 /// dxil-spirv): deduplicated in memory by `Key` (Wave 47: reclaims ~3+ GiB of
@@ -1060,19 +1146,26 @@ fn convert(
     // apart; every other stage keeps its key and its SPIR-V.
     let hoist = stage == Stage::Mesh && victory_vk::shader::mesh_hoist::enabled();
     let rev = if hoist { mesh_revision() } else { revision() };
-    static INTERN: LazyLock<Mutex<HashMap<[u8; 32], Weak<Spirv>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    let key = match &source {
+    // `VICTORY_SHADER_GUARD_SIMPLIFY` (on by default): a stage with bloated
+    // guard trees is rewritten after the cache (`guard_simplify`); only a
+    // stage it changes goes by another key, and the cache keeps the
+    // emitter's SPIR-V under this one.
+    let simplify = victory_vk::shader::guard_simplify::enabled();
+    let key_of = |rev: &str| match source {
         Source::Title { dxil, .. } => Key::new(dxil, stage, root, target, rev),
-        Source::Rect { vs, ps } => Key::new(&rect_key_program(vs, *ps), stage, root, target, rev),
+        Source::Rect { vs, ps } => Key::new(&rect_key_program(vs, ps), stage, root, target, rev),
     };
-    if let Some(hit) = INTERN
+    // The emitter's key to the stage and the key it goes by.
+    type Interned = HashMap<[u8; 32], (Weak<Spirv>, [u8; 32])>;
+    static INTERN: LazyLock<Mutex<Interned>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = key_of(rev);
+    if let Some((hit, k)) = INTERN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key.0)
-        .and_then(Weak::upgrade)
+        .and_then(|(w, k)| Some((w.upgrade()?, *k)))
     {
-        return Ok((hit, key.0));
+        return Ok((hit, k));
     }
     let s = if let Some(s) = b.cache.get(&key) {
         s
@@ -1120,13 +1213,19 @@ fn convert(
         }
         s
     };
+    let (s, simplified) = if simplify {
+        guard_simplify(b, s, || key_of(guard_revision(hoist)))
+    } else {
+        (s, None)
+    };
+    let final_key = simplified.unwrap_or(key.0);
     let mut map = INTERN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(hit) = map.get(&key.0).and_then(Weak::upgrade) {
-        return Ok((hit, key.0));
+    if let Some((hit, k)) = map.get(&key.0).and_then(|(w, k)| Some((w.upgrade()?, *k))) {
+        return Ok((hit, k));
     }
     let arc = Arc::new(s);
-    map.insert(key.0, Arc::downgrade(&arc));
-    Ok((arc, key.0))
+    map.insert(key.0, (Arc::downgrade(&arc), final_key));
+    Ok((arc, final_key))
 }
 
 /// One shader's stage, translated with its part of the push block at `base`.

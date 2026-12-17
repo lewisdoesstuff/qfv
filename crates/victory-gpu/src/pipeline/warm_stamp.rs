@@ -186,6 +186,14 @@ pub fn effective_switches(
     if !victory_vk::shader::mesh_hoist::switch_on(get("VICTORY_SHADER_MESH_HOIST").as_deref()) {
         parts.push("mesh-hoist=0".into());
     }
+    // `VICTORY_SHADER_GUARD_SIMPLIFY` (on by default) re-keys the stages it
+    // rewrites: stamped the same way, only when off.
+    #[cfg(feature = "vk")]
+    if !victory_vk::shader::guard_simplify::switch_on(
+        get("VICTORY_SHADER_GUARD_SIMPLIFY").as_deref(),
+    ) {
+        parts.push("guard-simplify=0".into());
+    }
     let raw = switches_line(RAW_SWITCHES, get);
     if !raw.is_empty() {
         parts.push(raw);
