@@ -1127,15 +1127,25 @@ pub struct Feedback {
 impl Feedback {
     fn of(f: &vk::PipelineCreationFeedback) -> Feedback {
         let valid = f.flags.contains(vk::PipelineCreationFeedbackFlags::VALID);
-        Feedback {
+        let fb = Feedback {
             valid,
             hit: valid
                 && f.flags
                     .contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT),
             ns: if valid { f.duration } else { 0 },
+        };
+        if !fb.hit {
+            // A create the driver did not report as a cache hit (or did not
+            // report at all) may have added to the blob.
+            DRIVER_MISSES.fetch_add(1, Ordering::Relaxed);
         }
+        fb
     }
 }
+
+/// Creates not reported as `APPLICATION_PIPELINE_CACHE_HIT` (W5): what can
+/// make the driver's blob worth saving again ([`save_blob_now_and_then`]).
+static DRIVER_MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// How a library is made: extra create flags (the GPU test's
 /// `FAIL_ON_PIPELINE_COMPILE_REQUIRED`) and, for a diagnostic only, the
@@ -2307,7 +2317,32 @@ fn save_blob_now_and_then(sh: &Shared) {
         }
     });
     let count = MADE.fetch_add(1, Ordering::Relaxed) + 1;
-    if count < min_made {
+    // W5 (`VICTORY_VK_CACHE_SAVE_HITS=1`: count every job, as before): only
+    // creates the driver did not serve from the cache count toward a save.
+    // 4K dock-walk (run 2421, a warm 1.2 GiB cache): 3,784 jobs, nearly all
+    // cache hits, passed the 512 gate, so 300 s in (lap 2's seg1, every run)
+    // `vkGetPipelineCacheData` re-made the same 1.26 GB blob into a heap
+    // buffer: +1.25 GB commit, the driver paging its cache back in (49-149 k
+    // faults/s, 2 GB of working set), a 1.2 GB write, a 576 ms frame and seg1
+    // 35.7 ms against 32.2-33.1 for the other laps. Misses still save (a cold
+    // cache, new pipelines), and a clean exit always saves.
+    static SAVED_AT_MISSES: AtomicU64 = AtomicU64::new(0);
+    let misses = DRIVER_MISSES
+        .load(Ordering::Relaxed)
+        .saturating_sub(SAVED_AT_MISSES.load(Ordering::Relaxed));
+    if count.is_multiple_of(1024) {
+        tracing::info!(
+            jobs = count,
+            misses,
+            min_made,
+            "vk pipeline cache: periodic save counts driver misses (W5)"
+        );
+    }
+    if save_counts_hits() {
+        if count < min_made {
+            return;
+        }
+    } else if misses < min_made {
         return;
     }
     let Ok(mut last) = LAST.try_lock() else {
@@ -2320,6 +2355,7 @@ fn save_blob_now_and_then(sh: &Shared) {
     }
     *since = now;
     let made = MADE.swap(0, Ordering::Relaxed);
+    SAVED_AT_MISSES.store(DRIVER_MISSES.load(Ordering::Relaxed), Ordering::Relaxed);
     // SAFETY: the cache is internally synchronised (no EXTERNALLY_SYNCHRONIZED flag).
     if let Ok(blob) = unsafe { sh.device.get_pipeline_cache_data(sh.vk_cache) }
         && !blob.is_empty()
@@ -2328,10 +2364,18 @@ fn save_blob_now_and_then(sh: &Shared) {
         tracing::info!(
             bytes = blob.len(),
             made,
+            misses,
             ok,
             "vk pipeline cache blob saved (periodic)"
         );
     }
+}
+
+/// `VICTORY_VK_CACHE_SAVE_HITS=1` (off): the periodic save counts every
+/// compile job, cache hits included (before W5).
+fn save_counts_hits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_CACHE_SAVE_HITS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// RAII guard for `Queues::gfx_active`, ensuring errors and panics never
@@ -2805,6 +2849,30 @@ pub fn writes_storage(words: &[u32]) -> bool {
         i += n;
     }
     false
+}
+
+#[cfg(test)]
+mod save_gate_tests {
+    use super::{DRIVER_MISSES, Feedback};
+    use ash::vk;
+    use std::sync::atomic::Ordering;
+
+    /// W5: only creates the driver did not report as cache hits count toward
+    /// the periodic blob save (a missing report counts, as before).
+    #[test]
+    fn vk_cpu_only_driver_misses_count_toward_the_blob_save() {
+        let fb = |flags| vk::PipelineCreationFeedback { flags, duration: 5 };
+        let before = DRIVER_MISSES.load(Ordering::Relaxed);
+        let hit = Feedback::of(&fb(vk::PipelineCreationFeedbackFlags::VALID
+            | vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT));
+        assert!(hit.hit && hit.valid && hit.ns == 5);
+        assert_eq!(DRIVER_MISSES.load(Ordering::Relaxed), before);
+        let miss = Feedback::of(&fb(vk::PipelineCreationFeedbackFlags::VALID));
+        assert!(!miss.hit && miss.valid);
+        let none = Feedback::of(&fb(vk::PipelineCreationFeedbackFlags::empty()));
+        assert!(!none.hit && !none.valid && none.ns == 0);
+        assert!(DRIVER_MISSES.load(Ordering::Relaxed) >= before + 2);
+    }
 }
 
 #[cfg(test)]
