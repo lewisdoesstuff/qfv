@@ -180,6 +180,12 @@ pub fn effective_switches(
     parts.push(format!("w33={}", u8::from(w33)));
     parts.push(format!("af={force_af}"));
     parts.push(format!("backend={backend}"));
+    // `VICTORY_SHADER_MESH_HOIST` (on by default) re-keys mesh stages: only
+    // its off value is stamped, so a default stamp stays as it was.
+    #[cfg(feature = "vk")]
+    if !victory_vk::shader::mesh_hoist::switch_on(get("VICTORY_SHADER_MESH_HOIST").as_deref()) {
+        parts.push("mesh-hoist=0".into());
+    }
     let raw = switches_line(RAW_SWITCHES, get);
     if !raw.is_empty() {
         parts.push(raw);

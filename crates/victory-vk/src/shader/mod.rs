@@ -5,6 +5,8 @@
 
 pub mod cache;
 pub mod layout;
+// Mesh output store placement (`VICTORY_SHADER_MESH_HOIST`).
+pub mod mesh_hoist;
 pub mod pipeline;
 pub mod reflect;
 #[cfg(test)]

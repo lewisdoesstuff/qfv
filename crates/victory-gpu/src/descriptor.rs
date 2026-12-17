@@ -1281,6 +1281,12 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                 if let Some(line) = crate::vkdesc::w35::line() {
                     tracing::info!("vk w35 (10 s) {line}");
                 }
+                // Fix 2's survey: the title's root CBV binds by alignment
+                // and size (`binds=0`: none bound).
+                tracing::info!(
+                    "vk root_cbv alignment (10 s): {}",
+                    crate::vk_root_cbv_stats::take_line()
+                );
                 // Wave 36: the structure builds' barriers, TLAS sizes and drops.
                 {
                     let c = victory_vk::w36::take_counts();

@@ -619,6 +619,9 @@ mod create_pin;
 // Execute's hand-over to the submitter).
 #[cfg(all(windows, feature = "vk"))]
 mod vklist;
+// Fix 2's survey: root CBV binds by alignment and size (a 10 s line).
+#[cfg(all(windows, feature = "vk"))]
+mod vk_root_cbv_stats;
 // Texture readback under vk: shader-written textures of `VICTORY_TEXTURE_BACK`'s
 // kinds (the ocean's height and displacement maps) copied back into title
 // memory after their list has run (`crate::texback`'s vk side).

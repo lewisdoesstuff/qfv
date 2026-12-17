@@ -5398,6 +5398,10 @@ impl Args<'_> {
             RootViewKind::Cbv => left.min(1 << 16),
             _ => left.min(root_view_cap()),
         };
+        if matches!(kind, RootViewKind::Cbv) {
+            // Fix 2's survey: alignment and size of the title's root CBVs.
+            crate::vk_root_cbv_stats::note(address, at, slot, known.then_some(left), biased);
+        }
         let named = Range::new(address, left);
         let site = match (kind, known) {
             (RootViewKind::Cbv, true) => "root-cbv",

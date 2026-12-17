@@ -998,6 +998,45 @@ fn revision() -> &'static str {
     })
 }
 
+/// [`revision`] for mesh stages translated with `VICTORY_SHADER_MESH_HOIST`
+/// on: only their entries are made again.
+fn mesh_revision() -> &'static str {
+    static REV: OnceLock<String> = OnceLock::new();
+    REV.get_or_init(|| format!("{}{}", revision(), victory_vk::shader::mesh_hoist::KEY_SALT))
+}
+
+/// Mesh programs translated since the start, those the placement changed,
+/// their stores placed and left.
+static MESH_HOIST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A mesh stage's SPIR-V with its output stores placed early (as it was when
+/// nothing could move). Logged for the first one and every 50th.
+fn mesh_hoist(words: Vec<u32>) -> Vec<u32> {
+    let t = std::time::Instant::now();
+    let placed = victory_vk::shader::mesh_hoist::place(&words);
+    let n = MESH_HOIST[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let out = match placed {
+        Some((out, s)) => {
+            MESH_HOIST[1].fetch_add(1, Ordering::Relaxed);
+            MESH_HOIST[2].fetch_add(u64::from(s.stores), Ordering::Relaxed);
+            MESH_HOIST[3].fetch_add(u64::from(s.kept), Ordering::Relaxed);
+            out
+        }
+        None => words,
+    };
+    if n == 1 || n.is_multiple_of(50) {
+        tracing::info!(
+            programs = n,
+            changed = MESH_HOIST[1].load(Ordering::Relaxed),
+            stores_placed = MESH_HOIST[2].load(Ordering::Relaxed),
+            stores_left = MESH_HOIST[3].load(Ordering::Relaxed),
+            last_us = t.elapsed().as_micros() as u64,
+            "vk mesh hoist (VICTORY_SHADER_MESH_HOIST=0 off): mesh output stores placed where their values are made"
+        );
+    }
+    out
+}
+
 /// SPIR-V for one stage from the direct emitter (`victory-shader`'s
 /// `emit_spirv`; the only route since stage 1 of the 12-11 cleanup removed
 /// dxil-spirv): deduplicated in memory by `Key` (Wave 47: reclaims ~3+ GiB of
@@ -1016,7 +1055,11 @@ fn convert(
     // The device facts of M0 (the target's defaults); vk-lead owns the
     // device-derived target (none in the backend yet).
     let target = TARGET.get_or_init(Target::default);
-    let rev = revision();
+    // `VICTORY_SHADER_MESH_HOIST` (on by default): mesh stages get their
+    // output stores placed early (`victory_vk::shader::mesh_hoist`), keyed
+    // apart; every other stage keeps its key and its SPIR-V.
+    let hoist = stage == Stage::Mesh && victory_vk::shader::mesh_hoist::enabled();
+    let rev = if hoist { mesh_revision() } else { revision() };
     static INTERN: LazyLock<Mutex<HashMap<[u8; 32], Weak<Spirv>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     let key = match &source {
@@ -1048,6 +1091,7 @@ fn convert(
             (Some(f), _) => Ok(f),
             (None, Source::Title { container, .. }) => {
                 victory_shader::emit_spirv::translate_spirv(container, &layout)
+                    .map(|(words, wave)| (if hoist { mesh_hoist(words) } else { words }, wave))
             }
             (None, Source::Rect { vs, ps }) => {
                 victory_shader::emit::rect_list_gs_spirv(vs, ps, &layout)
