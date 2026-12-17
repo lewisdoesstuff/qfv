@@ -586,6 +586,9 @@ mod alloc_free;
 mod hang;
 #[cfg(windows)]
 mod memory_second;
+/// `VICTORY_MEM_SNAPSHOT`: address-space walks and their differences (Wave 5).
+#[cfg(windows)]
+mod va_snapshot;
 pub mod pipeline;
 #[cfg(windows)]
 mod plaincopy;

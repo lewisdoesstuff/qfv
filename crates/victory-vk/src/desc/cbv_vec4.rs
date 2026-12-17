@@ -76,6 +76,9 @@ pub static HEAP_CBV_LEN16: AtomicU64 = AtomicU64::new(0);
 /// Without the switch, as given. `len == 0` (a null) is never changed.
 #[inline]
 pub fn cbv_range(address: u64, len: u64) -> (u64, u64) {
+    if align_probe() {
+        probe_note(address, len);
+    }
     if len == 0 || (address | len) & 15 == 0 || !heap_cbv_vec4() {
         return (address, len);
     }
@@ -108,6 +111,84 @@ pub fn on_rows(address: u64, len: u64) -> (u64, u64) {
     let at = address - off;
     let range = (len + off).next_multiple_of(16);
     (at, range)
+}
+
+/// `VICTORY_VK_CBV_ALIGN_PROBE=1` (off; diagnostics, `cbv-ubo-lab/REPORT.md` §3): count the
+/// heap CBVs the host binds by their base address modulo 64 (a UBO descriptor on the
+/// 5070 Ti stores the address in 64-byte units), and those over 64 KiB (a UBO's most).
+/// The card's translator counts its own the same way (`xlat.comp` `cbv_probe`).
+pub fn align_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_CBV_ALIGN_PROBE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The probe's counts, in [`PROBE_NAMES`] order.
+pub const PROBE_N: usize = 7;
+/// `n`: CBVs bound (len > 0); `mod64_16/32/48`: bases on 16 bytes but 16, 32 or 48 past a
+/// 64-byte line; `off16`: bases not on 16 bytes at all; `big64k`: ranges over 64 KiB;
+/// `off256`: bases not on 256 bytes (D3D12's own CBV rule).
+pub const PROBE_NAMES: [&str; PROBE_N] = [
+    "n", "mod64_16", "mod64_32", "mod64_48", "off16", "big64k", "off256",
+];
+static PROBE: [AtomicU64; PROBE_N] = [const { AtomicU64::new(0) }; PROBE_N];
+
+thread_local! {
+    /// This thread's counts not yet added to [`PROBE`], and its off-64 count (for samples).
+    static PROBE_LOCAL: std::cell::Cell<([u32; PROBE_N], u32)> =
+        const { std::cell::Cell::new(([0; PROBE_N], 0)) };
+}
+
+/// Counts one heap CBV for [`align_probe`] (batched per thread, 4,096 a flush; the first
+/// few off-64 ones of each thread are logged with their address, to find their allocator).
+#[cold]
+#[inline(never)]
+pub fn probe_note(address: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    PROBE_LOCAL.with(|l| {
+        let (mut c, mut off64) = l.get();
+        c[0] += 1;
+        if address & 15 != 0 {
+            c[4] += 1;
+        } else {
+            match (address >> 4) & 3 {
+                1 => c[1] += 1,
+                2 => c[2] += 1,
+                3 => c[3] += 1,
+                _ => {}
+            }
+        }
+        if len > 65536 {
+            c[5] += 1;
+        }
+        if address & 255 != 0 {
+            c[6] += 1;
+        }
+        if address & 63 != 0 {
+            off64 = off64.saturating_add(1);
+            if off64.is_power_of_two() && off64 <= 512 {
+                tracing::info!(
+                    thread_count = off64,
+                    address = format_args!("{address:#x}"),
+                    len,
+                    "vk cbv align probe: a heap CBV off 64 bytes"
+                );
+            }
+        }
+        if c[0] >= 4096 {
+            for (g, v) in PROBE.iter().zip(c) {
+                g.fetch_add(u64::from(v), Relaxed);
+            }
+            c = [0; PROBE_N];
+        }
+        l.set((c, off64));
+    });
+}
+
+/// The probe's counts since the last take (each thread's last < 4,096 wait for its next flush).
+pub fn probe_take() -> [u64; PROBE_N] {
+    std::array::from_fn(|i| PROBE[i].swap(0, Relaxed))
 }
 
 /// `(off16, len16)`: the counts of [`HEAP_CBV_OFF16`] and [`HEAP_CBV_LEN16`].

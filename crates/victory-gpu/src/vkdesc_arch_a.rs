@@ -1645,6 +1645,9 @@ fn expected(
             Ok(r) => {
                 let b0 = match u32::try_from(len) {
                     Ok(l) if cbv => {
+                        if victory_vk::desc::cbv_vec4::align_probe() {
+                            victory_vk::desc::cbv_vec4::probe_note(r.address, u64::from(l));
+                        }
                         let (a, l) = xl::cbv_rows(vec4, r.address, l);
                         b.heap.pack_storage(a, u64::from(l))
                     }
@@ -1968,6 +1971,30 @@ pub(crate) fn log_10s(b: &Backend) {
     ));
     eprintln!("{line}");
     tracing::info!("{line}");
+    if victory_vk::desc::cbv_vec4::align_probe() {
+        // cbv-ubo-lab REPORT §3: the host's heap CBVs and the card's
+        // translated ones by base mod 64 and range (`xlat.comp` cbv_probe).
+        let host = victory_vk::desc::cbv_vec4::probe_take();
+        let mut p = String::from("vk heap cbv align (10 s): host=[");
+        for (i, (name, v)) in victory_vk::desc::cbv_vec4::PROBE_NAMES
+            .iter()
+            .zip(host)
+            .enumerate()
+        {
+            p.push_str(&format!("{}{name}={v}", if i > 0 { " " } else { "" }));
+        }
+        p.push_str("] xlat=[");
+        for (i, name) in xl::PROBE_STAT_NAMES.iter().enumerate() {
+            p.push_str(&format!(
+                "{}{name}={}",
+                if i > 0 { " " } else { "" },
+                card[xl::PROBE_STAT_AT + i]
+            ));
+        }
+        p.push(']');
+        eprintln!("{p}");
+        tracing::info!("{p}");
+    }
     let bad = std::mem::take(&mut *BAD.lock().unwrap_or_else(|e| e.into_inner()));
     for (slot, words, want, got) in bad.iter().take(8) {
         let msg = format!(

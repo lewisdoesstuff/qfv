@@ -151,6 +151,15 @@ pub const STAT_NAMES: [&str; 26] = [
     "sweep_null",
 ];
 
+/// `VICTORY_VK_CBV_ALIGN_PROBE=1` (`cbv_vec4::align_probe`): the card's
+/// counts of the constant buffer views it resolved, in the statistic words
+/// from [`PROBE_STAT_AT`] (`xlat.comp` `S_CBVP_*`, `Params.cbv_probe`): all
+/// of them, bases 16 / 32 / 48 bytes past a 64-byte line (on 16), bases off
+/// 16, ranges over 64 KiB.
+pub const PROBE_STAT_AT: usize = 26;
+pub const PROBE_STAT_NAMES: [&str; 6] =
+    ["n", "mod64_16", "mod64_32", "mod64_48", "off16", "big64k"];
+
 /// The card's per-slot state bits (`gstate[slot].w`).
 pub const ST_VALID: u32 = 1;
 pub const ST_KIND: u32 = 2;
@@ -1400,6 +1409,9 @@ impl XlatGpu {
         let b2 = if b2_stride != 0 { s.b2 } else { 0 };
         p[144..152].copy_from_slice(&b2.to_le_bytes());
         p[152..156].copy_from_slice(&b2_stride.to_le_bytes());
+        // `cbv_probe` (was padding; 0 off).
+        let probe = u32::from(super::cbv_vec4::align_probe());
+        p[156..160].copy_from_slice(&probe.to_le_bytes());
         p[160..176].copy_from_slice(&s.image_null);
         p[176..184].copy_from_slice(&img.address.to_le_bytes());
         // SAFETY: mapped, `PARAMS_BYTES` bytes.
@@ -2133,8 +2145,12 @@ mod tests {
         // V4: binding 2, its stride, the image null and the image table at
         // 144..184 (`XlatGpu::new`'s bytes).
         assert!(spv::GLSL.contains(
-            "uvec4 texel_null;\n    uint64_t b2;\n    uint b2_stride;\n    uint img_pad;\n    uvec4 image_null;\n    uint64_t img;\n};"
+            "uvec4 texel_null;\n    uint64_t b2;\n    uint b2_stride;\n    uint cbv_probe;\n    uvec4 image_null;\n    uint64_t img;\n};"
         ));
+        // The probe's words follow the categories.
+        assert_eq!(PROBE_STAT_AT, STAT_NAMES.len());
+        assert!(PROBE_STAT_AT + PROBE_STAT_NAMES.len() <= STATS_WORDS);
+        assert!(spv::GLSL.contains("const uint S_CBVP = 26u;"));
         assert!(PARAMS_BYTES >= 184);
         // The image table's entry: the version (16 bits), the flags, the
         // descriptor at 16.

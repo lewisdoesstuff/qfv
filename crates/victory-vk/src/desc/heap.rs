@@ -1389,6 +1389,39 @@ impl FastBufDesc {
     }
 }
 
+/// `VICTORY_VK_CBV_ALIGN_PROBE=1` (cbv-ubo-lab REPORT §3): the driver's
+/// uniform buffer descriptors for bases 0, 16, 32, 48 and 64 bytes past a
+/// 64-byte line and two ranges, logged once, to settle the encoding's
+/// address unit beyond the one sample (`u_sample`).
+fn ubo_samples(dbuf: &ash::ext::descriptor_buffer::Device, size: usize) {
+    if size == 0 || size > 16 {
+        return;
+    }
+    for len in [0x100u64, 0x1_0000] {
+        for off in [0u64, 0x10, 0x20, 0x30, 0x40] {
+            let address = 0x0000_0010_0000_0000 + off;
+            let mut out = [0u8; 16];
+            let info = vk::DescriptorAddressInfoEXT::default()
+                .address(address)
+                .range(len);
+            let get = vk::DescriptorGetInfoEXT::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .data(vk::DescriptorDataEXT {
+                    p_uniform_buffer: &info,
+                });
+            // SAFETY: valid get info; `size <= 16`. (A synthetic address:
+            // not validated, `crate::device::unvalidated`.)
+            crate::device::unvalidated(|| unsafe { dbuf.get_descriptor(&get, &mut out[..size]) });
+            tracing::info!(
+                address = format_args!("{address:#x}"),
+                len,
+                bytes = %format_args!("{:02x?}", &out[..size]),
+                "vk cbv align probe: uniform buffer descriptor"
+            );
+        }
+    }
+}
+
 /// r1w (Neon's review 12-03, the device losses of runs 1226-1234): binding 2
 /// of the view heap's set, an image per title slot. On NVIDIA an image
 /// descriptor is a texture-header index; a buffer descriptor (an address)
@@ -1908,6 +1941,9 @@ impl Heap {
                 u_sample = %format_args!("{u_sample:02x?}"),
                 "vk: fast buffer descriptor probe (VICTORY_VK_FAST_BUF_DESC)"
             );
+            if crate::desc::cbv_vec4::align_probe() {
+                ubo_samples(dbuf, sizes.uniform);
+            }
         });
         for kind in NullKind::ALL {
             let mut tmp = [0u8; 16];

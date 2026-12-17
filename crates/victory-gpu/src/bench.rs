@@ -251,6 +251,12 @@ pub fn title_image(base: usize, size: usize) {
     IMAGE[0].store(base, Relaxed);
 }
 
+/// `(base, size)` of the title's image (0s before [`title_image`]).
+#[cfg(windows)]
+pub(crate) fn title_image_range() -> (usize, usize) {
+    (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed))
+}
+
 /// The sandbar fork's reading of 1.0.2.1 (see the module comment): the
 /// title's frame time and its timers (+0 time in ms, +4 frames, +0x10 step
 /// in ms).
@@ -467,6 +473,8 @@ pub(crate) fn presented() {
             if *run >= WORLD_RUN {
                 s.world = Some(now);
                 WORLD_US.store(micros(now), Relaxed);
+                #[cfg(windows)]
+                crate::va_snapshot::start(now);
                 tracing::info!(
                     "BENCH_WORLD present={presents} draws={draws} engine_ms={}",
                     engine_ms()
