@@ -22,7 +22,8 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -73,6 +74,60 @@ static SAVES: Mutex<()> = Mutex::new(());
 
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Save work queued for [`SAVER`]: how many jobs were queued, and how many
+/// of them are done (the worker runs them in order, so the first `done`).
+static JOBS: Mutex<(u64, u64)> = Mutex::new((0, 0));
+static JOB_DONE: Condvar = Condvar::new();
+type Job = Box<dyn FnOnce() + Send>;
+/// The one save worker: submitted updates run on it in the order the title
+/// submitted them, off the title's threads (a commit may wait up to
+/// [`HELD_FOR`] on a virus scanner).
+static SAVER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+
+fn jobs() -> std::sync::MutexGuard<'static, (u64, u64)> {
+    JOBS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Queues `job` behind every save queued before it.
+fn queue_save(job: Job) {
+    let saver = SAVER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let spawned = std::thread::Builder::new()
+            .name("victory-saves".into())
+            .spawn(move || {
+                for job in rx {
+                    // A panic fails that save (its result channel drops),
+                    // never the ones after it.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    jobs().1 += 1;
+                    JOB_DONE.notify_all();
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::error!(%e, "game save worker did not start; saves run in place");
+        }
+        tx
+    });
+    // Counted and sent under one lock: queue order is ticket order.
+    let mut counts = jobs();
+    counts.0 += 1;
+    if let Err(mpsc::SendError(job)) = saver.send(job) {
+        drop(counts);
+        job();
+        jobs().1 += 1;
+        JOB_DONE.notify_all();
+    }
+}
+
+/// Waits until every save queued before now is done, then takes the save
+/// lock: what the title reads or deletes after submitting sees its saves.
+fn settled_lock() -> std::sync::MutexGuard<'static, ()> {
+    let counts = jobs();
+    let queued = counts.0;
+    drop(JOB_DONE.wait_while(counts, |c| c.1 < queued));
+    saves_lock()
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -180,7 +235,8 @@ fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
 }
 
 /// The number of a version folder exactly as [`commit`] names it (`v1`,
-/// `v2`, ...); `None` for anything else, such as `v01`, `v+1` or `v0`.
+/// `v2`, ...); `None` for anything else, such as `v01`, `v+1`, `v0` or the
+/// staging folders `v2.new` and `v2.1.new`.
 fn version_number(file: &str) -> Option<u64> {
     let n = file.strip_prefix('v')?.parse::<u64>().ok()?;
     (n > 0 && format!("v{n}") == file).then_some(n)
@@ -189,7 +245,7 @@ fn version_number(file: &str) -> Option<u64> {
 /// The names in version folder `dir`: container, display, blobs; `None` if
 /// its manifest is missing or does not parse.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
-    let bytes = match std::fs::read(dir.join(MANIFEST)) {
+    let bytes = match patiently(|| std::fs::read(dir.join(MANIFEST))) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -213,18 +269,53 @@ fn remove_stale(path: &Path) {
     }
 }
 
-/// Runs a file operation again for up to a second while another process
-/// holds the files (access denied, sharing violation, delete pending).
-fn patiently<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    let held = |e: &std::io::Error| matches!(e.raw_os_error(), Some(5 | 32 | 4395));
-    let mut tries = 0;
+/// How long a file operation waits for another process (a virus scanner
+/// reading the files a save just closed, a backup) to let go of the files.
+/// Windows Defender has held a fresh version folder well over a second.
+const HELD_FOR: Duration = Duration::from_secs(30);
+
+/// Whether `e` says another process holds the files for now:
+/// `ERROR_ACCESS_DENIED` (renaming a folder with a file open in it),
+/// `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`, `ERROR_DELETE_PENDING`.
+fn held(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32 | 33 | 303))
+}
+
+/// Runs a file operation again while another process holds the files
+/// ([`held`]), backing off from 10 ms to 500 ms, for up to [`HELD_FOR`].
+fn patiently<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    patiently_for(HELD_FOR, op)
+}
+
+fn patiently_for<T>(
+    limit: Duration,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(10);
+    let mut tries = 0u32;
     loop {
         match op() {
-            Err(e) if tries < 20 && held(&e) => {
+            Err(e) if held(&e) && start.elapsed() < limit => {
                 tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                let left = limit.saturating_sub(start.elapsed());
+                std::thread::sleep(delay.min(left));
+                delay = (delay * 2).min(Duration::from_millis(500));
             }
-            done => return done,
+            Err(e) => {
+                if tries > 0 {
+                    let waited = start.elapsed();
+                    tracing::warn!(%e, tries, ?waited, "game save: files still held, giving up");
+                }
+                return Err(e);
+            }
+            Ok(done) => {
+                if tries > 0 {
+                    let waited = start.elapsed();
+                    tracing::info!(tries, ?waited, "game save: files were held for a while");
+                }
+                return Ok(done);
+            }
         }
     }
 }
@@ -307,11 +398,45 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
-    let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
-        patiently(|| std::fs::remove_dir_all(&staged))?;
+    let staged = staging(dir, number)?;
+    let result = commit_staged(dir, &staged, number, name, display, blobs);
+    if result.is_err() {
+        // Garbage now; whatever stays is removed at a later look.
+        remove_stale(&staged);
     }
-    std::fs::create_dir_all(&staged)?;
+    result
+}
+
+/// A fresh staging folder for version `number`: `v<N>.new`, or, while
+/// another process holds a file in a leftover one, `v<N>.<k>.new`.
+fn staging(dir: &Path, number: u64) -> std::io::Result<PathBuf> {
+    for k in 0..64 {
+        let staged = match k {
+            0 => dir.join(format!("v{number}.new")),
+            k => dir.join(format!("v{number}.{k}.new")),
+        };
+        if !staged.exists() {
+            return Ok(staged);
+        }
+        match std::fs::remove_dir_all(&staged) {
+            Ok(()) => return Ok(staged),
+            Err(e) => {
+                tracing::debug!(dir = %staged.display(), %e, "a leftover save staging folder is held");
+            }
+        }
+    }
+    Err(std::io::Error::other("every save staging folder is held"))
+}
+
+fn commit_staged(
+    dir: &Path,
+    staged: &Path,
+    number: u64,
+    name: &str,
+    display: &str,
+    blobs: &[(&str, Source<'_>)],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
         file.write_all(data)?;
@@ -324,16 +449,17 @@ fn commit(
             // Files are never changed in place, so sharing one is safe.
             // One that cannot be linked (NTFS allows 1024 links to a file)
             // is copied and flushed like a written blob.
-            Source::Kept(from) => {
-                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
-            }
+            Source::Kept(from) => patiently(|| std::fs::hard_link(from, &path))
+                .or_else(|_| write(path, &patiently(|| std::fs::read(from))?))?,
         }
         step();
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
     step();
-    patiently(|| std::fs::rename(&staged, dir.join(format!("v{number}"))))?;
+    #[cfg(all(test, windows))]
+    tests::before_rename(staged);
+    patiently(|| std::fs::rename(staged, dir.join(format!("v{number}"))))?;
     step();
     Ok(())
 }
@@ -406,6 +532,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -440,13 +567,13 @@ impl Provider {
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
-        let _saves = saves_lock();
+        let _saves = settled_lock();
         containers(&root); // converts old containers now
         Ok(Provider { root })
     }
 
     fn remaining(&self) -> u64 {
-        let _saves = saves_lock();
+        let _saves = settled_lock();
         remaining(&self.root)
     }
 
@@ -556,7 +683,7 @@ impl Update {
 
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
-    let _saves = saves_lock();
+    let _saves = settled_lock();
     let dir = container_dir(root, name);
     match current_named(&dir, name) {
         Ok(Some(_)) => {}
@@ -566,7 +693,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
     step();
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    if let Err(e) = patiently(|| std::fs::rename(&dir, &gone)) {
         return io_error(&dir, &e);
     }
     step();
@@ -576,7 +703,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
-    let _saves = saves_lock();
+    let _saves = settled_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
@@ -655,7 +782,7 @@ fn report(
     callback: ContainerCallback,
 ) {
     let infos: Vec<(CString, CString, u32, u64, i64)> = {
-        let _saves = saves_lock();
+        let _saves = settled_lock();
         containers(root)
             .into_iter()
             .filter(|(name, _)| keep(name))
@@ -818,7 +945,7 @@ extern "system" fn enumerate_blobs(
     };
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
-        let _saves = saves_lock();
+        let _saves = settled_lock();
         let version = current_named(&c.dir, &c.name).ok().flatten();
         version.map(|v| v.sizes()).unwrap_or_default()
     };
@@ -973,9 +1100,24 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
+/// Queued on the save worker, behind the title's earlier updates, with a
+/// copy of the update: the title may close its handle right away. The
+/// call stays pending until the new version is committed (or fails).
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let Some(update) = get(update).cloned() else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    let (done, result) = mpsc::channel();
+    queue_save(Box::new(move || {
+        let _ = done.send(update.submit());
+    }));
+    xasync::pending_with(block, (&raw const SUBMIT).cast(), move || {
+        match result.recv() {
+            Ok(hr) if hr >= 0 => Ok(Vec::new()),
+            Ok(hr) => Err(hr),
+            Err(_) => Err(NO_ACCESS), // the save panicked
+        }
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1649,8 +1791,9 @@ mod tests {
     }
 
     /// A file operation another process blocks for a moment is tried again
-    /// (sharing violation, access denied, delete pending); other errors and
-    /// a block that outlasts the tries are returned as they are.
+    /// (access denied, sharing violation, lock violation, delete pending);
+    /// other errors and a block that outlasts the limit are returned as
+    /// they are.
     #[test]
     fn patiently_retries_only_while_the_files_are_held() {
         let mut n = 0;
@@ -1663,7 +1806,7 @@ mod tests {
             }
         });
         assert_eq!(r.unwrap(), 3);
-        for code in [5, 4395] {
+        for code in [5, 32, 33, 303] {
             let mut n = 0;
             let r = patiently(|| {
                 n += 1;
@@ -1675,18 +1818,152 @@ mod tests {
             });
             assert!(r.is_ok(), "os error {code}");
         }
+        for code in [2, 3, 4395] {
+            let mut n = 0;
+            let r: std::io::Result<()> = patiently(|| {
+                n += 1;
+                Err(std::io::Error::from_raw_os_error(code))
+            });
+            assert_eq!((r.is_err(), n), (true, 1), "os error {code}: no retry");
+        }
+        // Past the limit it gives up, having backed off (10, 20, 40, ...).
+        let limit = Duration::from_millis(300);
+        let start = Instant::now();
         let mut n = 0;
-        let r: std::io::Result<()> = patiently(|| {
+        let r: std::io::Result<()> = patiently_for(limit, || {
             n += 1;
-            Err(std::io::Error::from_raw_os_error(2))
+            Err(std::io::Error::from_raw_os_error(303))
         });
-        assert_eq!((r.is_err(), n), (true, 1), "not a held file: no retry");
-        let mut n = 0;
-        let r: std::io::Result<()> = patiently(|| {
-            n += 1;
-            Err(std::io::Error::from_raw_os_error(32))
+        let took = start.elapsed();
+        assert!(r.is_err());
+        assert!((3..=8).contains(&n), "{n} tries in {took:?}");
+        assert!(took >= limit && took < limit * 3, "{took:?}");
+    }
+
+    /// Containers whose next commit [`before_rename`] holds a file of, and
+    /// for how long; and the ones it did.
+    #[cfg(windows)]
+    static HOLDS: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
+    #[cfg(windows)]
+    static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Before a commit's rename in a container [`HOLDS`] names: opens the
+    /// staged manifest as a virus scanner does (all sharing allowed) and
+    /// lets go of it on another thread after the time given.
+    #[cfg(windows)]
+    pub(super) fn before_rename(staged: &Path) {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Some(dir) = staged.parent() else { return };
+        let hold = {
+            let mut holds = HOLDS.lock().unwrap();
+            let at = holds.iter().position(|(d, _)| d == dir);
+            at.map(|at| holds.remove(at).1)
+        };
+        let Some(hold) = hold else { return };
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(7)
+            .open(staged.join(MANIFEST))
+            .unwrap();
+        HELD.lock().unwrap().push(dir.to_owned());
+        std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            drop(file);
         });
-        assert_eq!((r.is_err(), n), (true, 21), "gives up after a second");
+    }
+
+    /// A virus scanner holding a file of the new version for longer than a
+    /// second (Windows Defender does, right after the files are closed)
+    /// keeps the version folder from being renamed. The commit waits for
+    /// it and succeeds (it used to give up after a second, and the title
+    /// stopped on "couldn't autosave"). The wait is on the save worker:
+    /// `submit_async` returns at once, the title may close the update
+    /// right away, and back-to-back updates commit in submission order.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_commit_waits_off_the_title_thread_and_keeps_the_order() {
+        let this: This = &OBJECT;
+        let saves = tempfile::tempdir().unwrap();
+        let root = saves.path();
+        let dir = container_dir(root, "Slot");
+        assert_eq!(update(root, "one", &[("a", Some("first a"))]), S_OK);
+
+        let hold = Duration::from_millis(1800);
+        HOLDS.lock().unwrap().push((dir.clone(), hold));
+        let make = |display: &str, changes: &[(&str, &str)]| {
+            give(Update {
+                name: "Slot".into(),
+                dir: dir.clone(),
+                display: Some(display.into()),
+                changes: changes
+                    .iter()
+                    .map(|(n, d)| (n.to_string(), Some(d.as_bytes().to_vec())))
+                    .collect(),
+            })
+        };
+        let first = make("two", &[("a", "second a")]);
+        let second = make("three", &[("a", "third a"), ("b", "third b")]);
+        let (mut b1, mut b2) = (block(), block());
+        let start = Instant::now();
+        assert_eq!(submit_async(this, first, &mut b1), S_OK);
+        close_update(this, first);
+        assert_eq!(submit_async(this, second, &mut b2), S_OK);
+        close_update(this, second);
+        let returned = start.elapsed();
+        assert!(
+            returned < Duration::from_millis(300),
+            "submit blocked the title for {returned:?}"
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b2, false), xasync::E_PENDING);
+
+        assert_eq!(xasync::XAsyncGetStatus(&mut b1, true), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b2, true), S_OK);
+        let took = start.elapsed();
+        assert!(HELD.lock().unwrap().contains(&dir), "the hold never ran");
+        assert!(
+            took >= hold - Duration::from_millis(100),
+            "the commit did not wait for the held file ({took:?})"
+        );
+        // In order: `two` became v2, `three` v3 over it.
+        let blobs = vec![
+            ("a".into(), "third a".into()),
+            ("b".into(), "third b".into()),
+        ];
+        assert_eq!(state(root), Some(("three".into(), blobs)));
+        assert!(dir.join("v3").is_dir());
+        assert!(!dir.join("v4").exists());
+    }
+
+    /// A leftover staging folder another process holds a file in (it
+    /// cannot be removed) does not fail the next commit of that version:
+    /// it stages beside it, and the leftover goes at a later look.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_leftover_staging_folder_is_staged_around() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let saves = tempfile::tempdir().unwrap();
+        let root = saves.path();
+        let dir = container_dir(root, "Slot");
+        assert_eq!(update(root, "one", &[("a", Some("old a"))]), S_OK);
+        let leftover = dir.join("v2.new");
+        std::fs::create_dir(&leftover).unwrap();
+        std::fs::write(leftover.join("0"), b"half").unwrap();
+        // No sharing: it can be neither deleted nor its folder removed.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(leftover.join("0"))
+            .unwrap();
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
+        let after = Some(("two".into(), vec![("a".into(), "new a".into())]));
+        assert_eq!(state(root), after);
+        assert!(dir.join("v2").is_dir());
+        assert!(!dir.join("v2.1.new").exists(), "committed by rename");
+        assert_eq!(version_number("v2.1.new"), None);
+        drop(held);
+        assert_eq!(state(root), after);
+        assert!(!leftover.exists(), "the leftover goes once let go of");
     }
 
     /// A version folder that cannot be removed is not an error: the
