@@ -136,7 +136,8 @@ struct Slab {
 }
 
 /// H35a: the PC is short of physical memory (set by victory-gpu's look at
-/// it, the `vk-mips` worker's: free under 4 GiB, until over 5 GiB).
+/// it, the `vk-mips` worker's: free under 3 GiB, until over 4 GiB; W4
+/// `VICTORY_VK_HOST_TRIM_EARLY=0`: under 2 GiB, until over 3 GiB).
 static HOST_PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the ring (and anything else here that sizes host memory) whether

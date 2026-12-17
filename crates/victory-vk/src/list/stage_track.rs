@@ -254,6 +254,146 @@ impl StageTrack {
     }
 }
 
+/// W4 probe (counters only: nothing is recorded differently): which work
+/// classes a command buffer ran since its last emitted barrier, to count
+/// the barriers whose source stages had no new work (`w4_src_idle`) and of
+/// those, the ones the previous barrier already covers in every scope
+/// (`w4_droppable`: same or wider source stages and writes, destination
+/// stages and accesses). Work the recorder does not classify (helpers that
+/// record straight into the command buffer and bump nothing, twin programs)
+/// is caught by `seg_work` moving more than the classified notes, and
+/// counts as every class (`w4_unexplained`). Commands recorded through
+/// `Recorder::cb` that bump nothing are not seen: the counts are an upper
+/// bound on what a real drop could remove.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IdleProbe {
+    work: u8,
+    seg_at: u32,
+    counted: u32,
+    last: Option<Dep>,
+}
+
+/// Work classes ([`IdleProbe`]): graphics, compute, transfer.
+pub(crate) const W_G: u8 = 1;
+pub(crate) const W_C: u8 = 2;
+pub(crate) const W_X: u8 = 4;
+pub(crate) const W_ALL: u8 = W_G | W_C | W_X;
+
+/// What [`IdleProbe::judge`] found for one barrier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Idle {
+    pub(crate) src_idle: bool,
+    pub(crate) droppable: bool,
+    pub(crate) unexplained: bool,
+}
+
+impl IdleProbe {
+    /// A command of `class` was recorded (and `seg_work` bumped once).
+    #[inline]
+    pub(crate) fn note(&mut self, class: u8) {
+        self.work |= class;
+        self.counted = self.counted.wrapping_add(1);
+    }
+
+    /// A new command buffer (or part) begins at `seg_work`.
+    #[inline]
+    pub(crate) fn reset(&mut self, seg_work: u32) {
+        *self = IdleProbe {
+            seg_at: seg_work,
+            ..IdleProbe::default()
+        };
+    }
+
+    /// Barrier `b` is about to be recorded, `seg_work` now.
+    #[inline]
+    pub(crate) fn judge(&self, b: Dep, seg_work: u32) -> Idle {
+        let unexplained = seg_work.wrapping_sub(self.seg_at) > self.counted;
+        let work = if unexplained { W_ALL } else { self.work };
+        let src_idle = src_classes(b.0) & work == 0;
+        let droppable = src_idle && self.last.is_some_and(|p| covers(p, b));
+        Idle {
+            src_idle,
+            droppable,
+            unexplained,
+        }
+    }
+
+    /// Barrier `b` was recorded; `seg_work` after it.
+    #[inline]
+    pub(crate) fn emitted(&mut self, b: Dep, seg_work: u32) {
+        *self = IdleProbe {
+            work: 0,
+            seg_at: seg_work,
+            counted: 0,
+            last: Some(b),
+        };
+    }
+}
+
+/// The work classes a barrier's source stages wait for (stages of unknown
+/// class count as every class).
+fn src_classes(ss: S) -> u8 {
+    if ss.intersects(
+        S::ALL_COMMANDS
+            | S::HOST
+            | S::ACCELERATION_STRUCTURE_BUILD_KHR
+            | S::ACCELERATION_STRUCTURE_COPY_KHR
+            | S::RAY_TRACING_SHADER_KHR
+            | S::COMMAND_PREPROCESS_NV
+            | S::CONDITIONAL_RENDERING_EXT,
+    ) {
+        return W_ALL;
+    }
+    let mut c = 0;
+    if ss.intersects(G_ONLY | S::DRAW_INDIRECT) {
+        c |= W_G;
+    }
+    if ss.intersects(S::COMPUTE_SHADER | S::DRAW_INDIRECT) {
+        c |= W_C;
+    }
+    if ss.intersects(S::ALL_TRANSFER | S::COPY | S::CLEAR | S::RESOLVE | S::BLIT | S::TRANSFER) {
+        c |= W_X;
+    }
+    c
+}
+
+/// Whether barrier `p` (recorded before `b`, with no work of `b`'s source
+/// classes between them) already gives everything `b` asks: its source
+/// stages and writes, its destination stages and accesses.
+fn covers(p: Dep, b: Dep) -> bool {
+    let stages = |p: S, b: S| p.contains(S::ALL_COMMANDS) || p.contains(b);
+    let access = |p: A, b: A| {
+        let mut p2 = p;
+        if p.contains(A::MEMORY_WRITE) {
+            p2 |= A::from_raw(!0) & !READS;
+        }
+        if p.contains(A::MEMORY_READ) {
+            p2 |= READS;
+        }
+        p2.contains(b)
+    };
+    stages(p.0, b.0) && access(p.1, b.1) && stages(p.2, b.2) && access(p.3, b.3)
+}
+
+/// Every read access bit (for [`covers`]' `MEMORY_READ`).
+const READS: A = A::from_raw(
+    A::MEMORY_READ.as_raw()
+        | A::INDIRECT_COMMAND_READ.as_raw()
+        | A::INDEX_READ.as_raw()
+        | A::VERTEX_ATTRIBUTE_READ.as_raw()
+        | A::UNIFORM_READ.as_raw()
+        | A::INPUT_ATTACHMENT_READ.as_raw()
+        | A::SHADER_READ.as_raw()
+        | A::COLOR_ATTACHMENT_READ.as_raw()
+        | A::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+        | A::TRANSFER_READ.as_raw()
+        | A::HOST_READ.as_raw()
+        | A::SHADER_SAMPLED_READ.as_raw()
+        | A::SHADER_STORAGE_READ.as_raw()
+        | A::DESCRIPTOR_BUFFER_READ_EXT.as_raw()
+        | A::ACCELERATION_STRUCTURE_READ_KHR.as_raw(),
+);
+
 /// H27A's part of [`super::barrier_opt_on`] (`VICTORY_VK_BARRIER_OPT_GFX`,
 /// on unless `0` / `off`): graphics stages dropped from any barrier's
 /// source after a cover, not only from `ALL_COMMANDS` ones. Read once.
@@ -435,6 +575,57 @@ mod tests {
         assert_eq!(t.emit(true, uav()), (uav(), Narrow::No));
         t.emit(true, FULL);
         assert_eq!(t.emit(true, uav()).1, Narrow::Gfx);
+    }
+
+    /// W4 probe: a barrier waiting only for stages with no new work is
+    /// counted idle, and droppable when the barrier before it covers it;
+    /// work the recorder did not classify counts as every class.
+    #[test]
+    fn vk_cpu_w4_idle_probe_counts_barriers_with_no_new_source_work() {
+        let frag = (
+            S::FRAGMENT_SHADER,
+            A::SHADER_WRITE,
+            S::COMPUTE_SHADER,
+            A::SHADER_READ,
+        );
+        let mut p = IdleProbe::default();
+        p.reset(0);
+        // No barrier before: idle, not droppable.
+        p.note(W_C);
+        let i = p.judge(frag, 1);
+        assert!(i.src_idle && !i.droppable && !i.unexplained);
+        p.emitted(FULL, 2);
+        // Compute work only since a full barrier: a fragment-source
+        // barrier is covered by it.
+        p.note(W_C);
+        assert!(p.judge(frag, 3).droppable);
+        // A compute-source barrier waits for that work.
+        let cmp = (
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            S::COMPUTE_SHADER,
+            A::SHADER_READ,
+        );
+        assert!(!p.judge(cmp, 3).src_idle);
+        // Unclassified work (seg_work moved by 2, one note): every class.
+        let i = p.judge(frag, 4);
+        assert!(i.unexplained && !i.src_idle);
+        // A previous barrier with a narrower destination does not cover.
+        let mut p = IdleProbe::default();
+        p.emitted(
+            (
+                S::ALL_COMMANDS,
+                A::MEMORY_WRITE,
+                S::TRANSFER,
+                A::TRANSFER_WRITE,
+            ),
+            1,
+        );
+        assert!(p.judge(frag, 1).src_idle);
+        assert!(!p.judge(frag, 1).droppable);
+        // ALL_COMMANDS sources wait for every class.
+        p.note(W_X);
+        assert!(!p.judge(FULL, 2).src_idle);
     }
 
     /// Every narrowed barrier is a valid `VkMemoryBarrier2`: each source

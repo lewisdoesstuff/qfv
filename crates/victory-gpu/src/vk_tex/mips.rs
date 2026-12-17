@@ -476,6 +476,39 @@ fn pool_pressure_on() -> bool {
 /// [`pressure_cap`], and over which it is let go again.
 const PRESSURE_LOW_MB: u64 = 2048;
 const PRESSURE_HIGH_MB: u64 = 3072;
+
+/// W4 (`VICTORY_VK_HOST_TRIM_EARLY`, on; `=0`: the
+/// [`PRESSURE_LOW_MB`] / [`PRESSURE_HIGH_MB`] marks, as before): the
+/// pressure starts under [`EARLY_LOW_MB`] free and ends only over
+/// [`EARLY_HIGH_MB`].
+///
+/// **Why.** 4K `dock-walk` on 33df421ed (run 2420 w4-base): the PC sat at
+/// 2.4-2.6 GB free from the first lap on, with 15 k hard faults a second
+/// and the slowest scored lap where the title's commit peaked, while ours
+/// held 512 MB of up staging slabs with 0-15 MB in use (mapped host
+/// memory the card can read: never paged, so the title's pages go
+/// instead) and a 1 GB pool of idle blocks with no misses. Under 2 GB the
+/// title is already paging; from 3 GB the trims (the staging ring's idle
+/// trailing slabs, the pool down to [`pressure_cap`]) give that memory
+/// back first. Neither trim touches anything a read is using: the slabs go
+/// only when no piece is in them and idle for 10 s, the pool's blocks are
+/// idle by definition, and a class that misses afterwards is made ahead
+/// again by the prefill, off the title's threads.
+const EARLY_LOW_MB: u64 = 3072;
+const EARLY_HIGH_MB: u64 = 4096;
+
+fn early_trim_on() -> bool {
+    crate::toggled!("VICTORY_VK_HOST_TRIM_EARLY", on)
+}
+
+/// The `(low, high)` marks in use ([`early_trim_on`]).
+fn pressure_marks() -> (u64, u64) {
+    if early_trim_on() {
+        (EARLY_LOW_MB, EARLY_HIGH_MB)
+    } else {
+        (PRESSURE_LOW_MB, PRESSURE_HIGH_MB)
+    }
+}
 /// How often the worker looks at the PC's free memory (ms).
 const PRESSURE_LOOK_MS: u64 = 500;
 
@@ -513,13 +546,13 @@ fn pool_limit_of(cap: u64, pressure_cap: u64, pressed: bool) -> u64 {
     if pressed { cap.min(pressure_cap) } else { cap }
 }
 
-/// Pressure with hysteresis: on under [`PRESSURE_LOW_MB`] free, off again
-/// only over [`PRESSURE_HIGH_MB`].
-fn pressed_next(pressed: bool, avail_mb: u64) -> bool {
+/// Pressure with hysteresis: on under `low` MiB free, off again only over
+/// `high` ([`pressure_marks`]).
+fn pressed_next(pressed: bool, avail_mb: u64, (low, high): (u64, u64)) -> bool {
     if pressed {
-        avail_mb < PRESSURE_HIGH_MB
+        avail_mb < high
     } else {
-        avail_mb < PRESSURE_LOW_MB
+        avail_mb < low
     }
 }
 
@@ -539,7 +572,7 @@ fn look_pressure() {
     };
     POOL_PRESSURE_AVAIL_MB.store(avail_mb, Relaxed);
     let was = POOL_PRESSED.load(Relaxed);
-    let pressed = pressed_next(was, avail_mb);
+    let pressed = pressed_next(was, avail_mb, pressure_marks());
     POOL_PRESSED.store(pressed, Relaxed);
     // The staging ring's idle-slab trim reads the same look
     // (`VICTORY_VK_STAGING_TRIM`).
@@ -567,8 +600,9 @@ fn avail_phys_mb() -> Option<u64> {
 /// The pressure's part of the 10 s line.
 fn pressure_line() -> String {
     format!(
-        "pool_pressure={} pool_limit_mb={} avail_mb={} pressure_trimmed={}",
+        "pool_pressure={} pressure_low_mb={} pool_limit_mb={} avail_mb={} pressure_trimmed={}",
         u8::from(pool_pressure_on() && POOL_PRESSED.load(Relaxed)),
+        pressure_marks().0,
         pool_limit() >> 20,
         POOL_PRESSURE_AVAIL_MB.load(Relaxed),
         POOL_PRESSURE_TRIMMED.swap(0, Relaxed)
@@ -4869,11 +4903,24 @@ mod tests {
         assert_eq!(pool_limit_of(1024 << 20, 256 << 20, true), 256 << 20);
         assert_eq!(pool_limit_of(128 << 20, 256 << 20, true), 128 << 20);
         // On under the low mark, off only over the high one.
-        assert!(!pressed_next(false, PRESSURE_LOW_MB));
-        assert!(pressed_next(false, PRESSURE_LOW_MB - 1));
-        assert!(pressed_next(true, PRESSURE_LOW_MB + 1));
-        assert!(pressed_next(true, PRESSURE_HIGH_MB - 1));
-        assert!(!pressed_next(true, PRESSURE_HIGH_MB));
+        for marks in [
+            (PRESSURE_LOW_MB, PRESSURE_HIGH_MB),
+            (EARLY_LOW_MB, EARLY_HIGH_MB),
+        ] {
+            let (low, high) = marks;
+            assert!(!pressed_next(false, low, marks));
+            assert!(pressed_next(false, low - 1, marks));
+            assert!(pressed_next(true, low + 1, marks));
+            assert!(pressed_next(true, high - 1, marks));
+            assert!(!pressed_next(true, high, marks));
+        }
+        // W4: the early marks start the trims before the old ones would.
+        assert!(pressed_next(false, 2500, (EARLY_LOW_MB, EARLY_HIGH_MB)));
+        assert!(!pressed_next(
+            false,
+            2500,
+            (PRESSURE_LOW_MB, PRESSURE_HIGH_MB)
+        ));
         let (small, big) = (64usize << 10, 1usize << 20);
         let mut p = Pool::default();
         let cap = u64::MAX;

@@ -132,7 +132,13 @@ const DC_VALUE_DEAD: usize = 22;
 /// H27A: barriers whose graphics source stages were dropped (beside
 /// `narrowed`, the `ALL_COMMANDS` ones; `stage_track::Narrow::Gfx`).
 const DC_GFX_NARROWED: usize = 23;
-const DC_LEN: usize = 24;
+/// W4 probe ([`stage_track::IdleProbe`]): barriers whose source stages had
+/// no new work, those the previous barrier already covered, and barriers
+/// after work the recorder could not classify.
+const DC_W4_SRC_IDLE: usize = 24;
+const DC_W4_DROPPABLE: usize = 25;
+const DC_W4_UNEXPLAINED: usize = 26;
+const DC_LEN: usize = 27;
 
 /// Deferred value writes held at most before they are flushed anyway.
 const MAX_DEFERRED_VALUES: usize = 256;
@@ -477,7 +483,7 @@ const NON_GFX_STAGES: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_ra
         | vk::PipelineStageFlags2::DRAW_INDIRECT.as_raw(),
 );
 
-pub(crate) use stage_track::{Narrow, StageTrack};
+pub(crate) use stage_track::{IdleProbe, Narrow, StageTrack};
 
 impl Recorder {
     /// Counts what [`StageTrack::emit`] did to a barrier.
@@ -574,6 +580,9 @@ fn report_drain_counters() {
             value_kept = c[DC_VALUE_KEPT],
             value_dead = c[DC_VALUE_DEAD],
             src_all = c[DC_SRC_ALL],
+            w4_src_idle = c[DC_W4_SRC_IDLE],
+            w4_droppable = c[DC_W4_DROPPABLE],
+            w4_unexplained = c[DC_W4_UNEXPLAINED],
             opt = barrier_opt_on(),
             value_defer = value_defer_on(),
             narrow = barrier_narrow_on(),
@@ -3195,6 +3204,8 @@ pub struct Recorder {
     pending_src: u8,
     /// What `cb` may have run since its last covering barrier (T2.6(1)).
     stages: StageTrack,
+    /// W4 probe: work classes since the last emitted barrier (counters).
+    w4: IdleProbe,
     /// The trip buffer this recording uses now ([`Self::trip_buffer`]) and
     /// its bytes; whether a copy has used it since it was handed out.
     trip: Option<(vk::Buffer, u64)>,
@@ -3566,6 +3577,7 @@ impl Recorder {
             pending_barrier: None,
             pending_src: 0,
             stages: StageTrack::START,
+            w4: IdleProbe::default(),
             trip: None,
             trip_used: false,
             pass_work: 0,
@@ -4025,6 +4037,16 @@ impl Recorder {
         debug_assert!(!self.pass_open, "flush_barrier called inside an open pass");
         let ((ss, sa, ds, da), narrowed) = self.stages.emit(barrier_opt_on(), want);
         Self::count_narrow(narrowed);
+        let idle = self.w4.judge((ss, sa, ds, da), self.seg_work);
+        for (on, i) in [
+            (idle.src_idle, DC_W4_SRC_IDLE),
+            (idle.droppable, DC_W4_DROPPABLE),
+            (idle.unexplained, DC_W4_UNEXPLAINED),
+        ] {
+            if on {
+                DRAIN_COUNTERS[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         chain_trace::note(|| {
             format!(
                 "EMIT barrier cb={:?} src={ss:?}/{sa:?} dst={ds:?}/{da:?} narrowed={narrowed:?} (wanted {want:?}) from={src:#x}",
@@ -4047,6 +4069,7 @@ impl Recorder {
         self.fence_log.push(FenceEv::Barrier(ss, sa, ds, da));
         self.tracker.recorded += 1;
         self.seg_work += 1;
+        self.w4.emitted((ss, sa, ds, da), self.seg_work);
         DRAIN_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
         if ss.contains(vk::PipelineStageFlags2::ALL_COMMANDS) {
             DRAIN_COUNTERS[DC_SRC_ALL].fetch_add(1, Ordering::Relaxed);
@@ -4113,6 +4136,7 @@ impl Recorder {
         self.fence_log.push(FenceEv::Pass);
         self.pass_work = 0;
         self.seg_work += 1;
+        self.w4.note(stage_track::W_G);
         self.pass_open = true;
         self.pass_area = area;
         self.pass_layers = layers;
@@ -4160,6 +4184,7 @@ impl Recorder {
         self.parts.push((self.segments.len(), self.cb));
         self.cb = next;
         self.stages = StageTrack::START;
+        self.w4.reset(self.seg_work);
         self.st.reemit_all();
         self.part_dirty = false;
         self.pass_dirty = false;
@@ -5219,6 +5244,15 @@ impl Recorder {
     /// by `op` and `detail` (run 1121).
     fn crumb_op(&mut self, op: crate::sync::CrumbOp, detail: u64) {
         self.seg_work += 1;
+        {
+            use crate::sync::CrumbOp as O;
+            use stage_track::{W_C, W_G, W_X};
+            self.w4.note(match op {
+                O::WriteValue => W_C | W_X,
+                O::ClearColor | O::ClearDepth => W_G | W_X,
+                _ => W_X,
+            });
+        }
         self.card_mark_op(op);
         if let Some(c) = &self.crumbs {
             let m = crate::sync::crumb(self.seq, self.segments.len() as u32, self.calls);
@@ -5233,6 +5267,11 @@ impl Recorder {
     /// A breadcrumb before the next draw or dispatch (`Device::crumbs`).
     fn crumb(&mut self) {
         self.seg_work += 1;
+        self.w4.note(if self.pass_open {
+            stage_track::W_G
+        } else {
+            stage_track::W_C
+        });
         self.card_mark(self.call_tag);
         if let Some(c) = &self.crumbs {
             let m = crate::sync::crumb(self.seq, self.segments.len() as u32, self.calls);
@@ -6582,6 +6621,19 @@ impl Recorder {
         // is kept alive by the caller's list holds until submission completes.
         unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
         self.seg_work += 1;
+        {
+            use vk::AccessFlags2 as A;
+            use vk::PipelineStageFlags2 as S;
+            self.w4.emitted(
+                (
+                    S::ALL_COMMANDS,
+                    A::MEMORY_WRITE,
+                    S::ALL_COMMANDS,
+                    A::MEMORY_READ | A::MEMORY_WRITE,
+                ),
+                self.seg_work,
+            );
+        }
         DRAIN_COUNTERS[DC_DISCARDS].fetch_add(1, Ordering::Relaxed);
         DRAIN_COUNTERS[DC_SRC_ALL].fetch_add(1, Ordering::Relaxed);
         report_drain_counters();
@@ -6986,6 +7038,7 @@ impl Recorder {
         self.stages = StageTrack::START;
         self.st.reemit_all();
         self.seg_work = 0;
+        self.w4.reset(0);
         self.part_dirty = false;
         self.pass_dirty = false;
         self.card_mark(card_time::OWN);
