@@ -194,18 +194,150 @@ pub fn take_trim_report() -> String {
     )
 }
 
-/// `VICTORY_VK_STAGING_DOWN_MAX_SLABS` (1..=16, default 2 = 128 MiB): cap on
-/// download staging slabs (`Direction::Down`). Live 4K playtests held 320-448
-/// MiB of `staging_down` slabs while peak in-use was <= 22 MiB.
-fn down_max_slabs() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_VK_STAGING_DOWN_MAX_SLABS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| (1..=16).contains(n))
-            .unwrap_or(2)
+/// **Down slabs are small** (12-17, 2.5 h playtest): the down direction
+/// (`Direction::Down`: texback readbacks, copy-backs, depth trips) has its
+/// own slab size and byte cap, as `Card` has.
+///
+/// **Why.** A slab is reused only once no piece in it is pending (the bump
+/// pointer restarts at `pending == 0`). With the ring's 64 MiB slabs and
+/// `VICTORY_VK_STAGING_DOWN_MAX_SLABS=2`, one or two pieces held by a
+/// pinned command list locked both slabs with only 2-22 MB in use:
+/// 1,257,730 `out of staging slabs` refusals, `vk_texback`
+/// `skipped_ring=1,349-4,003` a 10 s window (50-83 % of the water's
+/// heightmap, displacement and foam readbacks dropped: the boat sank, the
+/// hot tub's foam flickered). Sixteen 16 MiB slabs turn over as each
+/// sixteenth of the stream passes, and a pinned piece locks 16 MiB, not
+/// half the direction.
+///
+/// - `VICTORY_VK_STAGING_DOWN_SLAB_MB` (default 16, at least 1): bytes of
+///   one down slab, at most the cap and the ring's slab. A piece bigger
+///   than this (at most the ring's slab) gets a slab of its own size, so
+///   nothing the ring took before is refused for size.
+/// - `VICTORY_VK_STAGING_DOWN_CAP_MB` (default 256): bytes the down slabs
+///   may hold together. If it is unset and the old
+///   `VICTORY_VK_STAGING_DOWN_MAX_SLABS` (1..=16) is set, the cap is that
+///   many ring slabs, as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DownSizes {
+    /// Bytes of one down slab.
+    slab: u64,
+    /// Bytes all down slabs may hold.
+    cap: u64,
+}
+
+/// The most slabs one direction may hold (a bound on the slab scan).
+const MAX_DIR_SLABS: usize = 256;
+
+/// [`DownSizes`] from the switches' values (`None`: unset) and the ring's
+/// slab bytes.
+fn down_sizes_from(
+    slab_mb: Option<&str>,
+    cap_mb: Option<&str>,
+    legacy_slabs: Option<&str>,
+    ring_slab: u64,
+) -> DownSizes {
+    let num = |v: Option<&str>| v.and_then(|v| v.trim().parse::<u64>().ok());
+    let cap = match num(cap_mb) {
+        Some(mb) => mb.max(1) << 20,
+        None => match num(legacy_slabs).filter(|n| (1..=16).contains(n)) {
+            Some(n) => n * ring_slab,
+            None => 256 << 20,
+        },
+    };
+    let slab = (num(slab_mb).unwrap_or(16).max(1) << 20)
+        .min(cap)
+        .min(ring_slab)
+        .max(1);
+    DownSizes { slab, cap }
+}
+
+/// The down switches' values (read once).
+fn down_env() -> &'static [Option<String>; 3] {
+    static ENV: std::sync::OnceLock<[Option<String>; 3]> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        [
+            "VICTORY_VK_STAGING_DOWN_SLAB_MB",
+            "VICTORY_VK_STAGING_DOWN_CAP_MB",
+            "VICTORY_VK_STAGING_DOWN_MAX_SLABS",
+        ]
+        .map(|k| std::env::var(k).ok())
     })
+}
+
+/// How a direction grows: the bytes of a new slab, the bytes all its slabs
+/// may hold, and the most slabs.
+#[derive(Clone, Copy, Debug)]
+struct Grow {
+    slab: u64,
+    cap: u64,
+    max_n: usize,
+}
+
+impl Grow {
+    /// The bytes of a new slab for a piece of `len` (a piece bigger than
+    /// the slab size gets a slab of its own size, rounded up to a MiB), or
+    /// `None` when the direction is at its cap.
+    fn next(&self, slabs: &[Slab], len: u64) -> Option<u64> {
+        let size = if len <= self.slab {
+            self.slab
+        } else {
+            len.next_multiple_of(1 << 20)
+        };
+        let held: u64 = slabs.iter().map(|s| s.buf.size).sum();
+        (slabs.len() < self.max_n && held + size <= self.cap).then_some(size)
+    }
+}
+
+/// Bumps `len` bytes aligned to `align` into the first slab of `slabs` with
+/// room (a slab with no piece pending starts again at its front). Each slab
+/// holds `buf.size` bytes.
+fn place(
+    slabs: &mut [Slab],
+    len: u64,
+    align: u64,
+    now: std::time::Instant,
+) -> Option<(usize, u64)> {
+    for (i, s) in slabs.iter_mut().enumerate() {
+        if s.pending == 0 {
+            // Nothing in it is pending: start again at the front.
+            s.used = 0;
+        }
+        let off = s.used.div_ceil(align) * align;
+        if off + len <= s.buf.size {
+            s.used = off + len;
+            s.pending += 1;
+            s.last = now;
+            return Some((i, off));
+        }
+    }
+    None
+}
+
+/// Space for a piece of `len` in `slabs`: in a slab there, else in a new
+/// one from `make` (given its bytes) if `grow` allows. `Ok(None)`: the
+/// direction is at its cap.
+fn claim(
+    slabs: &mut Vec<Slab>,
+    len: u64,
+    align: u64,
+    grow: Grow,
+    make: impl FnOnce(u64) -> Result<Buf>,
+) -> Result<Option<(usize, u64)>> {
+    let now = std::time::Instant::now();
+    if let Some(spot) = place(slabs, len, align, now) {
+        return Ok(Some(spot));
+    }
+    let Some(size) = grow.next(slabs, len) else {
+        return Ok(None);
+    };
+    let buf = make(size)?;
+    slabs.push(Slab {
+        buf,
+        used: len,
+        pending: 1,
+        last: now,
+    });
+    Ok(Some((slabs.len() - 1, 0)))
 }
 
 /// The trailing slabs of `slabs` with no piece, idle for `idle` at `now`,
@@ -332,9 +464,9 @@ impl StagingRing {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// One mapped buffer of `self.slab` bytes. Up slabs are write-combined;
+    /// One mapped buffer of `size` bytes. Up slabs are write-combined;
     /// down slabs are host-cached (coherent where the memory has it).
-    fn make_slab(&self, dir: Direction) -> Result<Buf> {
+    fn make_slab(&self, dir: Direction, size: u64) -> Result<Buf> {
         use vk::MemoryPropertyFlags as M;
         if dir == Direction::Card {
             return self.make_card_slab();
@@ -349,7 +481,7 @@ impl StagingRing {
         };
         let d = &self.device;
         let bci = shared(
-            vk::BufferCreateInfo::default().size(self.slab).usage(
+            vk::BufferCreateInfo::default().size(size).usage(
                 vk::BufferUsageFlags::TRANSFER_SRC
                     | vk::BufferUsageFlags::TRANSFER_DST
                     | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
@@ -406,8 +538,8 @@ impl StagingRing {
         };
         // A mapped host buffer made outside `Device::buffer`: counted there
         // too, and `Device::free` (in `destroy`) takes it off again.
-        super::hostmem::host_buf(self.slab, true);
-        super::hostmem::staging_slab(dir_index(dir), self.slab, true);
+        super::hostmem::host_buf(size, true);
+        super::hostmem::staging_slab(dir_index(dir), size, true);
         crate::vram::sys_made(
             &self.mem,
             ty,
@@ -423,16 +555,65 @@ impl StagingRing {
             memory,
             mapped,
             address,
-            size: self.slab,
+            size,
         })
+    }
+
+    /// The down direction's slab and cap ([`DownSizes`]).
+    fn down_sizes(&self) -> DownSizes {
+        let [s, c, l] = down_env();
+        down_sizes_from(s.as_deref(), c.as_deref(), l.as_deref(), self.slab)
+    }
+
+    /// Bytes of one `Down` slab (`VICTORY_VK_STAGING_DOWN_SLAB_MB`).
+    pub fn down_slab(&self) -> u64 {
+        self.down_sizes().slab
+    }
+
+    /// Bytes the `Down` direction may hold (`VICTORY_VK_STAGING_DOWN_CAP_MB`).
+    pub fn down_capacity(&self) -> u64 {
+        self.down_sizes().cap
     }
 
     /// Bytes of one slab of `dir`.
     fn slab_size(&self, dir: Direction) -> u64 {
-        if dir == Direction::Card {
-            card_slab()
-        } else {
-            self.slab
+        match dir {
+            Direction::Card => card_slab(),
+            Direction::Down => self.down_slab(),
+            Direction::Up => self.slab,
+        }
+    }
+
+    /// How `dir` grows ([`Grow`]).
+    fn grow(&self, dir: Direction) -> Grow {
+        match dir {
+            Direction::Card => Grow {
+                slab: card_slab(),
+                cap: card_slab() * card_slabs() as u64,
+                max_n: card_slabs(),
+            },
+            Direction::Down => {
+                let d = self.down_sizes();
+                Grow {
+                    slab: d.slab,
+                    cap: d.cap,
+                    max_n: MAX_DIR_SLABS,
+                }
+            }
+            Direction::Up => Grow {
+                slab: self.slab,
+                cap: self.capacity_per_direction(),
+                max_n: self.max_slabs as usize,
+            },
+        }
+    }
+
+    /// The largest piece `dir` takes: a slab (a down piece bigger than a
+    /// down slab gets a slab of its own, up to the ring's slab and the cap).
+    fn max_piece(&self, dir: Direction) -> u64 {
+        match dir {
+            Direction::Down => self.slab.min(self.down_capacity()),
+            _ => self.slab_size(dir),
         }
     }
 
@@ -511,8 +692,8 @@ impl StagingRing {
         })
     }
 
-    /// Bytes the ring may hold in one direction: `slab × max_slabs` (both
-    /// directions together are twice this).
+    /// Bytes the ring may hold in the up direction: `slab × max_slabs` (the
+    /// down direction has its own, [`StagingRing::down_capacity`]).
     pub fn capacity_per_direction(&self) -> u64 {
         self.slab * u64::from(self.max_slabs)
     }
@@ -528,28 +709,22 @@ impl StagingRing {
     /// at once.
     pub fn take(&self, dir: Direction, len: u64, align: u64) -> Result<Staged> {
         let card = dir == Direction::Card;
-        let slab = self.slab_size(dir);
-        if card && len > slab {
+        let most = self.max_piece(dir);
+        if card && len > most {
             CARD_BIG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(Error::Exhausted(
                 "staging card piece bigger than a card slab",
             ));
         }
-        if len == 0 || len > slab {
+        if len == 0 || len > most {
             return Err(Error::Other(format!(
-                "staging piece of {len} bytes in {slab}-byte slabs"
+                "staging piece of {len} bytes, at most {most} in this direction"
             )));
         }
         let d = dir_index(dir);
         let align = align.max(1);
-        // The `Card` and `Down` directions have their own caps, in slabs.
-        let max_slabs = if card {
-            card_slabs()
-        } else if dir == Direction::Down {
-            down_max_slabs().min(self.max_slabs as usize).max(1)
-        } else {
-            self.max_slabs as usize
-        };
+        // Each direction has its own slab size and cap ([`Grow`]).
+        let grow = self.grow(dir);
         let mut guard = self.lock();
         if card && guard.card_failed {
             CARD_DIAG[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -564,42 +739,20 @@ impl StagingRing {
             card_failed,
             ..
         } = &mut *guard;
-        let mut spot = None;
-        for (i, s) in slabs[d].iter_mut().enumerate() {
-            if s.pending == 0 {
-                // Nothing in it is pending: start again at the front.
-                s.used = 0;
+        let spot = match claim(&mut slabs[d], len, align, grow, |size| {
+            self.make_slab(dir, size)
+        }) {
+            Ok(s) => s,
+            Err(e) if card => {
+                *card_failed = true;
+                tracing::warn!(error = %e, "vk staging: no card slab; GPU detile rows stay in system memory");
+                CARD_DIAG[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(Error::Exhausted("staging card slabs"));
             }
-            let off = s.used.div_ceil(align) * align;
-            if off + len <= slab {
-                s.used = off + len;
-                s.pending += 1;
-                s.last = std::time::Instant::now();
-                spot = Some((i, off));
-                break;
-            }
-        }
+            Err(e) => return Err(e),
+        };
         let (i, offset) = match spot {
             Some(s) => s,
-            None if slabs[d].len() < max_slabs => {
-                let buf = match self.make_slab(dir) {
-                    Ok(b) => b,
-                    Err(e) if card => {
-                        *card_failed = true;
-                        tracing::warn!(error = %e, "vk staging: no card slab; GPU detile rows stay in system memory");
-                        CARD_DIAG[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return Err(Error::Exhausted("staging card slabs"));
-                    }
-                    Err(e) => return Err(e),
-                };
-                slabs[d].push(Slab {
-                    buf,
-                    used: len,
-                    pending: 1,
-                    last: std::time::Instant::now(),
-                });
-                (slabs[d].len() - 1, 0)
-            }
             None => {
                 refused[d] += 1;
                 if card {
@@ -629,7 +782,7 @@ impl StagingRing {
         }
         let buf = &slabs[d][i].buf;
         Ok(Staged {
-            // SAFETY: `offset + len <= slab`, and the slab is mapped for
+            // SAFETY: `offset + len <= buf.size`, and the slab is mapped for
             // its whole size, so the pointer lies inside that mapping (a
             // `Card` slab is unmapped: null).
             ptr: if buf.mapped.is_null() {
@@ -788,14 +941,159 @@ mod tests {
     use victory_mem::GpuEpoch;
 
     use super::{
-        Buf, Direction, Slab, Staged, StagingRing, host_pressure, set_host_pressure,
-        take_trim_report, trim_idle,
+        Buf, Direction, DownSizes, Grow, Slab, Staged, StagingRing, claim, down_sizes_from,
+        host_pressure, set_host_pressure, take_trim_report, trim_idle,
     };
     use crate::error::Error;
     use crate::testkit::Kit;
 
     fn e(v: u64) -> GpuEpoch {
         GpuEpoch([v, 0, 0])
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    /// A slab buffer with no Vulkan objects behind it (the CPU tests).
+    fn fake(size: u64) -> crate::error::Result<Buf> {
+        Ok(Buf {
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            mapped: std::ptr::null_mut(),
+            address: 0,
+            size,
+        })
+    }
+
+    /// 12-17: the down direction's sizes: 16 MiB slabs and a 256 MiB cap by
+    /// default (not the ring's 64 MiB slabs); the old slab-count switch
+    /// still sets the cap when the new one is unset; the slab never passes
+    /// the cap or the ring's slab.
+    #[test]
+    fn vk_cpu_down_sizes_default_small_slabs_and_keep_the_old_switch() {
+        let ring = 64 * MIB;
+        assert_eq!(
+            down_sizes_from(None, None, None, ring),
+            DownSizes {
+                slab: 16 * MIB,
+                cap: 256 * MIB
+            }
+        );
+        // `VICTORY_VK_STAGING_DOWN_MAX_SLABS=2` alone: the old 128 MiB cap,
+        // now in 16 MiB slabs.
+        assert_eq!(
+            down_sizes_from(None, None, Some("2"), ring),
+            DownSizes {
+                slab: 16 * MIB,
+                cap: 128 * MIB
+            }
+        );
+        // The new cap wins over the old switch; out-of-range old values are
+        // ignored.
+        assert_eq!(
+            down_sizes_from(None, Some("64"), Some("2"), ring).cap,
+            64 * MIB
+        );
+        assert_eq!(down_sizes_from(None, None, Some("99"), ring).cap, 256 * MIB);
+        // Slab: at least 1 MiB, at most the cap and the ring's slab.
+        assert_eq!(down_sizes_from(Some("0"), None, None, ring).slab, MIB);
+        assert_eq!(
+            down_sizes_from(Some("32"), Some("8"), None, ring).slab,
+            8 * MIB
+        );
+        assert_eq!(down_sizes_from(None, None, None, MIB).slab, MIB);
+    }
+
+    /// 12-17 (2.5 h playtest): one or two pieces a pinned command list holds
+    /// must not lock the down direction. With the down sizes, a stream of
+    /// readbacks (~22 MB in flight) cycles across slabs without a refusal
+    /// while slab 0 holds a pinned, unretired piece (and slab 1 another);
+    /// with the old shape (2 slabs of 64 MiB) the same pins refuse.
+    #[test]
+    fn vk_cpu_down_slabs_cycle_past_a_pinned_piece() {
+        let d = down_sizes_from(None, None, None, 64 * MIB);
+        let grow = Grow {
+            slab: d.slab,
+            cap: d.cap,
+            max_n: super::MAX_DIR_SLABS,
+        };
+        let mut slabs: Vec<Slab> = Vec::new();
+        // The pinned pieces: never released in this test.
+        let pin0 = claim(&mut slabs, 64 << 10, 256, grow, fake)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin0, (0, 0));
+        assert_eq!(slabs[0].buf.size, 16 * MIB, "down slabs are down_slab()");
+        // Fill slab 0 so the next piece goes to slab 1, then pin one there.
+        let rest = claim(&mut slabs, 16 * MIB - (64 << 10), 1, grow, fake)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rest.0, 0);
+        let pin1 = claim(&mut slabs, 64 << 10, 256, grow, fake)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin1.0, 1);
+        // `rest` retires; slab 0 still has `pin0` pending, so it stays put.
+        slabs[rest.0].pending -= 1;
+        // Stream: 2 MiB readbacks, 11 in flight (22 MB), oldest retiring
+        // first, over ~1.5 GB.
+        let mut flight: std::collections::VecDeque<usize> = Default::default();
+        let mut used: std::collections::BTreeSet<usize> = Default::default();
+        for n in 0..768 {
+            let got = claim(&mut slabs, 2 * MIB, 256, grow, fake).unwrap();
+            let Some((i, off)) = got else {
+                panic!("refused at piece {n} with {} slabs", slabs.len());
+            };
+            assert!(off + 2 * MIB <= slabs[i].buf.size);
+            used.insert(i);
+            flight.push_back(i);
+            if flight.len() > 11 {
+                let old = flight.pop_front().unwrap();
+                slabs[old].pending -= 1;
+            }
+        }
+        assert!(used.len() >= 2, "the stream cycles across slabs: {used:?}");
+        assert!(
+            slabs.iter().map(|s| s.buf.size).sum::<u64>() <= d.cap,
+            "within the cap"
+        );
+        assert!(slabs.iter().all(|s| s.buf.size == d.slab));
+        // A piece bigger than a down slab gets a slab of its own size.
+        let big = claim(&mut slabs, 20 * MIB, 256, grow, fake)
+            .unwrap()
+            .unwrap();
+        assert_eq!(slabs[big.0].buf.size, 20 * MIB);
+
+        // The old shape: 2 slabs of 64 MiB, one pinned piece in each.
+        let old = Grow {
+            slab: 64 * MIB,
+            cap: 128 * MIB,
+            max_n: 2,
+        };
+        let mut slabs: Vec<Slab> = Vec::new();
+        claim(&mut slabs, 64 << 10, 256, old, fake)
+            .unwrap()
+            .unwrap();
+        let fill = claim(&mut slabs, 64 * MIB - (64 << 10), 1, old, fake)
+            .unwrap()
+            .unwrap();
+        claim(&mut slabs, 64 << 10, 256, old, fake)
+            .unwrap()
+            .unwrap();
+        slabs[fill.0].pending -= 1;
+        // The same stream (11 in flight, oldest retiring first).
+        let mut refused = 0;
+        let mut flight: std::collections::VecDeque<usize> = Default::default();
+        for _ in 0..128 {
+            match claim(&mut slabs, 2 * MIB, 256, old, fake).unwrap() {
+                Some((i, _)) => flight.push_back(i),
+                None => refused += 1,
+            }
+            if flight.len() > 11 {
+                let o = flight.pop_front().unwrap();
+                slabs[o].pending -= 1;
+            }
+        }
+        assert!(refused > 0, "the old shape locks up behind two pins");
     }
 
     #[test]

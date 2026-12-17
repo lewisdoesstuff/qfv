@@ -660,7 +660,9 @@ fn reclaim_cold(
     }
     if chunk > 0 {
         // H29: the scan once; its pages go a chunk a release from here.
-        let cold = engine.pages.cold(frame, cfg.frames, want);
+        // 12-17: without the card-owned pages (the reclaim cannot free
+        // them; `victory_mem::Engine::cold_for_reclaim`).
+        let cold = engine.cold_for_reclaim(frame, cfg.frames, want);
         let found = cold.len();
         tracing::info!(
             frame,

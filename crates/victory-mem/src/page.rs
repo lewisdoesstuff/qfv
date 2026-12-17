@@ -1988,6 +1988,32 @@ impl PageTable {
     /// after every other cold page: the reclaim takes them only when the
     /// others do not make `limit`.
     pub fn cold(&self, now: u32, frames: u32, limit: usize) -> Vec<PhysPage> {
+        self.cold_with_filter(now, frames, limit, |_| false)
+    }
+
+    /// [`Self::cold`] without the pages `skip` names (12-17: the card-owned
+    /// pages, `Engine::cold_for_reclaim`). A skipped page is never handed
+    /// out and is not counted cold for its block, so it neither takes a
+    /// place under `limit` nor makes its block look drainable: it still
+    /// counts in the block's live pages.
+    ///
+    /// **Why.** Over a 2.5 h session 5,408 card-owned pages (338 MB) went
+    /// cold. The budget's reclaim cannot free them (`split_reclaim` hands
+    /// them back for a copy-back), yet as the oldest pages they filled
+    /// 87-95 % of `limit` (`asked=52,075 freed=6,775 card_left=45,268`) and
+    /// made their mixed blocks look 100 % drainable: the reclaim freed
+    /// almost nothing, the sparse pool's free list ran dry (2 MB) and it
+    /// made 325 more 4 MiB blocks (+1.3 GB of card memory, WDDM paging).
+    ///
+    /// `skip` runs under the table's lock: it must not take a lock (pass a
+    /// snapshot).
+    pub fn cold_with_filter(
+        &self,
+        now: u32,
+        frames: u32,
+        limit: usize,
+        skip: impl Fn(&PhysPage) -> bool,
+    ) -> Vec<PhysPage> {
         if limit == 0 {
             return Vec::new();
         }
@@ -2026,7 +2052,7 @@ impl PageTable {
             }
             block_total[blk] += 1;
             let age = now.wrapping_sub(info.stamp);
-            if age <= frames || age >= 0x8000_0000 {
+            if age <= frames || age >= 0x8000_0000 || skip(phys) {
                 continue;
             }
             let pinned = inner
@@ -2481,6 +2507,72 @@ mod tests {
         assert_eq!(t.cold(40, 15, 10), vec![p(1, 0), p(1, 2)]);
         t.unpin(Range::new(A + PAGE, 4));
         assert_eq!(t.cold(40, 15, 1), vec![p(1, 0)]); // limit, oldest first
+    }
+
+    /// Backs pages `0..n` of section 1 (named at frame 10), page `i` with
+    /// `backing(i)`.
+    fn backed_table(n: u32, backing: impl Fn(u32) -> Backing) -> PageTable {
+        let t = PageTable::new(W);
+        for i in 0..n {
+            t.map(A + u64::from(i) * PAGE, p(1, i));
+            t.name(Range::new(A + u64::from(i) * PAGE, 4));
+        }
+        let got = t.take_newly_named(10);
+        assert_eq!(got.back.len(), n as usize);
+        for ph in got.back {
+            t.set_backing(ph, backing(ph.page));
+        }
+        t
+    }
+
+    /// 12-17: skipped (card-owned) pages are left out before the `limit`
+    /// cut, so the CPU-owned cold pages fill it instead of being cut away.
+    #[test]
+    fn cold_with_filter_skips_before_the_limit() {
+        let t = backed_table(4, |i| Backing { block: 0, page: i });
+        let card = [p(1, 0), p(1, 1)];
+        assert_eq!(t.cold(40, 15, 2), vec![p(1, 0), p(1, 1)], "the old scan");
+        let got = t.cold_with_filter(40, 15, 2, |ph| card.contains(ph));
+        assert_eq!(got, vec![p(1, 2), p(1, 3)]);
+        // Nothing skipped: the same as `cold`.
+        assert_eq!(t.cold_with_filter(40, 15, 4, |_| false), t.cold(40, 15, 4));
+    }
+
+    /// 12-17: a block with one skipped (card-owned) page among its cold
+    /// CPU-owned ones is not drainable: it ranks behind a block whose pages
+    /// are all CPU-owned and cold, even a bigger one (the old scan put the
+    /// smaller, mixed block first, card page and all).
+    #[test]
+    fn cold_with_filter_keeps_a_mixed_block_from_draining() {
+        // Block 0: pages 0-3 (page 3 card-owned); block 1: pages 4-8.
+        let t = backed_table(9, |i| Backing {
+            block: u32::from(i >= 4),
+            page: i,
+        });
+        let card = p(1, 3);
+        let old = t.cold(40, 15, 9);
+        assert_eq!(&old[..4], &[p(1, 0), p(1, 1), p(1, 2), card]);
+        let got = t.cold_with_filter(40, 15, 9, |ph| *ph == card);
+        assert!(!got.contains(&card));
+        assert_eq!(
+            got,
+            vec![
+                p(1, 4),
+                p(1, 5),
+                p(1, 6),
+                p(1, 7),
+                p(1, 8),
+                p(1, 0),
+                p(1, 1),
+                p(1, 2)
+            ],
+            "the all-CPU block drains first"
+        );
+        // Under a limit of 5 the reclaim empties block 1 whole.
+        assert_eq!(
+            t.cold_with_filter(40, 15, 5, |ph| *ph == card),
+            vec![p(1, 4), p(1, 5), p(1, 6), p(1, 7), p(1, 8)]
+        );
     }
 
     #[test]

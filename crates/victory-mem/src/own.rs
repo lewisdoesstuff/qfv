@@ -920,6 +920,29 @@ impl OwnershipTable {
         out
     }
 
+    /// 12-17: every page the card owns now (any state but `Cpu`: what
+    /// [`Self::split_reclaim`] would hand back for a copy-back), a snapshot
+    /// under one hold of this table's lock. The budget's cold scan skips
+    /// them (`Engine::cold_for_reclaim`).
+    pub fn card_owned_pages(&self) -> crate::fxhash::FxHashSet<PhysPage> {
+        let st = self.lock();
+        let mut out = crate::fxhash::FxHashSet::default();
+        match &st.store {
+            Store::Hash { owners, .. } => out.extend(
+                owners
+                    .iter()
+                    .filter(|(_, o)| crate::copy::card_owned(**o))
+                    .map(|(p, _)| *p),
+            ),
+            Store::Dense(slots) => slots.for_each(|p, o| {
+                if crate::copy::card_owned(o) {
+                    out.insert(p);
+                }
+            }),
+        }
+        out
+    }
+
     /// The page lost its backing or is gone: it is CPU-owned from now on
     /// (title memory is its only copy). Wakes waiters.
     pub fn forget_page(&self, page: PhysPage) {

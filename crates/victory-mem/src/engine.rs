@@ -729,6 +729,17 @@ impl Drop for OnTouchTimer {
     }
 }
 
+/// 12-17 (`VICTORY_VK_RECLAIM_SKIP_GPU_OWNED`, on; `=0` the old scan): the
+/// budget's cold scan ([`Engine::cold_for_reclaim`]) leaves out the pages
+/// the card owns, which the reclaim cannot free anyway.
+pub fn reclaim_skip_gpu_owned() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_RECLAIM_SKIP_GPU_OWNED")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+    })
+}
+
 /// Wave 15: max contiguous same-or-older-epoch `CardOwned` pages fetched in
 /// one `copy_back` round-trip (`VICTORY_VK_FETCH_BATCH`, default 16 = 1 MiB
 /// in production; 1 in tests).
@@ -3879,8 +3890,36 @@ impl Engine {
         frames: u32,
         limit: usize,
     ) -> (Vec<(PhysPage, Backing)>, Vec<PhysPage>) {
-        let cold = self.pages.cold(now, frames, limit);
+        let cold = self.cold_for_reclaim(now, frames, limit);
         self.reclaim_cold_pages(&cold)
+    }
+
+    /// The budget's cold scan: [`PageTable::cold`] without the pages the
+    /// card owns ([`reclaim_skip_gpu_owned`], on by default), so they take
+    /// no place under `limit` and make no block look drainable
+    /// ([`PageTable::cold_with_filter`] says why).
+    ///
+    /// **Lock order.** The owners' snapshot is taken under the ownership
+    /// table's lock alone, and that lock is dropped before the page table's
+    /// is taken: the two are never held together here, so no order between
+    /// them is added. A page the card claims between the two holds is
+    /// handed out as before and goes to `split_reclaim`'s copy-back list.
+    ///
+    /// [`PageTable::cold`]: crate::page::PageTable::cold
+    /// [`PageTable::cold_with_filter`]: crate::page::PageTable::cold_with_filter
+    pub fn cold_for_reclaim(&self, now: u32, frames: u32, limit: usize) -> Vec<PhysPage> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        if !reclaim_skip_gpu_owned() {
+            return self.pages.cold(now, frames, limit);
+        }
+        let card = self.owners.card_owned_pages();
+        if card.is_empty() {
+            return self.pages.cold(now, frames, limit);
+        }
+        self.pages
+            .cold_with_filter(now, frames, limit, |p| card.contains(p))
     }
 
     /// H29 (the budget's reclaim in chunks): of `candidates` (a list
@@ -3987,6 +4026,37 @@ mod tests {
             section: SectionId(1),
             page,
         }
+    }
+
+    /// 12-17: the budget's scan (`cold_for_reclaim`) leaves out a page the
+    /// card owns (it took the limit's one place in the old scan), and the
+    /// ownership snapshot it takes leaves both locks free afterwards.
+    #[test]
+    fn cold_for_reclaim_skips_card_owned_pages() {
+        let e = engine();
+        e.map(A, pg(0));
+        e.map(A + PAGE, pg(1));
+        let plan = e.begin_submission(1, &[Range::new(A, 2 * PAGE)]);
+        assert_eq!(plan.back.len(), 2);
+        e.backed(pg(0), Backing { block: 0, page: 1 });
+        e.backed(pg(1), Backing { block: 0, page: 2 });
+        e.take_binds();
+        e.owners
+            .note_gpu_write_pages(&[pg(0)], crate::GpuEpoch([1, 0, 0]));
+        assert!(crate::copy::card_owned(e.owners.owner(pg(0))));
+        assert_eq!(e.pages.cold(100, 30, 1), vec![pg(0)], "the old scan");
+        if !reclaim_skip_gpu_owned() {
+            return; // `VICTORY_VK_RECLAIM_SKIP_GPU_OWNED=0` in the environment.
+        }
+        assert_eq!(e.cold_for_reclaim(100, 30, 1), vec![pg(1)]);
+        assert_eq!(e.cold_for_reclaim(100, 30, 8), vec![pg(1)]);
+        let (freed, card) = e.reclaim_sections(100, 30, 8);
+        assert_eq!(freed.len(), 1);
+        assert!(card.is_empty(), "no card-owned page reaches the split");
+        // Neither lock is left held.
+        assert!(e.owners.card_owned_pages().contains(&pg(0)));
+        assert_eq!(e.pages.cold(100, 30, 8), vec![pg(0)]);
+        assert_eq!(e.cold_for_reclaim(100, 30, 0), Vec::<PhysPage>::new());
     }
 
     /// H29: `reclaim_pages` reclaims only the candidates still cold (one

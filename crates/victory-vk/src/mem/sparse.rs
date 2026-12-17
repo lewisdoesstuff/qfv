@@ -435,8 +435,8 @@ pub fn take_flush_report() -> String {
         std::array::from_fn(|i| BLOCK_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     format!(
         "n={} runs={} pages={} pruned={} remaps={} lock={:.0} call={:.0} zero={}/{} \
-         blocks[cushion_mb={} made={} make_ms={:.1} make_max_ms={:.2} freed={} free_ms={:.1} \
-         free_max_ms={:.2} kept={}]",
+         blocks[cushion_mb={} fill_pm={} made={} make_ms={:.1} make_max_ms={:.2} freed={} \
+         free_ms={:.1} free_max_ms={:.2} kept={}]",
         s[0],
         s[1],
         s[2],
@@ -446,7 +446,8 @@ pub fn take_flush_report() -> String {
         s[6] as f64 / 1e6,
         s[7],
         s[8],
-        (free_cushion_pages() as u64 * PAGE) >> 20,
+        (pressure_cushion_pages(super::vram_pressure()) as u64 * PAGE) >> 20,
+        super::last_device_fill_permille().map_or_else(|| "-".to_string(), |p| p.to_string()),
         k[BS_MADE],
         k[BS_MADE_NS] as f64 / 1e6,
         k[BS_MADE_MAX] as f64 / 1e6,
@@ -513,6 +514,54 @@ pub fn free_cushion_pages() -> usize {
             .unwrap_or(128);
         cushion_pages(on, reserve_mb)
     })
+}
+
+/// 12-17 (`VICTORY_VK_SPARSE_CUSHION_PRESSURE`, on; `=0`: always
+/// [`free_cushion_pages`]): the cushion [`SparsePool::reclaim_and_free`]
+/// keeps at the card's memory pressure ([`super::vram_pressure`]): H35a's
+/// cushion under 95 % of the budget, the old 4 MiB one from 95 %, none at
+/// or over the budget, where every empty block goes back to WDDM.
+///
+/// **Why.** In the 2.5 h playtest the card sat at 15,535 of 14,673 MB
+/// (+862 MB over its budget, WDDM paging at 91 ms a frame) while the pool
+/// kept its 128 MiB cushion of empty blocks (`kept=374 freed=0`).
+pub fn pressure_cushion_pages(p: super::VramPressure) -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_SPARSE_CUSHION_PRESSURE").map_or(true, |v| v.trim() != "0")
+    });
+    cushion_at(on, p, free_cushion_pages())
+}
+
+/// [`pressure_cushion_pages`] for a switch, a pressure and the normal
+/// cushion.
+fn cushion_at(on: bool, p: super::VramPressure, normal: usize) -> usize {
+    use super::VramPressure as V;
+    match (on, p) {
+        (false, _) | (true, V::Normal) => normal,
+        (true, V::High) => OLD_CUSHION_PAGES.min(normal),
+        (true, V::Over) => 0,
+    }
+}
+
+/// Which of the blocks (`empty[i]`: block `i` is made and all its pages are
+/// free) to free so the free list keeps `cushion` pages, in block order,
+/// from `free` free pages; and how many empty blocks are kept.
+fn plan_block_frees(mut free: usize, empty: &[bool], cushion: usize) -> (Vec<usize>, u64) {
+    let mut out = Vec::new();
+    let mut kept = 0u64;
+    for (i, &e) in empty.iter().enumerate() {
+        if !e {
+            continue;
+        }
+        if free < BLOCK_PAGES as usize + cushion {
+            kept += 1;
+            continue;
+        }
+        out.push(i);
+        free -= BLOCK_PAGES as usize;
+    }
+    (out, kept)
 }
 
 /// [`free_cushion_pages`] for a switch and a reserve (MiB): the reserve in
@@ -1224,10 +1273,24 @@ impl SparsePool {
     }
 
     /// Returns `backings` to the free list and immediately `vkFreeMemory`s
-    /// any completely-empty 64 MiB block (keeping at least 16 MiB of free
-    /// cushion so single-page churn never thrashes `vkAllocateMemory`).
+    /// any completely-empty block, keeping the cushion for the card's memory
+    /// pressure now ([`pressure_cushion_pages`]).
     /// `VICTORY_VK_SPARSE_FREE_BLOCKS=0` disables freeing blocks.
     pub fn reclaim_and_free(&mut self, device: &ash::Device, backings: &[Backing]) -> u64 {
+        let cushion = pressure_cushion_pages(super::vram_pressure());
+        self.reclaim_and_free_with_cushion(device, backings, cushion)
+    }
+
+    /// [`reclaim_and_free`](Self::reclaim_and_free) keeping `cushion` free
+    /// pages after freeing an empty block (H35a: [`free_cushion_pages`],
+    /// the reclaim's reserve; `VICTORY_VK_SPARSE_CUSHION=0`: 64 pages,
+    /// 4 MiB; 12-17: less under memory pressure).
+    pub fn reclaim_and_free_with_cushion(
+        &mut self,
+        device: &ash::Device,
+        backings: &[Backing],
+        cushion: usize,
+    ) -> u64 {
         self.reclaim(backings);
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| {
@@ -1235,41 +1298,32 @@ impl SparsePool {
         }) {
             return 0;
         }
-        // H35a: keep the cushion ([`free_cushion_pages`]: the reclaim's
-        // reserve; `VICTORY_VK_SPARSE_CUSHION=0`: 64 pages, 4 MiB) of free
-        // pages after freeing an empty block.
-        let cushion = free_cushion_pages();
+        let empty: Vec<bool> = (0..self.blocks.len())
+            .map(|i| {
+                self.blocks[i].is_some() && self.free_by_block[i].len() == BLOCK_PAGES as usize
+            })
+            .collect();
+        let (to_free, kept) = plan_block_frees(self.free_count, &empty, cushion);
         let mut freed_blocks = 0u64;
-        let mut kept = 0u64;
-        for i in 0..self.blocks.len() {
-            let empty =
-                self.blocks[i].is_some() && self.free_by_block[i].len() == BLOCK_PAGES as usize;
-            if self.free_count < BLOCK_PAGES as usize + cushion {
-                if empty {
-                    kept += 1;
-                }
-                continue;
-            }
-            if empty {
-                let mem = self.blocks[i].take().unwrap();
-                self.free_by_block[i].clear();
-                self.free_by_block[i].shrink_to_fit();
-                self.live_blocks -= 1;
-                self.free_count -= BLOCK_PAGES as usize;
-                let t0 = Instant::now();
-                // SAFETY: all 1024 pages of block `i` are in `free_by_block`,
-                // meaning every alias was zero-bound and its release epoch has
-                // retired on the card before `reclaim_and_free` ran.
-                unsafe { device.free_memory(mem, None) };
-                block_stat(
-                    BS_FREED,
-                    BS_FREED_NS,
-                    BS_FREED_MAX,
-                    t0.elapsed().as_nanos() as u64,
-                );
-                crate::vram::freed(crate::vram::Site::Sparse, BLOCK_BYTES);
-                freed_blocks += 1;
-            }
+        for i in to_free {
+            let mem = self.blocks[i].take().unwrap();
+            self.free_by_block[i].clear();
+            self.free_by_block[i].shrink_to_fit();
+            self.live_blocks -= 1;
+            self.free_count -= BLOCK_PAGES as usize;
+            let t0 = Instant::now();
+            // SAFETY: all 1024 pages of block `i` are in `free_by_block`,
+            // meaning every alias was zero-bound and its release epoch has
+            // retired on the card before `reclaim_and_free` ran.
+            unsafe { device.free_memory(mem, None) };
+            block_stat(
+                BS_FREED,
+                BS_FREED_NS,
+                BS_FREED_MAX,
+                t0.elapsed().as_nanos() as u64,
+            );
+            crate::vram::freed(crate::vram::Site::Sparse, BLOCK_BYTES);
+            freed_blocks += 1;
         }
         if kept > 0 {
             BLOCK_STATS[BS_KEPT].fetch_add(kept, std::sync::atomic::Ordering::Relaxed);
@@ -1608,6 +1662,47 @@ mod tests {
         assert!(take_flush_report().contains("blocks[cushion_mb="));
     }
 
+    /// 12-17: the cushion drops under the card's memory pressure: H35a's
+    /// under 95 % of the budget, the old 4 MiB from 95 %, none at or over
+    /// it (every empty block is freed); `=0` keeps H35a's always. And the
+    /// block plan frees accordingly.
+    #[test]
+    fn vk_cpu_cushion_drops_under_vram_pressure() {
+        use crate::mem::VramPressure as V;
+        assert_eq!(V::from_permille(0), V::Normal);
+        assert_eq!(V::from_permille(949), V::Normal);
+        assert_eq!(V::from_permille(950), V::High);
+        assert_eq!(V::from_permille(999), V::High);
+        assert_eq!(V::from_permille(1000), V::Over);
+        assert_eq!(V::from_permille(1059), V::Over);
+        let normal = cushion_pages(true, 128);
+        assert_eq!(normal, 2048);
+        assert_eq!(cushion_at(true, V::Normal, normal), normal);
+        assert_eq!(cushion_at(true, V::High, normal), OLD_CUSHION_PAGES);
+        assert_eq!(cushion_at(true, V::Over, normal), 0);
+        for p in [V::Normal, V::High, V::Over] {
+            assert_eq!(cushion_at(false, p, normal), normal, "off: H35a's cushion");
+        }
+        // Three empty blocks (and one busy one) with 10 free pages besides:
+        // the playtest's `kept=374 freed=0` under 128 MiB, and the fix.
+        let empty = [true, false, true, true];
+        let b = BLOCK_PAGES as usize;
+        let plan = |free, p| plan_block_frees(free, &empty, cushion_at(true, p, normal));
+        let free = 3 * b + 10;
+        assert_eq!(plan(free, V::Normal), (vec![], 3), "128 MiB kept");
+        assert_eq!(plan(free, V::High), (vec![0, 2], 1), "4 MiB kept");
+        assert_eq!(
+            plan(free, V::Over),
+            (vec![0, 2, 3], 0),
+            "every empty block freed"
+        );
+        // With the 128 MiB cushion and one block more, that one goes.
+        assert_eq!(plan(normal + b + 10, V::Normal), (vec![0], 2));
+        // The real pressure with no fresh budget read is `Normal`, and so
+        // the cushion is H35a's unless a read says otherwise.
+        assert!(pressure_cushion_pages(crate::mem::vram_pressure()) <= free_cushion_pages());
+    }
+
     #[test]
     fn vk_cpu_pretouch_is_off_with_the_validation_layer_unless_asked() {
         // Rung 0, run 1112: with VVL the pre-touch took ~55 s inside
@@ -1833,8 +1928,10 @@ mod tests {
             .collect();
         let (live_mid, free_mid) = p.bytes();
         let free_mid = (free_mid / PAGE) as usize + got.len();
+        // H35a's cushion as such (the test card's memory pressure, which
+        // `reclaim_and_free` reads, is not the question here).
         let cushion = free_cushion_pages();
-        let freed = p.reclaim_and_free(&k.dev.device, &got);
+        let freed = p.reclaim_and_free_with_cushion(&k.dev.device, &got, cushion);
         let (live_end, free_end) = p.bytes();
         let free_end = (free_end / PAGE) as usize;
         assert_eq!(

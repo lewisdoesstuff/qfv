@@ -2008,14 +2008,51 @@ mod host {
             })
         }
 
+        /// 12-17 (`VICTORY_VK_RT_BLAS_PRESSURE_CAP_MB`, default 192; `0`: the
+        /// normal cap always): the BLAS LRU cap while the card is at 95 % of
+        /// its budget or more ([`victory_vk::mem::vram_pressure`], the last
+        /// budget read: no Vulkan query here).
+        ///
+        /// **Why.** Over a 2.5 h session `blas_n` drifted from 666 (82 MB)
+        /// to 18,068 (284 MB) with `lru_evicted=0`: live BLAS storage never
+        /// reached the normal cap while the card sat over its budget and
+        /// WDDM paged. Only idle BLASes (no TLAS for `BLAS_IDLE_FRAMES`)
+        /// go, as under the normal cap; one named again is built again.
+        fn pressure_cap_mb() -> u64 {
+            static CAP: OnceLock<u64> = OnceLock::new();
+            *CAP.get_or_init(|| {
+                std::env::var("VICTORY_VK_RT_BLAS_PRESSURE_CAP_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(192)
+            })
+        }
+
+        /// The BLAS LRU cap for a sweep: `normal` (0: no idle eviction at
+        /// all), lowered to `pressure` (0: not lowered) while `pressed`.
+        fn effective_cap_mb(normal: u64, pressure: u64, pressed: bool) -> u64 {
+            if normal == 0 || !pressed || pressure == 0 {
+                normal
+            } else {
+                normal.min(pressure)
+            }
+        }
+
+        /// The cap [`Self::maybe_evict_idle`] uses now.
+        fn lru_cap_now_mb() -> u64 {
+            let pressed = victory_vk::mem::vram_pressure() >= victory_vk::mem::VramPressure::High;
+            Self::effective_cap_mb(Self::lru_evict_cap_mb(), Self::pressure_cap_mb(), pressed)
+        }
+
         /// Evicts idle BLASes (unreferenced by any TLAS for `BLAS_IDLE_FRAMES`
         /// frames) only when total live BLAS storage exceeds
-        /// [`Self::lru_evict_cap_mb`], starting with the oldest entries until
-        /// storage is back under the cap.
+        /// [`Self::lru_cap_now_mb`] (the normal cap, or under memory pressure
+        /// the pressure cap), starting with the oldest entries until storage
+        /// is back under the cap.
         fn maybe_evict_idle(&self) {
             const SWEEP_INTERVAL: u64 = 120;
             const BLAS_IDLE_FRAMES: u64 = 600;
-            let cap_mb = Self::lru_evict_cap_mb();
+            let cap_mb = Self::lru_cap_now_mb();
             if cap_mb == 0 {
                 return;
             }
@@ -2214,6 +2251,7 @@ mod host {
                 stock_host_mb = stock_host_b / (1024 * 1024),
                 title_freed = STATS[S_EVICT].load(Ordering::Relaxed),
                 lru_evicted = self.lru_evicted.load(Ordering::Relaxed),
+                lru_cap_mb = Self::lru_cap_now_mb(),
                 bvh_hook = crate::bvh_mem::free_hooked(),
                 bvh_hook_freed = H16B[H_FREED_N].load(Ordering::Relaxed),
                 bvh_hook_freed_mb = H16B[H_FREED_B].load(Ordering::Relaxed) / (1024 * 1024),

@@ -106,7 +106,71 @@ pub fn budget(dev: &Device) -> victory_mem::Budget {
         };
         OS_BUDGET.store(os.budget, std::sync::atomic::Ordering::Relaxed);
     }
+    note_fill(&out);
     out
+}
+
+/// 12-17: the card's fill at the last [`budget`] or [`budget_fast`] read
+/// (`[usage * 1000 / budget, pace ms + 1 of the read]`; 0 ms: none yet).
+/// Kept so that [`vram_pressure`] costs no Vulkan query of its own.
+static LAST_FILL: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A reading older than this is not believed ([`vram_pressure`] says
+/// `Normal`): nothing reads the budget while nothing is short of memory.
+const FILL_STALE_MS: u64 = 5_000;
+
+fn note_fill(b: &victory_mem::Budget) {
+    if b.device_budget == 0 {
+        return;
+    }
+    let permille = (u128::from(b.device_usage) * 1000 / u128::from(b.device_budget)) as u64;
+    LAST_FILL[0].store(permille, std::sync::atomic::Ordering::Relaxed);
+    LAST_FILL[1].store(
+        crate::pace::now_ns() / 1_000_000 + 1,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// How close the card is to its budget (12-17, the 2.5 h playtest: at
+/// 15,535 of 14,673 MB the sparse pool still kept its 128 MiB cushion and
+/// idle BLASes were never evicted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VramPressure {
+    /// Under 95 % of the budget.
+    Normal,
+    /// 95 % of the budget or more, under 100 %.
+    High,
+    /// At or over the budget.
+    Over,
+}
+
+impl VramPressure {
+    /// The pressure at a fill of `permille` (usage × 1000 / budget).
+    pub fn from_permille(permille: u64) -> VramPressure {
+        if permille >= 1000 {
+            VramPressure::Over
+        } else if permille >= 950 {
+            VramPressure::High
+        } else {
+            VramPressure::Normal
+        }
+    }
+}
+
+/// The card's fill (per mille) at the last budget read, if one was made in
+/// the last [`FILL_STALE_MS`].
+pub fn last_device_fill_permille() -> Option<u64> {
+    let at = LAST_FILL[1].load(std::sync::atomic::Ordering::Relaxed);
+    let now = crate::pace::now_ns() / 1_000_000 + 1;
+    (at != 0 && now.saturating_sub(at) <= FILL_STALE_MS)
+        .then(|| LAST_FILL[0].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The pressure at the last budget read ([`VramPressure`]); `Normal` with
+/// no recent read. Two atomic loads: no Vulkan query.
+pub fn vram_pressure() -> VramPressure {
+    last_device_fill_permille().map_or(VramPressure::Normal, VramPressure::from_permille)
 }
 
 /// The WDDM budget [`budget`] last read (0: none yet), for
@@ -150,5 +214,6 @@ pub fn budget_fast(dev: &Device) -> victory_mem::Budget {
             out.device_budget.min(os)
         };
     }
+    note_fill(&out);
     out
 }

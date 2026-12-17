@@ -37,6 +37,8 @@ pub(crate) struct Inputs {
     /// The staging ring's counters, and what one direction may hold.
     pub host: Snapshot,
     pub staging_cap: u64,
+    /// What the down direction may hold (its own cap, 12-17).
+    pub staging_down_cap: u64,
     /// Class C (BAR) arenas held now (count, bytes), and the glue's all-time
     /// counts of placements made and of each way one gave up (WP-M22c).
     pub class_c_held: u64,
@@ -126,7 +128,7 @@ pub(crate) fn format_line(i: &Inputs) -> String {
         h.in_use_peak[0] / MB,
         h.refused[0],
         h.slab_bytes[1] / MB,
-        i.staging_cap / MB,
+        i.staging_down_cap / MB,
         h.in_use[1] / MB,
         h.in_use_peak[1] / MB,
         h.refused[1],
@@ -217,6 +219,7 @@ fn read() -> Inputs {
         load_pct,
         host: victory_vk::mem::hostmem::snapshot(),
         staging_cap: backend.map_or(0, |b| b.staging.capacity_per_direction()),
+        staging_down_cap: backend.map_or(0, |b| b.staging.down_capacity()),
         class_c_held: glue.bar_arenas,
         class_c_held_bytes: glue.bar_bytes,
         class_c_placed: glue.class_c_placed,
@@ -391,6 +394,7 @@ mod tests {
             free_phys: 600 * MB,
             load_pct: 96,
             staging_cap: 512 * MB,
+            staging_down_cap: 256 * MB,
             imports: 3,
             import_bytes: 3371 * MB,
             class_c_held: 2,
@@ -551,7 +555,7 @@ mod tests {
             "page faults 1234567",
             "PC free 600 MB, load 96%",
             "staging up: slabs 512 MB of 512 MB, in use 300 MB (high 512 MB), refused 7",
-            "down: slabs 128 MB of 512 MB, in use 0 MB (high 64 MB), refused 0",
+            "down: slabs 128 MB of 256 MB, in use 0 MB (high 64 MB), refused 0",
             "scratch kept 96 MB (high 128 MB)",
             "mapped host buffers live 680 MB, of which not staging 40 MB (high 900 MB, made 4000 MB in all)",
             "release overflow: 5 buffers, 2100 MB in all, largest 1500 MB",
