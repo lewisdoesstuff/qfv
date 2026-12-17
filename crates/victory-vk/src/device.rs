@@ -1861,6 +1861,8 @@ impl Drop for Device {
             // The card-base stock's buffers of this device (kept per device;
             // the card is done with them after the wait).
             crate::mem::cardbase::drain_stock(&self.device);
+            // The class B detile pipeline of this device, if one was made.
+            crate::tex::destroy_gpu_detiler(&self.device);
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             if let Some((du, m)) = self.messenger.take() {

@@ -1263,6 +1263,18 @@ fn maybe_log_submit_sub() {
                     crate::mem::staging::card_cap() >> 20,
                     crate::mem::staging::card_slab() >> 20
                 ),
+                // Class B subresources (or rectangles) detiled on the card
+                // and their linear MB (`VICTORY_VK_CLASS_B_GPU_DETILE`).
+                gpu_detile = %{
+                    let (n, b) = crate::tex::take_gpu_detile_counts();
+                    format!(
+                        "on={} n={} mb={:.0} ways={}",
+                        crate::tex::class_b_gpu_detile_on(),
+                        n,
+                        b as f64 / 1048576.0,
+                        crate::tex::take_gpu_detile_ways()
+                    )
+                },
                 // vk-submit-pace: the cap (items, 0 off), the waits, and per
                 // queue g/c/t the items in flight after a title batch's
                 // submit (peak/mean), and graphics' at each present.

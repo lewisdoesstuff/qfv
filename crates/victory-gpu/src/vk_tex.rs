@@ -1088,7 +1088,10 @@ impl TexCard for BackendTexCard {
         hash: Option<tex::HashPlan<'_>>,
     ) -> Result<tex::PreparedUpload, String> {
         let b = self.backend;
-        tex::prepare_upload_ring_planned(&b.staging, &b.engine, t, subresources, hash)
+        // Class B on the card (`VICTORY_VK_CLASS_B_GPU_DETILE`): the
+        // dispatches go into the `emit_uploads` command buffer, on this device.
+        let gpu = tex::gpu_detile_ready(&b.dev.device);
+        tex::prepare_upload_ring_planned(&b.staging, &b.engine, gpu, t, subresources, hash)
             .map_err(|e| e.to_string())
     }
     fn emit_uploads(
@@ -7055,6 +7058,10 @@ impl Textures {
         // takes effect from the next pump; a plain run reads the default).
         victory_vk::submit::set_pump_mem(crate::toggled!("VICTORY_VK_PUMP_MEM", on));
         victory_vk::submit_hold::set_pump_hold(crate::toggled!("VICTORY_VK_PUMP_HOLD", on));
+        victory_vk::tex::set_class_b_gpu_detile(crate::toggled!(
+            "VICTORY_VK_CLASS_B_GPU_DETILE",
+            on
+        ));
         victory_mem::guard::set_keep_open(crate::toggled!("VICTORY_VK_KEEP_OPEN", on));
         victory_vk::tex::set_class_a_wc_scratch(class_a_wc_scratch_on());
         // H24: the submitter's 10 s `hook_split` (the ring sync with its

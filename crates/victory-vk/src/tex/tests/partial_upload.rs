@@ -271,6 +271,9 @@ fn vk_gpu_partial_uploads_read_back_as_whole_uploads_class_b() {
     for (id, (sw, w, h, dxgi, first, dst_first)) in [
         (formats::Swizzle::LINEAR, 512, 384, 28u32, 0u32, 32u32),
         (formats::Swizzle::SW_4KB_S, 512, 512, 67, 12, 48),
+        // A seg1 video plane's shape (R8, 64 KiB blocks): its rectangles
+        // on the card (`VICTORY_VK_CLASS_B_GPU_DETILE`).
+        (formats::Swizzle::SW_64KB_S, 960, 544, 61, 64, 96),
     ]
     .into_iter()
     .enumerate()
@@ -329,6 +332,7 @@ fn vk_gpu_partial_uploads_read_back_as_whole_uploads_class_b() {
                 }
             }
             let mode = [HashMode::First, HashMode::Fused][round % 2];
+            let (gpu_subs0, gpu_bytes0) = gpu_detile_counts();
             let p = rig.upload_planned(
                 dev,
                 &t,
@@ -345,6 +349,22 @@ fn vk_gpu_partial_uploads_read_back_as_whole_uploads_class_b() {
             let ctx = format!("class B sw{} round {round} {mode:?}", sw.0);
             assert!(p.up.not_done.is_empty(), "{ctx}");
             assert_eq!(p.partial.0, u32::from(part), "{ctx}: {:?}", p.partial);
+            // `VICTORY_VK_CLASS_B_GPU_DETILE` (on): a tiled class B upload's
+            // rectangles (or whole subresource) were detiled on the card,
+            // and in part only their bytes.
+            if gpu_detile_ready(&dev.device) && gpu_detile::can_gpu_detile(&s.layout) {
+                let (subs, bytes) = gpu_detile_counts();
+                assert!(subs > gpu_subs0, "{ctx}: detiled on the card");
+                let m = s.layout.mips[0];
+                let whole = u64::from(m.width * s.layout.desc.element_bytes) * u64::from(m.height);
+                if part {
+                    assert!(
+                        bytes - gpu_bytes0 < whole,
+                        "{ctx}: {} bytes detiled",
+                        bytes - gpu_bytes0
+                    );
+                }
+            }
             rig.release(&p.tickets);
             read_back_into(
                 &rig,
