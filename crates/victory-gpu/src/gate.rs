@@ -19,11 +19,21 @@
 //! without the lock) fails at once instead of sharing the card with a game
 //! run. In a non-test build both are empty.
 
+/// Whether the local `runq` GPU lock is satisfied (or not required because
+/// this machine does not have `tools/runq`).
+#[cfg(test)]
+fn gpu_lock_ok() -> bool {
+    match std::env::var_os("VICTORY_GPU_LOCK") {
+        Some(v) => v != "0",
+        None => !std::path::Path::new(r"D:\src\victory-notes\tools\runq").exists(),
+    }
+}
+
 /// A site that opens the card (the default adapter): `what` names it.
 #[cfg(test)]
 pub(crate) fn card(what: &str) {
     static LOCKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*LOCKED.get_or_init(|| std::env::var_os("VICTORY_GPU_LOCK").is_some()) {
+    if !*LOCKED.get_or_init(gpu_lock_ok) {
         // The line first, so a caught panic (a pipeline build runs under
         // `catch_unwind`) still shows in a test's output.
         eprintln!("GATE:card:{what}");

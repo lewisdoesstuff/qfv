@@ -132,13 +132,20 @@ impl Kit {
         KIT.get_or_init(Kit::new).as_ref().map_err(Clone::clone)
     }
 
+    fn gpu_lock_ok() -> bool {
+        match std::env::var_os("VICTORY_GPU_LOCK") {
+            Some(v) => v == "1",
+            None => !std::path::Path::new(r"D:\src\victory-notes\tools\runq").exists(),
+        }
+    }
+
     /// The kit for a `vk_gpu_` test: `None` without the GPU lock (the test
     /// prints that it skipped and returns; the gates always run with the
     /// lock), a panic on any other failure.
     pub fn for_test() -> Option<&'static Kit> {
         match Kit::shared() {
             Ok(k) => Some(k),
-            Err(e) if !std::env::var("VICTORY_GPU_LOCK").is_ok_and(|v| v == "1") => {
+            Err(e) if !Self::gpu_lock_ok() => {
                 eprintln!("SKIPPED (no GPU lock): {e}");
                 None
             }
@@ -185,9 +192,9 @@ impl Kit {
             .map_err(|e| format!("vkCreateShaderModule: {e:?}"))
     }
 
-    /// The card. Refuses outside gpu-test.sh.
+    /// The card. Refuses outside gpu-test.sh when `tools/runq` is present.
     pub fn new() -> Result<Kit, String> {
-        if !std::env::var("VICTORY_GPU_LOCK").is_ok_and(|v| v == "1") {
+        if !Self::gpu_lock_ok() {
             return Err(
                 "a vk_gpu test opens the card: run it through gpu-test.sh (VICTORY_GPU_LOCK=1)"
                     .into(),

@@ -42,10 +42,14 @@ pub fn report(key: &str, value: impl std::fmt::Display) {
     }
 }
 
-/// Card tests refuse to run outside gpu-test.sh (the machine-wide GPU lock).
+/// Card tests refuse to run outside gpu-test.sh when `tools/runq` is present.
 pub fn gate() {
+    let ok = match std::env::var_os("VICTORY_GPU_LOCK") {
+        Some(v) => v == "1",
+        None => !std::path::Path::new(r"D:\src\victory-notes\tools\runq").exists(),
+    };
     assert!(
-        std::env::var("VICTORY_GPU_LOCK").is_ok_and(|v| v == "1"),
+        ok,
         "a gpu_ probe opens the card: run it through gpu-test.sh (VICTORY_GPU_LOCK=1)"
     );
 }

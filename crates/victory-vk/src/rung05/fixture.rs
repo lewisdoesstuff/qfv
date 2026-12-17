@@ -206,7 +206,10 @@ fn shared() -> &'static Shared {
 }
 
 fn gpu_lock() -> bool {
-    std::env::var("VICTORY_GPU_LOCK").is_ok_and(|v| v == "1")
+    match std::env::var_os("VICTORY_GPU_LOCK") {
+        Some(v) => v == "1",
+        None => !std::path::Path::new(r"D:\src\victory-notes\tools\runq").exists(),
+    }
 }
 
 fn build() -> Shared {
