@@ -270,6 +270,7 @@ impl GlobalRing {
         let (buf, vram) = match made {
             Some(b) => {
                 crate::vram::made(crate::vram::Site::Buffer, b.size);
+                crate::vram::mem_site(b.memory, "rv_ring");
                 (b, true)
             }
             None => (dev.buffer(ring, usage, host)?, false),

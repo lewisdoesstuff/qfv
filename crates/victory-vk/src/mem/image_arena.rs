@@ -15,11 +15,13 @@ use crate::mem::grace;
 /// What the quarantine holds: a block's memory (with its bytes), or a
 /// retired alias-pool image. An alias-pool image is sparse: its card
 /// address is its own and goes back with `vkDestroyImage` (run 1887), while
-/// its tiles are the pool's and go back to the pool at once.
+/// its tiles are the pool's and go back to the pool at once. The image's
+/// mask has bit `b` set when a tile of the pool's block `b` was bound to it
+/// (VRAM reclaim #4: such a block is not freed while the image is held).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
     Memory(vk::DeviceMemory, u64),
-    Image(vk::Image),
+    Image(vk::Image, u64),
 }
 
 /// One quarantine entry: what is held, since when, and whether the frame
@@ -163,7 +165,276 @@ pub struct ImageArena {
     /// Slots of `blocks` that are `None`, lowest first (`insert` reuses the
     /// lowest).
     vacant: BTreeSet<u32>,
+    /// `maxMemoryAllocationCount` of the device (read at the first `alloc`;
+    /// 4,096 on NVIDIA under Windows), for [`AllocCaps`].
+    alloc_limit: u32,
+    /// [`full_blocks_at_cap_on`], read once (tests set it).
+    full_blocks_at_cap: bool,
+    /// Tests: the live allocation count [`alloc_with`](Self::alloc_with)
+    /// sees, in place of `vram::live_allocs`.
+    #[cfg(test)]
+    live_override: Option<u64>,
 }
+
+/// VRAM reclaim (12-18 playtest, `victory-latest.log`: 15,552 MB of a
+/// 14,883 MB budget in cutscenes, +556 MB held after them, heavy pop-in in
+/// dense driving): the arena's figures for the 10 s memory line
+/// ([`report`]), kept without the arena's lock.
+pub mod stats {
+    use std::sync::atomic::{AtomicU32, AtomicU64};
+    /// Dedicated blocks (their own `vkAllocateMemory`) alive, and their bytes.
+    pub static DEDICATED_LIVE: AtomicU64 = AtomicU64::new(0);
+    pub static DEDICATED_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Every block of the arena alive (standard, dedicated and alias-pool).
+    pub static BLOCKS_LIVE: AtomicU64 = AtomicU64::new(0);
+    /// Requests at or over the dedicated threshold placed in a shared block
+    /// because the live allocations were at [`super::AllocCaps`] (#1's guard).
+    pub static CAPPED: AtomicU64 = AtomicU64::new(0);
+    /// Dedicated allocations the driver refused that a shared block took.
+    pub static DEDICATED_FAIL_FALLBACK: AtomicU64 = AtomicU64::new(0);
+    /// New small-class blocks made full size because the live allocations
+    /// were at the soft cap.
+    pub static BIG_FOR_CAP: AtomicU64 = AtomicU64::new(0);
+    /// #3: quarantine entries released early under pressure (before the
+    /// quarantine's time and full frame gate), and their bytes.
+    pub static PRESSURE_RELEASED: AtomicU64 = AtomicU64::new(0);
+    pub static PRESSURE_RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// #3: the card's last fill, per mille of the budget (0: no figure).
+    pub static FILL_PM: AtomicU32 = AtomicU32::new(0);
+    /// #4: the alias pool's live tiles, its blocks, and blocks freed.
+    pub static ALIAS_LIVE_TILES: AtomicU64 = AtomicU64::new(0);
+    pub static ALIAS_BLOCKS: AtomicU64 = AtomicU64::new(0);
+    pub static ALIAS_SHRUNK: AtomicU64 = AtomicU64::new(0);
+    /// Quarantine: entries and bytes of memory held now.
+    pub static QUARANTINED: AtomicU64 = AtomicU64::new(0);
+    pub static QUARANTINED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    /// `a -= v`, stopping at 0 (several arenas and the tests share these).
+    pub(super) fn sat_sub(a: &AtomicU64, v: u64) {
+        let _ = a.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |x| Some(x.saturating_sub(v)),
+        );
+    }
+}
+
+/// The arena's part of the 10 s memory line (`vk card memory by
+/// allocator`): dedicated blocks, the live allocation guard, the pressure
+/// releases and the alias pool. Lock-free.
+pub fn report() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = |a: &std::sync::atomic::AtomicU64| a.load(Relaxed);
+    let caps = AllocCaps::from_env(DEFAULT_ALLOC_LIMIT);
+    format!(
+        "ded={} ded_mb={} ded_min_kb={} blocks={} allocs={}/{} soft={} hard={} capped={} big_for_cap={} ded_fail_fb={} \
+         q={} q_mb={} q_pressure_rel={} q_pressure_mb={} fill_pm={} \
+         alias_live_mb={} alias_mb={} alias_shrunk={}",
+        s(&stats::DEDICATED_LIVE),
+        s(&stats::DEDICATED_BYTES) >> 20,
+        dedicated_min() >> 10,
+        s(&stats::BLOCKS_LIVE),
+        crate::vram::live_allocs(),
+        crate::vram::peak_allocs(),
+        caps.soft,
+        caps.hard,
+        s(&stats::CAPPED),
+        s(&stats::BIG_FOR_CAP),
+        s(&stats::DEDICATED_FAIL_FALLBACK),
+        s(&stats::QUARANTINED),
+        s(&stats::QUARANTINED_BYTES) >> 20,
+        s(&stats::PRESSURE_RELEASED),
+        s(&stats::PRESSURE_RELEASED_BYTES) >> 20,
+        stats::FILL_PM.load(Relaxed),
+        (s(&stats::ALIAS_LIVE_TILES) * ALIAS_TILE) >> 20,
+        (s(&stats::ALIAS_BLOCKS) * ALIAS_BLOCK_BYTES) >> 20,
+        s(&stats::ALIAS_SHRUNK),
+    )
+}
+
+/// `maxMemoryAllocationCount` before the device is known (NVIDIA, Windows).
+const DEFAULT_ALLOC_LIMIT: u32 = 4096;
+
+/// Below this size a dedicated request falls back to a shared block once
+/// the live allocations reach the soft cap: the threshold before 12-18.
+const LEGACY_DEDICATED_MIN: u64 = 4 << 20;
+
+/// VRAM reclaim #1's guard: NVIDIA on Windows allows 4,096 live
+/// `vkAllocateMemory` objects; past that an allocation fails
+/// (`ERROR_TOO_MANY_OBJECTS` / `ERROR_OUT_OF_HOST_MEMORY`). With the 1 MiB
+/// dedicated threshold the arena can make thousands of them, so:
+/// - at `soft` live allocations (`VICTORY_VK_ALLOC_SOFT_CAP`, default 2,800,
+///   at most 70 % of the device's limit) a 1-4 MiB request goes into a
+///   shared block (as before 12-18); 4 MiB and up stay dedicated;
+/// - at `hard` (`VICTORY_VK_ALLOC_HARD_CAP`, default 3,400, at most 85 %)
+///   every request that fits a block goes into one.
+///
+/// `VICTORY_VK_ALLOC_CAP=0` turns the guard off (not advised).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocCaps {
+    pub soft: u64,
+    pub hard: u64,
+}
+
+impl AllocCaps {
+    /// The caps for a device that allows `limit` allocations.
+    pub fn new(limit: u32, soft: u64, hard: u64) -> AllocCaps {
+        let limit = u64::from(limit.max(1));
+        let hard = hard.min(limit * 85 / 100);
+        AllocCaps {
+            soft: soft.min(limit * 70 / 100).min(hard),
+            hard,
+        }
+    }
+
+    /// The caps from the environment, for a device that allows `limit`.
+    pub fn from_env(limit: u32) -> AllocCaps {
+        static ENV: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+        let env = *ENV.get_or_init(|| {
+            if std::env::var("VICTORY_VK_ALLOC_CAP").is_ok_and(|v| v.trim() == "0") {
+                return None;
+            }
+            let num = |k: &str, d: u64| {
+                std::env::var(k)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(d)
+            };
+            Some((
+                num("VICTORY_VK_ALLOC_SOFT_CAP", 2800),
+                num("VICTORY_VK_ALLOC_HARD_CAP", 3400),
+            ))
+        });
+        match env {
+            Some((soft, hard)) => AllocCaps::new(limit, soft, hard),
+            None => AllocCaps {
+                soft: u64::MAX,
+                hard: u64::MAX,
+            },
+        }
+    }
+}
+
+/// Whether a request of `size` at `align` gets its own memory: it does not
+/// fit a block with its alignment slack (always), or it meets `ded_min` and
+/// the live allocations (`live`) leave room under `caps`. The second value
+/// says the guard turned a dedicated request into a shared one.
+fn wants_dedicated(
+    size: u64,
+    align: u64,
+    block_bytes: u64,
+    ded_min: u64,
+    live: u64,
+    caps: AllocCaps,
+) -> (bool, bool) {
+    if size.saturating_add(align - 1) > block_bytes {
+        return (true, false);
+    }
+    if ded_min == 0 || size < ded_min {
+        return (false, false);
+    }
+    if live >= caps.hard || (live >= caps.soft && size < LEGACY_DEDICATED_MIN) {
+        return (false, true);
+    }
+    (true, false)
+}
+
+/// #3 (`VICTORY_VK_QUARANTINE_PRESSURE`, default on; `=0` off): at or over
+/// [`PRESSURE_FILL_PM`] of the card's budget, the quarantine lets memory go
+/// once [`pressure_frames`] frames the card finished have passed since it was
+/// let go, without the quarantine's time (1.5 s) or its full 30 frames: in a
+/// low-fps cutscene those held 0.1-0.46 GB at the peak. Strictly card-gated:
+/// every let-go comes after the place's last epoch (the retire queue), and
+/// the frames gate covers work recorded before it; the texture-header hold
+/// (`desc::tic_hold`, stale headers of destroyed views) still applies.
+fn pressure_release_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_QUARANTINE_PRESSURE").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// The fill (per mille of the budget) from which #3 releases early.
+const PRESSURE_FILL_PM: u32 = 950;
+
+/// Frames the card must finish after a let-go under pressure
+/// (`VICTORY_VK_QUARANTINE_PRESSURE_FRAMES`, default 4, at least 2): more
+/// than the frames in flight, so every list recorded before the let-go has
+/// finished on the card.
+fn pressure_frames() -> u64 {
+    static F: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        std::env::var("VICTORY_VK_QUARANTINE_PRESSURE_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4)
+            .max(2)
+    })
+}
+
+/// The card's fill now (`usage` of `budget` bytes), for #3. The residency
+/// feed and [`idle_tick`] call it.
+pub fn note_fill(usage: u64, budget: u64) {
+    let pm = if budget == 0 {
+        0
+    } else {
+        (usage.saturating_mul(1000) / budget).min(u64::from(u32::MAX)) as u32
+    };
+    stats::FILL_PM.store(pm, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The quarantine's gate at fill `fill_pm`: (time, frames) as before, or #3's
+/// frames-only gate under pressure; with the plain gate when they differ.
+fn quarantine_gate(
+    fill_pm: u32,
+) -> (
+    (std::time::Duration, u64),
+    Option<(std::time::Duration, u64)>,
+) {
+    let normal = (
+        std::time::Duration::from_millis(quarantine_ms()),
+        grace::quarantine_frames(),
+    );
+    if pressure_release_on() && fill_pm >= PRESSURE_FILL_PM {
+        let frames = if normal.1 == 0 {
+            pressure_frames()
+        } else {
+            pressure_frames().min(normal.1)
+        };
+        let early = (std::time::Duration::ZERO, frames);
+        if early != normal {
+            return (early, Some(normal));
+        }
+    }
+    (normal, None)
+}
+
+/// #4 (`VICTORY_VK_ALIAS_SHRINK`, default on; `=0`: the pool only grows):
+/// trailing 64 MiB alias-pool blocks whose tiles are all free go back to the
+/// driver (through the quarantine), keeping [`ALIAS_SPARE_BLOCKS`] empty
+/// ones warm.
+fn alias_shrink_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_SHRINK").map_or(true, |v| v.trim() != "0"))
+}
+
+/// #1's second half (`VICTORY_VK_ALLOC_CAP_FULL_BLOCKS=1`; default OFF): at
+/// the soft allocation cap a new shared block is a full block, whatever its
+/// class (small blocks otherwise cost one allocation each). Off because it
+/// measured worse (vice-city-drive 12-18, same exe, A/B by env): on, p99
+/// 67-78 ms with 345-595 ms title-side hitches (card idle, our phases
+/// ~25 ms); off, p99 47-52 ms, max 72-156 ms. On it held 2,950-3,100 live
+/// allocations (peak 3,608), off 3,380-3,690 (peak 3,792).
+fn full_blocks_at_cap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_ALLOC_CAP_FULL_BLOCKS").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// Empty trailing alias blocks kept (no `vkAllocateMemory` churn when the
+/// targets of one frame come and go).
+const ALIAS_SPARE_BLOCKS: usize = 1;
 
 /// Main 12-04 (Wave 8): block size for `class_small` (`< 1 MiB` textures),
 /// `VICTORY_VK_SMALL_BLOCK_MB` (default 4 MiB, clamped to `<= block_bytes`).
@@ -183,17 +454,19 @@ fn small_block_bytes(block_bytes: u64) -> u64 {
 }
 
 /// Main 12-04 (Wave 7): images at least this large (`VICTORY_VK_DEDICATED_MIN_MB`,
-/// default 4 MiB; 0 disables) get their own `vkAllocateMemory` block instead of
-/// sub-allocating inside 32 MiB arena blocks. When residency shrinks or retires
-/// a large texture, 100% of its VRAM returns to WDDM with zero fragmentation
-/// slack and zero block-drain moves.
+/// default 1 MiB since the 12-18 VRAM reclaim, 4 before; 0 disables) get their
+/// own `vkAllocateMemory` block instead of sub-allocating inside 32 MiB arena
+/// blocks. When residency shrinks or retires a large texture, 100% of its VRAM
+/// returns to WDDM with zero fragmentation slack and zero block-drain moves.
+/// The 12-18 playtest held 1-4 MiB textures in shared blocks whose holes
+/// never went back; [`AllocCaps`] keeps the allocation count safe.
 fn dedicated_min() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
         let mb: u64 = std::env::var("VICTORY_VK_DEDICATED_MIN_MB")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1);
         mb.saturating_mul(1 << 20)
     })
 }
@@ -251,7 +524,8 @@ const IDLE_TICK_MS: u64 = 250;
 /// mark (`VICTORY_VK_RES_HIGH` / `_LOW`, the residency's marks).
 pub fn idle_tick() {
     use std::sync::atomic::Ordering::Relaxed;
-    if !crate::desc::tic_hold::w35_on() {
+    let w35 = crate::desc::tic_hold::w35_on();
+    if !w35 && !pressure_release_on() {
         return;
     }
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -277,7 +551,14 @@ pub fn idle_tick() {
     else {
         return;
     };
-    let over = if crate::desc::tic_hold::on() {
+    let b = super::budget_fast(&dev);
+    note_fill(b.device_usage, b.device_budget);
+    // #3: without W35 the idle tick only judges the quarantine under
+    // pressure (W35 off was no tick at all before).
+    if !w35 && stats::FILL_PM.load(Relaxed) < PRESSURE_FILL_PM {
+        return;
+    }
+    let over = if w35 && crate::desc::tic_hold::on() {
         static MARKS: std::sync::OnceLock<victory_mem::Watermarks> = std::sync::OnceLock::new();
         let marks = MARKS.get_or_init(|| {
             victory_mem::Watermarks::from_percent(
@@ -285,7 +566,7 @@ pub fn idle_tick() {
                 std::env::var("VICTORY_VK_RES_LOW").ok().as_deref(),
             )
         });
-        over_low(&super::budget_fast(&dev), marks)
+        over_low(&b, marks)
     } else {
         0
     };
@@ -323,6 +604,10 @@ impl ImageArena {
             by_class: HashMap::new(),
             empty: BTreeSet::new(),
             vacant: BTreeSet::new(),
+            alloc_limit: DEFAULT_ALLOC_LIMIT,
+            full_blocks_at_cap: full_blocks_at_cap_on(),
+            #[cfg(test)]
+            live_override: None,
         }
     }
 
@@ -347,31 +632,54 @@ impl ImageArena {
 
     /// `sweep` at `now` with `frames_now` frames finished.
     fn sweep_at(&mut self, dev: &ash::Device, now: std::time::Instant, frames_now: u64) {
-        let ready = self.take_ready(
-            now,
-            frames_now,
-            std::time::Duration::from_millis(quarantine_ms()),
-            grace::quarantine_frames(),
-        );
+        let fill = stats::FILL_PM.load(std::sync::atomic::Ordering::Relaxed);
+        let (gate, normal) = quarantine_gate(fill);
+        let ready = self.take_ready_gated(now, frames_now, gate.0, gate.1, normal);
+        self.release_all(dev, ready);
+    }
+
+    /// Gives back what the quarantine let go, then the alias pool's empty
+    /// trailing blocks no held image names any more (#4).
+    fn release_all(&mut self, dev: &ash::Device, ready: Vec<Held>) {
+        let any_image = ready.iter().any(|h| matches!(h, Held::Image(..)));
         for h in ready {
             match h {
                 Held::Memory(m, bytes) => release(dev, m, bytes),
                 // SAFETY: retired at its last epoch (`retire_image`) and held
                 // since; no work of ours names it, and the handle is ours.
-                Held::Image(image) => unsafe { dev.destroy_image(image, None) },
+                Held::Image(image, _) => unsafe { dev.destroy_image(image, None) },
             }
         }
+        if any_image {
+            self.shrink_alias(dev);
+        }
+        self.publish();
     }
 
     /// `sweep` without the driver: takes out what may go back at `now` with
     /// `frames_now` frames finished (the bytes of memory taken leave
     /// `driver_bytes`), and counts what only the frame gate still holds.
+    #[cfg(test)]
     fn take_ready(
         &mut self,
         now: std::time::Instant,
         frames_now: u64,
         wait: std::time::Duration,
         frames: u64,
+    ) -> Vec<Held> {
+        self.take_ready_gated(now, frames_now, wait, frames, None)
+    }
+
+    /// [`Self::take_ready`] with `wait` and `frames` the gate in force; with
+    /// `normal`, the plain gate (#3 under pressure): what goes before that
+    /// one would have let it go is counted as a pressure release.
+    fn take_ready_gated(
+        &mut self,
+        now: std::time::Instant,
+        frames_now: u64,
+        wait: std::time::Duration,
+        frames: u64,
+        normal: Option<(std::time::Duration, u64)>,
     ) -> Vec<Held> {
         let mut ready = Vec::new();
         let mut i = 0;
@@ -385,15 +693,25 @@ impl ImageArena {
                         Held::Memory(m, bytes) => {
                             crate::desc::tic_hold::keep_at(vk::Handle::as_raw(m), bytes, now)
                         }
-                        Held::Image(img) => {
+                        Held::Image(img, _) => {
                             crate::desc::tic_hold::keep_at(vk::Handle::as_raw(img), 0, now)
                         }
                     }
             };
             if q.stamp.passed(now, frames_now, wait, frames) && !keep() {
+                use std::sync::atomic::Ordering::Relaxed;
+                let early = normal.is_some_and(|(w, f)| !q.stamp.passed(now, frames_now, w, f));
                 let q = self.quarantine.swap_remove(i);
+                stats::sat_sub(&stats::QUARANTINED, 1);
+                if early {
+                    stats::PRESSURE_RELEASED.fetch_add(1, Relaxed);
+                }
                 if let Held::Memory(_, bytes) = q.held {
                     self.driver_bytes -= bytes;
+                    stats::sat_sub(&stats::QUARANTINED_BYTES, bytes);
+                    if early {
+                        stats::PRESSURE_RELEASED_BYTES.fetch_add(bytes, Relaxed);
+                    }
                 }
                 ready.push(q.held);
             } else {
@@ -416,40 +734,49 @@ impl ImageArena {
         if self.quarantine.is_empty() {
             return;
         }
-        let ready = self.tick_take(std::time::Instant::now(), grace::frames_done(), over);
-        for h in ready {
-            match h {
-                Held::Memory(m, bytes) => release(dev, m, bytes),
-                // SAFETY: as in `sweep_at`: retired at its last epoch, held
-                // since, no work of ours names it.
-                Held::Image(image) => unsafe { dev.destroy_image(image, None) },
-            }
-        }
+        let fill = stats::FILL_PM.load(std::sync::atomic::Ordering::Relaxed);
+        let ready =
+            self.tick_take_fill(std::time::Instant::now(), grace::frames_done(), over, fill);
+        self.release_all(dev, ready);
     }
 
-    /// `tick` without the driver: the hold's plan, then `take_ready`.
+    /// `tick` without the driver, with no pressure: the hold's plan, then
+    /// `take_ready`.
+    #[cfg(test)]
     fn tick_take(&mut self, now: std::time::Instant, frames_now: u64, over: u64) -> Vec<Held> {
+        self.tick_take_fill(now, frames_now, over, 0)
+    }
+
+    /// `tick` without the driver at fill `fill_pm` (#3's gate).
+    fn tick_take_fill(
+        &mut self,
+        now: std::time::Instant,
+        frames_now: u64,
+        over: u64,
+        fill_pm: u32,
+    ) -> Vec<Held> {
         if crate::desc::tic_hold::on() {
             let keys: Vec<u64> = self
                 .quarantine
                 .iter()
                 .map(|q| match q.held {
                     Held::Memory(m, _) => vk::Handle::as_raw(m),
-                    Held::Image(img) => vk::Handle::as_raw(img),
+                    Held::Image(img, _) => vk::Handle::as_raw(img),
                 })
                 .collect();
             crate::desc::tic_hold::plan(&keys, over, now);
         }
-        self.take_ready(
-            now,
-            frames_now,
-            std::time::Duration::from_millis(quarantine_ms()),
-            grace::quarantine_frames(),
-        )
+        let (gate, normal) = quarantine_gate(fill_pm);
+        self.take_ready_gated(now, frames_now, gate.0, gate.1, normal)
     }
 
     /// Puts `held` in the quarantine from now.
     fn hold(&mut self, held: Held) {
+        use std::sync::atomic::Ordering::Relaxed;
+        stats::QUARANTINED.fetch_add(1, Relaxed);
+        if let Held::Memory(_, bytes) = held {
+            stats::QUARANTINED_BYTES.fetch_add(bytes, Relaxed);
+        }
         self.quarantine.push(Quarantined {
             held,
             stamp: grace::Stamp::now(),
@@ -476,7 +803,8 @@ impl ImageArena {
             crate::desc::tic_hold::lived_in(key, image);
         }
         if place.block == ALIAS_BLOCK && quarantine_ms() > 0 && grace::quarantine_frames() > 0 {
-            self.hold(Held::Image(image));
+            let mask = self.alias.block_mask(place.offset);
+            self.hold(Held::Image(image, mask));
         } else {
             // SAFETY: the caller's contract: no work of ours uses the image.
             unsafe { dev.destroy_image(image, None) };
@@ -536,9 +864,33 @@ impl ImageArena {
                 dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
             })
             .ok_or(Error::Unsupported("no device-local memory for this image"))?;
+        self.alloc_limit = dev.props.limits.max_memory_allocation_count;
         self.alloc_with(ty, req.size, req.alignment.max(1), |ty, bytes| {
             allocate(dev, ty, bytes)
         })
+    }
+
+    /// The live `vkAllocateMemory` objects the guard counts.
+    fn live_allocs(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(n) = self.live_override {
+            return n;
+        }
+        crate::vram::live_allocs()
+    }
+
+    /// Whether freeing `place` gives memory back to the driver: its block is
+    /// dedicated, or `place` is the last live place of its standard block
+    /// (VRAM reclaim #1: pressure evictions prefer such shrinks, so they
+    /// free memory instead of making holes). An alias-pool place: no.
+    pub fn frees_memory(&self, place: &ImagePlace) -> bool {
+        if place.block == ALIAS_BLOCK {
+            return false;
+        }
+        self.blocks
+            .get(place.block as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|b| b.memory == place.memory && (b.dedicated || b.used == place.size))
     }
 
     /// `alloc` for memory type `ty`, with the driver's allocation as
@@ -552,10 +904,38 @@ impl ImageArena {
     ) -> Result<ImagePlace> {
         // A request that cannot fit in a block with its alignment slack, or
         // meets `dedicated_min()` (Wave 7: large textures return 100% of VRAM
-        // on shrink/free with zero arena fragmentation), gets its own memory.
-        let ded_min = dedicated_min();
-        if size.saturating_add(align - 1) > self.block_bytes || (ded_min > 0 && size >= ded_min) {
-            let memory = allocate(ty, size)?;
+        // on shrink/free with zero arena fragmentation), gets its own memory,
+        // while the live allocations leave room (`AllocCaps`).
+        let caps = AllocCaps::from_env(self.alloc_limit);
+        let live = self.live_allocs();
+        let (dedicated, capped) =
+            wants_dedicated(size, align, self.block_bytes, dedicated_min(), live, caps);
+        if capped {
+            stats::CAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let must = size.saturating_add(align - 1) > self.block_bytes;
+        let ded_memory = if dedicated {
+            match allocate(ty, size) {
+                Ok(m) => Some(m),
+                // The driver refused (its object limit, or a fragmented
+                // heap): a shared block takes a request that fits one.
+                Err(e) if !must => {
+                    stats::DEDICATED_FAIL_FALLBACK
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(
+                        size,
+                        live = self.live_allocs(),
+                        error = %e,
+                        "vk image arena: dedicated allocation refused; placed in a shared block"
+                    );
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        if let Some(memory) = ded_memory {
             let block = self.insert(Block {
                 memory,
                 bytes: size,
@@ -590,7 +970,21 @@ impl ImageArena {
             match pick.and_then(|bi| Some((bi, self.take_in(bi, class, size, align)?))) {
                 Some(hit) => hit,
                 None => {
-                    let block_sz = target_block_bytes.max(size.saturating_add(align - 1));
+                    // The guard's second half (run vice-city-reclaim, 12-18:
+                    // 3,731 live allocations, 1,093 of them 2 MiB small
+                    // blocks): at the soft cap a new block is a full one,
+                    // whatever the class, so shared places cost far fewer
+                    // allocations. Existing blocks are still picked first.
+                    let target = if self.full_blocks_at_cap
+                        && live >= caps.soft
+                        && target_block_bytes < self.block_bytes
+                    {
+                        stats::BIG_FOR_CAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.block_bytes
+                    } else {
+                        target_block_bytes
+                    };
+                    let block_sz = target.max(size.saturating_add(align - 1));
                     let memory = allocate(ty, block_sz)?;
                     let bi = self.insert(Block {
                         memory,
@@ -776,7 +1170,13 @@ impl ImageArena {
             self.unindex(bi, ty, class, used);
         }
         self.vacant.insert(bi as u32);
-        self.blocks[bi].take().expect("checked above")
+        let b = self.blocks[bi].take().expect("checked above");
+        stats::sat_sub(&stats::BLOCKS_LIVE, 1);
+        if b.dedicated {
+            stats::sat_sub(&stats::DEDICATED_LIVE, 1);
+            stats::sat_sub(&stats::DEDICATED_BYTES, b.bytes);
+        }
+        b
     }
 
     /// Wave 10: allocates 64 KiB sparse tiles from [`AliasPool`] keyed by the
@@ -804,6 +1204,7 @@ impl ImageArena {
         self.driver_bytes += added;
         self.in_use += req.size;
         crate::vram::placed(req.size as i64);
+        self.publish();
         Ok(Some((
             ImagePlace {
                 memory: vk::DeviceMemory::null(),
@@ -822,6 +1223,8 @@ impl ImageArena {
             self.in_use -= place.size;
             crate::vram::placed(-(place.size as i64));
             self.alias.free(place.offset);
+            self.shrink_alias(dev);
+            self.publish();
             return;
         }
         if let Some((memory, bytes)) = self.give_place(place) {
@@ -908,7 +1311,7 @@ impl ImageArena {
         for q in &self.quarantine {
             match q.held {
                 Held::Memory(_, bytes) => held_mb += bytes,
-                Held::Image(_) => held_images += 1,
+                Held::Image(..) => held_images += 1,
             }
         }
         tracing::info!(
@@ -936,6 +1339,8 @@ impl ImageArena {
             alias_placed_mb = self.alias.placed_bytes >> 20,
             alias_made = self.alias.made,
             alias_alive = self.alias.live.len(),
+            alias_live_mb = (u64::from(self.alias.live_tiles) * ALIAS_TILE) >> 20,
+            arena = %report(),
             "vk image arena shape (blocks, used bytes per class)"
         );
     }
@@ -945,9 +1350,57 @@ impl ImageArena {
         (self.driver_bytes, self.in_use)
     }
 
+    /// The alias pool's figures for [`report`] (O(1)).
+    fn publish(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        stats::ALIAS_LIVE_TILES.store(u64::from(self.alias.live_tiles), Relaxed);
+        stats::ALIAS_BLOCKS.store(self.alias.blocks.len() as u64, Relaxed);
+    }
+
+    /// #4: the alias pool's trailing blocks whose tiles are all free and
+    /// that no quarantined alias image was bound to go back to the driver
+    /// through the quarantine (as any block's memory), but for
+    /// [`ALIAS_SPARE_BLOCKS`] kept warm. A held image's tiles went back to
+    /// the pool at its retire, but its sparse binds still name the block's
+    /// memory until `vkDestroyImage`, so its block waits for it.
+    fn shrink_alias(&mut self, dev: &ash::Device) {
+        for (memory, bytes) in self.shrink_alias_take() {
+            self.let_go(dev, memory, bytes);
+        }
+    }
+
+    /// `shrink_alias` without the driver: the blocks taken off the pool.
+    fn shrink_alias_take(&mut self) -> Vec<(vk::DeviceMemory, u64)> {
+        if !alias_shrink_on() {
+            return Vec::new();
+        }
+        let held: u64 = self
+            .quarantine
+            .iter()
+            .map(|q| match q.held {
+                Held::Image(_, mask) => mask,
+                Held::Memory(..) => 0,
+            })
+            .fold(0, |a, m| a | m);
+        let mut out = Vec::new();
+        while let Some(memory) = self.alias.pop_trailing(held, ALIAS_SPARE_BLOCKS) {
+            stats::ALIAS_SHRUNK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            out.push((memory, ALIAS_BLOCK_BYTES));
+        }
+        out
+    }
+
     /// Puts `b` in the lowest free slot (or a new one), indexes it and
     /// returns its index.
     fn insert(&mut self, b: Block) -> usize {
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            stats::BLOCKS_LIVE.fetch_add(1, Relaxed);
+            if b.dedicated {
+                stats::DEDICATED_LIVE.fetch_add(1, Relaxed);
+                stats::DEDICATED_BYTES.fetch_add(b.bytes, Relaxed);
+            }
+        }
         let i = if let Some(i) = self.vacant.pop_first() {
             let i = i as usize;
             debug_assert!(self.blocks[i].is_none());
@@ -977,12 +1430,19 @@ fn allocate(dev: &Device, ty: u32, bytes: u64) -> Result<vk::DeviceMemory> {
     let m = unsafe { dev.device.allocate_memory(&ai, None) }
         .map_err(|r| Error::vk("vkAllocateMemory", r))?;
     crate::vram::made(crate::vram::Site::Images, bytes);
+    crate::vram::mem_made(
+        m,
+        bytes,
+        crate::vram::MemKind::Other,
+        crate::vram::SysSite::Named("image_arena"),
+    );
     Ok(m)
 }
 
 /// Frees memory that no live place uses (the caller waited for their last use).
 fn release(dev: &ash::Device, memory: vk::DeviceMemory, bytes: u64) {
     crate::vram::freed(crate::vram::Site::Images, bytes);
+    crate::vram::mem_freed(memory);
     // SAFETY: `memory` came from `allocate`, its block is empty, and it is
     // released once because the block is removed from the arena here.
     unsafe { dev.free_memory(memory, None) };
@@ -1080,12 +1540,25 @@ pub struct AliasPool {
     capacity: u32,
     memory_type: Option<u32>,
     blocks: Vec<vk::DeviceMemory>,
+    /// Tiles at or past `next` were never handed out (or their block went
+    /// back); under it, a tile is live or in `free`.
     next: u32,
-    free: Vec<u32>,
+    /// Free tiles under `next`, lowest first (#4: the lowest goes first, so
+    /// the high blocks drain and [`Self::pop_trailing`] can free them).
+    free: BTreeSet<u32>,
     keyed: std::collections::HashMap<(usize, usize), (u32, u32)>,
     live: std::collections::HashMap<u64, (Vec<(usize, usize)>, Vec<u32>, u64)>,
     placed_bytes: u64,
     made: u64,
+    /// #4: live tiles (a shared keyed tile counts once), in all and per block.
+    live_tiles: u32,
+    block_live: Vec<u32>,
+}
+
+impl Default for AliasPool {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AliasPool {
@@ -1095,31 +1568,82 @@ impl AliasPool {
             memory_type: None,
             blocks: Vec::new(),
             next: 0,
-            free: Vec::new(),
+            free: BTreeSet::new(),
             keyed: std::collections::HashMap::new(),
             live: std::collections::HashMap::new(),
             placed_bytes: 0,
             made: 0,
+            live_tiles: 0,
+            block_live: Vec::new(),
         }
     }
 
+    /// A free tile, the lowest first, then a new one; counted live.
     fn fresh(&mut self) -> Option<u32> {
-        self.free.pop().or_else(|| {
+        let t = self.free.pop_first().or_else(|| {
             (self.next < self.capacity).then(|| {
                 let t = self.next;
                 self.next += 1;
                 t
             })
+        })?;
+        let b = (t / ALIAS_TILES_PER_BLOCK) as usize;
+        if self.block_live.len() <= b {
+            self.block_live.resize(b + 1, 0);
+        }
+        self.block_live[b] += 1;
+        self.live_tiles += 1;
+        Some(t)
+    }
+
+    /// Tile `t` is free again.
+    fn give(&mut self, t: u32) {
+        let b = (t / ALIAS_TILES_PER_BLOCK) as usize;
+        debug_assert!(self.block_live.get(b).is_some_and(|&n| n > 0));
+        if let Some(n) = self.block_live.get_mut(b) {
+            *n = n.saturating_sub(1);
+        }
+        self.live_tiles = self.live_tiles.saturating_sub(1);
+        let fresh = self.free.insert(t);
+        debug_assert!(fresh, "alias tile {t} freed twice");
+    }
+
+    /// Bit `b` for each block a tile of live image `id` is in (blocks past
+    /// 63 share bit 63: the capacity is at most 64 blocks).
+    fn block_mask(&self, id: u64) -> u64 {
+        self.live.get(&id).map_or(0, |(_, tiles, _)| {
+            tiles.iter().fold(0u64, |m, &t| {
+                m | 1u64 << (t / ALIAS_TILES_PER_BLOCK).min(63)
+            })
         })
     }
 
-    fn ensure_blocks(&mut self, dev: &Device, ty: u32, max_tile: u32) -> Result<()> {
-        let need = (max_tile / ALIAS_TILES_PER_BLOCK) as usize + 1;
-        while self.blocks.len() < need {
-            let m = allocate(dev, ty, ALIAS_BLOCK_BYTES)?;
-            self.blocks.push(m);
+    /// #4: takes the last block off the pool if none of its tiles is live,
+    /// no bit of `held` names it, and more than `spare` blocks would be
+    /// left empty at the end; its memory, for the caller to let go.
+    fn pop_trailing(&mut self, held: u64, spare: usize) -> Option<vk::DeviceMemory> {
+        // Trailing blocks with no live tile.
+        let empty_tail = self
+            .blocks
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|&(b, _)| self.block_live.get(b).copied().unwrap_or(0) == 0)
+            .count();
+        if empty_tail <= spare {
+            return None;
         }
-        Ok(())
+        let b = self.blocks.len() - 1;
+        if held & (1u64 << b.min(63)) != 0 {
+            return None;
+        }
+        let memory = self.blocks.pop()?;
+        let start = b as u32 * ALIAS_TILES_PER_BLOCK;
+        // Its tiles leave the free set; the next new tile is its first.
+        self.free.split_off(&start);
+        self.next = self.next.min(start);
+        self.block_live.truncate(b);
+        Some(memory)
     }
 
     /// Allocates `total` 64 KiB tiles, sharing tiles for `keys` and returning
@@ -1152,6 +1676,17 @@ impl AliasPool {
                 t
             }
         };
+        self.alloc_tiles_with(keys, total, || allocate(dev, ty, ALIAS_BLOCK_BYTES))
+    }
+
+    /// `alloc_tiles` with a new block's memory from `make` (a test's fake
+    /// has no device).
+    fn alloc_tiles_with(
+        &mut self,
+        keys: &[(usize, usize)],
+        total: u32,
+        mut make: impl FnMut() -> Result<vk::DeviceMemory>,
+    ) -> Result<Option<(u64, Vec<vk::SparseMemoryBind>)>> {
         let keyed = keys.len().min(total as usize);
         let mut new_keys: Vec<(usize, usize)> = keys[..keyed]
             .iter()
@@ -1171,7 +1706,11 @@ impl AliasPool {
             .next
             .saturating_add(wanted.saturating_sub(self.free.len() as u64) as u32);
         if need_new_top > 0 {
-            self.ensure_blocks(dev, ty, need_new_top - 1)?;
+            let need = ((need_new_top - 1) / ALIAS_TILES_PER_BLOCK) as usize + 1;
+            while self.blocks.len() < need {
+                let m = make()?;
+                self.blocks.push(m);
+            }
         }
         let mut tiles = Vec::with_capacity(total as usize);
         for key in &keys[..keyed] {
@@ -1231,12 +1770,15 @@ impl AliasPool {
             if let Some(entry) = self.keyed.get_mut(key) {
                 entry.1 -= 1;
                 if entry.1 == 0 {
-                    self.free.push(entry.0);
+                    let t = entry.0;
                     self.keyed.remove(key);
+                    self.give(t);
                 }
             }
         }
-        self.free.extend_from_slice(&tiles[keyed..]);
+        for &t in &tiles[keyed..] {
+            self.give(t);
+        }
     }
 }
 
@@ -1495,6 +2037,318 @@ mod tests {
         assert!(compared > 10_000, "{compared} picks compared");
     }
 
+    /// VRAM reclaim #1: the 1 MiB dedicated threshold and the live
+    /// allocation guard (NVIDIA's 4,096 `vkAllocateMemory` objects).
+    #[test]
+    fn vk_cpu_reclaim_dedicated_threshold_and_alloc_caps() {
+        use super::{AllocCaps, wants_dedicated};
+        let caps = AllocCaps::new(4096, 2800, 3400);
+        assert_eq!(
+            caps,
+            AllocCaps {
+                soft: 2800,
+                hard: 3400
+            }
+        );
+        // A device with a smaller limit clamps both (70 % / 85 %).
+        assert_eq!(
+            AllocCaps::new(1000, 2800, 3400),
+            AllocCaps {
+                soft: 700,
+                hard: 850
+            }
+        );
+        let mb = 1u64 << 20;
+        let blk = 32 * mb;
+        // Under the soft cap: 1 MiB and up get their own memory.
+        assert_eq!(
+            wants_dedicated(mb, 65536, blk, mb, 100, caps),
+            (true, false)
+        );
+        assert_eq!(
+            wants_dedicated(mb - 4096, 65536, blk, mb, 100, caps),
+            (false, false)
+        );
+        // At the soft cap: 1-4 MiB go to a shared block, 4 MiB stays dedicated.
+        assert_eq!(
+            wants_dedicated(2 * mb, 65536, blk, mb, 2800, caps),
+            (false, true)
+        );
+        assert_eq!(
+            wants_dedicated(4 * mb, 65536, blk, mb, 2800, caps),
+            (true, false)
+        );
+        // At the hard cap: whatever fits a block is shared...
+        assert_eq!(
+            wants_dedicated(16 * mb, 65536, blk, mb, 3400, caps),
+            (false, true)
+        );
+        // ...but a request bigger than a block always gets its own memory.
+        assert_eq!(
+            wants_dedicated(40 * mb, 65536, blk, mb, 4000, caps),
+            (true, false)
+        );
+        // Threshold 0: dedicated only when it must be.
+        assert_eq!(
+            wants_dedicated(8 * mb, 65536, blk, 0, 0, caps),
+            (false, false)
+        );
+    }
+
+    /// #1 in the arena: past the soft cap a 2 MiB texture lands in a shared
+    /// block; a dedicated allocation the driver refuses falls back to one;
+    /// `frees_memory` names the places whose free gives memory back.
+    #[test]
+    fn vk_cpu_reclaim_capped_requests_share_blocks_and_frees_memory_knows() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if super::dedicated_min() != 1 << 20 {
+            return; // VICTORY_VK_DEDICATED_MIN_MB set
+        }
+        let mut arena = ImageArena::new(32 << 20);
+        let mut n = 0x5000u64;
+        let ded =
+            |a: &ImageArena, p: &ImagePlace| a.blocks[p.block as usize].as_ref().unwrap().dedicated;
+        arena.live_override = Some(10);
+        let a = arena
+            .alloc_with(0, 2 << 20, 65536, |_, _| fake_memory(&mut n))
+            .unwrap();
+        assert!(ded(&arena, &a), "2 MiB is dedicated under the cap");
+        assert!(arena.frees_memory(&a));
+        arena.live_override = Some(2800);
+        let capped0 = super::stats::CAPPED.load(Relaxed);
+        let b = arena
+            .alloc_with(0, 2 << 20, 65536, |_, _| fake_memory(&mut n))
+            .unwrap();
+        let c = arena
+            .alloc_with(0, 2 << 20, 65536, |_, _| fake_memory(&mut n))
+            .unwrap();
+        assert!(!ded(&arena, &b) && !ded(&arena, &c));
+        assert_eq!(b.block, c.block, "the capped places share a block");
+        assert!(super::stats::CAPPED.load(Relaxed) >= capped0 + 2);
+        assert!(!arena.frees_memory(&b), "c still lives in the block");
+        assert!(arena.give_place(c).is_none());
+        assert!(arena.frees_memory(&b), "b is the block's last place");
+        // A dedicated allocation the driver refuses: a shared block.
+        arena.live_override = Some(0);
+        let d = arena
+            .alloc_with(0, 3 << 20, 65536, |_, bytes| {
+                if bytes == 3 << 20 {
+                    Err(super::Error::Other("too many objects".into()))
+                } else {
+                    fake_memory(&mut n)
+                }
+            })
+            .unwrap();
+        assert!(!ded(&arena, &d));
+        assert!(!arena.frees_memory(&ImagePlace {
+            block: super::ALIAS_BLOCK,
+            ..d
+        }));
+        // At the soft cap a new small-class block is a full block (fewer
+        // allocations for the shared places); under it, a small block.
+        let small = super::small_block_bytes(32 << 20);
+        let s1 = arena
+            .alloc_with(0, 512 << 10, 4096, |_, _| fake_memory(&mut n))
+            .unwrap();
+        assert_eq!(
+            arena.blocks[s1.block as usize].as_ref().unwrap().bytes,
+            small
+        );
+        let (big0, per) = (super::stats::BIG_FOR_CAP.load(Relaxed), small / (512 << 10));
+        let mut fill = Vec::new();
+        for _ in 1..per {
+            fill.push(
+                arena
+                    .alloc_with(0, 512 << 10, 4096, |_, _| fake_memory(&mut n))
+                    .unwrap(),
+            );
+        }
+        arena.live_override = Some(2800);
+        arena.full_blocks_at_cap = true;
+        let s2 = arena
+            .alloc_with(0, 512 << 10, 4096, |_, _| fake_memory(&mut n))
+            .unwrap();
+        assert_ne!(s2.block, s1.block, "the small block is full");
+        if small < 32 << 20 {
+            assert_eq!(
+                arena.blocks[s2.block as usize].as_ref().unwrap().bytes,
+                32 << 20,
+                "a full block at the soft cap"
+            );
+            assert!(super::stats::BIG_FOR_CAP.load(Relaxed) > big0);
+        }
+        arena.check_indexes();
+        for p in [a, b, d, s1, s2].into_iter().chain(fill) {
+            let _ = arena.give_place(p);
+        }
+        arena.check_indexes();
+        assert_eq!(arena.counters().1, 0);
+    }
+
+    /// #3: at 95 % of the budget the quarantine lets memory go after the
+    /// card has finished `pressure_frames` frames, without the 1.5 s; never
+    /// before those frames (a stall holds it whatever the time).
+    #[test]
+    fn vk_cpu_reclaim_pressure_releases_on_card_frames_only() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+        if !super::pressure_release_on() || super::quarantine_ms() == 0 {
+            return;
+        }
+        let _g = crate::desc::tic_hold::test_guard();
+        let mut arena = ImageArena::new(16 << 20);
+        let t0 = std::time::Instant::now();
+        let ms = |v: u64| t0 + Duration::from_millis(v);
+        let bytes = 8u64 << 20;
+        let m = vk::DeviceMemory::from_raw(0x3_0001);
+        arena.driver_bytes = bytes;
+        arena.quarantine.push(super::Quarantined {
+            held: super::Held::Memory(m, bytes),
+            stamp: super::grace::Stamp::at(t0, 1000),
+            gated: false,
+        });
+        let pf = super::pressure_frames();
+        assert!(pf >= 2);
+        // The gates.
+        let (g, normal) = super::quarantine_gate(960);
+        assert_eq!(g.0, Duration::ZERO);
+        assert!(g.1 >= 2 && g.1 <= pf);
+        assert!(normal.is_some());
+        assert_eq!(super::quarantine_gate(949).1, None, "under 95 %: as before");
+        // Under 95 %: the plain gate holds it (its time is not up).
+        assert!(arena.tick_take_fill(ms(10), 1000 + pf, 0, 900).is_empty());
+        // At 96 %, a stall: no frame finished, however long: held.
+        assert!(arena.tick_take_fill(ms(60_000), 1000, 0, 960).is_empty());
+        assert!(
+            arena
+                .tick_take_fill(ms(10), 1000 + g.1 - 1, 0, 960)
+                .is_empty()
+        );
+        let before = super::stats::PRESSURE_RELEASED.load(Relaxed);
+        assert_eq!(
+            arena.tick_take_fill(ms(10), 1000 + g.1, 0, 960),
+            vec![super::Held::Memory(m, bytes)]
+        );
+        assert!(super::stats::PRESSURE_RELEASED.load(Relaxed) > before);
+        assert_eq!(arena.counters().0, 0, "the bytes left the driver's");
+        assert!(arena.quarantine.is_empty());
+    }
+
+    /// A fake block's memory for the alias pool.
+    fn fake_block(n: &mut u64) -> super::Result<vk::DeviceMemory> {
+        *n += 1;
+        Ok(vk::DeviceMemory::from_raw(0xA1_0000 + *n))
+    }
+
+    /// #4: the pool hands out its lowest free tiles first, counts live tiles
+    /// (a shared keyed tile once), and its empty trailing blocks go but for
+    /// one spare, unless a held image's binds name them.
+    #[test]
+    fn vk_cpu_reclaim_alias_pool_lowest_tiles_first_and_trailing_blocks_go() {
+        let per = super::ALIAS_TILES_PER_BLOCK;
+        let mut pool = super::AliasPool::new();
+        if pool.capacity < 3 * per {
+            return; // VICTORY_ALIAS_TARGETS_MB under 192
+        }
+        let mut n = 0u64;
+        let mut make = || fake_block(&mut n);
+        let mut take = |pool: &mut super::AliasPool, keys: &[(usize, usize)], total: u32| {
+            pool.alloc_tiles_with(keys, total, &mut make)
+                .unwrap()
+                .expect("room")
+        };
+        let (a, _) = take(&mut pool, &[], per);
+        let (b, _) = take(&mut pool, &[], per);
+        let (c, _) = take(&mut pool, &[], per / 2);
+        assert_eq!(pool.blocks.len(), 3);
+        assert_eq!(pool.live_tiles, 2 * per + per / 2);
+        assert_eq!(pool.block_mask(c), 1 << 2);
+        // Block 0 empty, but not at the end: nothing goes.
+        pool.free(a);
+        assert_eq!(pool.pop_trailing(0, 1), None);
+        // The lowest tiles go first (block 0), not the last freed.
+        let (d, binds) = take(&mut pool, &[], 4);
+        assert_eq!(binds.len(), 1);
+        assert_eq!(
+            (binds[0].memory, binds[0].memory_offset),
+            (pool.blocks[0], 0)
+        );
+        assert_eq!(binds[0].size, 4 * super::ALIAS_TILE);
+        pool.free(b);
+        pool.free(c);
+        let last = pool.blocks[2];
+        // A held image bound in block 2 keeps it.
+        assert_eq!(pool.pop_trailing(1 << 2, 1), None);
+        assert_eq!(pool.pop_trailing(0, 1), Some(last));
+        assert_eq!(pool.pop_trailing(0, 1), None, "block 1 is the spare");
+        assert_eq!((pool.blocks.len(), pool.next), (2, 2 * per));
+        assert!(pool.free.iter().all(|&t| t < 2 * per));
+        assert!(pool.pop_trailing(0, 0).is_some(), "no spare: block 1 goes");
+        assert_eq!(pool.pop_trailing(0, 0), None, "block 0 holds d");
+        assert_eq!((pool.blocks.len(), pool.live_tiles), (1, 4));
+        // It grows again from its end.
+        let (e, _) = take(&mut pool, &[], per);
+        assert_eq!(pool.blocks.len(), 2);
+        pool.free(d);
+        pool.free(e);
+        assert_eq!(pool.live_tiles, 0);
+        // A keyed tile shared by two images counts once.
+        let keys = [(1usize, 0usize), (1, 1)];
+        let (f, _) = take(&mut pool, &keys, 2);
+        let (g, _) = take(&mut pool, &keys, 2);
+        assert_eq!(pool.live_tiles, 2);
+        pool.free(f);
+        assert_eq!(pool.live_tiles, 2);
+        pool.free(g);
+        assert_eq!(pool.live_tiles, 0);
+        assert_eq!(pool.block_live.iter().sum::<u32>(), 0);
+    }
+
+    /// #4 in the arena: a quarantined alias image's blocks stay until the
+    /// image is gone; then the empty trailing blocks (but a spare) go.
+    #[test]
+    fn vk_cpu_reclaim_held_alias_image_keeps_its_block() {
+        if !super::alias_shrink_on() {
+            return;
+        }
+        let per = super::ALIAS_TILES_PER_BLOCK;
+        let mut arena = ImageArena::new(16 << 20);
+        if arena.alias.capacity < 3 * per {
+            return;
+        }
+        let mut n = 0u64;
+        let mut make = || fake_block(&mut n);
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let (id, _) = arena
+                .alias
+                .alloc_tiles_with(&[], per, &mut make)
+                .unwrap()
+                .unwrap();
+            ids.push(id);
+        }
+        let mask = arena.alias.block_mask(ids[2]);
+        assert_eq!(mask, 1 << 2);
+        arena.quarantine.push(super::Quarantined {
+            held: super::Held::Image(vk::Image::from_raw(0x99), mask),
+            stamp: super::grace::Stamp::at(std::time::Instant::now(), 0),
+            gated: false,
+        });
+        arena.alias.free(ids[2]);
+        arena.alias.free(ids[1]);
+        assert!(
+            arena.shrink_alias_take().is_empty(),
+            "block 2 is named by the held image"
+        );
+        arena.quarantine.clear();
+        let taken = arena.shrink_alias_take();
+        assert_eq!(taken.len(), 1, "block 2 goes, block 1 is the spare");
+        assert_eq!(taken[0].1, super::ALIAS_BLOCK_BYTES);
+        arena.alias.free(ids[0]);
+        assert_eq!(arena.shrink_alias_take().len(), 1, "block 1 goes, 0 stays");
+        assert_eq!(arena.alias.blocks.len(), 1);
+    }
+
     /// The memory types a 2D colour image may use on this card.
     fn image_bits(k: &Kit) -> u32 {
         let d = &k.dev;
@@ -1560,13 +2414,13 @@ mod tests {
         assert!(arena.quarantine.is_empty());
         // Gate off (0 frames): the time alone, as before.
         arena.quarantine.push(super::Quarantined {
-            held: super::Held::Image(vk::Image::from_raw(7)),
+            held: super::Held::Image(vk::Image::from_raw(7), 0),
             stamp: super::grace::Stamp::at(t0, 1000),
             gated: false,
         });
         assert_eq!(
             arena.take_ready(s(5), 1000, wait, 0),
-            vec![super::Held::Image(vk::Image::from_raw(7))]
+            vec![super::Held::Image(vk::Image::from_raw(7), 0)]
         );
     }
 
@@ -1787,6 +2641,108 @@ mod tests {
         k.vvl_check().unwrap();
     }
 
+    /// #4 on the card: three 64 MiB sparse targets on the alias pool, all
+    /// retired (held, then destroyed once the frames pass); the pool's
+    /// trailing blocks go back through the quarantine but for one spare,
+    /// and the validation layers see no use of freed memory.
+    #[test]
+    fn vk_gpu_reclaim_alias_pool_gives_back_trailing_blocks() {
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        if d.feats.core.features.sparse_binding != vk::TRUE
+            || d.feats.core.features.sparse_residency_aliased != vk::TRUE
+            || !super::alias_shrink_on()
+            || super::quarantine_ms() == 0
+            || super::grace::quarantine_frames() == 0
+        {
+            return;
+        }
+        let dv = &d.device;
+        let mut arena = ImageArena::new(16 << 20);
+        if arena.alias.capacity < 3 * super::ALIAS_TILES_PER_BLOCK {
+            return;
+        }
+        let ci = vk::ImageCreateInfo::default()
+            .flags(
+                vk::ImageCreateFlags::SPARSE_BINDING
+                    | vk::ImageCreateFlags::SPARSE_ALIASED
+                    | vk::ImageCreateFlags::ALIAS,
+            )
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width: 4096,
+                height: 4096,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let mut made = Vec::new();
+        for i in 0..3usize {
+            // SAFETY: valid create info; destroyed through the arena below.
+            let img = unsafe { dv.create_image(&ci, None) }.unwrap();
+            // SAFETY: our image.
+            let req = unsafe { dv.get_image_memory_requirements(img) };
+            let pages = req.size.div_ceil(super::ALIAS_TILE) as usize;
+            let keys: Vec<(usize, usize)> = (0..pages).map(|p| (0x4400 + i, p)).collect();
+            let Some((place, binds)) = arena.alloc_aliased(d, req, &keys).unwrap() else {
+                // SAFETY: never bound.
+                unsafe { dv.destroy_image(img, None) };
+                for (img, place) in made {
+                    arena.retire_image(dv, img, place);
+                }
+                return;
+            };
+            let opaque = [vk::SparseImageOpaqueMemoryBindInfo::default()
+                .image(img)
+                .binds(&binds)];
+            let bind = [vk::BindSparseInfo::default().image_opaque_binds(&opaque)];
+            // SAFETY: plain fence; the transfer queue is serialised by its lock.
+            unsafe {
+                let fence = dv
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .unwrap();
+                let _q = d.transfer_queue.lock().unwrap();
+                dv.queue_bind_sparse(d.queues.transfer, &bind, fence)
+                    .unwrap();
+                dv.wait_for_fences(&[fence], true, 10_000_000_000).unwrap();
+                dv.destroy_fence(fence, None);
+            }
+            made.push((img, place));
+        }
+        let blocks = arena.alias.blocks.len();
+        assert!(blocks >= 3, "{blocks} blocks for three 64 MiB targets");
+        let driver0 = arena.counters().0;
+        for (img, place) in made {
+            arena.retire_image(dv, img, place);
+        }
+        assert_eq!(arena.alias.live_tiles, 0);
+        assert_eq!(
+            arena.alias.blocks.len(),
+            blocks,
+            "the held images keep their blocks"
+        );
+        let t0 = std::time::Instant::now();
+        let f0 = super::grace::frames_done();
+        let later = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let frames = super::grace::quarantine_frames();
+        // The images go; their blocks then enter the quarantine...
+        arena.sweep_at(dv, later(10), f0 + frames);
+        assert_eq!(arena.alias.blocks.len(), 1, "one spare block stays");
+        // ...and go back to the driver after their own time and frames.
+        arena.sweep_at(dv, later(20), f0 + 2 * frames);
+        assert!(arena.quarantine.is_empty());
+        assert_eq!(
+            driver0 - arena.counters().0,
+            (blocks as u64 - 1) * super::ALIAS_BLOCK_BYTES
+        );
+        k.vvl_check().unwrap();
+    }
+
     #[test]
     fn vk_gpu_alloc_free_churn_never_leaks_a_block() {
         let Some(k) = Kit::for_test() else { return };
@@ -1846,6 +2802,14 @@ mod tests {
         for p in live.drain(..) {
             arena.free(&d.device, p);
         }
+        // Freed memory waits in the quarantine (its time and the card's
+        // frames, `grace`): let them pass, as the game's frames do.
+        arena.sweep_at(
+            &d.device,
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+            super::grace::frames_done() + super::grace::quarantine_frames(),
+        );
+        assert!(arena.quarantine.is_empty());
         let (from_driver, used) = arena.counters();
         assert_eq!(used, 0);
         // Empty blocks go back to the driver (one may be kept warm).

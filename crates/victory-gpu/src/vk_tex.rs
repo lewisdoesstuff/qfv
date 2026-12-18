@@ -165,7 +165,8 @@
 //!   is counted and logged (once a second at most).
 //! - **Budget** (`vk_tex/feed.rs`): the device-local heap's
 //!   `VK_EXT_memory_budget` figures, read at most every 250 ms, through the
-//!   watermarks (`VICTORY_VK_RES_HIGH`/`_LOW`, default 92 % and 85 %): above
+//!   watermarks (`VICTORY_VK_RES_HIGH`/`_LOW`, default 90 % and 84 %,
+//!   `victory_mem::Watermarks::DEFAULT`): above
 //!   high the pressure is usage minus low; a grow needs usage plus its bytes
 //!   at or under low. A pressure shrink's bytes stay counted as freed for a
 //!   second after it finishes (the reading is not instant).
@@ -862,6 +863,14 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// VRAM reclaim #1: for each of `places`, whether freeing it gives
+    /// memory back to the driver (`ImageArena::frees_memory`: a dedicated
+    /// block, or the last place of its block). One arena lock for all.
+    /// Default: none does.
+    fn frees_memory(&self, places: &[victory_vk::mem::image_arena::ImagePlace]) -> Vec<bool> {
+        vec![false; places.len()]
+    }
+
     /// Magenta fix (12-08, `vk_alias_own::readers_on`): an image of `t`'s
     /// description off the alias pool, with the plain creation transition
     /// and zero fill queued in the prelude (as any new texture's). Its
@@ -1311,6 +1320,14 @@ impl TexCard for BackendTexCard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pick_drain(slack_mb << 20, fill, DRAIN_BLOCKS)
+    }
+    fn frees_memory(&self, places: &[victory_vk::mem::image_arena::ImagePlace]) -> Vec<bool> {
+        let a = self
+            .backend
+            .images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        places.iter().map(|p| a.frees_memory(p)).collect()
     }
     fn create_private(&self, t: &tex::Texture) -> Result<tex::Texture, String> {
         let b = self.backend;
@@ -3991,6 +4008,72 @@ pub(crate) const GROW_WINDOW: u32 = 8;
 pub(crate) const EVICT_MIN_AGE: u32 = 120;
 /// The pressure shrink picks its evictions at most this often (main 12-04).
 pub(crate) const EVICT_PICK_MS: u64 = 50;
+
+/// VRAM reclaim #5 (`VICTORY_VK_EVICT_BURST`, default on; `=0` off;
+/// lap-flippable): while the card is at or over its budget
+/// ([`BURST_FILL_PM`]), the pressure shrink takes textures unused for
+/// [`BURST_MIN_AGE`] frames (not [`EVICT_MIN_AGE`]), begins up to
+/// [`BURST_BEGIN_CAP`] swaps a step (not 6), and the over-budget step
+/// budget is [`BURST_STEP_ITEMS`] items in [`BURST_STEP_MS`]. The 12-18
+/// playtest sat at 104.5 % of its budget in cutscenes: 6 swaps a step of
+/// 120-frame-old textures could not bring it down.
+fn evict_burst_on() -> bool {
+    crate::toggled!("VICTORY_VK_EVICT_BURST", on)
+}
+
+/// The fill (per mille of the budget) from which #5's burst runs.
+pub(crate) const BURST_FILL_PM: u64 = 1000;
+/// #5: the frames a texture must be unused for during a burst.
+pub(crate) const BURST_MIN_AGE: u32 = 30;
+/// #5: swaps one step may begin during a burst.
+pub(crate) const BURST_BEGIN_CAP: usize = 24;
+/// #5: the over-budget step budget during a burst.
+pub(crate) const BURST_STEP_ITEMS: usize = 64;
+pub(crate) const BURST_STEP_MS: u64 = 3;
+
+/// The card's fill in per mille of its budget (0 without a figure).
+fn fill_pm(b: &victory_mem::Budget) -> u64 {
+    if b.device_budget == 0 {
+        0
+    } else {
+        b.device_usage.saturating_mul(1000) / b.device_budget
+    }
+}
+
+/// #5: whether this step runs the burst, at fill `fill`.
+fn burst_now(fill: u64) -> bool {
+    fill >= BURST_FILL_PM && evict_burst_on()
+}
+
+/// VRAM reclaim #1 (`VICTORY_VK_EVICT_PREFER_FREE`, default on; `=0` off;
+/// lap-flippable): the pressure shrink asks the policy for twice the bytes
+/// it needs and begins first the shrinks whose old image gives memory back
+/// to the driver (a dedicated image, or the last place of its block), then
+/// the rest in the policy's order: a shrink that only makes a hole in a
+/// shared block lowers nothing WDDM counts.
+fn evict_prefer_free_on() -> bool {
+    crate::toggled!("VICTORY_VK_EVICT_PREFER_FREE", on)
+}
+
+/// #1: `q` with the entries whose `frees[i]` is set first, each group in
+/// its order.
+fn prefer_freeing<T>(q: Vec<T>, frees: &[bool]) -> Vec<T> {
+    let (mut first, mut rest) = (Vec::with_capacity(q.len()), Vec::new());
+    for (i, e) in q.into_iter().enumerate() {
+        if frees.get(i).copied().unwrap_or(false) {
+            first.push(e);
+        } else {
+            rest.push(e);
+        }
+    }
+    first.extend(rest);
+    first
+}
+
+/// #1: pressure picks reordered, and the entries put first (all time).
+pub(crate) static EVICT_PREFERRED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// #5: steps that ran the burst (all time).
+pub(crate) static EVICT_BURSTS: AtomicU64 = AtomicU64::new(0);
 
 /// A swap in flight. The entry is made *before* phase 1 (with `new: None`) so
 /// a release-hook call that lands while phase 1 is running is in its window.
@@ -7204,6 +7287,24 @@ impl Textures {
         let pressure = card.pressure();
         let mut room = card.grow_room();
         self.note_budget(card, pressure);
+        // VRAM reclaim: the card's fill (per mille of its budget), for the
+        // arena's quarantine under pressure (#3) and this step's burst (#5).
+        let fill = {
+            let b = card.reading().budget;
+            if b.device_budget > 0 {
+                victory_vk::mem::image_arena::note_fill(b.device_usage, b.device_budget);
+            }
+            fill_pm(&b)
+        };
+        let burst = pressure > 0 && burst_now(fill);
+        if burst {
+            EVICT_BURSTS.fetch_add(1, Relaxed);
+        }
+        let begin_max = if burst {
+            BURST_BEGIN_CAP.max(begin_cap())
+        } else {
+            begin_cap()
+        };
         // Bytes the grows of this call have added (the cap in `budget`).
         let mut spent = 0u64;
         // vk-residency-batch: every phase 1 this step starts, begun on one
@@ -7367,7 +7468,7 @@ impl Textures {
             // back into a new Vec on every step (`ss`, up to ~330 ms / 10 s).
             let mut list = std::mem::take(&mut lock(&self.resid).super_shrink);
             let mut keep = Vec::new();
-            let cap = begin_cap();
+            let cap = begin_max;
             while let Some(id) = list.pop() {
                 if !may(done) || batch.len() >= cap {
                     list.push(id);
@@ -7417,6 +7518,8 @@ impl Textures {
         let mut kept_trim_pressure: Option<u64> = (pressure == 0).then_some(0);
         // W27B: whether a trim's pressure is acute (over 94% of the budget).
         let mut kept_trim_acute = false;
+        // #2: whether the pressure shrinks ran dry this step.
+        let mut kept_exhausted = false;
         let calm_ok = pressure == 0 || !may(done) || calm_allows(card);
         if may(done) {
             if pressure == 0 {
@@ -7448,25 +7551,66 @@ impl Textures {
                 if want > 0 && q.is_empty() && due {
                     picked = true;
                     let now = card.policy().clock();
-                    // One swap per texture: to the coarsest level named.
-                    let mut at: HashMap<TextureId, usize> = HashMap::new();
                     let p0 = std::time::Instant::now();
-                    let picked_evs = card.policy().pick_evictions(now, EVICT_MIN_AGE, want);
+                    // #5: younger textures may go in a burst; #1: twice the
+                    // bytes are asked, so the shrinks that free memory can
+                    // come first and still cover the pressure.
+                    let min_age = if burst { BURST_MIN_AGE } else { EVICT_MIN_AGE };
+                    let prefer = evict_prefer_free_on();
+                    let ask = if prefer { want.saturating_mul(2) } else { want };
+                    let picked_evs = card.policy().pick_evictions(now, min_age, ask);
                     let pick_ns = p0.elapsed().as_nanos() as u64;
                     EV_PICKS[0].fetch_add(1, Relaxed);
                     EV_PICKS[1].fetch_add(pick_ns, Relaxed);
                     EV_PICKS[2].fetch_max(pick_ns, Relaxed);
                     EV_PICKS[3].fetch_add(picked_evs.len() as u64, Relaxed);
+                    // The picked levels by texture, in the policy's order.
+                    let mut at: HashMap<TextureId, usize> = HashMap::new();
+                    let mut groups: Vec<(TextureId, Vec<(u32, u64)>)> = Vec::new();
                     for ev in picked_evs {
-                        match at.get(&ev.texture) {
-                            Some(&i) => {
-                                let g: &mut (TextureId, u32, u64) = &mut q[i];
-                                g.1 = g.1.max(ev.new_first);
-                                g.2 += ev.freed;
+                        let i = *at.entry(ev.texture).or_insert_with(|| {
+                            groups.push((ev.texture, Vec::new()));
+                            groups.len() - 1
+                        });
+                        groups[i].1.push((ev.new_first, ev.freed));
+                    }
+                    if prefer && !groups.is_empty() {
+                        // The current place of each picked texture (no lock
+                        // of ours held), then one arena lock for all.
+                        use victory_vk::mem::image_arena::{ALIAS_BLOCK, ImagePlace};
+                        // A texture gone meanwhile: a place that frees nothing.
+                        let gone = ImagePlace {
+                            memory: vk::DeviceMemory::null(),
+                            offset: 0,
+                            size: 0,
+                            block: ALIAS_BLOCK,
+                        };
+                        let places: Vec<ImagePlace> = groups
+                            .iter()
+                            .map(|(id, _)| self.by_id(*id).map_or(gone, |vk| vk.texture().place))
+                            .collect();
+                        let frees = card.frees_memory(&places);
+                        let n = frees.iter().filter(|&&f| f).count() as u64;
+                        EVICT_PREFERRED[0].fetch_add(1, Relaxed);
+                        EVICT_PREFERRED[1].fetch_add(n, Relaxed);
+                        groups = prefer_freeing(groups, &frees);
+                    }
+                    // One swap per texture, to the coarsest level named, the
+                    // levels taken in order until they cover `want` (with
+                    // nothing preferred: exactly the pick of `want`).
+                    let mut acc = 0u64;
+                    'pick: for (id, levels) in groups {
+                        for (new_first, freed) in levels {
+                            match q.back_mut() {
+                                Some(g) if g.0 == id => {
+                                    g.1 = g.1.max(new_first);
+                                    g.2 += freed;
+                                }
+                                _ => q.push_back((id, new_first, freed)),
                             }
-                            None => {
-                                at.insert(ev.texture, q.len());
-                                q.push_back((ev.texture, ev.new_first, ev.freed));
+                            acc = acc.saturating_add(freed);
+                            if acc >= want {
+                                break 'pick;
                             }
                         }
                     }
@@ -7474,7 +7618,7 @@ impl Textures {
                 let mut started = false;
                 let mut left = want;
                 let mut waits = Vec::new();
-                let cap = begin_cap();
+                let cap = begin_max;
                 while left > 0 {
                     if !may(done) || batch.len() >= cap {
                         break;
@@ -7519,15 +7663,24 @@ impl Textures {
                 let acute_budget = rd.budget.device_budget > 0
                     && rd.budget.device_usage > (rd.budget.device_budget * 97 / 100);
                 let evict_exhausted = picked && want > 0 && !started && q.is_empty();
+                // #5 tells #2 the shrinks ran dry while over the budget too:
+                // a burst that left pressure with nothing queued.
+                kept_exhausted = evict_exhausted || (burst && left > 0 && q.is_empty());
                 if evict_exhausted || acute_budget {
-                    kept_trim_pressure = Some(want);
+                    // #2: over the budget the peak trim needs the card's
+                    // pressure, not what the shrinks in flight leave of it.
+                    kept_trim_pressure = Some(if fill >= mips::PEAK_FILL_PM {
+                        want.max(pressure)
+                    } else {
+                        want
+                    });
                     kept_trim_acute = acute_budget;
                 }
                 r.evict_queue = q;
             }
         }
         if let Some(p) = kept_trim_pressure {
-            mips::note_vram_pressure(p, card.now_ms(), kept_trim_acute);
+            mips::note_vram_pressure_at(p, card.now_ms(), kept_trim_acute, fill, kept_exhausted);
         }
         let ts7 = std::time::Instant::now();
         // 4. Drain (main 12-04, run 1317): under pressure, the textures in
@@ -8591,20 +8744,33 @@ fn pressure_budget(t: &Textures) -> Option<StepBudget> {
     if last != 0 && now.saturating_sub(last) < PRESSURE_STEP_EVERY_MS {
         return None;
     }
-    if t.card.get().is_none_or(|c| c.pressure() == 0) {
+    let Some(card) = t.card.get().filter(|c| c.pressure() > 0) else {
         return None;
-    }
+    };
     if LAST_MS
         .compare_exchange(last, now, Relaxed, Relaxed)
         .is_err()
     {
         return None;
     }
-    Some(StepBudget {
-        max_items: items,
-        max_time: Duration::from_millis(1),
+    // VRAM reclaim #5: over the budget, a bigger step.
+    let burst = burst_now(fill_pm(&card.reading().budget));
+    Some(pressure_step_budget(items, burst))
+}
+
+/// [`pressure_budget`]'s budget: `items` in 1 ms, or #5's burst budget
+/// (at least [`BURST_STEP_ITEMS`] in [`BURST_STEP_MS`]).
+fn pressure_step_budget(items: usize, burst: bool) -> StepBudget {
+    let (max_items, ms) = if burst {
+        (items.max(BURST_STEP_ITEMS), BURST_STEP_MS)
+    } else {
+        (items, 1)
+    };
+    StepBudget {
+        max_items,
+        max_time: Duration::from_millis(ms),
         max_grow_bytes: StepBudget::DEFAULT.max_grow_bytes,
-    })
+    }
 }
 
 /// Frame pacing (12-10, run 1879): the swaps one residency step may begin
@@ -8773,6 +8939,9 @@ fn log_audit(t: &Textures, reason: &str) {
         super_shrinks = c.super_shrinks,
         super_named = c.super_named,
         skips = %res_skip::books(),
+        evict_prefer_picks = EVICT_PREFERRED[0].load(Relaxed),
+        evict_prefer_first = EVICT_PREFERRED[1].load(Relaxed),
+        evict_bursts = EVICT_BURSTS.load(Relaxed),
         "vk texture residency books"
     );
     // vk-fix-slot-audit: re-points whose views were made first and gated.

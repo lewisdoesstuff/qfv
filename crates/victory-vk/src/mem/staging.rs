@@ -682,8 +682,15 @@ impl StagingRing {
         let address = unsafe {
             d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
         };
-        // `Device::free` takes an unmapped buffer off `vram::Site::Buffer`.
+        // `Device::free` takes an unmapped buffer off `vram::Site::Buffer`
+        // (and off the live allocations, through `sys_freed`).
         crate::vram::made(crate::vram::Site::Buffer, size);
+        crate::vram::mem_made(
+            memory,
+            size,
+            crate::vram::MemKind::LocalBuffer,
+            crate::vram::SysSite::Named("staging_card"),
+        );
         Ok(Buf {
             buffer,
             memory,

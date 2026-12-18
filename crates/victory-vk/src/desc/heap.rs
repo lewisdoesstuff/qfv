@@ -141,6 +141,7 @@ fn heap_buffer(
         match dev.buffer(size, usage, REBAR) {
             Ok(b) => {
                 crate::vram::made(crate::vram::Site::Buffer, b.size);
+                crate::vram::mem_site(b.memory, "desc_heap");
                 tracing::info!(what, mb = size >> 20, "vk: desc_heap_vram=true");
                 eprintln!("victory-vk: desc_heap_vram=true {what} ({} MB)", size >> 20);
                 return Ok((b, true));

@@ -66,11 +66,21 @@ pub fn report() -> String {
         s.push_str(&format!("{n}={}MB", LIVE[i].load(Relaxed) >> 20));
     }
     s.push_str(&format!(
-        " images_placed={}MB",
-        IMAGES_PLACED.load(Relaxed) >> 20
+        " images_placed={}MB allocs={} allocs_peak={}",
+        IMAGES_PLACED.load(Relaxed) >> 20,
+        live_allocs(),
+        peak_allocs()
     ));
     let d = driver().lock().unwrap_or_else(|e| e.into_inner());
     if !d.live.is_empty() {
+        // The driver's own count of live memory objects (VRAM reclaim 12-18:
+        // the ground truth for `allocs=`, which leaves out one-off objects).
+        let objs = d
+            .live
+            .values()
+            .filter(|&&(_, ty, _)| ty == ash::vk::ObjectType::DEVICE_MEMORY.as_raw())
+            .count();
+        s.push_str(&format!(" driver_memory_objects={objs}"));
         let mut by: std::collections::BTreeMap<(u32, i32), u64> = Default::default();
         for &(heap, ty, size) in d.live.values() {
             *by.entry((heap, ty)).or_default() += size;
@@ -139,6 +149,110 @@ impl std::fmt::Display for SysSite {
 static SYS: std::sync::Mutex<Option<std::collections::HashMap<u64, (SysSite, u64)>>> =
     std::sync::Mutex::new(None);
 
+/// VRAM reclaim (12-18): what a live `VkDeviceMemory` of ours is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemKind {
+    /// A buffer in a `DEVICE_LOCAL` type (split by site in
+    /// [`buf_sites_report`]: the 12-18 playtest's +320 MB cutscene jump in
+    /// `buffers=` had no breakdown).
+    LocalBuffer,
+    /// Anything else we count (image arena blocks, sparse pool blocks, BAR,
+    /// system-memory buffers).
+    Other,
+}
+
+/// Every live `VkDeviceMemory` the counted allocators hold, by handle: kind,
+/// site and bytes. Its size is [`live_allocs`]: NVIDIA on Windows allows
+/// 4,096 `vkAllocateMemory` objects (`maxMemoryAllocationCount`), and the
+/// image arena's 1 MiB dedicated threshold makes many more of them.
+static MEMS: std::sync::Mutex<Option<std::collections::HashMap<u64, (MemKind, SysSite, u64)>>> =
+    std::sync::Mutex::new(None);
+/// `MEMS.len()`, read without the lock.
+static LIVE_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The most [`LIVE_ALLOCS`] has been.
+static PEAK_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `memory` (`bytes`) was allocated by `site`: one more live allocation.
+pub fn mem_made(memory: ash::vk::DeviceMemory, bytes: u64, kind: MemKind, site: SysSite) {
+    let raw = ash::vk::Handle::as_raw(memory);
+    if raw == 0 {
+        return;
+    }
+    let mut m = MEMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if m.get_or_insert_with(Default::default)
+        .insert(raw, (kind, site, bytes))
+        .is_none()
+    {
+        let n = LIVE_ALLOCS.fetch_add(1, Relaxed) + 1;
+        PEAK_ALLOCS.fetch_max(n, Relaxed);
+    }
+}
+
+/// `memory` is being freed (a no-op unless [`mem_made`] counted it).
+pub fn mem_freed(memory: ash::vk::DeviceMemory) {
+    let mut m = MEMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(m) = m.as_mut()
+        && m.remove(&ash::vk::Handle::as_raw(memory)).is_some()
+    {
+        LIVE_ALLOCS.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Names the site of a counted allocation after the fact (a module that
+/// takes a `Device::buffer` and is the buffer's real owner).
+pub fn mem_site(memory: ash::vk::DeviceMemory, name: &'static str) {
+    let mut m = MEMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(e) = m
+        .as_mut()
+        .and_then(|m| m.get_mut(&ash::vk::Handle::as_raw(memory)))
+    {
+        e.1 = SysSite::Named(name);
+    }
+}
+
+/// Live `vkAllocateMemory` objects the counted allocators hold (lock-free).
+/// One-off startup allocations (pipelines' scratch, the magenta and
+/// composite images, …) are not counted: a few dozen.
+pub fn live_allocs() -> u64 {
+    LIVE_ALLOCS.load(Relaxed)
+}
+
+/// The most [`live_allocs`] has been since the start.
+pub fn peak_allocs() -> u64 {
+    PEAK_ALLOCS.load(Relaxed)
+}
+
+/// `buf_local=MB/n top: site=MB/n ...`: the live device-local buffers by
+/// site, largest first (what `buffers=` is made of).
+pub fn buf_sites_report() -> String {
+    let g = MEMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(m) = g.as_ref() else {
+        return "buf_local=0MB/0".into();
+    };
+    let mut by: std::collections::HashMap<SysSite, (u64, u64)> = Default::default();
+    let mut total = 0u64;
+    for &(kind, site, bytes) in m.values() {
+        if kind != MemKind::LocalBuffer {
+            continue;
+        }
+        let e = by.entry(site).or_default();
+        e.0 += bytes;
+        e.1 += 1;
+        total += bytes;
+    }
+    drop(g);
+    let n = by.values().map(|v| v.1).sum();
+    sys_format(total, n, by).replacen("sys=", "buf_local=", 1)
+}
+
 /// Whether memory type `ty` of `mem` lives in system memory (no
 /// `DEVICE_LOCAL`).
 pub fn sys_type(mem: &ash::vk::PhysicalDeviceMemoryProperties, ty: u32) -> bool {
@@ -158,8 +272,10 @@ pub fn sys_made(
     site: SysSite,
 ) {
     if !sys_type(mem, ty) {
+        mem_made(memory, bytes, MemKind::LocalBuffer, site);
         return;
     }
+    mem_made(memory, bytes, MemKind::Other, site);
     let mut m = SYS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -169,6 +285,7 @@ pub fn sys_made(
 
 /// `memory` is being freed (a no-op unless [`sys_made`] counted it).
 pub fn sys_freed(memory: ash::vk::DeviceMemory) {
+    mem_freed(memory);
     let mut m = SYS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

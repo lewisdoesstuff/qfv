@@ -542,6 +542,12 @@ fn shared_buffer(dev: &Device, size: u64, usage: vk::BufferUsageFlags) -> Result
         return Err(fail(e.to_string()));
     }
     crate::vram::made(crate::vram::Site::Buffer, req.size);
+    crate::vram::mem_made(
+        memory,
+        req.size,
+        crate::vram::MemKind::LocalBuffer,
+        crate::vram::SysSite::Named("bcpack"),
+    );
     // SAFETY: a buffer with device-address usage.
     let address = unsafe {
         d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))

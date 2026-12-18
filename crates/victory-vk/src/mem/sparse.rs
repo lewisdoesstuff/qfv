@@ -724,7 +724,14 @@ fn allocate(
     }
     // SAFETY: valid allocate info; freed by `destroy` (or by the caller on
     // an error path).
-    unsafe { dev.device.allocate_memory(&ai, None) }.map_err(|r| Error::vk(what, r))
+    let m = unsafe { dev.device.allocate_memory(&ai, None) }.map_err(|r| Error::vk(what, r))?;
+    crate::vram::mem_made(
+        m,
+        size,
+        crate::vram::MemKind::Other,
+        crate::vram::SysSite::Named("sparse"),
+    );
+    Ok(m)
 }
 
 /// Bytes in use on `heap` (`VK_EXT_memory_budget`), if the card reports it.
@@ -965,6 +972,7 @@ impl SparsePool {
         // SAFETY: `once` has waited; nothing else uses the temporary buffer.
         unsafe { d.destroy_buffer(tmp, None) };
         if let Err(e) = zeroed {
+            crate::vram::mem_freed(zero);
             // SAFETY: never bound to the pool.
             unsafe { d.free_memory(zero, None) };
             return Err(fail(e));
@@ -1422,6 +1430,7 @@ impl SparsePool {
             self.live_blocks -= 1;
             self.free_count -= BLOCK_PAGES as usize;
             let t0 = Instant::now();
+            crate::vram::mem_freed(mem);
             // SAFETY: all 1024 pages of block `i` are in `free_by_block`,
             // meaning every alias was zero-bound and its release epoch has
             // retired on the card before `reclaim_and_free` ran.
@@ -1560,8 +1569,10 @@ impl SparsePool {
         unsafe {
             dev.device.destroy_buffer(self.buffer, None);
             for m in self.blocks.iter().flatten() {
+                crate::vram::mem_freed(*m);
                 dev.device.free_memory(*m, None);
             }
+            crate::vram::mem_freed(self.zero);
             dev.device.free_memory(self.zero, None);
         }
         self.blocks.clear();

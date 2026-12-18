@@ -575,6 +575,8 @@ fn reclaim_cold(
             budget_mb = b.device_budget >> 20,
             pool_free_mb = pool_free >> 20,
             ours = %crate::vram::report(),
+            arena = %super::image_arena::report(),
+            buf_sites = %crate::vram::buf_sites_report(),
             host_heap_usage_mb = b.host_usage >> 20,
             sysmem = %crate::vram::sys_report(),
             named_sites = %crate::vram::named_sites_report(),

@@ -308,6 +308,9 @@ struct FakeCard {
     next_image: AtomicU64,
     /// What `pressure()` says.
     pressure: AtomicU64,
+    /// VRAM reclaim #1: the images (`place.offset`, see `create`) whose
+    /// free `frees_memory` says gives memory back.
+    frees_images: Mutex<HashSet<u64>>,
     /// What `swap_begin` returns as `E_copy` (each call adds one queue-0 step).
     copy_epoch: Mutex<GpuEpoch>,
     /// What `reached(e)` compares against.
@@ -480,6 +483,7 @@ impl FakeCard {
             create_first: AtomicU32::new(0),
             next_image: AtomicU64::new(1000),
             pressure: AtomicU64::new(0),
+            frees_images: Mutex::new(HashSet::new()),
             copy_epoch: Mutex::new(e(10)),
             reached_to: Mutex::new(GpuEpoch::default()),
             reached_calls: AtomicU64::new(0),
@@ -633,13 +637,16 @@ impl TexCard for FakeCard {
             }
             self.policy.set_resident(id, Some(first));
         }
+        let image = self.image();
         Ok(tex::Texture {
             id,
-            image: self.image(),
+            image,
             format: vk::Format::R8G8B8A8_UNORM,
             desc: desc.clone(),
+            // The offset names the image, for `frees_memory`.
             place: victory_vk::mem::image_arena::ImagePlace {
                 size: self.image_bytes.load(Relaxed),
+                offset: vk::Handle::as_raw(image),
                 ..null_place()
             },
             first_level: first,
@@ -991,6 +998,11 @@ impl TexCard for FakeCard {
 
     fn policy(&self) -> &victory_mem::resid::ResidencyPolicy {
         &self.policy
+    }
+
+    fn frees_memory(&self, places: &[victory_vk::mem::image_arena::ImagePlace]) -> Vec<bool> {
+        let set = self.frees_images.lock().unwrap();
+        places.iter().map(|p| set.contains(&p.offset)).collect()
     }
 
     fn pressure(&self) -> u64 {

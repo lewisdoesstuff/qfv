@@ -779,6 +779,72 @@ fn shrink_happens_only_under_pressure_and_takes_the_coldest_first() {
     assert_eq!(card.violations.load(Relaxed), 0);
 }
 
+/// VRAM reclaim #1: of the cold textures the policy names, a shrink whose
+/// old image gives memory back to the driver (`frees_memory`) begins first,
+/// though the policy put an older texture ahead of it; off
+/// (`VICTORY_VK_EVICT_PREFER_FREE=0`), the policy's order.
+#[test]
+fn vk_cpu_reclaim_pressure_shrinks_prefer_ones_that_free_memory() {
+    let (t, card) = setup();
+    let oldest = partial(&t, &card, 1, 0);
+    let freeing = partial(&t, &card, 2, 0);
+    let other = partial(&t, &card, 3, 0);
+    let warm = partial(&t, &card, 4, 0);
+    card.policy.stamp(&[oldest.texture_id()], 10);
+    card.policy.stamp(&[freeing.texture_id()], 50);
+    card.policy.stamp(&[other.texture_id()], 60);
+    card.policy.stamp(&[warm.texture_id()], 200);
+    card.frees_images.lock().unwrap().insert(image_of(&freeing));
+    card.pressure.store(LEVEL0, Relaxed);
+    let r = t.residency_step(BIG);
+    assert_eq!(r.shrinks, 1, "{r:?}");
+    let first = begins(&card)[0].0;
+    if crate::vk_tex::evict_prefer_free_on() {
+        assert_eq!(first, freeing.texture_id(), "the shrink that frees memory");
+    } else {
+        assert_eq!(first, oldest.texture_id(), "the policy's order");
+    }
+    assert!(begins(&card).iter().all(|b| b.0 != warm.texture_id()));
+    card.pressure.store(0, Relaxed);
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+/// #1/#5's helpers: the reorder keeps each group's order; the burst's step
+/// budget; the fill.
+#[test]
+fn vk_cpu_reclaim_prefer_order_and_burst_budget() {
+    use crate::vk_tex::{
+        BURST_BEGIN_CAP, BURST_MIN_AGE, BURST_STEP_ITEMS, fill_pm, prefer_freeing,
+        pressure_step_budget,
+    };
+    assert_eq!(
+        prefer_freeing(vec![1, 2, 3, 4, 5], &[false, true, false, true, false]),
+        vec![2, 4, 1, 3, 5]
+    );
+    assert_eq!(
+        prefer_freeing(vec![1, 2], &[]),
+        vec![1, 2],
+        "no answer: as picked"
+    );
+    let calm = pressure_step_budget(32, false);
+    assert_eq!(
+        (calm.max_items, calm.max_time),
+        (32, Duration::from_millis(1))
+    );
+    let burst = pressure_step_budget(32, true);
+    assert_eq!(burst.max_items, BURST_STEP_ITEMS);
+    assert!(burst.max_time > calm.max_time);
+    assert!(BURST_BEGIN_CAP > 6 && BURST_MIN_AGE < EVICT_MIN_AGE);
+    let b = |usage_mb: u64, budget_mb: u64| victory_mem::Budget {
+        device_usage: usage_mb << 20,
+        device_budget: budget_mb << 20,
+        ..Default::default()
+    };
+    // The 12-18 playtest's peak: 15,552 of 14,883 MB.
+    assert_eq!(fill_pm(&b(15_552, 14_883)), 1044);
+    assert_eq!(fill_pm(&b(1, 0)), 0, "no figure");
+}
+
 #[test]
 fn a_shrink_is_the_same_two_phases_and_the_policy_follows_the_repoint() {
     let (t, card) = setup();

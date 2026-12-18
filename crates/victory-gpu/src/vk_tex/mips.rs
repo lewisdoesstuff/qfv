@@ -3715,10 +3715,71 @@ fn next_kept_cap(cur_cap: u64, max_cap: u64, kept_bytes: u64, pressure_bytes: u6
     }
 }
 
+/// VRAM reclaim #2 (`VICTORY_VK_KEPT_PEAK_TRIM`, default on; `=0` off;
+/// lap-flippable): the 12-18 playtest peaked at 104.5 % of its budget in
+/// cutscenes with the kept side held at its 512 MiB-1 GiB floor (W27B: a
+/// lower floor in steady play made the title read its levels again). Only
+/// at the peak, at or over [`PEAK_FILL_PM`] of the budget (or
+/// [`PEAK_EXHAUSTED_FILL_PM`] with the pressure shrinks run dry), the trim
+/// may take the kept cap down to [`PEAK_FLOOR`], and to 0 once it is there
+/// and the card is still over. Below those lines nothing changes.
+fn peak_trim_on() -> bool {
+    crate::toggled!("VICTORY_VK_KEPT_PEAK_TRIM", on)
+}
+
+/// The fill (per mille of the budget) of #2's peak.
+pub(crate) const PEAK_FILL_PM: u64 = 1000;
+/// The fill of #2's peak when the pressure shrinks ran dry.
+pub(crate) const PEAK_EXHAUSTED_FILL_PM: u64 = 980;
+/// The kept cap a peak trim stops at first.
+pub(crate) const PEAK_FLOOR: u64 = 64 << 20;
+/// Peak trims since the start.
+static PEAK_TRIMS: AtomicU64 = AtomicU64::new(0);
+
+/// #2: the kept cap after a tick at the peak (`None`: not at the peak; the
+/// usual trim decides). `fill_pm` is the card's fill, `exhausted` whether
+/// the pressure shrinks ran dry. Never above `cur_cap`.
+fn next_kept_cap_peak(
+    cur_cap: u64,
+    max_cap: u64,
+    kept_bytes: u64,
+    pressure_bytes: u64,
+    fill_pm: u64,
+    exhausted: bool,
+) -> Option<u64> {
+    if pressure_bytes == 0 {
+        return None;
+    }
+    let over = fill_pm >= PEAK_FILL_PM;
+    if !over && !(exhausted && fill_pm >= PEAK_EXHAUSTED_FILL_PM) {
+        return None;
+    }
+    let cur = cur_cap.min(max_cap);
+    let floor = if over && cur <= PEAK_FLOOR {
+        0
+    } else {
+        PEAK_FLOOR.min(max_cap)
+    };
+    let base = cur.min(kept_bytes);
+    Some(
+        base.saturating_sub(pressure_bytes.max(KEPT_TRIM_STEP_DOWN))
+            .max(floor)
+            .min(cur),
+    )
+}
+
 /// Called from `residency_step` with current VRAM pressure: sheds cold LRU kept
 /// textures when VRAM crosses `RES_HIGH` so `canal-fast` teleports don't stall
 /// in panic reclaim, then recovers back toward `kept_cap()` once pressure clears.
-pub(crate) fn note_vram_pressure(pressure_bytes: u64, now_ms: u64, acute: bool) {
+/// `fill_pm` is the card's fill (per mille of its budget) and `exhausted`
+/// whether the pressure shrinks ran dry, for #2's peak trim.
+pub(crate) fn note_vram_pressure_at(
+    pressure_bytes: u64,
+    now_ms: u64,
+    acute: bool,
+    fill_pm: u64,
+    exhausted: bool,
+) {
     if !auto_trim_on() {
         return;
     }
@@ -3760,7 +3821,22 @@ pub(crate) fn note_vram_pressure(pressure_bytes: u64, now_ms: u64, acute: bool) 
         W27B_ACUTE.fetch_add(1, Relaxed);
     }
     with_mips(|m| {
-        let next = if w27b {
+        let peak = if peak_trim_on() {
+            next_kept_cap_peak(
+                cur,
+                max_cap,
+                m.store.kept_bytes,
+                pressure_bytes,
+                fill_pm,
+                exhausted,
+            )
+        } else {
+            None
+        };
+        let next = if let Some(next) = peak {
+            PEAK_TRIMS.fetch_add(1, Relaxed);
+            next
+        } else if w27b {
             let (next, held) = next_kept_cap_w27b(
                 cur,
                 max_cap,
@@ -4259,7 +4335,7 @@ pub(crate) fn line() -> String {
          found={} stored={} kept={} kept_mb={} kept_cap_mb={} kept_dropped={} items={} shows={} uploaded={} \
          retries={} views={} objects={} nulls={} inherited={} level_images={} regions={} region_mb={} pool_hits={} \
          pool_misses={} pool_fit={} pool_evicted={} pool_prefilled={} pooled_mb={} premises={:?} w27b_trim={} \
-         w27b_held={} w27b_acute={} inherit_no={} forget_successor={} found_imm={} swap_unshown={}",
+         w27b_held={} w27b_acute={} peak_trims={} inherit_no={} forget_successor={} found_imm={} swap_unshown={}",
         LIVE.load(Relaxed),
         HANDED.load(Relaxed),
         HANDED_LOADED.load(Relaxed),
@@ -4296,6 +4372,7 @@ pub(crate) fn line() -> String {
         u8::from(w27b_trim_on()),
         W27B_HELD.load(Relaxed),
         W27B_ACUTE.load(Relaxed),
+        PEAK_TRIMS.load(Relaxed),
         inherit_refusals(),
         forget_successor_line(),
         FOUND_IMMEDIATE.load(Relaxed),
@@ -4522,6 +4599,56 @@ mod tests {
         assert_eq!(
             next_kept_cap_w27b(small, small, small, 917 << 20, 50, false),
             (small, false)
+        );
+    }
+
+    /// VRAM reclaim #2: under the peak nothing changes (W27B's floors hold);
+    /// at or over 100 % of the budget (98 % with the shrinks dry) the kept
+    /// cap goes down to 64 MiB, then to 0 while the card stays over; a peak
+    /// trim never raises the cap.
+    #[test]
+    fn vk_cpu_reclaim_peak_kept_trim_only_at_the_peak() {
+        let max: u64 = 1536 << 20;
+        let held = W27B_HELD_FLOOR;
+        let p = 950u64 << 20;
+        // Steady state under the peak: not the peak trim's.
+        assert_eq!(next_kept_cap_peak(held, max, held, p, 960, false), None);
+        assert_eq!(next_kept_cap_peak(held, max, held, p, 979, true), None);
+        assert_eq!(next_kept_cap_peak(held, max, held, p, 985, false), None);
+        // No pressure: never.
+        assert_eq!(next_kept_cap_peak(held, max, held, 0, 1100, true), None);
+        // 98 % with the shrinks dry: down to the 64 MiB floor, not 0.
+        let mut c = held;
+        for _ in 0..20 {
+            let n = next_kept_cap_peak(c, max, c, p, 985, true).unwrap();
+            assert!(n <= c);
+            c = n;
+        }
+        assert_eq!(c, PEAK_FLOOR);
+        // Over 100 %: from the held floor in large steps to 64 MiB...
+        let mut c = held;
+        let mut ticks = 0;
+        while c > PEAK_FLOOR {
+            c = next_kept_cap_peak(c, max, c, p, 1045, false).unwrap();
+            ticks += 1;
+        }
+        assert_eq!(c, PEAK_FLOOR);
+        assert!(ticks <= 2, "{ticks} ticks from 1 GiB");
+        // ...then 0 if the card is still over.
+        assert_eq!(next_kept_cap_peak(c, max, c, p, 1045, false), Some(0));
+        assert_eq!(next_kept_cap_peak(0, max, 0, p, 1045, false), Some(0));
+        // Back under 100 % with the shrinks dry: it stays where it is.
+        assert_eq!(next_kept_cap_peak(0, max, 0, p, 985, true), Some(0));
+        // The kept side holds less than the cap: the cap follows it down.
+        assert_eq!(
+            next_kept_cap_peak(held, max, 200 << 20, 64 << 20, 1010, false),
+            Some(PEAK_FLOOR)
+        );
+        // A small VICTORY_VK_KEPT_MIPS_MB.
+        let small: u64 = 32 << 20;
+        assert_eq!(
+            next_kept_cap_peak(small, small, small, p, 1010, false),
+            Some(0)
         );
     }
 
