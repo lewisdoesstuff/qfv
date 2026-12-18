@@ -55,6 +55,10 @@ pub struct Geometry {
     pub indices: Option<(vk::DeviceAddress, vk::IndexType)>,
     pub triangles: u32,
     pub opaque: bool,
+    /// `NO_DUPLICATE_ANY_HIT_INVOCATION` (D3D12 geometry flag bit 2 is
+    /// Vulkan's `VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR`, also
+    /// bit 2; `OPAQUE` is bit 1 in both).
+    pub no_duplicate_any_hit: bool,
     /// The card address of a row-major 3x4 `f32` matrix (48 bytes, 16-byte
     /// aligned) the builder applies to the vertices (`transformData`), or
     /// `None` for none (a null address). Whether there is one is part of the
@@ -1373,6 +1377,19 @@ impl Job<'_> {
 // ---------------------------------------------------------------------------
 // BLAS
 
+/// The Vulkan flags of `g` (the title's D3D12 geometry flags `& 3`: the two
+/// defined bits are the same bits in both APIs).
+pub fn geometry_flags(g: &Geometry) -> vk::GeometryFlagsKHR {
+    let mut f = vk::GeometryFlagsKHR::empty();
+    if g.opaque {
+        f |= vk::GeometryFlagsKHR::OPAQUE;
+    }
+    if g.no_duplicate_any_hit {
+        f |= vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION;
+    }
+    f
+}
+
 fn triangle_geometries(
     geometry: &[Geometry],
 ) -> (Vec<vk::AccelerationStructureGeometryKHR<'static>>, Vec<u32>) {
@@ -1385,11 +1402,7 @@ fn triangle_geometries(
             };
             vk::AccelerationStructureGeometryKHR::default()
                 .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-                .flags(if g.opaque {
-                    vk::GeometryFlagsKHR::OPAQUE
-                } else {
-                    vk::GeometryFlagsKHR::empty()
-                })
+                .flags(geometry_flags(g))
                 .geometry(vk::AccelerationStructureGeometryDataKHR {
                     triangles: vk::AccelerationStructureGeometryTrianglesDataKHR::default()
                         .vertex_format(g.vertex_format)
@@ -1554,7 +1567,7 @@ pub static SIZES_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct SizesKey {
     flags: u32,
-    geoms: Vec<(i32, u64, u32, i32, u32, bool, bool)>,
+    geoms: Vec<(i32, u64, u32, i32, u32, bool, bool, bool)>,
 }
 
 impl SizesKey {
@@ -1573,6 +1586,7 @@ impl SizesKey {
                             .as_raw(),
                         g.triangles,
                         g.opaque,
+                        g.no_duplicate_any_hit,
                         g.transform.is_some(),
                     )
                 })
@@ -2886,6 +2900,7 @@ mod tests {
             indices: Some((0x2000, vk::IndexType::UINT16)),
             triangles: 40,
             opaque: true,
+            no_duplicate_any_hit: false,
             transform: None,
         };
         let f = BLAS_STATIC_FLAGS;
@@ -3048,6 +3063,7 @@ mod tests {
             indices: None,
             triangles: 1,
             opaque: true,
+            no_duplicate_any_hit: false,
             transform: None,
         }];
         let instances: Vec<Instance> = (0..3u32)
@@ -3226,6 +3242,7 @@ mod tests {
             indices: None,
             triangles: 1,
             opaque: true,
+            no_duplicate_any_hit: false,
             transform: Some(tx.address),
         }];
         let instance = Instance {
@@ -3442,6 +3459,7 @@ mod tests {
                     indices: Some((i_at, vk::IndexType::UINT16)),
                     triangles: 1,
                     opaque: true,
+                    no_duplicate_any_hit: false,
                     transform: None,
                 }];
                 let blas = build_blas(dev, cb, &mut scratch, &geometry)?;
@@ -3568,6 +3586,7 @@ mod tests {
             indices: None,
             triangles: 1,
             opaque: true,
+            no_duplicate_any_hit: false,
             transform: None,
         }];
         let instances = |blas: vk::DeviceAddress| -> Vec<Instance> {
@@ -3781,6 +3800,7 @@ mod tests {
             indices: None,
             triangles: 1024,
             opaque: true,
+            no_duplicate_any_hit: false,
             transform: None,
         }];
         let mut scratch = BuildScratch::new(dev);

@@ -333,6 +333,50 @@ impl Module {
         }
     }
 
+    /// Whether `v` may hold an infinity or NaN made by a direct producer: a
+    /// float divide (`v_rcp_f32`), `dx.op.unary.f32` Exp (21), Log (23) or
+    /// Rsqrt (25), or a non-finite constant; traced up to `depth` hops back
+    /// through selects, phis, bitcasts, `0 - x` and FAbs (6). Ported from
+    /// skuza-oss/vodka f9586a27 (`Module::may_be_non_finite`, GPL-3.0).
+    pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self.float_k(v).is_some_and(|x| !x.is_finite()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+                match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => float,
+                    Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.unary.f32" => {
+                        match args.first().and_then(|&op| self.int_value(op)) {
+                            Some(21 | 23 | 25) => true,
+                            Some(6) if depth > 0 => args
+                                .get(1)
+                                .is_some_and(|&a| self.may_be_non_finite(a, depth - 1)),
+                            _ => false,
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b)
+                        if depth > 0 && float && self.float_k(*a) == Some(0.0) =>
+                    {
+                        self.may_be_non_finite(*b, depth - 1)
+                    }
+                    Op::Select(_, t, f) if depth > 0 => {
+                        self.may_be_non_finite(*t, depth - 1)
+                            || self.may_be_non_finite(*f, depth - 1)
+                    }
+                    Op::Phi(arms) if depth > 0 => arms
+                        .iter()
+                        .any(|&(a, _)| self.may_be_non_finite(a, depth - 1)),
+                    Op::Cast(Cast::Bitcast, x) if depth > 0 => {
+                        self.may_be_non_finite(*x, depth - 1)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// The value of a float constant, also one written as an integer
     /// constant's bits; `None` for anything else.
     pub fn float_k(&self, v: V) -> Option<f32> {
@@ -1199,6 +1243,40 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// vodka f9586a2: a reciprocal, log, rsqrt or exp (and what selects or
+    /// casts them) may be an infinity; a plain product or a finite constant
+    /// is not; an infinite constant is.
+    #[test]
+    fn may_be_non_finite_traces_producers() {
+        let mut m = Module::default();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let fty = m.func_ty(f32t, vec![i32t, f32t]);
+        let unary = m.function("dx.op.unary.f32", fty, Some(Attr::ReadNone), false);
+        let b = m.new_block();
+        let (one, two) = (m.f32(1f32.to_bits()), m.f32(2f32.to_bits()));
+        let inf = m.f32(f32::INFINITY.to_bits());
+        let x = m.bin(b, Bin::Add, one, two);
+        let rcp = m.bin(b, Bin::SDiv, one, x);
+        let log_op = m.i32(23);
+        let log = m.call(b, unary, vec![log_op, x]);
+        let sin_op = m.i32(13);
+        let sin = m.call(b, unary, vec![sin_op, x]);
+        let as_int = m.cast(b, Cast::Bitcast, rcp, i32t);
+        let back = m.cast(b, Cast::Bitcast, as_int, f32t);
+        let cond = m.bool(true);
+        let sel = m.select(b, cond, two, log);
+        assert!(m.may_be_non_finite(rcp, 0));
+        assert!(m.may_be_non_finite(log, 0));
+        assert!(m.may_be_non_finite(inf, 0));
+        assert!(m.may_be_non_finite(back, 2));
+        assert!(!m.may_be_non_finite(back, 1), "two casts back, depth 1");
+        assert!(m.may_be_non_finite(sel, 1));
+        assert!(!m.may_be_non_finite(sin, 3));
+        assert!(!m.may_be_non_finite(x, 3));
+        assert!(!m.may_be_non_finite(two, 3));
+    }
 
     #[test]
     fn vbr_and_blocks() {

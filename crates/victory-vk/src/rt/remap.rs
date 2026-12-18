@@ -115,6 +115,25 @@ impl RemapTable {
             .copied()
             .filter(|&(c, h)| c != 0 && h != 0)
             .collect();
+        Self::build_live(live)
+    }
+
+    /// As [`Self::build`], but an entry with host address 0 is kept as a
+    /// *masked* key (a tombstone, as [`Self::clone_with_updates`] leaves):
+    /// a lookup of it is a miss (the program clears the instance's mask) and
+    /// the program still stamps bit 63 of its slot's host word when an
+    /// instance names it, so the CPU learns that an evicted BLAS is wanted
+    /// (`victory-gpu` `vkrt::recipes`). A live entry and a masked one for
+    /// the same console address: the later wins, as for duplicates.
+    ///
+    /// # Panics
+    /// As [`Self::build`].
+    pub fn build_with_masked(entries: &[(u64, u64)]) -> RemapTable {
+        let live: Vec<(u64, u64)> = entries.iter().copied().filter(|&(c, _)| c != 0).collect();
+        Self::build_live(live)
+    }
+
+    fn build_live(live: Vec<(u64, u64)>) -> RemapTable {
         let mut slots = (live.len().max(1) * 2).next_power_of_two().max(2);
         let limit = (live.len() * 32).next_power_of_two().max(1024);
         loop {
@@ -1384,6 +1403,7 @@ mod tests {
             indices: None,
             triangles: 1,
             opaque: true,
+            no_duplicate_any_hit: false,
             transform: None,
         }];
         let src = dev
@@ -1595,6 +1615,7 @@ mod tests {
             indices: None,
             triangles: 1,
             opaque: true,
+            no_duplicate_any_hit: false,
             transform: None,
         }];
         let src_buf = |n: u32| {
@@ -1831,5 +1852,127 @@ mod tests {
             .expect("re-insert into tombstone succeeds");
         assert_eq!(t3.lookup(0x1000_0300), Some(0x7777_0300));
         assert_eq!(t3.used, t2.used);
+    }
+
+    /// An evicted BLAS's key kept with host address 0 (`build_with_masked`):
+    /// a miss on lookup, kept in its slot so it can be stamped, and a
+    /// later live entry (the rebuild) patches it in place.
+    #[test]
+    fn vk_cpu_remap_table_keeps_masked_keys() {
+        let mut entries: Vec<(u64, u64)> =
+            (0..20).map(|i| (va(i), 0xabc0_0000 + i * 0x100)).collect();
+        entries.push((va(100), 0));
+        entries.push((va(101), 0));
+        let t = RemapTable::build_with_masked(&entries);
+        // `build` drops them; `build_with_masked` keeps them as keys.
+        assert_eq!(
+            RemapTable::build(&entries)
+                .words()
+                .chunks_exact(2)
+                .filter(|e| e[0] != 0)
+                .count(),
+            20
+        );
+        assert_eq!(t.words().chunks_exact(2).filter(|e| e[0] != 0).count(), 22);
+        assert_eq!(t.lookup(va(100)), None);
+        assert_eq!(t.lookup(va(101)), None);
+        assert!(
+            t.words()
+                .chunks_exact(2)
+                .any(|e| e[0] == va(100) && e[1] == 0)
+        );
+        for i in 0..20 {
+            assert_eq!(t.lookup(va(i)), Some(0xabc0_0000 + i * 0x100));
+        }
+        let used = t.used;
+        let t2 = t.clone_with_updates(&[(va(100), 0x5550_0000)]).unwrap();
+        assert_eq!(t2.lookup(va(100)), Some(0x5550_0000));
+        assert_eq!(t2.used, used);
+    }
+
+    /// The card side of an evicted BLAS (victory-gpu `vkrt::recipes`): an
+    /// instance naming a masked key (host address 0) is written with
+    /// reference 0 and its mask cleared, the key's slot gets bit 63 of its
+    /// host word stamped (the CPU reads it to build the BLAS again), a live
+    /// key is stamped and remapped, and an unknown key is not stamped.
+    #[test]
+    fn vk_gpu_remap_over_evicted_key_stamps_and_masks() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let pass = RemapPass::new(dev).unwrap();
+        let live = 0x0000_6000_0000_0100u64;
+        let evicted = 0x0000_6000_0000_0200u64;
+        let unknown = 0x0000_6000_0000_0300u64;
+        let live_host = 0x0000_0012_3456_7800u64;
+        let names = [live, evicted, unknown];
+        let src = dev
+            .buffer(
+                names.len() as u64 * RECORD,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                host,
+            )
+            .unwrap();
+        for (i, &n) in names.iter().enumerate() {
+            src.words()[i * 16..(i + 1) * 16].copy_from_slice(&console_record(i as u32, n));
+        }
+        let dst = dev
+            .buffer(
+                names.len() as u64 * RECORD,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                host,
+            )
+            .unwrap();
+        dst.words().fill(0xdead_beef);
+        let stats = dev
+            .buffer(STATS_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER, host)
+            .unwrap();
+        stats.words().fill(0);
+        let t = RemapTable::build_with_masked(&[(live, live_host), (evicted, 0)]);
+        let tb = dev
+            .buffer(t.bytes(), vk::BufferUsageFlags::STORAGE_BUFFER, host)
+            .unwrap();
+        t.write_to(tb.words());
+        dev.once(|cb| {
+            pass.record_with_stats(
+                dev,
+                cb,
+                src.address,
+                dst.address,
+                tb.address,
+                stats.address,
+                t.mask(),
+                names.len() as u32,
+            )
+            .unwrap();
+            dev.host_read_barrier(cb);
+        })
+        .unwrap();
+        let dw = dst.words();
+        let rec = |i: usize| &dw[i * 16..(i + 1) * 16];
+        // Live: remapped, mask kept.
+        assert_eq!(rec(0)[14], live_host as u32);
+        assert_eq!(rec(0)[15], (live_host >> 32) as u32);
+        assert_eq!(rec(0)[12] >> 24, 0xff);
+        // Evicted and unknown: reference 0, mask cleared, index kept.
+        for i in [1, 2] {
+            assert_eq!((rec(i)[14], rec(i)[15]), (0, 0), "instance {i}");
+            assert_eq!(rec(i)[12] >> 24, 0, "instance {i}");
+            assert_eq!(rec(i)[12] & 0x00FF_FFFF, 100 + i as u32);
+        }
+        // The stamps the CPU harvests (`[console_va, host_va]` per slot).
+        let tw: Vec<u64> = tb
+            .words()
+            .chunks_exact(2)
+            .map(|w| u64::from(w[0]) | (u64::from(w[1]) << 32))
+            .collect();
+        let slot = |key: u64| tw.chunks_exact(2).find(|e| e[0] == key).map(|e| e[1]);
+        assert_eq!(slot(live), Some(live_host | (1 << 63)));
+        assert_eq!(slot(evicted), Some(1 << 63), "evicted key stamped");
+        assert_eq!(slot(unknown), None);
+        // Misses: the evicted and the unknown instance, both active.
+        assert_eq!(stats.words()[STAT_REMAP_MISS], 2);
+        assert_eq!(stats.words()[STAT_ACTIVE_MISS], 2);
+        pass.destroy(dev);
     }
 }

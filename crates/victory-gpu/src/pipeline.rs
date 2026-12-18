@@ -198,6 +198,28 @@ const ST_DS_TERRAIN_HASHES: [&str; 6] = [
 fn is_st_ds_of(hash: &str, container: &[u8]) -> bool {
     container.windows(6).any(|w| w == b"ST_DS_")
         || ST_DS_TERRAIN_HASHES.iter().any(|h| hash.starts_with(h))
+        || (mirror_yz_on() && is_mirror_ms_of(container))
+}
+
+/// The mirror's mesh program (`MS_VS_MirrorReflection…`): its culling pass
+/// writes the indirect mesh records as `(X, 0, 0)` too, so without the
+/// clamp's Y = Z = 1 the mirror draws nothing (black mirrors).
+#[cfg(all(windows, feature = "vk"))]
+const MIRROR_MS: &[u8] = b"MS_VS_MirrorReflection";
+
+/// Whether `container` names the mirror's mesh program ([`MIRROR_MS`]).
+#[cfg(all(windows, feature = "vk"))]
+fn is_mirror_ms_of(container: &[u8]) -> bool {
+    container.windows(MIRROR_MS.len()).any(|w| w == MIRROR_MS)
+}
+
+/// `VICTORY_VK_MESH_YZ_MIRROR` (default on; `=0`: only `ST_DS_…` programs
+/// get the clamp, as before): `MS_VS_MirrorReflection` pipelines' indirect
+/// mesh calls go through the Y = Z = 1 clamp. Read at each pipeline's first
+/// asking.
+#[cfg(all(windows, feature = "vk"))]
+fn mirror_yz_on() -> bool {
+    crate::toggled!("VICTORY_VK_MESH_YZ_MIRROR", on)
 }
 
 /// Wave 38: whether title pipeline `this` has an `ST_DS_…` stage
@@ -767,6 +789,10 @@ mod tests {
             assert!(is_st_ds_of(&format!("{h}00112233"), b"no name"), "{h}");
         }
         assert!(!is_st_ds_of("b9ed861c00112233", b"no name"));
+        // The mirror's mesh program gets the clamp too (black mirrors).
+        assert!(is_mirror_ms_of(&named(b"VS_MirrorReflection_77f4")));
+        assert!(is_st_ds_of(other, &named(b"VS_MirrorReflection_77f4")));
+        assert!(!is_mirror_ms_of(&named(b"PS_MirrorReflection_77f4")));
         // Memoized on the shader.
         let s = shader("mesh", &named(b"ST_DS_TerrainTransform_w38test"));
         assert!(s.is_st_ds() && s.is_st_ds());

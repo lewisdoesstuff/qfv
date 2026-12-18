@@ -315,6 +315,10 @@ struct Lower<'a> {
     /// Table places moving halves, and those every access moves halves through ([`halves`]).
     half_views: BTreeSet<(u8, u32)>,
     halves_only: BTreeSet<(u8, u32)>,
+    /// The program classifies floats (`v_cmp(x)_class_f32/f16`): it expects
+    /// NaN and infinities, so its legacy multiplies keep `0 * x = 0`
+    /// exactly ([`Self::legacy_mul`]; vodka f9586a2).
+    class_check: bool,
     samplers: Vec<[u32; 4]>,
     /// Samplers the code picks from immediate ones by control flow, by the
     /// handle [`Lower::handle`] gives for them (the first choice's): the
@@ -2139,6 +2143,7 @@ impl<'a> Lower<'a> {
             user_reads: BTreeMap::new(),
             half_views: BTreeSet::new(),
             halves_only: BTreeSet::new(),
+            class_check: false,
             samplers: Vec::new(),
             sampler_choices: HashMap::new(),
             descriptors: x
@@ -3089,6 +3094,12 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         LAST_BARRIERS.set((self.paired, Vec::new()));
         self.halves_only = self.places_read_as_halves();
+        self.class_check = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i.name(),
+                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
+            )
+        });
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -4237,13 +4248,15 @@ impl<'a> Lower<'a> {
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         #[cfg(not(test))]
         {
-            // 0: by the program; 1: exact everywhere; 2: plain everywhere.
+            // 0: by the program; 1: exact everywhere; 2: plain everywhere;
+            // 3 (`halves`): by the program, halves alone (before f9586a2).
             static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
             let mode =
                 *MODE.get_or_init(
                     || match std::env::var("VICTORY_MUL_LEGACY").ok().as_deref() {
                         Some("exact") => 1,
                         Some("plain") => 2,
+                        Some("halves") => 3,
                         _ => 0,
                     },
                 );
@@ -4251,7 +4264,20 @@ impl<'a> Lower<'a> {
             let mode = super::overrides::current()
                 .and_then(|o| o.mul_legacy)
                 .unwrap_or(mode);
-            if mode == 2 || mode == 0 && self.halves_only.is_empty() {
+            if mode == 2 || mode == 3 && self.halves_only.is_empty() {
+                return m;
+            }
+            // By the program: exact where it moves halves, classifies floats,
+            // or a factor may be an infinity or NaN from a reciprocal, log,
+            // rsqrt or exp (`ShallowWaterSim`'s `1 / 0`, `PS_FoamIntensity`'s
+            // `exp2(log2(0) * k)`: the console's `0 * inf` is 0, the host's
+            // NaN; vodka f9586a2, spiky water).
+            if mode == 0
+                && self.halves_only.is_empty()
+                && !self.class_check
+                && !self.s.m.may_be_non_finite(a, 3)
+                && !self.s.m.may_be_non_finite(b, 3)
+            {
                 return m;
             }
         }
@@ -10526,7 +10552,13 @@ impl<'a> Lower<'a> {
                 } else if f16 {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    // op_sel[3] (a VOP3-only op: honoured): the result goes to
+                    // the high half, the low half kept (dagorhir 2a22c234).
+                    if matches!(&inst.fields, Fields::Valu(v) if v.opsel & 8 != 0) {
+                        self.high_half(inst, reg, lo)
+                    } else {
+                        self.low_half(inst, reg, lo)
+                    }
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
@@ -10669,6 +10701,21 @@ impl<'a> Lower<'a> {
         let (high, low) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF));
         let old = self.s.m.bin(c, Bin::And, old, high);
         let x = self.s.m.bin(c, Bin::And, x, low);
+        self.s.m.bin(c, Bin::Or, old, x)
+    }
+
+    /// [`Self::low_half`] into the high half: `x`'s low 16 bits in bits
+    /// 16..32 of `reg`, its low half kept.
+    fn high_half(&mut self, inst: &Inst, reg: u8, x: V) -> V {
+        let c = self.cur;
+        let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+            Some(Ok(o)) => o,
+            _ => self.s.m.i32(0),
+        };
+        let (low, k16) = (self.s.m.i32(0xFFFF), self.s.m.i32(16));
+        let old = self.s.m.bin(c, Bin::And, old, low);
+        let x = self.s.m.bin(c, Bin::And, x, low);
+        let x = self.s.m.bin(c, Bin::Shl, x, k16);
         self.s.m.bin(c, Bin::Or, old, x)
     }
 

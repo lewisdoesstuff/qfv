@@ -84,10 +84,14 @@ impl Held {
 pub(crate) mod copies;
 /// DLSS Super Resolution in place of the title's FidelityFX upscale.
 pub(crate) mod dlss;
+/// Draws into R9G9B9E5 targets through an RGBA16F stand-in (`VICTORY_VK_E5_TARGETS`).
+pub(crate) mod e5_targets;
 /// PresentX: the flip into the title's window and the capture (P8).
 pub(crate) mod flip;
 /// `VICTORY_VK_MESH_YZ_AUDIT`: which mesh programs run X-only indirect records.
 pub(crate) mod mesh_audit;
+/// Black mirrors: the mirror TAA's root table 1 entry 6 CBV checked for a zero address.
+pub(crate) mod mirror_cbv;
 /// Value writes and waits, ExecuteIndirect and queries (P7).
 pub(crate) mod values;
 
@@ -1161,6 +1165,9 @@ struct Targets {
     samples: u32,
     /// A bound target's format cannot be rendered to: draws are skipped.
     bad: bool,
+    /// R9G9B9E5 colour targets drawn through a stand-in
+    /// ([`e5_targets`]): each draw is wrapped by its unpack and pack.
+    e5: Vec<e5_targets::E5Bound>,
 }
 
 impl Targets {
@@ -1173,6 +1180,7 @@ impl Targets {
         self.depth_format = 0;
         self.samples = 0;
         self.bad = false;
+        self.e5.clear();
     }
 }
 
@@ -2799,6 +2807,18 @@ impl Side {
         record(rec);
         if fence_after {
             rec.full_barrier();
+        } else if temporal_resolve_barrier(&shader.hash) {
+            // Its UAV stores ordered before any later shader's reads of the
+            // packed history through typed views (RTX 50 history flicker;
+            // from dagorhir-larpiest/dagorhir 03af73832, GPL-3.0).
+            use vk::AccessFlags2 as A;
+            use vk::PipelineStageFlags2 as S;
+            rec.own_barrier(
+                S::COMPUTE_SHADER,
+                A::SHADER_STORAGE_WRITE,
+                S::ALL_COMMANDS,
+                A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ | A::SHADER_READ,
+            );
         }
         if w17a {
             twins_after_w17(b, rec, &twins, twin_pending, twin_fresh);
@@ -3034,8 +3054,11 @@ impl Side {
                 count(C::NullTargets, 1);
                 continue;
             };
-            match target_view(b, record.resource, record.words(), false) {
+            match target_view_as(b, record.resource, record.words(), false, true) {
                 Ok(m) => {
+                    if let Some(e) = m.e5 {
+                        t.e5.push(e);
+                    }
                     t.notes.push(flip::Target {
                         id: u64::from(m.tex.texture_id().0),
                         resource: record.resource as usize,
@@ -3143,6 +3166,30 @@ impl Side {
     /// waited for), each stage's user data and root views, the vertex and
     /// index buffers the draw reads, then the draw.
     pub(crate) fn draw(&mut self, draw: Draw) {
+        mirror_cbv::check(self.pipeline as This, &self.roots[0], &self.heaps);
+        if self.targets.e5.is_empty() || self.targets.bad {
+            self.draw_counted(draw);
+            return;
+        }
+        // R9G9B9E5 targets (`e5_targets`): their contents into the
+        // stand-ins, the draw, the stand-ins packed back.
+        let bound = self.targets.e5.clone();
+        let b: &'static Backend = self.b;
+        let dev = &b.dev;
+        let Some(rec) = self.recorder() else {
+            self.draw_counted(draw);
+            return;
+        };
+        rec.external_foreign(|cb| e5_targets::record_before(dev, cb, &bound));
+        self.draw_counted(draw);
+        if let Some(rec) = self.recorder() {
+            rec.external_foreign(|cb| e5_targets::record_after(dev, cb, &bound));
+        }
+        e5_targets::note_draw(bound[0].s.extent);
+    }
+
+    /// [`Side::draw`] but the R9G9B9E5 stand-ins' work.
+    fn draw_counted(&mut self, draw: Draw) {
         self.pend.draws += 1;
         let every = self.time_this();
         if every == 0 {
@@ -4830,6 +4877,9 @@ struct TargetView {
     aspect: vk::ImageAspectFlags,
     /// A depth view's flags (read-only depth, read-only stencil).
     flags: u32,
+    /// An R9G9B9E5 target drawn through a stand-in ([`e5_targets`]): `view`,
+    /// `image` and `format` are the stand-in's.
+    e5: Option<e5_targets::E5Bound>,
 }
 
 /// Whether the card renders to `format` (colour, or depth/stencil) with
@@ -4900,6 +4950,19 @@ fn target_view(
     words: Option<[u32; 6]>,
     depth: bool,
 ) -> Result<TargetView, TargetErr> {
+    target_view_as(b, resource, words, depth, false)
+}
+
+/// [`target_view`]; with `stand_in`, an R9G9B9E5 colour target is given its
+/// RGBA16F stand-in ([`e5_targets`]) instead of [`TargetErr::Unrenderable`]
+/// (the draws' targets; a clear keeps the error).
+fn target_view_as(
+    b: &'static Backend,
+    resource: This,
+    words: Option<[u32; 6]>,
+    depth: bool,
+    stand_in: bool,
+) -> Result<TargetView, TargetErr> {
     let (data, rdesc) = crate::resource::texture_memory(resource).ok_or(TargetErr::Gone)?;
     crate::vk_tex::register();
     let plain = rdesc.plain();
@@ -4922,7 +4985,9 @@ fn target_view(
     // its image was made in (`vk_tex::image_dxgi`), as shader views do.
     let dxgi = crate::vkdesc::view_dxgi(own, w[0]);
     let info = victory_vk::fmt::from_dxgi(dxgi).ok_or(TargetErr::Format)?;
-    if !renderable(b, info.vk, depth) {
+    let unrenderable = !renderable(b, info.vk, depth);
+    let e5 = unrenderable && stand_in && !depth && dxgi == e5_targets::R9G9B9E5 && e5_targets::on();
+    if unrenderable && !e5 {
         static LOGGED: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
         let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
         if !seen.contains(&(dxgi, depth)) {
@@ -4958,6 +5023,54 @@ fn target_view(
     } else {
         slice.layers
     };
+    if e5 {
+        let extent = vk::Extent2D {
+            width: (d.extent.width >> mip).max(1),
+            height: (d.extent.height >> mip).max(1),
+        };
+        let refuse = |why: &str| {
+            e5_targets::E5_COUNTS[e5_targets::E_REFUSED]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    id = tex.id(),
+                    why,
+                    "vk: an R9G9B9E5 target without a stand-in: skipped"
+                );
+            }
+            TargetErr::Unrenderable
+        };
+        if layers != 1
+            || d.samples != vk::SampleCountFlags::TYPE_1
+            || d.image_type != vk::ImageType::TYPE_2D
+        {
+            return Err(refuse("not one layer of a single-sampled 2D image"));
+        }
+        let s = e5_targets::stand_in(b, &t, extent).map_err(refuse)?;
+        return Ok(TargetView {
+            address: data as usize as u64,
+            view: s.attach,
+            image: s.rgba,
+            format: e5_targets::STAND_IN,
+            dxgi: e5_targets::STAND_IN_DXGI,
+            extent,
+            layers: 1,
+            mip: 0,
+            first_layer: 0,
+            samples: 1,
+            aspect: vk::ImageAspectFlags::COLOR,
+            flags: w[2],
+            e5: Some(e5_targets::E5Bound {
+                s,
+                image: t.image,
+                mip,
+                layer: first,
+            }),
+            tex,
+            snap: t,
+        });
+    }
     let key = ViewDesc {
         image: t.image,
         view_type: if slice.array {
@@ -4999,6 +5112,7 @@ fn target_view(
         samples: d.samples.as_raw(),
         aspect: info.aspect,
         flags: w[2],
+        e5: None,
         tex,
         snap: t,
     })
@@ -6534,6 +6648,19 @@ fn fenced_programs() -> &'static [(String, bool, bool)] {
             })
             .collect()
     })
+}
+
+/// The reflections' temporal resolve (compute) whose history later passes
+/// sample through typed views.
+const TEMPORAL_RESOLVE: &str = "c89f7bd38af4f529";
+
+/// `VICTORY_VK_TEMPORAL_RESOLVE_BARRIER` (default on; `=0`: none, as
+/// before): whether a dispatch of `hash` is the temporal resolve
+/// ([`TEMPORAL_RESOLVE`]), followed by a compute-write -> all-shading-read
+/// barrier. Ported from dagorhir-larpiest/dagorhir 03af73832 (`draw.rs`,
+/// on Blackwell there; on every card here: one barrier a frame).
+fn temporal_resolve_barrier(hash: &str) -> bool {
+    hash.starts_with(TEMPORAL_RESOLVE) && crate::toggled!("VICTORY_VK_TEMPORAL_RESOLVE_BARRIER", on)
 }
 
 /// `VICTORY_VK_FENCE_PROGRAMS=<hash prefix>,..` (diagnostic, main 12-12,

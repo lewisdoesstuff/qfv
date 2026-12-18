@@ -26,17 +26,22 @@
 //! VIctory-NVIDIA-HWRT 61e389e0; dakisback2/VIctory-Nvidia-Linux ecc49d5b,
 //! GPL-3.0): the console ABI structs, the geometry decoder and the formats.
 //!
-//! # What is not done yet (this step)
-//! - Console geometry that needs the title's own decoders (`IndexFormat` 53,
-//!   the meshlet-compressed index buffer; `VertexFormat` 16, the 24-24-16
-//!   quantised positions) and procedural (AABB) geometry keep their place in
-//!   the BLAS as an inactive geometry (`GeometryIndex` stays the title's).
-//! - A per-geometry `Transform3x4` is ignored; in-place refits are full
-//!   rebuilds; a TLAS names the BLASes known when it is *recorded*.
-//! - The lifted traversal loops' root TLAS slots (`SLOT_TLAS_BASE..=_MAX`)
-//!   are bound to the empty structure: this tree's translator does not emit
-//!   `ray_queries.tlas_srvs` yet, which is what names the console TLAS of a
-//!   slot.
+//! # State (12-18)
+//! - Console geometry the title's own decoders read (`IndexFormat` 53, the
+//!   meshlet-compressed index buffer; `VertexFormat` 16, the 24-24-16
+//!   quantised positions) is decoded on the host (`decode`, with its cache);
+//!   a per-geometry `Transform3x4` is honoured (`VICTORY_VK_RT_TRANSFORM`);
+//!   updatable BLASes are refitted (`VICTORY_VK_RT_REFIT`); the lifted loops'
+//!   root TLAS slots name the console TLAS the translator reports
+//!   (`ray_queries.tlas_srvs`).
+//! - Procedural (AABB) geometry still keeps its place in the BLAS as an
+//!   inactive geometry (`GeometryIndex` stays the title's).
+//! - A TLAS names the BLASes known when it is *recorded*.
+//! - Idle BLASes evicted past the LRU cap (`maybe_evict_idle`, the 192 MB
+//!   pressure cap of `6f9893bb5`) keep their recipe and their remap key
+//!   (masked); an instance naming one gets it built again at the next op
+//!   (`recipes`, `VICTORY_VK_RT_EVICT_REBUILD`, from upstream #3706's
+//!   `BlasLru`). The title freeing its memory forgets both.
 
 // The `XboxBvhBuilder` entry points take the title's pointers as the DLL's do
 // (`victory-hle`'s `xboxbvh` calls them from its exports).
@@ -890,7 +895,11 @@ pub(crate) const R_ACTIVE_MISS: usize = 54;
 pub(crate) const R_COMPACT_QUERIED: usize = 55;
 pub(crate) const R_COMPACT_DONE: usize = 56;
 pub(crate) const R_COMPACT_SAVED_B: usize = 57;
-const R_N: usize = 58;
+/// LRU-evicted BLASes an instance named (queued to be built again) and
+/// those built again from their recipes (`recipes`).
+pub(crate) const R_NAMED_AFTER_EVICT: usize = 58;
+pub(crate) const R_REBUILT_AFTER_EVICT: usize = 59;
+const R_N: usize = 60;
 
 /// Cumulative bytes reclaimed by async static BLAS compaction.
 static COMPACT_SAVED_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -1037,6 +1046,8 @@ pub(crate) use host::RtKeep;
 
 #[cfg(all(windows, feature = "vk"))]
 mod decode;
+
+mod recipes;
 
 #[cfg(all(windows, feature = "vk"))]
 mod host {
@@ -1193,6 +1204,7 @@ mod host {
             g.indices.map(|(_, t)| t.as_raw()).hash(&mut h);
             g.triangles.hash(&mut h);
             g.opaque.hash(&mut h);
+            g.no_duplicate_any_hit.hash(&mut h);
             // (an update keeps whether there is a transform, not its address)
             g.transform.is_some().hash(&mut h);
         }
@@ -1309,6 +1321,10 @@ mod host {
         /// The title's arena range this BLAS's build owned
         /// (`OwnedBuild::span`); 0 unknown (never range-evicted).
         span: u64,
+        /// What a BLAS is built again from after an LRU eviction
+        /// (`recipes::recipe_of`, the title's last request here); `None`:
+        /// a TLAS, or a BLAS with nothing to build it from (never evicted).
+        recipe: Mutex<Option<Arc<OwnedBuild>>>,
     }
 
     impl Entry {
@@ -1323,7 +1339,21 @@ mod host {
                 desc: AtomicU64::new(desc),
                 content: AtomicU64::new(0),
                 span: 0,
+                recipe: Mutex::new(None),
             }
+        }
+
+        fn with_recipe(self, recipe: Option<Arc<OwnedBuild>>) -> Entry {
+            *self.recipe.lock().unwrap_or_else(|e| e.into_inner()) = recipe;
+            self
+        }
+
+        /// The recipe now (`Entry::recipe`).
+        fn recipe_now(&self) -> Option<Arc<OwnedBuild>> {
+            self.recipe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
 
         fn with_content(self, content: u64) -> Entry {
@@ -1772,6 +1802,10 @@ mod host {
         last_sweep_frame: AtomicU64,
         /// Total BLASes evicted by TLAS liveness LRU.
         lru_evicted: AtomicU64,
+        /// LRU-evicted BLASes kept (masked) with their recipes, and those
+        /// named since, to build again (`recipes`). Lock order: `as_map`
+        /// before this; never with `remap_cache` held.
+        evicted: Mutex<super::recipes::Evicted>,
         /// Decoded title geometry by source (`VICTORY_VK_RT_DECODE_CACHE`).
         decode_cache: super::decode::DecodeCache,
         /// `victory_vk::rt::SIZES_STATS` at the last 10 s line.
@@ -1825,8 +1859,10 @@ mod host {
 
     /// `RemapTable::build` panics when entries cannot be placed (more than 64
     /// of one hash); a title thread must not.
+    /// Entries with host address 0 are evicted BLASes' masked keys
+    /// (`RemapTable::build_with_masked`).
     fn remap_table(entries: &[(u64, u64)]) -> Option<RemapTable> {
-        std::panic::catch_unwind(|| RemapTable::build(entries)).ok()
+        std::panic::catch_unwind(|| RemapTable::build_with_masked(entries)).ok()
     }
 
     impl VkRtManager {
@@ -1877,6 +1913,7 @@ mod host {
                 last_harvest_frame: AtomicU64::new(0),
                 last_sweep_frame: AtomicU64::new(0),
                 lru_evicted: AtomicU64::new(0),
+                evicted: Mutex::new(super::recipes::Evicted::default()),
                 decode_cache: super::decode::DecodeCache::new(),
                 sizes_last: Mutex::new([0; 2]),
                 compact_pools: Mutex::new(Vec::new()),
@@ -1894,6 +1931,12 @@ mod host {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
                 let blas = entry.kind == AsKind::Blas;
                 let delta = blas.then(|| (dest_va, entry.accel.address(), entry.accel.clone()));
+                if blas {
+                    self.evicted
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .built_by_title(dest_va);
+                }
                 let old = map.insert(dest_va, entry);
                 let old_blas = old.as_ref().is_some_and(|o| o.kind == AsKind::Blas);
                 if blas || old_blas {
@@ -1912,8 +1955,10 @@ mod host {
 
         /// Batch-inserts BLAS entries under a single `as_map.write()` lock and
         /// single `blas_gen` bump so `remap_for_tlas` can apply them
-        /// incrementally.
-        fn insert_blas_entries(&self, items: Vec<(u64, Entry)>) {
+        /// incrementally. `rebuilt`: the entries are evicted BLASes built
+        /// again from their recipes (`recipes::Evicted::take_wanted`); one
+        /// the title freed meanwhile is not inserted.
+        fn insert_blas_entries(&self, items: Vec<(u64, Entry)>, rebuilt: bool) {
             if items.is_empty() {
                 return;
             }
@@ -1921,9 +1966,20 @@ mod host {
             let (mut range_n, mut range_b) = (0u64, 0u64);
             {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                let mut ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
                 let mut changes = Vec::with_capacity(items.len());
                 for (va, entry) in items {
                     debug_assert!(entry.kind == AsKind::Blas);
+                    if rebuilt {
+                        if !ev.rebuilt(va, true) {
+                            // Freed while it was built: not kept.
+                            olds.push(entry);
+                            continue;
+                        }
+                        rt10(R_REBUILT_AFTER_EVICT, 1);
+                    } else {
+                        ev.built_by_title(va);
+                    }
                     // Wave H16b (`VICTORY_VK_RT_RANGE_EVICT`): the BLASes
                     // whose arena range this one's live range proves freed
                     // (`stale_overlaps`), in this batch's order.
@@ -1936,11 +1992,25 @@ mod host {
                                 olds.push(e);
                             }
                         }
+                        // Evicted ones whose range it proves freed too.
+                        let stale = ev.stale_overlaps(va, entry.span);
+                        if !stale.is_empty() {
+                            ev.forget(&stale);
+                        }
                     }
                     changes.push((va, entry.accel.address(), Some(entry.accel.clone())));
                     if let Some(old) = map.insert(va, entry) {
                         olds.push(old);
                     }
+                }
+                drop(ev);
+                if changes.is_empty() {
+                    // Every rebuilt one was freed meanwhile: the map is as it was.
+                    drop(map);
+                    for old in olds {
+                        self.defer_old(Some(old));
+                    }
+                    return;
                 }
                 let new_gen = self.blas_gen.fetch_add(1, Ordering::Release) + 1;
                 let mut st = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1978,9 +2048,24 @@ mod host {
             }
             if !hits.is_empty() {
                 let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                // Hits on keys not in the map: evicted BLASes (masked, host
+                // address 0) an instance named, queued to be built again.
+                let mut absent = Vec::new();
                 for va in hits {
                     if let Some(e) = map.get(&va) {
                         e.last_used.store(now, Ordering::Relaxed);
+                    } else {
+                        absent.push(va);
+                    }
+                }
+                if !absent.is_empty() && super::recipes::rebuild_on() {
+                    let mut ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut queued = 0u64;
+                    for va in absent {
+                        queued += u64::from(ev.named(va));
+                    }
+                    if queued > 0 {
+                        rt10(R_NAMED_AFTER_EVICT, queued);
                     }
                 }
                 self.last_harvest_frame.store(now, Ordering::Relaxed);
@@ -2073,10 +2158,14 @@ mod host {
             {
                 return;
             }
+            // With rebuilds on (`recipes::rebuild_on`), only a BLAS with a
+            // recipe goes: it is kept masked and built again when named.
+            let rebuild = super::recipes::rebuild_on();
             let (mut total_bytes, mut stale): (u64, Vec<(u64, u64, u64)>) = {
                 let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
                 let mut total = 0u64;
                 let mut stale = Vec::new();
+                let mut no_recipe = 0u64;
                 for (&va, e) in map.iter() {
                     if e.kind != AsKind::Blas {
                         continue;
@@ -2085,8 +2174,16 @@ mod host {
                     total += sz;
                     let used = e.last_used.load(Ordering::Relaxed);
                     if now.saturating_sub(used) >= BLAS_IDLE_FRAMES {
+                        if rebuild && e.recipe_now().is_none() {
+                            no_recipe += 1;
+                            continue;
+                        }
                         stale.push((used, va, sz));
                     }
+                }
+                if no_recipe > 0 {
+                    super::recipes::EVICT_STATS[super::recipes::E_NO_RECIPE]
+                        .fetch_add(no_recipe, Ordering::Relaxed);
                 }
                 (total, stale)
             };
@@ -2108,6 +2205,7 @@ mod host {
             }
             let gone: Vec<Entry> = {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                let mut ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
                 let mut removed_vas = Vec::new();
                 let gone: Vec<Entry> = to_evict
                     .into_iter()
@@ -2118,15 +2216,24 @@ mod host {
                             e.kind == AsKind::Blas
                                 && now.saturating_sub(e.last_used.load(Ordering::Relaxed))
                                     >= BLAS_IDLE_FRAMES
+                                && (!rebuild || e.recipe_now().is_some())
                         });
                         if still_stale {
                             removed_vas.push(va);
-                            map.remove(&va)
+                            let e = map.remove(&va)?;
+                            // Kept masked in the remap table (the removal
+                            // below leaves its key with host address 0) with
+                            // what to build it again from.
+                            if rebuild && let Some(r) = e.recipe_now() {
+                                ev.evict(va, r);
+                            }
+                            Some(e)
                         } else {
                             None
                         }
                     })
                     .collect();
+                drop(ev);
                 if !gone.is_empty() {
                     let new_gen = self.blas_gen.fetch_add(1, Ordering::Release) + 1;
                     self.remap_cache
@@ -2432,6 +2539,18 @@ mod host {
                     mb(c[R_COMPACT_SAVED_B]),
                     mb(COMPACT_SAVED_TOTAL.load(Ordering::Relaxed)),
                     self.compact_queue.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                ),
+                named_after_evict = c[R_NAMED_AFTER_EVICT],
+                rebuilt_after_evict = c[R_REBUILT_AFTER_EVICT],
+                evict = %format_args!(
+                    "on={} held={} total=evicted:{}/named:{}/rebuilt:{}/forgotten:{}/no_recipe:{}",
+                    u8::from(super::recipes::rebuild_on()),
+                    self.evicted.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                    super::recipes::EVICT_STATS[super::recipes::E_EVICTED].load(Ordering::Relaxed),
+                    super::recipes::EVICT_STATS[super::recipes::E_NAMED].load(Ordering::Relaxed),
+                    super::recipes::EVICT_STATS[super::recipes::E_REBUILT].load(Ordering::Relaxed),
+                    super::recipes::EVICT_STATS[super::recipes::E_FORGOTTEN].load(Ordering::Relaxed),
+                    super::recipes::EVICT_STATS[super::recipes::E_NO_RECIPE].load(Ordering::Relaxed),
                 ),
                 "vk RT: 10 s"
             );
@@ -2786,6 +2905,14 @@ mod host {
         /// TLASes among them and their host bytes.
         fn evict_span(&self, start: u64, len: u64) -> (usize, usize, u64) {
             let end = start.saturating_add(len);
+            // LRU-evicted BLASes kept there: their recipes and keys go (the
+            // remap table's masked key is a plain miss from now on).
+            {
+                let mut ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+                if ev.len() > 0 {
+                    ev.forget_range(start, end);
+                }
+            }
             // O(log N) shared read-lock fast path: most unmaps/remaps do not
             // overlap any acceleration structure.
             {
@@ -2901,6 +3028,12 @@ mod host {
                     // both before its builds (`build_tlas_batch`).
                     let dev = &self.b.dev;
                     let mut bars = rt::OpBarriers::new(w36_on() && tlas_batch_on());
+                    // Evicted BLASes an instance named since (`recipes`):
+                    // built again from their recipes first, so this op's
+                    // TLASes name them again.
+                    if self.rebuild_wanted(snap, cb, scratch, keep, &mut done) {
+                        bars.blas_built();
+                    }
                     let mut i = 0;
                     while i < builds.len() {
                         if builds[i].is_tlas {
@@ -2943,6 +3076,7 @@ mod host {
                                 keep,
                                 &builds[start..i],
                                 &mut done,
+                                false,
                             );
                             if built > 0 {
                                 bars.blas_built();
@@ -2956,6 +3090,42 @@ mod host {
                 VkRtOp::Copy { dest, src, mode } => self.copy(cb, dest, src, mode),
             }
             done
+        }
+
+        /// Builds up to [`REBUILD_PER_OP`] evicted BLASes an instance named
+        /// (`recipes::Evicted::take_wanted`) from their recipes on `cb`.
+        /// One whose inputs do not resolve now stays evicted. Whether any
+        /// was built (the caller's BLAS barrier follows).
+        fn rebuild_wanted(
+            &self,
+            snap: &mut Arc<AddrTable>,
+            cb: vk::CommandBuffer,
+            scratch: &mut BuildScratch,
+            keep: &RtKeep,
+            done: &mut Executed,
+        ) -> bool {
+            const REBUILD_PER_OP: usize = 256;
+            let recipes = {
+                let mut ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+                if !ev.any_wanted() {
+                    return false;
+                }
+                ev.take_wanted(REBUILD_PER_OP)
+            };
+            if recipes.is_empty() {
+                return false;
+            }
+            let builds: Vec<OwnedBuild> = recipes.iter().map(|r| (**r).clone()).collect();
+            let built = self.build_blas_batch(snap, cb, scratch, keep, &builds, done, true);
+            // Those not built (skipped, failed) stay evicted; `rebuilt` of
+            // one built already returns false (no longer being built).
+            let mut ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+            for b in &builds {
+                if ev.is_masked(b.dest_va) {
+                    ev.rebuilt(b.dest_va, false);
+                }
+            }
+            built > 0
         }
 
         /// A clone or compaction (and a deserialisation of a structure we
@@ -2975,14 +3145,19 @@ mod host {
                         e.shape,
                         e.updatable,
                         e.desc.load(Ordering::Relaxed),
+                        e.recipe_now(),
                     )
                 })
             };
-            let Some((kind, accel, shape, updatable, desc)) = shared else {
+            let Some((kind, accel, shape, updatable, desc, recipe)) = shared else {
                 return;
             };
             let address = accel.address();
-            let mut entry = Entry::new(kind, accel.clone(), shape, updatable, desc);
+            // The copy is built again from the source's recipe, at its own
+            // address, if it is evicted.
+            let recipe = recipe.map(|r| super::recipes::recipe_moved(&r, dest));
+            let mut entry =
+                Entry::new(kind, accel.clone(), shape, updatable, desc).with_recipe(recipe);
             // One structure, two addresses: neither is written in place.
             entry.aliased = true;
             self.insert_entry(dest, entry);
@@ -3009,6 +3184,7 @@ mod host {
             keep: &RtKeep,
             builds: &[OwnedBuild],
             done: &mut Executed,
+            rebuilt: bool,
         ) -> usize {
             let refit = refit_on();
             let inplace = inplace_on();
@@ -3130,7 +3306,12 @@ mod host {
                         let updatable = refit && b.flags & TITLE_ALLOW_UPDATE != 0;
                         let shape = shape_key(geoms, updatable);
                         let desc = desc_key(b);
-                        let dest = map.get(&b.dest_va).filter(|e| e.kind == AsKind::Blas);
+                        // A rebuild never writes a structure in the map (one
+                        // the title built there since is newer: the rebuild
+                        // is dropped at insert).
+                        let dest = map
+                            .get(&b.dest_va)
+                            .filter(|e| e.kind == AsKind::Blas && !rebuilt);
                         let first_here = !seen.contains(&b.dest_va);
                         seen.push(b.dest_va);
                         let mut same = None;
@@ -3212,7 +3393,7 @@ mod host {
             let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
             for ((b, _), p) in ready_builds.iter().zip(&plans) {
                 let Some(owned) = &p.same else { continue };
-                self.touch_entry(b.dest_va, owned, p.desc, p.content.unwrap_or(0));
+                self.touch_entry(b.dest_va, owned, p.desc, p.content.unwrap_or(0), None);
                 postbuild(b, owned.size(), done);
                 held.push(owned.clone());
                 rt10(R_BLAS_SKIP, 1);
@@ -3275,14 +3456,15 @@ mod host {
                             b.dest_va,
                             Entry::new(AsKind::Blas, owned, p.shape, p.updatable, p.desc)
                                 .with_content(content)
-                                .with_span(if b.is_rehydrate { 0 } else { b.span }),
+                                .with_span(if b.is_rehydrate { 0 } else { b.span })
+                                .with_recipe(super::recipes::recipe_of(b)),
                         ));
                         rt10(if refit { R_BLAS_REFIT } else { R_BLAS_NEW }, 1);
                         size
                     }
                     (None, Some(owned)) => {
                         let size = owned.size();
-                        self.touch_entry(b.dest_va, &owned, p.desc, content);
+                        self.touch_entry(b.dest_va, &owned, p.desc, content, Some(b));
                         held.push(owned);
                         rt10(if refit { R_BLAS_REFIT } else { R_BLAS_INPLACE }, 1);
                         size
@@ -3327,7 +3509,7 @@ mod host {
                     idx = end;
                 }
             }
-            self.insert_blas_entries(new_entries);
+            self.insert_blas_entries(new_entries, rebuilt);
             built
         }
 
@@ -3395,11 +3577,21 @@ mod host {
                         return Some((table, refs));
                     }
                 }
-                let (entries, refs): (Vec<(u64, u64)>, Vec<Arc<Owned>>) = map
+                let (mut entries, refs): (Vec<(u64, u64)>, Vec<Arc<Owned>>) = map
                     .iter()
                     .filter(|(_, e)| e.kind == AsKind::Blas)
                     .map(|(&va, e)| ((va, e.accel.address()), e.accel.clone()))
                     .unzip();
+                // Evicted BLASes keep their key with host address 0: masked,
+                // and stamped when named, so they are built again.
+                {
+                    let ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+                    entries.extend(
+                        ev.masked_keys()
+                            .filter(|k| !map.contains_key(k))
+                            .map(|k| (k, 0)),
+                    );
+                }
                 (generation, entries, refs)
             };
             let Some(table) = remap_table(&entries) else {
@@ -3528,13 +3720,28 @@ mod host {
 
         /// A build wrote `owned` in place at `dest_va`: its entry (if still
         /// `owned`'s) is used now and remembers the descriptors.
-        fn touch_entry(&self, dest_va: u64, owned: &Arc<Owned>, desc: u64, content: u64) {
+        /// `request`: the title's request just built in place here; its
+        /// recipe replaces the entry's when its descriptors changed.
+        fn touch_entry(
+            &self,
+            dest_va: u64,
+            owned: &Arc<Owned>,
+            desc: u64,
+            content: u64,
+            request: Option<&OwnedBuild>,
+        ) {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             if let Some(e) = map.get(&dest_va)
                 && Arc::ptr_eq(&e.accel, owned)
             {
                 e.last_used
                     .store(crate::frame::current(), Ordering::Relaxed);
+                if let Some(b) = request
+                    && e.desc.load(Ordering::Relaxed) != desc
+                {
+                    *e.recipe.lock().unwrap_or_else(|e| e.into_inner()) =
+                        super::recipes::recipe_of(b);
+                }
                 e.desc.store(desc, Ordering::Relaxed);
                 e.content.store(content, Ordering::Relaxed);
             }
@@ -3996,6 +4203,7 @@ mod host {
             indices: None,
             triangles: 0,
             opaque: false,
+            no_duplicate_any_hit: false,
             transform: None,
         }
     }
@@ -4182,6 +4390,7 @@ mod host {
                 indices,
                 triangles,
                 opaque: flags & 1 != 0,
+                no_duplicate_any_hit: flags & 2 != 0,
                 transform,
             }),
             token,
@@ -4237,6 +4446,7 @@ mod host {
                     indices,
                     triangles,
                     opaque: flags & 1 != 0,
+                    no_duplicate_any_hit: flags & 2 != 0,
                     // The size query reads only whether there is one.
                     transform: (transform3x4 != 0 && transform_on()).then_some(16),
                 })
@@ -4625,6 +4835,7 @@ mod tests {
             indices: Some((0x2000, IndexType::UINT16)),
             triangles: 40,
             opaque: true,
+            no_duplicate_any_hit: false,
             transform: None,
         };
         let key = |g: Geometry, up| host::shape_key(&[g, g], up);

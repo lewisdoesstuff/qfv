@@ -3828,6 +3828,35 @@ mod barycentric_tests {
         }
     }
 
+    /// `v_interp_p2_f16` with op_sel[3] (VOP3 bit 14) writes the high half of
+    /// its destination and keeps the low half (dagorhir 2a22c234): the low
+    /// half read after it is not the interpolation, so the two translate
+    /// differently, and both validate.
+    #[test]
+    fn interp_p2_f16_op_sel_writes_the_high_half() {
+        let [e0, e1] = exp_mrt0(2);
+        let program = |opsel_hi_dst: bool| {
+            [
+                0xD742_0008,
+                0x0002_0000, // v_interp_p1ll_f16 v8, v0, attr0.x
+                0xD75A_0009 | if opsel_hi_dst { 0x4000 } else { 0 },
+                0x0422_0200, // v_interp_p2_f16 v9, v1, attr0.x, v8 [op_sel:[0,0,0,1]]
+                0x7E04_1709, // v_cvt_f32_f16 v2, v9 (the low half)
+                e0,
+                e1,
+                S_ENDPGM,
+            ]
+        };
+        let low = pixel_inputs(&program(false), PERSP_CENTER, true).unwrap();
+        let high = pixel_inputs(&program(true), PERSP_CENTER, true).unwrap();
+        validate(&low);
+        validate(&high);
+        assert_ne!(
+            low.dxil, high.dxil,
+            "op_sel[3] must change where the result goes"
+        );
+    }
+
     /// P10 of an attribute the program interpolates is P1 - P0.
     #[test]
     fn p10_of_an_interpolated_attribute() {
