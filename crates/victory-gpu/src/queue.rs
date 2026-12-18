@@ -279,6 +279,15 @@ fn first_resource(planes: u32, plane_parameters: *const Plane) -> Option<This> {
     plane_at(planes, plane_parameters, scene).and_then(resource_of)
 }
 
+/// Wave B: the scene plane's `DXGI_COLOR_SPACE_TYPE` (0, SDR, when the
+/// title passes no plane): 12 (HDR10, PQ) puts the vk flip on an HDR10
+/// swapchain.
+#[cfg(all(windows, feature = "vk"))]
+fn scene_color_space(planes: u32, plane_parameters: *const Plane) -> u32 {
+    let (scene, _) = plane_roles(planes, plane_parameters);
+    plane_at(planes, plane_parameters, scene).map_or(COLOR_SPACE_SDR, |p| p.color_space)
+}
+
 /// The interface plane of a two-plane present (`VICTORY_VK_PRESENT_PLANES`):
 /// its first resource, where it is read from and where it goes. The console
 /// blends it over the scene (premultiplied alpha).
@@ -290,6 +299,9 @@ pub(crate) struct UiPlane {
     pub(crate) src: Option<[i32; 4]>,
     /// `pDestPlacementBase` (0..=1 of the display).
     pub(crate) dest: Option<[f32; 4]>,
+    /// The plane's `DXGI_COLOR_SPACE_TYPE` (0: SDR, the usual interface
+    /// plane; 12: HDR10).
+    pub(crate) color_space: u32,
 }
 
 /// The interface plane of a present, `None` with one plane (or none listed
@@ -308,6 +320,7 @@ fn ui_plane(planes: u32, plane_parameters: *const Plane) -> Option<UiPlane> {
         resource: resource_of(plane)?,
         src,
         dest,
+        color_space: plane.color_space,
     })
 }
 
@@ -541,13 +554,18 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
         // A two-plane present's interface plane, laid over the scene
         // (`VICTORY_VK_PRESENT_PLANES`); `None` for one plane.
         let ui = ui_plane(planes, plane_parameters);
+        // Wave B: the scene's colour space (HDR10: a PQ scene) goes with it.
+        let scene = crate::vklist::flip::Scene {
+            resource: res,
+            color_space: scene_color_space(planes, plane_parameters),
+        };
         if crate::vkq::pipe_present_on() {
             // T2.3 v2 phase B (`VICTORY_VK_PIPE_PRESENT=1`): the flip goes
             // behind the frame's flushes on `vk-pipe-submit` (the present's
             // flush above did not drain); one present in flight at most.
-            crate::vkq::pipe_present(graphics, frame, res, ui);
+            crate::vkq::pipe_present(graphics, frame, scene, ui);
         } else {
-            crate::vklist::flip::present(graphics, frame, res, ui);
+            crate::vklist::flip::present(graphics, frame, scene, ui);
         }
     }
     #[cfg(not(all(windows, feature = "vk")))]

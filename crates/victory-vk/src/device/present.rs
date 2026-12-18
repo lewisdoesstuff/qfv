@@ -62,6 +62,10 @@ pub struct PresentOp {
     /// submitter when it releases the flip (0 before), for the present
     /// gate (`VICTORY_VK_PRESENT_GATE`).
     pub value: u64,
+    /// Wave B: the scene plane's `DXGI_COLOR_SPACE_TYPE` as the title
+    /// passed it (`crate::hdr::COLOR_SPACE_HDR10`: a PQ scene, blitted bit
+    /// for bit onto an HDR10 swapchain).
+    pub color_space: u32,
 }
 
 /// Shapes (width / height) this close are the same shape: 16:9 sold as such
@@ -530,6 +534,18 @@ pub struct Swapchain {
     min_images: u32,
     /// Whether vsync was asked for (kept so a re-made swapchain matches).
     vsync: bool,
+    /// Wave B: the swapchain is HDR10 (ST.2084 PQ over BT.2020, a 10-bit
+    /// format); else SDR (B8G8R8A8 sRGB).
+    pub hdr10: bool,
+    /// The next (re-)make asks for HDR10 ([`Swapchain::want_hdr10`]); it is
+    /// SDR when the surface has no HDR10 format.
+    want_hdr10: bool,
+    /// The surface has an HDR10 format (as of the last make; never without
+    /// `VK_EXT_swapchain_colorspace`).
+    pub hdr10_capable: bool,
+    /// The display's levels for an HDR10 swapchain's metadata (`None`: no
+    /// metadata).
+    pub levels: Option<crate::hdr::HdrLevels>,
 }
 
 impl Swapchain {
@@ -581,6 +597,17 @@ impl Swapchain {
             }
             Err(r) => Err(Error::vk("vkAcquireNextImageKHR", r)),
         }
+    }
+
+    /// Wave B: asks for an HDR10 (`true`) or SDR swapchain at the next
+    /// (re-)make. Returns whether a re-make is due for it: the swapchain is
+    /// not what is wanted, and the surface can give it (an SDR-only surface
+    /// stays SDR). The caller re-makes it as for out-of-date
+    /// ([`Swapchain::remake_idle`]).
+    pub fn want_hdr10(&mut self, want: bool) -> bool {
+        self.want_hdr10 = want;
+        let would = want && self.hdr10_capable;
+        would != self.hdr10
     }
 
     /// H26: how many flips the title may leave un-presented (handed to the
@@ -718,7 +745,15 @@ impl Swapchain {
                 "the queue family can't present to the window",
             ));
         }
-        let made = make(dev, surface, extent, vsync, vk::SwapchainKHR::null())?;
+        let made = make(
+            dev,
+            surface,
+            extent,
+            vsync,
+            vk::SwapchainKHR::null(),
+            false,
+            None,
+        )?;
         let render_done = sems(dev, made.images.len())?;
         let acquired = sems(dev, FRAMES)?;
         Ok(Swapchain {
@@ -732,6 +767,10 @@ impl Swapchain {
             next: 0,
             min_images: made.min_images,
             vsync,
+            hdr10: made.hdr10,
+            want_hdr10: false,
+            hdr10_capable: made.hdr10_capable,
+            levels: None,
         })
     }
 
@@ -741,7 +780,15 @@ impl Swapchain {
     /// have idled the queue (or the device) first.
     fn remake(&mut self, dev: &Device, want: vk::Extent2D, force_sems: bool) -> Result<()> {
         let old = self.swapchain;
-        let made = make(dev, self.surface, want, self.vsync, old)?;
+        let made = make(
+            dev,
+            self.surface,
+            want,
+            self.vsync,
+            old,
+            self.want_hdr10,
+            self.levels,
+        )?;
         // SAFETY: the new swapchain replaces `old`, and the caller idled
         // everything that could use it, so `old` is freed once, here.
         unsafe { swapchain::Device::new(&dev.instance, &dev.device).destroy_swapchain(old, None) };
@@ -755,6 +802,8 @@ impl Swapchain {
         self.format = made.format;
         self.extent = made.extent;
         self.min_images = made.min_images;
+        self.hdr10 = made.hdr10;
+        self.hdr10_capable = made.hdr10_capable;
         Ok(())
     }
 
@@ -784,6 +833,10 @@ struct Made {
     format: vk::Format,
     extent: vk::Extent2D,
     min_images: u32,
+    /// HDR10 (ST.2084) colour space.
+    hdr10: bool,
+    /// The surface has an HDR10 format.
+    hdr10_capable: bool,
 }
 
 /// H26: the run-ahead `Backend::present` allows before its acquire (flips
@@ -815,13 +868,17 @@ fn image_count(env: Option<&str>, min: u32, max: u32) -> u32 {
 }
 
 /// Makes a swapchain on `surface` at `want` (clamped to the surface's
-/// limits), replacing `old` (null for none).
+/// limits), replacing `old` (null for none): HDR10 when `hdr10` is asked
+/// and the surface has it (then with `levels`' metadata, if any and
+/// `VK_EXT_hdr_metadata` is on), else SDR.
 fn make(
     dev: &Device,
     surface: vk::SurfaceKHR,
     want: vk::Extent2D,
     vsync: bool,
     old: vk::SwapchainKHR,
+    hdr10: bool,
+    levels: Option<crate::hdr::HdrLevels>,
 ) -> Result<Made> {
     let surfaces = surface::Instance::new(&dev.entry, &dev.instance);
     let loader = swapchain::Device::new(&dev.instance, &dev.device);
@@ -833,7 +890,11 @@ fn make(
         .map_err(|r| Error::vk("vkGetPhysicalDeviceSurfaceFormatsKHR", r))?;
     let modes = unsafe { surfaces.get_physical_device_surface_present_modes(dev.pdev, surface) }
         .map_err(|r| Error::vk("vkGetPhysicalDeviceSurfacePresentModesKHR", r))?;
-    let format = pick_format(&formats)?;
+    // Only an instance with VK_EXT_swapchain_colorspace may name the HDR10
+    // colour space.
+    let hdr10_capable = dev.swapchain_colorspace && hdr10_format(&formats).is_some();
+    let format = pick_format(&formats, hdr10 && hdr10_capable)?;
+    let is_hdr10 = format.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT;
     let mode = pick_mode(&modes, vsync);
     let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
     if !caps.supported_usage_flags.contains(usage) {
@@ -896,13 +957,55 @@ fn make(
         want.width,
         want.height,
     );
+    // Wave B: an HDR10 swapchain gets the display's levels as its metadata
+    // (BT.2020 primaries, D65; `VICTORY_HDR_METADATA=0` leaves it out).
+    let metadata = match (is_hdr10, levels, dev.hdr_metadata.as_ref()) {
+        (true, Some(l), Some(hm)) if l.metadata => {
+            let md = [hdr_metadata(&l)];
+            // SAFETY: the swapchain was just made and is live; `md` outlives
+            // the call.
+            unsafe { hm.set_hdr_metadata(&[swapchain], &md) };
+            Some(l)
+        }
+        _ => None,
+    };
+    tracing::info!(
+        images = images.len(),
+        format = ?format.format,
+        color_space = ?format.color_space,
+        hdr10 = is_hdr10,
+        hdr10_asked = hdr10,
+        hdr10_capable,
+        hdr_metadata = ?metadata,
+        width = extent.width,
+        height = extent.height,
+        "vk: swapchain made"
+    );
     Ok(Made {
         swapchain,
         images,
         format: format.format,
         extent,
         min_images: caps.min_image_count,
+        hdr10: is_hdr10,
+        hdr10_capable,
     })
+}
+
+/// The HDR10 metadata of a swapchain for a display of `l`: BT.2020
+/// primaries and D65 white (CIE 1931 xy), its luminance, and its maximum
+/// and full-frame luminance as MaxCLL and MaxFALL.
+pub fn hdr_metadata(l: &crate::hdr::HdrLevels) -> vk::HdrMetadataEXT<'static> {
+    let xy = |x, y| vk::XYColorEXT { x, y };
+    vk::HdrMetadataEXT::default()
+        .display_primary_red(xy(0.708, 0.292))
+        .display_primary_green(xy(0.170, 0.797))
+        .display_primary_blue(xy(0.131, 0.046))
+        .white_point(xy(0.3127, 0.3290))
+        .max_luminance(l.max_nits)
+        .min_luminance(l.min_nits)
+        .max_content_light_level(l.max_nits)
+        .max_frame_average_light_level(l.max_full_frame_nits)
 }
 
 /// The swapchain's size: the surface's current extent when it has one (on
@@ -924,8 +1027,30 @@ fn pick_extent(caps: &vk::SurfaceCapabilitiesKHR, want: vk::Extent2D) -> vk::Ext
     }
 }
 
-/// B8G8R8A8 UNORM first, then SRGB, both in the sRGB colour space.
-fn pick_format(formats: &[vk::SurfaceFormatKHR]) -> Result<vk::SurfaceFormatKHR> {
+/// The surface's HDR10 format: `A2B10G10R10_UNORM_PACK32` (the title's
+/// R10G10B10A2 scene, blitted bit for bit) first, then
+/// `A2R10G10B10_UNORM_PACK32`, in `HDR10_ST2084_EXT`.
+fn hdr10_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
+    [
+        vk::Format::A2B10G10R10_UNORM_PACK32,
+        vk::Format::A2R10G10B10_UNORM_PACK32,
+    ]
+    .into_iter()
+    .find_map(|want| {
+        formats
+            .iter()
+            .find(|f| f.format == want && f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT)
+            .copied()
+    })
+}
+
+/// With `hdr10`, the surface's HDR10 format ([`hdr10_format`]) if it has
+/// one; otherwise (and always without it) B8G8R8A8 UNORM first, then SRGB,
+/// both in the sRGB colour space.
+fn pick_format(formats: &[vk::SurfaceFormatKHR], hdr10: bool) -> Result<vk::SurfaceFormatKHR> {
+    if hdr10 && let Some(f) = hdr10_format(formats) {
+        return Ok(f);
+    }
     [vk::Format::B8G8R8A8_UNORM, vk::Format::B8G8R8A8_SRGB]
         .into_iter()
         .find_map(|want| {
@@ -1174,6 +1299,108 @@ mod tests {
         assert_eq!(image_count(Some(" 6 "), 2, 0), 6);
         assert_eq!(image_count(Some("1"), 2, 0), 5, "under 2: the default");
         assert_eq!(image_count(Some("2"), 2, 0), 3, "at least min + 1");
+    }
+
+    /// Wave B: HDR10 asked on a surface that has it gets A2B10G10R10 in
+    /// ST.2084 (A2R10G10B10 second); without it, or SDR asked, B8G8R8A8 in
+    /// sRGB as before; a 10-bit format in another colour space is not HDR10.
+    #[test]
+    fn vk_cpu_hdr10_format_pick_and_sdr_fallback() {
+        use vk::ColorSpaceKHR as C;
+        use vk::Format as F;
+        let sf = |format, color_space| vk::SurfaceFormatKHR {
+            format,
+            color_space,
+        };
+        let pair = |f: vk::SurfaceFormatKHR| (f.format, f.color_space);
+        let sdr = [
+            sf(F::B8G8R8A8_SRGB, C::SRGB_NONLINEAR),
+            sf(F::B8G8R8A8_UNORM, C::SRGB_NONLINEAR),
+        ];
+        let hdr = [
+            sf(F::B8G8R8A8_SRGB, C::SRGB_NONLINEAR),
+            sf(F::A2R10G10B10_UNORM_PACK32, C::HDR10_ST2084_EXT),
+            sf(F::A2B10G10R10_UNORM_PACK32, C::HDR10_ST2084_EXT),
+            sf(F::A2B10G10R10_UNORM_PACK32, C::SRGB_NONLINEAR),
+            sf(F::R16G16B16A16_SFLOAT, C::EXTENDED_SRGB_LINEAR_EXT),
+            sf(F::B8G8R8A8_UNORM, C::SRGB_NONLINEAR),
+        ];
+        let sdr_pick = (F::B8G8R8A8_UNORM, C::SRGB_NONLINEAR);
+        // SDR asked: as before, whatever else the surface has.
+        assert_eq!(pair(pick_format(&sdr, false).unwrap()), sdr_pick);
+        assert_eq!(pair(pick_format(&hdr, false).unwrap()), sdr_pick);
+        // HDR10 asked and there: A2B10G10R10 first.
+        assert_eq!(
+            pair(pick_format(&hdr, true).unwrap()),
+            (F::A2B10G10R10_UNORM_PACK32, C::HDR10_ST2084_EXT)
+        );
+        assert_eq!(
+            pair(pick_format(&hdr[..2], true).unwrap()),
+            (F::A2R10G10B10_UNORM_PACK32, C::HDR10_ST2084_EXT)
+        );
+        // HDR10 asked on an SDR-only surface: SDR, gracefully.
+        assert_eq!(pair(pick_format(&sdr, true).unwrap()), sdr_pick);
+        assert!(hdr10_format(&sdr).is_none());
+        // A 10-bit format in sRGB, or scRGB, is not HDR10.
+        assert!(hdr10_format(&hdr[3..5]).is_none());
+        // Nothing usable at all.
+        assert!(pick_format(&[sf(F::R8G8B8A8_UNORM, C::SRGB_NONLINEAR)], true).is_err());
+    }
+
+    /// Wave B: a re-make is due only when the swapchain is not what is
+    /// wanted and the surface can give it; the metadata carries BT.2020
+    /// primaries, D65 and the display's levels.
+    #[test]
+    fn vk_cpu_hdr10_remake_only_when_the_surface_can() {
+        let mut sc = Swapchain {
+            render_done: Vec::new(),
+            acquired: Vec::new(),
+            surface: vk::SurfaceKHR::null(),
+            swapchain: vk::SwapchainKHR::null(),
+            images: Vec::new(),
+            format: vk::Format::B8G8R8A8_UNORM,
+            extent: ext(1920, 1080),
+            next: 0,
+            min_images: 2,
+            vsync: false,
+            hdr10: false,
+            want_hdr10: false,
+            hdr10_capable: true,
+            levels: None,
+        };
+        assert!(!sc.want_hdr10(false), "SDR and SDR wanted");
+        assert!(sc.want_hdr10(true), "SDR, HDR10 wanted, the surface has it");
+        sc.hdr10 = true;
+        assert!(!sc.want_hdr10(true));
+        assert!(sc.want_hdr10(false), "back to SDR");
+        sc.hdr10 = false;
+        sc.hdr10_capable = false;
+        assert!(!sc.want_hdr10(true), "an SDR-only surface stays SDR");
+        let l = crate::hdr::HdrLevels {
+            min_nits: 0.05,
+            max_nits: 800.0,
+            max_full_frame_nits: 400.0,
+            ..Default::default()
+        };
+        let md = hdr_metadata(&l);
+        assert_eq!(
+            (md.display_primary_red.x, md.display_primary_red.y),
+            (0.708, 0.292)
+        );
+        assert_eq!(
+            (md.display_primary_green.x, md.display_primary_green.y),
+            (0.170, 0.797)
+        );
+        assert_eq!(
+            (md.display_primary_blue.x, md.display_primary_blue.y),
+            (0.131, 0.046)
+        );
+        assert_eq!((md.white_point.x, md.white_point.y), (0.3127, 0.3290));
+        assert_eq!((md.min_luminance, md.max_luminance), (0.05, 800.0));
+        assert_eq!(
+            (md.max_content_light_level, md.max_frame_average_light_level),
+            (800.0, 400.0)
+        );
     }
 
     #[test]

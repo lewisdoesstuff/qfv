@@ -218,6 +218,39 @@ impl PresentMode {
     }
 }
 
+/// HDR10 output (`VICTORY_HDR`): native HDR10 (ST.2084 PQ) on an HDR
+/// desktop by default, SDR otherwise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HdrMode {
+    /// HDR10 while the Windows desktop is in HDR, SDR otherwise.
+    #[default]
+    Auto,
+    /// HDR10 whatever the desktop's mode.
+    On,
+    /// SDR.
+    Off,
+}
+
+impl HdrMode {
+    pub const ALL: [HdrMode; 3] = [HdrMode::Auto, HdrMode::On, HdrMode::Off];
+    /// `VICTORY_HDR`'s value.
+    pub fn env(self) -> &'static str {
+        match self {
+            HdrMode::Auto => "auto",
+            HdrMode::On => "1",
+            HdrMode::Off => "0",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            HdrMode::Auto => "Auto (follow Windows HDR)",
+            HdrMode::On => "On (HDR10)",
+            HdrMode::Off => "Off (SDR)",
+        }
+    }
+}
+
 /// Which pipeline list "Warm Shaders" compiles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -315,6 +348,9 @@ pub struct Settings {
     /// `VICTORY_VSYNC=1`: the flip waits for the display's vertical blank.
     #[serde(default)]
     pub vsync: bool,
+    /// `VICTORY_HDR`: HDR10 output (auto: follow the desktop's HDR mode).
+    #[serde(default)]
+    pub hdr: HdrMode,
     /// `VICTORY_FPS_LIMIT`.
     #[serde(default)]
     pub fps_limit: FpsLimit,
@@ -366,6 +402,7 @@ impl Default for Settings {
             dlss_mode: DlssMode::default(),
             dlss_preset: DlssPreset::default(),
             vsync: false,
+            hdr: HdrMode::Auto,
             fps_limit: FpsLimit::default(),
             generic_hid_pads: true,
             compile_threads: 0,
@@ -584,6 +621,7 @@ mod tests {
             dlss_mode: DlssMode::Performance,
             dlss_preset: DlssPreset::K,
             vsync: true,
+            hdr: HdrMode::Off,
             fps_limit: FpsLimit::Fps90,
             generic_hid_pads: false,
             compile_threads: 7,

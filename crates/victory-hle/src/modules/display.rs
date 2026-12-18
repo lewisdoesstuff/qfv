@@ -57,13 +57,29 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
-    2
+/// `XDisplayHdrModeResult::Enabled`.
+const HDR_ENABLED: u32 = 1;
+/// `XDisplayHdrModeResult::Disabled`.
+const HDR_DISABLED: u32 = 2;
+
+/// `XDisplayTryEnableHdrMode(preference, info)`: 1 (enabled) when HDR10
+/// output is on (Wave B, `VICTORY_HDR=auto|1|0`, victory-gpu's `hdr`: auto
+/// follows the Windows desktop's HDR mode; Vulkan backend only), with
+/// `XDisplayHdrModeInfo` (min, max and max full-frame tone-map luminance in
+/// nits, three floats) from the desktop's output; else 2 (disabled: the
+/// title renders SDR, as before). The answer and the levels are logged.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    match victory_gpu::hdr::try_enable(preference) {
+        Some(levels) => {
+            if !info.is_null() {
+                // SAFETY: the title passes an `XDisplayHdrModeInfo` (three
+                // floats) to fill, or null (it is optional).
+                unsafe { info.cast::<[f32; 3]>().write_unaligned(levels) };
+            }
+            HDR_ENABLED
+        }
+        None => HDR_DISABLED,
+    }
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -178,9 +194,26 @@ mod tests {
     #[test]
     fn sdr_and_display_deferrals() {
         type Hdr = extern "system" fn(This, u32, *mut c_void) -> u32;
+        // Wave B: enabled exactly when HDR10 output is on for this run
+        // (`VICTORY_HDR`, the desktop's mode), with the levels filled in;
+        // disabled leaves the info alone. A null info is allowed.
+        let on = victory_gpu::hdr::wanted();
+        let mut info = [-1.0f32; 3];
+        let got = method::<Hdr>(&HDR_OBJECT, 0x20)(&HDR_OBJECT, 0, info.as_mut_ptr().cast());
+        if on {
+            assert_eq!(got, HDR_ENABLED);
+            let [min, max, ff] = info;
+            assert!(
+                min > 0.0 && max >= 100.0 && ff > 0.0 && ff <= max,
+                "{info:?}"
+            );
+        } else {
+            assert_eq!(got, HDR_DISABLED);
+            assert_eq!(info, [-1.0; 3]);
+        }
         assert_eq!(
             method::<Hdr>(&HDR_OBJECT, 0x20)(&HDR_OBJECT, 0, std::ptr::null_mut()),
-            2
+            got
         );
         type Acquire = extern "system" fn(This, *mut *mut c_void) -> HRESULT;
         type Close = extern "system" fn(This, *mut c_void);

@@ -140,6 +140,7 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
         keep: None,
         overlay: None,
         sampled: false,
+        color_space: crate::hdr::COLOR_SPACE_SDR,
     };
     let flipped = |e: GpuEpoch| h.wait_epoch(e, 10_000_000_000).unwrap();
     // H26: the `vk-present` thread presents a flip once the card has run

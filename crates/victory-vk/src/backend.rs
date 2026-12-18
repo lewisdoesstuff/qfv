@@ -44,6 +44,11 @@ pub struct Config {
     /// Extensions, features and queues the device gets beyond the fixed set
     /// (`device::extra`; empty but with `VICTORY_DLSS=1`).
     pub device_extra: crate::device::extra::Extra,
+    /// Wave B: HDR10 output is wanted (`VICTORY_HDR`, the frontend's
+    /// decision) with the display's levels: the device gets the HDR10
+    /// extensions (`device::Options::hdr`) and a PQ scene gets an HDR10
+    /// swapchain with this metadata. `None`: SDR, as before.
+    pub hdr: Option<crate::hdr::HdrLevels>,
 }
 
 pub struct Backend {
@@ -79,6 +84,8 @@ pub struct Backend {
     pub submit: Submitter,
     /// The title's window and its flips (`attach_window`, `present`).
     pub flip: std::sync::Mutex<Option<Flip>>,
+    /// Wave B: [`Config::hdr`] (HDR10 output wanted, the display's levels).
+    pub hdr: Option<crate::hdr::HdrLevels>,
 }
 
 /// How long `present` waits for frame N-2 (pacing) or for every flip (a
@@ -144,6 +151,10 @@ pub struct FlipSource {
     /// The image was made with `SAMPLED` usage, so the magenta watch
     /// (`VICTORY_VK_MAGENTA_WATCH=1`) may read it; else it is not watched.
     pub sampled: bool,
+    /// Wave B: the scene plane's `DXGI_COLOR_SPACE_TYPE`
+    /// (`crate::hdr::COLOR_SPACE_SDR`, or `COLOR_SPACE_HDR10` for a PQ
+    /// scene: the swapchain follows it to HDR10 where the surface has it).
+    pub color_space: u32,
 }
 
 /// A box of B8G8R8A8 bytes for a flip to copy onto the frame after its blit
@@ -163,6 +174,10 @@ pub struct FlipOverlay {
     /// and, mirrored, its last (all 0: a plain rectangle). What is left out
     /// is not copied, so the picture shows there.
     pub inset: [u8; crate::device::present::CORNER_ROWS],
+    /// The texels' format: `B8G8R8A8_UNORM` (sRGB bytes, for an SDR
+    /// swapchain of either B8G8R8A8 format), or an HDR10 swapchain's own
+    /// 10-bit format (PQ at paper white, `crate::hdr::OverlayPq`).
+    pub format: vk::Format,
 }
 
 /// A host-visible buffer for flip overlays ([`Backend::overlay_buffer`]).
@@ -218,10 +233,15 @@ impl Drop for OverlayBuf {
 /// `format` (B8G8R8A8, the overlay's bytes) with the box inside it, and the
 /// box's bytes inside its buffer.
 fn overlay_fits(ov: &FlipOverlay, extent: vk::Extent2D, format: vk::Format) -> bool {
-    let bgra = matches!(
-        format,
-        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-    );
+    // BGRA bytes on either B8G8R8A8 swapchain; a 10-bit box only on its own
+    // format (a swapchain re-made between the box and the flip drops it).
+    let bgra = match ov.format {
+        vk::Format::B8G8R8A8_UNORM => matches!(
+            format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        ),
+        texels => texels == format,
+    };
     let inside = u64::from(ov.x) + u64::from(ov.width) <= u64::from(extent.width)
         && u64::from(ov.y) + u64::from(ov.height) <= u64::from(extent.height);
     let row_ok = ov.width > 0
@@ -234,6 +254,53 @@ fn overlay_fits(ov: &FlipOverlay, extent: vk::Extent2D, format: vk::Format) -> b
         .checked_add(bytes)
         .is_some_and(|end| end <= ov.buffer.size());
     bgra && inside && row_ok && in_buffer
+}
+
+/// Says once per case what a PQ flip's lay-over did (`HDR_FS`): drawn on
+/// an HDR10 or SDR swapchain, with or without a plane, or why not.
+fn hdr_said(
+    out: crate::device::composite::HdrOut,
+    plane: Option<&FlipPlane>,
+    scene_sampled: bool,
+    drawn: bool,
+) {
+    use crate::device::composite::HdrOut;
+    static SAID: std::sync::Mutex<Vec<(bool, bool, bool)>> = std::sync::Mutex::new(Vec::new());
+    let key = (out == HdrOut::Pq, plane.is_some(), drawn);
+    // A PQ target with no plane draws nothing, as it should.
+    if key == (true, false, false) {
+        return;
+    }
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.contains(&key) {
+            return;
+        }
+        said.push(key);
+    }
+    let target = match out {
+        HdrOut::Pq => "HDR10 swapchain",
+        HdrOut::Sdr => "SDR swapchain (tone-mapped)",
+    };
+    if drawn {
+        tracing::info!(
+            target,
+            plane = plane.is_some(),
+            plane_format = ?plane.map(|p| p.format),
+            plane_color_space = plane.map(|p| p.color_space),
+            scene_sampled,
+            "vk: a PQ scene's lay-over (HDR_FS) is drawn (said once per case)"
+        );
+    } else {
+        tracing::warn!(
+            target,
+            plane = plane.is_some(),
+            plane_format = ?plane.map(|p| p.format),
+            plane_sampled = plane.map(|p| p.sampled),
+            scene_sampled,
+            "vk: a PQ scene's lay-over could not be drawn: the blit is shown as it is (said once per case)"
+        );
+    }
 }
 
 /// What `present` did.
@@ -330,6 +397,7 @@ impl Backend {
             Device::new(crate::device::Options {
                 heap: false,
                 extra: cfg.device_extra.clone(),
+                hdr: cfg.hdr.is_some(),
             })
             .map_err(Error::Other)?,
         );
@@ -475,6 +543,7 @@ impl Backend {
             writer,
             submit,
             flip: std::sync::Mutex::new(None),
+            hdr: cfg.hdr,
         })
     }
 
@@ -613,7 +682,10 @@ impl Backend {
                 .handle()
                 .with_idle(|| old.sc.destroy_idle(dev))?;
         }
-        let sc = crate::device::present::Swapchain::new(&self.dev, window, extent, vsync)?;
+        let mut sc = crate::device::present::Swapchain::new(&self.dev, window, extent, vsync)?;
+        // Wave B: the display's levels for an HDR10 swapchain's metadata
+        // (the first swapchain is SDR; a PQ scene re-makes it).
+        sc.levels = self.hdr;
         *g = Some(Flip {
             sc,
             frames: std::collections::VecDeque::new(),
@@ -746,6 +818,21 @@ impl Backend {
         if self.submit.take_stale() {
             f.stale = true;
         }
+        // Wave B: the swapchain follows the scene plane, HDR10 while it is
+        // PQ (and the surface has HDR10), SDR otherwise: a change re-makes
+        // it as out-of-date does (every flip in flight passes first).
+        let pq = crate::hdr::is_hdr10(src.color_space);
+        if f.sc.want_hdr10(pq) {
+            tracing::info!(
+                frame,
+                scene_color_space = src.color_space,
+                scene_format = ?src.format,
+                from = if f.sc.hdr10 { "HDR10" } else { "SDR" },
+                to = if pq { "HDR10" } else { "SDR" },
+                "vk: the scene's colour space changed: the swapchain is re-made"
+            );
+            f.stale = true;
+        }
         let (blit_src, linear) = *f.formats.entry(src.format.as_raw()).or_insert_with(|| {
             // SAFETY: a plain query of the physical device.
             let p = unsafe {
@@ -855,6 +942,53 @@ impl Backend {
         } else {
             None
         };
+        // Wave B: a PQ scene's lay-over (`HDR_FS`): the interface plane
+        // composited in linear light on an HDR10 swapchain, or the whole
+        // picture tone-mapped on an SDR one. An SDR scene: as before.
+        let picture = fit.unwrap_or([0, 0, dst_extent.width as i32, dst_extent.height as i32]);
+        let hdr_out = pq.then(|| {
+            if f.sc.hdr10 {
+                crate::device::composite::HdrOut::Pq
+            } else {
+                crate::device::composite::HdrOut::Sdr
+            }
+        });
+        let (ui, hdr_draw) = match hdr_out {
+            None => (ui, None),
+            Some(out) => {
+                let drawn = f
+                    .composite
+                    .get_or_insert_with(|| {
+                        crate::device::composite::Composite::new(&self.dev).map_err(|e| {
+                            tracing::warn!(error = %e, "vk: the HDR lay-over cannot be made");
+                        })
+                    })
+                    .as_mut()
+                    .ok()
+                    .and_then(|c| {
+                        let scene = crate::device::composite::HdrScene {
+                            image: src.image,
+                            extent: src.extent,
+                            format: src.format,
+                            sampled: src.sampled,
+                        };
+                        c.prepare_hdr(
+                            &scene,
+                            ui.as_ref(),
+                            f.sc.images[index as usize],
+                            f.sc.format,
+                            dst_extent,
+                            picture,
+                            out,
+                            self.hdr
+                                .map_or_else(crate::hdr::paper_white, |l| l.paper_white_nits),
+                        )
+                    });
+                hdr_said(out, ui.as_ref(), src.sampled, drawn.is_some());
+                let keep = ui.and_then(|p| p.keep);
+                (None, drawn.map(|(draw, views)| (draw, views, keep)))
+            }
+        };
         // The interface plane (a two-plane present): drawn over the
         // picture's rectangle (inside the bars, if any).
         let ui = ui.and_then(|plane| {
@@ -870,7 +1004,6 @@ impl Backend {
                 })
                 .as_mut()
                 .ok()?;
-            let picture = fit.unwrap_or([0, 0, dst_extent.width as i32, dst_extent.height as i32]);
             let drawn = c.prepare(
                 &plane,
                 f.sc.images[index as usize],
@@ -892,6 +1025,9 @@ impl Backend {
             }
             drawn.map(|(draw, views)| (draw, views, plane.keep))
         });
+        // A PQ flip's lay-over takes the plane's place (it draws the plane
+        // too); the two are never both there.
+        let ui = ui.or(hdr_draw);
         let op = PresentOp {
             src: src.image,
             src_extent: src.extent,
@@ -908,6 +1044,7 @@ impl Backend {
             acquired,
             done: f.sc.render_done[index as usize],
             value: 0,
+            color_space: src.color_space,
             ui: ui.as_ref().map(|(draw, _, _)| *draw),
             overlay: overlay.as_ref().map(|ov| OverlayCopy {
                 buffer: ov.buffer.buffer(),

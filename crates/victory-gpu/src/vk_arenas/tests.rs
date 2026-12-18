@@ -2055,6 +2055,7 @@ fn gpu_vk_arenas_import_and_bar_placement_on_the_real_backend() {
         staging_slabs: 2,
         fence_slots: 64,
         device_extra: Default::default(),
+        hdr: None,
     };
     let backend: &'static victory_vk::backend::Backend =
         Box::leak(Box::new(victory_vk::backend::Backend::new(&cfg).unwrap()));
@@ -3027,6 +3028,7 @@ fn gpu_vk_heap_slabs_and_dedicated_blocks_import_on_the_real_backend() {
         staging_slabs: 2,
         fence_slots: 64,
         device_extra: Default::default(),
+        hdr: None,
     };
     let backend: &'static victory_vk::backend::Backend =
         Box::leak(Box::new(victory_vk::backend::Backend::new(&cfg).unwrap()));

@@ -3067,6 +3067,7 @@ fn real_backend() -> &'static victory_vk::backend::Backend {
             staging_slabs: 2,
             fence_slots: 64,
             device_extra: Default::default(),
+            hdr: None,
         };
         Box::leak(Box::new(victory_vk::backend::Backend::new(&cfg).unwrap()))
     })

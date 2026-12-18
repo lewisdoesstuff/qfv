@@ -621,6 +621,12 @@ pub struct Device {
     /// Wave 18A: `VK_KHR_push_descriptor`, for the twin programs' image
     /// descriptors (`list::twin_copy`).
     pub push_desc: Option<ash::khr::push_descriptor::Device>,
+    /// Wave B: the instance has `VK_EXT_swapchain_colorspace` (only with
+    /// [`Options::hdr`]), so a swapchain may be HDR10 (ST.2084).
+    pub swapchain_colorspace: bool,
+    /// Wave B: `VK_EXT_hdr_metadata` (only with [`Options::hdr`]), for an
+    /// HDR10 swapchain's metadata.
+    pub hdr_metadata: Option<ash::ext::hdr_metadata::Device>,
     /// What [`Options::extra`] asked for and got (empty by default), and
     /// where its queues are.
     pub extra: extra::Extra,
@@ -855,6 +861,13 @@ pub struct Options {
     /// [`extra`]). Anything the card lacks fails `new` with
     /// [`extra::REFUSED`].
     pub extra: extra::Extra,
+    /// Wave B (`VICTORY_HDR`): also turn on `VK_EXT_swapchain_colorspace`
+    /// (instance) and `VK_EXT_hdr_metadata` (device) where present, for an
+    /// HDR10 swapchain. Outside [`WANTED`] and off by default, so an SDR
+    /// run's fixed set (and the shader cache it keys) is unchanged; a run
+    /// that asks for HDR (and its `victory warm --vk`, made with the same
+    /// settings) has its own set.
+    pub hdr: bool,
 }
 
 impl Device {
@@ -903,6 +916,18 @@ impl Device {
                 inst_exts.push(name.as_ptr());
                 surface |= name == ash::khr::surface::NAME;
             }
+        }
+        // Wave B: HDR10 swapchains need VK_EXT_swapchain_colorspace (only
+        // when HDR is asked for, so an SDR run's instance is as before).
+        let swapchain_colorspace = o.hdr
+            && surface
+            && inst_have.contains(
+                ash::ext::swapchain_colorspace::NAME
+                    .to_string_lossy()
+                    .as_ref(),
+            );
+        if swapchain_colorspace {
+            inst_exts.push(ash::ext::swapchain_colorspace::NAME.as_ptr());
         }
         // `Options::extra`'s instance extensions (DLSS), each one the loader has.
         let lacking = extra::missing(&o.extra.instance_exts, &|n| inst_have.contains(n));
@@ -1057,6 +1082,14 @@ impl Device {
             .collect();
         if o.heap && has("VK_EXT_descriptor_heap") {
             enabled.push("VK_EXT_descriptor_heap".into());
+        }
+        // Wave B (`Options::hdr` only; outside `WANTED`): an HDR10
+        // swapchain's metadata (`device::present`).
+        if swapchain_colorspace
+            && has("VK_EXT_hdr_metadata")
+            && enabled.iter().any(|e| e == "VK_KHR_swapchain")
+        {
+            enabled.push("VK_EXT_hdr_metadata".into());
         }
         // r1k (`VICTORY_VK_ADDR_REPORT=1` only; outside `WANTED`, so the
         // fixed set the caches key on is unchanged without it).
@@ -1321,6 +1354,15 @@ impl Device {
             .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device));
         let push_desc = on("VK_KHR_push_descriptor")
             .then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
+        let hdr_metadata = on("VK_EXT_hdr_metadata")
+            .then(|| ash::ext::hdr_metadata::Device::new(&instance, &device));
+        if o.hdr {
+            tracing::info!(
+                swapchain_colorspace,
+                hdr_metadata = hdr_metadata.is_some(),
+                "vk: HDR10 output asked for (VICTORY_HDR): VK_EXT_swapchain_colorspace and VK_EXT_hdr_metadata where present"
+            );
+        }
         tracing::info!(
             maintenance8 = on("VK_KHR_maintenance8") && feats.maint8.maintenance8 == vk::TRUE,
             push_descriptor = push_desc.is_some(),
@@ -1394,6 +1436,8 @@ impl Device {
             crumbs,
             pipe_exec,
             push_desc,
+            swapchain_colorspace,
+            hdr_metadata,
             extra: o.extra,
             extra_queues,
         })

@@ -12,7 +12,7 @@ use crate::bar;
 use crate::bindings;
 use crate::cache_check;
 use crate::config::{
-    self, FpsCap, FpsLimit, PresentMode, Preset, Resolution, Settings, ShaderMode,
+    self, FpsCap, FpsLimit, HdrMode, PresentMode, Preset, Resolution, Settings, ShaderMode,
 };
 use crate::dlss::{self, DlssMode, DlssPreset};
 use crate::game_settings;
@@ -1343,6 +1343,17 @@ impl App {
                     .show_ui(ui, |ui| {
                         for p in PresentMode::ALL {
                             ui.selectable_value(&mut s.present, p, p.label());
+                        }
+                    });
+            });
+            Self::divider(ui);
+            Self::row(ui, "HDR10", "Native HDR10 output (ST.2084 PQ)", |ui| {
+                egui::ComboBox::from_id_salt("hdr")
+                    .width(200.0)
+                    .selected_text(s.hdr.label())
+                    .show_ui(ui, |ui| {
+                        for h in HdrMode::ALL {
+                            ui.selectable_value(&mut s.hdr, h, h.label());
                         }
                     });
             });

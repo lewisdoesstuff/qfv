@@ -1509,23 +1509,24 @@ mod coalesce {
     pub(super) fn present(
         graphics: bool,
         frame: u64,
-        resource: Option<This>,
+        scene: crate::vklist::flip::Scene,
         ui: Option<crate::queue::UiPlane>,
     ) {
         let Some(p) = pipe::q() else {
-            crate::vklist::flip::present(graphics, frame, resource, ui);
+            crate::vklist::flip::present(graphics, frame, scene, ui);
             return;
         };
-        match crate::vklist::flip::present_split(graphics, frame, resource, ui) {
+        match crate::vklist::flip::present_split(graphics, frame, scene, ui) {
             crate::vklist::flip::PresentSplit::Done => {}
             crate::vklist::flip::PresentSplit::Inline => {
                 pipe::drain(pipe::DrainWhy::Present);
-                crate::vklist::flip::present(graphics, frame, resource, ui);
+                crate::vklist::flip::present(graphics, frame, scene, ui);
             }
             crate::vklist::flip::PresentSplit::Job(job) => {
                 pipe::wait_present(p);
                 // The job holds the title's objects of both planes.
-                let held: Vec<usize> = resource
+                let held: Vec<usize> = scene
+                    .resource
                     .into_iter()
                     .chain(ui.map(|u| u.resource))
                     .map(|r| {
@@ -2226,10 +2227,10 @@ pub(crate) fn pipe_present_on() -> bool {
 pub(crate) fn pipe_present(
     graphics: bool,
     frame: u64,
-    resource: Option<This>,
+    scene: crate::vklist::flip::Scene,
     ui: Option<crate::queue::UiPlane>,
 ) {
-    coalesce::present(graphics, frame, resource, ui);
+    coalesce::present(graphics, frame, scene, ui);
 }
 
 /// B1: every parked `ExecuteCommandLists` goes to the submitter now, for

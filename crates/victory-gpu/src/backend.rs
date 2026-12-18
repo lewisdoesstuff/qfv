@@ -184,6 +184,9 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
             // What DLSS (Streamline) needs of the device; empty without
             // `VICTORY_DLSS=1`, and then the device is made as before.
             device_extra: crate::streamline::device_extra(),
+            // Wave B (`VICTORY_HDR`): HDR10 output and the display's levels;
+            // `None` (SDR) leaves the device's extension set as before.
+            hdr: crate::hdr::backend_levels(),
         };
         let made = std::panic::catch_unwind(|| victory_vk::backend::Backend::new(&cfg));
         // The card lacks what DLSS asked for: made without it, DLSS off.

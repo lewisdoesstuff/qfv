@@ -89,6 +89,9 @@ pub use window::on_window_close;
 /// The in-game benchmark (`VICTORY_BENCH`); gameinput reads its route pad.
 pub mod bench;
 mod gate;
+/// Wave B: native HDR10 output (`VICTORY_HDR`); victory-hle's
+/// `XDisplayTryEnableHdrMode` asks it.
+pub mod hdr;
 /// Input-to-present latency telemetry (`VICTORY_INPUT_LATENCY_LOG=1`).
 pub mod input_latency;
 /// Alt+Enter borderless toggle and `VICTORY_FIT_MONITOR`.

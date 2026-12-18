@@ -33,6 +33,8 @@ pub mod desc;
 pub mod device;
 pub mod error;
 pub mod fmt;
+/// Native HDR10 output (Wave B): the colour math of the flip's HDR10 paths.
+pub mod hdr;
 /// The card and driver a backend would run on, without a device (the warm stamp).
 pub mod identity;
 pub mod list;

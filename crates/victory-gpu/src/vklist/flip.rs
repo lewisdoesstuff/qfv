@@ -746,12 +746,47 @@ fn say_writes(frame: u64, resource: This, t: &VkTexture) {
     );
 }
 
-pub(crate) fn present(
-    graphics: bool,
-    frame: u64,
-    resource: Option<This>,
-    ui: Option<crate::queue::UiPlane>,
-) {
+/// The scene plane of a present: its first resource (`None`: the title
+/// listed none) and its `DXGI_COLOR_SPACE_TYPE` (Wave B: 12, HDR10, is a PQ
+/// scene; the flip follows it onto an HDR10 swapchain).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Scene {
+    pub(crate) resource: Option<This>,
+    pub(crate) color_space: u32,
+}
+
+/// Says once per combination the formats and colour spaces of the planes
+/// a present shows (the scene's, and the interface plane's if any): what
+/// an HDR10 title hands over (Wave B; `planes_seen` in `queue` has the
+/// title's own description).
+fn say_planes(scene: &VkTexture, color_space: u32, ui: Option<&FlipPlane>) {
+    type Seen = (i32, u32, Option<(i32, u32)>);
+    static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+    let format = scene.texture().format;
+    let key = (
+        format.as_raw(),
+        color_space,
+        ui.map(|p| (p.format.as_raw(), p.color_space)),
+    );
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&key) || seen.len() >= 16 {
+            return;
+        }
+        seen.push(key);
+    }
+    tracing::info!(
+        scene_format = ?format,
+        scene_color_space = color_space,
+        scene_hdr10 = victory_vk::hdr::is_hdr10(color_space),
+        ui_format = ?ui.map(|p| p.format),
+        ui_color_space = ui.map(|p| p.color_space),
+        "vk: planes_seen (formats and colour spaces a present shows; 0 = G22 P709 SDR, 12 = G2084 P2020 HDR10)"
+    );
+}
+
+pub(crate) fn present(graphics: bool, frame: u64, scene: Scene, ui: Option<crate::queue::UiPlane>) {
+    let resource = scene.resource;
     let Some(b) = super::active() else {
         return;
     };
@@ -780,7 +815,7 @@ pub(crate) fn present(
     }
     // The alias watch (`VICTORY_VK_ALIAS_WATCH`; off: returns at once).
     crate::vk_tex::alias_watch_tick(frame);
-    let queued = flip(b, frame, &t, ui_plane(ui), true);
+    let queued = flip(b, frame, &t, ui_plane(ui), true, scene.color_space);
     if victory_vk::magenta::on() {
         magenta_watch(b, frame);
     }
@@ -790,7 +825,7 @@ pub(crate) fn present(
         // A frame that was not queued is still read back, behind what the
         // graphics queue holds (no epoch to wait for).
         let after = queued.unwrap_or_default();
-        capture(b, &t, after, frame);
+        capture(b, &t, after, frame, scene.color_space);
         // r1y: after the capture's wait, the frame's watched calls (t2).
         super::watched_at_present(frame, after);
         capture_targets(b, after, frame, t.id());
@@ -823,9 +858,10 @@ pub(crate) enum PresentSplit {
 pub(crate) fn present_split(
     graphics: bool,
     frame: u64,
-    resource: Option<This>,
+    scene: Scene,
     ui: Option<crate::queue::UiPlane>,
 ) -> PresentSplit {
+    let (resource, color_space) = (scene.resource, scene.color_space);
     let Some(b) = super::active() else {
         return PresentSplit::Done;
     };
@@ -862,7 +898,7 @@ pub(crate) fn present_split(
     PresentSplit::Job(Box::new(move || {
         // The window is attached (checked above); one detached since is
         // skipped, never re-made here.
-        flip(b, frame, &t, ui, false);
+        flip(b, frame, &t, ui, false, color_space);
         if victory_vk::magenta::on() {
             magenta_watch(b, frame);
         }
@@ -1045,6 +1081,44 @@ const OVERLAY_RING: usize = 3;
 struct OverlaySlot {
     buf: Arc<OverlayBuf>,
     held: Option<u32>,
+    /// Wave B: on an HDR10 swapchain, `buf`'s box converted to the
+    /// swapchain's PQ texels (`buf` keeps the BGRA8 card, so a slot holding
+    /// the current version is still only given the graph's rows); the flip
+    /// copies this one.
+    pq: Option<Arc<OverlayBuf>>,
+    /// Wave B: on an HDR10 swapchain the card is drawn here, in the PC's
+    /// cached memory, and converted from here: the ring's buffers are
+    /// host-coherent (write-combined) memory, whose reads are uncached
+    /// (reading the box back texel by texel cost ~110 ms a present).
+    card: Vec<u8>,
+    /// The overlay version `card` holds (`held` for `buf`).
+    card_held: Option<u32>,
+}
+
+impl OverlaySlot {
+    /// No flip holds the slot's buffers (the ring's handles are the only
+    /// ones).
+    fn free(&self) -> bool {
+        Arc::strong_count(&self.buf) == 1
+            && self.pq.as_ref().is_none_or(|p| Arc::strong_count(p) == 1)
+    }
+}
+
+/// Wave B: the overlay's converter for `format` (an HDR10 swapchain's
+/// 10-bit format: PQ at paper white), kept in `slot` and made again when
+/// the format changes; `None` for any other format.
+fn pq_converter<'a>(
+    slot: &'a mut Option<victory_vk::hdr::OverlayPq>,
+    b: &Backend,
+    format: vk::Format,
+) -> Option<&'a mut victory_vk::hdr::OverlayPq> {
+    if slot.as_ref().is_none_or(|c| c.format() != format) {
+        let paper = b
+            .hdr
+            .map_or_else(crate::hdr::paper_white, |l| l.paper_white_nits);
+        *slot = victory_vk::hdr::OverlayPq::new(format, paper);
+    }
+    slot.as_mut()
 }
 
 /// The stats overlay under Vulkan: the card (`stats_draw`, drawn on the CPU)
@@ -1054,6 +1128,11 @@ struct OverlaySlot {
 struct VkOverlay {
     overlay: crate::stats_draw::Overlay,
     ring: Vec<OverlaySlot>,
+    /// Wave B: the BGRA8 -> PQ converter on an HDR10 swapchain.
+    pq: Option<victory_vk::hdr::OverlayPq>,
+    /// Wave B: the converted box, in cached memory, written to the ring's
+    /// buffer in one sequential copy.
+    scratch: Vec<u8>,
 }
 
 static VK_OVERLAY: Mutex<Option<VkOverlay>> = Mutex::new(None);
@@ -1084,10 +1163,16 @@ fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
         return vk_banner_for(b, extent);
     }
     let level = crate::stats::level();
-    if !matches!(
-        b.swapchain_format()?,
-        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-    ) {
+    // B8G8R8A8 swapchains take the card's bytes; an HDR10 one (Wave B) a
+    // PQ copy of them.
+    let format = b.swapchain_format()?;
+    let ten = victory_vk::hdr::ten_bit(format);
+    if !ten
+        && !matches!(
+            format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        )
+    {
         return None;
     }
     // The box is copied onto the swapchain image 1:1 while the picture is
@@ -1113,8 +1198,14 @@ fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
     let need = placed.size as u64;
     // A buffer no flip holds (the ring's own handle is the only one); made
     // or made again if the ring has none big enough.
-    let new = |buf| OverlaySlot { buf, held: None };
-    let slot = match v.ring.iter().position(|o| Arc::strong_count(&o.buf) == 1) {
+    let new = |buf| OverlaySlot {
+        buf,
+        held: None,
+        pq: None,
+        card: Vec::new(),
+        card_held: None,
+    };
+    let slot = match v.ring.iter().position(OverlaySlot::free) {
         Some(i) => {
             if v.ring[i].buf.size() < need {
                 v.ring[i] = new(b.overlay_buffer(need).ok()?);
@@ -1127,15 +1218,46 @@ fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
         }
         None => return None,
     };
-    let held = v.ring[slot].held;
-    let text_ns = v.ring[slot].buf.with_bytes(|bytes| {
-        v.overlay
-            .fill(&crate::stats::SOURCE, &mut bytes[..placed.size], held)
-    })?;
-    v.ring[slot].held = Some(v.overlay.version());
-    crate::stats_draw::Overlay::count(&crate::stats::SOURCE, &frame, text_ns);
+    // Wave B: on an HDR10 swapchain the card is drawn into the slot's
+    // cached copy (`card`), converted to PQ texels (paper white) in
+    // `scratch` and copied into the slot's second buffer, which the flip
+    // copies. Nothing reads the ring's write-combined memory.
+    let (buffer, texels) = if ten {
+        let size = placed.size;
+        let s = &mut v.ring[slot];
+        if s.card.len() < size {
+            s.card.resize(size, 0);
+            s.card_held = None;
+        }
+        let text_ns = v
+            .overlay
+            .fill(&crate::stats::SOURCE, &mut s.card[..size], s.card_held);
+        s.card_held = Some(v.overlay.version());
+        crate::stats_draw::Overlay::count(&crate::stats::SOURCE, &frame, text_ns);
+        if s.pq.as_ref().is_none_or(|p| p.size() < need) {
+            s.pq = Some(b.overlay_buffer(need).ok()?);
+        }
+        let conv = pq_converter(&mut v.pq, b, format)?;
+        if v.scratch.len() < size {
+            v.scratch.resize(size, 0);
+        }
+        let (pitch, w, h) = (placed.pitch, placed.width as usize, placed.height as usize);
+        conv.convert(&s.card[..size], &mut v.scratch[..size], pitch, w, h);
+        let pq = s.pq.as_ref()?;
+        pq.with_bytes(|to| to[..size].copy_from_slice(&v.scratch[..size]))?;
+        (pq.clone(), format)
+    } else {
+        let held = v.ring[slot].held;
+        let text_ns = v.ring[slot].buf.with_bytes(|bytes| {
+            v.overlay
+                .fill(&crate::stats::SOURCE, &mut bytes[..placed.size], held)
+        })?;
+        v.ring[slot].held = Some(v.overlay.version());
+        crate::stats_draw::Overlay::count(&crate::stats::SOURCE, &frame, text_ns);
+        (v.ring[slot].buf.clone(), vk::Format::B8G8R8A8_UNORM)
+    };
     Some(FlipOverlay {
-        buffer: v.ring[slot].buf.clone(),
+        buffer,
         offset: 0,
         pitch: placed.pitch as u32,
         x: placed.x,
@@ -1143,6 +1265,7 @@ fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
         width: placed.width,
         height: placed.height,
         inset: placed.inset,
+        format: texels,
     })
 }
 
@@ -1153,6 +1276,13 @@ struct VkBanner {
     wave: crate::stats_draw::banner::Wave,
     ring: Vec<Arc<OverlayBuf>>,
     last_busy: usize,
+    /// Wave B: the BGRA8 -> PQ converter on an HDR10 swapchain (the pill
+    /// is drawn whole each time, so it is converted in place).
+    pq: Option<victory_vk::hdr::OverlayPq>,
+    /// Wave B: on an HDR10 swapchain the pill is drawn and converted here,
+    /// in cached memory, then copied into the ring's write-combined buffer
+    /// (never read back from it).
+    scratch: Vec<u8>,
 }
 
 static VK_BANNER: Mutex<Option<VkBanner>> = Mutex::new(None);
@@ -1191,10 +1321,14 @@ fn vk_banner_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
         super::not_ready_skips(),
         std::time::Instant::now(),
     )?;
-    if !matches!(
-        b.swapchain_format()?,
-        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-    ) {
+    let format = b.swapchain_format()?;
+    let ten = victory_vk::hdr::ten_bit(format);
+    if !ten
+        && !matches!(
+            format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        )
+    {
         return None;
     }
     let image = b.swapchain_extent().unwrap_or(extent);
@@ -1214,7 +1348,28 @@ fn vk_banner_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
         }
         None => return None,
     };
-    v.ring[slot].with_bytes(|bytes| banner::draw(&mut bytes[..placed.size], &placed, &say, t))?;
+    // Wave B: on an HDR10 swapchain, the pill's texels as PQ at paper white.
+    let conv = if ten {
+        Some(pq_converter(&mut v.pq, b, format)?)
+    } else {
+        None
+    };
+    if let Some(c) = conv {
+        // Drawn on a cleared box (as a new ring buffer is), converted, and
+        // written to the ring's buffer in one copy.
+        let size = placed.size;
+        v.scratch.clear();
+        v.scratch.resize(size, 0);
+        banner::draw(&mut v.scratch[..size], &placed, &say, t);
+        let (w, h) = (placed.width as usize, placed.height as usize);
+        c.convert_in_place(&mut v.scratch[..size], placed.pitch, w, h);
+        let scratch = &v.scratch;
+        v.ring[slot].with_bytes(|bytes| bytes[..size].copy_from_slice(&scratch[..size]))?;
+    } else {
+        v.ring[slot].with_bytes(|bytes| {
+            banner::draw(&mut bytes[..placed.size], &placed, &say, t);
+        })?;
+    }
     Some(FlipOverlay {
         buffer: v.ring[slot].clone(),
         offset: 0,
@@ -1224,6 +1379,11 @@ fn vk_banner_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
         width: placed.width,
         height: placed.height,
         inset: placed.inset,
+        format: if ten {
+            format
+        } else {
+            vk::Format::B8G8R8A8_UNORM
+        },
     })
 }
 
@@ -1266,6 +1426,7 @@ fn ui_plane(ui: Option<crate::queue::UiPlane>) -> Option<FlipPlane> {
         src: ui.src,
         dest: ui.dest,
         sampled: tex.desc.usage.contains(vk::ImageUsageFlags::SAMPLED),
+        color_space: ui.color_space,
         keep: Some(Box::new((t.clone(), tex.clone()))),
     })
 }
@@ -1280,11 +1441,13 @@ fn flip(
     t: &Arc<VkTexture>,
     ui: Option<FlipPlane>,
     attach: bool,
+    color_space: u32,
 ) -> Option<GpuEpoch> {
     if !flat(t) {
         skip("the source is not a flat single-sample image");
         return None;
     }
+    say_planes(t, color_space, ui.as_ref());
     let tex = t.texture();
     let extent = extent_of(t);
     // The stats overlay's `RES`: the frame's internal resolution (the
@@ -1308,6 +1471,7 @@ fn flip(
         keep: Some(Box::new((t.clone(), tex.clone()))),
         overlay: vk_overlay_for(b, extent),
         sampled: tex.desc.usage.contains(vk::ImageUsageFlags::SAMPLED),
+        color_space,
     };
     // The present waits for the flip two frames back (`Backend::present`):
     // that wait is the frame line's and the overlay's WAIT (the submitting
@@ -1518,8 +1682,22 @@ pub(super) fn to_rgba8(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// Reads `t` back once `after` has passed and saves it as the D3D12 path
 /// saves a frame (`frame-<frame>.png`).
-fn capture(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64) {
-    let Some(rgba) = read_rgba(b, t, after, frame) else {
+fn capture(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64, color_space: u32) {
+    // Wave B: a PQ (HDR10) frame's raw code values would look washed out
+    // in a PNG: decoded to light, tone-mapped and sRGB-encoded instead
+    // (`victory_vk::hdr::PqToSdr`, paper white as SDR white).
+    let format = t.texture().format;
+    let rgba = if victory_vk::hdr::is_hdr10(color_space) && victory_vk::hdr::ten_bit(format) {
+        let paper = b
+            .hdr
+            .map_or_else(crate::hdr::paper_white, |l| l.paper_white_nits);
+        read_rgba_raw(b, t, after, frame).and_then(|(_, raw)| {
+            victory_vk::hdr::PqToSdr::new(format, paper).map(|c| c.convert(&raw))
+        })
+    } else {
+        read_rgba(b, t, after, frame)
+    };
+    let Some(rgba) = rgba else {
         return;
     };
     let extent = extent_of(t);

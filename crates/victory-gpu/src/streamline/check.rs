@@ -258,8 +258,12 @@ mod on_device {
     }
 
     pub(super) fn run(sl: &Sl, extra: Extra) -> Result<(), String> {
-        let dev = Device::new(Options { heap: false, extra })
-            .map_err(|e| format!("the Vulkan device with DLSS's extras: {e}"))?;
+        let dev = Device::new(Options {
+            heap: false,
+            extra,
+            hdr: false,
+        })
+        .map_err(|e| format!("the Vulkan device with DLSS's extras: {e}"))?;
         println!(
             "device         {} (driver {})",
             String::from_utf8_lossy(

@@ -145,6 +145,9 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     }
     set(&mut env, "VICTORY_FPS", s.fps.env());
     set(&mut env, "VICTORY_VK_PRESENT_MODE", s.present.env());
+    // HDR10 output: auto (the default) follows the Windows desktop's HDR
+    // mode. The warm gets it too, so its device matches the game's.
+    set(&mut env, "VICTORY_HDR", s.hdr.env());
     // Unset unless chosen: the engine's own defaults are no vertical sync,
     // no cap and generic HID pads read.
     if s.vsync {
@@ -437,7 +440,7 @@ pub fn powershell_command(exe: &Path, args: &[String], env: &[(String, String)])
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Console, FpsCap, FpsLimit, PresentMode, Resolution};
+    use crate::config::{Console, FpsCap, FpsLimit, HdrMode, PresentMode, Resolution};
     use crate::dlss::DlssMode;
     use crate::graphics::{GraphicsPreset, Upscaler};
 
@@ -579,6 +582,22 @@ mod tests {
         assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some("2560x1440"));
         assert_eq!(get(&env, "VICTORY_FPS"), Some("120"));
         assert_eq!(get(&env, "VICTORY_VK_PRESENT_MODE"), Some("fifo"));
+        assert_eq!(
+            get(&env, "VICTORY_HDR"),
+            Some("auto"),
+            "HDR10: auto by default"
+        );
+        for (mode, want) in [
+            (HdrMode::On, "1"),
+            (HdrMode::Off, "0"),
+            (HdrMode::Auto, "auto"),
+        ] {
+            let s = Settings {
+                hdr: mode,
+                ..Settings::default()
+            };
+            assert_eq!(get(&environment(&s, 12), "VICTORY_HDR"), Some(want));
+        }
         assert_eq!(get(&env, "VICTORY_VK_HW_RT"), Some("1"));
         assert_eq!(get(&env, "VICTORY_AMBIENT"), Some("0"));
         assert_eq!(get(&env, "VICTORY_FPS_COUNTER"), Some("0"));
