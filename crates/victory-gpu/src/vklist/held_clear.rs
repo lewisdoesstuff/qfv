@@ -3,29 +3,43 @@
 //! On the console a whole-view `ClearDepthStencilView` is a fast clear: it
 //! writes only the HTile, not the depth and stencil memory. A following
 //! `CopyResourceX(t, t, D3D12XBOX_COPY_FLAG_RESUMMARIZE_HTILE)` rebuilds the
-//! HTile from that memory, so the clear has no effect. The title uses this
-//! pair on its mirror depth (clear to 1.0, stencil 7, then resummarize) every
-//! mirror pass. The depth it means to keep is what the memory already
-//! holds. Recording the clear on vk set the depth to 1.0 (reversed Z: the
-//! near plane), so every mirror draw (depth test GE) failed and the mirror
-//! was black.
+//! HTile from that memory, so after the pair the planes read what the
+//! memory holds. The title does this on its mirror depth (clear to 1.0,
+//! stencil 7, then resummarize) at each of its two mirror passes a frame.
 //!
-//! A whole-view clear of a resource made with
+//! The memory is not what vk's image holds. The resource denies only the
+//! "expanded and clear" HTile state, not plane compression, so the depth the
+//! mirror's draws leave on its planar tiles (the walls) stays in the HTile,
+//! and the clear throws that away: the memory under those tiles still holds
+//! what it held before any draw, the zeroed allocation (0.0, the far plane
+//! in reversed Z). vk's image holds every draw's depth.
+//!
+//! - Recording the clear set the depth to 1.0 (the near plane), so every
+//!   mirror G-buffer draw (depth test GE) failed: a black mirror (2a28ea410
+//!   and the runs before it).
+//! - Not recording it kept the previous mirror pass's depth, and the next
+//!   pass's walls and the reflected player failed against it: only the
+//!   hamper and the door frame drew, and the lit mirror was almost black
+//!   (runs mirror-alltests: tests off, the walls draw; mirror-rszero).
+//!
+//! So a whole-view clear of a resource made with
 //! `D3D12XBOX_RESOURCE_FLAG_DENY_DEPTH_COMPRESSION_EXPCLEAR` (resummarize
-//! needs it) is held in the [`Side`] rather than recorded. A resummarize of
-//! that resource drops it. Between the two the title writes the mirror depth
-//! with a dispatch, through the depth texture's UAV: on the console that
-//! writes the memory the resummarize reads, not the HTile; and it draws a
-//! stencil prepass into the main depth. So dispatches, structure builds and
+//! needs it) is held in the [`Side`] rather than recorded, and a resummarize
+//! of that resource records it as a clear to depth 0.0 and stencil 0, what
+//! untouched memory holds. (Tiles the console keeps expanded hold their
+//! last depth in memory; vk cannot tell them apart, and the mirror reads
+//! right with zero.) Between the two the title dispatches and draws a
+//! stencil prepass into the main depth, so dispatches, structure builds and
 //! draws into other targets keep the clear held, as do calls that set state,
 //! clear a render target or move another resource between layouts. A draw
-//! into its texture, copies and the other calls that record work record it
-//! first ([`Side::flush_deferred`]: after the twins' copies back, so a clear
-//! with no resummarize after it still wins over a dispatch's UAV writes, as
-//! the console's HTile does). A barrier that aliases or discards another
-//! resource records it too. `VICTORY_VK_HOLD_EXPCLEAR=0` records every clear
-//! as before. A draw that samples the held texture between the two reads its
-//! memory, not the clear's value (the console's would read the clear).
+//! into its texture, copies and the other calls that record work record the
+//! title's clear first ([`Side::flush_deferred`]: after the twins' copies
+//! back, so a clear with no resummarize after it still wins over a
+//! dispatch's UAV writes, as the console's HTile does). A barrier that
+//! aliases or discards another resource records it too.
+//! `VICTORY_VK_HOLD_EXPCLEAR=0` records every clear as the title gives it.
+//! A draw that samples the held texture between the two reads its old
+//! contents, not the clear's value (the console's would read the clear).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -50,9 +64,9 @@ pub(super) struct HeldClear {
     id: Option<u64>,
 }
 
-/// Clears held, held clears a resummarize dropped, held clears recorded
-/// later, and resummarizes with no held clear (logged in that order as
-/// `held_depth_clears`).
+/// Clears held, held clears a resummarize made clears to zero, held clears
+/// recorded as the title gave them, and resummarizes with no held clear
+/// (logged in that order as `held_depth_clears`).
 static HELD: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static RECORDED: AtomicU64 = AtomicU64::new(0);
@@ -152,9 +166,9 @@ impl Side {
         self.held_clear.is_some()
     }
 
-    /// `CopyResourceX`: a resummarize of a resource onto itself leaves its
-    /// memory as it is and drops a clear held for it; any other copy is a
-    /// `CopyResource`.
+    /// `CopyResourceX`: a resummarize of a resource onto itself records a
+    /// clear held for it as a clear to zero (the module notes) and leaves
+    /// the texture as it is otherwise; any other copy is a `CopyResource`.
     pub(crate) fn copy_resource_x(
         &mut self,
         dst: crate::object::This,
@@ -167,10 +181,12 @@ impl Side {
                 .as_ref()
                 .is_some_and(|h| h.record.resource == dst)
             {
-                self.held_clear = None;
+                if let Some(h) = self.held_clear.take() {
+                    self.record_held_clear(h.record, h.flags, 0.0, 0);
+                }
                 if DROPPED.fetch_add(1, Relaxed) == 0 {
                     tracing::info!(
-                        "vk: a depth clear undone by RESUMMARIZE_HTILE is not recorded (first)"
+                        "vk: a depth clear a RESUMMARIZE_HTILE follows is recorded as a clear to zero (first)"
                     );
                 }
             } else {

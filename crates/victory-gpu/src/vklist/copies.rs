@@ -1244,7 +1244,7 @@ impl Side {
     pub(crate) fn clear_rtv(&mut self, handle: u64, color: Option<&[f32; 4]>, rects: &[RECT]) {
         // A held depth clear stays held: this writes a colour target alone
         // (the mirror clears its G-buffer between its depth clear and the
-        // resummarize that undoes that).
+        // resummarize after it).
         let held = self.held_clear.take();
         if let Some(mut o) = self.open() {
             done(o.clear_rtv(handle, color, rects), "ClearRenderTargetView");
