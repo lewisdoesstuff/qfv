@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, Weak};
 use ash::vk;
 use victory_vk::backend::Backend;
 use victory_vk::device::Device;
+use victory_vk::vram;
 
 use crate::vk_tex::TexImage;
 
@@ -57,11 +58,12 @@ pub(crate) const E_REFUSED: usize = 3;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StandIn {
     pub(crate) rgba: vk::Image,
-    rgba_memory: vk::DeviceMemory,
+    pub(crate) rgba_memory: vk::DeviceMemory,
+    bytes: u64,
     /// A colour-attachment view of `rgba`.
     pub(crate) attach: vk::ImageView,
     /// A storage view of `rgba` (the packer's source).
-    rgba_storage: vk::ImageView,
+    pub(crate) rgba_storage: vk::ImageView,
     packed: vk::Image,
     packed_memory: vk::DeviceMemory,
     /// A storage view of `packed` (the packer's destination).
@@ -139,6 +141,7 @@ pub(crate) fn stand_in(
 }
 
 fn destroy(dev: &Device, s: StandIn) {
+    vram::freed(vram::Site::Scratch, s.bytes);
     // SAFETY: ours; nothing still to run names them (the caller's contract).
     unsafe {
         let d = &dev.device;
@@ -159,7 +162,7 @@ fn image(
     format: vk::Format,
     usage: vk::ImageUsageFlags,
     extent: vk::Extent2D,
-) -> Result<(vk::Image, vk::DeviceMemory), &'static str> {
+) -> Result<(vk::Image, vk::DeviceMemory, u64), &'static str> {
     let d = &dev.device;
     let ci = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
@@ -209,7 +212,7 @@ fn image(
         }
         return Err("vkBindImageMemory failed");
     }
-    Ok((image, memory))
+    Ok((image, memory, req.size))
 }
 
 /// A 2D colour view of `image` (`format`) restricted to `usage`.
@@ -241,13 +244,13 @@ fn color_range() -> vk::ImageSubresourceRange {
 
 fn make(dev: &Device, extent: vk::Extent2D) -> Result<StandIn, &'static str> {
     use vk::ImageUsageFlags as U;
-    let (rgba, rgba_memory) = image(
+    let (rgba, rgba_memory, rgba_bytes) = image(
         dev,
         STAND_IN,
-        U::COLOR_ATTACHMENT | U::STORAGE | U::TRANSFER_DST | U::SAMPLED,
+        U::COLOR_ATTACHMENT | crate::streamline::record::Scratch::USAGE,
         extent,
     )?;
-    let (packed, packed_memory) = match image(
+    let (packed, packed_memory, packed_bytes) = match image(
         dev,
         vk::Format::R32_UINT,
         U::STORAGE | U::TRANSFER_SRC,
@@ -264,6 +267,7 @@ fn make(dev: &Device, extent: vk::Extent2D) -> Result<StandIn, &'static str> {
         }
     };
     let mut s = StandIn {
+        bytes: rgba_bytes + packed_bytes,
         rgba,
         rgba_memory,
         attach: vk::ImageView::null(),
@@ -295,6 +299,7 @@ fn make(dev: &Device, extent: vk::Extent2D) -> Result<StandIn, &'static str> {
         }
         return Err(e);
     }
+    vram::made(vram::Site::Scratch, s.bytes);
     Ok(s)
 }
 

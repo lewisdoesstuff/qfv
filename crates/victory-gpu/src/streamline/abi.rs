@@ -140,6 +140,13 @@ pub const DLSSD_OPTIMAL_SETTINGS: StructType = guid(
     0x41f2,
     [0xbc, 0x91, 0xb4, 0x21, 0xfa, 0xee, 0x8e, 0x1e],
 );
+/// `sl::DLSSState` in sl_dlss.h has the same fields as DLSSDState v1.
+pub const DLSS_STATE: StructType = guid(
+    0x9366_b056,
+    0x8c01,
+    0x463c,
+    [0xbb, 0x91, 0xe6, 0x87, 0x82, 0x63, 0x6c, 0xe9],
+);
 /// `sl::DLSSDState`, {71873C14-F8CA-4767-9EAF-3B4393EA98FA}, version 1.
 pub const DLSSD_STATE: StructType = guid(
     0x7187_3c14,
@@ -1176,6 +1183,11 @@ mod tests {
         assert_eq!(
             DLSSD_OPTIMAL_SETTINGS.data4,
             [0xbc, 0x91, 0xb4, 0x21, 0xfa, 0xee, 0x8e, 0x1e]
+        );
+        assert_eq!(DLSS_STATE.data1, 0x9366_b056);
+        assert_eq!(
+            DLSS_STATE.data4,
+            [0xbb, 0x91, 0xe6, 0x87, 0x82, 0x63, 0x6c, 0xe9]
         );
         assert_eq!(DLSSD_STATE.data1, 0x7187_3c14);
         assert_eq!(

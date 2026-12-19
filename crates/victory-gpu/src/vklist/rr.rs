@@ -507,6 +507,7 @@ impl Side {
         up: &Upscale,
         ri: &rr::RrInputs,
     ) -> Result<(), &'static str> {
+        crate::vk_tex::mips::reserve_rr();
         self.flush_deferred();
         if self.failed.is_some() {
             return Err("the list's recording had failed");
@@ -565,7 +566,7 @@ impl Side {
             return Err("the output is smaller than the output size");
         }
         let scratch = if dlss::packs_rgb9e5(b, out)? {
-            Some(sl::record::scratch(b, out)?)
+            Some(sl::record::scratch(b, out, self.queue)?)
         } else if aspects_of(out.format) != vk::ImageAspectFlags::COLOR
             || !out.desc.usage.contains(vk::ImageUsageFlags::STORAGE)
             || !dlss::format_can(b, out.format, vk::FormatFeatureFlags::STORAGE_IMAGE)
@@ -802,10 +803,11 @@ impl Side {
         }
 
         let id = sl::next_id();
-        let p = sl::prepare_rr(cam, &ri.view, up.pre_exposure, cam.reset, id).map_err(|why| {
-            sl::once!(warn, "DLSS RR: an upscaling was left to SR: {why}");
-            "DLSS RR's options or constants were refused"
-        })?;
+        let mut p =
+            sl::prepare_rr(cam, &ri.view, up.pre_exposure, cam.reset, id).map_err(|why| {
+                sl::once!(warn, "DLSS RR: an upscaling was left to SR: {why}");
+                "DLSS RR's options or constants were refused"
+            })?;
         if !sl::used(up, sl::EXPOSURE) {
             sl::once!(
                 info,
@@ -914,6 +916,7 @@ impl Side {
         }
         rr::note_queue(rr::Q_EVAL, queue, b.dev.queues.compute_apart());
         sl::recorded(up, &p, code, &formats);
+        sl::rr_evaluated(&mut p);
         drop(p);
         sl::rr_say_state();
         rr::say_counters(state.counters());

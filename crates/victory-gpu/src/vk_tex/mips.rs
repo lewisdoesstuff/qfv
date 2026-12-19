@@ -446,7 +446,7 @@ fn pool_cap() -> u64 {
 /// [`pool_cap`] whatever the PC's memory): while the PC's free physical
 /// memory is under [`PRESSURE_LOW_MB`] (until it is back over
 /// [`PRESSURE_HIGH_MB`]) the pool keeps at most [`pressure_cap`]
-/// (`VICTORY_VK_MIPS_POOL_PRESSURE_MB`, 256), and the worker frees the rest
+/// (`VICTORY_VK_MIPS_POOL_PRESSURE_MB`, 512), and the worker frees the rest
 /// of its idle blocks, oldest of the fullest classes first.
 ///
 /// **Why.** Every 4K `city-drive` run on a69f0f0ee had 2.9-3.1 GB free, the
@@ -760,6 +760,27 @@ fn os_alloc(cap: usize) -> Option<usize> {
         // uploads, no level of any handle ever uploaded). Outside it a
         // source is read in place.
         let lowest = victory_vk::mem::sparse::POOL_BASE + victory_vk::mem::sparse::POOL_SIZE;
+        // A bounded VirtualAlloc2 search for every miss can cost 10-30 ms
+        // per call in a busy address space. Try the OS's ordinary allocation
+        // hint first. Never publish a pointer in the engine's page window.
+        if crate::toggled!("VICTORY_VK_MIPS_FAST_ALLOC", on) {
+            // SAFETY: Windows chooses a fresh private range. Successful
+            // allocations have the same VirtualFree contract as below.
+            let p = unsafe {
+                mem::VirtualAlloc(
+                    std::ptr::null(),
+                    cap,
+                    mem::MEM_COMMIT | mem::MEM_RESERVE,
+                    mem::PAGE_READWRITE,
+                )
+            };
+            if !p.is_null() && p as u64 >= lowest {
+                return Some(p as usize);
+            }
+            if !p.is_null() {
+                os_free(p as usize, cap);
+            }
+        }
         let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
             LowestStartingAddress: lowest as *mut std::ffi::c_void,
             HighestEndingAddress: std::ptr::null_mut(),
@@ -3552,6 +3573,31 @@ const KEPT_TRIM_STEP_DOWN: u64 = 256 << 20;
 const KEPT_TRIM_STEP_UP: u64 = 64 << 20;
 const KEPT_TRIM_INTERVAL_MS: u64 = 500;
 
+/// Before allocating RR history, drop only unused handles. Their images
+/// still pass through normal retirement and quarantine. The pressure policy
+/// can regrow the cache after the switch.
+pub(crate) fn reserve_rr() {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        if !auto_trim_on()
+            || std::env::var("VICTORY_DLSS_RR_PRETRIM").is_ok_and(|v| v.trim() == "0")
+        {
+            return;
+        }
+        with_mips(|m| {
+            let before = m.store.kept_bytes;
+            let cap = effective_kept_cap().min(256 << 20);
+            KEPT_DYNAMIC_CAP.fetch_min(cap, Relaxed);
+            m.store.trim(cap);
+            tracing::info!(
+                before_mb = before >> 20,
+                after_mb = m.store.kept_bytes >> 20,
+                "DLSS RR: trimmed idle mip handles before initialization"
+            );
+        });
+    });
+}
+
 fn effective_kept_cap() -> u64 {
     let max_cap = kept_cap();
     if auto_trim_on() {
@@ -4388,6 +4434,22 @@ pub(crate) fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn mip_allocations_are_zeroed_and_outside_the_title_window() {
+        let end = victory_vk::mem::sparse::POOL_BASE + victory_vk::mem::sparse::POOL_SIZE;
+        for cap in [4096, 65536, 2 << 20] {
+            let at = os_alloc(cap).expect("allocate a mip block");
+            assert!(at as u64 >= end);
+            assert_eq!(at % 4096, 0);
+            // SAFETY: os_alloc committed this whole private block.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, cap) };
+            assert!(bytes.iter().all(|&b| b == 0));
+            bytes.fill(0xa5);
+            os_free(at, cap);
+        }
+    }
 
     #[test]
     fn handles_have_their_shape_and_generations_move_on() {

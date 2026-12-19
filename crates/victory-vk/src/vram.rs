@@ -14,7 +14,7 @@ pub fn priority(site: Site) -> Option<f32> {
     // 325-335 without).
     Some(match site {
         Site::Sparse => 0.25,
-        Site::Images => 0.75,
+        Site::Images | Site::Scratch => 0.75,
         // Keep RT BLAS/TLAS slabs, RT build scratch, and descriptor buffers
         // above cold image arenas (0.75) so WDDM never demotes active RT
         // structures over PCIe near the VRAM budget.
@@ -34,10 +34,12 @@ pub enum Site {
     Images = 2,
     /// The memory path's sparse pool blocks (`mem::sparse`).
     Sparse = 3,
+    /// Dedicated upscaling and E5 images outside the arena.
+    Scratch = 4,
 }
 
-const NAMES: [&str; 4] = ["buffers", "bar", "images", "sparse"];
-static LIVE: [AtomicI64; 4] = [const { AtomicI64::new(0) }; 4];
+const NAMES: [&str; 5] = ["buffers", "bar", "images", "sparse", "scratch"];
+static LIVE: [AtomicI64; NAMES.len()] = [const { AtomicI64::new(0) }; NAMES.len()];
 
 pub fn made(site: Site, bytes: u64) {
     LIVE[site as usize].fetch_add(bytes as i64, Relaxed);

@@ -400,7 +400,7 @@ impl Side {
         // An R9G9B9E5 output (which the cards can't store to) is written
         // through an RGBA16F scratch, packed into it after the evaluation.
         let scratch = if packs_rgb9e5(b, out)? {
-            Some(sl::record::scratch(b, out)?)
+            Some(sl::record::scratch(b, out, self.queue)?)
         } else if aspects_of(out.format) != vk::ImageAspectFlags::COLOR
             || !out.desc.usage.contains(vk::ImageUsageFlags::STORAGE)
             || !format_can(b, out.format, vk::FormatFeatureFlags::STORAGE_IMAGE)
@@ -638,6 +638,8 @@ impl Side {
             sl::once!(warn, "DLSS: an upscaling was left to the title: {why}");
             "DLSS's options or constants were refused"
         })?;
+        // Keep an SR use alive even on a partial recording / packing failure.
+        self.rr_keep.push(sl::sr_list(&p));
         let mut tags: Vec<abi::ResourceTag> = resources
             .iter_mut()
             .map(|(r, kind, size)| {
@@ -818,7 +820,7 @@ impl Side {
         // An R9G9B9E5 output (no blit destination on the cards) is scaled
         // into the RGBA16F scratch, then packed into it.
         let scratch = if packs_rgb9e5(b, &dst)? {
-            Some(sl::record::scratch(b, &dst)?)
+            Some(sl::record::scratch(b, &dst, self.queue)?)
         } else {
             None
         };

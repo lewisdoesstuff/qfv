@@ -143,6 +143,7 @@ pub(crate) fn view_as(
 /// packed into the output (`victory_vk::list::rgb9e5`).
 #[derive(Clone, Copy)]
 pub(crate) struct Scratch {
+    bytes: u64,
     pub(crate) image: vk::Image,
     pub(crate) memory: vk::DeviceMemory,
     /// A storage view of the whole image.
@@ -177,8 +178,36 @@ static SCRATCH: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 /// are. Its contents never carry from one use to the next: each use takes
 /// it from `UNDEFINED` (so no list has to know whether another put it in
 /// `GENERAL` yet).
-pub(crate) fn scratch(b: &'static Backend, out: &Arc<TexImage>) -> Result<Scratch, &'static str> {
+pub(crate) fn scratch(
+    b: &'static Backend,
+    out: &Arc<TexImage>,
+    queue: victory_vk::submit::QueueKind,
+) -> Result<Scratch, &'static str> {
     let extent = [out.desc.extent.width, out.desc.extent.height];
+    // Both passes discard before writing and finish packing before the
+    // next pass. Only reuse on the graphics queue, where those barriers
+    // order the two uses. The stand-in cache retains both sets of owners.
+    if queue == victory_vk::submit::QueueKind::Graphics
+        && crate::vklist::e5_targets::on()
+        && crate::toggled!("VICTORY_VK_E5_SHARE", on)
+        && let Ok(s) = crate::vklist::e5_targets::stand_in(
+            b,
+            out,
+            vk::Extent2D {
+                width: extent[0],
+                height: extent[1],
+            },
+        )
+    {
+        super::once!(info, ?extent, "DLSS: sharing the graphics E5 stand-in");
+        return Ok(Scratch {
+            bytes: 0, // Borrowed. The stand-in owns and accounts for both images.
+            image: s.rgba,
+            memory: s.rgba_memory,
+            view: s.rgba_storage,
+            extent,
+        });
+    }
     let mut kept = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
     for k in kept.iter_mut() {
         k.owners.retain(|o| o.strong_count() > 0);
@@ -199,6 +228,7 @@ pub(crate) fn scratch(b: &'static Backend, out: &Arc<TexImage>) -> Result<Scratc
                         dev.device.destroy_image_view(s.view, None);
                         dev.device.destroy_image(s.image, None);
                         dev.device.free_memory(s.memory, None);
+                        victory_vk::vram::freed(victory_vk::vram::Site::Scratch, s.bytes);
                     }
                 }
             }),
@@ -309,7 +339,9 @@ fn make_scratch(b: &'static Backend, extent: [u32; 2]) -> Result<Scratch, &'stat
             return Err("vkCreateImageView failed");
         }
     };
+    victory_vk::vram::made(victory_vk::vram::Site::Scratch, req.size);
     Ok(Scratch {
+        bytes: req.size,
         image,
         memory,
         view,

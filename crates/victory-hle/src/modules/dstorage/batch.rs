@@ -85,10 +85,10 @@ fn env_num(name: &str, default: u64, range: std::ops::RangeInclusive<u64>) -> u6
 /// The engine's bounds.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Config {
-    /// Reads in flight at most (`VICTORY_DSTORAGE_IO_QD`, 1-256, default 8).
+    /// Reads in flight at most (`VICTORY_DSTORAGE_IO_QD`, 1-256).
     pub(super) qd: usize,
     /// Bytes of buffers held by reads in flight or done and not yet taken
-    /// (`VICTORY_DSTORAGE_IO_MB`, 4-512, default 12 MiB). One read alone
+    /// (`VICTORY_DSTORAGE_IO_MB`, 4-512). One read alone
     /// may pass it.
     pub(super) cap: usize,
     /// Pending reads of one file are merged (`VICTORY_DSTORAGE_IO_COALESCE`,
@@ -105,10 +105,23 @@ pub(super) struct Config {
 
 impl Config {
     fn from_env() -> Config {
-        let cap = (env_num("VICTORY_DSTORAGE_IO_MB", 12, 4..=512) as usize) << 20;
+        // When the prefetch queue runs out of space the workers must do
+        // their own file reads. Keep more requests ahead of the decoders
+        // during a drive. Explicit bounds still take precedence.
+        let ahead = env_flag("VICTORY_DSTORAGE_READ_AHEAD");
+        let cap = (env_num(
+            "VICTORY_DSTORAGE_IO_MB",
+            if ahead { 48 } else { 12 },
+            4..=512,
+        ) as usize)
+            << 20;
         let span = env_num("VICTORY_DSTORAGE_IO_SPAN_KB", 1024, 64..=16384) << 10;
         Config {
-            qd: env_num("VICTORY_DSTORAGE_IO_QD", 8, 1..=256) as usize,
+            qd: env_num(
+                "VICTORY_DSTORAGE_IO_QD",
+                if ahead { 16 } else { 8 },
+                1..=256,
+            ) as usize,
             cap,
             coalesce: env_flag("VICTORY_DSTORAGE_IO_COALESCE"),
             gap: env_num("VICTORY_DSTORAGE_IO_GAP_KB", 32, 0..=1024) << 10,

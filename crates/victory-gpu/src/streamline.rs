@@ -288,6 +288,7 @@ static PLAN: OnceLock<Plan> = OnceLock::new();
 
 /// DLSS's per-feature functions, fetched once the device is set.
 struct Functions {
+    dlss_state: Option<abi::SlDlssdGetState>,
     dlss_optimal: abi::SlDlssGetOptimalSettings,
     dlss_set_options: abi::SlDlssSetOptions,
 }
@@ -1151,6 +1152,9 @@ fn functions(sl: &Sl) -> Result<Functions, String> {
     // SAFETY: the functions of those names have the header's signatures.
     unsafe {
         Ok(Functions {
+            dlss_state: function(c"slDLSSGetState")
+                .ok()
+                .map(|f| std::mem::transmute::<*mut c_void, abi::SlDlssdGetState>(f)),
             dlss_optimal: std::mem::transmute::<*mut c_void, abi::SlDlssGetOptimalSettings>(
                 function(c"slDLSSGetOptimalSettings")?,
             ),
@@ -1331,8 +1335,8 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
 });
 
 /// An evaluation of `feature` follows: whether it switched from the other
-/// (its history is stale: reset), and after [`IDLE_FREE_AFTER`] in a row the
-/// other's resources are freed (it is made again on its next evaluation).
+/// (its history is stale: reset). Release idle RR after [`IDLE_FREE_AFTER`].
+/// SR can go earlier, once an RR evaluation succeeds and SR lists retire.
 fn note_feature(calls: &mut Calls, feature: u32) -> bool {
     let switched = calls.last_feature.is_some_and(|f| f != feature);
     if calls.last_feature == Some(feature) {
@@ -1342,6 +1346,7 @@ fn note_feature(calls: &mut Calls, feature: u32) -> bool {
         calls.run = 1;
     }
     if calls.run == IDLE_FREE_AFTER
+        && (feature == abi::FEATURE_DLSS || !early_sr_release())
         && RR_READY.load(Relaxed)
         && let Some(sl) = SL.get()
     {
@@ -1669,6 +1674,48 @@ pub(crate) fn prepare_rr(
     })
 }
 
+fn early_sr_release() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DLSS_RR_FREE_SR").map_or(true, |v| v.trim() != "0"))
+}
+
+// The executable holds a reference through its final submission. Prepared
+// serializes acquiring one against the RR strong-count check.
+#[cfg(feature = "vk")]
+static SR_LISTS: OnceLock<std::sync::Arc<()>> = OnceLock::new();
+
+#[cfg(feature = "vk")]
+pub(crate) fn sr_list(_p: &Prepared) -> std::sync::Arc<()> {
+    SR_LISTS.get_or_init(Default::default).clone()
+}
+
+#[cfg(feature = "vk")]
+pub(crate) fn rr_evaluated(p: &mut Prepared) {
+    let calls = &mut p._calls;
+    if p.feature != abi::FEATURE_DLSS_RR
+        || !early_sr_release()
+        || calls.last.is_none()
+        || SR_LISTS
+            .get()
+            .is_some_and(|a| std::sync::Arc::strong_count(a) > 1)
+    {
+        return;
+    }
+    let Some(sl) = SL.get() else { return };
+    let _ngx = ngx_lock();
+    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
+    // SAFETY: no recorded or in-flight list can still use SR.
+    let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
+    if code == abi::RESULT_OK {
+        calls.last = None;
+    }
+    tracing::info!(
+        code,
+        evaluations = calls.run,
+        "DLSS RR: releasing idle SR after evaluation"
+    );
+}
+
 /// After RR's first evaluation: `slDLSSDGetState`'s VRAM estimate, once.
 pub(crate) fn rr_say_state() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1744,6 +1791,26 @@ pub(crate) fn used(up: &Upscale, i: usize) -> bool {
 
 /// A recorded evaluation, counted and (the first, and on a change) logged.
 pub(crate) fn recorded(up: &Upscale, p: &Prepared, code: i32, formats: &[i32]) {
+    if p.feature == abi::FEATURE_DLSS {
+        static STATE: std::sync::Once = std::sync::Once::new();
+        STATE.call_once(|| {
+            let Some(state) = FUNCTIONS.get().and_then(|f| f.dlss_state) else {
+                return;
+            };
+            let mut s = abi::DlssdState {
+                base: abi::BaseStructure::new(abi::DLSS_STATE, 1),
+                estimated_vram_usage_in_bytes: 0,
+            };
+            let _ngx = ngx_lock();
+            // SAFETY: SR's viewport and the version 1 DLSSState layout.
+            let code = unsafe { state(&p.viewport, &mut s) };
+            tracing::info!(
+                code,
+                vram_mb = s.estimated_vram_usage_in_bytes >> 20,
+                "DLSS SR: slDLSSGetState after the first evaluation"
+            );
+        });
+    }
     let all = EVALUATED.fetch_add(1, Relaxed) + 1;
     // Main 12-12 (the DLSS brightness sawtooth): how often the title asks
     // for a history reset, and whether its jitter moves, every 10 s.
