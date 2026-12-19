@@ -11,7 +11,7 @@
 //!
 //! Now a request's read starts when the title submits it: the scheduler
 //! hands every submitted file read that qualifies ([`Engine::want`]) to this
-//! module's thread, which keeps up to `VICTORY_DSTORAGE_IO_QD` (default 32)
+//! module's thread, which keeps up to `VICTORY_DSTORAGE_IO_QD` (default 12)
 //! overlapped reads in flight on an I/O completion port and harvests their
 //! completions in batches (`GetQueuedCompletionStatusEx`). Pending reads of
 //! one file whose ranges lie within [`Config::gap`] of each other (default
@@ -37,7 +37,7 @@
 //!   (the workers' own reads, `io::read_at`, tag their event so the port
 //!   never sees them);
 //! - bytes held by reads in flight or done and not yet taken are bounded
-//!   (`VICTORY_DSTORAGE_IO_MB`, default 32 MiB), and idle buffers are pooled
+//!   (`VICTORY_DSTORAGE_IO_MB`, default 192 MiB), and idle buffers are pooled
 //!   up to [`IDLE_MAX_BYTES`];
 //! - a worker never waits for a read that was not issued, so nothing here
 //!   can hold a request back; a read short of the request (end of file, an
@@ -109,9 +109,15 @@ impl Config {
         // their own file reads. Keep more requests ahead of the decoders
         // during a drive. Explicit bounds still take precedence.
         let ahead = env_flag("VICTORY_DSTORAGE_READ_AHEAD");
+        // 12-19 (4K city drive, the same exe): at 48 MiB and depth 16 the
+        // byte cap stopped the reader 66,195 times in a run and the workers
+        // read 124,711 requests themselves (2.5 of them busy reading); at
+        // 192 MiB and depth 12: 1,523 and 74,691 (1.8), and a mip change
+        // took 164 ms from asked to shown for 191. The depth stays low: a
+        // deeper queue than ~12 lost more than it gained (12-18).
         let cap = (env_num(
             "VICTORY_DSTORAGE_IO_MB",
-            if ahead { 48 } else { 12 },
+            if ahead { 192 } else { 12 },
             4..=512,
         ) as usize)
             << 20;
@@ -119,7 +125,7 @@ impl Config {
         Config {
             qd: env_num(
                 "VICTORY_DSTORAGE_IO_QD",
-                if ahead { 16 } else { 8 },
+                if ahead { 12 } else { 8 },
                 1..=256,
             ) as usize,
             cap,
@@ -128,6 +134,99 @@ impl Config {
             span: span.min(cap as u64),
         }
     }
+}
+
+/// `VICTORY_DSTORAGE_IO_DIRECT` (on unless `0`): the engine reads a file
+/// through a second handle of it opened `FILE_FLAG_NO_BUFFERING`
+/// ([`direct_handle`]).
+///
+/// **Why.** A buffered handle's overlapped `ReadFile` is not asynchronous
+/// when the bytes are not in the system file cache: the cache manager pages
+/// them in on the calling thread. So the engine's one thread read one span
+/// at a time whatever its depth: 12-19 (4K city drive) ~1,000 reads a second
+/// at a mean depth of 2.7 of 12, with nothing left of the byte cap in the
+/// way, while a 48 KiB read of the same file takes 0.39 ms on the drive
+/// (2,550 a second at depth 1); the workers got ahead of it and read
+/// ~75,000 requests a run themselves, and a request waited ~240 ms. An
+/// unbuffered read is queued to the drive and its packet comes later: the
+/// depth is real. The bytes no longer pass through the file cache (the
+/// workers' own reads still do).
+///
+/// An unbuffered read's offset, length and buffer are multiples of
+/// [`SECTOR`]: the span is widened to them and its requests take their part
+/// ([`Aligned`]).
+pub(super) fn direct_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_flag("VICTORY_DSTORAGE_IO_DIRECT"))
+}
+
+/// What unbuffered reads are aligned to: a multiple of every drive's sector
+/// (512 or 4096 bytes).
+const SECTOR: usize = 4096;
+
+/// A span of `len` bytes at `lo` widened to [`SECTOR`]s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Aligned {
+    /// The read's offset in the file.
+    at: u64,
+    /// The span's first byte in the read.
+    head: usize,
+    /// The read's length.
+    read: usize,
+}
+
+impl Aligned {
+    fn of(lo: u64, len: usize) -> Aligned {
+        let at = lo & !(SECTOR as u64 - 1);
+        let head = (lo - at) as usize;
+        Aligned {
+            at,
+            head,
+            read: (head + len).next_multiple_of(SECTOR),
+        }
+    }
+
+    /// Bytes of buffer the read needs: itself and room to start it at a
+    /// [`SECTOR`] of the buffer's memory.
+    fn room(&self) -> usize {
+        self.read + SECTOR
+    }
+}
+
+/// Bytes of buffer a read of `len` bytes at `lo` needs.
+fn room_of(direct: bool, lo: u64, len: usize) -> usize {
+    if direct {
+        Aligned::of(lo, len).room()
+    } else {
+        len
+    }
+}
+
+/// A second handle of the open file `handle` for unbuffered overlapped
+/// reads, or none ([`direct_on`] off, or the file takes no such open).
+pub(super) fn direct_handle(handle: usize) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, ReOpenFile,
+    };
+    const GENERIC_READ: u32 = 0x8000_0000;
+    if !direct_on() {
+        return None;
+    }
+    // SAFETY: an open file handle; the new handle is ours.
+    let h = unsafe {
+        ReOpenFile(
+            handle as HANDLE,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+        )
+    };
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns.
+    Some(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(h) })
 }
 
 /// Pending reads looked at for merging with the next one.
@@ -275,6 +374,8 @@ pub(super) struct Want {
     /// The lane's priority class (2 first).
     pub(super) class: usize,
     pub(super) handle: usize,
+    /// `handle` is an unbuffered one ([`direct_handle`]).
+    pub(super) direct: bool,
     /// Our file object, held while a read of it is in flight (0: none).
     pub(super) file: usize,
     pub(super) offset: u64,
@@ -300,10 +401,18 @@ struct Op {
     /// The buffer (a class's size: what [`Pool::reserve`] counted for it),
     /// and the bytes read into it.
     data: Vec<u8>,
+    /// Bytes of buffer it needs ([`room_of`]).
     len: usize,
+    /// Bytes to read ...
+    read: usize,
+    /// ... of which the first `head` are before the span (an unbuffered
+    /// read's widening), into the buffer from `pad` on.
+    head: usize,
+    pad: usize,
+    direct: bool,
     handle: usize,
     file: usize,
-    /// Requests served: sequence number, where in the read, bytes.
+    /// Requests served: sequence number, where in the span, bytes.
     members: Vec<(u64, usize, usize)>,
 }
 
@@ -559,6 +668,21 @@ impl Engine {
 
     /// The thread: issues what it can, then harvests packets.
     fn run(&self) {
+        // The title's threads' level (`THREAD_PRIORITY_HIGHEST`, 10): this
+        // thread only starts reads and hands their bytes on (0.1-0.3 s of
+        // processor time in 10 s), and every worker waiting for a read in
+        // flight waits for it. At normal priority (8), under processors
+        // full of threads at 9 and 10 (WPR 12-19), it was the one thing a
+        // read's completion waited for: run 12-19 with the workers at 10 had
+        // requests wait up to 12 s behind it. `VICTORY_DSTORAGE_IO_PRIORITY=0`:
+        // normal, as before.
+        if env_flag("VICTORY_DSTORAGE_IO_PRIORITY") {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
+            // SAFETY: a plain call on our own thread's pseudo-handle.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+        }
         let mut packets = [OVERLAPPED_ENTRY::default(); HARVEST];
         let mut cpu = super::prof::thread_cpu();
         loop {
@@ -739,8 +863,9 @@ impl Engine {
                 .max()
                 .unwrap_or(0);
             let len = (hi - lo) as usize;
+            let room = room_of(first.direct, lo, len);
             let held = self.pool.held.load(SeqCst);
-            if held != 0 && held + Pool::class_of(len).1 > self.cfg.cap {
+            if held != 0 && held + Pool::class_of(room).1 > self.cfg.cap {
                 // No room: back in front, in order, until a buffer is let go.
                 group.sort_unstable_by_key(|w| std::cmp::Reverse(w.seq));
                 for w in group {
@@ -763,9 +888,19 @@ impl Engine {
     /// One read of `len` bytes at `lo` for `group` (one file): its buffer
     /// counted held, its requests in flight, the operation live.
     fn plan_op(&self, st: &mut State, group: Vec<Want>, lo: u64, len: usize) -> *mut Op {
-        self.pool.reserve(Pool::class_of(len).1);
-        max_to(&self.stats.held_peak, self.pool.held.load(Relaxed) as u64);
         let first = group[0];
+        let room = room_of(first.direct, lo, len);
+        let aligned = if first.direct {
+            Aligned::of(lo, len)
+        } else {
+            Aligned {
+                at: lo,
+                head: 0,
+                read: len,
+            }
+        };
+        self.pool.reserve(Pool::class_of(room).1);
+        max_to(&self.stats.held_peak, self.pool.held.load(Relaxed) as u64);
         let members: Vec<(u64, usize, usize)> = group
             .iter()
             .map(|w| (w.seq, (w.offset - lo) as usize, w.len as usize))
@@ -796,14 +931,18 @@ impl Engine {
             overlapped: OVERLAPPED {
                 Anonymous: OVERLAPPED_0 {
                     Anonymous: OVERLAPPED_0_0 {
-                        Offset: lo as u32,
-                        OffsetHigh: (lo >> 32) as u32,
+                        Offset: aligned.at as u32,
+                        OffsetHigh: (aligned.at >> 32) as u32,
                     },
                 },
                 ..Default::default()
             },
             data: Vec::new(),
-            len,
+            len: room,
+            read: aligned.read,
+            head: aligned.head,
+            pad: 0,
+            direct: first.direct,
             handle: first.handle,
             file: first.file,
             members,
@@ -825,10 +964,15 @@ impl Engine {
             // from the `ReadFile` on we leave its buffer and OVERLAPPED alone.
             let started = unsafe {
                 (*op).data = self.pool.buffer(Pool::class_of((*op).len).1);
+                if (*op).direct {
+                    // An unbuffered read lands at a sector of the memory;
+                    // the buffer has a sector to spare ([`Aligned::room`]).
+                    (*op).pad = (*op).data.as_ptr().align_offset(SECTOR);
+                }
                 ReadFile(
                     (*op).handle as HANDLE,
-                    (*op).data.as_mut_ptr(),
-                    (*op).len as u32,
+                    (*op).data.as_mut_ptr().add((*op).pad),
+                    (*op).read as u32,
                     std::ptr::null_mut(),
                     &raw mut (*op).overlapped,
                 ) != 0
@@ -878,13 +1022,13 @@ impl Engine {
             if !matches!(e.slot, Slot::InFlight) {
                 continue;
             }
-            let got = bytes.saturating_sub(at).min(len);
+            let got = bytes.saturating_sub(op.head + at).min(len);
             if got < len {
                 self.stats.partial.fetch_add(1, Relaxed);
             }
             e.slot = Slot::Done(Got {
                 held: (got != 0).then(|| Arc::clone(&held)),
-                start: at,
+                start: op.pad + op.head + at,
                 len: got,
             });
         }
@@ -1119,10 +1263,83 @@ mod tests {
             lane: 7,
             class: 1,
             handle,
+            direct: false,
             file: 0,
             offset,
             len,
         }
+    }
+
+    /// A span widened to sectors holds it, starts at a sector and is whole
+    /// sectors long; an aligned span is not widened.
+    #[test]
+    fn aligned_spans_cover_their_bytes_in_whole_sectors() {
+        assert_eq!(
+            Aligned::of(0, 4096),
+            Aligned {
+                at: 0,
+                head: 0,
+                read: 4096
+            }
+        );
+        assert_eq!(
+            Aligned::of(8192, 1),
+            Aligned {
+                at: 8192,
+                head: 0,
+                read: 4096
+            }
+        );
+        assert_eq!(
+            Aligned::of(5000, 4096),
+            Aligned {
+                at: 4096,
+                head: 904,
+                read: 8192
+            }
+        );
+        let a = Aligned::of((7 << 32) + 4095, 2);
+        assert_eq!((a.at, a.head, a.read), (7 << 32, 4095, 8192));
+        assert_eq!(a.room(), 8192 + SECTOR);
+        assert_eq!(room_of(false, 5000, 4096), 4096);
+        assert_eq!(room_of(true, 5000, 4096), 8192 + SECTOR);
+    }
+
+    /// Reads through an unbuffered handle of the file land exactly as the
+    /// buffered ones do: unaligned offsets and lengths, merged spans, and a
+    /// read past the end of the file ends short.
+    #[test]
+    fn unbuffered_reads_land_exactly() {
+        let bytes = pattern((1 << 20) + 1234);
+        let (_d, f) = overlapped_file(&bytes);
+        let direct = direct_handle(f.as_raw_handle() as usize).expect("an unbuffered handle");
+        let h = direct.as_raw_handle() as usize;
+        let engine = Stopping(Engine::start(cfg(8, true)).unwrap());
+        assert!(engine.0.associate(h));
+        let mut wants: Vec<Want> = (0..20u64)
+            .map(|k| want(k, h, (k * 7 % 20) * 5000 + 13, 4097))
+            .collect();
+        wants.extend((0..10u64).map(|k| want(100 + k, h, 300_001 + k * 70_000, 3000)));
+        // The file's last bytes, and a read that runs 1,000 past its end.
+        wants.push(want(200, h, (1 << 20) + 1000, 234));
+        wants.push(want(201, h, (1 << 20) + 234, 2000));
+        for w in &mut wants {
+            w.direct = true;
+        }
+        engine.0.want(wants.clone());
+        engine.0.settle();
+        for w in &wants {
+            let got = engine.0.take(w.seq).expect("issued");
+            let at = w.offset as usize;
+            let end = (at + w.len as usize).min(bytes.len());
+            assert_eq!(got.bytes(), &bytes[at..end], "seq {}", w.seq);
+        }
+        let s = &engine.0.stats;
+        assert_eq!(s.errors.load(Relaxed), 0);
+        assert_eq!(s.partial.load(Relaxed), 1, "the read past the end");
+        assert!(s.coalesced_reads.load(Relaxed) >= 1);
+        assert_eq!(engine.0.entries(), 0);
+        assert_eq!(engine.0.pool.held.load(Relaxed), 0, "every buffer let go");
     }
 
     #[test]

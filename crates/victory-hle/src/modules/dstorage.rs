@@ -156,12 +156,26 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     // Reads of it issued ahead (`batch`) once the handle is on the port.
     let iocp = io::on() && batch::associate(file.as_raw_handle() as usize);
+    // The engine's reads go through an unbuffered handle of the file when
+    // it takes one (`batch::direct_on`); the workers' own stay on `file`.
+    let direct = iocp
+        .then(|| batch::direct_handle(file.as_raw_handle() as usize))
+        .flatten()
+        .filter(|d| batch::associate(d.as_raw_handle() as usize));
+    static DIRECT_SAID: AtomicBool = AtomicBool::new(false);
+    if iocp && !DIRECT_SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            direct = direct.is_some(),
+            "dstorage: reads issued ahead go through an unbuffered handle of the file (VICTORY_DSTORAGE_IO_DIRECT=0: the buffered one)"
+        );
+    }
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
         File {
             file,
             overlapped: io::on(),
             iocp,
+            direct,
         },
     );
     WALLS_FILES
@@ -287,6 +301,9 @@ struct File {
     /// Associated with `batch`'s completion port: its requests' reads are
     /// issued ahead when they are submitted.
     iocp: bool,
+    /// A second handle of the file, unbuffered, for those reads
+    /// (`batch::direct_handle`); closed with the file.
+    direct: Option<std::os::windows::io::OwnedHandle>,
 }
 
 /// A reference on our file object at `file`, for a read of it in flight
@@ -333,7 +350,11 @@ fn prefetch_want(
         seq,
         lane,
         class,
-        handle: file.file.as_raw_handle() as usize,
+        handle: file
+            .direct
+            .as_ref()
+            .map_or(file.file.as_raw_handle(), |d| d.as_raw_handle()) as usize,
+        direct: file.direct.is_some(),
         file: request.source as usize,
         offset: request.offset,
         len: request.source_size,
@@ -899,18 +920,33 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
 /// processors the title leaves idle (Windows' starvation boost still runs a
 /// ready worker that has waited about 4 s). Applied once, at the worker's
 /// start: a boot-time switch.
+///
+/// `=2`: `THREAD_PRIORITY_HIGHEST`, the title's own threads' level (10).
+/// WPR 12-19 (4K city drive, 6 s of a lap): the eleven workers ran
+/// 10-42 ms a second each and were ready, waiting for a processor,
+/// 52-143 ms: ~230 ms a second of work behind ~1,230 ms of waiting, with
+/// every processor taken by threads at 9 and 10. Normal priority (8) is
+/// still under those and changed nothing (run of the same day).
 fn below_normal() {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_PRIORITY").is_none_or(|v| v != "0")) {
+    static LEVEL: OnceLock<i32> = OnceLock::new();
+    let level = *LEVEL.get_or_init(|| {
+        match std::env::var("VICTORY_DSTORAGE_PRIORITY")
+            .as_deref()
+            .map(str::trim)
+        {
+            Ok("0") => 0,
+            Ok("2") => 2,
+            _ => -1,
+        }
+    });
+    if level == 0 {
         return;
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
         // SAFETY: a plain call on our own thread's pseudo-handle.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        unsafe { SetThreadPriority(GetCurrentThread(), level) };
     }
 }
 
