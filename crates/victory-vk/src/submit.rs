@@ -2401,10 +2401,26 @@ impl Shared {
         let waits = [op.done];
         let swaps = [op.swapchain];
         let indices = [op.index];
-        let info = vk::PresentInfoKHR::default()
+        let mut info = vk::PresentInfoKHR::default()
             .wait_semaphores(&waits)
             .swapchains(&swaps)
             .image_indices(&indices);
+        // DLSS Frame Generation (`crate::fg`): a metered present names its
+        // batch (`VK_NV_present_metering`, only where the device has it on).
+        let meter = op
+            .pace
+            .filter(|p| {
+                p.batch != 0
+                    && self
+                        .dev
+                        .enabled
+                        .iter()
+                        .any(|e| e == crate::fg::PRESENT_METERING_EXT)
+            })
+            .map(|p| crate::fg::SetPresentConfig::new(p.batch));
+        if let Some(m) = &meter {
+            info.p_next = std::ptr::from_ref(m).cast();
+        }
         // SAFETY: `queue` is either under `gfx_queue` or the dedicated
         // `present` queue owned exclusively by the `vk-present` thread; the
         // swapchain and the semaphore are live (`Backend::present` re-makes or
@@ -2431,6 +2447,15 @@ impl Shared {
             PRES_WAIT_TL_NS.fetch_add(t_gate.elapsed().as_nanos() as u64, Ordering::Relaxed);
             crate::pace::add_since(crate::pace::P::PresentGateNs, t_gate);
         }
+        // DLSS Frame Generation: CPU spacing (no metering) waits for this
+        // present's turn once the card has run its blit (the gate above).
+        match &op.pace {
+            Some(p) if meter.is_none() => {
+                crate::fg::wait_turn(p, self.present_q.as_ref().map_or(0, |q| q.unissued()))
+            }
+            Some(_) => {}
+            None => crate::fg::unpaced(),
+        }
         let sent_last = self.tl[qi].completed(&self.dev).unwrap_or(0);
         note_ahead(
             &PRES_AHEAD,
@@ -2450,6 +2475,14 @@ impl Shared {
         crate::list::card_gap::host(crate::list::card_gap::Host::PresentKhr, t_khr);
         drop(lk);
         drop(sc);
+        if let Some(p) = &op.pace {
+            let p = if meter.is_none() {
+                crate::fg::Pace { batch: 0, ..*p }
+            } else {
+                *p
+            };
+            crate::fg::presented(&p, std::time::Instant::now());
+        }
         PRES_KHR_NS.fetch_add(t_khr.elapsed().as_nanos() as u64, Ordering::Relaxed);
         crate::pace::add_since(crate::pace::P::PresKhrNs, t_khr);
         crate::pace::add(crate::pace::P::PresKhrCalls, 1);

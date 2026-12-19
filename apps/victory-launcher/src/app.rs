@@ -14,7 +14,7 @@ use crate::cache_check;
 use crate::config::{
     self, FpsCap, FpsLimit, HdrMode, PresentMode, Preset, Resolution, Settings, ShaderMode,
 };
-use crate::dlss::{self, DlssMode, DlssPreset};
+use crate::dlss::{self, DlssFrameGen, DlssMode, DlssPreset};
 use crate::game_settings;
 use crate::graphics::{self, GraphicsPreset, Upscaler, WaterReflectionRes};
 use crate::launch;
@@ -1257,9 +1257,22 @@ impl App {
                     RR_NOTE,
                     &mut s.dlss_rr,
                 );
+                Self::divider(ui);
+                Self::row(ui, "DLSS Frame Generation", FG_NOTE, |ui| {
+                    egui::ComboBox::from_id_salt("dlss-fg")
+                        .width(240.0)
+                        .selected_text(s.dlss_fg.label())
+                        .show_ui(ui, |ui| {
+                            for f in DlssFrameGen::ALL {
+                                ui.selectable_value(&mut s.dlss_fg, f, f.label());
+                            }
+                        });
+                });
                 // Ticked, with an SDK that has only Super Resolution's
-                // files: the same download fetches the other two.
+                // files: the same download fetches the others.
                 let rr_missing = s.dlss_rr && sdk.as_deref().is_some_and(|d| !dlss::dir_has_rr(d));
+                let fg_missing = s.dlss_fg != DlssFrameGen::Off
+                    && sdk.as_deref().is_some_and(|d| !dlss::dir_has_fg(d));
                 Self::divider(ui);
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| match &sdk {
@@ -1280,11 +1293,17 @@ impl App {
                     ui.add_space(4.0);
                     badge(ui, RR_MISSING, AMBER);
                 }
-                if sdk.is_none() || rr_missing {
+                if fg_missing {
+                    ui.add_space(4.0);
+                    badge(ui, FG_MISSING, AMBER);
+                }
+                if sdk.is_none() || rr_missing || fg_missing {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let label = if downloading {
                             "Downloading..."
+                        } else if sdk.is_some() && !rr_missing {
+                            "Download Frame Generation files"
                         } else if sdk.is_some() {
                             "Download Ray Reconstruction files"
                         } else {
@@ -2203,6 +2222,9 @@ const DLAA_NOTE: &str = "Native resolution (sharpest, heaviest). Falls back to Q
 const RR_NOTE: &str = "Denoises and upscales in one pass (Vulkan backend). Falls back to Super Resolution where it can't run.";
 
 const RR_MISSING: &str = "Ray Reconstruction files not installed: Super Resolution is used";
+const FG_MISSING: &str =
+    "Frame Generation files not installed: frames are shown as the game makes them";
+const FG_NOTE: &str = "Shows 2, 3 or 4 frames for each one the game makes. 3x and 4x need an RTX 50 card (the game uses the most your card supports). Best with VSync on and a VRR display. Adds a little latency. Off with HDR10 output for now.";
 
 const BINDINGS_NOTE: &str = "Format: Control = Key, Key (one per line).\nSupports Mouse4, Mouse5, scroll wheel, and look Sensitivity (default 0.135).";
 

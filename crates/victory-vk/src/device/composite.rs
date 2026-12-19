@@ -1218,6 +1218,7 @@ mod tests {
             watch: None,
             value: 0,
             color_space: crate::hdr::COLOR_SPACE_SDR,
+            pace: None,
         };
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -1568,6 +1569,7 @@ mod tests {
                 watch: None,
                 value: 0,
                 color_space: crate::hdr::COLOR_SPACE_HDR10,
+                pace: None,
             };
             dev.once(|cb| crate::device::present::record_flip(d, cb, &op))
                 .unwrap();

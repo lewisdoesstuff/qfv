@@ -1478,7 +1478,12 @@ fn flip(
     // thread waiting for the card), as D3D12's wait on its fence. The
     // difference of one atomic total, read on this (the presenting) thread.
     let waited = victory_vk::submit::present_wait_total_ns();
-    let presented = b.present_planes(frame as u32, src, ui);
+    // DLSS Frame Generation (`VICTORY_DLSS_G`): the generated frames, then
+    // this one; a frame it does not take is flipped as always.
+    let presented = match crate::streamline::fg::try_flip(b, frame, t.id(), src, ui) {
+        Ok(r) => r,
+        Err((src, ui)) => b.present_planes(frame as u32, src, ui),
+    };
     let waited = victory_vk::submit::present_wait_total_ns().saturating_sub(waited);
     if waited >= 1000 {
         crate::frame_line::vk_submission_us(1, waited / 1000);

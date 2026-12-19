@@ -32,6 +32,8 @@ pub(crate) mod bench_cbv;
 pub mod desc;
 pub mod device;
 pub mod error;
+/// DLSS Frame Generation's present side (pacing, metering, the vk-warp seam).
+pub mod fg;
 pub mod fmt;
 /// Native HDR10 output (Wave B): the colour math of the flip's HDR10 paths.
 pub mod hdr;

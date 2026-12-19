@@ -303,6 +303,23 @@ fn hdr_said(
     }
 }
 
+/// How [`Backend::present_inner`] treats one flip.
+#[derive(Clone, Copy, Debug)]
+struct FlipOpts {
+    /// DLSS Frame Generation's pacing of this present (`None`: a plain flip).
+    pace: Option<crate::fg::Pace>,
+    /// The title's frame (counted by the N-2 pacing); `false` for a
+    /// generated image.
+    title: bool,
+}
+
+impl FlipOpts {
+    const TITLE: FlipOpts = FlipOpts {
+        pace: None,
+        title: true,
+    };
+}
+
 /// What `present` did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Presented {
@@ -736,10 +753,71 @@ impl Backend {
         ui: Option<FlipPlane>,
     ) -> Result<Presented> {
         let t0 = std::time::Instant::now();
-        let r = self.present_inner(frame, src, ui);
+        let r = self.present_inner(frame, src, ui, FlipOpts::TITLE);
         crate::pace::add_since(crate::pace::P::FlipNs, t0);
         crate::pace::add(crate::pace::P::Flips, 1);
         r
+    }
+
+    /// DLSS Frame Generation (victory-gpu `streamline::fg`): the title's
+    /// flip of frame `frame` as `gens` (generated images, each with its own
+    /// interface plane laid over, in order) and then `real` (the title's own
+    /// picture), each a flip of its own on the graphics queue and presented
+    /// in that order by the `vk-present` thread, paced by `pace` ([`crate::fg`]:
+    /// CPU spacing of `interval_ns`, or present metering of `batch`). The
+    /// title's pacing (frame N-2) counts title frames: only `real` is one.
+    /// A generated flip that cannot go (no image in time) is dropped, the
+    /// real one is still tried. Returns the real flip's outcome and how many
+    /// generated ones were queued.
+    pub fn present_fg(
+        &self,
+        frame: u32,
+        gens: Vec<(FlipSource, Option<FlipPlane>)>,
+        real: FlipSource,
+        real_ui: Option<FlipPlane>,
+        pace: crate::fg::Pace,
+    ) -> Result<(Presented, u32)> {
+        let t0 = std::time::Instant::now();
+        let mut queued = 0u32;
+        let group = gens.len() as u32 + 1;
+        for (i, (src, ui)) in gens.into_iter().enumerate() {
+            let opts = FlipOpts {
+                pace: Some(crate::fg::Pace {
+                    generated: true,
+                    left: group - i as u32,
+                    ..pace
+                }),
+                title: false,
+            };
+            match self.present_inner(frame, src, ui, opts)? {
+                Presented::Queued(_) => queued += 1,
+                Presented::Skipped(why) => {
+                    crate::pace::add(crate::pace::P::FlipsSkipped, 1);
+                    static SAID: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 4 || n.is_power_of_two() {
+                        tracing::info!(
+                            frame,
+                            times = n + 1,
+                            "vk: a generated flip was dropped: {why}"
+                        );
+                    }
+                }
+            }
+        }
+        let opts = FlipOpts {
+            pace: Some(crate::fg::Pace {
+                generated: false,
+                left: 1,
+                ..pace
+            }),
+            title: true,
+        };
+        let r = self.present_inner(frame, real, real_ui, opts);
+        crate::pace::add_since(crate::pace::P::FlipNs, t0);
+        crate::pace::add(crate::pace::P::Flips, 1);
+        r.map(|p| (p, queued))
     }
 
     fn present_inner(
@@ -747,6 +825,7 @@ impl Backend {
         frame: u32,
         src: FlipSource,
         ui: Option<FlipPlane>,
+        opts: FlipOpts,
     ) -> Result<Presented> {
         use crate::device::present::{Acquired, OverlayCopy, PresentOp};
         let mut g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
@@ -794,9 +873,15 @@ impl Backend {
         // the skip, a flip that finds the previous present still in the
         // driver after a moment is not shown: the frame goes on, the
         // present thread shows a newer one once the driver lets it.
-        let skip = crate::submit::present_skip();
+        // DLSS Frame Generation: `M + 1` flips of one title frame in a row,
+        // so the run-ahead is the swapchain's spare images, uncapped, and no
+        // flip is skipped (the generated ones are paced on the thread).
+        let fg = opts.pace.is_some();
+        let skip = crate::submit::present_skip() && !fg;
         let limit = if skip { PRESENT_SKIP_NS } else { FLIP_WAIT_NS };
-        let ahead = if crate::submit::present_wait_before_khr() {
+        let ahead = if fg {
+            f.sc.present_ahead_fg()
+        } else if crate::submit::present_wait_before_khr() {
             f.sc.present_ahead()
         } else {
             0
@@ -1045,6 +1130,7 @@ impl Backend {
             done: f.sc.render_done[index as usize],
             value: 0,
             color_space: src.color_space,
+            pace: opts.pace,
             ui: ui.as_ref().map(|(draw, _, _)| *draw),
             overlay: overlay.as_ref().map(|ov| OverlayCopy {
                 buffer: ov.buffer.buffer(),
@@ -1088,6 +1174,11 @@ impl Backend {
         }
         if let (Some(slot), Some(Ok(w))) = (slot, f.watch.as_mut()) {
             w.queued(slot, e, u64::from(frame));
+        }
+        // The title's pacing counts title frames: a generated flip passes
+        // before its real one (the same queue, in order).
+        if !opts.title {
+            return Ok(Presented::Queued(e));
         }
         f.frames.push_back(e);
         self.compile.on_frame(frame as u64);

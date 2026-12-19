@@ -293,7 +293,29 @@ impl Side {
             return;
         }
         let frame = crate::frame::current();
-        // The camera.
+        if let Some(v) = self.read_view(frame) {
+            rr::publish_view(v);
+            if crate::streamline::fg::taking() {
+                crate::streamline::fg::note_view(v);
+            }
+        }
+        self.rr_snapshot_hits(frame);
+    }
+
+    /// DLSS Frame Generation without RR: the reflections' camera only.
+    pub(super) fn fg_on_reflections(&mut self) {
+        self.flush_deferred();
+        if self.failed.is_some() || !matches!(self.phase, Phase::Open(_)) {
+            return;
+        }
+        if let Some(v) = self.read_view(crate::frame::current()) {
+            crate::streamline::fg::note_view(v);
+        }
+    }
+
+    /// The camera of the reflections' view block, read at frame `frame`.
+    fn read_view(&mut self, frame: u64) -> Option<rr::RrView> {
+        let mut out = None;
         match self.rr_view_at(rr::VIEW_TABLE, rr::VIEW_DWORDS) {
             Some(crate::descriptor::View::Constant(addr, size))
                 if size as usize >= rr::VIEW_WORDS * 4 && addr != 0 =>
@@ -311,7 +333,7 @@ impl Side {
                                 words = ?words,
                                 "DLSS RR: the first camera accepted (the reflections' view block, 120 words)"
                             );
-                            rr::publish_view(rr::RrView { frame, ..v });
+                            out = Some(rr::RrView { frame, ..v });
                         }
                         Err(why) => {
                             sl::once!(
@@ -331,7 +353,7 @@ impl Side {
                 );
             }
         }
-        self.rr_snapshot_hits(frame);
+        out
     }
 
     /// The hit-distance snapshot of [`Self::rr_on_reflections`].

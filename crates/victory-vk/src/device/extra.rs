@@ -34,6 +34,9 @@ pub struct Extra {
     pub graphics_queues: u32,
     /// Queues of the compute timeline's family made after the backend's own.
     pub compute_queues: u32,
+    /// Device extensions enabled only where the card has them (never a
+    /// refusal): DLSS Frame Generation's `VK_NV_present_metering`.
+    pub optional_device_exts: Vec<String>,
 }
 
 impl Extra {

@@ -329,6 +329,9 @@ impl Side {
     /// FidelityFX dispatch. An error leaves the list as it was for the
     /// title's own dispatch (at most a barrier more).
     pub(crate) fn record_dlss(&mut self, up: &Upscale) -> Result<(), &'static str> {
+        // DLSS Frame Generation: this frame's depth and motion vectors (and
+        // camera), before the upscale reads them.
+        self.record_fg_inputs(up);
         // Wave C: Ray Reconstruction first, when its switch is on and the
         // gate finds guides and a camera; SR otherwise (and on any error).
         if sl::rr_armed()

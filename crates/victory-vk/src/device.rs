@@ -1123,6 +1123,12 @@ impl Device {
                 enabled.push(n.clone());
             }
         }
+        // And those only where the card has them (present metering).
+        for n in &o.extra.optional_device_exts {
+            if has(n) && !enabled.iter().any(|e| e == n) {
+                enabled.push(n.clone());
+            }
+        }
         // AMD blocker 2 (12-16): the title's D24S8 (DXGI 44-47) on
         // D32_SFLOAT_S8_UINT where the card has no D24S8 depth attachment
         // (AMD), or with `VICTORY_VK_FORCE_D32S8=1`; and its depth bias in
@@ -1308,6 +1314,14 @@ impl Device {
         if bias_ctl.is_some() {
             bias_feat.p_next = dci.p_next as *mut c_void;
             dci.p_next = (&raw const bias_feat).cast();
+        }
+        // DLSS Frame Generation (victory-gpu `streamline::fg`): when its
+        // extras ask for `VK_NV_present_metering`, its feature is turned on
+        // too (`crate::fg`; not in ash 0.38, defined there by hand).
+        let mut meter_feat = crate::fg::PresentMeteringFeatures::new(true);
+        if enabled.iter().any(|e| e == crate::fg::PRESENT_METERING_EXT) {
+            meter_feat.p_next = dci.p_next as *mut c_void;
+            dci.p_next = (&raw const meter_feat).cast();
         }
         // SAFETY: valid create info; the feature chain lives in `feats`, the
         // diagnostics config in `dcfg`, both alive for the call.

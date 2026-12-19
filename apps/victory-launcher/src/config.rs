@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::dlss::{DlssMode, DlssPreset};
+use crate::dlss::{DlssFrameGen, DlssMode, DlssPreset};
 use crate::graphics::{
     DEFAULT_RENDER_SCALE_PCT, Graphics, GraphicsPreset, RENDER_SCALE_PCT, Upscaler,
 };
@@ -350,6 +350,10 @@ pub struct Settings {
     /// where not. Only with [`Settings::dlss`]; off by default.
     #[serde(default)]
     pub dlss_rr: bool,
+    /// `VICTORY_DLSS_G`: DLSS Frame Generation (frames shown per frame the
+    /// game makes). Only with [`Settings::dlss`]; off by default.
+    #[serde(default)]
+    pub dlss_fg: DlssFrameGen,
     /// `VICTORY_VSYNC=1`: the flip waits for the display's vertical blank.
     #[serde(default)]
     pub vsync: bool,
@@ -407,6 +411,7 @@ impl Default for Settings {
             dlss_mode: DlssMode::default(),
             dlss_preset: DlssPreset::default(),
             dlss_rr: false,
+            dlss_fg: DlssFrameGen::Off,
             vsync: false,
             hdr: HdrMode::Auto,
             fps_limit: FpsLimit::default(),
@@ -627,6 +632,7 @@ mod tests {
             dlss_mode: DlssMode::Performance,
             dlss_preset: DlssPreset::K,
             dlss_rr: true,
+            dlss_fg: DlssFrameGen::X4,
             vsync: true,
             hdr: HdrMode::Off,
             fps_limit: FpsLimit::Fps90,
@@ -656,6 +662,7 @@ mod tests {
         assert_eq!(t["dlss_mode"].as_str(), Some("performance"));
         assert_eq!(t["dlss_preset"].as_str(), Some("k"));
         assert_eq!(t["dlss_rr"].as_bool(), Some(true));
+        assert_eq!(t["dlss_fg"].as_str(), Some("4x"));
         assert_eq!(t["fps_limit"].as_str(), Some("fps90"));
         assert_eq!(t["graphics"]["grass_lod"].as_float(), Some(0.85));
         assert_eq!(
@@ -709,6 +716,7 @@ mod tests {
         assert_eq!(s.dlss_mode, DlssMode::Quality);
         assert_eq!(s.dlss_preset, DlssPreset::Default);
         assert!(!s.dlss_rr);
+        assert_eq!(s.dlss_fg, DlssFrameGen::Off);
         assert!(!s.vsync);
         assert_eq!(s.fps_limit, FpsLimit::Uncapped);
         assert!(s.generic_hid_pads);

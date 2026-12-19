@@ -4,8 +4,9 @@
 //!
 //! Nothing of NVIDIA's is shipped or built in: the download runs a
 //! PowerShell script (Windows' own TLS, HTTP ranges, zip reader and
-//! Authenticode check, so no crate is added) that takes only the six DLLs
-//! DLSS and Ray Reconstruction need and their licence files out of
+//! Authenticode check, so no crate is added) that takes only the seven DLLs
+//! DLSS, Ray Reconstruction and Frame Generation need and their licence
+//! files out of
 //! NVIDIA's own GitHub release zip, in the manner of
 //! `scripts/get-nvidia-sdks.ps1`.
 
@@ -31,6 +32,52 @@ pub const REQUIRED_DLLS: [&str; 4] = [
 /// checked with the four, but optional: without them the engine runs
 /// Super Resolution as before.
 pub const RR_DLLS: [&str; 2] = ["sl.dlss_d.dll", "nvngx_dlssd.dll"];
+
+/// DLSS Frame Generation's model (`VICTORY_DLSS_G`): the engine drives it
+/// through NGX itself (no `sl.dlss_g.dll`). Fetched and checked with the
+/// others, optional: without it frames are shown as the game makes them.
+pub const FG_DLLS: [&str; 1] = ["nvngx_dlssg.dll"];
+
+/// `VICTORY_DLSS_G`: frames shown per frame the game makes. Off by default;
+/// 3x and 4x need an RTX 50 card (the engine uses the most the card has).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DlssFrameGen {
+    #[default]
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "2x")]
+    X2,
+    #[serde(rename = "3x")]
+    X3,
+    #[serde(rename = "4x")]
+    X4,
+}
+
+impl DlssFrameGen {
+    pub const ALL: [DlssFrameGen; 4] = [
+        DlssFrameGen::Off,
+        DlssFrameGen::X2,
+        DlssFrameGen::X3,
+        DlssFrameGen::X4,
+    ];
+    /// `VICTORY_DLSS_G`'s value (`None`: left unset, off).
+    pub fn env(self) -> Option<&'static str> {
+        match self {
+            DlssFrameGen::Off => None,
+            DlssFrameGen::X2 => Some("2"),
+            DlssFrameGen::X3 => Some("3"),
+            DlssFrameGen::X4 => Some("4"),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            DlssFrameGen::Off => "Off",
+            DlssFrameGen::X2 => "2x",
+            DlssFrameGen::X3 => "3x (RTX 50)",
+            DlssFrameGen::X4 => "4x (RTX 50)",
+        }
+    }
+}
 
 /// `VICTORY_DLSS_MODE`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +217,11 @@ pub fn dir_has_rr(dir: &Path) -> bool {
     RR_DLLS.iter().all(|f| dir.join(f).is_file())
 }
 
+/// Whether `dir` also holds Frame Generation's model.
+pub fn dir_has_fg(dir: &Path) -> bool {
+    FG_DLLS.iter().all(|f| dir.join(f).is_file())
+}
+
 /// The first of `candidates` that holds the SDK.
 pub fn find_sdk(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|d| dir_has_sdk(d)).cloned()
@@ -239,7 +291,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 function Say([string]$t) { Write-Output "STATUS $t" }
-$dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'nvngx_dlss.dll', 'sl.dlss_d.dll', 'nvngx_dlssd.dll'
+$dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'nvngx_dlss.dll', 'sl.dlss_d.dll', 'nvngx_dlssd.dll', 'nvngx_dlssg.dll'
 $sl = Join-Path $To 'Streamline'
 $bin = Join-Path $sl 'bin\x64'
 
@@ -512,6 +564,9 @@ mod tests {
         assert!(!dir_has_rr(&full));
         touch(&full, &RR_DLLS);
         assert!(dir_has_rr(&full) && dir_has_sdk(&full));
+        assert!(!dir_has_fg(&full));
+        touch(&full, &FG_DLLS);
+        assert!(dir_has_fg(&full));
     }
 
     #[test]
@@ -564,12 +619,14 @@ mod tests {
         ] {
             assert!(SCRIPT.contains(want), "{want}");
         }
-        for dll in REQUIRED_DLLS.iter().chain(&RR_DLLS) {
+        for dll in REQUIRED_DLLS.iter().chain(&RR_DLLS).chain(&FG_DLLS) {
             assert!(SCRIPT.contains(dll), "{dll}");
         }
+        // Frame generation's model only: the engine drives it through NGX,
+        // so Streamline's frame generation plugin is not fetched.
         assert!(
-            !SCRIPT.contains("dlss_g"),
-            "frame generation is not fetched"
+            !SCRIPT.contains("sl.dlss_g"),
+            "Streamline's frame generation plugin is not fetched"
         );
         // Every line that reaches the window is one the parser knows.
         assert_eq!(

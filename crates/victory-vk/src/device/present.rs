@@ -66,6 +66,9 @@ pub struct PresentOp {
     /// passed it (`crate::hdr::COLOR_SPACE_HDR10`: a PQ scene, blitted bit
     /// for bit onto an HDR10 swapchain).
     pub color_space: u32,
+    /// DLSS Frame Generation (`crate::fg`): how this present is paced
+    /// (CPU spacing or present metering); `None` for every other flip.
+    pub pace: Option<crate::fg::Pace>,
 }
 
 /// Shapes (width / height) this close are the same shape: 16:9 sold as such
@@ -618,6 +621,17 @@ impl Swapchain {
         present_ahead_for(self.images.len() as u32, self.min_images)
     }
 
+    /// DLSS Frame Generation: [`Swapchain::present_ahead`] without its cap
+    /// of 2 (`M + 1` flips of one title frame go to the present thread in a
+    /// row; [`image_count`] made `extra` more images for them).
+    pub fn present_ahead_fg(&self) -> u64 {
+        u64::from(
+            (self.images.len() as u32)
+                .saturating_sub(self.min_images)
+                .saturating_sub(2),
+        )
+    }
+
     /// [`Swapchain::acquire`] for the submitter's flips: waits at most
     /// `timeout_ns`, and never re-makes the swapchain itself (that idles
     /// queues the submitter owns): out of date is the caller's to handle.
@@ -755,7 +769,10 @@ impl Swapchain {
             None,
         )?;
         let render_done = sems(dev, made.images.len())?;
-        let acquired = sems(dev, FRAMES)?;
+        // DLSS Frame Generation: `1 + extra` acquires per title frame, so as
+        // many more semaphores (one handed out was last waited two title
+        // frames ago, which the N-2 pacing has seen pass).
+        let acquired = sems(dev, FRAMES * (1 + crate::fg::extra_presents() as usize))?;
         Ok(Swapchain {
             render_done,
             acquired,
@@ -862,7 +879,7 @@ fn image_count(env: Option<&str>, min: u32, max: u32) -> u32 {
     let want = env
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&n| n >= 2)
-        .unwrap_or_else(|| (min + 3).max(5));
+        .unwrap_or_else(|| (min + 3).max(5) + crate::fg::extra_presents());
     let count = (min + 1).max(want);
     if max != 0 { count.min(max) } else { count }
 }

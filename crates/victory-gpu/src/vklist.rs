@@ -86,6 +86,10 @@ pub(crate) mod copies;
 pub(crate) mod dlss;
 /// Draws into R9G9B9E5 targets through an RGBA16F stand-in (`VICTORY_VK_E5_TARGETS`).
 pub(crate) mod e5_targets;
+/// DLSS Frame Generation's inputs (`VICTORY_DLSS_G`): the HUD-less and UI
+/// copies at the interface composite, the depth and motion vectors at the
+/// upscale.
+pub(crate) mod fg;
 /// PresentX: the flip into the title's window and the capture (P8).
 pub(crate) mod flip;
 /// Depth clears held for a following `RESUMMARIZE_HTILE` (the mirror, 12-19).
@@ -2937,10 +2941,16 @@ impl Side {
         }
         // Wave C (DLSS RR): the reflections' resolve gives the camera and
         // the hit distances.
-        let reflections = crate::streamline::rr_armed()
-            && shader.hash.starts_with(crate::streamline::rr::REFLECTIONS);
+        let rr = crate::streamline::rr_armed();
+        let fg = crate::streamline::fg::taking();
+        let reflections = (rr || fg) && shader.hash.starts_with(crate::streamline::rr::REFLECTIONS);
         if reflections {
-            self.rr_on_reflections();
+            if rr {
+                self.rr_on_reflections();
+            } else {
+                // Frame generation alone: the camera only.
+                self.fg_on_reflections();
+            }
         }
     }
 
@@ -3235,6 +3245,11 @@ impl Side {
     /// index buffers the draw reads, then the draw.
     pub(crate) fn draw(&mut self, draw: Draw) {
         mirror_cbv::check(self.pipeline as This, &self.roots[0], &self.heaps);
+        // DLSS Frame Generation: the HUD-less and UI copies before the
+        // title's interface composite (one atomic load when off).
+        if crate::streamline::fg::taking() && self.fg_is_composite(&draw) {
+            self.fg_on_composite();
+        }
         if self.targets.e5.is_empty() || self.targets.bad {
             self.draw_counted(draw);
             return;

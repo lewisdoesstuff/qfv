@@ -347,7 +347,331 @@ mod on_device {
         let output = [1920, 1080];
         evaluate_three(dev, render, output)?;
         rr_on(sl, dev);
+        // DLSS Frame Generation through NGX directly, beside Streamline's
+        // NGX on the same device: fatal only when it was asked for.
+        match fg_on(dev) {
+            Ok(()) => {}
+            Err(why) if super::super::fg::wanted() => return Err(format!("DLSS-G: {why}")),
+            Err(why) => println!("FG             not checked: {why}"),
+        }
         Ok(())
+    }
+
+    /// Frame generation on the device: the model signed, NGX's extension
+    /// list, its init beside Streamline, a parameter map's round trip, the
+    /// capabilities, and two synthetic frames (reset, then a new colour)
+    /// evaluated into `M` outputs that must not be all zero.
+    fn fg_on(dev: &Device) -> Result<(), String> {
+        use super::super::ngx::{self, Feature};
+        use super::super::ngx_abi::{self as n, Params};
+        use vk::ImageUsageFlags as U;
+        let dir = super::super::PLAN
+            .get()
+            .map(|p| p.dir.clone())
+            .ok_or("no Streamline folder")?;
+        for name in super::super::fg::FG_SIGNED {
+            let path = std::path::absolute(dir.join(name)).map_err(|e| e.to_string())?;
+            if !path.is_file() {
+                return Err(format!("no {name} in {}", dir.display()));
+            }
+            super::super::verify_signature(&path)?;
+            println!("FG signed      {name}");
+        }
+        let core = ngx::get()?;
+        println!("NGX core       {}", core.path.display());
+        match ngx::device_extensions(
+            core,
+            dev.instance.handle().as_raw(),
+            dev.pdev.as_raw(),
+            &dir,
+        ) {
+            Some(exts) => {
+                let missing: Vec<&String> = exts
+                    .iter()
+                    .filter(|e| !dev.enabled.iter().any(|x| x == *e))
+                    .collect();
+                println!("FG device ext  {} (missing: {missing:?})", exts.join(" "));
+                if !missing.is_empty() {
+                    return Err(format!("the device lacks {missing:?}"));
+                }
+            }
+            None => println!("FG device ext  (no answer)"),
+        }
+        ngx::init(core, dev, &dir, false)?;
+        println!("NGX init       ok (beside Streamline's)");
+        // The parameter map's vtable, round trip: a wrong slot order shows.
+        {
+            let _g = super::super::ngx_lock();
+            let mut p = std::ptr::null_mut();
+            // SAFETY: an out pointer.
+            let r = unsafe { (core.allocate)(&mut p) };
+            if n::failed(r) || p.is_null() {
+                return Err(format!("AllocateParameters: {r:#x} {}", n::result_name(r)));
+            }
+            let m = Params(p);
+            let mut dummy = 7u64;
+            m.set_u32(c"Victory.U32", 7);
+            m.set_i32(c"Victory.I32", -5);
+            m.set_f32(c"Victory.F32", 0.25);
+            m.set_u64(c"Victory.U64", u64::MAX - 1);
+            m.set_ptr(c"Victory.Ptr", (&raw mut dummy).cast());
+            let got = (
+                m.get_u32(c"Victory.U32"),
+                m.get_i32(c"Victory.I32"),
+                m.get_f32(c"Victory.F32"),
+                m.get_u64(c"Victory.U64"),
+                m.get_ptr(c"Victory.Ptr"),
+            );
+            // SAFETY: the map allocated above.
+            unsafe { (core.destroy)(p) };
+            let want = (
+                Some(7),
+                Some(-5),
+                Some(0.25f32),
+                Some(u64::MAX - 1),
+                Some((&raw mut dummy).cast::<std::ffi::c_void>()),
+            );
+            if got != want {
+                return Err(format!(
+                    "the parameter map's round trip: {got:?}, wanted {want:?}"
+                ));
+            }
+            println!("NGX params     round trip ok (u32, i32, f32, u64, ptr)");
+        }
+        let caps = ngx::caps(core)?;
+        println!(
+            "FG caps        available {} init result {:#x} {} needs driver {} max generated per frame {}",
+            caps.available,
+            caps.init_result,
+            n::result_name(caps.init_result),
+            caps.needs_driver,
+            caps.multi_frame_max
+        );
+        if !caps.available {
+            return Err("frame generation is not available".into());
+        }
+        let m = caps.multi_frame_max.clamp(1, 3);
+        let output = [1920u32, 1080];
+        let render = [960u32, 540];
+        let d = &dev.device;
+        let color = vk::ImageAspectFlags::COLOR;
+        let rgba = vk::Format::R8G8B8A8_UNORM;
+        let mut images = vec![
+            image(dev, rgba, output, U::SAMPLED | U::TRANSFER_DST, color)?,
+            image(
+                dev,
+                vk::Format::D32_SFLOAT,
+                render,
+                U::SAMPLED | U::TRANSFER_DST,
+                vk::ImageAspectFlags::DEPTH,
+            )?,
+            image(
+                dev,
+                vk::Format::R16G16_SFLOAT,
+                render,
+                U::SAMPLED | U::TRANSFER_DST,
+                color,
+            )?,
+        ];
+        for _ in 0..m {
+            images.push(image(
+                dev,
+                rgba,
+                output,
+                U::STORAGE | U::SAMPLED | U::TRANSFER_SRC,
+                color,
+            )?);
+        }
+        // SAFETY: a plain pool on the device's own queue family.
+        let pool = unsafe {
+            d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(dev.family),
+                None,
+            )
+        }
+        .map_err(|e| format!("vkCreateCommandPool: {e}"))?;
+        let mut feature: Option<Feature> = None;
+        let result = (|| -> Result<(), String> {
+            let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            let general = vk::ImageLayout::GENERAL;
+            let dst = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            let mut codes = Vec::new();
+            for (frame, grey) in [(1u64, 0.2f32), (2, 0.8)] {
+                let mut made: Result<(), String> = Ok(());
+                submit(dev, pool, |cb| {
+                    let (back, depth, motion) = (&images[0], &images[1], &images[2]);
+                    let from = |f: u64| {
+                        if f == 1 {
+                            vk::ImageLayout::UNDEFINED
+                        } else {
+                            read
+                        }
+                    };
+                    let mut b = vec![
+                        barrier(back, from(frame), dst),
+                        barrier(depth, from(frame), dst),
+                        barrier(motion, from(frame), dst),
+                    ];
+                    for g in &images[3..] {
+                        b.push(barrier(
+                            g,
+                            if frame == 1 {
+                                vk::ImageLayout::UNDEFINED
+                            } else {
+                                general
+                            },
+                            general,
+                        ));
+                    }
+                    let c = vk::ClearColorValue {
+                        float32: [grey, grey * 0.5, 1.0 - grey, 1.0],
+                    };
+                    let z = vk::ClearColorValue { float32: [0.0; 4] };
+                    let dz = vk::ClearDepthStencilValue {
+                        depth: 0.5,
+                        stencil: 0,
+                    };
+                    // SAFETY: a recording command buffer; our images.
+                    unsafe {
+                        d.cmd_pipeline_barrier2(
+                            cb,
+                            &vk::DependencyInfo::default().image_memory_barriers(&b),
+                        );
+                        d.cmd_clear_color_image(cb, back.image, dst, &c, &[range(color)]);
+                        d.cmd_clear_color_image(cb, motion.image, dst, &z, &[range(color)]);
+                        d.cmd_clear_depth_stencil_image(
+                            cb,
+                            depth.image,
+                            dst,
+                            &dz,
+                            &[range(vk::ImageAspectFlags::DEPTH)],
+                        );
+                        let to_read = [
+                            barrier(back, dst, read),
+                            barrier(depth, dst, read),
+                            barrier(motion, dst, read),
+                        ];
+                        d.cmd_pipeline_barrier2(
+                            cb,
+                            &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+                        );
+                    }
+                    if feature.is_none() {
+                        match Feature::create(
+                            core,
+                            d.handle().as_raw(),
+                            cb.as_raw(),
+                            output,
+                            rgba.as_raw(),
+                            render,
+                        ) {
+                            Ok(f) => feature = Some(f),
+                            Err(e) => {
+                                made = Err(e);
+                                return;
+                            }
+                        }
+                    }
+                    let f = feature.as_ref().expect("made above");
+                    let e = f.eval;
+                    let res = |i: &Image, rw: bool| {
+                        n::ResourceVk::image(
+                            i.view.as_raw(),
+                            i.image.as_raw(),
+                            i.aspect.as_raw(),
+                            i.format.as_raw() as u32,
+                            i.size,
+                            rw,
+                        )
+                    };
+                    let mut back_r = res(back, false);
+                    let mut depth_r = res(depth, false);
+                    let mut mv_r = res(motion, false);
+                    let cam = super::super::plan::Camera {
+                        jitter: [0.0, 0.0],
+                        motion_scale: [1.0, 1.0],
+                        render,
+                        output,
+                        near: 0.1,
+                        far: 1000.0,
+                        fov_y: 1.0,
+                        reset: false,
+                        flags: 0,
+                    };
+                    let fc = super::super::fg::fg_camera(&cam, [1.0; 2], [1.0; 2], None, None);
+                    let mut mats = [
+                        fc.view_to_clip,
+                        fc.clip_to_view,
+                        plan::IDENTITY,
+                        fc.clip_to_prev_clip,
+                        fc.prev_clip_to_clip,
+                    ];
+                    super::super::fg::set_common_for_check(&e, &fc, false, frame, render);
+                    use super::super::ngx_abi::key;
+                    e.set_ptr(key::BACKBUFFER, (&raw mut back_r).cast());
+                    e.set_ptr(key::DEPTH, (&raw mut depth_r).cast());
+                    e.set_ptr(key::MVECS, (&raw mut mv_r).cast());
+                    for k in [
+                        key::HUDLESS,
+                        key::UI,
+                        key::UI_ALPHA,
+                        key::DISTORTION_FIELD,
+                        key::OUTPUT_REAL,
+                        key::OUTPUT_DISABLE_INTERPOLATION,
+                    ] {
+                        e.set_ptr(k, std::ptr::null_mut());
+                    }
+                    e.set_ptr(key::VIEW_TO_CLIP, mats[0].as_mut_ptr().cast());
+                    e.set_ptr(key::CLIP_TO_VIEW, mats[1].as_mut_ptr().cast());
+                    e.set_ptr(key::CLIP_TO_LENS_CLIP, mats[2].as_mut_ptr().cast());
+                    e.set_ptr(key::CLIP_TO_PREV_CLIP, mats[3].as_mut_ptr().cast());
+                    e.set_ptr(key::PREV_CLIP_TO_CLIP, mats[4].as_mut_ptr().cast());
+                    e.set_u32(key::MULTI_FRAME_COUNT, m);
+                    let mut outs: Vec<n::ResourceVk> =
+                        images[3..].iter().map(|g| res(g, true)).collect();
+                    for (i, out) in outs.iter_mut().enumerate() {
+                        e.set_u32(key::MULTI_FRAME_INDEX, i as u32 + 1);
+                        e.set_u32(key::RESET, u32::from(frame == 1 && i == 0));
+                        e.set_ptr(key::OUTPUT_INTERPOLATED, std::ptr::from_mut(out).cast());
+                        codes.push(f.evaluate(core, cb.as_raw()));
+                    }
+                })?;
+                made?;
+            }
+            println!(
+                "FG evaluate    {} calls over 2 frames: {:?}",
+                codes.len(),
+                codes.iter().map(|&c| n::result_name(c)).collect::<Vec<_>>()
+            );
+            if let Some(&bad) = codes.iter().find(|&&c| n::failed(c)) {
+                return Err(format!("EvaluateFeature: {bad:#x} {}", n::result_name(bad)));
+            }
+            let bytes = u64::from(output[0]) * u64::from(output[1]) * 4;
+            for (i, g) in images[3..].iter().enumerate() {
+                let nonzero = read_back_nonzero(dev, pool, g, bytes)?;
+                println!("FG output {}    {nonzero} of {bytes} bytes not zero", i + 1);
+                if nonzero == 0 {
+                    return Err(format!("generated frame {} is all zero", i + 1));
+                }
+            }
+            Ok(())
+        })();
+        // SAFETY: every submission was waited for; the feature is released
+        // before its images go.
+        unsafe {
+            let _ = d.device_wait_idle();
+            if let Some(f) = feature.take() {
+                let r = f.release(core);
+                println!("FG release     {}", n::result_name(r));
+            }
+            d.destroy_command_pool(pool, None);
+            for i in &images {
+                d.destroy_image_view(i.view, None);
+                d.destroy_image(i.image, None);
+                d.free_memory(i.memory, None);
+            }
+        }
+        result
     }
 
     /// Ray Reconstruction on the device (when `slInit` loaded it): its

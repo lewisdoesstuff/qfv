@@ -51,6 +51,15 @@ use std::sync::{Mutex, OnceLock};
 
 pub mod abi;
 pub mod check;
+/// DLSS Frame Generation through NGX directly (`VICTORY_DLSS_G`, default
+/// off): the generated frames are ours to pace and present.
+#[cfg(feature = "vk")]
+pub mod fg;
+/// The driver's NGX core, called directly (frame generation).
+#[cfg(feature = "vk")]
+pub(crate) mod ngx;
+/// NGX's ABI, written by hand.
+pub mod ngx_abi;
 pub mod plan;
 #[cfg(feature = "vk")]
 pub(crate) mod record;
@@ -270,6 +279,7 @@ mod victory_vk_extra {
         pub features13: Vec<String>,
         pub graphics_queues: u32,
         pub compute_queues: u32,
+        pub optional_device_exts: Vec<String>,
     }
 }
 
@@ -623,6 +633,7 @@ fn requirements(sl: &Sl) -> Result<victory_vk::device::extra::Extra, String> {
             features13: abi::strings(r.vk_features13, r.vk_num_features13),
             graphics_queues: r.vk_num_graphics_queues_required,
             compute_queues: r.vk_num_compute_queues_required,
+            optional_device_exts: Vec::new(),
         }
     };
     // Ray Reconstruction's needs, merged in when it was loaded (each name
@@ -919,7 +930,17 @@ fn preload_cuda() {
 #[cfg(feature = "vk")]
 pub fn device_extra() -> victory_vk::device::extra::Extra {
     match PLAN.get() {
-        Some(p) if !GIVEN_UP.load(Relaxed) => p.extra.clone(),
+        Some(p) if !GIVEN_UP.load(Relaxed) => {
+            let mut extra = p.extra.clone();
+            // DLSS Frame Generation: present metering where the card has it
+            // (optional: a card without it makes the device as before).
+            if fg::wanted() && fg::asked().meter != fg::Meter::Off {
+                extra
+                    .optional_device_exts
+                    .push(victory_vk::fg::PRESENT_METERING_EXT.to_owned());
+            }
+            extra
+        }
         _ => Default::default(),
     }
 }
@@ -984,6 +1005,11 @@ pub(crate) fn device_made(dev: &victory_vk::device::Device) {
                 "DLSS: the Vulkan device was handed to Streamline; DLSS takes the title's upscalings"
             );
             rr_device_made(sl, dev, &ai);
+            // DLSS Frame Generation (`VICTORY_DLSS_G`), on the NGX core
+            // Streamline started, its model from the same folder.
+            if let Some(plan) = PLAN.get() {
+                fg::device_made(dev, &plan.dir);
+            }
         }
         Err(why) => give_up(&why),
     }
@@ -1347,6 +1373,14 @@ fn calls() -> std::sync::MutexGuard<'static, Calls> {
     CALLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// One NGX caller at a time: Streamline's evaluations (which call NGX) and
+/// frame generation's direct NGX calls (`ngx`). A leaf lock.
+static NGX_CALLS: Mutex<()> = Mutex::new(());
+
+pub(crate) fn ngx_lock() -> std::sync::MutexGuard<'static, ()> {
+    NGX_CALLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// DLSS's optimal render size, minimum and maximum for `mode` at `output`
 /// (asked once per pair).
 fn optimal_sizes(
@@ -1661,6 +1695,8 @@ pub(crate) fn evaluate(p: &Prepared, inputs: &[*const abi::BaseStructure], cb: u
     let Some(sl) = SL.get() else {
         return -1;
     };
+    // NGX is not thread safe: frame generation's direct calls take the same.
+    let _ngx = ngx_lock();
     // SAFETY: a recording command buffer; inputs that live through the call.
     unsafe {
         (sl.evaluate_feature)(
@@ -1671,6 +1707,13 @@ pub(crate) fn evaluate(p: &Prepared, inputs: &[*const abi::BaseStructure], cb: u
             cb as usize as *mut c_void,
         )
     }
+}
+
+/// The jitter and motion-vector multipliers DLSS is given
+/// (`VICTORY_DLSS_JITTER`, `VICTORY_DLSS_MV`).
+pub(crate) fn multipliers() -> ([f32; 2], [f32; 2]) {
+    PLAN.get()
+        .map_or(([1.0; 2], [1.0; 2]), |p| (p.asked.jitter, p.asked.mvec))
 }
 
 /// The RR hold (`VICTORY_DLSS_RR_HOLD`, default 1).

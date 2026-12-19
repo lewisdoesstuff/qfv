@@ -126,6 +126,10 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
         if s.dlss_rr {
             set(&mut env, "VICTORY_DLSS_RR", "1");
         }
+        // Frame generation: left unset when off (the engine's default).
+        if let Some(v) = s.dlss_fg.env() {
+            set(&mut env, "VICTORY_DLSS_G", v);
+        }
     } else {
         // The title's own upscaler by default: FidelityFX, the Series S
         // default, renders black.
@@ -715,6 +719,37 @@ mod tests {
             assert_eq!(get(&env, k), None, "{k}");
         }
         assert_eq!(get(&env, "VICTORY_RENDER_SCALE"), Some("0.80"));
+    }
+
+    #[test]
+    fn frame_generation_is_passed_only_with_dlss_and_when_chosen() {
+        use crate::dlss::DlssFrameGen;
+        let s = Settings {
+            dlss: true,
+            ..Settings::default()
+        };
+        // Off by default, and then left unset.
+        assert_eq!(s.dlss_fg, DlssFrameGen::Off);
+        assert_eq!(get(&environment(&s, 12), "VICTORY_DLSS_G"), None);
+        for (fg, want) in [
+            (DlssFrameGen::X2, "2"),
+            (DlssFrameGen::X3, "3"),
+            (DlssFrameGen::X4, "4"),
+        ] {
+            let s = Settings {
+                dlss: true,
+                dlss_fg: fg,
+                ..Settings::default()
+            };
+            assert_eq!(get(&environment(&s, 12), "VICTORY_DLSS_G"), Some(want));
+        }
+        // Chosen with DLSS off: not passed.
+        let s = Settings {
+            dlss: false,
+            dlss_fg: DlssFrameGen::X4,
+            ..Settings::default()
+        };
+        assert_eq!(get(&environment(&s, 12), "VICTORY_DLSS_G"), None);
     }
 
     #[test]
