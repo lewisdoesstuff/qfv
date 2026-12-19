@@ -683,7 +683,16 @@ fn report(b: &mut Books, secs: f64) {
         dropped = b.dropped,
         "vk card time (VICTORY_VK_CARD_TIME): charged card ms per wall second"
     );
-    for (label, ms, calls) in v.iter().take(40) {
+    // `VICTORY_VK_CARD_TIME_TOP=<n>`: rows a report lists (40; the whole
+    // table for a ranking of every program).
+    static TOP: OnceLock<usize> = OnceLock::new();
+    let top = *TOP.get_or_init(|| {
+        std::env::var("VICTORY_VK_CARD_TIME_TOP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(40)
+    });
+    for (label, ms, calls) in v.iter().take(top) {
         let name = match *label {
             l if is_own(l) => own_name(l),
             RT => "(vkrt: BLAS/TLAS builds)".to_string(),

@@ -1253,6 +1253,82 @@ fn convert(
     Ok((arc, final_key))
 }
 
+/// Shader lab diagnostics (measurement only, both unset in normal runs):
+/// - `VICTORY_VK_SPV_DUMP=<dir>` writes each stage's SPIR-V as the pipeline
+///   gets it to `<dir>/<hash>.<stage>.spv` (once), with the program's name in
+///   `<hash>.<stage>.txt`;
+/// - `VICTORY_VK_SPV_REPLACE=<dir>` uses `<dir>/<hash>.<stage>.spv` in the
+///   stage's place when that file exists (same interface, other code), under
+///   a key of its own, so card time can be compared in the real frame.
+fn spv_lab(
+    shader: &Shader,
+    stage: Stage,
+    spirv: Arc<Spirv>,
+    hash: [u8; 32],
+) -> (Arc<Spirv>, [u8; 32]) {
+    static DIRS: OnceLock<(Option<std::path::PathBuf>, Option<std::path::PathBuf>)> =
+        OnceLock::new();
+    let (dump, replace) = DIRS.get_or_init(|| {
+        let dir = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from);
+        (dir("VICTORY_VK_SPV_DUMP"), dir("VICTORY_VK_SPV_REPLACE"))
+    });
+    if dump.is_none() && replace.is_none() {
+        return (spirv, hash);
+    }
+    let name = format!("{}.{}", shader.hash, format!("{stage:?}").to_lowercase());
+    if let Some(dir) = dump {
+        let path = dir.join(format!("{name}.spv"));
+        if !path.exists() {
+            let _ = std::fs::create_dir_all(dir);
+            let bytes: Vec<u8> = spirv.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(&path, bytes);
+            let _ = std::fs::write(
+                dir.join(format!("{name}.txt")),
+                format!(
+                    "{}\nwave_size={}\n",
+                    shader.program_name().unwrap_or_default(),
+                    spirv.wave_size
+                ),
+            );
+        }
+    }
+    let Some(dir) = replace else {
+        return (spirv, hash);
+    };
+    let Ok(bytes) = std::fs::read(dir.join(format!("{name}.spv"))) else {
+        return (spirv, hash);
+    };
+    if bytes.len() < 20 || bytes.len() % 4 != 0 || bytes[..4] != 0x0723_0203u32.to_le_bytes() {
+        tracing::warn!(program = %name, "vk spv lab: a replacement is not SPIR-V, the stage's own is kept");
+        return (spirv, hash);
+    }
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    // The key of the replaced stage: the stage's own, mixed with the
+    // replacement's words (FNV-1a, four lanes).
+    let mut key = hash;
+    for lane in 0..4usize {
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (lane as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for &b in &bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for (k, b) in key[lane * 8..lane * 8 + 8].iter_mut().zip(h.to_le_bytes()) {
+            *k ^= b;
+        }
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+        tracing::info!(program = %name, words = words.len(), was = spirv.words.len(), "vk spv lab: a stage's SPIR-V replaced (VICTORY_VK_SPV_REPLACE)");
+    }
+    let made = Spirv {
+        words,
+        wave_size: spirv.wave_size,
+    };
+    (Arc::new(made), key)
+}
+
 /// One shader's stage, translated with its part of the push block at `base`.
 fn prepare(
     b: &Backend,
@@ -1317,6 +1393,7 @@ fn prepare(
             }
         }
     };
+    let (spirv, hash) = spv_lab(shader, stage, spirv, hash);
     // T3.4: names the program for `VICTORY_VK_PIPE_STATS_FILTER`.
     if victory_vk::shader::pipeline::stats::on() {
         let name = shader.program_name();
