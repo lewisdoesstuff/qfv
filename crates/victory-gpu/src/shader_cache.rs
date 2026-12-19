@@ -55,7 +55,11 @@ pub(crate) fn early_depth_line() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let spirv = victory_shader::emit::early_depth_counts_spirv();
     let dxil = victory_shader::emit::early_depth_counts();
-    let (route, counts) = if spirv.iter().sum::<u64>() > 0 { ("spirv", spirv) } else { ("dxil", dxil) };
+    let (route, counts) = if spirv.iter().sum::<u64>() > 0 {
+        ("spirv", spirv)
+    } else {
+        ("dxil", dxil)
+    };
     let [given, off, exports, coverage, discards] = counts;
     let total = spirv.iter().sum::<u64>() + dxil.iter().sum::<u64>();
     if total > 0 && LAST.swap(total, Ordering::Relaxed) != total {

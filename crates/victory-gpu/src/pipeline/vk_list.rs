@@ -403,10 +403,7 @@ mod tests {
         assert_eq!(records(text).count(), 2);
         assert_eq!(core_marker(text), Some(2));
         // Only in the header: a later "# core" line is no marker.
-        assert_eq!(
-            core_marker("c\tcompute:0123456789abcdef\n# core 9\n"),
-            None
-        );
+        assert_eq!(core_marker("c\tcompute:0123456789abcdef\n# core 9\n"), None);
         assert_eq!(core_marker("c\tcompute:0123456789abcdef\n"), None);
         assert_eq!(core_marker("# core many\n"), None);
     }

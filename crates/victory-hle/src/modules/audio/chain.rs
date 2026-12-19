@@ -278,7 +278,11 @@ impl Follow {
 
     /// Feeds the decoder what it owes, through `decode`, before a decode of
     /// its own (or a flush); counted on `cache`.
-    pub(crate) fn catch_up<T: Copy>(&mut self, cache: &Cache<T>, mut decode: impl FnMut(&[u8], u64)) {
+    pub(crate) fn catch_up<T: Copy>(
+        &mut self,
+        cache: &Cache<T>,
+        mut decode: impl FnMut(&[u8], u64),
+    ) {
         if self.behind_at.is_empty() {
             return;
         }
@@ -366,12 +370,20 @@ mod tests {
         for round in 0..6u8 {
             for (start, split) in [(1u8, 6u8), (1, 3), (20, 6), (1, 4)] {
                 for i in 0..6u8 {
-                    let n = if i < split { start + i } else { 100 + round + i };
+                    let n = if i < split {
+                        start + i
+                    } else {
+                        100 + round + i
+                    };
                     script.push(p(n));
                 }
             }
         }
-        let reference = play(&Cache::new("VICTORY_TEST_CHAIN_CACHE_MB_UNSET", 0), &script, &|_| false);
+        let reference = play(
+            &Cache::new("VICTORY_TEST_CHAIN_CACHE_MB_UNSET", 0),
+            &script,
+            &|_| false,
+        );
         for on in [
             &(|_| true) as &dyn Fn(usize) -> bool,
             &|s| s % 5 != 0,

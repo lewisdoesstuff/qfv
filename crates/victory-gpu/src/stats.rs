@@ -106,7 +106,10 @@ impl Osd {
                 level: self.back,
                 back: self.back,
             },
-            (Press::Toggle, level) => Osd { level: 0, back: level },
+            (Press::Toggle, level) => Osd {
+                level: 0,
+                back: level,
+            },
             (Press::Detail, 0) => self,
             (Press::Detail, level) => {
                 let next = level % 3 + 1;
@@ -944,7 +947,11 @@ fn ab_lines(f: &mut Fill, ab: AbSlot) {
 /// The overlay's lines about an A/B run into `out` (its strings are reused):
 /// [`AB_LINES`] of them, or none without a run.
 pub(crate) fn ab_text(ab: AbSlot, out: &mut Vec<Line>) {
-    let n = if ab == AbSlot::Off { 0 } else { AB_LINES as usize };
+    let n = if ab == AbSlot::Off {
+        0
+    } else {
+        AB_LINES as usize
+    };
     out.resize_with(n, Line::default);
     for line in out.iter_mut() {
         line.text.clear();
@@ -1085,7 +1092,10 @@ mod tests {
             tex_bytes: 1_000_000 + 14_500_000,
         };
         let r = rates(&old, &new);
-        assert!((r.dispatches - 300.0).abs() < 1e-9, "300 dispatches a frame");
+        assert!(
+            (r.dispatches - 300.0).abs() < 1e-9,
+            "300 dispatches a frame"
+        );
         assert!((r.io_mbs - 125.0).abs() < 1e-9, "125 MB over the second");
         assert!((r.tex_mbs - 14.5).abs() < 1e-9);
         assert!(
@@ -1307,7 +1317,10 @@ mod tests {
         // The level picked by Shift+F8 is what F8 brings back.
         let picked = on(3).pressed(Press::Detail); // 1
         assert_eq!(picked.level, 1);
-        assert_eq!(picked.pressed(Press::Toggle).pressed(Press::Toggle).level, 1);
+        assert_eq!(
+            picked.pressed(Press::Toggle).pressed(Press::Toggle).level,
+            1
+        );
         // A hidden start, shown, stepped, hidden, shown: the stepped level.
         let o = on(0)
             .pressed(Press::Toggle)
@@ -1366,7 +1379,11 @@ mod tests {
                 let cell = cell.clone();
                 std::thread::spawn(move || {
                     for n in 0..5_000 {
-                        let p = if (n + i) % 3 == 0 { Press::Detail } else { Press::Toggle };
+                        let p = if (n + i) % 3 == 0 {
+                            Press::Detail
+                        } else {
+                            Press::Toggle
+                        };
                         let (old, new) = cell.press(p, || 3);
                         assert!(old.level <= 3 && new.level <= 3);
                     }

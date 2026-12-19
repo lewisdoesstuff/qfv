@@ -3232,7 +3232,10 @@ fn early_depth_flag_emits_early_fragment_tests() {
         assert_eq!(entry_model(&words), Some(EXEC_FRAGMENT));
         assert_eq!(early_fragment_tests(&words), 1, "bounded {bounded}");
         assert_eq!(exec_mode_literals(&words, MODE_DEPTH_REPLACING), None);
-        assert!(count_op(&words, OP_DEMOTE_TO_HELPER_INVOCATION) >= 1, "the discard");
+        assert!(
+            count_op(&words, OP_DEMOTE_TO_HELPER_INVOCATION) >= 1,
+            "the discard"
+        );
         assert!(count_op(&words, OP_ATOMIC_I_ADD) >= 1, "the atomic");
         spirv_val(&words);
     }
@@ -3249,7 +3252,10 @@ fn early_fragment_tests_only_with_the_flag_and_never_with_depth_replacing() {
     for early in [false, true] {
         let words = glass_program(early, true, true);
         assert_eq!(early_fragment_tests(&words), 0, "early {early}");
-        assert_eq!(exec_mode_literals(&words, MODE_DEPTH_REPLACING), Some(vec![]));
+        assert_eq!(
+            exec_mode_literals(&words, MODE_DEPTH_REPLACING),
+            Some(vec![])
+        );
         spirv_val(&words);
     }
 }

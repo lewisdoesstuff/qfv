@@ -472,19 +472,18 @@ mod tests {
                 // Wave 21A, `VICTORY` + `_TRIM_DIFF_SPIRV` set: the module the direct SPIR-V
                 // emitter reads (translated under its capture, as the vk game does); the
                 // runs are taken before it writes, so its own failures don't count.
-                let translated = if std::env::var_os(concat!("VICTORY", "_TRIM_DIFF_SPIRV"))
-                    .is_some()
-                {
-                    let layout = crate::emit_spirv::SpirvLayout {
-                        user_data_words: 64,
-                        view_heap_limit: 1_245_184,
-                        ..Default::default()
+                let translated =
+                    if std::env::var_os(concat!("VICTORY", "_TRIM_DIFF_SPIRV")).is_some() {
+                        let layout = crate::emit_spirv::SpirvLayout {
+                            user_data_words: 64,
+                            view_heap_limit: 1_245_184,
+                            ..Default::default()
+                        };
+                        crate::emit_spirv::translate_spirv(&container, &layout).is_ok()
+                            || LAST.with(|l| !l.borrow().is_empty())
+                    } else {
+                        crate::emit::translate(&container).is_ok()
                     };
-                    crate::emit_spirv::translate_spirv(&container, &layout).is_ok()
-                        || LAST.with(|l| !l.borrow().is_empty())
-                } else {
-                    crate::emit::translate(&container).is_ok()
-                };
                 if !translated {
                     failed += 1;
                 }

@@ -346,7 +346,11 @@ pub fn warm(o: WarmOptions) -> Result<()> {
     }
     let files: Vec<PathBuf> = paths
         .iter()
-        .flat_map(|root| walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok))
+        .flat_map(|root| {
+            walkdir::WalkDir::new(root)
+                .into_iter()
+                .filter_map(Result::ok)
+        })
         .filter(|e| e.file_type().is_file() && e.metadata().map_or(0, |m| m.len()) <= MAX_FILE)
         .map(|e| e.into_path())
         .collect();
@@ -390,7 +394,8 @@ pub fn warm(o: WarmOptions) -> Result<()> {
             say!(
                 "translate    {core} of the {} shaders in {} are the core (on your lists, compute, or the systems every area draws)",
                 jobs.len(),
-                path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+                path.file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
             );
         }
         let core_left = AtomicUsize::new(core);

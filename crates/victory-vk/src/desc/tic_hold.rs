@@ -417,9 +417,7 @@ pub(crate) fn keep_at(key: u64, bytes: u64, now: Instant) -> bool {
 fn keep_with(key: u64, bytes: u64, now: Instant, w35: bool) -> bool {
     let mut g = lock();
     // W35: memory `plan` marked goes now, whatever its indices say.
-    if w35
-        && let Some(mark) = g.held.get(&key).and_then(|h| h.mark)
-    {
+    if w35 && let Some(mark) = g.held.get(&key).and_then(|h| h.mark) {
         if let Some(h) = g.held.remove(&key) {
             g.held_total -= h.bytes;
             match mark {
@@ -529,7 +527,12 @@ fn plan_with(quarantined: &[u64], over: u64, now: Instant) -> u64 {
     let mut g = lock();
     // Ghosts: held keys whose quarantine entry is gone.
     let live: std::collections::HashSet<u64> = quarantined.iter().copied().collect();
-    let ghosts: Vec<u64> = g.held.keys().filter(|k| !live.contains(k)).copied().collect();
+    let ghosts: Vec<u64> = g
+        .held
+        .keys()
+        .filter(|k| !live.contains(k))
+        .copied()
+        .collect();
     for k in ghosts {
         if let Some(h) = g.held.remove(&k) {
             g.held_total -= h.bytes;
@@ -537,7 +540,12 @@ fn plan_with(quarantined: &[u64], over: u64, now: Instant) -> u64 {
         }
     }
     // What earlier marks already free.
-    let marked: u64 = g.held.values().filter(|h| h.mark.is_some()).map(|h| h.bytes).sum();
+    let marked: u64 = g
+        .held
+        .values()
+        .filter(|h| h.mark.is_some())
+        .map(|h| h.bytes)
+        .sum();
     let mut left_after = g.held_total.saturating_sub(marked);
     let recent = g
         .pressure_marked
@@ -559,7 +567,9 @@ fn plan_with(quarantined: &[u64], over: u64, now: Instant) -> u64 {
         if !over_cap && want == 0 {
             break;
         }
-        let Some(h) = g.held.get_mut(&k) else { continue };
+        let Some(h) = g.held.get_mut(&k) else {
+            continue;
+        };
         let mark = if over_cap {
             W35_CAP_MARKED.fetch_add(1, Ordering::Relaxed);
             Mark::Cap
@@ -712,7 +722,10 @@ mod tests {
         assert!(keep_with(d, 400 * MB, s(35_000), true));
         // 35 s over the high mark: D (35 s) goes; E (15 s) and F stay.
         assert_eq!(plan_with(&q, 500 * MB, s(35_000)), 400 * MB);
-        assert!(!keep_with(d, 400 * MB, s(35_000), true), "D goes for the budget");
+        assert!(
+            !keep_with(d, 400 * MB, s(35_000), true),
+            "D goes for the budget"
+        );
         assert!(keep_with(e, 400 * MB, s(35_000), true), "E is too young");
         assert!(keep_with(f, 0, s(35_000), true), "F frees no card memory");
         assert_eq!(W35_PRESSURE_RELEASED.load(Ordering::Relaxed) - pressure, 1);

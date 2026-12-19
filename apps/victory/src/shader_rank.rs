@@ -115,8 +115,7 @@ pub fn common_system(name: &str) -> Option<usize> {
 /// Whether the name is one only a studio, cutscene or mission draws.
 pub fn is_rare(name: &str) -> bool {
     let words = words(name);
-    RARE.iter()
-        .any(|key| words.iter().any(|w| w.contains(key)))
+    RARE.iter().any(|key| words.iter().any(|w| w.contains(key)))
 }
 
 /// Whether a record is a compute program: the archive's record kind for
@@ -215,13 +214,19 @@ mod tests {
         assert!(is_compute(None, Some(0x3c)));
         assert!(!is_compute(None, Some(0x32)));
         assert!(!is_compute(None, None));
-        assert!(is_compute(Some("CSComputeSkinningPed_1c34db0a_Wrapped"), None));
+        assert!(is_compute(
+            Some("CSComputeSkinningPed_1c34db0a_Wrapped"),
+            None
+        ));
         assert!(is_compute(
             Some("exposure:BlurDownsampleCS_1813527e_Wrapped"),
             None
         ));
         // A pixel shader of an effect called "cs..." is not compute.
-        assert!(!is_compute(Some("csm_effect:PS_Shade_1813527e_Wrapped"), None));
+        assert!(!is_compute(
+            Some("csm_effect:PS_Shade_1813527e_Wrapped"),
+            None
+        ));
         assert!(!is_compute(Some("PS_Shade_1813527e_Wrapped"), None));
     }
 
@@ -241,11 +246,18 @@ mod tests {
         ] {
             let at = common_system(name).unwrap_or_else(|| panic!("{name}"));
             // The first system in COMMON order that the name says.
-            assert!(at <= COMMON.iter().position(|k| *k == system).unwrap(), "{name}");
+            assert!(
+                at <= COMMON.iter().position(|k| *k == system).unwrap(),
+                "{name}"
+            );
         }
         // Short keys match whole words only: no "im" in "image" or "simple",
         // no "ui" in "build".
-        for name in ["PS_Image_aa_Wrapped", "PS_Simple_aa_Wrapped", "PS_Build_aa_Wrapped"] {
+        for name in [
+            "PS_Image_aa_Wrapped",
+            "PS_Simple_aa_Wrapped",
+            "PS_Build_aa_Wrapped",
+        ] {
             assert_eq!(common_system(name), None, "{name}");
         }
     }
@@ -262,12 +274,12 @@ mod tests {
     fn core_shaders_rank_ahead_of_obscure_ones() {
         // A mixed archive: the order puts what every area uses first.
         let names = [
-            "PS_Obscure_aa_Wrapped",                       // 0: plain
-            "PS_CutsceneFace_aa_Wrapped",                  // 1: rare
-            "PS_Ped_aa_Wrapped",                           // 2: common
-            "lighting:CS_Cluster_aa_Wrapped",              // 3: compute
-            "PS_Whatever_aa_Wrapped",                      // 4: plain
-            "PS_Terrain_aa_Wrapped",                       // 5: common
+            "PS_Obscure_aa_Wrapped",          // 0: plain
+            "PS_CutsceneFace_aa_Wrapped",     // 1: rare
+            "PS_Ped_aa_Wrapped",              // 2: common
+            "lighting:CS_Cluster_aa_Wrapped", // 3: compute
+            "PS_Whatever_aa_Wrapped",         // 4: plain
+            "PS_Terrain_aa_Wrapped",          // 5: common
         ];
         let keys: Vec<Rank> = names.iter().map(|n| r(n)).collect();
         // Listed: #4 is on a list, at place 0.
@@ -278,7 +290,11 @@ mod tests {
 
     #[test]
     fn equal_ranks_keep_archive_order() {
-        let keys = [r("PS_A_aa_Wrapped"), r("PS_B_aa_Wrapped"), r("PS_C_aa_Wrapped")];
+        let keys = [
+            r("PS_A_aa_Wrapped"),
+            r("PS_B_aa_Wrapped"),
+            r("PS_C_aa_Wrapped"),
+        ];
         assert_eq!(order(&keys), vec![0, 1, 2]);
         // A container found as is, with no name, is plain.
         assert_eq!(rank(None, None, None).tier, Tier::Plain);
