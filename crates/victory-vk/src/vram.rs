@@ -216,6 +216,22 @@ pub fn mem_site(memory: ash::vk::DeviceMemory, name: &'static str) {
     }
 }
 
+/// Wave D: [`mem_site`] for both books (the live allocations and, for a
+/// system-memory one, the `sys=` report), so a pooled buffer shows by name
+/// instead of by its `Device::buffer` caller's line.
+pub fn sys_site(memory: ash::vk::DeviceMemory, name: &'static str) {
+    mem_site(memory, name);
+    let mut m = SYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(e) = m
+        .as_mut()
+        .and_then(|m| m.get_mut(&ash::vk::Handle::as_raw(memory)))
+    {
+        e.0 = SysSite::Named(name);
+    }
+}
+
 /// Live `vkAllocateMemory` objects the counted allocators hold (lock-free).
 /// One-off startup allocations (pipelines' scratch, the magenta and
 /// composite images, …) are not counted: a few dozen.
@@ -327,6 +343,36 @@ fn sys_format(total: u64, n: u64, by: std::collections::HashMap<SysSite, (u64, u
         s.push_str(&format!(
             " {site}={:.1}MB/{count}",
             *bytes as f64 / f64::from(1u32 << 20)
+        ));
+    }
+    // Wave D: the many-small sites the byte order hides (run 2420: ~490 of
+    // the 691 system-memory objects sat under the top 8 by bytes), by count,
+    // and what the two lists leave out.
+    let mut by_n: Vec<_> = v.iter().skip(8).collect();
+    by_n.sort_by(|a, b| {
+        b.1.1
+            .cmp(&a.1.1)
+            .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
+    });
+    let shown: Vec<_> = by_n.iter().take(4).filter(|e| e.1.1 > 1).collect();
+    if !shown.is_empty() {
+        s.push_str(" by_count:");
+        for (site, (bytes, count)) in &shown {
+            s.push_str(&format!(
+                " {site}={:.1}MB/{count}",
+                *bytes as f64 / f64::from(1u32 << 20)
+            ));
+        }
+    }
+    let rest = v.len().saturating_sub(8 + shown.len());
+    if rest > 0 {
+        let (rb, rn) = by_n
+            .iter()
+            .skip(shown.len())
+            .fold((0u64, 0u64), |(b, c), e| (b + e.1.0, c + e.1.1));
+        s.push_str(&format!(
+            " rest={:.1}MB/{rn}@{rest}",
+            rb as f64 / f64::from(1u32 << 20)
         ));
     }
     s
@@ -601,6 +647,21 @@ mod sys_tests {
             s,
             "sys=576MB/42 top: host_import=512.0MB/40 staging=64.0MB/2"
         );
+    }
+
+    #[test]
+    fn vk_cpu_sys_report_names_the_many_small_sites_by_count() {
+        let mut by = std::collections::HashMap::new();
+        for (i, name) in ["a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
+            by.insert(SysSite::Named(name), ((100 + i as u64) << 20, 1u64));
+        }
+        // Small but many: hidden under the top 8 by bytes before Wave D.
+        by.insert(SysSite::Named("tables"), (2 << 20, 490));
+        by.insert(SysSite::Named("one"), (1 << 10, 1));
+        by.insert(SysSite::Named("two"), (2 << 10, 2));
+        let s = sys_format(0, 0, by);
+        assert!(s.contains(" by_count: tables=2.0MB/490 two=0.0MB/2"), "{s}");
+        assert!(s.ends_with(" rest=0.0MB/1@1"), "{s}");
     }
 
     #[test]

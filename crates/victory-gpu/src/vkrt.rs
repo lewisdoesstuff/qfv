@@ -903,6 +903,8 @@ const R_N: usize = 60;
 
 /// Cumulative bytes reclaimed by async static BLAS compaction.
 static COMPACT_SAVED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Wave D: map entries swapped to a defrag clone (`drain_defrag_batch`).
+static DEFRAG_SWAPPED: AtomicU64 = AtomicU64::new(0);
 
 /// [`R_VB_CLASS`]'s slot of a vertex buffer's home class (`None`: it did
 /// not resolve).
@@ -1819,6 +1821,8 @@ mod host {
         /// coalesce small trickle compactions into batches so `blas_gen` and
         /// `remap_cache` are not churned every frame).
         last_compact_frame: AtomicU64,
+        /// Wave D: frame index of the last `drain_defrag_batch` pass.
+        last_defrag_frame: AtomicU64,
     }
 
     /// The manager, made at first use; `None` when hardware RT is not
@@ -1919,6 +1923,7 @@ mod host {
                 compact_pools: Mutex::new(Vec::new()),
                 compact_queue: Mutex::new(std::collections::VecDeque::new()),
                 last_compact_frame: AtomicU64::new(0),
+                last_defrag_frame: AtomicU64::new(0),
             })
         }
 
@@ -2540,6 +2545,22 @@ mod host {
                     mb(COMPACT_SAVED_TOTAL.load(Ordering::Relaxed)),
                     self.compact_queue.lock().unwrap_or_else(|e| e.into_inner()).len(),
                 ),
+                defrag = %{
+                    let fills = rt::slab_fills(&self.b.dev);
+                    let cap: u64 = fills.iter().map(|s| s.cap).sum();
+                    let used: u64 = fills.iter().map(|s| s.used).sum();
+                    format!(
+                        "on={} slabs={} held={:.0}MB live={:.0}MB moved={} moved_mb={:.0} no_room={} swapped={}",
+                        u8::from(rt::defrag_on()),
+                        fills.len(),
+                        mb(cap),
+                        mb(used),
+                        rt::DEFRAG_STATS[0].load(Ordering::Relaxed),
+                        mb(rt::DEFRAG_STATS[1].load(Ordering::Relaxed)),
+                        rt::DEFRAG_STATS[2].load(Ordering::Relaxed),
+                        DEFRAG_SWAPPED.load(Ordering::Relaxed),
+                    )
+                },
                 named_after_evict = c[R_NAMED_AFTER_EVICT],
                 rebuilt_after_evict = c[R_REBUILT_AFTER_EVICT],
                 evict = %format_args!(
@@ -2868,6 +2889,135 @@ mod host {
             }
         }
 
+        /// Wave D (`VICTORY_VK_RT_DEFRAG`, off; `rt::defrag_on`): every
+        /// `VICTORY_VK_RT_DEFRAG_FRAMES` frames (default 60), the static
+        /// BLASes of the slabs `rt::defrag_plan` names are cloned into fuller
+        /// slabs (`rt::clone_blas_batch`, at most `VICTORY_VK_RT_DEFRAG_MB`,
+        /// default 32, a pass) and the map swapped to the clones as
+        /// [`Self::drain_compact_batch`] does: same filters (a static,
+        /// non-aliased BLAS still in the map), same remap deltas, the
+        /// originals retired after the card is done. BLASes waiting for
+        /// compaction are left (that copy moves them anyway).
+        fn drain_defrag_batch(&self, cb: vk::CommandBuffer, keep: &RtKeep) {
+            const MOVE_PER_OP: usize = 256;
+            if !rt::defrag_on() {
+                return;
+            }
+            static CFG: OnceLock<(u64, u64)> = OnceLock::new();
+            let &(every, cap) = CFG.get_or_init(|| {
+                let num = |k: &str, d: u64| {
+                    std::env::var(k)
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(d)
+                };
+                (
+                    num("VICTORY_VK_RT_DEFRAG_FRAMES", 60).max(1),
+                    num("VICTORY_VK_RT_DEFRAG_MB", 32).max(1) << 20,
+                )
+            });
+            let now = crate::frame::current();
+            let last = self.last_defrag_frame.load(Ordering::Relaxed);
+            if now.saturating_sub(last) < every
+                || self
+                    .last_defrag_frame
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+            {
+                return;
+            }
+            let fills = rt::slab_fills(&self.b.dev);
+            let victims = rt::defrag_plan(&fills, rt::defrag_fill_pm(), rt::DEFRAG_MAX_VICTIMS);
+            if victims.is_empty() {
+                return;
+            }
+            let queued: std::collections::HashSet<*const Owned> = self
+                .compact_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(_, o, _)| Arc::as_ptr(o))
+                .collect();
+            let mut live: Vec<(u64, Arc<Owned>)> = Vec::new();
+            {
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                let mut bytes = 0u64;
+                for (&va, e) in map.iter() {
+                    if live.len() >= MOVE_PER_OP || bytes >= cap {
+                        break;
+                    }
+                    if e.kind != AsKind::Blas || e.updatable || e.aliased {
+                        continue;
+                    }
+                    let Some(a) = e.accel.accel() else { continue };
+                    if !a.slab_id().is_some_and(|id| victims.contains(&id))
+                        || queued.contains(&Arc::as_ptr(&e.accel))
+                    {
+                        continue;
+                    }
+                    bytes += a.size;
+                    live.push((va, e.accel.clone()));
+                }
+            }
+            if live.is_empty() {
+                return;
+            }
+            let srcs: Vec<&rt::Accel> = live.iter().filter_map(|(_, o)| o.accel()).collect();
+            if srcs.len() != live.len() {
+                return;
+            }
+            let Ok(dests) = rt::clone_blas_batch(&self.b.dev, cb, &srcs, &victims) else {
+                return;
+            };
+            let mut moved: Vec<(u64, Arc<Owned>, Arc<Owned>)> = Vec::new();
+            for ((va, src), dst) in live.into_iter().zip(dests) {
+                if let Some(dst) = dst {
+                    moved.push((va, src, Owned::new(self.b, dst)));
+                }
+            }
+            if moved.is_empty() {
+                return;
+            }
+            {
+                let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
+                for (_, src, dst) in &moved {
+                    held.push(src.clone());
+                    held.push(dst.clone());
+                }
+            }
+            let mut olds = Vec::new();
+            {
+                let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                let mut deltas = Vec::with_capacity(moved.len());
+                for (va, src, dst) in moved {
+                    if let Some(e) = map.get_mut(&va)
+                        && e.kind == AsKind::Blas
+                        && !e.updatable
+                        && !e.aliased
+                        && Arc::ptr_eq(&e.accel, &src)
+                    {
+                        let old = std::mem::replace(&mut e.accel, dst.clone());
+                        deltas.push((va, dst.address(), dst));
+                        olds.push(old);
+                    }
+                    // Else the entry changed since the read: the clone is
+                    // only `keep`'s and goes with it.
+                }
+                if !deltas.is_empty() {
+                    let new_gen = self.blas_gen.fetch_add(1, Ordering::Release) + 1;
+                    let mut st = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    st.record_blas_deltas(new_gen, deltas.into_iter());
+                }
+            }
+            let n = olds.len() as u64;
+            for old in olds {
+                self.defer_accel(Some(old));
+            }
+            if n > 0 {
+                DEFRAG_SWAPPED.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+
         pub(super) fn title_memory_freed(&self, start: u64, len: u64) {
             if len == 0 {
                 return;
@@ -3018,6 +3168,9 @@ mod host {
                     // static BLASes before any TLAS build in this op so the
                     // TLAS immediately picks up their compacted addresses.
                     self.drain_compact_batch(cb, keep);
+                    // Wave D: nearly-empty slabs' static BLASes move to
+                    // fuller ones (before the TLAS builds, as above).
+                    self.drain_defrag_batch(cb, keep);
                     // Wave 19A bit 4: the flags of the static BLASes built now.
                     rt::set_static_fast_trace(
                         crate::vkrt::w19a_bits() & crate::vkrt::W19A_STATIC_TRACE != 0,

@@ -1004,7 +1004,10 @@ impl TexCard for BackendTexCard {
         self.backend.engine.presence.set_on(on);
     }
     fn grow_room(&self) -> u64 {
-        self.feed.poll(feed::now_ms()).headroom.room
+        // Wave D (`VICTORY_VK_TEX_GROW_PRIORITY`): up to the grow line
+        // between the watermarks, not only under the low one.
+        let r = self.feed.poll(feed::now_ms());
+        victory_vk::mem::grow_reserve::grow_room(&r.budget, &self.feed.marks(), r.headroom.room)
     }
     fn reading(&self) -> feed::Reading {
         self.feed.poll(feed::now_ms())
@@ -7390,6 +7393,11 @@ impl Textures {
         // (The VRAM-neutral active-draw grow, `VICTORY_VK_ACTIVE_GROW_PCT`, was off in every
         // production run 2072..2089 and is gone: with `room == 0` nothing grows here.)
         let mut active_room = room;
+        // Wave D: candidates waiting with no room are textures wanting room
+        // (the sparse pool's reclaim then holds it under the grow line).
+        if active_room == 0 && !lock(&self.resid).grow.is_empty() {
+            victory_vk::mem::grow_reserve::note_grow_deferred();
+        }
         if may(done) && active_room > 0 {
             let cands: Vec<TextureId> = std::mem::take(&mut lock(&self.resid).grow);
             if !cands.is_empty() {

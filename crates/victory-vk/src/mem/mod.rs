@@ -25,6 +25,8 @@ pub(crate) mod claim_pool;
 pub mod coalesce;
 pub mod copyback;
 pub mod grace;
+/// Wave D: texture grows ahead of the sparse pool; the reclaim's backoff.
+pub mod grow_reserve;
 pub mod host_import;
 pub mod hostmem;
 pub mod image_arena;

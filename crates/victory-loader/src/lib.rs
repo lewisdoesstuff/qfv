@@ -33,9 +33,11 @@ pub mod mips_tex_hooks;
 pub mod prepare;
 pub mod resolution;
 pub mod resolve;
+/// Wave D: the title's lock and job-queue pop spin politely (tequila 6995186).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod spin_fixes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
-pub mod ultrawide;
 /// The title's statements of final memory (streamed chunks, the write-combined heap).
 #[cfg(windows)]
 pub mod streamed_wcheap_hooks;
@@ -45,6 +47,7 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+pub mod ultrawide;
 #[cfg(windows)]
 mod windows;
 

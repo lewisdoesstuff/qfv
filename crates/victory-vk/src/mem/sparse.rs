@@ -54,14 +54,51 @@ pub const POOL_SIZE: u64 = (1 << 37) - POOL_BASE;
 pub const PARK_SIZE: u64 = victory_mem::page::PARK_PAGES * PAGE;
 /// The sparse buffer's size: the pool and the parking pages.
 const BUFFER_SIZE: u64 = POOL_SIZE + PARK_SIZE;
-/// Backings per block of device-local memory (8 MiB: 8× finer than 64 MiB so
-/// cold blocks empty completely and `vkFreeMemory` back to WDDM).
-pub const BLOCK_PAGES: u32 = 64;
+/// Backings per block of device-local memory: `VICTORY_VK_SPARSE_BLOCK_MB`
+/// (default 4 MiB, 64 pages; Wave D's 16 MiB with `=16`), a whole
+/// number of pages in [1 MiB, 64 MiB].
+///
+/// **Why 16 (Wave D).** Run 2420 (mirror, 0ff6e7d97): `sparse=4328MB` in
+/// 4 MiB blocks is ~1,080 of the process's 3,768 live `vkAllocateMemory`
+/// objects (`allocs_peak=3834`, NVIDIA's cap 4,096; the image arena's
+/// soft/hard caps 2,800/3,400 were already refusing dedicated textures,
+/// `capped=41`). 16 MiB blocks are a quarter of that (~270). The cost is
+/// granularity: a block goes back to WDDM only when all 256 of its pages are
+/// free, so a cold reclaim empties fewer blocks (`back` packs into the
+/// busiest block, which keeps that loss small; `blocks[kept=]` counts the
+/// empty ones kept for the cushion). 64 MiB blocks (the old size) emptied
+/// too rarely (the 8x finer cut of H35a); 32 MiB image-arena blocks made at
+/// the allocation cap stalled the driver (12-18, 345-595 ms hitches), so 16
+/// is the size, not more; `blocks[made= make_max_ms=]` on the 10 s line
+/// says what a 16 MiB `vkAllocateMemory` costs here.
+///
+/// **Default 4 MiB again (run 2427, vice-city-drive, 12-19).** With 16 MiB
+/// blocks the pool held 4.5 GB by the last laps against 2.7 GB in 4 MiB
+/// blocks (run 2430, same exe): usage went 1.3 GB over the budget, textures
+/// shrank (307) and laps 2-3 fell to 8-13 fps. `=16` stays for the next try
+/// (a reclaim that packs blocks first).
+pub fn block_pages() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| block_pages_for(std::env::var("VICTORY_VK_SPARSE_BLOCK_MB").ok().as_deref()))
+}
+
+/// [`block_pages`] for a switch value.
+fn block_pages_for(v: Option<&str>) -> u32 {
+    let mb = v
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&m| m > 0)
+        .unwrap_or(4)
+        .clamp(1, 64);
+    ((mb << 20) / PAGE) as u32
+}
+
+/// A block's size in bytes.
+fn block_bytes() -> u64 {
+    u64::from(block_pages()) * PAGE
+}
 
 /// The pre-touch region: one page in every 2 MiB.
 const REGION: u64 = 2 << 20;
-/// A block's size in bytes.
-const BLOCK_BYTES: u64 = BLOCK_PAGES as u64 * PAGE;
 /// How long `new` waits for the pre-touch (it takes ~1.5 s).
 const PRETOUCH_TIMEOUT_NS: u64 = 60_000_000_000;
 
@@ -530,7 +567,15 @@ pub fn pressure_cushion_pages(p: super::VramPressure) -> usize {
     let on = *ON.get_or_init(|| {
         std::env::var("VICTORY_VK_SPARSE_CUSHION_PRESSURE").map_or(true, |v| v.trim() != "0")
     });
-    cushion_at(on, p, free_cushion_pages())
+    let normal = free_cushion_pages();
+    // Wave D: while the reclaim holds the pool under the texture grow line,
+    // the old 4 MiB cushion (as at High), so emptied blocks go back to WDDM.
+    let p = if on && super::grow_reserve::lowered() && p == super::VramPressure::Normal {
+        super::VramPressure::High
+    } else {
+        p
+    };
+    cushion_at(on, p, normal)
 }
 
 /// [`pressure_cushion_pages`] for a switch, a pressure and the normal
@@ -554,12 +599,12 @@ fn plan_block_frees(mut free: usize, empty: &[bool], cushion: usize) -> (Vec<usi
         if !e {
             continue;
         }
-        if free < BLOCK_PAGES as usize + cushion {
+        if free < block_pages() as usize + cushion {
             kept += 1;
             continue;
         }
         out.push(i);
-        free -= BLOCK_PAGES as usize;
+        free -= block_pages() as usize;
     }
     (out, kept)
 }
@@ -1135,7 +1180,7 @@ impl SparsePool {
         let memory = allocate(
             dev,
             self.memory_type,
-            BLOCK_BYTES,
+            block_bytes(),
             "vkAllocateMemory (sparse block)",
         )?;
         block_stat(
@@ -1144,8 +1189,8 @@ impl SparsePool {
             BS_MADE_MAX,
             t0.elapsed().as_nanos() as u64,
         );
-        crate::vram::made(crate::vram::Site::Sparse, BLOCK_BYTES);
-        let pages: Vec<u32> = (0..BLOCK_PAGES).rev().collect();
+        crate::vram::made(crate::vram::Site::Sparse, block_bytes());
+        let pages: Vec<u32> = (0..block_pages()).rev().collect();
         if let Some(slot) = self.blocks.iter().position(|b| b.is_none()) {
             self.blocks[slot] = Some(memory);
             self.free_by_block[slot] = pages;
@@ -1154,7 +1199,7 @@ impl SparsePool {
             self.free_by_block.push(pages);
         }
         self.live_blocks += 1;
-        self.free_count += BLOCK_PAGES as usize;
+        self.free_count += block_pages() as usize;
         Ok(())
     }
 
@@ -1375,7 +1420,7 @@ impl SparsePool {
             self.blocks.iter().filter(|b| b.is_some()).count()
         );
         (
-            self.live_blocks as u64 * BLOCK_BYTES,
+            self.live_blocks as u64 * block_bytes(),
             self.free_count as u64 * PAGE,
         )
     }
@@ -1418,7 +1463,7 @@ impl SparsePool {
         }
         let empty: Vec<bool> = (0..self.blocks.len())
             .map(|i| {
-                self.blocks[i].is_some() && self.free_by_block[i].len() == BLOCK_PAGES as usize
+                self.blocks[i].is_some() && self.free_by_block[i].len() == block_pages() as usize
             })
             .collect();
         let (to_free, kept) = plan_block_frees(self.free_count, &empty, cushion);
@@ -1428,7 +1473,7 @@ impl SparsePool {
             self.free_by_block[i].clear();
             self.free_by_block[i].shrink_to_fit();
             self.live_blocks -= 1;
-            self.free_count -= BLOCK_PAGES as usize;
+            self.free_count -= block_pages() as usize;
             let t0 = Instant::now();
             crate::vram::mem_freed(mem);
             // SAFETY: all 1024 pages of block `i` are in `free_by_block`,
@@ -1441,7 +1486,7 @@ impl SparsePool {
                 BS_FREED_MAX,
                 t0.elapsed().as_nanos() as u64,
             );
-            crate::vram::freed(crate::vram::Site::Sparse, BLOCK_BYTES);
+            crate::vram::freed(crate::vram::Site::Sparse, block_bytes());
             freed_blocks += 1;
         }
         if kept > 0 {
@@ -1466,13 +1511,13 @@ impl SparsePool {
             let (live_bytes, free_bytes) = self.bytes();
             tracing::info!(
                 blocks_freed = freed_blocks,
-                mb_freed = (freed_blocks * BLOCK_BYTES) >> 20,
+                mb_freed = (freed_blocks * block_bytes()) >> 20,
                 sparse_mb = live_bytes >> 20,
                 free_mb = free_bytes >> 20,
                 "vk: freed empty sparse 64 MiB blocks"
             );
         }
-        freed_blocks * BLOCK_BYTES
+        freed_blocks * block_bytes()
     }
 
     /// Sends the queued binds in one `vkQueueBindSparse` on `slot.queue`
@@ -1710,7 +1755,7 @@ mod tests {
             stamps: Stamps::new(),
             remapped: Vec::new(),
         };
-        assert_eq!(pool.bytes(), (3 * BLOCK_BYTES, 5 * PAGE));
+        assert_eq!(pool.bytes(), (3 * block_bytes(), 5 * PAGE));
         std::mem::forget(pool); // no handles to destroy: nothing was made
     }
 
@@ -1790,7 +1835,7 @@ mod tests {
         // Three empty blocks (and one busy one) with 10 free pages besides:
         // the playtest's `kept=374 freed=0` under 128 MiB, and the fix.
         let empty = [true, false, true, true];
-        let b = BLOCK_PAGES as usize;
+        let b = block_pages() as usize;
         let plan = |free, p| plan_block_frees(free, &empty, cushion_at(true, p, normal));
         let free = 3 * b + 10;
         assert_eq!(plan(free, V::Normal), (vec![], 3), "128 MiB kept");
@@ -1805,6 +1850,17 @@ mod tests {
         // The real pressure with no fresh budget read is `Normal`, and so
         // the cushion is H35a's unless a read says otherwise.
         assert!(pressure_cushion_pages(crate::mem::vram_pressure()) <= free_cushion_pages());
+    }
+
+    #[test]
+    fn vk_cpu_wave_d_sparse_blocks_are_4_mib_unless_asked() {
+        assert_eq!(block_pages_for(None), 64, "4 MiB of 64 KiB pages");
+        assert_eq!(block_pages_for(Some("16")), 256, "Wave D's 16 MiB");
+        assert_eq!(block_pages_for(Some(" 8 ")), 128);
+        assert_eq!(block_pages_for(Some("0")), 64, "0 is the default");
+        assert_eq!(block_pages_for(Some("junk")), 64);
+        assert_eq!(block_pages_for(Some("1000")), 1024, "at most 64 MiB");
+        assert_eq!(block_bytes(), u64::from(block_pages()) * PAGE);
     }
 
     #[test]
@@ -2004,7 +2060,9 @@ mod tests {
         let many = p
             .back(
                 &k.dev,
-                &(0..BLOCK_PAGES + 8).map(|i| page(5, i)).collect::<Vec<_>>(),
+                &(0..block_pages() + 8)
+                    .map(|i| page(5, i))
+                    .collect::<Vec<_>>(),
             )
             .unwrap();
         let mut seen: Vec<Backing> = many.iter().map(|(_, b)| *b).collect();
@@ -2023,7 +2081,7 @@ mod tests {
     fn vk_gpu_h35a_freeing_empty_blocks_keeps_the_cushion() {
         let Some(k) = Kit::for_test() else { return };
         let mut p = pool(k);
-        let pages: Vec<PhysPage> = (0..3 * BLOCK_PAGES).map(|i| page(11, i)).collect();
+        let pages: Vec<PhysPage> = (0..3 * block_pages()).map(|i| page(11, i)).collect();
         let got: Vec<Backing> = p
             .back(&k.dev, &pages)
             .unwrap()
@@ -2043,13 +2101,13 @@ mod tests {
             freed,
             "the bytes freed are whole blocks"
         );
-        assert_eq!(freed % BLOCK_BYTES, 0);
+        assert_eq!(freed % block_bytes(), 0);
         assert_eq!(free_mid - free_end, (freed / PAGE) as usize);
         assert!(
             free_end >= cushion.min(free_mid),
             "free {free_end} pages under the cushion {cushion} (had {free_mid})"
         );
-        if free_mid < BLOCK_PAGES as usize + cushion {
+        if free_mid < block_pages() as usize + cushion {
             assert_eq!(freed, 0, "nothing freed under the cushion");
         }
         k.vvl_check().unwrap();
@@ -2070,7 +2128,9 @@ mod tests {
         let got: Vec<Backing> = p
             .back(
                 &k.dev,
-                &(0..2 * BLOCK_PAGES).map(|i| page(7, i)).collect::<Vec<_>>(),
+                &(0..2 * block_pages())
+                    .map(|i| page(7, i))
+                    .collect::<Vec<_>>(),
             )
             .unwrap()
             .into_iter()

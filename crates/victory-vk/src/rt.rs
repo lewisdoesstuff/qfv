@@ -1019,6 +1019,50 @@ impl AccelSlabPool {
         ))
     }
 
+    /// Wave D (defrag): a slot of `size` bytes in a slab of its class that
+    /// exists already and is not in `avoid`, fullest first; `None` when none
+    /// has room (no slab is made).
+    fn alloc_existing(
+        &mut self,
+        dev: &Device,
+        size: u64,
+        avoid: &[u64],
+    ) -> Option<(vk::Buffer, u64, AccelStore)> {
+        if !accel_slab_enabled() || size > ACCEL_SLAB_MAX_ALLOC {
+            return None;
+        }
+        let aligned = size.max(1).next_multiple_of(ACCEL_OFFSET_ALIGN);
+        let (class, _) = accel_slab_class(aligned);
+        let dev_key = dev.device.handle().as_raw();
+        let slabs = self.by_dev.get_mut(&dev_key)?;
+        let mut order: Vec<usize> = (0..slabs.len())
+            .filter(|&i| {
+                let s = &slabs[i];
+                s.class == class
+                    && s.list.live > 0
+                    && s.list.max_free >= aligned
+                    && !avoid.contains(&s.id)
+            })
+            .collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(slabs[i].list.used));
+        for i in order {
+            let s = &mut slabs[i];
+            if let Some(offset) = s.list.alloc(aligned) {
+                return Some((
+                    s.buf.buffer,
+                    offset,
+                    AccelStore::Slab {
+                        dev_key,
+                        slab_id: s.id,
+                        offset,
+                        len: aligned,
+                    },
+                ));
+            }
+        }
+        None
+    }
+
     fn free(&mut self, dev: &Device, dev_key: u64, slab_id: u64, offset: u64, len: u64) {
         let Some(slabs) = self.by_dev.get_mut(&dev_key) else {
             return;
@@ -1076,28 +1120,15 @@ fn free_store(dev: &Device, store: AccelStore) {
     }
 }
 
-fn create(
+/// The structure of `ty` and `size` on storage already taken (`buffer` at
+/// `offset`, held by `store`); the storage goes back on a failure.
+fn create_on(
     dev: &Device,
     f: &ash::khr::acceleration_structure::Device,
     ty: vk::AccelerationStructureTypeKHR,
     size: u64,
+    (buffer, offset, store): (vk::Buffer, u64, AccelStore),
 ) -> Result<Accel> {
-    let (buffer, offset, store) = if accel_slab_enabled() && size <= ACCEL_SLAB_MAX_ALLOC {
-        accel_slab_pool()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .alloc(dev, size)?
-    } else {
-        let b = dev
-            .buffer(
-                size,
-                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )
-            .map_err(Error::Other)?;
-        let handle = b.buffer;
-        (handle, 0, AccelStore::Dedicated(b))
-    };
     let ci = vk::AccelerationStructureCreateInfoKHR::default()
         .buffer(buffer)
         .offset(offset)
@@ -1125,6 +1156,231 @@ fn create(
         size,
         store,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Wave D: slab defragmentation
+
+/// `VICTORY_VK_RT_DEFRAG` (Wave D; off unless `1` / `on`): static BLASes in
+/// nearly-empty slabs are cloned into the free space of fuller slabs of
+/// their class, so the nearly-empty ones drain and go back to WDDM.
+///
+/// **Why.** Run 2420 (mirror, 0ff6e7d97): `src/rt.rs:991=296.0MB/27`, 27
+/// slabs (8 and 16 MiB) for ~200-280 MB of live structures in the Wave D
+/// prep runs (272-656 MB held, 40-60 % empty). Empty slabs were already
+/// freed (one kept per class); the loss is the partly-empty ones a
+/// streamed building's BLASes leave behind in any order. Fullest-fit
+/// placement slows that, it doesn't undo it.
+///
+/// **How.** [`defrag_plan`] names the victims: per class, slabs filled at
+/// most `VICTORY_VK_RT_DEFRAG_FILL_PM` per mille (default 350) whose live
+/// bytes the class's other slabs have room for, emptiest first, at most
+/// four. [`clone_blas_batch`] gives each moved structure a slot in a
+/// non-victim slab that exists already (never a new slab: a move into a
+/// new slab frees nothing) and records `vkCmdCopyAccelerationStructureKHR`
+/// with `CLONE`, then the same barrier as the compaction copies. The
+/// builder (victory-gpu `vkrt`) swaps its map entries to the clones exactly
+/// as compaction does and retires the originals after the card is done.
+///
+/// **Off by default (runs 2427/2430/2433, vice-city-drive, 12-19).** It
+/// moved 2,763 structures (95 MB) and the pool ended at 1,560 MB held in 124
+/// slabs (1,087-1,531 MB live); without it the same exe ended at 728 MB in
+/// 60 (run 2430) and at 1,048 MB in 84 (run 2433). The pool's size varies
+/// that much between runs of the same code, so these runs neither show the
+/// defrag saving slabs nor rule out that it holds structures alive; measure
+/// the pool's own spread (evict/rebuild books) before turning it on.
+pub fn defrag_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_RT_DEFRAG").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
+/// Victims at most this full (per mille of the slab).
+pub fn defrag_fill_pm() -> u64 {
+    static PM: OnceLock<u64> = OnceLock::new();
+    *PM.get_or_init(|| {
+        std::env::var("VICTORY_VK_RT_DEFRAG_FILL_PM")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(350)
+            .min(900)
+    })
+}
+
+/// Most victims a pass names.
+pub const DEFRAG_MAX_VICTIMS: usize = 4;
+
+/// One slab as [`defrag_plan`] sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlabFill {
+    pub id: u64,
+    pub class: u8,
+    pub cap: u64,
+    pub used: u64,
+    pub max_free: u64,
+}
+
+/// The victims among `slabs` (ids), emptiest first: in each class, slabs at
+/// most `fill_pm` per mille full, as long as the class's other (non-victim)
+/// slabs keep free space for the victims' live bytes with a 25 % margin
+/// (fragmentation); at most `max` in all. A class of one slab has none.
+pub fn defrag_plan(slabs: &[SlabFill], fill_pm: u64, max: usize) -> Vec<u64> {
+    let mut out = Vec::new();
+    for class in [0u8, 1] {
+        let mut in_class: Vec<&SlabFill> = slabs.iter().filter(|s| s.class == class).collect();
+        if in_class.len() < 2 {
+            continue;
+        }
+        in_class.sort_by_key(|s| (s.used, s.id));
+        let mut victims: Vec<&SlabFill> = Vec::new();
+        for s in &in_class {
+            if out.len() + victims.len() >= max {
+                break;
+            }
+            if s.used == 0 || s.used * 1000 > s.cap * fill_pm {
+                continue;
+            }
+            let moving: u64 = victims.iter().map(|v| v.used).sum::<u64>() + s.used;
+            // Room in live slabs only: a move into the kept empty spare
+            // frees nothing (one slab is left empty either way).
+            let room: u64 = in_class
+                .iter()
+                .filter(|o| o.used > 0 && o.id != s.id && !victims.iter().any(|v| v.id == o.id))
+                .map(|o| o.cap - o.used)
+                .sum();
+            if moving + moving / 4 > room {
+                break;
+            }
+            victims.push(s);
+        }
+        out.extend(victims.iter().map(|v| v.id));
+    }
+    out
+}
+
+/// The slabs of `dev` now (for [`defrag_plan`] and the 10 s line).
+pub fn slab_fills(dev: &Device) -> Vec<SlabFill> {
+    let pool = accel_slab_pool().lock().unwrap_or_else(|e| e.into_inner());
+    pool.by_dev
+        .get(&dev.device.handle().as_raw())
+        .map(|v| {
+            v.iter()
+                .map(|s| SlabFill {
+                    id: s.id,
+                    class: s.class,
+                    cap: s.buf.size,
+                    used: s.list.used,
+                    max_free: s.list.max_free,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Structures moved and bytes moved by defrag passes, and slots refused
+/// (no room outside the victims): the 10 s line's `defrag=`.
+pub static DEFRAG_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+impl Accel {
+    /// The slab this structure's storage is in (`None`: a dedicated buffer).
+    pub fn slab_id(&self) -> Option<u64> {
+        match self.store {
+            AccelStore::Slab { slab_id, .. } => Some(slab_id),
+            AccelStore::Dedicated(_) => None,
+        }
+    }
+}
+
+/// Wave D: a clone of each of `srcs` (BLASes) in a slab that is not in
+/// `avoid` and exists already, recorded as
+/// `vkCmdCopyAccelerationStructureKHR(CLONE)` on `cb`, then one barrier
+/// that makes the clones visible to later builds and traces. `None` for a
+/// source with no room outside `avoid` (left where it is). The caller keeps
+/// sources and clones alive until `cb` has run.
+pub fn clone_blas_batch(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    srcs: &[&Accel],
+    avoid: &[u64],
+) -> Result<Vec<Option<Accel>>> {
+    let f = accel_fns(dev)?;
+    let mut out = Vec::with_capacity(srcs.len());
+    let mut any = false;
+    for src in srcs {
+        let place = accel_slab_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc_existing(dev, src.size, avoid);
+        let Some(place) = place else {
+            DEFRAG_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            out.push(None);
+            continue;
+        };
+        // A failure gave the slot back (`create_on`): this one stays put.
+        let Ok(dst) = create_on(dev, f, src.ty, src.size, place) else {
+            DEFRAG_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            out.push(None);
+            continue;
+        };
+        let info = vk::CopyAccelerationStructureInfoKHR::default()
+            .src(src.handle)
+            .dst(dst.handle)
+            .mode(vk::CopyAccelerationStructureModeKHR::CLONE);
+        // SAFETY: `cb` is recording outside a render pass; `src` is a built
+        // BLAS whose build completed on an earlier epoch; `dst` holds
+        // `src.size` bytes (CLONE needs at least the source's size) and is
+        // kept alive by the caller.
+        unsafe { f.cmd_copy_acceleration_structure(cb, &info) };
+        DEFRAG_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DEFRAG_STATS[1].fetch_add(src.size, std::sync::atomic::Ordering::Relaxed);
+        any = true;
+        out.push(Some(dst));
+    }
+    if any {
+        record_dep(
+            dev,
+            cb,
+            (
+                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+                vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                    | vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                    | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+            ),
+        );
+    }
+    Ok(out)
+}
+
+fn create(
+    dev: &Device,
+    f: &ash::khr::acceleration_structure::Device,
+    ty: vk::AccelerationStructureTypeKHR,
+    size: u64,
+) -> Result<Accel> {
+    let (buffer, offset, store) = if accel_slab_enabled() && size <= ACCEL_SLAB_MAX_ALLOC {
+        accel_slab_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc(dev, size)?
+    } else {
+        let b = dev
+            .buffer(
+                size,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .map_err(Error::Other)?;
+        let handle = b.buffer;
+        (handle, 0, AccelStore::Dedicated(b))
+    };
+    create_on(dev, f, ty, size, (buffer, offset, store))
 }
 
 /// Frees the structure and its storage. The card must be past its last use
@@ -2234,7 +2490,7 @@ pub fn compact_blas_batch(
         dev,
         cb,
         (
-            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR,
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
             vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
             vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
                 | vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -2787,6 +3043,50 @@ mod tests {
         assert_eq!(r.instance_custom_index_and_mask.low_24(), 5);
         i.contribution = 1 << 24;
         assert!(instance_record(&i).is_err());
+    }
+
+    #[test]
+    fn vk_cpu_wave_d_defrag_plan_picks_emptiest_slabs_others_can_absorb() {
+        const MB: u64 = 1 << 20;
+        let s = |id, class, cap, used| SlabFill {
+            id,
+            class,
+            cap,
+            used,
+            max_free: cap - used,
+        };
+        // Class 1 (16 MiB): two nearly empty, one half full, one full.
+        let slabs = [
+            s(1, 1, 16 * MB, 2 * MB),
+            s(2, 1, 16 * MB, 15 * MB),
+            s(3, 1, 16 * MB, 8 * MB),
+            s(4, 1, 16 * MB, MB),
+            // Class 0 (8 MiB): one slab alone is never a victim.
+            s(5, 0, 8 * MB, MB),
+        ];
+        // 4 (1 MB) then 1 (2 MB): 3 MB moved into 1 + 8 MB of room.
+        assert_eq!(defrag_plan(&slabs, 350, 4), vec![4, 1]);
+        assert_eq!(defrag_plan(&slabs, 350, 1), vec![4], "at most `max`");
+        assert_eq!(
+            defrag_plan(&slabs, 50, 4),
+            Vec::<u64>::new(),
+            "none that empty"
+        );
+        // No room for the victims' bytes (+25 %) elsewhere: none.
+        let full = [s(1, 1, 16 * MB, 5 * MB), s(2, 1, 16 * MB, 12 * MB)];
+        assert_eq!(defrag_plan(&full, 350, 4), Vec::<u64>::new());
+        // An empty slab is not a victim (the pool frees those itself), and
+        // its room does not count (a move into it frees nothing).
+        let empty = [s(1, 1, 16 * MB, 0), s(2, 1, 16 * MB, 4 * MB)];
+        assert_eq!(defrag_plan(&empty, 350, 4), Vec::<u64>::new());
+        // Two classes each pick their own.
+        let both = [
+            s(1, 0, 8 * MB, MB),
+            s(2, 0, 8 * MB, 4 * MB),
+            s(3, 1, 16 * MB, MB),
+            s(4, 1, 16 * MB, 10 * MB),
+        ];
+        assert_eq!(defrag_plan(&both, 350, 4), vec![1, 3]);
     }
 
     #[test]
@@ -3861,6 +4161,48 @@ mod tests {
         .unwrap();
         let compacted_blas = compacted_blas.unwrap();
         assert_eq!(compacted_blas.size, compacted_size.max(256));
+        // Wave D: a CLONE of the compacted one (defrag's copy) into a slab
+        // that exists (its own: nothing is avoided), then a TLAS over the
+        // clone; and none when its only slab is avoided (no slab is made).
+        scratch.reset();
+        let mut cloned: Option<Accel> = None;
+        let mut tlas2: Option<Accel> = None;
+        let mut elsewhere: Option<Accel> = None;
+        dev.once(|cb| {
+            if let Some(slab) = compacted_blas.slab_id() {
+                // (Other tests' slabs may live on a shared device: a clone
+                // there is fine, but never in the avoided slab.)
+                let mut away = clone_blas_batch(dev, cb, &[&compacted_blas], &[slab]).unwrap();
+                if let Some(a) = away.pop().flatten() {
+                    assert_ne!(a.slab_id(), Some(slab), "never into an avoided slab");
+                    elsewhere = Some(a); // destroyed after the copy ran
+                }
+            }
+            let mut c = clone_blas_batch(dev, cb, &[&compacted_blas], &[]).unwrap();
+            let a = c.pop().unwrap().expect("a clone in the live slab");
+            assert_eq!(a.size, compacted_blas.size);
+            let inst = Instance {
+                transform: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                custom_index: 0,
+                mask: 0xFF,
+                contribution: 0,
+                flags: vk::GeometryInstanceFlagsKHR::empty(),
+                blas: a.address,
+            };
+            tlas2 = Some(build_tlas(dev, cb, &mut scratch, &[inst]).unwrap());
+            barrier(dev, cb);
+            cloned = Some(a);
+        })
+        .unwrap();
+        destroy(dev, tlas2.unwrap());
+        destroy(dev, cloned.unwrap());
+        if let Some(a) = elsewhere {
+            destroy(dev, a);
+        }
         destroy(dev, tlas.unwrap());
         destroy(dev, compacted_blas);
         destroy(dev, raw_blas);

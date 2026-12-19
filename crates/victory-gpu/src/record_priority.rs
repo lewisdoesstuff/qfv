@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
-    THREAD_PRIORITY_HIGHEST,
+    THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
 };
 
 /// The switch.
@@ -79,6 +79,48 @@ fn on_now() -> bool {
     }
 }
 
+/// Wave D (`VICTORY_RECORD_TIME_CRITICAL`, off; flips in-run with
+/// `VICTORY_AB`): the recording threads at `THREAD_PRIORITY_TIME_CRITICAL`
+/// (15) instead of `HIGHEST`, on top of [`NAME`] (nothing without it).
+/// From dagorhir-larpiest/dagorhir 2a22c234243050876863518f8277df9823231cae
+/// (GPL-3.0; `docs/environment-variables.md` `LARP_RECORD_PRIORITY`, default
+/// `15` there). Off here until an A/B says otherwise: on the 6-core 5600X a
+/// time-critical thread preempts the title's job threads and our pool alike.
+const TC_NAME: &str = "VICTORY_RECORD_TIME_CRITICAL";
+
+/// The time-critical switch now: its A/B phase, else what it was at start
+/// (off unless set and not `0` / `off`).
+fn tc_now() -> bool {
+    static AT: OnceLock<Result<bool, u32>> = OnceLock::new();
+    match *AT.get_or_init(|| {
+        let at = match crate::ab::bit(TC_NAME) {
+            Some(bit) => Err(bit),
+            None => Ok(std::env::var_os(TC_NAME).is_some_and(|v| {
+                let v = v.to_string_lossy();
+                let v = v.trim();
+                v != "0" && !v.eq_ignore_ascii_case("off")
+            })),
+        };
+        tracing::info!(
+            switch = ?at,
+            "record priority: TIME_CRITICAL instead of HIGHEST ({TC_NAME}; Ok = fixed, Err = A/B bit)"
+        );
+        at
+    }) {
+        Ok(on) => on,
+        Err(bit) => crate::ab::on(bit),
+    }
+}
+
+/// The priority recording threads are raised to now.
+fn target() -> i32 {
+    if tc_now() {
+        THREAD_PRIORITY_TIME_CRITICAL
+    } else {
+        THREAD_PRIORITY_HIGHEST
+    }
+}
+
 /// A list reset, on the title's thread that records it.
 pub(crate) fn on_reset() {
     let n = RESETS.with(|r| {
@@ -90,21 +132,26 @@ pub(crate) fn on_reset() {
         return;
     }
     if on_now() {
-        raise();
+        raise(target());
     } else {
         restore();
     }
 }
 
-fn raise() {
+fn raise(to: i32) {
     // SAFETY: the pseudo handle of the calling thread.
     unsafe {
         let me = GetCurrentThread();
         let now = GetThreadPriority(me);
-        if now == ERROR_RETURN || now >= THREAD_PRIORITY_HIGHEST {
+        if now == ERROR_RETURN || now == to {
             return;
         }
-        if SetThreadPriority(me, THREAD_PRIORITY_HIGHEST) == 0 {
+        // Never lower a priority the title set itself; a time-critical one
+        // we set comes back down to HIGHEST when the switch goes off.
+        if now > to && !(now == THREAD_PRIORITY_TIME_CRITICAL && BEFORE.with(Cell::get).is_some()) {
+            return;
+        }
+        if SetThreadPriority(me, to) == 0 {
             return;
         }
         // The first priority it had before we raised it (a priority the
@@ -117,8 +164,9 @@ fn raise() {
             tracing::info!(
                 thread = GetCurrentThreadId(),
                 from = now,
+                to,
                 raised,
-                "record priority: a recording thread raised to THREAD_PRIORITY_HIGHEST"
+                "record priority: a recording thread raised (2 HIGHEST, 15 TIME_CRITICAL)"
             );
         }
     }
@@ -132,7 +180,8 @@ fn restore() {
     // SAFETY: the pseudo handle of the calling thread.
     unsafe {
         let me = GetCurrentThread();
-        if GetThreadPriority(me) == THREAD_PRIORITY_HIGHEST {
+        let now = GetThreadPriority(me);
+        if now == THREAD_PRIORITY_HIGHEST || now == THREAD_PRIORITY_TIME_CRITICAL {
             SetThreadPriority(me, before);
         }
     }

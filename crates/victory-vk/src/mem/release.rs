@@ -583,6 +583,8 @@ fn reclaim_cold(
             hot_top = %engine.hot_report(),
             named_a = %t32_named_a(engine),
             rv_ring = %crate::list::rv_ring::report(frame),
+            clamp_pool = %crate::list::clamp_pool::report(),
+            grow_priority = %super::grow_reserve::report(),
             class_c_tex = %t32_class_c(engine),
             sub_phases = %take_rel_sub_report(),
             h29 = %format_args!(
@@ -616,6 +618,14 @@ fn reclaim_cold(
     if !cfg.on {
         return Vec::new();
     }
+    // Wave D (`super::grow_reserve`): the thrash window, and the pool's
+    // ceiling (the high mark, or under the texture grow line while textures
+    // want room).
+    let now_g = super::grow_reserve::now_ms();
+    super::grow_reserve::tick(now_g);
+    let ceiling = super::grow_reserve::sparse_ceiling(&cfg.marks, now_g);
+    let lowered = ceiling < cfg.marks.high;
+    super::grow_reserve::set_lowered(lowered);
     // H29: a scan's cold pages are reclaimed a chunk a release.
     let chunk = reclaim_chunk_pages();
     if chunk > 0
@@ -632,28 +642,38 @@ fn reclaim_cold(
     if now_ms < next {
         return Vec::new();
     }
+    // Wave D: the interval doubles per backoff level (250 ms .. 4 s).
+    let every = super::grow_reserve::interval_ms(250);
     if NEXT_MS
-        .compare_exchange(next, now_ms + 250, Ordering::Relaxed, Ordering::Relaxed)
+        .compare_exchange(next, now_ms + every, Ordering::Relaxed, Ordering::Relaxed)
         .is_err()
     {
         return Vec::new();
     }
     // The cheap fill first (T1.8): the full budget (a DXGI factory per
-    // call) only above the high mark, or every 2 s to refresh the WDDM
-    // figure the cheap one uses.
+    // call) only above the ceiling (the high mark, or Wave D's lower one),
+    // or every 2 s to refresh the WDDM figure the cheap one uses.
     static FULL_MS: AtomicU64 = AtomicU64::new(0);
     if now_ms.saturating_sub(FULL_MS.load(Ordering::Relaxed)) < 2_000
-        && super::device_fill_fast(dev) <= cfg.marks.high
+        && super::device_fill_fast(dev) <= ceiling
     {
         return Vec::new();
     }
     FULL_MS.store(now_ms, Ordering::Relaxed);
     let b = super::budget(dev);
-    if b.device_budget == 0 || b.device_fill() <= cfg.marks.high {
+    if b.device_budget == 0 || b.device_fill() <= ceiling {
         return Vec::new();
     }
     crate::pace::add(crate::pace::P::MemReclaims, 1);
-    let r = b.reclaim(cfg.marks.low, u64::MAX, 0);
+    // Wave D: under the lowered ceiling, down to 1 % under it (the textures'
+    // room is the grow line above it); else to the low mark as before.
+    let target = if lowered {
+        super::grow_reserve::STATS[3].fetch_add(1, Ordering::Relaxed);
+        (ceiling - 0.01).max(0.0)
+    } else {
+        cfg.marks.low
+    };
+    let r = b.reclaim(target, u64::MAX, 0);
     let mut want = (r.section_bytes / PAGE).clamp(1, cfg.max_pages as u64) as usize;
     if cfg.reserve > 0 {
         // What refills the free list to twice the reserve, no more.
@@ -917,6 +937,9 @@ fn note_rebacks(
         }
     }
     REBACK[0].fetch_add(recalled.len() as u64, Ordering::Relaxed);
+    // Wave D: the reclaim's thrash window.
+    super::grow_reserve::note_reclaimed(reclaimed.len() as u64);
+    super::grow_reserve::note_recalled(recalled.len() as u64);
     engine.pages.note_recalled(&recalled, frame);
 }
 

@@ -328,6 +328,8 @@ impl Textures {
         }
         if bytes > *room {
             self.counts.grows_deferred_headroom.fetch_add(1, Relaxed);
+            // Wave D: a real grow waits for room.
+            victory_vk::mem::grow_reserve::note_grow_deferred();
             return Grow::NoRoom;
         }
         let started = self.queue_swap(card, id, to, 0, false, batch);
@@ -363,6 +365,8 @@ impl Textures {
             if backlog > 0 {
                 self.counts.presence_backlog_steps.fetch_add(1, Relaxed);
                 self.log_backlog(card, backlog);
+                // Wave D: presence grows wait for room.
+                victory_vk::mem::grow_reserve::note_grow_deferred();
             }
             return;
         }

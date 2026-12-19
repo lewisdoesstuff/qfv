@@ -54,6 +54,11 @@ impl BudgetFeed {
         }
     }
 
+    /// The lines this feed judges by (Wave D's grow line sits between them).
+    pub(crate) fn marks(&self) -> Watermarks {
+        self.marks
+    }
+
     /// The watermarks from `VICTORY_VK_RES_HIGH` and `VICTORY_VK_RES_LOW`
     /// (percent of the budget; a bad pair is the defaults, 90 and 84).
     pub(crate) fn marks_from_env() -> Watermarks {

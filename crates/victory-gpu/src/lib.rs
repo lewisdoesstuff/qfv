@@ -206,6 +206,10 @@ mod copystat;
 mod cores;
 #[cfg(windows)]
 mod cpu_groups;
+/// Wave D: the NVIDIA driver's mapped shader caches out of the working set
+/// (tequila 1faec8b).
+#[cfg(all(windows, feature = "vk"))]
+mod driver_cache;
 #[cfg(feature = "mimalloc")]
 mod heap;
 /// The graphics-heap feed (`VICTORY_VK_HEAP_FEED`, `VICTORY_VK_HEAP_CHECK`).
@@ -589,9 +593,6 @@ mod alloc_free;
 mod hang;
 #[cfg(windows)]
 mod memory_second;
-/// `VICTORY_MEM_SNAPSHOT`: address-space walks and their differences (Wave 5).
-#[cfg(windows)]
-mod va_snapshot;
 pub mod pipeline;
 #[cfg(windows)]
 mod plaincopy;
@@ -613,6 +614,9 @@ mod safe_copy;
 pub mod shader_cache;
 pub mod signature;
 mod switches;
+/// `VICTORY_MEM_SNAPSHOT`: address-space walks and their differences (Wave 5).
+#[cfg(windows)]
+mod va_snapshot;
 #[cfg(all(windows, feature = "vk"))]
 mod vk_mempath;
 #[cfg(all(windows, feature = "vk"))]

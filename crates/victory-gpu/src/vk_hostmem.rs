@@ -277,6 +277,8 @@ pub(crate) fn tick() {
     static START: OnceLock<Instant> = OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = START.get_or_init(Instant::now).elapsed().as_secs();
+    // Wave D: the driver's mapped shader caches, on their own schedule.
+    crate::driver_cache::tick(now);
     let last = LAST.load(Relaxed);
     if !due(now, last, period_secs()) || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
     {

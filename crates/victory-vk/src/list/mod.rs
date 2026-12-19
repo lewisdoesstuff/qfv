@@ -37,6 +37,8 @@
 pub mod card_gap;
 pub mod card_time;
 pub mod chain_trace;
+/// Wave D: the arenas' clamp rings and tables as chunks of two buffers.
+pub mod clamp_pool;
 pub mod indirect;
 mod programs;
 pub mod rgb9e5;
@@ -1086,6 +1088,13 @@ pub struct CmdArena {
     /// `ring_at` is the one slots come from now (checkout resets them all).
     rings: Vec<indirect::ClampRing>,
     ring_at: usize,
+    /// Wave D (`VICTORY_VK_CLAMP_POOL`): the pool's clamp pool, the ring
+    /// chunks this recording holds, its place in the last one, and its
+    /// table chunk (all back at `give_back`).
+    clamp_global: Option<Arc<clamp_pool::ClampPool>>,
+    clamp_chunks: Vec<u32>,
+    clamp_cur: clamp_pool::Cursor,
+    table_chunk: Option<u32>,
     /// The host-visible table of the list's hoisted clamp rows (written at
     /// `finish`; replaced by a bigger one when it is too small), and the rows
     /// the current recording wrote into it.
@@ -1192,6 +1201,10 @@ impl CmdArena {
             marks: None,
             rings: Vec::new(),
             ring_at: 0,
+            clamp_global: None,
+            clamp_chunks: Vec::new(),
+            clamp_cur: clamp_pool::Cursor::default(),
+            table_chunk: None,
             table: None,
             table_rows: 0,
             audit: None,
@@ -1268,11 +1281,29 @@ impl CmdArena {
         Ok(())
     }
 
+    /// Wave D: the arena's clamp ring and table chunks go back to the clamp
+    /// pool (the card is done with its list, as for [`Self::rv_return_chunks`],
+    /// which calls this).
+    fn clamp_return_chunks(&mut self) {
+        let Some(g) = &self.clamp_global else {
+            return;
+        };
+        if !self.clamp_chunks.is_empty() {
+            g.ring_alloc.free(&self.clamp_chunks);
+            self.clamp_chunks.clear();
+        }
+        if let Some(id) = self.table_chunk.take() {
+            g.table_alloc.free(&[id]);
+        }
+        self.clamp_cur = clamp_pool::Cursor::default();
+    }
+
     /// Global mode: the arena's chunks go back to the ring (the card is done
     /// with its list: the arena came back from the retire queue, or its list
     /// was never submitted). Its own overflow rings stay until the next
     /// checkout, which has the device.
     fn rv_return_chunks(&mut self) {
+        self.clamp_return_chunks();
         let Some(g) = &self.rv_global else {
             return;
         };
@@ -1400,6 +1431,23 @@ impl CmdArena {
             .checked_mul(u64::from(max_count))
             .and_then(|b| b.checked_add(indirect::RING_HEADER))
             .ok_or(Error::Exhausted("clamp ring"))?;
+        // Wave D: a chunk of the pool's ring when the slot fits one.
+        if let Some(g) = &self.clamp_global {
+            if need <= clamp_pool::RING_CHUNK {
+                loop {
+                    if let Some((id, at)) = self.clamp_cur.fit(need) {
+                        clamp_pool::SLOTS.fetch_add(1, Ordering::Relaxed);
+                        return Ok(g.ring_slot(id, at));
+                    }
+                    let Some(id) = g.ring_alloc.alloc() else {
+                        break;
+                    };
+                    self.clamp_chunks.push(id);
+                    self.clamp_cur.start(id);
+                }
+            }
+            clamp_pool::OVERFLOW_RINGS.fetch_add(1, Ordering::Relaxed);
+        }
         loop {
             let Some(ring) = self.rings.get_mut(self.ring_at) else {
                 // Every ring is used up (or there is none): a new one, which
@@ -1425,6 +1473,28 @@ impl CmdArena {
         rows: &[indirect::ClampRow],
     ) -> Result<vk::DeviceAddress> {
         let need = rows.len() as u64 * size_of::<indirect::ClampRow>() as u64;
+        // Wave D: a chunk of the pool's table buffer when the rows fit one.
+        if let Some(g) = &self.clamp_global {
+            if need <= clamp_pool::TABLE_CHUNK {
+                let id = match self.table_chunk {
+                    Some(id) => Some(id),
+                    None => g.table_alloc.alloc(),
+                };
+                if let Some(id) = id {
+                    self.table_chunk = Some(id);
+                    let (words, address) = g.table_chunk(id);
+                    for (i, row) in rows.iter().enumerate() {
+                        for (j, c) in row.bytes().chunks_exact(4).enumerate() {
+                            words[i * 10 + j] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        }
+                    }
+                    self.table_rows = rows.len() as u32;
+                    clamp_pool::TABLES.fetch_add(1, Ordering::Relaxed);
+                    return Ok(address);
+                }
+            }
+            clamp_pool::OVERFLOW_TABLES.fetch_add(1, Ordering::Relaxed);
+        }
         if !matches!(&self.table, Some(t) if t.size >= need) {
             let bytes = need.next_power_of_two().max(TABLE_MIN);
             let table = dev
@@ -1824,6 +1894,9 @@ pub struct CmdArenaPool {
     /// `VICTORY_VK_RV_RING=global` (T3.2 A1): the set-2 ring every arena
     /// takes chunks of, made at the first checkout.
     rv_global: rv_ring::GlobalSlot,
+    /// Wave D (`VICTORY_VK_CLAMP_POOL`): this pool's clamp ring and table
+    /// buffers, made at the first checkout (a sub-pool makes its own).
+    clamp_slot: clamp_pool::Slot,
     /// Idle device-local trip buffers ([`Recorder::trip_buffer`]): arenas
     /// borrow them while recording and give them back with themselves.
     trips: Mutex<Vec<crate::device::Buf>>,
@@ -1901,6 +1974,7 @@ impl CmdArenaPool {
                 Some(r) => rv_ring::GlobalSlot::seeded(r),
                 None => rv_ring::GlobalSlot::default(),
             },
+            clamp_slot: clamp_pool::Slot::default(),
             trips: Mutex::new(Vec::new()),
             dead_views: Mutex::new(Vec::new()),
             family,
@@ -1986,6 +2060,14 @@ impl CmdArenaPool {
                 None
             }
         }
+    }
+
+    /// Wave D: this pool's clamp pool (made now if it is not yet), or `None`
+    /// (`VICTORY_VK_CLAMP_POOL=0`, or it could not be made).
+    fn clamp_pool(&self, dev: &crate::device::Device) -> Option<Arc<clamp_pool::ClampPool>> {
+        let p = self.clamp_slot.get(dev)?;
+        clamp_pool::publish(&p);
+        Some(p)
     }
 
     /// The global set-2 ring in global mode (made now if it is not yet), or
@@ -2081,6 +2163,7 @@ impl CmdArenaPool {
                     // starts in the global ring again.
                     a.rv_return_chunks();
                     a.rv_global = self.rv_global(dev);
+                    a.clamp_global = self.clamp_pool(dev);
                     if a.rv_global.is_some() {
                         for r in a.rv_rings.drain(..) {
                             if let RvMem::Own(b) = &r.mem {
@@ -2128,6 +2211,10 @@ impl CmdArenaPool {
             marks: None,
             rings: Vec::new(),
             ring_at: 0,
+            clamp_global: self.clamp_pool(dev),
+            clamp_chunks: Vec::new(),
+            clamp_cur: clamp_pool::Cursor::default(),
+            table_chunk: None,
             table: None,
             table_rows: 0,
             audit: None,
@@ -2316,6 +2403,10 @@ impl CmdArenaPool {
             && !self.rv_shared
         {
             g.destroy(dev);
+        }
+        // Every arena is gone (their chunks came back with them).
+        if let Some(p) = self.clamp_slot.take() {
+            p.destroy(dev);
         }
     }
 }

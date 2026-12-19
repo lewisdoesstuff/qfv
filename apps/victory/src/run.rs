@@ -570,6 +570,11 @@ pub fn run(
                 victory_gpu::samestores::said(i, &format!("{done:?}"));
             }
         }
+        // Wave D: the title's lock and job-queue pop spin politely
+        // (VICTORY_TITLE_SPINFIX, on; tequila 6995186). Last, after every
+        // other patch: each site is checked by its functions' hashes.
+        // SAFETY: as above.
+        let _ = unsafe { victory_loader::spin_fixes::install(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

@@ -29,8 +29,6 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_CLASS_C", "1"),
     ("VICTORY_VK_RES_HIGH", "90"),
     ("VICTORY_VK_RES_LOW", "84"),
-    ("VICTORY_VK_DEDICATED_MIN_MB", "4"),
-    ("VICTORY_VK_SMALL_BLOCK_MB", "4"),
     ("VICTORY_VK_ARENA_KEEP_EMPTY", "0"),
     ("VICTORY_VK_PIPE_EVICT_FRAMES", "18000"),
     ("VICTORY_VK_FETCH_BATCH", "1"),
@@ -559,6 +557,11 @@ mod tests {
             // H26: victory's own default is 5 (the flip's run-ahead).
             "VICTORY_VK_SWAPCHAIN_IMAGES",
             "VICTORY_APU_ASYNC",
+            // Wave D: victory's own image-arena defaults (1 MiB dedicated
+            // since the 12-18 reclaim #1, 4 MiB small blocks); the launcher's
+            // old `4` / `4` held launcher users at the pre-reclaim threshold.
+            "VICTORY_VK_DEDICATED_MIN_MB",
+            "VICTORY_VK_SMALL_BLOCK_MB",
         ] {
             assert_eq!(get_default(gone), None, "{gone}");
         }
