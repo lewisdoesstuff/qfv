@@ -1105,10 +1105,56 @@ mod sys {
         });
     }
 
+    /// `VICTORY_THREAD_PRIO_FLOOR=<n>` (-1 by default; `off`: nothing): every tick, each
+    /// thread of the process that is not one of ours to place and runs
+    /// below the Win32 thread priority `n` (-15 idle, -2 lowest, -1 below
+    /// normal, 0 normal) is set to `n`, and named once in the log. The
+    /// title puts threads of its own at idle priority; with every
+    /// processor busy they wait ready most of the time (12-19 trace: one
+    /// ran 21 ms a second and waited 794).
+    fn raise_low(seen: &[u32]) {
+        static FLOOR: OnceLock<Option<i32>> = OnceLock::new();
+        static NAMED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+        let Some(floor) = *FLOOR.get_or_init(|| match std::env::var("VICTORY_THREAD_PRIO_FLOOR") {
+            Ok(v) => v.trim().parse().ok(),
+            Err(_) => Some(-1),
+        }) else {
+            return;
+        };
+        let ours: HashSet<u32> = with(|st| st.placed.keys().copied().collect());
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        let named = named.get_or_insert_with(HashSet::new);
+        for &id in seen {
+            if ours.contains(&id) {
+                continue;
+            }
+            let Some(h) = open(id) else { continue };
+            // SAFETY: an open handle with THREAD_QUERY_INFORMATION.
+            let was = unsafe { GetThreadPriority(h) };
+            // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: never below.
+            if was < floor {
+                // SAFETY: an open handle with THREAD_SET_INFORMATION.
+                let ok = unsafe { SetThreadPriority(h, floor) } != 0;
+                if named.insert(id) {
+                    tracing::info!(
+                        id,
+                        name = %name_of(h),
+                        was,
+                        floor,
+                        ok,
+                        "a thread below the priority floor was raised (VICTORY_THREAD_PRIO_FLOOR)"
+                    );
+                }
+            }
+            close(h);
+        }
+    }
+
     /// From `cpu_groups::line` (every ~2 s): `seen` is the process's
     /// threads (a list at most 30 s old, the same `Arc` until renewed).
     pub(crate) fn tick(seen: &Arc<Vec<u32>>) {
         start_poll();
+        raise_low(seen);
         with(|st| {
             let mode = mode_now();
             if !active(st) {
