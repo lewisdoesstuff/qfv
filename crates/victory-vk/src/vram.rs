@@ -616,6 +616,24 @@ pub unsafe extern "system" fn driver_report(
     let Some(e) = (unsafe { data.as_ref() }) else {
         return;
     };
+    // A large allocation of the driver's own (not one of our memory objects)
+    // on the card: said with the thread it came in on, which is the thread
+    // whose call made the driver allocate (12-19: `h0/device` 527 -> 1039 MB
+    // late in 4K city runs, cause unknown).
+    if e.ty == E::ALLOCATE
+        && e.heap_index == 0
+        && e.object_type != ash::vk::ObjectType::DEVICE_MEMORY
+        && e.size >= 64 << 20
+    {
+        let thread = std::thread::current();
+        tracing::warn!(
+            mb = e.size >> 20,
+            object_type = e.object_type.as_raw(),
+            object = format_args!("{:#x}", e.object_handle),
+            thread = thread.name().unwrap_or("(no name)"),
+            "vk: the driver allocated card memory of its own (run 12-19: the vk-pipeline workers, in vkCreateGraphicsPipelines; the pool doubles 64/128/256 MB at the warm-up, 512 MB after ~5 min)"
+        );
+    }
     let mut d = driver().lock().unwrap_or_else(|e| e.into_inner());
     match e.ty {
         E::ALLOCATE | E::IMPORT => {
