@@ -102,6 +102,12 @@ impl Cache {
         decode_entry(key, &bytes)
     }
 
+    /// Whether `key` has an entry file (not read or checked: a torn one is
+    /// still a miss to [`Cache::get`]).
+    pub fn has(&self, key: &Key) -> bool {
+        self.dir.join(entry_name(key)).is_file()
+    }
+
     /// Stores `spirv` (atomically: a crash never leaves a torn entry).
     pub fn put(&self, key: &Key, spirv: &Spirv) -> Result<()> {
         self.write_atomic(&entry_name(key), &encode_entry(key, spirv))

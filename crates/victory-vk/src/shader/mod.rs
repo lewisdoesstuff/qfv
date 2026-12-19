@@ -4,6 +4,8 @@
 //! ([`pipeline`]).
 
 pub mod cache;
+// SPIR-V held only while in use (`VICTORY_VK_SPIRV_DROP`).
+pub mod keep;
 pub mod layout;
 // Guard-tree simplification (`VICTORY_SHADER_GUARD_SIMPLIFY`).
 pub mod guard_simplify;

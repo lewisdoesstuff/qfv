@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 use ash::vk::{self, Handle};
 
 use super::cache::Cache;
+use super::keep::Kept;
 use super::layout::{RootLayout, Spirv, Stage};
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -933,10 +934,93 @@ impl PipeMeta {
 
 /// Spec retained for evictable pipelines (compute or monolithic graphics) so
 /// an evicted cold pipeline can be recreated from `VkPipelineCache` in <0.2 ms.
-#[derive(Clone)]
+///
+/// The job's SPIR-V is a [`Kept`] (`VICTORY_VK_SPIRV_DROP`): its words are
+/// let go once the pipeline has not been asked for a while and read from
+/// the translation cache again by [`RecreateSpec::job`].
 enum RecreateSpec {
-    Compute(CsJob),
-    MonolithicGfx(GfxJob),
+    Compute {
+        spirv: Kept,
+        rest: CsRest,
+    },
+    MonolithicGfx {
+        programs: Vec<(Stage, Kept)>,
+        rest: GfxRest,
+    },
+}
+
+/// A [`CsJob`] without its SPIR-V.
+#[derive(Clone)]
+struct CsRest {
+    ticket: u64,
+    push: [StagePush; 6],
+    push_bytes: u32,
+    layout: vk::PipelineLayout,
+}
+
+/// A [`GfxJob`] without its programs' SPIR-V.
+#[derive(Clone)]
+struct GfxRest {
+    ticket: u64,
+    key: GraphicsKey,
+    push: [StagePush; 6],
+    push_bytes: u32,
+    layout: vk::PipelineLayout,
+}
+
+impl RecreateSpec {
+    fn compute(j: CsJob) -> RecreateSpec {
+        RecreateSpec::Compute {
+            spirv: Kept::new(j.spirv),
+            rest: CsRest {
+                ticket: j.ticket,
+                push: j.push,
+                push_bytes: j.push_bytes,
+                layout: j.layout,
+            },
+        }
+    }
+
+    fn monolithic(j: GfxJob) -> RecreateSpec {
+        RecreateSpec::MonolithicGfx {
+            programs: j
+                .programs
+                .into_iter()
+                .map(|(s, p)| (s, Kept::new(p)))
+                .collect(),
+            rest: GfxRest {
+                ticket: j.ticket,
+                key: j.key,
+                push: j.push,
+                push_bytes: j.push_bytes,
+                layout: j.layout,
+            },
+        }
+    }
+
+    /// The job again, its SPIR-V read back if it was let go.
+    fn job(&self) -> Result<Job> {
+        Ok(match self {
+            RecreateSpec::Compute { spirv, rest } => Job::Compute(CsJob {
+                ticket: rest.ticket,
+                spirv: spirv.get()?,
+                push: rest.push,
+                push_bytes: rest.push_bytes,
+                layout: rest.layout,
+            }),
+            RecreateSpec::MonolithicGfx { programs, rest } => Job::Graphics(GfxJob {
+                ticket: rest.ticket,
+                key: rest.key.clone(),
+                programs: programs
+                    .iter()
+                    .map(|(s, p)| Ok((*s, p.get()?)))
+                    .collect::<Result<_>>()?,
+                push: rest.push,
+                push_bytes: rest.push_bytes,
+                layout: rest.layout,
+            }),
+        })
+    }
 }
 
 /// One ticket's results. A graphics pipeline's fast-linked one (or a compile
@@ -1878,9 +1962,11 @@ impl CompilePool {
                 && let Some(spec) = slot.recreate.get()
             {
                 crate::pace::add(crate::pace::P::PipeRecreated, 1);
-                match spec.clone() {
-                    RecreateSpec::Compute(j) => self.shared.enqueue_urgent(Job::Compute(j)),
-                    RecreateSpec::MonolithicGfx(j) => self.shared.enqueue_urgent(Job::Graphics(j)),
+                match spec.job() {
+                    Ok(job) => self.shared.enqueue_urgent(job),
+                    // Its SPIR-V is gone from the cache (said by `Kept`):
+                    // the pipeline stays evicted, and a later ask tries again.
+                    Err(_) => slot.recreating.store(false, Ordering::Release),
                 }
             }
             return None;
@@ -2058,6 +2144,11 @@ impl CompilePool {
                     .as_deref(),
             )
         });
+        // `VICTORY_VK_SPIRV_DROP`: the words of stages no pipeline was made
+        // from for a while are let go (`keep`; one pass, no reads).
+        if frame > 0 && frame % 60 == 0 {
+            super::keep::cool(frame);
+        }
         let mut newly_evicted = 0u64;
         if evict_frames > 0 && frame > 0 && frame % 60 == 0 {
             let count = sh.next.load(Ordering::Relaxed) as usize;
@@ -2418,7 +2509,7 @@ fn run(sh: &Shared, job: Job) {
                 );
             }
             match r {
-                Ok(p) => sh.publish_live(j.ticket, p, Some(RecreateSpec::Compute(j))),
+                Ok(p) => sh.publish_live(j.ticket, p, Some(RecreateSpec::compute(j))),
                 Err(e) => sh.publish(j.ticket, Err(e)),
             }
         }
@@ -2447,7 +2538,7 @@ fn run(sh: &Shared, job: Job) {
                 Ok(Some(p)) => {
                     sh.mono_hits.fetch_add(1, Ordering::Relaxed);
                     say_slow_gfx(&j, t0, "monolithic", None);
-                    sh.publish_live(j.ticket, p, Some(RecreateSpec::MonolithicGfx(j)));
+                    sh.publish_live(j.ticket, p, Some(RecreateSpec::monolithic(j)));
                     return;
                 }
                 Err(e) if force_monolithic() || !sh.gpl => {

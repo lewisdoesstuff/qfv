@@ -42,6 +42,7 @@ use victory_shader::{Container, FourCC};
 use victory_vk::backend::Backend;
 use victory_vk::desc::SamplerDesc;
 use victory_vk::shader::cache::Key;
+use victory_vk::shader::keep::Kept;
 use victory_vk::shader::layout::{RootLayout, Spirv, Stage, Target};
 use victory_vk::shader::pipeline::{
     Blend, DepthStencil, GraphicsKey, Layouts, PrimeReport, Raster, StencilFace, Ticket, VertexAttr,
@@ -744,7 +745,8 @@ pub(crate) fn sampler_desc(s: &StaticSampler) -> Result<SamplerDesc, Why> {
 #[derive(Clone)]
 pub(crate) struct Prepared {
     pub(crate) stage: Stage,
-    pub(crate) spirv: Arc<Spirv>,
+    /// Its words, held only while in use (`VICTORY_VK_SPIRV_DROP`).
+    pub(crate) spirv: Kept,
     pub(crate) root: RootLayout,
     /// The translation cache's key of the program: the stage's entry in a
     /// `GraphicsKey`.
@@ -1225,6 +1227,14 @@ fn convert(
     }
     let arc = Arc::new(s);
     map.insert(key.0, (Arc::downgrade(&arc), final_key));
+    drop(map);
+    // `VICTORY_VK_SPIRV_DROP`: these words are the cache's entry
+    // `final_key` (a hit, or stored just now): a holder may let them go and
+    // read them again. Not when the entry is not there (a failed write).
+    let entry = Key(final_key);
+    if victory_vk::shader::keep::on() && b.cache.has(&entry) {
+        victory_vk::shader::keep::set_origin(&arc, &b.cache, entry);
+    }
     Ok((arc, final_key))
 }
 
@@ -1312,7 +1322,7 @@ fn prepare(
     Ok((
         Prepared {
             stage,
-            spirv,
+            spirv: Kept::new(spirv),
             root,
             hash,
         },
@@ -1329,11 +1339,14 @@ pub(crate) fn make(shaders: &[Arc<Shader>], state: Option<PsoState>) -> Option<V
     let kind = match shaders {
         [] => refuse("no shaders".into(), shaders),
         [cs] if cs.stage == "compute" => match prepare(b, cs, Stage::Compute, 0) {
-            Ok((p, _)) => {
-                #[cfg(windows)]
-                crate::pipeline::vk_warm::note_compute(shaders);
-                Kind::Compute(b.compile.compute(p.spirv, p.root.clone()), p.root)
-            }
+            Ok((p, _)) => match p.spirv.get() {
+                Ok(spirv) => {
+                    #[cfg(windows)]
+                    crate::pipeline::vk_warm::note_compute(shaders);
+                    Kind::Compute(b.compile.compute(spirv, p.root.clone()), p.root)
+                }
+                Err(e) => refuse(e.to_string(), shaders),
+            },
             Err(why) => refuse(why, shaders),
         },
         _ => match graphics_stages(b, shaders, state) {
@@ -1442,7 +1455,7 @@ impl GraphicsPso {
                 .map_err(|e| format!("{WHY_RECT_NO_STAGE}: {e}"))?;
             Ok(Prepared {
                 stage: Stage::Geometry,
-                spirv,
+                spirv: Kept::new(spirv),
                 root,
                 hash,
             })
@@ -1457,11 +1470,12 @@ impl GraphicsPso {
         b: &Backend,
         rects: bool,
     ) -> Result<(Vec<(Stage, Arc<Spirv>, RootLayout)>, Vec<(Stage, [u8; 32])>), Why> {
+        let words = |p: &Prepared| p.spirv.get().map_err(|e| e.to_string());
         let mut programs: Vec<(Stage, Arc<Spirv>, RootLayout)> = self
             .stages
             .iter()
-            .map(|p| (p.stage, p.spirv.clone(), p.root.clone()))
-            .collect();
+            .map(|p| Ok((p.stage, words(p)?, p.root.clone())))
+            .collect::<Result<_, Why>>()?;
         let mut stages: Vec<_> = self.stages.iter().map(|p| (p.stage, p.hash)).collect();
         if rects {
             // A title geometry shader and a rectangle draw into a pipeline of
@@ -1471,7 +1485,7 @@ impl GraphicsPso {
             }
             match self.rect_stage(b) {
                 Ok(p) => {
-                    programs.push((p.stage, p.spirv.clone(), p.root.clone()));
+                    programs.push((p.stage, words(p)?, p.root.clone()));
                     stages.push((p.stage, p.hash));
                 }
                 Err(why) => return Err(why.clone()),
@@ -2732,7 +2746,11 @@ mod tests {
             stages.iter().map(|s| s.root.push_base).collect::<Vec<_>>(),
             [0, 16]
         );
-        assert!(stages.iter().all(|s| !s.spirv.words.is_empty()));
+        assert!(
+            stages
+                .iter()
+                .all(|s| !s.spirv.get().unwrap().words.is_empty())
+        );
         assert_ne!(stages[0].hash, stages[1].hash);
         let state = pso.state().expect("the stream's state");
         assert_eq!(state.inputs.len(), 2);
