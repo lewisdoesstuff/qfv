@@ -351,6 +351,8 @@ pub(crate) extern "system" fn barrier(this: This, count: u32, barriers: *const B
         if !barriers.is_null() {
             // SAFETY: the title passes `count` barriers.
             let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+            // An aliasing barrier (kind 1) hands memory to another resource.
+            side.held_clear_before_barriers(barriers.iter().filter(|b| b.kind == 1).map(|_| 0));
             side.resource_barriers(barriers.iter().map(Barrier::title));
         }
         return 0;
@@ -380,7 +382,15 @@ pub(crate) extern "system" fn copy_resource(this: This, dst: This, src: This) {
     }
 }
 
-pub(crate) extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+/// `CopyResourceX`: `flags` (`D3D12XBOX_COPY_FLAGS`) matter for a
+/// resummarize of a depth texture onto itself (`vklist::held_clear`).
+pub(crate) extern "system" fn copy_resource_x(this: This, dst: This, src: This, flags: u32) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.copy_resource_x(dst, src, flags);
+        return;
+    }
+    let _ = flags;
     copy_resource(this, dst, src);
 }
 

@@ -2041,6 +2041,50 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
         if named {
             let raw_name = format!("frame-{frame}-t{id}-{}x{}", e.width, e.height);
             save_raw(t.texture().format, &raw_name, &bytes);
+            save_stencil(b, &t, after, frame, &raw_name);
+        }
+    }
+}
+
+/// Mirror hunt (12-19): of a named depth target with stencil, its stencil
+/// plane too: `<name>-s8.bin` (one byte a texel, tight rows) and a line of
+/// how many texels hold each value.
+fn save_stencil(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64, name: &str) {
+    let tex = t.texture();
+    if !matches!(
+        tex.format,
+        vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT
+    ) || !flat(t)
+    {
+        return;
+    }
+    let extent = extent_of(t);
+    let bytes = match b.read_back_aspect(tex.image, extent, 1, after, vk::ImageAspectFlags::STENCIL)
+    {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!(error = %e, frame, "vk: a stencil plane could not be read back");
+            return;
+        }
+    };
+    let mut counts = [0u64; 256];
+    for &v in &bytes {
+        counts[usize::from(v)] += 1;
+    }
+    let values: Vec<(usize, u64)> = (0..256)
+        .filter(|&v| counts[v] != 0)
+        .map(|v| (v, counts[v]))
+        .collect();
+    tracing::info!(
+        frame,
+        name,
+        ?values,
+        "vk: a stencil plane's values (value, texels)"
+    );
+    if let Some(folder) = crate::capture::folder() {
+        let path = folder.join(format!("{name}-s8.bin"));
+        if let Err(e) = std::fs::write(&path, &bytes) {
+            tracing::warn!(error = %e, path = %path.display(), "vk: the stencil plane was not saved");
         }
     }
 }

@@ -161,8 +161,13 @@ enum K {
     /// (`VICTORY_VK_TRIP_VRAM`) and through host staging.
     TripsVram,
     TripsStaged,
+    /// Buffer copies whose two sides overlap in one card buffer: moved
+    /// through the trip buffer (memmove), and those of one range onto
+    /// itself (nothing to do).
+    OverlapMoves,
+    OverlapSame,
 }
-const KINDS: usize = K::TripsStaged as usize + 1;
+const KINDS: usize = K::OverlapSame as usize + 1;
 
 /// `VICTORY_VK_TRIP_VRAM` (default on; `=0` host staging): a depth or
 /// stencil plane copied between two formats (r1z2) goes through the
@@ -201,6 +206,20 @@ fn skip(why: Why, what: &str) {
         );
     }
 }
+
+/// Mirror fix (12-19, run 2420: one `CopyResource` a frame skipped as
+/// "overlapping sides" from the mirror's first frame on): says an overlapping
+/// copy's sides, the first [`OVERLAP_SAID`] times.
+fn say_overlap(what: std::fmt::Arguments<'_>) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < OVERLAP_SAID {
+        tracing::warn!(
+            frame = crate::frame::current(),
+            "vk: an overlapping copy: {what}"
+        );
+    }
+}
+const OVERLAP_SAID: u64 = 8;
 
 /// The counters.
 pub(crate) fn counts() -> Counts {
@@ -243,6 +262,9 @@ fn log_now() {
         depth_clears = n.depth_clears,
         trips_vram = COUNTS[K::TripsVram as usize].load(Relaxed),
         trips_staged = COUNTS[K::TripsStaged as usize].load(Relaxed),
+        overlap_moves = COUNTS[K::OverlapMoves as usize].load(Relaxed),
+        overlap_same = COUNTS[K::OverlapSame as usize].load(Relaxed),
+        held_depth_clears = ?super::held_clear::counts(),
         skipped = ?n.skipped,
         "vk copies, clears and barriers (per 600 frames)"
     );
@@ -931,6 +953,10 @@ impl Side {
         }
         // Wave 17A: whole-texture discards (resource, first mip, mips,
         // first slice, slices), told to the twins after the barrier.
+        if self.holds_clear() {
+            let names = super::held_clear::group_acquires(groups, groups_ptr);
+            self.held_clear_before_barriers(names.into_iter());
+        }
         let mut twin_discards: Vec<(usize, [u32; 4])> = Vec::new();
         self.barrier_groups_in(groups, groups_ptr, &mut twin_discards);
         for (res, range) in twin_discards {
@@ -1216,9 +1242,14 @@ impl Side {
 
     /// `ClearRenderTargetView` (L12): `rects` none: the whole view.
     pub(crate) fn clear_rtv(&mut self, handle: u64, color: Option<&[f32; 4]>, rects: &[RECT]) {
+        // A held depth clear stays held: this writes a colour target alone
+        // (the mirror clears its G-buffer between its depth clear and the
+        // resummarize that undoes that).
+        let held = self.held_clear.take();
         if let Some(mut o) = self.open() {
             done(o.clear_rtv(handle, color, rects), "ClearRenderTargetView");
         }
+        self.held_clear = held;
     }
 
     /// `ClearDepthStencilView` (L13): `flags` 1 depth, 2 stencil.
@@ -1230,9 +1261,28 @@ impl Side {
         stencil: u8,
         rects: &[RECT],
     ) {
+        if self.hold_clear(handle, flags, depth, stencil, rects) {
+            return;
+        }
         if let Some(mut o) = self.open() {
             done(
                 o.clear_dsv(handle, flags, depth, stencil, rects),
+                "ClearDepthStencilView",
+            );
+        }
+    }
+
+    /// Records a held whole-view clear ([`super::held_clear`]) now.
+    pub(super) fn record_held_clear(
+        &mut self,
+        record: crate::descriptor::RtvRecord,
+        flags: u32,
+        depth: f32,
+        stencil: u8,
+    ) {
+        if let Some(mut o) = self.open_raw() {
+            done(
+                o.clear_dsv_record(record, flags, depth, stencil, &[]),
                 "ClearDepthStencilView",
             );
         }
@@ -1523,14 +1573,43 @@ impl Open<'_> {
         }
         let to = self.card(dst, len)?;
         let from = self.card(src, len)?;
-        if to.buffer == from.buffer
+        let overlap = to.buffer == from.buffer
             && to.offset < from.offset + len
-            && from.offset < to.offset + len
-        {
-            return Err(Why::Overlap);
+            && from.offset < to.offset + len;
+        if overlap && to.offset == from.offset {
+            // One range onto itself: the bytes are already there.
+            say_overlap(format_args!(
+                "buffer range onto itself: title {src:#x} len {len:#x}"
+            ));
+            count(K::OverlapSame, 1);
+            return Ok(());
         }
         self.rec.note_named_as(Range::new(src, len), "copy-src");
         self.rec.note_gpu_write_as(Range::new(dst, len), "copy-dst");
+        if overlap {
+            // Mirror fix (12-19): `vkCmdCopyBuffer` takes no overlapping
+            // regions, the title's copy is a memmove: through the trip
+            // buffer, its write before its read.
+            say_overlap(format_args!(
+                "buffer ranges overlap, moved through the trip buffer: title {src:#x} -> {dst:#x} len {len:#x}, card offsets {:#x} -> {:#x}",
+                from.offset, to.offset
+            ));
+            let trip = self.rec.trip_buffer(len).ok_or(Why::Overlap)?;
+            use vk::AccessFlags2 as A;
+            use vk::PipelineStageFlags2 as S;
+            self.rec
+                .copy_buffer((trip, 0), (from.buffer, from.offset), len);
+            self.rec.own_barrier(
+                S::ALL_TRANSFER,
+                A::TRANSFER_WRITE,
+                S::ALL_TRANSFER,
+                A::TRANSFER_READ,
+            );
+            self.rec.copy_buffer((to.buffer, to.offset), (trip, 0), len);
+            count(K::OverlapMoves, 1);
+            count(K::BufferCopies, 1);
+            return Ok(());
+        }
         self.rec
             .copy_buffer((to.buffer, to.offset), (from.buffer, from.offset), len);
         count(K::BufferCopies, 1);
@@ -1539,6 +1618,21 @@ impl Open<'_> {
 
     fn copy_resource(&mut self, dst: This, src: This) -> Result<(), Why> {
         if dst == src {
+            if let Some((at, size)) = crate::resource::buffer_bytes(dst) {
+                say_overlap(format_args!(
+                    "CopyResource of buffer {dst:?} onto itself: title {:#x} size {size:#x}",
+                    at as usize
+                ));
+            } else if let Some(t) = crate::vk_tex::global().lookup(&TexKey::Resource(dst as usize))
+            {
+                let tex = t.texture();
+                say_overlap(format_args!(
+                    "CopyResource of texture t{} {dst:?} onto itself: {:?} dxgi {} {:?} mips {}",
+                    tex.id.0, tex.format, tex.desc.dxgi, tex.desc.extent, tex.desc.mips
+                ));
+            } else {
+                say_overlap(format_args!("CopyResource of {dst:?} onto itself"));
+            }
             return Err(Why::Overlap);
         }
         let buffers = (
@@ -1573,6 +1667,10 @@ impl Open<'_> {
             ));
         }
         if d.image == s.image {
+            say_overlap(format_args!(
+                "CopyResource between textures t{} and t{} of one image",
+                s.id.0, d.id.0
+            ));
             return Err(Why::Overlap);
         }
         let mips = s.desc.mips.min(d.desc.mips).max(1);
@@ -2110,6 +2208,19 @@ impl Open<'_> {
         rects: &[RECT],
     ) -> Result<(), Why> {
         let record = crate::descriptor::dsv_record(handle).ok_or(Why::NoTarget)?;
+        self.clear_dsv_record(record, flags, depth, stencil, rects)
+    }
+
+    /// [`Open::clear_dsv`] of a view record already read (a held clear,
+    /// [`super::held_clear`], keeps the record, not the title's slot).
+    fn clear_dsv_record(
+        &mut self,
+        record: crate::descriptor::RtvRecord,
+        flags: u32,
+        depth: f32,
+        stencil: u8,
+        rects: &[RECT],
+    ) -> Result<(), Why> {
         // Depth is clamped to [0, 1] (D3D12 does): a value outside needs an
         // extension the card may not have.
         let depth = (flags & 1 != 0).then(|| {
@@ -3261,7 +3372,11 @@ mod tests {
         let (small_at, big_at) = (base + 0x4_0000, base + 0x5_0000);
         put_words(small_at, &pattern);
         let (small, big) = (buffer_at(small_at, 0x1000), buffer_at(big_at, 0x2000));
+        // Mirror fix (12-19): an overlapping copy within one buffer is a memmove.
+        put_words(dst_at + 0x3080, &pattern[..0x40]);
         let before = counts();
+        let moves = COUNTS[K::OverlapMoves as usize].load(Relaxed);
+        let same = COUNTS[K::OverlapSame as usize].load(Relaxed);
         let a = allocator();
         let l = new_list(a);
         copy_buffer(l, dst, 0x100, src, 0x40, 0x800);
@@ -3273,8 +3388,10 @@ mod tests {
             0,
         );
         slot::<extern "system" fn(This, This, This)>(l, 0x88)(l, big, small);
-        // Copies that do nothing: past the buffer, and the same range of one buffer.
+        // Copies that do nothing: past the buffer, and one range onto itself.
         copy_buffer(l, dst, 0xff00, src, 0, 0x400);
+        copy_buffer(l, dst, 0x4000, dst, 0x4000, 0x100);
+        // Overlapping ranges of one buffer: 0x100 bytes from +0x3080 down to +0x3000.
         copy_buffer(l, dst, 0x3000, dst, 0x3080, 0x100);
         close(l);
         run(&[l]);
@@ -3302,8 +3419,18 @@ mod tests {
             words(dst_at + 0x900, 0x1c0).iter().all(|&w| w == 0),
             "between the ranges"
         );
+        assert_eq!(
+            words(dst_at + 0x3000, 0x40),
+            pattern[..0x40],
+            "the overlapping copy moved its source"
+        );
+        assert_eq!(
+            words(dst_at + 0x3100, 0x20),
+            pattern[0x20..0x40],
+            "the source's tail past the destination: untouched"
+        );
         let after = counts();
-        assert_eq!(after.buffer_copies - before.buffer_copies, 3);
+        assert_eq!(after.buffer_copies - before.buffer_copies, 4);
         assert_eq!(
             after.skipped[Why::Bounds as usize] - before.skipped[Why::Bounds as usize],
             1,
@@ -3311,8 +3438,18 @@ mod tests {
         );
         assert_eq!(
             after.skipped[Why::Overlap as usize] - before.skipped[Why::Overlap as usize],
+            0,
+            "no overlapping copy skipped"
+        );
+        assert_eq!(
+            COUNTS[K::OverlapMoves as usize].load(Relaxed) - moves,
             1,
-            "the overlapping copy"
+            "the overlapping copy, through the trip buffer"
+        );
+        assert_eq!(
+            COUNTS[K::OverlapSame as usize].load(Relaxed) - same,
+            1,
+            "the range onto itself"
         );
         for o in [l, a, src, dst, small, big] {
             assert_eq!(release(o), 0);

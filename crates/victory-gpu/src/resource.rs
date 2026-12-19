@@ -1021,6 +1021,11 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// A resource's creation flags (`D3D12_RESOURCE_FLAGS` with the Xbox ones).
+pub(crate) fn resource_flags(this: This) -> Option<u32> {
+    (!this.is_null()).then(|| resource(this).desc.flags)
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

@@ -88,6 +88,8 @@ pub(crate) mod dlss;
 pub(crate) mod e5_targets;
 /// PresentX: the flip into the title's window and the capture (P8).
 pub(crate) mod flip;
+/// Depth clears held for a following `RESUMMARIZE_HTILE` (the mirror, 12-19).
+pub(crate) mod held_clear;
 /// `VICTORY_VK_MESH_YZ_AUDIT`: which mesh programs run X-only indirect records.
 pub(crate) mod mesh_audit;
 /// Black mirrors: the mirror TAA's root table 1 entry 6 CBV checked for a zero address.
@@ -1164,6 +1166,9 @@ struct Targets {
     formats: Vec<u32>,
     depth: Option<DepthTarget>,
     depth_format: u32,
+    /// The depth target's texture id (a held clear's draw check,
+    /// [`held_clear`]).
+    depth_id: Option<u64>,
     /// The sample count of the bound targets (at least 1).
     samples: u32,
     /// A bound target's format cannot be rendered to: draws are skipped.
@@ -1181,6 +1186,7 @@ impl Targets {
         self.formats.clear();
         self.depth = None;
         self.depth_format = 0;
+        self.depth_id = None;
         self.samples = 0;
         self.bad = false;
         self.e5.clear();
@@ -1353,6 +1359,8 @@ pub(crate) struct Side {
     /// Wave 17A: the title's structure builds not yet recorded, title order
     /// ([`Side::record_rt_op`], [`Side::flush_rt`]).
     rt_pending: Option<Vec<crate::vkrt::OwnedBuild>>,
+    /// A whole-view depth clear not yet recorded ([`held_clear`]).
+    held_clear: Option<held_clear::HeldClear>,
     /// H23: [`crate::vkpipe::rec_opt_on`] for this recording (read at its
     /// begin, so an A/B flip never splits one).
     rec_opt: bool,
@@ -1771,6 +1779,7 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         twin_pending: Vec::new(),
         twin_fresh: Vec::new(),
         rt_pending: None,
+        held_clear: None,
         rec_opt: false,
         split_marks: SplitMarks::default(),
         cpu_n: 0,
@@ -2124,6 +2133,7 @@ impl Side {
         self.twin_pending.clear();
         self.twin_fresh.clear();
         self.rt_pending = None;
+        self.held_clear = None;
         if self.opt && self.holds.capacity() < self.holds_cap {
             self.holds.reserve(self.holds_cap);
         }
@@ -2173,6 +2183,7 @@ impl Side {
         self.twin_pending.clear();
         self.twin_fresh.clear();
         self.rt_pending = None;
+        self.held_clear = None;
         // Nor the structures its builds made (a closed recording's went with
         // its `Executable`).
         self.rt = None;
@@ -2184,13 +2195,27 @@ impl Side {
     /// Wave 17A: records what this recording deferred (the pending
     /// structure builds, then the twins' copies back): before any call that
     /// is not a dispatch or a barrier, and at Close.
+    /// A held depth clear ([`held_clear`]) goes in last: what is pending with
+    /// it came after it (dispatches and builds keep it held), and on the
+    /// console a dispatch's writes through a depth texture's UAV do not
+    /// change its HTile, so a clear not undone by a resummarize still wins.
     #[inline]
     pub(crate) fn flush_deferred(&mut self) {
-        if self.rt_pending.is_none() && self.twin_pending.is_empty() && self.twin_fresh.is_empty() {
-            return;
+        if self.rt_pending.is_some() || !self.twin_pending.is_empty() || !self.twin_fresh.is_empty()
+        {
+            self.flush_rt();
+            self.flush_twins();
         }
-        self.flush_rt();
-        self.flush_twins();
+        self.flush_held_clear();
+    }
+
+    /// [`Side::flush_deferred`] for a call that leaves a held clear's texture
+    /// alone (state, or a draw into other targets): the clear
+    /// ([`held_clear`]) stays held, what is pending with it goes in.
+    fn flush_deferred_keep_held(&mut self) {
+        let held = self.held_clear.take();
+        self.flush_deferred();
+        self.held_clear = held;
     }
 
     /// Wave 17A: the pending structure builds ([`Side::record_rt_op`]) as
@@ -2922,7 +2947,8 @@ impl Side {
     /// The recorder, while the recording is open (Wave 17A: what the
     /// recording deferred goes in first, [`Side::flush_deferred`]).
     fn recorder(&mut self) -> Option<&mut Recorder> {
-        self.flush_deferred();
+        // State alone: a held clear waits for a call that records work.
+        self.flush_deferred_keep_held();
         match &mut self.phase {
             Phase::Open(rec) => Some(rec.as_mut()),
             _ => None,
@@ -3076,7 +3102,7 @@ impl Side {
     pub(crate) fn set_targets(&mut self, handles: &[u64], depth: u64) {
         self.res_flush();
         // Wave 17A: a twin's writes go back before its texture may be bound.
-        self.flush_deferred();
+        self.flush_deferred_keep_held();
         let b = self.b;
         let mut t = Targets::default();
         let mut made = Vec::new();
@@ -3134,6 +3160,7 @@ impl Side {
                         }
                     }
                     t.depth_format = m.dxgi;
+                    t.depth_id = Some(u64::from(m.tex.texture_id().0));
                     t.samples = t.samples.max(m.samples);
                     t.depth = Some(DepthTarget {
                         view: m.view,
@@ -3268,8 +3295,13 @@ impl Side {
     fn draw_timed(&mut self, draw: Draw) {
         self.split_marks.mark(0);
         self.res_draws = self.res_draws.wrapping_add(1);
-        // Wave 17A: a draw may read or write anything deferred.
-        self.flush_deferred();
+        // Wave 17A: a draw may read or write anything deferred. A held depth
+        // clear stays held unless the draw renders into its texture.
+        if self.held_clear_outlives_draw() {
+            self.flush_deferred_keep_held();
+        } else {
+            self.flush_deferred();
+        }
         let Side {
             b,
             snap,
@@ -3817,7 +3849,8 @@ impl Side {
             // the draw's targets, dynamic state and pipeline tests, and in a
             // capture frame its colour target 0 right after it.
             let state = format!(
-                "\n    state: {}\n    pso: {:?}",
+                "\n    colour ids: {:?}\n    state: {}\n    pso: {:?}",
+                targets.notes.iter().map(|t| t.id).collect::<Vec<_>>(),
                 rec.state_text(),
                 vk.state()
                     .map(|s| (&s.depth, s.depth_bounds, &s.blend, &s.raster))
