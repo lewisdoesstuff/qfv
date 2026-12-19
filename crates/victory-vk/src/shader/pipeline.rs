@@ -1036,6 +1036,9 @@ struct Slot {
     live_opt: AtomicU64,
     /// Last presented frame that bound/retrieved this slot.
     last_used: AtomicU64,
+    /// A recording asked for this slot's pipeline at least once
+    /// ([`evict_unused_frames_of`]).
+    asked: AtomicBool,
     /// True for compute and monolithic graphics pipelines (no GPL library
     /// dependency, safe to evict and recreate from `VkPipelineCache`).
     evictable: AtomicBool,
@@ -1616,6 +1619,35 @@ fn evict_frames_of(v: Option<&str>) -> u64 {
         .unwrap_or(EVICT_FRAMES_DEFAULT)
 }
 
+/// `VICTORY_VK_PIPE_EVICT_UNUSED_FRAMES` when unset or not a number.
+pub const EVICT_UNUSED_FRAMES_DEFAULT: u64 = 3_600;
+
+/// The eviction age in frames of a pipeline no recording has asked for yet,
+/// for `VICTORY_VK_PIPE_EVICT_UNUSED_FRAMES` = `v` and the general age
+/// `evict_frames` (never above it; `0`: the general age, as before).
+///
+/// The warm-up makes every pipeline of the blob (~7,300 at 12-19), and a
+/// scene asks for a fraction of them. The driver keeps pipelines in card
+/// memory of its own that grows by doubling: 64, 128 and 256 MB at the
+/// warm-up, then 512 MB once one more does not fit (about five minutes into
+/// a 4K city drive), plus ~490 MB it reports as pipeline memory. With the
+/// general age (18,000 frames, W39-2: evicting pipelines a cutscene comes
+/// back to cost bursts) nothing is evicted in a session's first ten minutes.
+/// A pipeline nobody has asked for is a different case: nothing waits for
+/// it, and one that is asked for later is made again from the pipeline
+/// cache as any evicted one is. Run 12-19 with every age at 3,600: the
+/// 512 MB step did not happen and pipeline memory was 225 MB for 495 MB
+/// (about 780 MB of card memory), 155 pipelines made again.
+fn evict_unused_frames_of(v: Option<&str>, evict_frames: u64) -> u64 {
+    match v
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(EVICT_UNUSED_FRAMES_DEFAULT)
+    {
+        0 => evict_frames,
+        n => n.min(evict_frames),
+    }
+}
+
 /// `VICTORY_VK_PIPE_HURRY_ALL` (on; `=0` off).
 pub fn hurry_all_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1952,6 +1984,9 @@ impl CompilePool {
             // the slot's cache line between their cores for the same value.
             if slot.last_used.load(Ordering::Relaxed) != f {
                 slot.last_used.store(f, Ordering::Relaxed);
+                if !slot.asked.load(Ordering::Relaxed) {
+                    slot.asked.store(true, Ordering::Relaxed);
+                }
             }
             if let Some(&meta) = slot.opt_meta.get() {
                 return Some(Ok(meta.with_handle(vk::Pipeline::from_raw(raw))));
@@ -2144,6 +2179,15 @@ impl CompilePool {
                     .as_deref(),
             )
         });
+        static EVICT_UNUSED_FRAMES: OnceLock<u64> = OnceLock::new();
+        let evict_unused_frames = *EVICT_UNUSED_FRAMES.get_or_init(|| {
+            evict_unused_frames_of(
+                std::env::var("VICTORY_VK_PIPE_EVICT_UNUSED_FRAMES")
+                    .ok()
+                    .as_deref(),
+                evict_frames,
+            )
+        });
         // `VICTORY_VK_SPIRV_DROP`: the words of stages no pipeline was made
         // from for a while are let go (`keep`; one pass, no reads).
         if frame > 0 && frame % 60 == 0 {
@@ -2166,7 +2210,12 @@ impl CompilePool {
                         continue;
                     }
                     let last = slot.last_used.load(Ordering::Relaxed);
-                    if frame >= last.saturating_add(evict_frames) {
+                    let age = if slot.asked.load(Ordering::Relaxed) {
+                        evict_frames
+                    } else {
+                        evict_unused_frames
+                    };
+                    if frame >= last.saturating_add(age) {
                         let old_raw = slot.live_opt.swap(0, Ordering::AcqRel);
                         if old_raw != 0 {
                             slot.evicted.store(true, Ordering::Release);
@@ -2944,6 +2993,21 @@ pub fn writes_storage(words: &[u32]) -> bool {
 
 #[cfg(test)]
 mod save_gate_tests {
+    /// The age of a pipeline nobody asked for: 3,600 frames unless set,
+    /// never above the general age, and the general age for `0`.
+    #[test]
+    fn vk_cpu_unused_pipelines_have_their_own_eviction_age() {
+        use super::evict_unused_frames_of as age;
+        assert_eq!(age(None, 18_000), 3_600);
+        assert_eq!(age(Some("junk"), 18_000), 3_600);
+        assert_eq!(age(Some(" 600 "), 18_000), 600);
+        assert_eq!(age(Some("0"), 18_000), 18_000);
+        assert_eq!(age(Some("90000"), 18_000), 18_000);
+        assert_eq!(age(None, 1_200), 1_200);
+        // The general eviction off (0): this one is off too.
+        assert_eq!(age(None, 0), 0);
+    }
+
     use super::{DRIVER_MISSES, Feedback};
     use ash::vk;
     use std::sync::atomic::Ordering;
