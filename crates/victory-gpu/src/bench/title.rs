@@ -764,6 +764,13 @@ pub(super) fn want_camera(v: Option<Cam>) {
     }
 }
 
+/// The camera wanted now stays, still (no more flight), its focus kept: the
+/// route's last view held after `BENCH_DONE` (`bench::hold_end_on`).
+pub(super) fn hold_camera() {
+    let mut c = CAM.lock().unwrap_or_else(|e| e.into_inner());
+    c.flying = false;
+}
+
 /// How far the picture's camera may trail a flown camera's place (m):
 /// a frame or two at 40 m/s, and the script's tick.
 const FLY_LAG_M: f32 = 6.0;

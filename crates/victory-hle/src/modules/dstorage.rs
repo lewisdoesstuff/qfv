@@ -33,6 +33,7 @@ use crate::{HleModule, hle_export};
 
 mod batch;
 mod io;
+mod latency;
 pub(crate) mod prof;
 mod w27b;
 use prof::{Dest, Phase};
@@ -532,6 +533,75 @@ fn active_max() -> Option<usize> {
     (max > 0 && victory_gpu::w18b_opt()).then_some(max)
 }
 
+/// zero-popin (`VICTORY_DSTORAGE_IO_UNBOUND`, on unless `0`; a boot-time
+/// switch): a worker waiting for a file read (its own `io::read_at`, or a
+/// read issued ahead still in flight, `batch::Engine::take`) is not counted
+/// against [`active_max`] meanwhile, and another worker is woken to decode
+/// in its place. Run 2436 (vice-city-drive, Wave D exe): ~55% of reads
+/// were not issued ahead (`missed` ~13.9k of 25k a 10 s), so the workers
+/// read them themselves and ~1.45 of the 4 decode slots sat blocked on the
+/// disk (`read_ms` 14.5 s a 10 s) while `capped` turned ~2,200 starts away;
+/// the title's mip asks took 160-360 ms mean to complete in the drive (p90
+/// up to 1 s). The bound is about the processor (decodes on cores the title
+/// keeps busy); a blocked read uses none.
+///
+/// Measured (12-19, same-session pairs, bench-compare): in-route mip asks
+/// complete in 108 ms mean against 155 (vice-city-drive 2447 vs 2453), lap
+/// p99 -22..-29 ms there, city-drive within noise (p99 -7); p50 +0.6..+1.8
+/// ms on every lap (under the 3 ms floor), with more draws on screen.
+fn io_unbound() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_IO_UNBOUND").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// Workers inside a file-read wait ([`io_wait`]).
+static IO_WAITING: AtomicUsize = AtomicUsize::new(0);
+/// The scheduler once its workers run (for [`io_wait`]'s wake; never starts
+/// them).
+static RUNNING: OnceLock<&'static Scheduler> = OnceLock::new();
+
+/// Held across a wait for a file read ([`io_unbound`]).
+pub(super) struct IoWait(());
+
+impl Drop for IoWait {
+    fn drop(&mut self) {
+        IO_WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The caller is about to wait for a file read: it leaves the decode bound
+/// until the guard drops, and one waiting worker is woken if a read is
+/// queued. Never call it holding the batch engine's lock (the scheduler's
+/// lock is taken here, and the scheduler takes the engine's under its own).
+pub(super) fn io_wait() -> Option<IoWait> {
+    if !io_unbound() || active_max().is_none() {
+        return None;
+    }
+    IO_WAITING.fetch_add(1, Ordering::Relaxed);
+    IO_WAITS.fetch_add(1, Ordering::Relaxed);
+    if let Some(s) = RUNNING.get() {
+        // Under the lock, so a worker that just found itself bounded is
+        // either already waiting (and woken) or sees the new count.
+        let lanes = s.lock();
+        let queued = lanes.lanes.values().any(|l| !l.reads.is_empty());
+        drop(lanes);
+        if queued {
+            s.work.notify_one();
+        }
+    }
+    Some(IoWait(()))
+}
+
+/// Waits [`io_wait`] counted, since the last line.
+static IO_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// Running workers that count against [`active_max`].
+fn decoding(active: usize) -> usize {
+    active.saturating_sub(IO_WAITING.load(Ordering::Relaxed))
+}
+
 /// A queue's requests in the scheduler.
 struct Lane {
     class: usize,
@@ -546,6 +616,8 @@ struct Lane {
     /// Submitted, by sequence number: reads not started, status entries
     /// not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, Request)>,
+    /// When each of `reads` was submitted, in the same order (`latency`).
+    read_at: VecDeque<std::time::Instant>,
     statuses: VecDeque<(u64, Status)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
@@ -573,6 +645,10 @@ struct Job {
     seq: u64,
     request: Request,
     staging: u64,
+    /// Its lane's priority class, and when the title submitted it
+    /// (`latency`).
+    class: usize,
+    submitted: std::time::Instant,
 }
 
 // SAFETY: as for `Lane`.
@@ -632,6 +708,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         inflate_fast();
         WORKERS.store(started, Ordering::Relaxed);
         scheduler.lock().workers = started;
+        let _ = RUNNING.set(scheduler);
     });
     Some(scheduler)
 }
@@ -690,6 +767,7 @@ impl Scheduler {
                 result.is_ok(),
             );
         }
+        latency::done(job.class, job.submitted);
         let mut lanes = self.lock();
         let orphan = lanes.finish(job, result, written);
         if !orphan.is_empty() {
@@ -746,7 +824,7 @@ impl Scheduler {
         // With `VICTORY_DSTORAGE_WAKE_TRIM`, no more than the bound leaves
         // room for.
         let room = match active_max() {
-            Some(max) if wake_trim() => max.saturating_sub(lanes.active),
+            Some(max) if wake_trim() => max.saturating_sub(decoding(lanes.active)),
             _ => workers,
         };
         let wakes = reads.min(room);
@@ -869,7 +947,7 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         }
         // Wave 18B: past the bound, the running workers take the reads.
-        let bounded = active_max().is_some_and(|max| lanes.active >= max);
+        let bounded = active_max().is_some_and(|max| decoding(lanes.active) >= max);
         if bounded {
             lanes.capped += 1;
         }
@@ -1883,11 +1961,13 @@ impl Lanes {
             // Wave 18B: the bound now (0: none) and the starts it left to
             // the running workers.
             let bound = format!(
-                " active_max={} capped={} wake_trim={} wakes_saved={}",
+                " active_max={} capped={} wake_trim={} wakes_saved={} io_unbound={} io_waits={}",
                 active_max().unwrap_or(0),
                 std::mem::take(&mut self.capped),
                 u8::from(wake_trim()),
-                std::mem::take(&mut self.wakes_saved)
+                std::mem::take(&mut self.wakes_saved),
+                u8::from(io_unbound()),
+                IO_WAITS.swap(0, Ordering::Relaxed)
             );
             tracing::info!(
                 "dstorage: last {:.1} s reqs={} mb={:.0} {}{}{}{}{}",
@@ -1910,6 +1990,8 @@ impl Lanes {
             );
             // The reads issued ahead (`batch`), over the same 10 s.
             tracing::info!("{}", batch::line(info_elapsed));
+            // zero-popin: Submit to start and to done, by class.
+            tracing::info!("{}", latency::line());
             self.info = Default::default();
         }
         let since = *self.since.get_or_insert(started);
@@ -1965,6 +2047,9 @@ impl Lanes {
             return None;
         }
         lane.reads.pop_front();
+        let now = std::time::Instant::now();
+        let submitted = lane.read_at.pop_front().unwrap_or(now);
+        latency::started(class, submitted, now);
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -1977,6 +2062,8 @@ impl Lanes {
             seq,
             request,
             staging,
+            class,
+            submitted,
         })
     }
 
@@ -2054,6 +2141,8 @@ impl Lanes {
         } else {
             Vec::new()
         };
+        // zero-popin: when the reads went to the workers (`latency`).
+        let submitted = std::time::Instant::now();
         commands.append(&mut lane.unsubmitted);
         for command in commands {
             let hold = !explicit
@@ -2075,6 +2164,7 @@ impl Lanes {
                         wants.push(want);
                     }
                     lane.reads.push_back((seq, request));
+                    lane.read_at.push_back(submitted);
                     reads += 1;
                 }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
@@ -2085,6 +2175,9 @@ impl Lanes {
             && !wants.is_empty()
         {
             engine.want(wants);
+        }
+        if reads > 0 {
+            latency::queued(self.lanes.values().map(|l| l.reads.len()).sum());
         }
         reads
     }
@@ -2099,6 +2192,7 @@ impl Lane {
             unsubmitted: Vec::new(),
             held: Vec::new(),
             reads: VecDeque::new(),
+            read_at: VecDeque::new(),
             statuses: VecDeque::new(),
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
@@ -2225,6 +2319,7 @@ fn close_lane(id: u64) {
     lane.unsubmitted.clear();
     lane.held.clear();
     lane.reads.clear();
+    lane.read_at.clear();
     lane.statuses.clear(); // releases their arrays
     // Reads issued ahead for what will never start (`batch`): dropped (one
     // in flight lets its buffer and file go when it ends).

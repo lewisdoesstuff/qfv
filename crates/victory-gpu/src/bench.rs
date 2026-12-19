@@ -353,7 +353,8 @@ struct Segment {
     mem_max: [u64; 3],
     vram_end: u64,
     last_look: Instant,
-    captured: bool,
+    /// Captures asked so far in the segment (of [`capture_at`]'s points).
+    captured: usize,
     /// Explosion bursts set off so far in the segment (`explode=`).
     bursts: u32,
 }
@@ -601,10 +602,17 @@ pub(crate) fn presented() {
                     }
                     Some(at) => *seg = Some(open(b, at, now, start, presents)),
                     None => {
-                        // The script camera goes back to the game's own.
+                        // The script camera goes back to the game's own, or
+                        // with `VICTORY_BENCH_HOLD_END` (on) holds the route's
+                        // last view, its streaming focus kept (see
+                        // [`hold_end_on`]).
                         #[cfg(windows)]
                         {
-                            title::want_camera(None);
+                            if hold_end_on() {
+                                title::hold_camera();
+                            } else {
+                                title::want_camera(None);
+                            }
                             title::clear_explosions();
                         }
                         DONE_US.store(micros(now), Relaxed);
@@ -636,8 +644,11 @@ pub(crate) fn presented() {
                 g.frames.push((into as f32, ms as f32));
                 g.draws += draws;
             }
-            if b.capture && !g.captured && into >= b.route.segs[g.at.seg].seconds * 0.5 {
-                g.captured = true;
+            if b.capture
+                && let Some(&frac) = capture_at().get(g.captured)
+                && into >= b.route.segs[g.at.seg].seconds * frac
+            {
+                g.captured += 1;
                 ask_capture(g.at, presents);
             }
             if (now - g.last_look).as_secs_f64() >= 1.0 {
@@ -647,6 +658,47 @@ pub(crate) fn presented() {
         }
         Stage::Done => {}
     }
+}
+
+/// `VICTORY_BENCH_HOLD_END` (on unless `0`): at `BENCH_DONE` the script
+/// camera stays at the route's last view and the title's streaming focus
+/// stays on it, instead of the game's camera coming back.
+///
+/// **Why.** The player stays at the route's start place while the camera
+/// flies, and the focus follows the camera, so nothing around the player is
+/// kept streamed. Dropping the camera brought the view back to the player at
+/// once (a jump of hundreds of metres no lap makes), and the title streamed
+/// that place in over ~10 s: runq's captures after the bench (runs 2436,
+/// 2438, 2453) showed unmarked roads, flat facades and bare cars there.
+#[cfg(windows)]
+fn hold_end_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BENCH_HOLD_END").map_or(true, |v| v != "0"))
+}
+
+/// Where in each segment `VICTORY_BENCH_CAPTURE=1` captures, as fractions of
+/// its length: `VICTORY_BENCH_CAPTURE_AT` (comma-separated, ascending, each
+/// in 0..=1; e.g. `0.1,0.3,0.5,0.7,0.9` to follow streaming along a drive),
+/// half way by default. The capture module looks for a request every 30th
+/// present, so points closer than ~1 s merge.
+fn capture_at() -> &'static [f64] {
+    static AT: OnceLock<Vec<f64>> = OnceLock::new();
+    AT.get_or_init(|| parse_capture_at(std::env::var("VICTORY_BENCH_CAPTURE_AT").ok().as_deref()))
+}
+
+fn parse_capture_at(v: Option<&str>) -> Vec<f64> {
+    let mut at: Vec<f64> = v
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f64>().ok())
+        .filter(|f| (0.0..=1.0).contains(f))
+        .collect();
+    at.sort_by(f64::total_cmp);
+    at.dedup();
+    if at.is_empty() {
+        at.push(0.5);
+    }
+    at
 }
 
 /// Asks for a frame capture (`capture-now` in the capture folder; the
@@ -838,7 +890,7 @@ fn open(b: &Bench, at: route::At, now: Instant, start: Instant, presents: u64) -
         mem_max: [0; 3],
         vram_end: 0,
         last_look: now,
-        captured: false,
+        captured: 0,
         bursts: 0,
     };
     // Bursts begin again with each segment; none carry over from the last.
@@ -975,5 +1027,16 @@ mod tests {
         assert!(!on());
         assert_eq!(route_pad(), None);
         presented();
+    }
+
+    #[test]
+    fn capture_points_parse_sorted_and_default_to_half_way() {
+        assert_eq!(parse_capture_at(None), vec![0.5]);
+        assert_eq!(parse_capture_at(Some("")), vec![0.5]);
+        assert_eq!(parse_capture_at(Some("x,2,-1")), vec![0.5]);
+        assert_eq!(
+            parse_capture_at(Some("0.9, 0.1,0.5,0.1")),
+            vec![0.1, 0.5, 0.9]
+        );
     }
 }

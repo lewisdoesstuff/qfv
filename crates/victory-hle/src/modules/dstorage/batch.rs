@@ -428,6 +428,8 @@ impl Engine {
     pub(super) fn take(&self, seq: u64) -> Option<Got> {
         let mut st = self.lock();
         let mut waited: Option<Instant> = None;
+        // zero-popin: the wait leaves the decode bound (`super::io_wait`).
+        let mut _io_wait: Option<super::IoWait> = None;
         loop {
             match st.entries.get(&seq).map(|e| &e.slot) {
                 None => return None,
@@ -437,7 +439,14 @@ impl Engine {
                     return None;
                 }
                 Some(Slot::InFlight) => {
-                    waited.get_or_insert_with(Instant::now);
+                    if waited.is_none() {
+                        // The scheduler's lock is taken there: not under ours.
+                        drop(st);
+                        _io_wait = super::io_wait();
+                        st = self.lock();
+                        waited = Some(Instant::now());
+                        continue;
+                    }
                     st.waiters += 1;
                     st = self.done.wait(st).unwrap_or_else(|e| e.into_inner());
                     st.waiters -= 1;

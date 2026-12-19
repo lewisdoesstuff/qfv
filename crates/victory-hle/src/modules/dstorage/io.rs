@@ -232,6 +232,8 @@ fn read_at_with(
     let started =
         done || std::io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING as i32);
     let mut read = 0;
+    // zero-popin: a pending read's wait leaves the decode bound.
+    let _wait = (started && !done).then(super::io_wait).flatten();
     // SAFETY: as above: a read started on `overlapped`, waited for.
     let waited = started && unsafe { GetOverlappedResult(file, overlapped, &mut read, 1) != 0 };
     if waited {
