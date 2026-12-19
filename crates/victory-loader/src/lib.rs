@@ -29,6 +29,9 @@ mod console_insn;
 mod crash;
 pub mod frame_rate;
 pub mod heap_feed_hook;
+/// The map data store's null-loader guard and its H1/H2 diagnostics.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod mapdata_guard;
 pub mod mips_tex_hooks;
 pub mod prepare;
 pub mod resolution;
