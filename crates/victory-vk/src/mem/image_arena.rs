@@ -149,6 +149,9 @@ pub struct ImageArena {
     /// images, held before they go back to the driver: `quarantine_ms` and
     /// [`grace::quarantine_frames`] frames the card finished.
     quarantine: Vec<Quarantined>,
+    /// `VICTORY_VK_QUARANTINE_REUSE`: the memory type of each held memory
+    /// that was a dedicated block's (an emptied shared block's is not here).
+    held_dedicated: std::collections::HashMap<vk::DeviceMemory, u32>,
     /// Entries the frame gate held past their time, since the start
     /// (`say_shape`).
     frame_gated: u64,
@@ -205,6 +208,10 @@ pub mod stats {
     pub static ALIAS_LIVE_TILES: AtomicU64 = AtomicU64::new(0);
     pub static ALIAS_BLOCKS: AtomicU64 = AtomicU64::new(0);
     pub static ALIAS_SHRUNK: AtomicU64 = AtomicU64::new(0);
+    /// `VICTORY_VK_QUARANTINE_REUSE`: dedicated requests served from held
+    /// memory of their size (no `vkAllocateMemory`), and their bytes.
+    pub static REUSED: AtomicU64 = AtomicU64::new(0);
+    pub static REUSED_BYTES: AtomicU64 = AtomicU64::new(0);
     /// Quarantine: entries and bytes of memory held now.
     pub static QUARANTINED: AtomicU64 = AtomicU64::new(0);
     pub static QUARANTINED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -228,7 +235,7 @@ pub fn report() -> String {
     let caps = AllocCaps::from_env(DEFAULT_ALLOC_LIMIT);
     format!(
         "ded={} ded_mb={} ded_min_kb={} blocks={} allocs={}/{} soft={} hard={} capped={} big_for_cap={} ded_fail_fb={} \
-         q={} q_mb={} q_pressure_rel={} q_pressure_mb={} fill_pm={} \
+         q={} q_mb={} q_pressure_rel={} q_pressure_mb={} q_reused={} q_reused_mb={} fill_pm={} \
          alias_live_mb={} alias_mb={} alias_shrunk={}",
         s(&stats::DEDICATED_LIVE),
         s(&stats::DEDICATED_BYTES) >> 20,
@@ -245,6 +252,8 @@ pub fn report() -> String {
         s(&stats::QUARANTINED_BYTES) >> 20,
         s(&stats::PRESSURE_RELEASED),
         s(&stats::PRESSURE_RELEASED_BYTES) >> 20,
+        s(&stats::REUSED),
+        s(&stats::REUSED_BYTES) >> 20,
         stats::FILL_PM.load(Relaxed),
         (s(&stats::ALIAS_LIVE_TILES) * ALIAS_TILE) >> 20,
         (s(&stats::ALIAS_BLOCKS) * ALIAS_BLOCK_BYTES) >> 20,
@@ -369,6 +378,31 @@ fn pressure_frames() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(4)
             .max(2)
+    })
+}
+
+/// `VICTORY_VK_QUARANTINE_REUSE` (default on; `=0` off): a dedicated request
+/// takes held dedicated memory of exactly its size and memory type instead
+/// of a new `vkAllocateMemory`, once [`pressure_frames`] frames the card
+/// finished have passed since that memory was let go.
+///
+/// **Why.** Dedicated memory a retired texture leaves waits in the
+/// quarantine (1.5 s and 30 frames) and then for the texture-header hold
+/// (`desc::tic_hold`: until its views' header indices are reused, or 30 s
+/// under pressure). A 4K city drive (12-19) held 0.3-0.8 GB there on a card
+/// whose textures could not grow for want of 1.5-2.4 GB, while the same
+/// sizes were being allocated again (2,733 KiB x118, 1,367 KiB x210,
+/// 8,640 KiB x45 live at once). What the hold protects is the *mapping*: the
+/// card read a destroyed view's header up to ~10 s late, and that is a
+/// fault only once the memory under it is back with the driver (runs
+/// 1867/1868 and 1321: clean while it stays mapped). Memory bound to a new
+/// image is still mapped; places in shared blocks have always been reused
+/// this way, at once. The frames gate is #3's: every list recorded before
+/// the let-go has finished on the card.
+fn quarantine_reuse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_QUARANTINE_REUSE").map_or(true, |v| v.trim() != "0")
     })
 }
 
@@ -599,6 +633,7 @@ impl ImageArena {
             said: None,
             draining: Vec::new(),
             quarantine: Vec::new(),
+            held_dedicated: std::collections::HashMap::new(),
             frame_gated: 0,
             alias: AliasPool::new(),
             by_class: HashMap::new(),
@@ -706,7 +741,8 @@ impl ImageArena {
                 if early {
                     stats::PRESSURE_RELEASED.fetch_add(1, Relaxed);
                 }
-                if let Held::Memory(_, bytes) = q.held {
+                if let Held::Memory(m, bytes) = q.held {
+                    self.held_dedicated.remove(&m);
                     self.driver_bytes -= bytes;
                     stats::sat_sub(&stats::QUARANTINED_BYTES, bytes);
                     if early {
@@ -768,6 +804,66 @@ impl ImageArena {
         }
         let (gate, normal) = quarantine_gate(fill_pm);
         self.take_ready_gated(now, frames_now, gate.0, gate.1, normal)
+    }
+
+    /// `VICTORY_VK_QUARANTINE_REUSE` ([`quarantine_reuse_on`]): a dedicated
+    /// place of `size` bytes of type `ty` in held dedicated memory of that
+    /// size and type, if any has passed the frames gate. The memory leaves
+    /// the quarantine and is a live dedicated block again (it never left
+    /// `driver_bytes`).
+    fn reuse_held(&mut self, ty: u32, size: u64) -> Option<ImagePlace> {
+        if self.held_dedicated.is_empty() {
+            return None;
+        }
+        self.reuse_held_at(ty, size, std::time::Instant::now(), grace::frames_done())
+    }
+
+    /// [`Self::reuse_held`] at `now` with `frames_now` frames finished.
+    fn reuse_held_at(
+        &mut self,
+        ty: u32,
+        size: u64,
+        now: std::time::Instant,
+        frames_now: u64,
+    ) -> Option<ImagePlace> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let frames = pressure_frames();
+        let at = self.quarantine.iter().position(|q| match q.held {
+            Held::Memory(m, bytes) => {
+                bytes == size
+                    && self.held_dedicated.get(&m) == Some(&ty)
+                    && q.stamp
+                        .passed(now, frames_now, std::time::Duration::ZERO, frames)
+            }
+            Held::Image(..) => false,
+        })?;
+        let q = self.quarantine.swap_remove(at);
+        let Held::Memory(memory, _) = q.held else {
+            unreachable!("matched as memory above")
+        };
+        self.held_dedicated.remove(&memory);
+        stats::sat_sub(&stats::QUARANTINED, 1);
+        stats::sat_sub(&stats::QUARANTINED_BYTES, size);
+        stats::REUSED.fetch_add(1, Relaxed);
+        stats::REUSED_BYTES.fetch_add(size, Relaxed);
+        let block = self.insert(Block {
+            memory,
+            bytes: size,
+            ty,
+            dedicated: true,
+            free: Vec::new(),
+            used: size,
+            class: 3,
+            max_free: 0,
+        });
+        self.in_use += size;
+        crate::vram::placed(size as i64);
+        Some(ImagePlace {
+            memory,
+            offset: 0,
+            size,
+            block: block as u32,
+        })
     }
 
     /// Puts `held` in the quarantine from now.
@@ -914,6 +1010,9 @@ impl ImageArena {
             stats::CAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let must = size.saturating_add(align - 1) > self.block_bytes;
+        if dedicated && let Some(place) = self.reuse_held(ty, size) {
+            return Ok(place);
+        }
         let ded_memory = if dedicated {
             match allocate(ty, size) {
                 Ok(m) => Some(m),
@@ -1246,6 +1345,9 @@ impl ImageArena {
         crate::vram::placed(-(place.size as i64));
         if b.dedicated {
             let block = self.remove_block(bi);
+            if quarantine_ms() != 0 && quarantine_reuse_on() {
+                self.held_dedicated.insert(block.memory, block.ty);
+            }
             return Some((block.memory, block.bytes));
         }
         let (ty, class, old_used) = (b.ty, b.class, b.used);
@@ -2097,6 +2199,87 @@ mod tests {
 
     /// #1 in the arena: past the soft cap a 2 MiB texture lands in a shared
     /// block; a dedicated allocation the driver refuses falls back to one;
+    /// `VICTORY_VK_QUARANTINE_REUSE`: held dedicated memory of the same size
+    /// and type is a new dedicated place once the frames gate has passed,
+    /// with no allocation; another size, another type, a shared block's
+    /// memory and memory inside the gate are not taken.
+    #[test]
+    fn vk_cpu_quarantine_reuse_takes_held_dedicated_memory_of_the_same_size() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if super::dedicated_min() != 1 << 20
+            || !super::quarantine_reuse_on()
+            || super::quarantine_ms() == 0
+        {
+            return; // the switches are set otherwise
+        }
+        let _g = crate::desc::tic_hold::test_guard();
+        let mut arena = ImageArena::new(32 << 20);
+        arena.live_override = Some(10);
+        let mut n = 0x9000u64;
+        let mut made = 0u32;
+        let mut alloc = |arena: &mut ImageArena, ty: u32, size: u64| {
+            arena
+                .alloc_with(ty, size, 65536, |_, _| {
+                    made += 1;
+                    fake_memory(&mut n)
+                })
+                .unwrap()
+        };
+        let a = alloc(&mut arena, 0, 2 << 20);
+        let b = alloc(&mut arena, 0, 3 << 20);
+        let c = alloc(&mut arena, 1, 2 << 20);
+        assert_eq!(made, 3);
+        let (driver, a_mem) = (arena.driver_bytes, a.memory);
+        // Let go: held, and remembered as dedicated.
+        for p in [a, b, c] {
+            let (m, bytes) = arena.give_place(p).expect("a dedicated block's memory");
+            arena.hold(super::Held::Memory(m, bytes));
+        }
+        assert_eq!(
+            arena.driver_bytes, driver,
+            "held memory is still the driver's"
+        );
+        assert_eq!(arena.held_dedicated.len(), 3);
+        let t0 = std::time::Instant::now();
+        let f0 = crate::mem::grace::frames_done();
+        let frames = super::pressure_frames();
+        // Inside the frames gate: not taken.
+        assert!(
+            arena
+                .reuse_held_at(0, 2 << 20, t0, f0 + frames - 1)
+                .is_none()
+        );
+        // No held memory of this size or of this type's size.
+        assert!(arena.reuse_held_at(0, 4 << 20, t0, f0 + frames).is_none());
+        assert!(arena.reuse_held_at(1, 3 << 20, t0, f0 + frames).is_none());
+        // The same size and type: the held memory itself, live again.
+        let reused0 = super::stats::REUSED.load(Relaxed);
+        let again = arena.reuse_held_at(0, 2 << 20, t0, f0 + frames).unwrap();
+        assert_eq!(
+            (again.memory, again.offset, again.size),
+            (a_mem, 0, 2 << 20)
+        );
+        assert!(
+            arena.blocks[again.block as usize]
+                .as_ref()
+                .unwrap()
+                .dedicated
+        );
+        assert!(arena.frees_memory(&again));
+        assert_eq!(arena.driver_bytes, driver);
+        assert_eq!(arena.quarantine.len(), 2);
+        assert!(super::stats::REUSED.load(Relaxed) > reused0);
+        // Once taken it is gone from the held set.
+        assert!(arena.reuse_held_at(0, 2 << 20, t0, f0 + frames).is_none());
+        // What the quarantine lets go the usual way is forgotten too.
+        let far = t0 + std::time::Duration::from_secs(3600);
+        let ready = arena.take_ready(far, f0 + 10_000, std::time::Duration::ZERO, 0);
+        assert_eq!(ready.len(), 2);
+        assert!(arena.held_dedicated.is_empty());
+        assert_eq!(arena.driver_bytes, driver - (5 << 20));
+        assert_eq!(made, 3, "no allocation after the first three");
+    }
+
     /// `frees_memory` names the places whose free gives memory back.
     #[test]
     fn vk_cpu_reclaim_capped_requests_share_blocks_and_frees_memory_knows() {
