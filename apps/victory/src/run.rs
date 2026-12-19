@@ -570,6 +570,13 @@ pub fn run(
                 victory_gpu::samestores::said(i, &format!("{done:?}"));
             }
         }
+        // Map data registered without a loader object (its bytes did not
+        // parse) is skipped at placement and activation instead of faulting
+        // at +0x7b619c; the warnings tell H1 from H2
+        // (VICTORY_PATCH_MAPDATA_GUARD, on; `=0` off).
+        // SAFETY: as above; the build, its functions and the sites' bytes
+        // are checked before anything is written.
+        unsafe { victory_loader::mapdata_guard::install_asked(image.base(), size, hash.as_str()) };
         // Wave D: the title's lock and job-queue pop spin politely
         // (VICTORY_TITLE_SPINFIX, on; tequila 6995186). Last, after every
         // other patch: each site is checked by its functions' hashes.

@@ -1260,10 +1260,12 @@ pub(super) fn written(pages: &[usize], offset: usize, len: usize) {
 
 /// Bytes `[within, within + len)` of the consecutive slices from `first` on
 /// are about to be written through a view of ours (DirectStorage's): the
-/// engine ends their final generation before the bytes change
-/// (`Engine::will_write_phys`); [`written`] / [`written_slices`] record
-/// them once they are there. A section the engine never heard of has
-/// nothing final.
+/// card's units under them are taken for the CPU (`VICTORY_VK_DS_ACQUIRE`,
+/// `Engine::acquire_for_overwrite`: a copy-back in flight lands first, none
+/// starts after) and the engine ends their final generation before the
+/// bytes change (`Engine::will_write_phys`); [`written`] /
+/// [`written_slices`] record them once they are there. A section the
+/// engine never heard of has nothing final and nothing the card owns.
 pub(super) fn will_write(first: &Slice, within: usize, len: usize) {
     let Some(s) = state() else {
         return;
@@ -1289,6 +1291,11 @@ pub(super) fn will_write(first: &Slice, within: usize, len: usize) {
             }
         })
         .collect();
+    // `VICTORY_VK_DS_ACQUIRE`: no copy-back may land on these bytes once
+    // they are written (`Engine::acquire_for_overwrite`).
+    if victory_mem::engine::ds_acquire_on() {
+        s.engine.acquire_for_overwrite(&runs);
+    }
     s.engine.will_write_phys(&runs);
 }
 
@@ -1314,6 +1321,10 @@ pub(super) fn will_write_slices(ranges: &[(Slice, usize, usize)]) {
         });
     }
     if !runs.is_empty() {
+        // As `will_write`.
+        if victory_mem::engine::ds_acquire_on() {
+            s.engine.acquire_for_overwrite(&runs);
+        }
         s.engine.will_write_phys(&runs);
     }
 }

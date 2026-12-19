@@ -481,7 +481,7 @@ static PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// A fresh committed read-write page of ours within 1 GiB of `near`.
 #[cfg(windows)]
-fn near_page(near: usize) -> Option<usize> {
+pub(crate) fn near_page(near: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc,
         VirtualQuery,

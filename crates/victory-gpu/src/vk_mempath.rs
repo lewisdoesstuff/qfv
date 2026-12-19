@@ -120,6 +120,8 @@ pub(crate) fn log_line(reason: &str) {
     let own = b.engine.owners.counters();
     let guard = b.engine.guards.counters();
     let claim = b.engine.claim_written_counters();
+    // DirectStorage's writes through views of ours (`VICTORY_VK_DS_ACQUIRE`).
+    let ds = victory_mem::engine::ds_acquire_counters();
     tracing::info!(
         reason,
         frame = crate::frame::current(),
@@ -136,6 +138,14 @@ pub(crate) fn log_line(reason: &str) {
         fetching = own.fetching,
         fetched = own.fetched,
         own_refused = own.refused,
+        writes_while_fetching = own.writes_while_fetching,
+        ds_acquire_on = victory_mem::engine::ds_acquire_on(),
+        ds_acquire_fast = ds[victory_mem::engine::DS_FAST],
+        ds_acquire_card = ds[victory_mem::engine::DS_CARD],
+        ds_acquire_cleared = ds[victory_mem::engine::DS_CLEARED],
+        ds_acquire_fetched = ds[victory_mem::engine::DS_FETCHED],
+        ds_acquire_wait = ds[victory_mem::engine::DS_WAITED],
+        ds_acquire_failed = ds[victory_mem::engine::DS_FAILED],
         fetch_faults = guard.fetch_faults,
         write_faults = guard.write_faults,
         guarded_pages = guard.guarded_pages,

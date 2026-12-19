@@ -29,8 +29,11 @@
 //!    copy can't overwrite CPU bytes that were never pushed.
 //! 3. While a page is Fetching, no CPU writer touches its title bytes: the
 //!    title's own stores are held by the fetch-before-touch guard; our
-//!    writers (HLE, DirectStorage completion) acquire first. A write that
-//!    breaks this is counted (`writes_while_fetching`), not hidden.
+//!    writers acquire first (HLE and DirectStorage's plain writes through
+//!    `Engine::kernel_will_write`; DirectStorage's writes through views of
+//!    our own through `Engine::acquire_for_overwrite`, which waits out a
+//!    fetch in flight and takes whole pages with `overwrite`). A logged
+//!    write onto a Fetching page is counted (`writes_while_fetching`).
 //! 4. Reclaim never drops a card-owned page's backing without its copy-back
 //!    ([`OwnershipTable::split_reclaim`]).
 //!
@@ -770,6 +773,32 @@ impl OwnershipTable {
             }
         }
         plan
+    }
+
+    /// The pages of `runs` where the card owns (or is handing back) a unit
+    /// the runs touch, each once, in the order of their first run; empty
+    /// when every byte of `runs` is the CPU's (DirectStorage's fast path,
+    /// `Engine::acquire_for_overwrite`: one hold of the lock, no allocation).
+    pub fn card_touched(&self, runs: &[PhysRange]) -> Vec<PhysPage> {
+        let mut out = Vec::new();
+        let st = self.lock();
+        for r in runs {
+            if r.len == 0 {
+                continue;
+            }
+            let card = st.card_units(r.page);
+            if card == 0 {
+                continue;
+            }
+            let m = match crate::guard::unit_mask(r.offset, r.len) {
+                0 => ALL_UNITS,
+                m => m,
+            };
+            if card & m != 0 && !out.contains(&r.page) {
+                out.push(r.page);
+            }
+        }
+        out
     }
 
     /// The copy-back of `pages` has landed in title memory: Fetching pages

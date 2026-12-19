@@ -101,6 +101,7 @@ mod census;
 mod claim_4k_tests;
 #[cfg(test)]
 mod claims_opt_tests;
+mod ds_overwrite;
 mod finals_hook;
 mod gpu_read;
 mod hot_prejudge;
@@ -108,6 +109,10 @@ mod own_write;
 mod tex_bypass;
 
 pub use census::BackedCensus;
+pub use ds_overwrite::{
+    DS_CARD, DS_CLEARED, DS_FAILED, DS_FAST, DS_FETCHED, DS_NAMES, DS_SLOTS, DS_WAITED, DsAcquire,
+    ds_acquire_counters, ds_acquire_on,
+};
 pub use gpu_read::ClassCCounters;
 pub use hot_prejudge::{
     PAR_MIN, ParRun, hot_fx_memo_on, hot_prejudge_lean_on, hot_prejudge_on, hot_prejudge_par_on,
