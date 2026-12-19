@@ -747,6 +747,185 @@ fn pool_times() -> String {
     )
 }
 
+/// `VICTORY_VK_MIPS_SPACE` (default on; `0`: every block its own OS
+/// allocation, as before): the read blocks come out of one address range
+/// reserved once above the page window ([`Space`]).
+fn space_on() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_SPACE", on)
+}
+
+/// Address space reserved for the read blocks (`VICTORY_VK_MIPS_SPACE_GB`,
+/// 4-1024, default 64). Reserved only: it costs no memory.
+fn space_bytes() -> usize {
+    std::env::var("VICTORY_VK_MIPS_SPACE_GB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(64, |gb| gb.clamp(4, 1024))
+        << 30
+}
+
+/// Where the read blocks are in one reserved range: the next address never
+/// given out, the given-back addresses by size, and each live block's size.
+///
+/// **Why.** A block must be above the memory engine's page window
+/// ([`os_alloc`]), and the OS's own choice of address is below it, so every
+/// pool miss paid a `VirtualAlloc2` search from that bound through an
+/// address space of ~125,000 allocations: 7-25 ms a miss (4K city drive,
+/// 12-19: 300 misses took 2.2 s of one 10 s window on the title's streaming
+/// thread, 557 took 5.9 s; single `residency_update` calls of 1-4 s). Inside
+/// a range reserved once, a block is a commit at a known address.
+///
+/// Address bookkeeping only (no OS call here), so it is tested as it is.
+#[derive(Default)]
+struct Space {
+    base: usize,
+    len: usize,
+    /// Offset of the first byte never given out.
+    next: usize,
+    /// Given-back offsets by block size.
+    free: HashMap<usize, Vec<usize>>,
+    /// Live blocks: offset to size.
+    live: HashMap<usize, usize>,
+}
+
+/// The granularity of the space's blocks (the OS's allocation granularity).
+const SPACE_STEP: usize = 64 << 10;
+
+impl Space {
+    fn new(base: usize, len: usize) -> Space {
+        Space {
+            base,
+            len,
+            ..Space::default()
+        }
+    }
+
+    /// An address for a block of `cap` bytes; none when the range is used up.
+    fn take(&mut self, cap: usize) -> Option<usize> {
+        let cap = cap.max(1).next_multiple_of(SPACE_STEP);
+        let off = match self.free.get_mut(&cap).and_then(Vec::pop) {
+            Some(off) => off,
+            None => {
+                let off = self.next;
+                if cap > self.len - off {
+                    return None;
+                }
+                self.next = off + cap;
+                off
+            }
+        };
+        self.live.insert(off, cap);
+        Some(self.base + off)
+    }
+
+    /// The block at `at` is given back: its size, or none when `at` is no
+    /// live block of the space.
+    fn give(&mut self, at: usize) -> Option<usize> {
+        let off = at.checked_sub(self.base).filter(|&o| o < self.len)?;
+        let cap = self.live.remove(&off)?;
+        self.free.entry(cap).or_default().push(off);
+        Some(cap)
+    }
+
+    fn holds(&self, at: usize) -> bool {
+        at >= self.base && at - self.base < self.len
+    }
+}
+
+/// Blocks committed in the space and commits that failed, in all.
+static SPACE_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static SPACE_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+fn space() -> Option<&'static Mutex<Space>> {
+    static SPACE: OnceLock<Option<Mutex<Space>>> = OnceLock::new();
+    SPACE
+        .get_or_init(|| {
+            use windows_sys::Win32::System::Memory as mem;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            if !space_on() {
+                return None;
+            }
+            let len = space_bytes();
+            let lowest = victory_vk::mem::sparse::POOL_BASE + victory_vk::mem::sparse::POOL_SIZE;
+            let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: lowest as *mut std::ffi::c_void,
+                HighestEndingAddress: std::ptr::null_mut(),
+                Alignment: 0,
+            };
+            let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            // SAFETY: a reservation of ours at an address of the OS's choice
+            // above `lowest`; the parameter points at `requirements`, which
+            // outlives the call.
+            let p = unsafe {
+                mem::VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    len,
+                    mem::MEM_RESERVE,
+                    mem::PAGE_NOACCESS,
+                    &mut parameter,
+                    1,
+                )
+            };
+            if p.is_null() {
+                tracing::warn!(
+                    gb = len >> 30,
+                    "mips: no address range for the read blocks (VICTORY_VK_MIPS_SPACE); each block is its own allocation"
+                );
+                return None;
+            }
+            tracing::info!(
+                base = format_args!("{:#x}", p as usize),
+                gb = len >> 30,
+                "mips: read blocks come out of one reserved address range (VICTORY_VK_MIPS_SPACE=0: each its own allocation)"
+            );
+            Some(Mutex::new(Space::new(p as usize, len)))
+        })
+        .as_ref()
+}
+
+/// A block of `cap` bytes committed in the space (zeroed: its pages are
+/// fresh or were decommitted); none with no space, or when it is used up.
+#[cfg(windows)]
+fn space_alloc(cap: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory as mem;
+    let space = space()?;
+    let at = space.lock().unwrap_or_else(|e| e.into_inner()).take(cap)?;
+    // SAFETY: `at..at + cap` is inside our reservation and no live block.
+    let p = unsafe { mem::VirtualAlloc(at as *const _, cap, mem::MEM_COMMIT, mem::PAGE_READWRITE) };
+    if p.is_null() {
+        SPACE_REFUSED.fetch_add(1, Relaxed);
+        space.lock().unwrap_or_else(|e| e.into_inner()).give(at);
+        return None;
+    }
+    SPACE_BLOCKS.fetch_add(1, Relaxed);
+    Some(at)
+}
+
+/// Gives a block of the space back (its pages decommitted); false when `at`
+/// is not in the space.
+#[cfg(windows)]
+fn space_free(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory as mem;
+    let Some(space) = space() else {
+        return false;
+    };
+    let mut g = space.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.holds(at) {
+        return false;
+    }
+    // Decommitted under the lock: the address is given out again only after.
+    if let Some(cap) = g.live.get(&(at - g.base)).copied() {
+        // SAFETY: a live block of ours, freed only once.
+        unsafe { mem::VirtualFree(at as *mut _, cap, mem::MEM_DECOMMIT) };
+        g.give(at);
+    }
+    true
+}
+
 /// A fresh block of `cap` bytes, zeroed, above the memory engine's page
 /// window.
 fn os_alloc(cap: usize) -> Option<usize> {
@@ -754,6 +933,9 @@ fn os_alloc(cap: usize) -> Option<usize> {
     {
         use windows_sys::Win32::System::Memory as mem;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if let Some(at) = space_alloc(cap) {
+            return Some(at);
+        }
         // Above the memory engine's page window: an address inside it
         // that no home names is "homeless" to the upload path, which
         // leaves every subresource not done (run 1997: 316903 homeless
@@ -820,6 +1002,9 @@ fn os_free(at: usize, cap: usize) {
     {
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         let _ = cap;
+        if space_free(at) {
+            return;
+        }
         // SAFETY: `os_alloc`'s allocation, freed only once.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
@@ -3913,13 +4098,117 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// Times this name came back: found while kept, or entered again after
+    /// the trim dropped it ([`KeptOrder`]).
+    back: u32,
+    /// Kept in the protected segment (set at each release).
+    hot: bool,
+}
+
+/// `VICTORY_VK_KEPT_SMART` (default on; `0`: one least-recently-kept order,
+/// as before): the kept side in two segments ([`KeptOrder`]).
+fn kept_smart_on() -> bool {
+    crate::toggled!("VICTORY_VK_KEPT_SMART", on)
+}
+
+/// Names the trim dropped that [`KeptOrder`] remembers, to know one that is
+/// read again.
+const KEPT_GHOSTS: usize = 65536;
+/// The protected segment's share of the cap, in 1/4: over it, the trim takes
+/// from the protected segment too, so it cannot fill with names that stopped
+/// coming back.
+const KEPT_HOT_QUARTERS: u64 = 3;
+
+/// Names that came back after a drop (read from the disk again), in all.
+static KEPT_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// The order the kept side is trimmed in.
+///
+/// One least-recently-kept order (before 12-19) drops a texture the title
+/// asks for every lap as soon as one it will never ask for again: a 4K city
+/// drive read 11 GB in two laps with the kept side at its cap and 132,000
+/// drops. Two segments instead: a name that has come back at least once
+/// (found while kept, or entered again after a drop, which cost a disk read)
+/// is kept in the *protected* segment, the rest in the *plain* one. The
+/// trim takes the oldest of the plain segment first, and of the protected
+/// one only when the plain one is empty or the protected one is over
+/// [`KEPT_HOT_QUARTERS`]/4 of the cap. Dropped names are remembered
+/// ([`KEPT_GHOSTS`] of them, oldest forgotten first) with their count.
+#[derive(Default)]
+struct KeptOrder {
+    plain: BTreeMap<u64, (Name, u64)>,
+    hot: BTreeMap<u64, (Name, u64)>,
+    hot_bytes: u64,
+    ghosts: HashMap<Name, u32>,
+    ghost_fifo: VecDeque<Name>,
+}
+
+impl KeptOrder {
+    fn len(&self) -> usize {
+        self.plain.len() + self.hot.len()
+    }
+
+    /// `name` is kept from `tick`, in the protected segment when `hot`.
+    fn insert(&mut self, tick: u64, name: Name, bytes: u64, hot: bool) {
+        if hot {
+            self.hot.insert(tick, (name, bytes));
+            self.hot_bytes += bytes;
+        } else {
+            self.plain.insert(tick, (name, bytes));
+        }
+    }
+
+    /// The entry kept at `tick` is in use again.
+    fn remove(&mut self, tick: u64, hot: bool) {
+        if hot {
+            if let Some((_, bytes)) = self.hot.remove(&tick) {
+                self.hot_bytes -= bytes;
+            }
+        } else {
+            self.plain.remove(&tick);
+        }
+    }
+
+    /// The next name to drop under `cap`: taken out of its segment.
+    fn pop(&mut self, cap: u64) -> Option<Name> {
+        let hot_over = self.hot_bytes > cap / 4 * KEPT_HOT_QUARTERS;
+        if (self.plain.is_empty() || hot_over)
+            && let Some((_, (name, bytes))) = self.hot.pop_first()
+        {
+            self.hot_bytes -= bytes;
+            return Some(name);
+        }
+        self.plain.pop_first().map(|(_, (name, _))| name)
+    }
+
+    /// `name` was dropped having come back `back` times.
+    fn dropped(&mut self, name: Name, back: u32) {
+        if self.ghosts.insert(name, back).is_none() {
+            self.ghost_fifo.push_back(name);
+        }
+        while self.ghost_fifo.len() > KEPT_GHOSTS {
+            if let Some(old) = self.ghost_fifo.pop_front() {
+                self.ghosts.remove(&old);
+            }
+        }
+    }
+
+    /// `name` enters: how often it has come back, this time included when
+    /// it was dropped before.
+    fn entered(&mut self, name: Name) -> u32 {
+        // Its fifo entry stays and forgets a later drop of the name early:
+        // harmless, the name is then plain once.
+        self.ghosts
+            .remove(&name)
+            .map_or(0, |back| back.saturating_add(1))
+    }
 }
 
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
-    /// The kept side, least recently kept first.
-    kept: BTreeMap<u64, Name>,
+    /// The kept side, in its trim order.
+    kept: KeptOrder,
     tick: u64,
     kept_bytes: u64,
     /// Images the trim let go, dropped after the records' lock
@@ -3941,8 +4230,9 @@ impl Store {
             return None;
         }
         if s.users == 0 {
-            self.kept.remove(&s.since);
+            self.kept.remove(s.since, s.hot);
             self.kept_bytes -= s.bytes;
+            s.back = s.back.saturating_add(1);
         }
         s.users += 1;
         Some(s.image.clone())
@@ -3954,6 +4244,10 @@ impl Store {
         if self.by_name.contains_key(&name) {
             return false;
         }
+        let back = self.kept.entered(name);
+        if back > 0 {
+            KEPT_BACK.fetch_add(1, Relaxed);
+        }
         self.by_name.insert(
             name,
             Stored {
@@ -3962,6 +4256,8 @@ impl Store {
                 users: 1,
                 since: 0,
                 bytes,
+                back,
+                hot: false,
             },
         );
         true
@@ -3982,19 +4278,21 @@ impl Store {
         }
         self.tick += 1;
         s.since = self.tick;
-        self.kept.insert(self.tick, name);
+        s.hot = s.back > 0 && kept_smart_on();
+        self.kept.insert(self.tick, name, s.bytes, s.hot);
         self.kept_bytes += s.bytes;
         self.trim(effective_kept_cap());
     }
 
     fn trim(&mut self, cap: u64) {
         while self.kept_bytes > cap {
-            let Some((_, name)) = self.kept.pop_first() else {
+            let Some(name) = self.kept.pop(cap) else {
                 break;
             };
             if let Some(s) = self.by_name.remove(&name) {
                 self.kept_bytes -= s.bytes;
                 KEPT_DROPPED.fetch_add(1, Relaxed);
+                self.kept.dropped(name, s.back);
                 self.dropped.push(s.image);
             }
         }
@@ -4369,16 +4667,18 @@ impl Textures {
 /// The counters, for the 10 s line.
 pub(crate) fn line() -> String {
     let p: Vec<u64> = PREMISE_COUNT.iter().map(|c| c.load(Relaxed)).collect();
-    let (kept, kept_mb, stored) = with_mips_ref(|m| {
+    let (kept, kept_mb, stored, kept_hot, kept_hot_mb) = with_mips_ref(|m| {
         (
             m.store.kept.len(),
             m.store.kept_bytes >> 20,
             m.store.by_name.len(),
+            m.store.kept.hot.len(),
+            m.store.kept.hot_bytes >> 20,
         )
     });
     format!(
         "mips: live={} handed={} loaded={} released={} changes={} reads={} read_mb={} saved={} saved_mb={} \
-         found={} stored={} kept={} kept_mb={} kept_cap_mb={} kept_dropped={} items={} shows={} uploaded={} \
+         found={} stored={} kept={} kept_mb={} kept_hot={} kept_hot_mb={} kept_back={} space_blocks={} space_refused={} kept_cap_mb={} kept_dropped={} items={} shows={} uploaded={} \
          retries={} views={} objects={} nulls={} inherited={} level_images={} regions={} region_mb={} pool_hits={} \
          pool_misses={} pool_fit={} pool_evicted={} pool_prefilled={} pooled_mb={} premises={:?} w27b_trim={} \
          w27b_held={} w27b_acute={} peak_trims={} inherit_no={} forget_successor={} found_imm={} swap_unshown={}",
@@ -4395,6 +4695,11 @@ pub(crate) fn line() -> String {
         stored,
         kept,
         kept_mb,
+        kept_hot,
+        kept_hot_mb,
+        KEPT_BACK.load(Relaxed),
+        SPACE_BLOCKS.load(Relaxed),
+        SPACE_REFUSED.load(Relaxed),
         effective_kept_cap() >> 20,
         KEPT_DROPPED.load(Relaxed),
         ITEMS.load(Relaxed),
@@ -4516,6 +4821,83 @@ mod tests {
         let mut s = Store::default();
         s.trim(0);
         assert_eq!(s.kept_bytes, 0);
+    }
+
+    /// The read blocks' address range: addresses step through it, a given
+    /// back address is given out again for its size only, and an address
+    /// that is no live block of it is refused.
+    #[test]
+    fn space_gives_addresses_out_and_takes_them_back_by_size() {
+        let base = 0x40_0000_0000usize;
+        let mut s = Space::new(base, 1 << 20);
+        let a = s.take(64 << 10).unwrap();
+        let b = s.take(100 << 10).unwrap(); // rounds to 128 KiB
+        let c = s.take(64 << 10).unwrap();
+        assert_eq!((a, b, c), (base, base + (64 << 10), base + (192 << 10)));
+        assert!(s.holds(a) && s.holds(base + (1 << 20) - 1));
+        assert!(!s.holds(base - 1) && !s.holds(base + (1 << 20)));
+        // Given back with its own size; a second time, or no block: refused.
+        assert_eq!(s.give(b), Some(128 << 10));
+        assert_eq!(s.give(b), None);
+        assert_eq!(s.give(a + 4096), None);
+        assert_eq!(s.give(base - (64 << 10)), None);
+        // Its address serves its size again, not another size.
+        assert_eq!(s.take(64 << 10), Some(base + (256 << 10)));
+        assert_eq!(s.take(128 << 10), Some(b));
+        // Used up: none, and nothing changes.
+        assert_eq!(s.take(1 << 20), None);
+        assert_eq!(s.take(704 << 10), Some(base + (320 << 10)));
+        assert_eq!(s.take(64 << 10), None);
+        assert_eq!(s.give(a), Some(64 << 10));
+        assert_eq!(s.take(64 << 10), Some(a));
+    }
+
+    /// The trim order: plain names go first, oldest first; a name that came
+    /// back is protected until the plain segment is empty or the protected
+    /// one is over its share; a dropped name is known when it enters again.
+    #[test]
+    fn kept_order_protects_names_that_came_back() {
+        let n = |i: u32| Name {
+            path: 7,
+            index: i,
+            first: 0,
+        };
+        let mut k = KeptOrder::default();
+        // 1 (hot, oldest), then 2 and 3 plain, then 4 hot: 10 bytes each.
+        k.insert(1, n(1), 10, true);
+        k.insert(2, n(2), 10, false);
+        k.insert(3, n(3), 10, false);
+        k.insert(4, n(4), 10, true);
+        assert_eq!((k.len(), k.hot_bytes), (4, 20));
+        // A wide cap (protected under 3/4 of it): the plain ones, oldest first.
+        assert_eq!(k.pop(1000), Some(n(2)));
+        assert_eq!(k.pop(1000), Some(n(3)));
+        // The plain segment is empty: the protected one, oldest first.
+        assert_eq!(k.pop(1000), Some(n(1)));
+        assert_eq!(k.hot_bytes, 10);
+        // Protected over its share of the cap goes before a plain name.
+        k.insert(5, n(5), 10, false);
+        k.insert(6, n(6), 30, true);
+        assert_eq!(k.pop(40), Some(n(4)), "40 hot bytes of a 40 byte cap");
+        assert_eq!(k.pop(40), Some(n(5)), "30 hot bytes: within 3/4 of 40");
+        // In use again: out of its segment.
+        k.remove(6, true);
+        assert_eq!((k.len(), k.hot_bytes), (0, 0));
+        assert_eq!(k.pop(0), None);
+        // A dropped name that enters again has come back once more.
+        assert_eq!(k.entered(n(9)), 0);
+        k.dropped(n(9), 0);
+        assert_eq!(k.entered(n(9)), 1);
+        assert_eq!(k.entered(n(9)), 0, "known once");
+        k.dropped(n(9), 4);
+        assert_eq!(k.entered(n(9)), 5);
+        // The memory of dropped names is bounded.
+        for i in 0..(KEPT_GHOSTS as u32 + 10) {
+            k.dropped(n(1000 + i), 0);
+        }
+        assert!(k.ghosts.len() <= KEPT_GHOSTS && k.ghost_fifo.len() <= KEPT_GHOSTS);
+        assert_eq!(k.entered(n(1000)), 0, "the oldest was forgotten");
+        assert_eq!(k.entered(n(1000 + KEPT_GHOSTS as u32)), 1);
     }
 
     #[test]
