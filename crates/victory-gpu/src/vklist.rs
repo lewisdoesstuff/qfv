@@ -92,6 +92,9 @@ pub(crate) mod flip;
 pub(crate) mod mesh_audit;
 /// Black mirrors: the mirror TAA's root table 1 entry 6 CBV checked for a zero address.
 pub(crate) mod mirror_cbv;
+/// DLSS Ray Reconstruction (Wave C): the G-buffer and hit-distance captures
+/// and the evaluation.
+pub(crate) mod rr;
 /// Value writes and waits, ExecuteIndirect and queries (P7).
 pub(crate) mod values;
 
@@ -1357,6 +1360,12 @@ pub(crate) struct Side {
     split_marks: SplitMarks,
     /// H23: split samples taken, for the on-processor sample (1 in 8).
     cpu_n: u32,
+    /// Wave C (DLSS RR): the G-buffer pass whose targets are copied when
+    /// it ends ([`rr`]).
+    rr_pending: Option<rr::Pending>,
+    /// Wave C: RR's and the bias mask's images this recording names, held
+    /// with it until it has run (at Close they go with the `Executable`).
+    rr_keep: Vec<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Wave 17A: whether an enhanced texture barrier's subresource range
@@ -1765,6 +1774,8 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         rec_opt: false,
         split_marks: SplitMarks::default(),
         cpu_n: 0,
+        rr_pending: None,
+        rr_keep: Vec::new(),
     };
     side.begin();
     Some(side)
@@ -2165,6 +2176,9 @@ impl Side {
         // Nor the structures its builds made (a closed recording's went with
         // its `Executable`).
         self.rt = None;
+        // Wave C: nor a G-buffer copy still to record, nor RR's images.
+        self.rr_pending = None;
+        self.rr_keep.clear();
     }
 
     /// Wave 17A: records what this recording deferred (the pending
@@ -2358,6 +2372,10 @@ impl Side {
             // Closed twice, or never begun: what it was stays.
             return;
         }
+        // Wave C: a G-buffer pass still armed ends with the recording.
+        if let Some(p) = self.rr_pending.take() {
+            self.record_gbuffer_copy(p);
+        }
         let Phase::Open(mut rec) = std::mem::replace(&mut self.phase, Phase::Submitted) else {
             return;
         };
@@ -2397,7 +2415,13 @@ impl Side {
                 // The ray-tracing builds' scratch and structures live as long
                 // as the textures: until the last execution has run.
                 let rt = self.rt.take();
-                Phase::Closed(self.b.submit.executable(r, Some(Box::new((holds, rt)))))
+                // Wave C: RR's images live as long.
+                let rr_keep = std::mem::take(&mut self.rr_keep);
+                Phase::Closed(
+                    self.b
+                        .submit
+                        .executable(r, Some(Box::new((holds, rt, rr_keep)))),
+                )
             }
             Err(e) => {
                 tracing::error!(error = %e, "vk: a list recording cannot finish");
@@ -2886,6 +2910,13 @@ impl Side {
                 heaps,
             );
         }
+        // Wave C (DLSS RR): the reflections' resolve gives the camera and
+        // the hit distances.
+        let reflections = crate::streamline::rr_armed()
+            && shader.hash.starts_with(crate::streamline::rr::REFLECTIONS);
+        if reflections {
+            self.rr_on_reflections();
+        }
     }
 
     /// The recorder, while the recording is open (Wave 17A: what the
@@ -3144,6 +3175,16 @@ impl Side {
                     self.back_bound.push(held._tex.clone());
                 }
             }
+        }
+        // Wave C (DLSS RR): the G-buffer pass ends (its targets copied) or
+        // begins (armed), before this bind takes effect.
+        if self.rr_pending.is_some() || crate::streamline::rr_armed() {
+            let colors: Vec<Arc<TexImage>> = made
+                .iter()
+                .take(t.colors.len())
+                .map(|h| h.snap.clone())
+                .collect();
+            self.rr_targets(handles.len(), &t, &colors);
         }
         for held in made {
             // One hold per image: a texture swapped between two recordings of

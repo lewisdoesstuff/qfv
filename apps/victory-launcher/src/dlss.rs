@@ -4,9 +4,10 @@
 //!
 //! Nothing of NVIDIA's is shipped or built in: the download runs a
 //! PowerShell script (Windows' own TLS, HTTP ranges, zip reader and
-//! Authenticode check, so no crate is added) that takes only the four DLLs
-//! DLSS needs and their licence files out of NVIDIA's own GitHub release
-//! zip, in the manner of `scripts/get-nvidia-sdks.ps1`.
+//! Authenticode check, so no crate is added) that takes only the six DLLs
+//! DLSS and Ray Reconstruction need and their licence files out of
+//! NVIDIA's own GitHub release zip, in the manner of
+//! `scripts/get-nvidia-sdks.ps1`.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,11 @@ pub const REQUIRED_DLLS: [&str; 4] = [
     "sl.dlss.dll",
     "nvngx_dlss.dll",
 ];
+
+/// DLSS Ray Reconstruction's two (`VICTORY_DLSS_RR=1`): fetched and
+/// checked with the four, but optional: without them the engine runs
+/// Super Resolution as before.
+pub const RR_DLLS: [&str; 2] = ["sl.dlss_d.dll", "nvngx_dlssd.dll"];
 
 /// `VICTORY_DLSS_MODE`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +165,11 @@ pub fn dir_has_sdk(dir: &Path) -> bool {
     REQUIRED_DLLS.iter().all(|f| dir.join(f).is_file())
 }
 
+/// Whether `dir` also holds Ray Reconstruction's two DLLs.
+pub fn dir_has_rr(dir: &Path) -> bool {
+    RR_DLLS.iter().all(|f| dir.join(f).is_file())
+}
+
 /// The first of `candidates` that holds the SDK.
 pub fn find_sdk(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|d| dir_has_sdk(d)).cloned()
@@ -215,7 +226,7 @@ pub type Shared = Arc<Mutex<Download>>;
 /// The script's name beside the files it fetches.
 const SCRIPT_NAME: &str = "get-nvidia-dlss.ps1";
 
-/// Takes the four DLLs and the licence files out of NVIDIA's release zip.
+/// Takes the six DLLs and the licence files out of NVIDIA's release zip.
 /// Output lines for the window: `STATUS text`, `ERROR text`, `OK`.
 ///
 /// It asks the server for the zip's directory and then for each wanted file
@@ -228,7 +239,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 function Say([string]$t) { Write-Output "STATUS $t" }
-$dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'nvngx_dlss.dll'
+$dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'nvngx_dlss.dll', 'sl.dlss_d.dll', 'nvngx_dlssd.dll'
 $sl = Join-Path $To 'Streamline'
 $bin = Join-Path $sl 'bin\x64'
 
@@ -494,6 +505,13 @@ mod tests {
         );
         assert_eq!(find_sdk(&[missing]), None);
         assert_eq!(find_sdk(&[]), None);
+        // Ray Reconstruction's two are optional: the SDK is found without
+        // them, and they are asked for apart.
+        assert!(!dir_has_rr(&full));
+        touch(&full, &RR_DLLS[..1]);
+        assert!(!dir_has_rr(&full));
+        touch(&full, &RR_DLLS);
+        assert!(dir_has_rr(&full) && dir_has_sdk(&full));
     }
 
     #[test]
@@ -546,7 +564,7 @@ mod tests {
         ] {
             assert!(SCRIPT.contains(want), "{want}");
         }
-        for dll in REQUIRED_DLLS {
+        for dll in REQUIRED_DLLS.iter().chain(&RR_DLLS) {
             assert!(SCRIPT.contains(dll), "{dll}");
         }
         assert!(

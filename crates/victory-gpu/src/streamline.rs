@@ -28,6 +28,15 @@
 //!
 //! Any failure on the way logs why and leaves the title's own upscaler.
 //!
+//! DLSS Ray Reconstruction (`VICTORY_DLSS_RR=1`, default off; `sl.dlss_d`
+//! + `nvngx_dlssd.dll`, optional) rides on the same start: `slInit` asks
+//! for both features and, if RR's files are missing, unsigned or refused,
+//! starts again with SR alone. Each upscale then takes RR when the frame's
+//! guides are fresh ([`rr::gate`]: the G-buffer copy, the reflections'
+//! hit distances and the camera, stamped on the card by `rr_prep`), and SR
+//! otherwise; the two keep apart viewports and history. The guide work is
+//! `vklist::rr` and `victory_vk::list::rr_guides`.
+//!
 //! Ported from SandBar's D3D12 integration (`sandbar/main`
 //! `crates/victory-gpu/src/streamline.rs`, GPL-3.0): the switches, the mode
 //! and preset choice, the constants, the signature check and the CUDA
@@ -45,6 +54,11 @@ pub mod check;
 pub mod plan;
 #[cfg(feature = "vk")]
 pub(crate) mod record;
+/// DLSS Ray Reconstruction's CPU side (`VICTORY_DLSS_RR=1`, Wave C).
+pub mod rr;
+/// Ray Reconstruction's and the bias mask's images and state buffer.
+#[cfg(feature = "vk")]
+pub(crate) mod rr_images;
 pub mod window;
 
 /// Without the Vulkan backend nothing is recorded (DLSS never starts).
@@ -65,11 +79,19 @@ pub const DEFAULT_DIR: &str = r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64";
 const INTERPOSER: &str = "sl.interposer.dll";
 /// The files whose signatures are checked before anything is loaded.
 const SIGNED: [&str; 4] = [INTERPOSER, "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"];
+/// DLSS Ray Reconstruction's files (optional: without them, or unsigned,
+/// SR runs alone).
+const RR_SIGNED: [&str; 2] = ["sl.dlss_d.dll", "nvngx_dlssd.dll"];
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
 const ENGINE_VERSION: &CStr = c"VIctory 0.1";
-/// The viewport of the upscaling.
+/// The viewport of the upscaling (SR).
 const VIEWPORT_DLSS: u32 = 1;
+/// Ray Reconstruction's viewport (its own history).
+const VIEWPORT_RR: u32 = 2;
+/// Evaluations in a row on one feature after which the other's resources
+/// are freed (made again on demand).
+const IDLE_FREE_AFTER: u64 = 600;
 
 /// What the user asked for, read from the environment once.
 #[derive(Clone, Debug)]
@@ -89,6 +111,16 @@ pub struct Asked {
     pub reactive: bool,
     /// `VICTORY_STREAMLINE_LOG=<folder>`: Streamline's own log there, verbose.
     pub log_dir: Option<PathBuf>,
+    /// `VICTORY_DLSS_RR=1` (or an in-run A/B of it): DLSS Ray Reconstruction
+    /// is loaded beside SR (when its signed files are there) and takes the
+    /// upscalings it has guides for. Off by default (about 2-3 ms of card
+    /// time more than SR).
+    pub rr: bool,
+    /// `VICTORY_DLSS_RR_PRESET` (`default`, `d`, `e`, `f`; RR's own models).
+    pub rr_preset: u32,
+    /// `VICTORY_DLSS_RR_HOLD` (0..=4, default 1): evaluations a G-buffer copy
+    /// or hit snapshot may be late and still guide RR.
+    pub rr_hold: u32,
 }
 
 impl Asked {
@@ -122,7 +154,28 @@ impl Asked {
             log_dir: var("VICTORY_STREAMLINE_LOG")
                 .filter(|v| !v.trim().is_empty() && v.trim() != "0")
                 .map(PathBuf::from),
+            rr: var("VICTORY_DLSS_RR").is_some_and(|v| v.trim() == "1") || rr_in_ab(),
+            rr_preset: match var("VICTORY_DLSS_RR_PRESET") {
+                Some(name) => abi::rr_preset::parse(&name).unwrap_or_else(|| {
+                    tracing::warn!(
+                        value = name,
+                        "VICTORY_DLSS_RR_PRESET: not one of default, d, e, f; the default model"
+                    );
+                    abi::rr_preset::DEFAULT
+                }),
+                None => abi::rr_preset::DEFAULT,
+            },
+            rr_hold: var("VICTORY_DLSS_RR_HOLD")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(1)
+                .min(4),
         })
+    }
+
+    /// The RR switch's state for an evaluation (`VICTORY_DLSS_RR`, or its
+    /// in-run A/B bit; off by default).
+    pub fn rr_now() -> bool {
+        crate::toggled!("VICTORY_DLSS_RR")
     }
 
     /// The mode set to one the title has room for ([`Mode::on_console`],
@@ -138,6 +191,12 @@ impl Asked {
             self.mode = mode;
         }
     }
+}
+
+/// Whether an in-run A/B flips `VICTORY_DLSS_RR` (RR must then be loaded at
+/// `slInit` whatever the start's state).
+fn rr_in_ab() -> bool {
+    crate::ab::bit("VICTORY_DLSS_RR").is_some()
 }
 
 /// The folders looked in for `sl.interposer.dll`, in order:
@@ -226,6 +285,20 @@ struct Functions {
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 /// The device was handed over and DLSS's functions are in.
 static DLSS_READY: AtomicBool = AtomicBool::new(false);
+
+/// Ray Reconstruction's per-feature functions (`slGetFeatureFunction(1001)`).
+struct RrFunctions {
+    optimal: abi::SlDlssdGetOptimalSettings,
+    state: abi::SlDlssdGetState,
+    set_options: abi::SlDlssdSetOptions,
+}
+
+static RR_FUNCTIONS: OnceLock<RrFunctions> = OnceLock::new();
+/// `slInit` loaded Ray Reconstruction (its signed files were there).
+static RR_LOADED: AtomicBool = AtomicBool::new(false);
+/// RR is supported on the device, its functions are in and the guides'
+/// programs can run: an upscaling may be evaluated by RR.
+pub(crate) static RR_READY: AtomicBool = AtomicBool::new(false);
 /// DLSS is off for the rest of the run (said once why).
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 /// CUDA started by [`preload_cuda`], before the title ran.
@@ -354,7 +427,7 @@ fn load_and_init(asked: &Asked) -> Result<Plan, String> {
             dirs(asked.dir.as_deref())
         )
     })?;
-    let sl = start(&dir, asked.log_dir.as_deref())?;
+    let sl = start(&dir, asked.log_dir.as_deref(), asked.rr)?;
     supported_on_nvidia(sl)?;
     let extra = requirements(sl)?;
     Ok(Plan {
@@ -364,9 +437,25 @@ fn load_and_init(asked: &Asked) -> Result<Plan, String> {
     })
 }
 
+/// Whether Ray Reconstruction's files are in `dir` and validly signed
+/// (`Err` says which is missing or unsigned).
+pub fn rr_files(dir: &Path) -> Result<(), String> {
+    for name in RR_SIGNED {
+        let path = std::path::absolute(dir.join(name)).map_err(|e| e.to_string())?;
+        if !path.is_file() {
+            return Err(format!("{name} missing"));
+        }
+        verify_signature(&path).map_err(|_| format!("{name} unsigned"))?;
+    }
+    Ok(())
+}
+
 /// The signatures checked, the library loaded and `slInit` called for
-/// Vulkan with DLSS (shared with `victory upscaler-check`).
-fn start(dir: &Path, log_dir: Option<&Path>) -> Result<&'static Sl, String> {
+/// Vulkan with DLSS (shared with `victory upscaler-check`). With `rr`, and
+/// RR's signed files in `dir`, Ray Reconstruction is loaded too
+/// (`featuresToLoad` is fixed here); should `slInit` refuse it, it is
+/// called again without: RR never costs SR.
+fn start(dir: &Path, log_dir: Option<&Path>, rr: bool) -> Result<&'static Sl, String> {
     if let Some(sl) = SL.get() {
         return Ok(sl);
     }
@@ -377,12 +466,46 @@ fn start(dir: &Path, log_dir: Option<&Path>) -> Result<&'static Sl, String> {
         }
         verify_signature(&path)?;
     }
+    let with_rr = rr
+        && match rr_files(dir) {
+            Ok(()) => true,
+            Err(why) => {
+                tracing::warn!(dir = %dir.display(), "DLSS RR off: {why}; SR runs alone");
+                false
+            }
+        };
     let loaded = load(&dir.join(INTERPOSER))?;
     let sl = SL.get_or_init(|| loaded);
+    if with_rr {
+        match sl_init(sl, dir, log_dir, &[abi::FEATURE_DLSS, abi::FEATURE_DLSS_RR]) {
+            Ok(()) => {
+                RR_LOADED.store(true, Relaxed);
+                tracing::info!(
+                    "DLSS: Streamline loaded features [0, 1001] (SR and Ray Reconstruction)"
+                );
+                return Ok(sl);
+            }
+            Err(why) => {
+                tracing::warn!("DLSS RR off: {why}; slInit again with SR alone");
+                // SAFETY: after a failed init; nothing of it is in use.
+                let code = unsafe { (sl.shutdown)() };
+                tracing::info!(
+                    code,
+                    result = abi::result_name(code),
+                    "DLSS: slShutdown after the refused init"
+                );
+            }
+        }
+    }
+    sl_init(sl, dir, log_dir, &[abi::FEATURE_DLSS])?;
+    Ok(sl)
+}
+
+/// `slInit` for Vulkan with `features`.
+fn sl_init(sl: &Sl, dir: &Path, log_dir: Option<&Path>, features: &[u32]) -> Result<(), String> {
     let dir_wide = wide(dir);
     let paths = [dir_wide.as_ptr()];
     let log_wide = log_dir.map(wide);
-    let features = [abi::FEATURE_DLSS];
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
         show_console: false,
@@ -414,11 +537,11 @@ fn start(dir: &Path, log_dir: Option<&Path>) -> Result<&'static Sl, String> {
     let code = unsafe { (sl.init)(&preferences, abi::SDK_VERSION) };
     if code != abi::RESULT_OK {
         return Err(format!(
-            "slInit (Vulkan) failed: {} ({code})",
+            "slInit (Vulkan, features {features:?}) failed: {} ({code})",
             abi::result_name(code)
         ));
     }
-    Ok(sl)
+    Ok(())
 }
 
 /// DLSS's support, asked of the NVIDIA adapter (by its LUID: the Vulkan
@@ -502,6 +625,59 @@ fn requirements(sl: &Sl) -> Result<victory_vk::device::extra::Extra, String> {
             compute_queues: r.vk_num_compute_queues_required,
         }
     };
+    // Ray Reconstruction's needs, merged in when it was loaded (each name
+    // once, the larger queue counts).
+    if RR_LOADED.load(Relaxed) {
+        let mut rr = abi::FeatureRequirements::empty();
+        // SAFETY: a structure to fill.
+        let code = unsafe { (sl.get_feature_requirements)(abi::FEATURE_DLSS_RR, &mut rr) };
+        if code == abi::RESULT_OK && rr.flags & abi::SUPPORTS_VULKAN != 0 {
+            let merge = |into: &mut Vec<String>, more: Vec<String>| {
+                for m in more {
+                    if !into.contains(&m) {
+                        into.push(m);
+                    }
+                }
+            };
+            // SAFETY: the library's lists, as above.
+            unsafe {
+                merge(
+                    &mut extra.instance_exts,
+                    abi::strings(rr.vk_instance_extensions, rr.vk_num_instance_extensions),
+                );
+                merge(
+                    &mut extra.device_exts,
+                    abi::strings(rr.vk_device_extensions, rr.vk_num_device_extensions),
+                );
+                merge(
+                    &mut extra.features12,
+                    abi::strings(rr.vk_features12, rr.vk_num_features12),
+                );
+                merge(
+                    &mut extra.features13,
+                    abi::strings(rr.vk_features13, rr.vk_num_features13),
+                );
+            }
+            extra.graphics_queues = extra
+                .graphics_queues
+                .max(rr.vk_num_graphics_queues_required);
+            extra.compute_queues = extra.compute_queues.max(rr.vk_num_compute_queues_required);
+            tracing::info!(
+                driver = %rr.driver_version_detected,
+                driver_needed = %rr.driver_version_required,
+                flags = format_args!("{:#x}", rr.flags),
+                "DLSS RR: Streamline's requirements for Vulkan, merged with SR's"
+            );
+        } else {
+            tracing::warn!(
+                code,
+                result = abi::result_name(code),
+                flags = format_args!("{:#x}", rr.flags),
+                "DLSS RR off: slGetFeatureRequirements(1001) refused, or no Vulkan; SR runs alone"
+            );
+            RR_LOADED.store(false, Relaxed);
+        }
+    }
     let dropped = drop_superseded(&mut extra.device_exts);
     if !dropped.is_empty() {
         tracing::info!(
@@ -547,11 +723,52 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: the library passes a NUL-terminated message.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
+    // Wave C: RR 2.14.16 logs `isFormatSupported: Cannot have undefined
+    // format` four times an evaluation; a message seen again is logged
+    // only at its 2nd, 3rd and each power-of-two count after.
+    let seen = log_seen(log_key(text));
+    if seen > 3 && !seen.is_power_of_two() {
+        return;
+    }
     match kind {
+        abi::LOG_ERROR if seen > 1 => {
+            tracing::warn!(target: "streamline", times = seen, "{text}")
+        }
         abi::LOG_ERROR => tracing::warn!(target: "streamline", "{text}"),
         abi::LOG_WARN => tracing::info!(target: "streamline", "{text}"),
         _ => tracing::debug!(target: "streamline", "{text}"),
     }
+}
+
+/// A Streamline log line without its five leading `[...]` groups (time,
+/// `streamline`, level, thread, uptime): what repeats.
+fn log_key(text: &str) -> &str {
+    let mut rest = text;
+    for _ in 0..5 {
+        match rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            Some((_, r)) => rest = r,
+            None => break,
+        }
+    }
+    rest
+}
+
+/// How many times the log has seen `key` (this one counted).
+fn log_seen(key: &str) -> u64 {
+    static SEEN: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+    let Ok(mut seen) = SEEN.lock() else {
+        return 1;
+    };
+    let map = seen.get_or_insert_with(Default::default);
+    if let Some(n) = map.get_mut(key) {
+        *n += 1;
+        return *n;
+    }
+    // Bounded: a flood of distinct lines is logged as before.
+    if map.len() < 4096 {
+        map.insert(key.to_owned(), 1);
+    }
+    1
 }
 
 /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
@@ -766,8 +983,90 @@ pub(crate) fn device_made(dev: &victory_vk::device::Device) {
                 driver = dev.driver_version(),
                 "DLSS: the Vulkan device was handed to Streamline; DLSS takes the title's upscalings"
             );
+            rr_device_made(sl, dev, &ai);
         }
         Err(why) => give_up(&why),
+    }
+}
+
+/// Ray Reconstruction on the device: supported, its functions fetched, and
+/// the guides' programs possible (push descriptors, `maxPushDescriptors`,
+/// the extended storage formats). Anything else leaves RR off (said once),
+/// SR unaffected.
+#[cfg(feature = "vk")]
+fn rr_device_made(sl: &Sl, dev: &victory_vk::device::Device, ai: &abi::AdapterInfo) {
+    if !RR_LOADED.load(Relaxed) {
+        return;
+    }
+    // SAFETY: an adapter description that lives through the call.
+    let code = unsafe { (sl.is_feature_supported)(abi::FEATURE_DLSS_RR, ai) };
+    if code != abi::RESULT_OK {
+        tracing::warn!(
+            code,
+            result = abi::result_name(code),
+            "DLSS RR off: Ray Reconstruction is not supported on the Vulkan device; SR runs"
+        );
+        return;
+    }
+    if let Some(why) = victory_vk::list::rr_guides::rr_prep_refusal(dev) {
+        tracing::warn!(
+            max_push_descriptors = victory_vk::list::rr_guides::max_push_descriptors(dev),
+            "DLSS RR off: the guides cannot be made on this device: {why}; SR runs"
+        );
+        return;
+    }
+    let function = |name: &CStr| -> Result<*mut c_void, String> {
+        let mut f = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated name and an out pointer.
+        let code =
+            unsafe { (sl.get_feature_function)(abi::FEATURE_DLSS_RR, name.as_ptr(), &mut f) };
+        if code != abi::RESULT_OK || f.is_null() {
+            return Err(format!(
+                "Streamline has no {} ({}, {code})",
+                name.to_string_lossy(),
+                abi::result_name(code)
+            ));
+        }
+        Ok(f)
+    };
+    let got = (|| -> Result<RrFunctions, String> {
+        // SAFETY: the functions of those names have the header's signatures.
+        unsafe {
+            Ok(RrFunctions {
+                optimal: std::mem::transmute::<*mut c_void, abi::SlDlssdGetOptimalSettings>(
+                    function(c"slDLSSDGetOptimalSettings")?,
+                ),
+                state: std::mem::transmute::<*mut c_void, abi::SlDlssdGetState>(function(
+                    c"slDLSSDGetState",
+                )?),
+                set_options: std::mem::transmute::<*mut c_void, abi::SlDlssdSetOptions>(function(
+                    c"slDLSSDSetOptions",
+                )?),
+            })
+        }
+    })();
+    match got {
+        Ok(f) => {
+            let _ = RR_FUNCTIONS.set(f);
+            // SAFETY: plain data.
+            let mut v: abi::FeatureVersion = unsafe { std::mem::zeroed() };
+            v.base = abi::BaseStructure::new(abi::FEATURE_VERSION, 1);
+            // SAFETY: a structure to fill.
+            let code = unsafe { (sl.get_feature_version)(abi::FEATURE_DLSS_RR, &mut v) };
+            RR_READY.store(true, Relaxed);
+            let asked = PLAN.get().map(|p| p.asked.clone());
+            tracing::info!(
+                sl = %v.version_sl,
+                ngx = %v.version_ngx,
+                version_code = code,
+                switch = Asked::rr_now(),
+                preset = abi::rr_preset::name(asked.as_ref().map_or(0, |a| a.rr_preset)),
+                hold = asked.as_ref().map_or(1, |a| a.rr_hold),
+                max_push_descriptors = victory_vk::list::rr_guides::max_push_descriptors(dev),
+                "DLSS RR ready: Ray Reconstruction takes the upscalings it has guides for (VICTORY_DLSS_RR)"
+            );
+        }
+        Err(why) => tracing::warn!("DLSS RR off: {why}; SR runs"),
     }
 }
 
@@ -955,6 +1254,19 @@ pub fn upscaler_destroyed(context: usize) {
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
     calls.last = None;
+    if RR_READY.load(Relaxed) {
+        let rr = abi::ViewportHandle::new(VIEWPORT_RR);
+        // SAFETY: as above, RR's viewport.
+        let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS_RR, &rr) };
+        calls.last_rr = None;
+        tracing::info!(
+            code,
+            result = abi::result_name(code),
+            "DLSS RR: let go of its resources"
+        );
+    }
+    calls.last_feature = None;
+    calls.run = 0;
     tracing::info!(
         context = format_args!("{context:#x}"),
         code,
@@ -972,12 +1284,64 @@ struct Calls {
     optimal: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
     /// The mode and sizes the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
+    /// Ray Reconstruction's answers, as `optimal`.
+    optimal_rr: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
+    /// The mode, sizes, preset and normals mode RR's last options named
+    /// (the matrices, new each frame, are not part of it).
+    last_rr: Option<(u32, [u32; 2], [u32; 2], u32, u32)>,
+    /// The feature of the last evaluation (SR 0, RR 1001) and how many in a
+    /// row it has had.
+    last_feature: Option<u32>,
+    run: u64,
 }
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
     last: None,
+    optimal_rr: Vec::new(),
+    last_rr: None,
+    last_feature: None,
+    run: 0,
 });
+
+/// An evaluation of `feature` follows: whether it switched from the other
+/// (its history is stale: reset), and after [`IDLE_FREE_AFTER`] in a row the
+/// other's resources are freed (it is made again on its next evaluation).
+fn note_feature(calls: &mut Calls, feature: u32) -> bool {
+    let switched = calls.last_feature.is_some_and(|f| f != feature);
+    if calls.last_feature == Some(feature) {
+        calls.run += 1;
+    } else {
+        calls.last_feature = Some(feature);
+        calls.run = 1;
+    }
+    if calls.run == IDLE_FREE_AFTER
+        && RR_READY.load(Relaxed)
+        && let Some(sl) = SL.get()
+    {
+        let (other, viewport) = if feature == abi::FEATURE_DLSS {
+            (abi::FEATURE_DLSS_RR, VIEWPORT_RR)
+        } else {
+            (abi::FEATURE_DLSS, VIEWPORT_DLSS)
+        };
+        let v = abi::ViewportHandle::new(viewport);
+        // SAFETY: the other feature's viewport, last evaluated at least
+        // `IDLE_FREE_AFTER` upscalings ago (long run on the card).
+        let code = unsafe { (sl.free_resources)(other, &v) };
+        if other == abi::FEATURE_DLSS {
+            calls.last = None;
+        } else {
+            calls.last_rr = None;
+        }
+        tracing::info!(
+            freed = other,
+            code,
+            result = abi::result_name(code),
+            "DLSS: {IDLE_FREE_AFTER} evaluations in a row on one feature; the other's resources freed"
+        );
+    }
+    switched
+}
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
     CALLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1023,8 +1387,10 @@ fn optimal_sizes(
     sizes
 }
 
-/// What [`prepare`] set for one evaluation.
+/// What [`prepare`] (or [`prepare_rr`]) set for one evaluation.
 pub(crate) struct Prepared {
+    /// `FEATURE_DLSS` or `FEATURE_DLSS_RR`.
+    pub feature: u32,
     pub mode: u32,
     pub token: *mut abi::FrameToken,
     pub viewport: abi::ViewportHandle,
@@ -1101,6 +1467,34 @@ pub(crate) fn prepare(
     }
     let changed = calls.last != Some((mode, render, output));
     calls.last = Some((mode, render, output));
+    let switched = note_feature(&mut calls, abi::FEATURE_DLSS);
+    let token = frame_token(sl, id)?;
+    let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    if switched {
+        // RR ran meanwhile: SR's history is stale.
+        constants.reset = abi::TRUE;
+    }
+    // SAFETY: constants for this frame and viewport.
+    let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+    if code != abi::RESULT_OK {
+        return Err(format!(
+            "slSetConstants: {} ({code})",
+            abi::result_name(code)
+        ));
+    }
+    Ok(Prepared {
+        feature: abi::FEATURE_DLSS,
+        mode,
+        token,
+        viewport,
+        constants,
+        changed,
+        _calls: calls,
+    })
+}
+
+/// A new frame token for evaluation `id`.
+fn frame_token(sl: &Sl, id: u64) -> Result<*mut abi::FrameToken, String> {
     let mut token = std::ptr::null_mut();
     let index = id as u32;
     // SAFETY: an out pointer and an index.
@@ -1111,16 +1505,127 @@ pub(crate) fn prepare(
             abi::result_name(code)
         ));
     }
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
-    // SAFETY: constants for this frame and viewport.
+    Ok(token)
+}
+
+/// RR's optimal render size, minimum and maximum for `mode` at `output`
+/// (asked once per pair).
+fn optimal_sizes_rr(
+    calls: &mut Calls,
+    f: &RrFunctions,
+    preset: u32,
+    output: [u32; 2],
+    mode: u32,
+) -> Option<[[u32; 2]; 3]> {
+    if let Some(&(_, _, sizes)) = calls
+        .optimal_rr
+        .iter()
+        .find(|(o, m, _)| *o == output && *m == mode)
+    {
+        return sizes;
+    }
+    let options = abi::DlssdOptions::new(mode, output, preset);
+    let mut s = abi::DlssdOptimalSettings::default();
+    // SAFETY: filled options and a structure to fill.
+    let code = unsafe { (f.optimal)(&options, &mut s) };
+    tracing::info!(
+        mode = plan::sl_mode_name(mode),
+        ?output,
+        code,
+        result = abi::result_name(code),
+        width = s.optimal_render_width,
+        height = s.optimal_render_height,
+        min = ?[s.render_width_min, s.render_height_min],
+        max = ?[s.render_width_max, s.render_height_max],
+        "DLSS RR: slDLSSDGetOptimalSettings"
+    );
+    let sizes = (code == abi::RESULT_OK && s.optimal_render_width > 0).then_some([
+        [s.optimal_render_width, s.optimal_render_height],
+        [s.render_width_min, s.render_height_min],
+        [s.render_width_max, s.render_height_max],
+    ]);
+    calls.optimal_rr.push((output, mode, sizes));
+    sizes
+}
+
+/// The options and constants of one Ray Reconstruction evaluation on RR's
+/// viewport: the mode picked as SR picks it (from RR's own optimal sizes),
+/// `DLSSDOptions` with the title's camera matrices set every time (they do
+/// not count as a change: RR would reset every frame), and the constants
+/// with the right-handed projection (`Camera::constants_rr`). A switch from
+/// SR, or `reset`, resets RR's history.
+pub(crate) fn prepare_rr(
+    camera: &plan::Camera,
+    view: &rr::RrView,
+    pre_exposure: f32,
+    reset: bool,
+    id: u64,
+) -> Result<Prepared, String> {
+    let (Some(plan), Some(sl), Some(f)) = (PLAN.get(), SL.get(), RR_FUNCTIONS.get()) else {
+        return Err("Ray Reconstruction is not ready".into());
+    };
+    let mut calls = calls();
+    let output = camera.output;
+    let render = camera.render;
+    let preset = plan.asked.rr_preset;
+    let range = std::env::var_os("VICTORY_DLSS_RANGE").is_none_or(|v| v != "0");
+    let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES
+        .iter()
+        .map(|&m| {
+            let size = optimal_sizes_rr(&mut calls, f, preset, output, m).map(|[opt, min, max]| {
+                let smaller = opt[0] < render[0] || opt[1] < render[1];
+                let held = min[0] <= render[0]
+                    && min[1] <= render[1]
+                    && max[0] >= render[0]
+                    && max[1] >= render[1];
+                if range && smaller && held { max } else { opt }
+            });
+            (m, size)
+        })
+        .collect();
+    let of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
+    let Some(mode) = plan::pick_mode(render, output, of_mode) else {
+        return Err(format!(
+            "no DLSS RR mode takes a {render:?} render for a {output:?} output"
+        ));
+    };
+    let mut options = abi::DlssdOptions::new(mode, output, preset);
+    options.pre_exposure = if pre_exposure > 0.0 {
+        pre_exposure
+    } else {
+        1.0
+    };
+    options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
+    options.world_to_camera_view = view.world_to_view();
+    options.camera_view_to_world = view.view_to_world();
+    let viewport = abi::ViewportHandle::new(VIEWPORT_RR);
+    // SAFETY: filled options for RR's viewport.
+    let code = unsafe { (f.set_options)(&viewport, &options) };
+    if code != abi::RESULT_OK {
+        return Err(format!(
+            "slDLSSDSetOptions: {} ({code})",
+            abi::result_name(code)
+        ));
+    }
+    let key = (mode, render, output, preset, options.normal_roughness_mode);
+    let changed = calls.last_rr != Some(key);
+    calls.last_rr = Some(key);
+    let switched = note_feature(&mut calls, abi::FEATURE_DLSS_RR);
+    let token = frame_token(sl, id)?;
+    let mut constants = camera.constants_rr(plan.asked.jitter, plan.asked.mvec, view);
+    if switched || reset {
+        constants.reset = abi::TRUE;
+    }
+    // SAFETY: constants for this frame and RR's viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != abi::RESULT_OK {
         return Err(format!(
-            "slSetConstants: {} ({code})",
+            "slSetConstants (RR): {} ({code})",
             abi::result_name(code)
         ));
     }
     Ok(Prepared {
+        feature: abi::FEATURE_DLSS_RR,
         mode,
         token,
         viewport,
@@ -1130,7 +1635,28 @@ pub(crate) fn prepare(
     })
 }
 
-/// `slEvaluateFeature(DLSS)` of `inputs` into command buffer `cb` (raw).
+/// After RR's first evaluation: `slDLSSDGetState`'s VRAM estimate, once.
+pub(crate) fn rr_say_state() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(f) = RR_FUNCTIONS.get() else {
+            return;
+        };
+        let viewport = abi::ViewportHandle::new(VIEWPORT_RR);
+        let mut s = abi::DlssdState::default();
+        // SAFETY: RR's viewport and a structure to fill.
+        let code = unsafe { (f.state)(&viewport, &mut s) };
+        tracing::info!(
+            code,
+            result = abi::result_name(code),
+            vram_mb = s.estimated_vram_usage_in_bytes >> 20,
+            "DLSS RR: slDLSSDGetState after the first evaluation"
+        );
+    });
+}
+
+/// `slEvaluateFeature` (the prepared feature) of `inputs` into command
+/// buffer `cb` (raw).
 pub(crate) fn evaluate(p: &Prepared, inputs: &[*const abi::BaseStructure], cb: u64) -> i32 {
     let Some(sl) = SL.get() else {
         return -1;
@@ -1138,13 +1664,28 @@ pub(crate) fn evaluate(p: &Prepared, inputs: &[*const abi::BaseStructure], cb: u
     // SAFETY: a recording command buffer; inputs that live through the call.
     unsafe {
         (sl.evaluate_feature)(
-            abi::FEATURE_DLSS,
+            p.feature,
             p.token,
             inputs.as_ptr(),
             inputs.len() as u32,
             cb as usize as *mut c_void,
         )
     }
+}
+
+/// The RR hold (`VICTORY_DLSS_RR_HOLD`, default 1).
+pub(crate) fn rr_hold() -> u32 {
+    PLAN.get().map_or(1, |p| p.asked.rr_hold)
+}
+
+/// Whether an upscaling is to go to RR first: RR ready and its switch on.
+pub(crate) fn rr_armed() -> bool {
+    RR_READY.load(Relaxed) && Asked::rr_now()
+}
+
+/// Whether the reactive mask goes to DLSS (`VICTORY_DLSS_REACTIVE`).
+pub(crate) fn reactive_on() -> bool {
+    PLAN.get().is_none_or(|p| p.asked.reactive)
 }
 
 /// Whether the inputs `i` of an upscaling go to DLSS: the reactive mask
@@ -1194,12 +1735,18 @@ pub(crate) fn recorded(up: &Upscale, p: &Prepared, code: i32, formats: &[i32]) {
     }
     if all == 1 || p.changed {
         let asked = PLAN.get().map(|p| p.asked.clone());
+        let rr = p.feature == abi::FEATURE_DLSS_RR;
         tracing::info!(
+            feature = if rr { "ray reconstruction" } else { "super resolution" },
             render = ?up.camera.render,
             output = ?up.camera.output,
             mode = plan::sl_mode_name(p.mode),
             asked = asked.as_ref().map_or("?", |a| a.mode.name()),
-            preset = asked.as_ref().map_or("?", |a| plan::preset_name(plan::resolve(a.preset, p.mode))),
+            preset = asked.as_ref().map_or("?", |a| if rr {
+                abi::rr_preset::name(a.rr_preset)
+            } else {
+                plan::preset_name(plan::resolve(a.preset, p.mode))
+            }),
             hdr = up.camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
             depth_inverted = up.camera.depth_inverted(),
             auto_exposure = !used(up, EXPOSURE)
@@ -1236,6 +1783,23 @@ pub fn shutdown() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    /// A repeated Streamline line is keyed without its time and thread, and
+    /// counted.
+    #[test]
+    fn streamline_log_lines_repeat_by_their_text() {
+        let a = "[00-32-16][streamline][error][tid:16076][223s:512ms:119us]vulkan.cpp:3077[isFormatSupported] Cannot have undefined format";
+        let b = "[00-32-17][streamline][error][tid:504][224s:001ms:002us]vulkan.cpp:3077[isFormatSupported] Cannot have undefined format";
+        assert_eq!(
+            super::log_key(a),
+            "vulkan.cpp:3077[isFormatSupported] Cannot have undefined format"
+        );
+        assert_eq!(super::log_key(a), super::log_key(b));
+        assert_eq!(super::log_key("plain text"), "plain text");
+        let key = "wave-c test line seen twice";
+        assert_eq!(super::log_seen(key), 1);
+        assert_eq!(super::log_seen(key), 2);
+    }
+
     /// The EXT address extension goes only where the KHR one is listed.
     #[test]
     fn superseded_extensions_are_dropped() {

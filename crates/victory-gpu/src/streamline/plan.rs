@@ -398,6 +398,61 @@ impl Camera {
             min_relative_linear_depth_object_separation: 40.0,
         }
     }
+
+    /// The constants of a Ray Reconstruction evaluation: [`Self::constants`]
+    /// with the title's camera of `view` (RR reads world-space normals
+    /// through `worldToView` and `viewToClip`): the right-handed projection
+    /// of the view's scales ([`projection_rh`], the planes in order), its
+    /// inverse, and the camera's position and axes. Forward is minus the
+    /// view's third row (which points backward). Camera motion stays in the
+    /// motion vectors (clip-to-previous-clip the identity), as for SR.
+    pub fn constants_rr(
+        &self,
+        jitter_multiplier: [f32; 2],
+        mvec_multiplier: [f32; 2],
+        view: &super::rr::RrView,
+    ) -> abi::Constants {
+        let mut c = self.constants(jitter_multiplier, mvec_multiplier);
+        let ordered = self.planes_in_order();
+        let m = projection_rh(
+            ordered.near,
+            ordered.far,
+            view.scale[0],
+            view.scale[1],
+            self.depth_inverted(),
+        );
+        c.camera_view_to_clip = m;
+        c.clip_to_camera_view = invert(&m).unwrap_or(IDENTITY);
+        c.camera_pos = view.pos;
+        c.camera_right = view.vtw[0];
+        c.camera_up = view.vtw[1];
+        c.camera_fwd = view.vtw[2].map(|v| -v);
+        c.camera_near = ordered.near;
+        c.camera_far = ordered.far;
+        c
+    }
+}
+
+/// A right-handed view (the camera looks down −z) to clip, in Streamline's
+/// layout (row vectors, rows as stored), for Ray Reconstruction: x and y
+/// scaled by the title's own `sx`, `sy`; reversed Z (`inverted`) puts `near`
+/// at depth 1 and `far` at 0; a far plane past 1e30 (or not finite, or not
+/// past `near`) is at infinity. A view point at `z = −d` lands at clip
+/// `z = −d·a + b`, `w = d`. SR keeps the left-handed [`projection`].
+pub fn projection_rh(near: f32, far: f32, sx: f32, sy: f32, inverted: bool) -> abi::Float4x4 {
+    let infinite = !far.is_finite() || far > 1e30 || far <= near;
+    let (a, b) = match (inverted, infinite) {
+        (true, false) => (near / (far - near), near * far / (far - near)),
+        (true, true) => (0.0, near),
+        (false, false) => (far / (near - far), near * far / (near - far)),
+        (false, true) => (-1.0, -near),
+    };
+    [
+        [sx, 0.0, 0.0, 0.0],
+        [0.0, sy, 0.0, 0.0],
+        [0.0, 0.0, a, -1.0],
+        [0.0, 0.0, b, 0.0],
+    ]
 }
 
 /// Main 12-12 (the user's DLSS brightness sawtooth: a jump, then a drift
@@ -822,6 +877,118 @@ mod tests {
         assert_eq!(endless.planes_in_order(), endless);
         (endless.near, endless.far) = (0.15, 0.0);
         assert_eq!(endless.planes_in_order(), endless);
+    }
+
+    fn mul_row(v: [f32; 4], m: &abi::Float4x4) -> [f32; 4] {
+        std::array::from_fn(|c| (0..4).map(|k| v[k] * m[k][c]).sum())
+    }
+
+    fn mat_mul(a: &abi::Float4x4, b: &abi::Float4x4) -> abi::Float4x4 {
+        std::array::from_fn(|r| std::array::from_fn(|c| (0..4).map(|k| a[r][k] * b[k][c]).sum()))
+    }
+
+    /// A camera yawed and pitched, at `pos`: view-to-world rows right, up,
+    /// back (world), built in f64.
+    fn test_view(yaw: f64, pitch: f64, pos: [f32; 3]) -> super::super::rr::RrView {
+        let (sy, cy, sp, cp) = (yaw.sin(), yaw.cos(), pitch.sin(), pitch.cos());
+        // Forward (world, z up): yaw about z, pitch above the horizon.
+        let fwd = [cp * cy, cp * sy, sp];
+        let right = [sy, -cy, 0.0];
+        // up = right x fwd
+        let up = [
+            right[1] * fwd[2] - right[2] * fwd[1],
+            right[2] * fwd[0] - right[0] * fwd[2],
+            right[0] * fwd[1] - right[1] * fwd[0],
+        ];
+        let back = fwd.map(|v| -v);
+        super::super::rr::RrView {
+            vtw: [right, up, back].map(|r| r.map(|v| v as f32)),
+            pos,
+            scale: [1.2, 2.1],
+            frame: 0,
+        }
+    }
+
+    #[test]
+    fn rr_world_to_view_inverts_view_to_world() {
+        let v = test_view(0.7, -0.2, [100.0, -20.0, 5.0]);
+        let wtv = v.world_to_view();
+        let vtw = v.view_to_world();
+        // [pos, 1]·WTV is the view's origin.
+        let o = mul_row([100.0, -20.0, 5.0, 1.0], &wtv);
+        assert!(o[..3].iter().all(|c| c.abs() < 1e-4), "{o:?}");
+        assert!((o[3] - 1.0).abs() < 1e-6);
+        // WTV·VTW = I
+        let p = mat_mul(&wtv, &vtw);
+        for r in 0..4 {
+            for c in 0..4 {
+                let want = if r == c { 1.0 } else { 0.0 };
+                assert!((p[r][c] - want).abs() < 1e-5, "{r} {c} {}", p[r][c]);
+            }
+        }
+        // 10 m ahead (along minus back) is at view z = -10.
+        let ahead: [f32; 3] = std::array::from_fn(|i| v.pos[i] - 10.0 * v.vtw[2][i]);
+        let q = mul_row([ahead[0], ahead[1], ahead[2], 1.0], &wtv);
+        assert!((q[2] + 10.0).abs() < 1e-3, "{q:?}");
+        // 3 m to the right is at view x = 3.
+        let right: [f32; 3] = std::array::from_fn(|i| v.pos[i] + 3.0 * v.vtw[0][i]);
+        let r = mul_row([right[0], right[1], right[2], 1.0], &wtv);
+        assert!((r[0] - 3.0).abs() < 1e-3 && r[1].abs() < 1e-3, "{r:?}");
+    }
+
+    #[test]
+    fn rr_projection_is_right_handed_reversed_z() {
+        let m = projection_rh(0.1, 1000.0, 1.2, 2.1, true);
+        let depth = |d: f32| {
+            let c = mul_row([0.0, 0.0, -d, 1.0], &m);
+            c[2] / c[3]
+        };
+        assert!((depth(0.1) - 1.0).abs() < 1e-5);
+        assert!(depth(1000.0).abs() < 1e-5);
+        assert!(depth(10.0) > depth(100.0));
+        assert_eq!(m[2][3], -1.0);
+        assert_eq!((m[0][0], m[1][1]), (1.2, 2.1));
+        // Not reversed: near 0, far 1.
+        let f = projection_rh(0.1, 1000.0, 1.0, 1.0, false);
+        let d = |z: f32| {
+            let c = mul_row([0.0, 0.0, -z, 1.0], &f);
+            c[2] / c[3]
+        };
+        assert!(d(0.1).abs() < 1e-5 && (d(1000.0) - 1.0).abs() < 1e-4);
+        // Endless reversed: near at 1, far towards 0.
+        let e = projection_rh(0.1, f32::INFINITY, 1.0, 1.0, true);
+        let de = |z: f32| {
+            let c = mul_row([0.0, 0.0, -z, 1.0], &e);
+            c[2] / c[3]
+        };
+        assert!((de(0.1) - 1.0).abs() < 1e-5 && de(1e7) < 1e-6);
+        // The inverse maps clip back to view.
+        assert!(invert(&m).is_some());
+        // SR's stays left-handed (guards against "fixing" the wrong one).
+        assert_eq!(projection(0.1, 1000.0, 1.0, 1.7, true)[2][3], 1.0);
+    }
+
+    #[test]
+    fn rr_constants_forward_is_minus_back() {
+        let v = test_view(1.1, 0.3, [5.0, 6.0, 7.0]);
+        let mut cam = camera(FFX_HIGH_DYNAMIC_RANGE | FFX_DEPTH_INVERTED);
+        (cam.near, cam.far) = (10_000.0, 0.15);
+        let c = cam.constants_rr([1.0, 1.0], [1.0, 1.0], &v);
+        assert_eq!(c.camera_fwd, v.vtw[2].map(|x| -x));
+        assert_eq!(c.camera_right, v.vtw[0]);
+        assert_eq!(c.camera_up, v.vtw[1]);
+        assert_eq!(c.camera_pos, v.pos);
+        // Planes in order, reversed: near at 1.
+        assert_eq!((c.camera_near, c.camera_far), (0.15, 10_000.0));
+        assert_eq!(c.camera_view_to_clip[2][3], -1.0);
+        let p = mul_row([0.0, 0.0, -0.15, 1.0], &c.camera_view_to_clip);
+        assert!((p[2] / p[3] - 1.0).abs() < 1e-4);
+        // The rest as SR's: jitter, motion, identity clip-to-previous-clip.
+        let sr = cam.constants([1.0, 1.0], [1.0, 1.0]);
+        assert_eq!(c.jitter_offset, sr.jitter_offset);
+        assert_eq!(c.mvec_scale, sr.mvec_scale);
+        assert_eq!(c.clip_to_prev_clip, IDENTITY);
+        assert_eq!(c.camera_motion_included, abi::TRUE);
     }
 
     #[test]

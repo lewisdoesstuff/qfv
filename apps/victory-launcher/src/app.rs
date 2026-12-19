@@ -1250,6 +1250,17 @@ impl App {
                         });
                 });
                 Self::divider(ui);
+                Self::toggle_row(
+                    ui,
+                    accent,
+                    "DLSS Ray Reconstruction",
+                    RR_NOTE,
+                    &mut s.dlss_rr,
+                );
+                // Ticked, with an SDK that has only Super Resolution's
+                // files: the same download fetches the other two.
+                let rr_missing = s.dlss_rr && sdk.as_deref().is_some_and(|d| !dlss::dir_has_rr(d));
+                Self::divider(ui);
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| match &sdk {
                     Some(dir) => {
@@ -1265,11 +1276,17 @@ impl App {
                     }
                     None => badge(ui, &sdk_badge_text(false), AMBER),
                 });
-                if sdk.is_none() {
+                if rr_missing {
+                    ui.add_space(4.0);
+                    badge(ui, RR_MISSING, AMBER);
+                }
+                if sdk.is_none() || rr_missing {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let label = if downloading {
                             "Downloading..."
+                        } else if sdk.is_some() {
+                            "Download Ray Reconstruction files"
                         } else {
                             "Download NVIDIA DLSS SDK"
                         };
@@ -2182,6 +2199,10 @@ fn badge(ui: &mut egui::Ui, text: &str, tone: egui::Color32) {
 const DLSS_LABEL: &str = "NVIDIA DLSS Super Resolution";
 
 const DLAA_NOTE: &str = "Native resolution (sharpest, heaviest). Falls back to Quality on Series S, and on Series X above 1440p.";
+
+const RR_NOTE: &str = "Denoises and upscales in one pass (Vulkan backend). Falls back to Super Resolution where it can't run.";
+
+const RR_MISSING: &str = "Ray Reconstruction files not installed: Super Resolution is used";
 
 const BINDINGS_NOTE: &str = "Format: Control = Key, Key (one per line).\nSupports Mouse4, Mouse5, scroll wheel, and look Sensitivity (default 0.135).";
 

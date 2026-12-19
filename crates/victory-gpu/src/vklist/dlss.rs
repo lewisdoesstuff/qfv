@@ -67,7 +67,7 @@ fn texture_of(resource: usize) -> Result<Arc<VkTexture>, &'static str> {
 }
 
 /// The `VkImageCreateFlags` the image was made with (`victory_vk::tex`).
-fn create_flags(t: &TexImage) -> vk::ImageCreateFlags {
+pub(super) fn create_flags(t: &TexImage) -> vk::ImageCreateFlags {
     let mut flags = vk::ImageCreateFlags::empty();
     if !victory_vk::fmt::view_family(t.desc.dxgi).is_empty() {
         flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
@@ -79,7 +79,7 @@ fn create_flags(t: &TexImage) -> vk::ImageCreateFlags {
 }
 
 /// Whether the card can do `features` with `format` (optimal tiling).
-fn format_can(
+pub(super) fn format_can(
     b: &victory_vk::backend::Backend,
     format: vk::Format,
     features: vk::FormatFeatureFlags,
@@ -94,7 +94,7 @@ fn format_can(
 }
 
 /// A whole-image layout change, every other access ordered too.
-fn layout_barrier(
+pub(super) fn layout_barrier(
     t: &TexImage,
     from: vk::ImageLayout,
     to: vk::ImageLayout,
@@ -102,7 +102,7 @@ fn layout_barrier(
     image_barrier(t.image, aspects_of(t.format), from, to)
 }
 
-fn image_barrier(
+pub(super) fn image_barrier(
     image: vk::Image,
     aspect: vk::ImageAspectFlags,
     from: vk::ImageLayout,
@@ -132,7 +132,7 @@ fn image_barrier(
 
 /// The scratch image from `UNDEFINED` (its last contents are not wanted)
 /// to `GENERAL`, after everything before (the last packing read it).
-fn scratch_barrier(s: &sl::record::Scratch) -> vk::ImageMemoryBarrier2<'static> {
+pub(super) fn scratch_barrier(s: &sl::record::Scratch) -> vk::ImageMemoryBarrier2<'static> {
     image_barrier(
         s.image,
         vk::ImageAspectFlags::COLOR,
@@ -186,7 +186,7 @@ fn probe_copy(dev: &ash::Device, cb: vk::CommandBuffer, src: vk::Image, dst: &sl
 
 /// What the scratch's writer wrote, seen by the packing program (which
 /// also writes the output: after everything before).
-fn before_packing() -> vk::MemoryBarrier2<'static> {
+pub(super) fn before_packing() -> vk::MemoryBarrier2<'static> {
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
     vk::MemoryBarrier2::default()
@@ -201,7 +201,7 @@ fn before_packing() -> vk::MemoryBarrier2<'static> {
 /// storage view of it is legal (made mutable listing it, with storage
 /// usage) and the program and the scratch's format are there. `Ok(false)`:
 /// not an R9G9B9E5 output.
-fn packs_rgb9e5(
+pub(super) fn packs_rgb9e5(
     b: &'static victory_vk::backend::Backend,
     out: &TexImage,
 ) -> Result<bool, &'static str> {
@@ -233,7 +233,7 @@ fn packs_rgb9e5(
 
 /// An upscaling refused for `why`, logged once per reason with the
 /// output's format, usage and size when it was known.
-fn refused(
+pub(super) fn refused(
     what: &str,
     why: &'static str,
     out: Option<(vk::Format, vk::ImageUsageFlags, [u32; 2])>,
@@ -267,7 +267,7 @@ fn described(t: &TexImage) -> (vk::Format, vk::ImageUsageFlags, [u32; 2]) {
     )
 }
 
-fn full_barrier() -> vk::MemoryBarrier2<'static> {
+pub(super) fn full_barrier() -> vk::MemoryBarrier2<'static> {
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
     vk::MemoryBarrier2::default()
@@ -280,7 +280,7 @@ fn full_barrier() -> vk::MemoryBarrier2<'static> {
 impl Side {
     /// The upscaling's textures, held by the list at the images recorded
     /// against (WP-20b): the inputs DLSS reads and the output.
-    fn upscale_textures(
+    pub(super) fn upscale_textures(
         &mut self,
         up: &Upscale,
         wanted: impl Fn(usize) -> bool,
@@ -302,7 +302,7 @@ impl Side {
 
     /// The output is written here: noted as the copies note theirs (the
     /// alias pool's ownership, the card-copy mark, the texback readback).
-    fn upscale_written(
+    pub(super) fn upscale_written(
         &mut self,
         resource: usize,
         dt: &Arc<TexImage>,
@@ -329,6 +329,16 @@ impl Side {
     /// FidelityFX dispatch. An error leaves the list as it was for the
     /// title's own dispatch (at most a barrier more).
     pub(crate) fn record_dlss(&mut self, up: &Upscale) -> Result<(), &'static str> {
+        // Wave C: Ray Reconstruction first, when its switch is on and the
+        // gate finds guides and a camera; SR otherwise (and on any error).
+        if sl::rr_armed()
+            && let sl::rr::Gated::Rr(ri) = sl::rr::gate(up, crate::frame::current())
+        {
+            match self.record_rr(up, &ri) {
+                Ok(()) => return Ok(()),
+                Err(why) => refused("DLSS RR (SR runs)", why, None),
+            }
+        }
         let mut out = None;
         let r = self.record_dlss_on(up, &mut out);
         if let Err(why) = r {
@@ -351,7 +361,14 @@ impl Side {
             return Err("the list's recording had failed");
         }
         let b = self.b;
-        let used = |i: usize| i == sl::OUTPUT || sl::used(up, i);
+        // Wave C: the title's `0x108` mask, when it is there and not the
+        // reactive mask, is merged with the reactive mask into a binary bias
+        // mask of ours (`mask_combine`), given as tag 29 in its place.
+        let combine = super::rr::transparency_distinct(up)
+            && crate::toggled!("VICTORY_DLSS_MASK_COMBINE", on)
+            && victory_vk::list::rr_guides::mask_combine_ok(&b.dev);
+        let used =
+            |i: usize| i == sl::OUTPUT || sl::used(up, i) || (combine && i == sl::TRANSPARENCY);
         let snaps = self.upscale_textures(up, used)?;
         let get = |i: usize| snaps[i].as_ref();
         let out = get(sl::OUTPUT).ok_or("no output")?;
@@ -410,6 +427,64 @@ impl Side {
             out,
             crate::vk_alias_own::kind::UAV,
         )?;
+        // Wave C: the merged bias mask's image, views and push block.
+        let merged = match (combine, get(sl::TRANSPARENCY)) {
+            (true, Some(t)) => {
+                let bias = sl::rr_images::bias_image(b, cam.render)?;
+                let sampled = |t: &Arc<TexImage>| {
+                    crate::streamline::record::view(
+                        b,
+                        t,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageUsageFlags::SAMPLED,
+                    )
+                };
+                let tv = sampled(t)?;
+                let reactive = get(sl::REACTIVE);
+                let rv = match reactive {
+                    Some(r) => sampled(r)?,
+                    None => tv,
+                };
+                use victory_vk::list::rr_guides as g;
+                let mut flags = 0;
+                if super::rr::has_alpha(t.format) {
+                    flags |= g::M_TRANSP_ALPHA;
+                }
+                if reactive.is_none() {
+                    flags |= g::M_NO_REACTIVE;
+                }
+                let r_ext =
+                    reactive.map_or([1, 1], |r| [r.desc.extent.width, r.desc.extent.height]);
+                let push = g::MaskPush {
+                    size: cam.render,
+                    r_max: r_ext.map(|v| v.saturating_sub(1)),
+                    t_max: [t.desc.extent.width, t.desc.extent.height].map(|v| v.saturating_sub(1)),
+                    flags,
+                };
+                super::alias_read_note(
+                    &mut self.alias,
+                    &mut self.holds,
+                    up.resources[sl::TRANSPARENCY].0,
+                );
+                sl::once!(
+                    info,
+                    transparency = ?t.format,
+                    alpha = flags & g::M_TRANSP_ALPHA != 0,
+                    reactive = reactive.is_some(),
+                    "DLSS: the title's 0x108 mask is there and distinct: SR's bias mask (tag 29) is it merged with the reactive mask (VICTORY_DLSS_MASK_COMBINE=0: the reactive mask alone)"
+                );
+                Some((
+                    bias,
+                    g::MaskBinds {
+                        reactive: rv,
+                        transparency: tv,
+                        mask_out: Default::default(),
+                    },
+                    push,
+                ))
+            }
+            _ => None,
+        };
 
         // The resources and tags, each image with a view Streamline reads
         // (or writes) through.
@@ -506,6 +581,48 @@ impl Side {
         if let Some(s) = &scratch {
             ins.push(scratch_barrier(s));
         }
+        // Wave C: tag 29 is the merged mask (in place of the reactive mask,
+        // or added where none is given), read-only for the evaluation.
+        let merged = merged.map(|(bias, mut binds, push)| {
+            let i = &bias.img;
+            let tag = abi::Resource::vk_image(
+                i.image.as_raw(),
+                i.memory.as_raw(),
+                i.view.as_raw(),
+                plan::LAYOUT_SHADER_READ_ONLY,
+                i.extent,
+                i.format.as_raw() as u32,
+                1,
+                1,
+                0,
+                i.usage.as_raw(),
+            );
+            let entry = (tag, abi::BUFFER_BIAS_CURRENT_COLOR_HINT, cam.render);
+            match resources
+                .iter_mut()
+                .find(|r| r.1 == abi::BUFFER_BIAS_CURRENT_COLOR_HINT)
+            {
+                Some(r) => *r = entry,
+                None => resources.push(entry),
+            }
+            formats.push(i.format.as_raw());
+            let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            let color = vk::ImageAspectFlags::COLOR;
+            ins.push(image_barrier(
+                i.image,
+                color,
+                vk::ImageLayout::GENERAL,
+                read,
+            ));
+            outs.push(image_barrier(
+                i.image,
+                color,
+                read,
+                vk::ImageLayout::GENERAL,
+            ));
+            binds.mask_out = i.view;
+            (bias, binds, push)
+        });
 
         let id = sl::next_id();
         // On Vulkan Streamline 2.14.16 / NGX 310.9.16, enabling SL auto-exposure
@@ -557,10 +674,31 @@ impl Side {
             }
             _ => None,
         };
+        let mask_before = [{
+            use vk::AccessFlags2 as A;
+            use vk::PipelineStageFlags2 as S;
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(S::ALL_COMMANDS)
+                .src_access_mask(A::MEMORY_WRITE | A::MEMORY_READ)
+                .dst_stage_mask(S::COMPUTE_SHADER)
+                .dst_access_mask(A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_WRITE)
+        }];
         let (code, packed) = rec
             .external_foreign(|cb| {
                 if let Some((colour, _, (pi, _))) = &probe {
                     probe_copy(dev, cb, *colour, pi);
+                }
+                // Wave C: the merged bias mask, written before the
+                // evaluation reads it (the `ins` barrier below orders it).
+                if let Some((_, binds, push)) = &merged {
+                    // SAFETY: a recording command buffer; a memory barrier.
+                    unsafe {
+                        dev.cmd_pipeline_barrier2(
+                            cb,
+                            &vk::DependencyInfo::default().memory_barriers(&mask_before),
+                        )
+                    };
+                    victory_vk::list::rr_guides::record_mask_combine(&b.dev, cb, binds, push);
                 }
                 // SAFETY: a recording command buffer; barriers of live images.
                 unsafe {
@@ -626,6 +764,10 @@ impl Side {
             );
         }
         sl::recorded(up, &p, code, &formats);
+        if let Some((bias, _, _)) = merged {
+            // Held with the list until it has run.
+            self.rr_keep.push(bias);
+        }
         Ok(())
     }
 

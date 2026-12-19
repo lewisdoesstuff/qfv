@@ -29,8 +29,22 @@ pub fn run(device: bool) -> Result<(), String> {
         super::verify_signature(&path)?;
         println!("signed         {name}");
     }
-    let sl = super::start(&dir, asked.log_dir.as_deref())?;
-    println!("slInit         ok (Vulkan, manual hooking, no downloads)");
+    // Ray Reconstruction is optional: reported, and loaded when its signed
+    // files are there (SR must pass without them).
+    let rr_files = super::rr_files(&dir);
+    match &rr_files {
+        Ok(()) => println!("RR files       found, signed (sl.dlss_d.dll, nvngx_dlssd.dll)"),
+        Err(why) => println!("RR files       {why} (Ray Reconstruction off; SR unaffected)"),
+    }
+    let sl = super::start(&dir, asked.log_dir.as_deref(), rr_files.is_ok())?;
+    println!(
+        "slInit         ok (Vulkan, manual hooking, no downloads), features {}",
+        if super::RR_LOADED.load(std::sync::atomic::Ordering::Relaxed) {
+            "[0, 1001]"
+        } else {
+            "[0]"
+        }
+    );
     match super::supported_on_nvidia(sl) {
         Ok(()) => println!("supported      DLSS Super Resolution: yes"),
         Err(why) => {
@@ -331,7 +345,63 @@ mod on_device {
         }
         let render = render.ok_or("DLSS answered no render size for quality at 1920x1080")?;
         let output = [1920, 1080];
-        evaluate_three(dev, render, output)
+        evaluate_three(dev, render, output)?;
+        rr_on(sl, dev);
+        Ok(())
+    }
+
+    /// Ray Reconstruction on the device (when `slInit` loaded it): its
+    /// support, functions and the guides' programs, and its optimal render
+    /// sizes at 3840x2160. Only reported: RR is optional.
+    fn rr_on(sl: &Sl, dev: &Device) {
+        use ash::vk::Handle;
+        if !super::super::RR_LOADED.load(Relaxed) {
+            println!("RR             not loaded (its files are missing or unsigned)");
+            return;
+        }
+        let ai = abi::AdapterInfo {
+            base: abi::BaseStructure::new(abi::ADAPTER_INFO, 1),
+            device_luid: std::ptr::null(),
+            device_luid_size: 0,
+            vk_physical_device: dev.pdev.as_raw() as usize as *mut std::ffi::c_void,
+        };
+        super::super::rr_device_made(sl, dev, &ai);
+        if !super::super::RR_READY.load(Relaxed) {
+            println!("RR             not ready on this device (see the log)");
+            return;
+        }
+        println!(
+            "RR             ready (isFeatureSupported(1001) ok, maxPushDescriptors {})",
+            victory_vk::list::rr_guides::max_push_descriptors(dev)
+        );
+        let Some(f) = super::super::RR_FUNCTIONS.get() else {
+            return;
+        };
+        let preset = super::super::PLAN.get().map_or(0, |p| p.asked.rr_preset);
+        let mut calls = super::super::calls();
+        let output = [3840, 2160];
+        for &mode in &plan::MODES {
+            match super::super::optimal_sizes_rr(&mut calls, f, preset, output, mode) {
+                Some([opt, min, max]) => println!(
+                    "RR optimal     {}x{} {:<16} {}x{} (min {}x{}, max {}x{})",
+                    output[0],
+                    output[1],
+                    plan::sl_mode_name(mode),
+                    opt[0],
+                    opt[1],
+                    min[0],
+                    min[1],
+                    max[0],
+                    max[1]
+                ),
+                None => println!(
+                    "RR optimal     {}x{} {:<16} none",
+                    output[0],
+                    output[1],
+                    plan::sl_mode_name(mode)
+                ),
+            }
+        }
     }
 
     fn evaluate_three(dev: &Device, render: [u32; 2], output: [u32; 2]) -> Result<(), String> {

@@ -40,6 +40,8 @@ pub mod chain_trace;
 pub mod indirect;
 mod programs;
 pub mod rgb9e5;
+/// DLSS Ray Reconstruction's guides and the SR/RR bias mask (Wave C).
+pub mod rr_guides;
 pub mod rv_ring;
 mod stage_track;
 #[cfg(test)]
@@ -7299,6 +7301,9 @@ mod tests {
 
     // DLSS on Vulkan: RGBA16F packed into an R9G9B9E5 image (`rgb9e5`).
     mod rgb9e5_tests;
+
+    // Wave C: DLSS Ray Reconstruction's guides and the bias mask (`rr_guides`).
+    mod rr_guides_tests;
 
     // H27A: graphics stages dropped from barrier sources after a cover.
     mod h27a_tests;

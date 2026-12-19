@@ -345,6 +345,11 @@ pub struct Settings {
     /// `VICTORY_DLSS_PRESET` (`default` leaves the variable unset).
     #[serde(default)]
     pub dlss_preset: DlssPreset,
+    /// `VICTORY_DLSS_RR=1`: DLSS Ray Reconstruction (denoises and
+    /// upscales together) where the frame allows it, Super Resolution
+    /// where not. Only with [`Settings::dlss`]; off by default.
+    #[serde(default)]
+    pub dlss_rr: bool,
     /// `VICTORY_VSYNC=1`: the flip waits for the display's vertical blank.
     #[serde(default)]
     pub vsync: bool,
@@ -401,6 +406,7 @@ impl Default for Settings {
             dlss: false,
             dlss_mode: DlssMode::default(),
             dlss_preset: DlssPreset::default(),
+            dlss_rr: false,
             vsync: false,
             hdr: HdrMode::Auto,
             fps_limit: FpsLimit::default(),
@@ -620,6 +626,7 @@ mod tests {
             dlss: true,
             dlss_mode: DlssMode::Performance,
             dlss_preset: DlssPreset::K,
+            dlss_rr: true,
             vsync: true,
             hdr: HdrMode::Off,
             fps_limit: FpsLimit::Fps90,
@@ -648,6 +655,7 @@ mod tests {
         assert_eq!(t["upscaler"].as_str(), Some("fidelity-fx"));
         assert_eq!(t["dlss_mode"].as_str(), Some("performance"));
         assert_eq!(t["dlss_preset"].as_str(), Some("k"));
+        assert_eq!(t["dlss_rr"].as_bool(), Some(true));
         assert_eq!(t["fps_limit"].as_str(), Some("fps90"));
         assert_eq!(t["graphics"]["grass_lod"].as_float(), Some(0.85));
         assert_eq!(
@@ -700,6 +708,7 @@ mod tests {
         assert!(!s.dlss);
         assert_eq!(s.dlss_mode, DlssMode::Quality);
         assert_eq!(s.dlss_preset, DlssPreset::Default);
+        assert!(!s.dlss_rr);
         assert!(!s.vsync);
         assert_eq!(s.fps_limit, FpsLimit::Uncapped);
         assert!(s.generic_hid_pads);

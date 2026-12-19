@@ -124,6 +124,10 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
         if s.dlss_preset != DlssPreset::Default {
             set(&mut env, "VICTORY_DLSS_PRESET", s.dlss_preset.env());
         }
+        // Left unset when off: the engine's default is off too.
+        if s.dlss_rr {
+            set(&mut env, "VICTORY_DLSS_RR", "1");
+        }
     } else {
         // The title's own upscaler by default: FidelityFX, the Series S
         // default, renders black.
@@ -694,14 +698,39 @@ mod tests {
             dlss: false,
             dlss_mode: DlssMode::Performance,
             dlss_preset: DlssPreset::K,
+            dlss_rr: true,
             render_scale_pct: 80,
             ..Settings::default()
         };
         let env = environment(&s, 12);
-        for k in ["VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_DLSS_PRESET"] {
+        for k in [
+            "VICTORY_DLSS",
+            "VICTORY_DLSS_MODE",
+            "VICTORY_DLSS_PRESET",
+            "VICTORY_DLSS_RR",
+        ] {
             assert_eq!(get(&env, k), None, "{k}");
         }
         assert_eq!(get(&env, "VICTORY_RENDER_SCALE"), Some("0.80"));
+    }
+
+    #[test]
+    fn ray_reconstruction_is_passed_only_with_dlss_and_when_ticked() {
+        let s = Settings {
+            dlss: true,
+            ..Settings::default()
+        };
+        // Off by default, and then left unset.
+        assert!(!s.dlss_rr);
+        assert_eq!(get(&environment(&s, 12), "VICTORY_DLSS_RR"), None);
+        let s = Settings {
+            dlss: true,
+            dlss_rr: true,
+            ..Settings::default()
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_DLSS_RR"), Some("1"));
+        assert_eq!(get(&env, "VICTORY_DLSS"), Some("1"));
     }
 
     #[test]
