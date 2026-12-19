@@ -78,6 +78,8 @@ mod f16_native;
 pub(super) mod exchange;
 // Wave 13B (`VICTORY_SHADER_NAN_SCRUB=1`): NaN/Inf colours and float image stores as 0.
 pub(crate) mod nan_scrub;
+// `VICTORY_MUL_CLASS_SLICE`: exact legacy multiplies only where a class test can tell.
+pub(crate) mod class_slice;
 // The blocks every thread of a group of several console waves runs as often: where the split
 // form's own group barriers may go.
 pub(super) mod group_all;
@@ -319,6 +321,9 @@ struct Lower<'a> {
     /// NaN and infinities, so its legacy multiplies keep `0 * x = 0`
     /// exactly ([`Self::legacy_mul`]; vodka f9586a2).
     class_check: bool,
+    /// With `class_check`: the values tied to the class tests, whose multiplies alone keep the
+    /// exact form on that account ([`class_slice`]); `None`: every multiply of the program.
+    class_tied: Option<HashSet<Value>>,
     samplers: Vec<[u32; 4]>,
     /// Samplers the code picks from immediate ones by control flow, by the
     /// handle [`Lower::handle`] gives for them (the first choice's): the
@@ -2144,6 +2149,7 @@ impl<'a> Lower<'a> {
             half_views: BTreeSet::new(),
             halves_only: BTreeSet::new(),
             class_check: false,
+            class_tied: None,
             samplers: Vec::new(),
             sampler_choices: HashMap::new(),
             descriptors: x
@@ -3094,12 +3100,14 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         LAST_BARRIERS.set((self.paired, Vec::new()));
         self.halves_only = self.places_read_as_halves();
-        self.class_check = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            matches!(
-                i.name(),
-                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
-            )
-        });
+        self.class_check = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(class_slice::is_class_test);
+        if self.class_check && class_slice::on() {
+            self.class_tied = class_slice::tied(p);
+        }
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -4228,6 +4236,21 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
+    /// Whether the instruction being lowered keeps the exact legacy multiply because the
+    /// program classifies floats: every instruction of such a program, or with
+    /// [`class_slice`] those tied to a tested value.
+    #[cfg_attr(test, allow(dead_code))]
+    fn class_here(&self) -> bool {
+        if !self.class_check {
+            return false;
+        }
+        let Some(tied) = &self.class_tied else {
+            return true;
+        };
+        let (b, i) = self.at_inst;
+        class_slice::touches(tied, &self.x.p.blocks[b].insts[i])
+    }
+
     /// `0 × anything = 0`, as in D3D9.
     ///
     /// shortcut: by default a plain IEEE product, which is not exact: it
@@ -4267,14 +4290,16 @@ impl<'a> Lower<'a> {
             if mode == 2 || mode == 3 && self.halves_only.is_empty() {
                 return m;
             }
-            // By the program: exact where it moves halves, classifies floats,
-            // or a factor may be an infinity or NaN from a reciprocal, log,
-            // rsqrt or exp (`ShallowWaterSim`'s `1 / 0`, `PS_FoamIntensity`'s
-            // `exp2(log2(0) * k)`: the console's `0 * inf` is 0, the host's
-            // NaN; vodka f9586a2, spiky water).
+            // By the program: exact where it moves halves, where a factor or
+            // the product is a value it classifies (`class_slice`; every
+            // multiply of a program that classifies floats with
+            // `VICTORY_MUL_CLASS_SLICE=0`), or a factor may be an infinity or
+            // NaN from a reciprocal, log, rsqrt or exp (`ShallowWaterSim`'s
+            // `1 / 0`, `PS_FoamIntensity`'s `exp2(log2(0) * k)`: the console's
+            // `0 * inf` is 0, the host's NaN; vodka f9586a2, spiky water).
             if mode == 0
                 && self.halves_only.is_empty()
-                && !self.class_check
+                && !self.class_here()
                 && !self.s.m.may_be_non_finite(a, 3)
                 && !self.s.m.may_be_non_finite(b, 3)
             {

@@ -935,6 +935,8 @@ pub fn translation_settings() -> String {
     } else {
         ""
     } + &overrides::settings_key()
+        // On by default, so unset keys apart from before; `=0` adds nothing.
+        + lower::class_slice::settings_key()
         // Wave 13B: only when on (unset and `=0` keep every key), so not in
         // `TRANSLATION_SWITCHES`, which would key `=0` too.
         + lower::nan_scrub::settings_key()
@@ -2321,6 +2323,8 @@ mod tests {
             "VICTORY_EARLY_DEPTH",
             "VICTORY_EARLY_DEPTH_COVERAGE_LATE",
             "VICTORY_EARLY_DEPTH_KILL_LATE",
+            // ` mul-class-slice=1` unless `=0` (`lower::class_slice::settings_key`).
+            "VICTORY_MUL_CLASS_SLICE",
         ];
         // Logging, host checks, test inputs, and the build's own fingerprint.
         const NEUTRAL: &[&str] = &[
