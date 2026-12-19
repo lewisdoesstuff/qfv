@@ -52,6 +52,17 @@ impl Key {
         target: &Target,
         converter_rev: &str,
     ) -> Key {
+        Key::of_program(&KeyProgram::new(dxil), stage, root, target, converter_rev)
+    }
+
+    /// [`Key::new`] of the program `program` was made of.
+    pub fn of_program(
+        program: &KeyProgram,
+        stage: Stage,
+        root: &RootLayout,
+        target: &Target,
+        converter_rev: &str,
+    ) -> Key {
         let stage_tag = match stage {
             Stage::Vertex => "vertex",
             Stage::Pixel => "pixel",
@@ -62,20 +73,37 @@ impl Key {
         };
         let root_bytes = root.key_bytes();
         let target_bytes = target.key_bytes();
-        let parts: [&[u8]; 6] = [
-            KEY_DOMAIN,
-            dxil,
+        let parts: [&[u8]; 4] = [
             stage_tag.as_bytes(),
             root_bytes.as_slice(),
             target_bytes.as_slice(),
             converter_rev.as_bytes(),
         ];
-        let mut h = blake3::Hasher::new();
+        let mut h = program.0.clone();
         for part in parts {
             h.update(&(part.len() as u64).to_le_bytes());
             h.update(part);
         }
         Key(*h.finalize().as_bytes())
+    }
+}
+
+/// The part of a [`Key`] that is the program: the hash's state after the
+/// domain and the program's bytes. A holder that makes keys for one program
+/// again and again (a stage per root layout) keeps this instead of the
+/// bytes; [`Key::of_program`] finishes it to the key [`Key::new`] gives for
+/// the same bytes.
+#[derive(Clone)]
+pub struct KeyProgram(blake3::Hasher);
+
+impl KeyProgram {
+    pub fn new(dxil: &[u8]) -> KeyProgram {
+        let mut h = blake3::Hasher::new();
+        for part in [KEY_DOMAIN, dxil] {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+        KeyProgram(h)
     }
 }
 
@@ -369,6 +397,33 @@ mod tests {
         let t = Target::default();
         let k = Key::new(b"dxil", Stage::Compute, &root, &t, "b540c8a2");
         assert_eq!(k, Key::new(b"dxil", Stage::Compute, &root, &t, "b540c8a2"));
+        // The key is the one hash over the six length-prefixed parts it has
+        // always been (entries on disk stay hits), also when it is finished
+        // from a kept program part.
+        let (root_bytes, target_bytes) = (root.key_bytes(), t.key_bytes());
+        let parts: [&[u8]; 6] = [
+            KEY_DOMAIN,
+            b"dxil",
+            b"compute",
+            root_bytes.as_slice(),
+            target_bytes.as_slice(),
+            b"b540c8a2",
+        ];
+        let mut h = blake3::Hasher::new();
+        for part in parts {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+        assert_eq!(k.0, *h.finalize().as_bytes());
+        let program = KeyProgram::new(b"dxil");
+        assert_eq!(
+            k,
+            Key::of_program(&program, Stage::Compute, &root, &t, "b540c8a2")
+        );
+        assert_ne!(
+            k,
+            Key::of_program(&program, Stage::Pixel, &root, &t, "b540c8a2")
+        );
         assert_ne!(k, Key::new(b"dxil2", Stage::Compute, &root, &t, "b540c8a2"));
         assert_ne!(k, Key::new(b"dxil", Stage::Pixel, &root, &t, "b540c8a2"));
         assert_ne!(k, Key::new(b"dxil", Stage::Compute, &root, &t, "other"));

@@ -680,7 +680,12 @@ fn depth_tests_on() -> bool {
 /// its input signature (`ISG1` of the translated DXIL) gives the semantic
 /// the element names, else the element's position.
 pub(crate) fn locations(vs_dxil: Option<&[u8]>, inputs: &[InputElement]) -> Vec<u32> {
-    let sig = vs_dxil.map(signature_inputs).unwrap_or_default();
+    locations_of(&vs_dxil.map(signature_inputs).unwrap_or_default(), inputs)
+}
+
+/// [`locations`] from the vertex shader's input signature
+/// ([`signature_inputs`]).
+pub(crate) fn locations_of(sig: &[(String, u32, u32)], inputs: &[InputElement]) -> Vec<u32> {
     inputs
         .iter()
         .enumerate()
@@ -696,7 +701,7 @@ pub(crate) fn locations(vs_dxil: Option<&[u8]>, inputs: &[InputElement]) -> Vec<
 /// `(semantic name, index, register)` of the arbitrary-semantic rows of a
 /// DXIL container's `ISG1` (32-byte rows after an 8-byte header, names
 /// by offset from the start of the part).
-fn signature_inputs(dxil: &[u8]) -> Vec<(String, u32, u32)> {
+pub(crate) fn signature_inputs(dxil: &[u8]) -> Vec<(String, u32, u32)> {
     let Ok(c) = Container::parse(dxil) else {
         return Vec::new();
     };
@@ -946,7 +951,13 @@ enum Source<'a> {
     /// A title program: its console container, which the direct emitter reads,
     /// and its host DXIL, which only keys the translation cache (the key is
     /// the one the dxil-spirv route used, so the warm cache stays valid).
-    Title { container: &'a [u8], dxil: &'a [u8] },
+    /// `program`: the key's program part when the DXIL's bytes were let go
+    /// (`VICTORY_VK_DXIL_DROP`; `dxil` is empty then).
+    Title {
+        container: &'a [u8],
+        dxil: &'a [u8],
+        program: Option<&'a victory_vk::shader::cache::KeyProgram>,
+    },
     /// The rectangle stage of the vertex shader's and, if there is one, the
     /// pixel shader's host DXIL (`victory_shader::emit::rect_list_gs_spirv`).
     Rect { vs: &'a [u8], ps: Option<&'a [u8]> },
@@ -1154,6 +1165,10 @@ fn convert(
     // emitter's SPIR-V under this one.
     let simplify = victory_vk::shader::guard_simplify::enabled();
     let key_of = |rev: &str| match source {
+        Source::Title {
+            program: Some(program),
+            ..
+        } => Key::of_program(program, stage, root, target, rev),
         Source::Title { dxil, .. } => Key::new(dxil, stage, root, target, rev),
         Source::Rect { vs, ps } => Key::new(&rect_key_program(vs, ps), stage, root, target, rev),
     };
@@ -1261,9 +1276,11 @@ fn prepare(
     );
     root.push_base = base;
     root.static_samplers = static_samplers(b, host)?;
+    let kept = shader.dxil_kept();
     let source = || Source::Title {
         container: &shader.container,
         dxil: &host.dxil,
+        program: kept.map(|k| &k.program),
     };
     // Wave 30 (`VICTORY_VK_W30_BDA_ROOTS`, startup): the title's root
     // SRV/UAVs read through their push-block addresses with a room check
@@ -1310,11 +1327,13 @@ fn prepare(
     // words) and, with `VICTORY_VK_DUMP_BIG=<dir>`, their DXIL and SPIR-V
     // written there (on this PC only).
     if spirv.words.len() >= 100_000 {
-        tracing::info!(shader = %shader.hash, stage = shader.stage, dxil_bytes = host.dxil.len(), spirv_words = spirv.words.len(), "vk: a big shader");
+        tracing::info!(shader = %shader.hash, stage = shader.stage, dxil_bytes = kept.map_or(host.dxil.len(), |k| k.len), spirv_words = spirv.words.len(), "vk: a big shader");
         if let Some(dir) = std::env::var_os("VICTORY_VK_DUMP_BIG") {
             let dir = std::path::PathBuf::from(dir);
             let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join(format!("{}.dxil", shader.hash)), &host.dxil);
+            if let Ok(dxil) = shader.dxil_bytes() {
+                let _ = std::fs::write(dir.join(format!("{}.dxil", shader.hash)), &dxil);
+            }
             let bytes: Vec<u8> = spirv.words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let _ = std::fs::write(dir.join(format!("{}.spv", shader.hash)), bytes);
         }
@@ -1408,7 +1427,10 @@ fn graphics_stages(
     let roots: Vec<_> = stages.iter().map(|p| (p.stage, &p.root)).collect();
     Layouts::plan(&roots).map_err(|e| e.to_string())?;
     let locations = match (&state, vertex) {
-        (Some(s), Some(_)) => locations(Some(&translated[0].host.dxil), &s.inputs),
+        (Some(s), Some(v)) => match v.dxil_kept() {
+            Some(kept) => locations_of(&kept.inputs, &s.inputs),
+            None => locations(Some(&translated[0].host.dxil), &s.inputs),
+        },
         (Some(s), None) => locations(None, &s.inputs),
         _ => Vec::new(),
     };
@@ -1431,12 +1453,18 @@ impl GraphicsPso {
     /// push block.
     fn rect_stage(&self, b: &Backend) -> &Result<Prepared, Why> {
         self.rect_gs.get_or_init(|| {
-            let vs = self.translated.first().ok_or("no vertex shader")?;
-            let ps = self
-                .stages
-                .iter()
-                .position(|p| p.stage == Stage::Pixel)
-                .map(|i| &self.translated[i].host.dxil[..]);
+            // The stages' DXIL (`VICTORY_VK_DXIL_DROP`: read from the shader
+            // cache again; the stages are in `graphics_stages`' order).
+            let stage_dxil = |want: &[&str]| {
+                self.shaders
+                    .iter()
+                    .find(|s| want.contains(&s.stage))
+                    .map(|s| s.dxil_bytes())
+                    .transpose()
+            };
+            let vs = stage_dxil(&["mesh", "vertex"])?.ok_or("no vertex shader")?;
+            let ps = stage_dxil(&["pixel"])?;
+            let ps = ps.as_deref();
             let base = self
                 .stages
                 .iter()
@@ -1447,10 +1475,7 @@ impl GraphicsPso {
             let mut root = RootLayout::for_title(&[], &[], &[], 0, true);
             root.push_base = base;
             // Built straight to SPIR-V; a stage that cannot be made says why.
-            let source = Source::Rect {
-                vs: &vs.host.dxil,
-                ps,
-            };
+            let source = Source::Rect { vs: &vs, ps };
             let (spirv, hash) = convert(b, source, Stage::Geometry, &root)
                 .map_err(|e| format!("{WHY_RECT_NO_STAGE}: {e}"))?;
             Ok(Prepared {

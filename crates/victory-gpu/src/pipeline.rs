@@ -81,6 +81,41 @@ pub(crate) struct Shader {
     /// translate again).
     #[cfg(all(windows, feature = "vk"))]
     vk_facts: OnceLock<(usize, crate::vklist::StageFacts)>,
+    /// `VICTORY_VK_DXIL_DROP`: what is kept of the translation's DXIL when
+    /// its bytes were let go ([`Shader::dxil_kept`]).
+    #[cfg(all(windows, feature = "vk"))]
+    dxil_kept: OnceLock<DxilKept>,
+}
+
+/// What the vk side needs of a translation's host DXIL
+/// (`VICTORY_VK_DXIL_DROP`, on by default; `=0` keeps the bytes).
+///
+/// The D3D12 host is gone, and nothing compiles the DXIL container the
+/// translation still carries: under vk its bytes only key the SPIR-V
+/// translation cache, give a vertex stage its input registers, and are the
+/// input of the rare rectangle-list geometry stage. A heap profile of a 4K
+/// city drive (12-19) had 655 MB of translations live, a container each. So
+/// the bytes are let go once these are taken from them, and the rectangle
+/// stage reads the translation from the shader cache again
+/// ([`Shader::dxil_bytes`]).
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) struct DxilKept {
+    /// The translation-cache key's program part: keys made from it are the
+    /// keys the bytes gave (`victory_vk::shader::cache::Key::of_program`).
+    pub(crate) program: victory_vk::shader::cache::KeyProgram,
+    /// `(semantic name, index, register)` of the input signature
+    /// (`vkpipe::signature_inputs`).
+    pub(crate) inputs: Vec<(String, u32, u32)>,
+    /// The container's length, for the logs.
+    pub(crate) len: usize,
+}
+
+/// `VICTORY_VK_DXIL_DROP`. Not in a diagnostics build (it can translate a
+/// shader again, `crate::reload`, and the kept part would be the old one's)
+/// and not in tests (their SPIR-V fixtures are found by the DXIL bytes).
+#[cfg(all(windows, feature = "vk"))]
+fn dxil_drop() -> bool {
+    cfg!(not(any(test, feature = "diagnostics"))) && crate::toggled!("VICTORY_VK_DXIL_DROP", on)
 }
 
 impl std::fmt::Debug for Shader {
@@ -115,6 +150,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 resolves_light: OnceLock::new(),
                 #[cfg(all(windows, feature = "vk"))]
                 is_st_ds: OnceLock::new(),
+                #[cfg(all(windows, feature = "vk"))]
+                dxil_kept: OnceLock::new(),
                 #[cfg(windows)]
                 tlas_srvs: OnceLock::new(),
                 #[cfg(all(windows, feature = "vk"))]
@@ -252,12 +289,32 @@ impl Shader {
         (*k == key).then_some(f)
     }
 
+    /// What is kept of the translation's DXIL when its bytes were let go
+    /// (`VICTORY_VK_DXIL_DROP`); `None` while `translated().host.dxil` has
+    /// them.
+    #[cfg(feature = "vk")]
+    pub(crate) fn dxil_kept(&self) -> Option<&DxilKept> {
+        self.dxil_kept.get()
+    }
+
+    /// The translation's DXIL container: the translation's own bytes, or
+    /// (`VICTORY_VK_DXIL_DROP`) read from the shader cache again.
+    #[cfg(feature = "vk")]
+    pub(crate) fn dxil_bytes(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        let t = self.translated().ok_or("the shader does not translate")?;
+        if self.dxil_kept().is_none() {
+            return Ok(std::borrow::Cow::Borrowed(&t.host.dxil));
+        }
+        crate::shader_cache::host_shader(&self.container).map(|h| h.dxil.into())
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once (per translator, in diagnostics builds).
     pub(crate) fn translated(&self) -> Option<&Arc<Translated>> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                #[allow(unused_mut)]
+                let mut done = translate(&self.container);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -296,6 +353,24 @@ impl Shader {
                         error = %e,
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
+                }
+                // `VICTORY_VK_DXIL_DROP`: the container's bytes go, what the
+                // vk side reads of them stays ([`DxilKept`]).
+                #[cfg(feature = "vk")]
+                {
+                    if let Ok(t) = &mut done
+                        && dxil_drop()
+                        && !t.host.dxil.is_empty()
+                    {
+                        let kept = DxilKept {
+                            program: victory_vk::shader::cache::KeyProgram::new(&t.host.dxil),
+                            inputs: crate::vkpipe::signature_inputs(&t.host.dxil),
+                            len: t.host.dxil.len(),
+                        };
+                        if self.dxil_kept.set(kept).is_ok() {
+                            t.host.dxil = Vec::new();
+                        }
+                    }
                 }
                 done.ok().map(Arc::new)
             })
