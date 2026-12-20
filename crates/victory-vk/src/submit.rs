@@ -1290,6 +1290,7 @@ fn maybe_log_submit_sub() {
                 in_flight_mean = %format_args!("{:.0}/{:.0}/{:.0}", ah[0].1, ah[1].1, ah[2].1),
                 pres_ahead = %format_args!("peak={} mean={:.0}", pa.0, pa.1),
                 pump_hold = %crate::submit_hold::report(),
+                busy_stamps = %crate::submit_busy::report(),
                 "vk submit split outside release_before (10 s totals)"
             );
         }
@@ -2021,9 +2022,23 @@ struct Shared {
     /// drop runs under `with_idle`, which has drained every present first
     /// (and is on the flip's own thread), so it needs no lock of its own.
     swapchain: crate::lockrank::Ranked<()>,
+    /// The card's executing time from GPU timestamps around each submit
+    /// info (`submit_busy`, `VICTORY_VK_BUSY_STAMPS`); `None` when off.
+    busy: Option<crate::submit_busy::Stamps>,
 }
 
 impl Shared {
+    /// `submit_busy`: the `(timeline, value)` `info` signals on a title
+    /// timeline, if any.
+    fn title_signal(&self, info: &QsubInfo) -> Option<(usize, u64)> {
+        info.signals.iter().find_map(|s| {
+            self.tl
+                .iter()
+                .position(|t| t.semaphore == s.semaphore)
+                .map(|t| (t, s.value))
+        })
+    }
+
     /// H24: one `vkQueueSubmit2` of `infos` on `lane` under its locks, the
     /// lock wait and the call timed (`title`: a title batch's, the 10 s
     /// line's `qsub_lock_ms` / `qsub_call_ms`). On the `vk-qsub` thread, or
@@ -2035,13 +2050,33 @@ impl Shared {
         what: &'static str,
         title: bool,
     ) -> Result<()> {
-        let vk_infos: Vec<vk::SubmitInfo2<'_>> = infos.iter().map(QsubInfo::info).collect();
         let t_one = std::time::Instant::now();
         let _lk = self.lock_lane(lane);
         // M3: lock wait (a present in the driver holds `gfx_queue`) against
         // the driver call.
+        let t_locked = std::time::Instant::now();
+        let lock_ns = t_locked.duration_since(t_one).as_nanos() as u64;
+        // `submit_busy`: each info bracketed by its timestamp pair, under the
+        // queue's lock (the pairs' order is the queue's submission order).
+        let stamped = self.busy.as_ref().and_then(|b| {
+            b.stamp(lane.queue, infos.iter().map(|i| i.cbs.as_slice()), |i| {
+                self.title_signal(&infos[i])
+            })
+        });
+        let vk_infos: Vec<vk::SubmitInfo2<'_>> = match &stamped {
+            Some(lists) => infos
+                .iter()
+                .zip(lists)
+                .map(|(i, cbs)| {
+                    vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&i.waits)
+                        .command_buffer_infos(cbs)
+                        .signal_semaphore_infos(&i.signals)
+                })
+                .collect(),
+            None => infos.iter().map(QsubInfo::info).collect(),
+        };
         let t_call = std::time::Instant::now();
-        let lock_ns = t_call.duration_since(t_one).as_nanos() as u64;
         // SAFETY: the lane's queue is used under its lock (and, inline, the
         // submitter's); every command buffer is ended and alive until its
         // value passes (retire), and not pending unless begun
@@ -4053,6 +4088,9 @@ fn watch(sh: Arc<Shared>) {
             }
         };
         sh.fire_waiters();
+        if let Some(b) = &sh.busy {
+            b.harvest(&done.0);
+        }
         if done.0 != was_done {
             was_done = done.0;
             if let Some(hook) = COMPLETED_HOOK.get() {
@@ -4230,6 +4268,7 @@ impl Submitter {
         };
         // H28: the card timeline's clock, when a timeline is asked for.
         crate::list::card_gap::init(&dev);
+        let busy = crate::submit_busy::Stamps::new(&dev);
         let sh = Arc::new(Shared {
             queues: dev.queues,
             dev,
@@ -4275,6 +4314,7 @@ impl Submitter {
             qsub: qsub_async().then(|| Arc::new(crate::submit_qsub::QsubQueue::new())),
             qsub_transfer_seq: AtomicU64::new(0),
             swapchain: crate::lockrank::Ranked::new(crate::lockrank::Rank::Swapchain, ()),
+            busy,
         });
         let weak = Arc::downgrade(&sh);
         crate::sync::set_fault_dump(Box::new(move || fault_dump(&weak)));
@@ -5051,6 +5091,10 @@ impl Submitter {
         }
         // H28: the card timeline's clock (every queue idle, waited above).
         crate::list::card_gap::shutdown(&dev.device);
+        // `submit_busy`'s stamps (idle, waited above).
+        if let Some(b) = &sh.busy {
+            b.destroy();
+        }
     }
 }
 
@@ -6305,6 +6349,103 @@ mod tests {
         );
         r.end(dev);
         k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_busy_stamps_bracket_infos_and_count_executing_time() {
+        // vk-submit-idle: each submit info on the graphics queue goes out
+        // between two timestamp command buffers; once its value completes
+        // the watcher harvests the pair and the executing time grows. The
+        // stamp buffers are reused only after harvest (many releases, more
+        // than one turn of a small part of the ring), VVL clean.
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        if !crate::submit_busy::on() {
+            return;
+        }
+        let dev = &k.dev;
+        let r = rig(k);
+        assert!(r.s.sh.busy.is_some(), "stamps made on this card");
+        let before = crate::submit_busy::card_exec_ns();
+        let fill: &dyn Fn(vk::CommandBuffer) = &|_| {};
+        let mut last = None;
+        for _ in 0..64 {
+            let l = r.list(dev, vec![(None, vec![], fill)]);
+            last = Some(r.s.submit(dev, QueueKind::Graphics, vec![l], 0).unwrap());
+        }
+        assert!(r.h.wait_epoch(last.unwrap(), 5 * SECOND).unwrap());
+        // The watcher harvests at its next looks.
+        let t = std::time::Instant::now();
+        while r.s.sh.busy.as_ref().unwrap().pending_len() > 0
+            && t.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            r.s.sh.busy.as_ref().unwrap().pending_len(),
+            0,
+            "every pair harvested"
+        );
+        assert!(
+            crate::submit_busy::card_exec_ns() > before,
+            "executing time counted"
+        );
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// `submit_busy`'s card cost (run by name, `--ignored`): 64 items of
+    /// small independent fills (no barrier between items, so the card may
+    /// overlap them), submit to completion, best of 5, in ms.
+    #[test]
+    #[ignore]
+    fn vk_gpu_busy_stamps_cost() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let r = rig(k);
+        let bufs: Vec<_> = (0..64)
+            .map(|_| {
+                dev.buffer(
+                    32 << 20,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let fills: Vec<Box<dyn Fn(vk::CommandBuffer)>> = bufs
+                .iter()
+                .map(|b| {
+                    let buf = b.buffer;
+                    Box::new(move |cb: vk::CommandBuffer| {
+                        // SAFETY: recording; the buffer is ours.
+                        unsafe { d.cmd_fill_buffer(cb, buf, 0, vk::WHOLE_SIZE, 7) };
+                    }) as Box<dyn Fn(vk::CommandBuffer)>
+                })
+                .collect();
+            let lists = fills
+                .iter()
+                .map(|f| r.list(dev, vec![(None, vec![], f.as_ref())]))
+                .collect();
+            let t = std::time::Instant::now();
+            let e = r.s.submit(dev, QueueKind::Graphics, lists, 0).unwrap();
+            assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        eprintln!(
+            "busy stamps cost: 64 items in {best:.3} ms (stamps {})",
+            r.s.sh.busy.is_some()
+        );
+        for b in &bufs {
+            dev.free(b);
+        }
+        r.end(dev);
     }
 
     #[test]

@@ -325,6 +325,9 @@ pub(crate) enum F {
     /// the structure builder on the card's RT cores.
     SeriesS,
     RtOn,
+    /// Per cent of the time anything of ours was queued on the card
+    /// ([`Rates::gpu_queued`]); `GpuBusy` is the executing share.
+    GpuQueued,
     Count,
 }
 
@@ -437,6 +440,10 @@ pub(crate) struct Point {
     pub(crate) prep_us: u64,
     pub(crate) wait_us: u64,
     pub(crate) idle_us: u64,
+    /// The card executing work of ours, from GPU timestamps (vk
+    /// `submit_busy`), and whether that count runs.
+    pub(crate) exec_us: u64,
+    pub(crate) exec_on: bool,
     pub(crate) cpu_us: u64,
     pub(crate) draws: u64,
     pub(crate) overlay_ns: u64,
@@ -455,7 +462,12 @@ pub(crate) struct Rates {
     pub(crate) ms: f64,
     pub(crate) cores: f64,
     pub(crate) prep_ms: f64,
+    /// Per cent of the time the card executed work of ours (GPU
+    /// timestamps); without them, [`Rates::gpu_queued`].
     pub(crate) gpu_busy: f64,
+    /// Per cent of the time anything of ours was queued (handed to Vulkan,
+    /// not seen complete): waits on semaphores and other lanes included.
+    pub(crate) gpu_queued: f64,
     pub(crate) wait_ms: f64,
     pub(crate) draws: f64,
     pub(crate) overlay_ms: f64,
@@ -481,13 +493,19 @@ pub(crate) fn rates(old: &Point, new: &Point) -> Rates {
         return Rates::default();
     }
     let overlay_frames = new.overlay_frames.saturating_sub(old.overlay_frames) as f64;
+    let queued =
+        (100.0 * (1.0 - new.idle_us.saturating_sub(old.idle_us) as f64 / dt)).clamp(0.0, 100.0);
     Rates {
         fps: frames * 1e6 / dt,
         ms: if frames > 0.0 { dt / frames / 1e3 } else { 0.0 },
         cores: new.cpu_us.saturating_sub(old.cpu_us) as f64 / dt,
         prep_ms: per_frame(old.prep_us, new.prep_us, 1e3),
-        gpu_busy: (100.0 * (1.0 - new.idle_us.saturating_sub(old.idle_us) as f64 / dt))
-            .clamp(0.0, 100.0),
+        gpu_busy: if new.exec_on && old.exec_on {
+            (100.0 * new.exec_us.saturating_sub(old.exec_us) as f64 / dt).clamp(0.0, 100.0)
+        } else {
+            queued
+        },
+        gpu_queued: queued,
         wait_ms: per_frame(old.wait_us, new.wait_us, 1e3),
         draws: per_frame(old.draws, new.draws, 1.0),
         overlay_ms: if overlay_frames > 0.0 {
@@ -614,6 +632,8 @@ fn sample(source: &Source, history: &mut History) {
         prep_us: total(T::PrepareUs),
         wait_us: total(T::CardWaitUs),
         idle_us: total(T::CardIdleUs),
+        exec_us: card_exec_us().unwrap_or(0),
+        exec_on: card_exec_us().is_some(),
         cpu_us: user + kernel,
         draws: crate::draw::drawn(),
         overlay_ns: source.overlay_ns.load(Relaxed),
@@ -650,6 +670,7 @@ fn sample(source: &Source, history: &mut History) {
     s[F::Cores as usize] = r.cores;
     s[F::PrepMs as usize] = r.prep_ms;
     s[F::GpuBusy as usize] = r.gpu_busy;
+    s[F::GpuQueued as usize] = r.gpu_queued;
     s[F::WaitMs as usize] = r.wait_ms;
     s[F::RamMb as usize] = mb(c.WorkingSetSize as u64);
     s[F::CommitMb as usize] = mb(c.PagefileUsage as u64);
@@ -685,7 +706,7 @@ fn sample(source: &Source, history: &mut History) {
         let g = |f: F| s[f as usize];
         tracing::info!(
             "stats overlay: {:.1} fps {:.1} ms/frame (p99 {:.1}, longest {:.1} over the last 10 s); {:.2} cores, {:.1} ms preparing, \
-             the card {:.0}% busy and waited for {:.1} ms; RAM {:.0} MB, commit {:.0} MB; video memory {:.0} of {:.0} MB, shared {:.0} MB; \
+             the card {:.0}% busy ({}; {:.0}% with anything of ours queued) and waited for {:.1} ms; RAM {:.0} MB, commit {:.0} MB; video memory {:.0} of {:.0} MB, shared {:.0} MB; \
              the overlay itself {:.3} ms/frame on the CPU, of it {:.3} ms making its text again ({:.2} buffers a frame)",
             g(F::Fps),
             g(F::Ms),
@@ -694,6 +715,12 @@ fn sample(source: &Source, history: &mut History) {
             g(F::Cores),
             g(F::PrepMs),
             g(F::GpuBusy),
+            if card_exec_us().is_some() {
+                "executing, GPU timestamps"
+            } else {
+                "queued: no GPU timestamps"
+            },
+            g(F::GpuQueued),
             g(F::WaitMs),
             g(F::RamMb),
             g(F::CommitMb),
@@ -705,6 +732,16 @@ fn sample(source: &Source, history: &mut History) {
             g(F::TextWrites),
         );
     }
+}
+
+/// Microseconds the card executed work of ours since the start, from GPU
+/// timestamps (vk `submit_busy`); `None` where that count does not run.
+fn card_exec_us() -> Option<u64> {
+    #[cfg(feature = "vk")]
+    if victory_vk::submit_busy::active() {
+        return Some(victory_vk::submit_busy::card_exec_ns() / 1000);
+    }
+    None
 }
 
 /// Frames over 50 ms and over 100 ms (`stats_draw::SLOW_US`, `SPIKE_US`) among
@@ -1065,6 +1102,8 @@ mod tests {
             prep_us: 1_000,
             wait_us: 2_000,
             idle_us: 100_000,
+            exec_us: 0,
+            exec_on: false,
             cpu_us: 5_000_000,
             draws: 1_000,
             overlay_ns: 1_000,
@@ -1081,6 +1120,8 @@ mod tests {
             prep_us: 1_000 + 12 * 50_000,
             wait_us: 2_000 + 12 * 30_000,
             idle_us: 100_000 + 250_000,
+            exec_us: 0,
+            exec_on: false,
             cpu_us: 5_000_000 + 3_400_000,
             draws: 1_000 + 12 * 4_000,
             overlay_ns: 1_000 + 12 * 50_000,
@@ -1115,8 +1156,28 @@ mod tests {
             (r.gpu_busy - 75.0).abs() < 1e-9,
             "idle a quarter of the time"
         );
+        assert!(
+            (r.gpu_queued - 75.0).abs() < 1e-9,
+            "without timestamps busy is the queued share"
+        );
         assert!((r.draws - 4_000.0).abs() < 1e-9);
         assert!((r.overlay_ms - 0.05).abs() < 1e-9);
+        // With GPU timestamps, busy is the executing share and queued stays.
+        let (old_x, new_x) = (
+            Point {
+                exec_on: true,
+                exec_us: 7_000_000,
+                ..old
+            },
+            Point {
+                exec_on: true,
+                exec_us: 7_000_000 + 400_000,
+                ..new
+            },
+        );
+        let r = rates(&old_x, &new_x);
+        assert!((r.gpu_busy - 40.0).abs() < 1e-9, "executing 0.4 s of 1 s");
+        assert!((r.gpu_queued - 75.0).abs() < 1e-9);
         // No frames: no division by them; no time: nothing.
         let still = Point { frames: 100, ..new };
         let r = rates(&old, &still);

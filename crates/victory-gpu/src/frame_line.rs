@@ -97,16 +97,44 @@ pub(crate) fn vk_card_idle_sync() {
 fn card_clock_line(frames: f64, ms: f64) {
     let [idle, behind, stood] =
         [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-    tracing::info!(
-        target: "victory_gpu::host",
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
-         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
+    let pct = |x: f64| {
         if ms > 0.0 {
-            (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0)
+            (100.0 * x / ms).clamp(0.0, 100.0)
         } else {
             0.0
         }
+    };
+    // vk-submit-idle (12-20): "busy by this count" is a queued share (work
+    // waiting on semaphores and other lanes included). The executing share
+    // comes from GPU timestamps (`victory_vk::submit_busy`). The text up to
+    // "stood waiting for the card N ms" stays as the tools read it.
+    #[cfg(feature = "vk")]
+    let exec = victory_vk::submit_busy::active().then(|| {
+        static LAST_NS: AtomicU64 = AtomicU64::new(0);
+        let now = victory_vk::submit_busy::card_exec_ns();
+        // The first line has no base (the count began before its frames).
+        let before = match LAST_NS.swap(now, Ordering::Relaxed) {
+            0 => now,
+            b => b,
+        };
+        now.saturating_sub(before) as f64 / 1e6 / frames
+    });
+    #[cfg(not(feature = "vk"))]
+    let exec: Option<f64> = None;
+    let exec = match exec {
+        Some(e) => format!(
+            "; executing work of ours {e:.1} ms (the card {:.0}% busy by GPU timestamps), queued but not executing {:.1} ms",
+            pct(e),
+            (ms - idle - e).max(0.0)
+        ),
+        None => "; executing: no GPU timestamps (VICTORY_VK_BUSY_STAMPS)".to_string(),
+    };
+    tracing::info!(
+        target: "victory_gpu::host",
+        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count: queued, not executing), \
+         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
+         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms{exec}",
+        pct(ms - idle)
     );
 }
 

@@ -7144,6 +7144,7 @@ impl Textures {
         // takes effect from the next pump; a plain run reads the default).
         victory_vk::submit::set_pump_mem(crate::toggled!("VICTORY_VK_PUMP_MEM", on));
         victory_vk::submit_hold::set_pump_hold(crate::toggled!("VICTORY_VK_PUMP_HOLD", on));
+        victory_vk::submit_busy::set_busy_stamps(crate::toggled!("VICTORY_VK_BUSY_STAMPS", on));
         victory_vk::tex::set_class_b_gpu_detile(crate::toggled!(
             "VICTORY_VK_CLASS_B_GPU_DETILE",
             on
