@@ -160,7 +160,7 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
         // (`victory_mem::cpu`).
         crate::cores::init();
         // r1x (run 1150): a stall with no device loss names its threads.
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         crate::hang::start();
         let cfg = victory_vk::backend::Config {
             vvl: std::env::var_os("VICTORY_VK_VVL").is_some_and(|v| v == "1"),

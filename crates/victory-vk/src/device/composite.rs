@@ -1777,6 +1777,145 @@ mod tests {
             )
             .is_none()
         );
+        // 4. In-game menu overlay (`prepare_overlay_plane` + `MenuUpload`):
+        //    upload from staging (`first_use = true`, then steady `None`, then
+        //    update `first_use = false`) and composite onto both HDR10 and SDR.
+        let menu_img = image(4, 4, rgba, U::SAMPLED | U::TRANSFER_DST);
+        let menu_stage = dev
+            .buffer(
+                64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .unwrap();
+        let menu_px: Vec<u8> = (0..16u32)
+            .flat_map(|i| if i % 4 < 2 { UI } else { [0; 4] })
+            .collect();
+        // SAFETY: mapped, 64 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(menu_px.as_ptr(), menu_stage.mapped, 64) };
+        let menu_plane = FlipPlane {
+            image: menu_img,
+            extent: ext(4, 4),
+            format: rgba,
+            src: None,
+            dest: None,
+            sampled: true,
+            color_space: crate::hdr::COLOR_SPACE_SDR,
+            keep: None,
+        };
+        let mut run_menu_flip = |dst: vk::Image,
+                                 format: vk::Format,
+                                 hdr10: bool,
+                                 upload: Option<bool>|
+         -> Vec<u32> {
+            let (draw, views) = c
+                .prepare_overlay_plane(&menu_plane, dst, format, ext(8, 8), hdr10, PAPER)
+                .unwrap();
+            let op = crate::device::present::PresentOp {
+                src: scene,
+                src_extent: ext(4, 4),
+                dst,
+                dst_extent: ext(8, 8),
+                filter: vk::Filter::NEAREST,
+                fit: None,
+                swapchain: vk::SwapchainKHR::null(),
+                index: 0,
+                acquired: vk::Semaphore::null(),
+                done: vk::Semaphore::null(),
+                ui: None,
+                menu_upload: upload.map(|first_use| crate::device::present::MenuUpload {
+                    buffer: menu_stage.buffer,
+                    image: menu_img,
+                    extent: ext(4, 4),
+                    first_use,
+                }),
+                menu: Some(draw),
+                overlay: None,
+                watch: None,
+                value: 0,
+                color_space: if hdr10 {
+                    crate::hdr::COLOR_SPACE_HDR10
+                } else {
+                    crate::hdr::COLOR_SPACE_SDR
+                },
+                pace: None,
+            };
+            dev.once(|cb| crate::device::present::record_flip(d, cb, &op))
+                .unwrap();
+            let down = dev
+                .buffer(
+                    8 * 8 * 4,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+                .unwrap();
+            dev.once(|cb| {
+                let to_src = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(S::ALL_COMMANDS)
+                    .src_access_mask(A::NONE)
+                    .dst_stage_mask(S::COPY)
+                    .dst_access_mask(A::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .image(dst)
+                    .subresource_range(range)];
+                let region = [vk::BufferImageCopy::default()
+                    .image_subresource(layers)
+                    .image_extent(vk::Extent3D {
+                        width: 8,
+                        height: 8,
+                        depth: 1,
+                    })];
+                let to_host = [vk::BufferMemoryBarrier2::default()
+                    .src_stage_mask(S::COPY)
+                    .src_access_mask(A::TRANSFER_WRITE)
+                    .dst_stage_mask(S::HOST)
+                    .dst_access_mask(A::HOST_READ)
+                    .buffer(down.buffer)
+                    .size(vk::WHOLE_SIZE)];
+                // SAFETY: recording; ours.
+                unsafe {
+                    d.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().image_memory_barriers(&to_src),
+                    );
+                    d.cmd_copy_image_to_buffer(
+                        cb,
+                        dst,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        down.buffer,
+                        &region,
+                    );
+                    d.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().buffer_memory_barriers(&to_host),
+                    );
+                }
+            })
+            .unwrap();
+            let mut px = vec![0u8; 8 * 8 * 4];
+            // SAFETY: mapped, 256 bytes, written by finished copy.
+            unsafe { std::ptr::copy_nonoverlapping(down.mapped, px.as_mut_ptr(), px.len()) };
+            dev.free(&down);
+            drop(views);
+            px.chunks_exact(4)
+                .map(|t| u32::from_le_bytes([t[0], t[1], t[2], t[3]]))
+                .collect()
+        };
+        let want_pq_menu: [f32; 3] = std::array::from_fn(|i| {
+            pq_encode(ui_light[i]) * a + (CODES[i] as f32 / 1023.0) * (1.0 - a)
+        });
+        // First HDR10 flip: upload with first_use = true (UNDEFINED -> GENERAL).
+        let px_hdr1 = run_menu_flip(dst_blend, ten, true, Some(true));
+        check(&px_hdr1, want_pq_menu, "menu HDR10 first upload");
+        // Second HDR10 flip: steady frame (no upload, reuses uploaded MenuImage).
+        let px_hdr2 = run_menu_flip(dst_blend, ten, true, None);
+        check(&px_hdr2, want_pq_menu, "menu HDR10 steady reuse");
+        // Third flip: dirty re-upload (first_use = false, GENERAL -> TRANSFER_DST -> GENERAL) onto SDR.
+        let px_sdr = run_menu_flip(dst_sdr, bgra, false, Some(false));
+        // Left side of SDR target must differ from right side (menu composited over scene).
+        assert_ne!(px_sdr[0], px_sdr[7], "menu SDR overlay must be visible on left");
+        dev.free(&menu_stage);
         k.vvl_check().unwrap();
         drop(c);
         dev.free(&up);

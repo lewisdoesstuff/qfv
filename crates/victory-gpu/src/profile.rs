@@ -1,3 +1,5 @@
+#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+
 //! Where the layer's threads spend their time: a sampling profiler
 //! (`VICTORY_PROFILE=1`, diagnostics builds; off otherwise).
 //!

@@ -194,6 +194,8 @@ pub struct MenuImage {
     pub image: vk::Image,
     memory: vk::DeviceMemory,
     pub extent: vk::Extent2D,
+    /// True until the first `MenuUpload` transitions `image` from `UNDEFINED`.
+    pub first_use: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for MenuImage {
@@ -213,8 +215,8 @@ pub struct FlipMenu {
     pub image: Arc<MenuImage>,
     /// Normalized destination `[left, top, right, bottom]` in `0..=1` of the swapchain.
     pub dest: Option<[f32; 4]>,
-    /// Optional staging buffer to copy into `image` on the next flip (`(buf, first_use)`).
-    pub pending_upload: Option<(Arc<OverlayBuf>, bool)>,
+    /// Optional staging buffer to copy into `image` on the next flip.
+    pub pending_upload: Option<Arc<OverlayBuf>>,
 }
 
 /// A host-visible buffer for flip overlays ([`Backend::overlay_buffer`]).
@@ -1209,22 +1211,50 @@ impl Backend {
                         crate::hdr::paper_white(),
                     )
                 }) {
+                    static MENU_DRAWN: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !MENU_DRAWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::info!(
+                            width = img.extent.width,
+                            height = img.extent.height,
+                            dst_w = dst_extent.width,
+                            dst_h = dst_extent.height,
+                            hdr10 = f.sc.hdr10,
+                            format = ?f.sc.format,
+                            "vk: in-game menu overlay composited"
+                        );
+                    }
                     let (upload, upload_buf) = match pending {
-                        Some((buf, first_use)) => (
-                            Some(crate::device::present::MenuUpload {
-                                buffer: buf.buffer(),
-                                image: img.image,
-                                extent: img.extent,
-                                first_use,
-                            }),
-                            Some(buf),
-                        ),
+                        Some(buf) => {
+                            let first_use = img
+                                .first_use
+                                .swap(false, std::sync::atomic::Ordering::Relaxed);
+                            (
+                                Some(crate::device::present::MenuUpload {
+                                    buffer: buf.buffer(),
+                                    image: img.image,
+                                    extent: img.extent,
+                                    first_use,
+                                }),
+                                Some(buf),
+                            )
+                        }
                         None => (None, None),
                     };
                     let keep: Box<dyn std::any::Any + Send + Sync> =
                         Box::new((views, img, upload_buf));
                     (upload, Some(draw), Some(keep))
                 } else {
+                    static MENU_SKIP: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !MENU_SKIP.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::warn!(
+                            hdr10 = f.sc.hdr10,
+                            format = ?f.sc.format,
+                            extent = ?dst_extent,
+                            "vk: in-game menu overlay could not be prepared"
+                        );
+                    }
                     (None, None, None)
                 }
             } else {
@@ -1406,6 +1436,7 @@ impl Backend {
                 image,
                 memory,
                 extent,
+                first_use: std::sync::atomic::AtomicBool::new(true),
             }))
         }
     }

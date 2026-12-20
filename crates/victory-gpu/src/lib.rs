@@ -592,7 +592,7 @@ mod thread_list;
 // S4, lazy copy-back by ownership (inplace/S4.md), behind
 // VICTORY_LAZY_BACK.
 mod alloc_free;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod hang;
 #[cfg(windows)]
 mod memory_second;
@@ -601,7 +601,7 @@ pub mod pipeline;
 mod plaincopy;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod poolcensus;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod profile;
 pub mod query;
 pub mod queue;

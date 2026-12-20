@@ -10,9 +10,9 @@ use std::sync::Arc;
 use ash::vk;
 use victory_vk::backend::{Backend, FlipMenu, MenuImage, OverlayBuf};
 
-/// Two staging slots: one can sit in flight on the graphics queue while the
-/// CPU writes the next dirty frame.
-const STAGING_SLOTS: usize = 2;
+/// Three staging slots: up to two flips can be in flight (`N-2` pacing), so a
+/// third slot is always free when dragging sliders or hovering rapidly.
+const STAGING_SLOTS: usize = 3;
 
 #[derive(Default)]
 pub(crate) struct VkMenuSurface {
@@ -20,8 +20,6 @@ pub(crate) struct VkMenuSurface {
     staging: Vec<Arc<OverlayBuf>>,
     /// Cached-RAM RGBA8 buffer so alpha-blending never reads write-combined memory.
     cpu_rgba: Vec<u8>,
-    /// True until the first upload transitions `image` from `UNDEFINED`.
-    first_use: bool,
     /// Last rendered UI version + `(width, height)` currently in `image`.
     uploaded_version: u64,
     uploaded_extent: (u32, u32),
@@ -68,7 +66,6 @@ impl VkMenuSurface {
             match b.menu_image(w, h) {
                 Ok(img) => {
                     self.image = Some(img);
-                    self.first_use = true;
                     self.uploaded_version = u64::MAX;
                     self.uploaded_extent = (w, h);
                 }
@@ -91,26 +88,27 @@ impl VkMenuSurface {
 
         let pending_upload = if dirty {
             let byte_len = (w as usize) * (h as usize) * 4;
-            let buf = match self.acquire_staging(b, byte_len as u64) {
-                Some(buf) => buf,
+            let idx = match self.acquire_staging_index(b, byte_len as u64) {
+                Some(idx) => idx,
                 None => return,
             };
             self.cpu_rgba.resize(byte_len, 0);
             render(w, h, &mut self.cpu_rgba);
             let src = &self.cpu_rgba;
-            let wrote = buf.with_bytes(|dst| {
+            // Write while `self.staging[idx]` is the sole `Arc` (`strong_count == 1`),
+            // then clone it to hand ownership to the next flip.
+            let wrote = self.staging[idx].with_bytes(|dst| {
                 if dst.len() >= byte_len {
                     dst[..byte_len].copy_from_slice(src);
                 }
             });
             if wrote.is_none() {
+                tracing::warn!("vk menu: staging buffer unexpectedly busy during upload");
                 return;
             }
-            let first = self.first_use;
-            self.first_use = false;
             self.uploaded_version = version;
             self.uploaded_extent = (w, h);
-            Some((buf, first))
+            Some(self.staging[idx].clone())
         } else {
             None
         };
@@ -123,13 +121,15 @@ impl VkMenuSurface {
         self.attached = true;
     }
 
-    fn acquire_staging(&mut self, b: &Backend, need: u64) -> Option<Arc<OverlayBuf>> {
-        if let Some(buf) = self
+    /// Returns the index of a free staging slot (`Arc::strong_count == 1`) with
+    /// at least `need` bytes, allocating a new slot up to `STAGING_SLOTS`.
+    fn acquire_staging_index(&mut self, b: &Backend, need: u64) -> Option<usize> {
+        if let Some(idx) = self
             .staging
             .iter()
-            .find(|s| Arc::strong_count(s) == 1 && s.size() >= need)
+            .position(|s| Arc::strong_count(s) == 1 && s.size() >= need)
         {
-            return Some(buf.clone());
+            return Some(idx);
         }
         // Evict stale smaller free slots before allocating a larger one.
         self.staging
@@ -137,8 +137,8 @@ impl VkMenuSurface {
         if self.staging.len() < STAGING_SLOTS {
             match b.overlay_buffer(need) {
                 Ok(buf) => {
-                    self.staging.push(buf.clone());
-                    return Some(buf);
+                    self.staging.push(buf);
+                    return Some(self.staging.len() - 1);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "vk menu: could not allocate staging buffer");
