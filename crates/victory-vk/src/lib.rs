@@ -32,6 +32,8 @@ pub(crate) mod bench_cbv;
 pub mod desc;
 pub mod device;
 pub mod error;
+/// The card-feeding threads above the title's job threads (`VICTORY_VK_FEED_PRIO`).
+pub mod feed_prio;
 /// DLSS Frame Generation's present side (pacing, metering, the vk-warp seam).
 pub mod fg;
 pub mod fmt;

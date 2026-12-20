@@ -698,6 +698,8 @@ fn prefetch_loop() {
     // title's job threads (run 2420: 10-25 ms waits on a busy CPU).
     victory_vk::raise_gating_thread();
     loop {
+        // The card-feeding priority (`VICTORY_VK_FEED_PRIO`, vk-record-idle).
+        victory_vk::feed_prio::apply(victory_vk::submit_thread_priority());
         let gen_ = {
             let mut g = prefetch_lock();
             while g.req <= g.done {

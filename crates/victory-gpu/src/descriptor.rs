@@ -542,6 +542,11 @@ fn ensure_vk_sync_thread() {
                     });
                     let mut last_take: Option<std::time::Instant> = None;
                     loop {
+                        // A flush waits for this thread's batch under way:
+                        // the card-feeding priority (`VICTORY_VK_FEED_PRIO`,
+                        // vk-record-idle; above normal otherwise, as the
+                        // cores placement gives it).
+                        victory_vk::feed_prio::apply(victory_vk::feed_prio::ABOVE_NORMAL);
                         let batch = {
                             let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(b) = st.batch.as_ref()

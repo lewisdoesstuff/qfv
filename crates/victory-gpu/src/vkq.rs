@@ -1069,6 +1069,11 @@ mod coalesce {
                     };
                     // Woken early by a kick (`unpark`; a kick that comes
                     // before this park makes it return at once).
+                    // vk-record-idle: the breaker flushes parked lists to a
+                    // dry card; at normal priority it waited ready a median
+                    // 42 us, p90 1.6 ms, p99 9.9 ms after each wake
+                    // (`VICTORY_VK_FEED_PRIO`).
+                    victory_vk::feed_prio::apply(victory_vk::feed_prio::NORMAL);
                     std::thread::park_timeout(wait);
                     let kicked = KICKED.swap(false, Ordering::AcqRel);
                     let dry_woken = DRY_WOKEN.swap(false, Ordering::AcqRel);
@@ -1672,6 +1677,9 @@ mod coalesce {
         ) -> u64 {
             let job: PipeJob = Box::new(move || {
                 work();
+                // vk-pipe-submit's priority for its next wait
+                // (`VICTORY_VK_FEED_PRIO`, vk-record-idle).
+                victory_vk::feed_prio::apply(victory_vk::submit_thread_priority());
                 Ok(())
             });
             let (seq, failed) = if kind.heavy() && how == Push::Try {

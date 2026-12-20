@@ -4343,11 +4343,17 @@ impl Submitter {
                     // As the submitting thread it stands in for.
                     crate::raise_gating_thread();
                     // H29: adjacent submissions to one queue in one call.
+                    crate::feed_prio::apply(crate::submit_thread_priority());
                     crate::submit_qsub::run_coalesced(
                         &q,
                         crate::submit_qsub::qsub_coalesce_max(),
                         QsubJob::joins,
-                        |jobs| w.qsub_jobs(jobs),
+                        |jobs| {
+                            let r = w.qsub_jobs(jobs);
+                            // Its priority for the next wait (vk-record-idle).
+                            crate::feed_prio::apply(crate::submit_thread_priority());
+                            r
+                        },
                     )
                 })
                 .map_err(|e| Error::Other(format!("vk-qsub thread: {e}")))?;
