@@ -290,8 +290,17 @@ mod os {
         }
     }
 
-    /// Whether mouse look runs (`VICTORY_MNK`, [`mnk_wanted`]).
+    /// Whether mouse look runs (`VICTORY_MNK`, [`mnk_wanted`]), overridable
+    /// live from the in-game menu.
     pub(in super::super) fn wanted() -> bool {
+        if let Some(m) = victory_gpu::menu::live_mnk_mode() {
+            let mode = match m {
+                0 => Mnk::Off,
+                2 => Mnk::On,
+                _ => Mnk::Auto,
+            };
+            return mnk_wanted(mode, victory_gpu::bench::on());
+        }
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
             let mode = mnk_mode(std::env::var("VICTORY_MNK").ok().as_deref());
@@ -304,8 +313,12 @@ mod os {
         })
     }
 
-    /// `VICTORY_MOUSE_SENS`, else the bindings' `Sensitivity`, else 1.0.
+    /// `VICTORY_MOUSE_SENS`, else the bindings' `Sensitivity`, else 1.0,
+    /// overridable live from the in-game menu.
     fn sens() -> f32 {
+        if let Some(s) = victory_gpu::menu::live_mouse_sens() {
+            return s.clamp(0.05, 20.0);
+        }
         static S: OnceLock<f32> = OnceLock::new();
         *S.get_or_init(|| {
             std::env::var("VICTORY_MOUSE_SENS")
@@ -322,6 +335,9 @@ mod os {
     }
 
     fn invert_y() -> bool {
+        if let Some(inv) = victory_gpu::menu::live_mouse_invert_y() {
+            return inv;
+        }
         static I: OnceLock<bool> = OnceLock::new();
         *I.get_or_init(|| std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"))
     }
@@ -598,8 +614,11 @@ mod os {
         pub(in super::super) fn poll(&mut self, foreground: usize, pad_used: bool) -> Option<Look> {
             let f10 = F10.swap(false, Relaxed);
             let asked = RELEASE.swap(false, Relaxed);
+            let menu_open = victory_gpu::menu::is_open();
             if self.hwnd != 0 {
-                let why = if foreground != self.hwnd {
+                let why = if menu_open {
+                    Some("in-game menu")
+                } else if foreground != self.hwnd {
                     Some("focus lost")
                 } else if f10 {
                     Some("F10")
@@ -649,7 +668,7 @@ mod os {
             let down = foreground != 0 && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
             let click = down && !self.was_down;
             self.was_down = down;
-            if click && !pad_used && in_client(foreground as HWND) {
+            if !menu_open && click && !pad_used && in_client(foreground as HWND) {
                 self.capture(foreground);
             }
             None

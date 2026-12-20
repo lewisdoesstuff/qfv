@@ -373,6 +373,10 @@ mod os {
     /// and the hidden cursor. `Some(result)` when the message was handled
     /// here.
     pub fn handle(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+        // In-game settings menu (`F1` toggle, and keyboard/mouse capture while open).
+        if let Some(r) = crate::menu::handle_window_message(hwnd, message, wparam, lparam) {
+            return Some(r);
+        }
         // F8 first: only a key message of F8 costs the key-state query.
         let key = if wparam == VK_F8
             && matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)

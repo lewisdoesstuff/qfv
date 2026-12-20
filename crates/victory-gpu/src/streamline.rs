@@ -182,9 +182,13 @@ impl Asked {
     }
 
     /// The RR switch's state for an evaluation (`VICTORY_DLSS_RR`, or its
-    /// in-run A/B bit; off by default).
+    /// in-run A/B bit, or live in-game menu override; off by default).
     pub fn rr_now() -> bool {
-        crate::toggled!("VICTORY_DLSS_RR")
+        match RR_LIVE_STATE.load(Relaxed) {
+            1 => false,
+            2 => true,
+            _ => crate::toggled!("VICTORY_DLSS_RR"),
+        }
     }
 
     /// The mode set to one the title has room for ([`Mode::on_console`],
@@ -310,6 +314,18 @@ static RR_LOADED: AtomicBool = AtomicBool::new(false);
 /// RR is supported on the device, its functions are in and the guides'
 /// programs can run: an upscaling may be evaluated by RR.
 pub(crate) static RR_READY: AtomicBool = AtomicBool::new(false);
+/// Live DLSS Super Resolution enable toggle (default true when initialized).
+static DLSS_LIVE_ON: AtomicBool = AtomicBool::new(true);
+/// Sentinel for unset live preset overrides (distinct from `plan::AUTO == u32::MAX`).
+const PRESET_UNSET: u32 = u32::MAX - 1;
+/// Live DLSS SR preset override (`PRESET_UNSET` = use startup `plan.asked.preset`).
+static DLSS_LIVE_PRESET: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(PRESET_UNSET);
+/// Live DLSS Ray Reconstruction toggle (`0` = env/AB default, `1` = off, `2` = on).
+static RR_LIVE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Live DLSS RR preset override (`PRESET_UNSET` = use startup `plan.asked.rr_preset`).
+static RR_LIVE_PRESET: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(PRESET_UNSET);
 /// DLSS is off for the rest of the run (said once why).
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 /// CUDA started by [`preload_cuda`], before the title ran.
@@ -438,7 +454,13 @@ fn load_and_init(asked: &Asked) -> Result<Plan, String> {
             dirs(asked.dir.as_deref())
         )
     })?;
-    let sl = start(&dir, asked.log_dir.as_deref(), asked.rr)?;
+    // Pre-load Ray Reconstruction whenever its signed DLLs are present beside
+    // SR (unless `VICTORY_DLSS_RR_PRELOAD=0`), so the in-game menu can toggle
+    // RR live without a restart. Unused RR allocates zero VRAM (`IDLE_FREE_AFTER`).
+    let rr_preload = asked.rr
+        || (!std::env::var("VICTORY_DLSS_RR_PRELOAD").is_ok_and(|v| v.trim() == "0")
+            && rr_files(&dir).is_ok());
+    let sl = start(&dir, asked.log_dir.as_deref(), rr_preload)?;
     supported_on_nvidia(sl)?;
     let extra = requirements(sl)?;
     Ok(Plan {
@@ -934,8 +956,9 @@ pub fn device_extra() -> victory_vk::device::extra::Extra {
         Some(p) if !GIVEN_UP.load(Relaxed) => {
             let mut extra = p.extra.clone();
             // DLSS Frame Generation: present metering where the card has it
-            // (optional: a card without it makes the device as before).
-            if fg::wanted() && fg::asked().meter != fg::Meter::Off {
+            // (optional: a card without it makes the device as before, and
+            // requesting it whenever DLSS is on allows live FG toggling).
+            if fg::asked().meter != fg::Meter::Off {
                 extra
                     .optional_device_exts
                     .push(victory_vk::fg::PRESENT_METERING_EXT.to_owned());
@@ -1182,9 +1205,57 @@ pub fn serving() -> bool {
     PLAN.get().is_some() && !GIVEN_UP.load(Relaxed)
 }
 
-/// DLSS takes the title's upscale dispatches now.
+/// DLSS takes the title's upscale dispatches now (ready and live-enabled).
 pub fn upscaling() -> bool {
+    serving() && DLSS_READY.load(Relaxed) && DLSS_LIVE_ON.load(Relaxed)
+}
+
+/// Live DLSS Super Resolution status and controls for the in-game menu.
+pub fn sr_ready() -> bool {
     serving() && DLSS_READY.load(Relaxed)
+}
+
+pub fn sr_live_enabled() -> bool {
+    DLSS_LIVE_ON.load(Relaxed)
+}
+
+pub fn set_sr_live_enabled(on: bool) {
+    DLSS_LIVE_ON.store(on, Relaxed);
+}
+
+pub fn sr_preset_live() -> u32 {
+    let v = DLSS_LIVE_PRESET.load(Relaxed);
+    if v != PRESET_UNSET {
+        v
+    } else {
+        PLAN.get().map_or(0, |p| p.asked.preset)
+    }
+}
+
+pub fn set_sr_preset_live(preset: u32) {
+    DLSS_LIVE_PRESET.store(preset, Relaxed);
+}
+
+pub fn rr_ready() -> bool {
+    RR_READY.load(Relaxed)
+}
+
+pub fn set_rr_live_enabled(on: bool) {
+    RR_LIVE_STATE.store(if on { 2 } else { 1 }, Relaxed);
+}
+
+pub fn rr_preset_live() -> u32 {
+    let v = RR_LIVE_PRESET.load(Relaxed);
+    if v != PRESET_UNSET {
+        v
+    } else {
+        PLAN.get()
+            .map_or(abi::rr_preset::DEFAULT, |p| p.asked.rr_preset)
+    }
+}
+
+pub fn set_rr_preset_live(preset: u32) {
+    RR_LIVE_PRESET.store(preset, Relaxed);
 }
 
 /// The mode the title's renderer is patched to (`None` without DLSS).
@@ -1312,8 +1383,8 @@ struct Calls {
     /// What DLSS answered by output size and mode: the optimal render size
     /// and the mode's minimum and maximum (none where it answered no size).
     optimal: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
-    /// The mode and sizes the last options named.
-    last: Option<(u32, [u32; 2], [u32; 2])>,
+    /// The mode, preset and sizes the last options named.
+    last: Option<(u32, u32, [u32; 2], [u32; 2])>,
     /// Ray Reconstruction's answers, as `optimal`.
     optimal_rr: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
     /// The mode, sizes, preset and normals mode RR's last options named
@@ -1459,19 +1530,18 @@ pub(crate) fn prepare(
     // size: where the optimal size is smaller than the scene but the mode's
     // range holds it, the mode is offered at its maximum (SandBar).
     let range = std::env::var_os("VICTORY_DLSS_RANGE").is_none_or(|v| v != "0");
+    let preset = sr_preset_live();
     let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES
         .iter()
         .map(|&m| {
-            let size = optimal_sizes(&mut calls, f, plan.asked.preset, output, m).map(
-                |[opt, min, max]| {
-                    let smaller = opt[0] < render[0] || opt[1] < render[1];
-                    let held = min[0] <= render[0]
-                        && min[1] <= render[1]
-                        && max[0] >= render[0]
-                        && max[1] >= render[1];
-                    if range && smaller && held { max } else { opt }
-                },
-            );
+            let size = optimal_sizes(&mut calls, f, preset, output, m).map(|[opt, min, max]| {
+                let smaller = opt[0] < render[0] || opt[1] < render[1];
+                let held = min[0] <= render[0]
+                    && min[1] <= render[1]
+                    && max[0] >= render[0]
+                    && max[1] >= render[1];
+                if range && smaller && held { max } else { opt }
+            });
             (m, size)
         })
         .collect();
@@ -1487,7 +1557,7 @@ pub(crate) fn prepare(
             "no DLSS mode takes a {render:?} render for a {output:?} output"
         ));
     };
-    let mut options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
+    let mut options = abi::DlssOptions::new(mode, output, plan::resolve(preset, mode));
     options.pre_exposure = if pre_exposure > 0.0 {
         pre_exposure
     } else {
@@ -1504,8 +1574,8 @@ pub(crate) fn prepare(
             abi::result_name(code)
         ));
     }
-    let changed = calls.last != Some((mode, render, output));
-    calls.last = Some((mode, render, output));
+    let changed = calls.last != Some((mode, preset, render, output));
+    calls.last = Some((mode, preset, render, output));
     let switched = note_feature(&mut calls, abi::FEATURE_DLSS);
     let token = frame_token(sl, id)?;
     let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
@@ -1606,7 +1676,7 @@ pub(crate) fn prepare_rr(
     let mut calls = calls();
     let output = camera.output;
     let render = camera.render;
-    let preset = plan.asked.rr_preset;
+    let preset = rr_preset_live();
     let range = std::env::var_os("VICTORY_DLSS_RANGE").is_none_or(|v| v != "0");
     let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES
         .iter()

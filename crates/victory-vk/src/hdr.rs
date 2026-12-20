@@ -73,10 +73,31 @@ pub fn paper_white_from(env: Option<&str>) -> f32 {
     }
 }
 
-/// [`paper_white_from`] of `VICTORY_HDR_PAPER_WHITE`, read once.
+/// [`paper_white_from`] of `VICTORY_HDR_PAPER_WHITE`, read once and
+/// overridable live by [`set_paper_white`].
+static PAPER_WHITE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
 pub fn paper_white() -> f32 {
-    static NITS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *NITS.get_or_init(|| paper_white_from(std::env::var("VICTORY_HDR_PAPER_WHITE").ok().as_deref()))
+    use std::sync::atomic::Ordering::Relaxed;
+    let bits = PAPER_WHITE_BITS.load(Relaxed);
+    if bits != u32::MAX {
+        return f32::from_bits(bits);
+    }
+    let init = paper_white_from(std::env::var("VICTORY_HDR_PAPER_WHITE").ok().as_deref());
+    let init_bits = init.to_bits();
+    match PAPER_WHITE_BITS.compare_exchange(u32::MAX, init_bits, Relaxed, Relaxed) {
+        Ok(_) => init,
+        Err(now) => f32::from_bits(now),
+    }
+}
+
+/// Overrides the HDR paper white level live (clamped to [`PAPER_WHITE_RANGE`]).
+pub fn set_paper_white(nits: f32) {
+    if !nits.is_finite() {
+        return;
+    }
+    let clamped = nits.clamp(*PAPER_WHITE_RANGE.start(), *PAPER_WHITE_RANGE.end());
+    PAPER_WHITE_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The swapchain's HDR metadata is set (`VICTORY_HDR_METADATA`, on; `=0`

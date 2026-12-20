@@ -201,6 +201,34 @@ pub(crate) fn hidden_by_key() -> bool {
     HIDDEN_BY_KEY.load(Acquire)
 }
 
+/// Directly sets the stats overlay tier (`0` = off, `1` = pill, `2` = card, `3` = full).
+pub(crate) fn set_level(level: u8) {
+    let level = level.min(3);
+    OSD.get(startup_level);
+    loop {
+        let seen = OSD.v.load(Relaxed);
+        let old = Osd::unpack(seen);
+        let new = Osd {
+            level,
+            back: if level > 0 { level } else { old.back },
+        };
+        if OSD
+            .v
+            .compare_exchange(seen, new.pack(), Relaxed, Relaxed)
+            .is_ok()
+        {
+            if old.level == 0 && new.level > 0 {
+                OSD.shown.fetch_add(1, Release);
+            }
+            HIDDEN_BY_KEY.store(new.level == 0, Release);
+            if new.level > 0 {
+                start();
+            }
+            break;
+        }
+    }
+}
+
 /// F8 or Shift+F8, from the window's thread. A level that was 0 at the
 /// start gets its sampler here (the thread starts once, at the first time
 /// the overlay is visible).

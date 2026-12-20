@@ -35,19 +35,34 @@ const PAD_Y_D: u32 = 3;
 const GAP_D: u32 = 2;
 const BAR_D: u32 = 1;
 
-/// Whether the banner may be drawn now: on (`VICTORY_COMPILE_BANNER`, on
-/// unless `=0`), the stats overlay hidden but not by the user's F8.
-pub(crate) fn wanted() -> bool {
+static BANNER_LIVE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xFF);
+
+/// Whether the compile banner setting itself is enabled (`VICTORY_COMPILE_BANNER`,
+/// default on, overridable live by [`set_enabled`]).
+pub(crate) fn enabled_setting() -> bool {
+    let v = BANNER_LIVE.load(std::sync::atomic::Ordering::Relaxed);
+    if v != 0xFF {
+        return v != 0;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| {
+    *ON.get_or_init(|| {
         !std::env::var("VICTORY_COMPILE_BANNER").is_ok_and(|v| {
             let v = v.trim();
             ["0", "false", "off", "no"]
                 .iter()
                 .any(|o| v.eq_ignore_ascii_case(o))
         })
-    });
-    on && crate::stats::level() == 0 && !crate::stats::hidden_by_key()
+    })
+}
+
+pub(crate) fn set_enabled(on: bool) {
+    BANNER_LIVE.store(u8::from(on), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the banner may be drawn now: on (`VICTORY_COMPILE_BANNER`, on
+/// unless `=0`), the stats overlay hidden but not by the user's F8.
+pub(crate) fn wanted() -> bool {
+    enabled_setting() && crate::stats::level() == 0 && !crate::stats::hidden_by_key()
 }
 
 /// What the banner says.

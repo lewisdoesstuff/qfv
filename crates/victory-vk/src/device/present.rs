@@ -27,6 +27,18 @@ use crate::platform::{self, Window};
 /// Frames in flight (R13): one `acquired` semaphore each.
 const FRAMES: usize = 2;
 
+/// A host-visible RGBA8 staging buffer copied into a persistent menu `vk::Image`
+/// (`GENERAL` layout) right before [`PresentOp::menu`] composites it onto the
+/// swapchain image. Only present on frames where the menu redrew.
+#[derive(Clone, Copy, Debug)]
+pub struct MenuUpload {
+    pub buffer: vk::Buffer,
+    pub image: vk::Image,
+    pub extent: vk::Extent2D,
+    /// True on the very first upload to this image (`UNDEFINED` -> `TRANSFER_DST`).
+    pub first_use: bool,
+}
+
 /// One flip as the submitter runs it (`Submitter::present`): blit `src`
 /// (the title's back buffer, `GENERAL`) into swapchain image `index`
 /// (`dst`) once `acquired` signals, signal `done`, then present `index`
@@ -49,9 +61,13 @@ pub struct PresentOp {
     pub acquired: vk::Semaphore,
     pub done: vk::Semaphore,
     /// The interface plane laid over the picture after the blit, before
-    /// the stats overlay (a two-plane `PresentX`, `super::composite`), if
-    /// any.
+    /// the in-game menu and stats overlay (a two-plane `PresentX`,
+    /// `super::composite`), if any.
     pub ui: Option<super::composite::CompositeDraw>,
+    /// Dirty upload into the persistent in-game menu image before [`menu`].
+    pub menu_upload: Option<MenuUpload>,
+    /// Our alpha-blended in-game menu laid over the picture after [`ui`].
+    pub menu: Option<super::composite::CompositeDraw>,
     /// A box copied onto the swapchain image after the blit (the stats
     /// overlay), if any.
     pub overlay: Option<OverlayCopy>,
@@ -311,20 +327,34 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
         A::TRANSFER_WRITE,
         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
     );
-    let before_overlay = if op.ui.is_some() { drawn } else { blitted };
+    let before_overlay = if op.ui.is_some() || op.menu.is_some() {
+        drawn
+    } else {
+        blitted
+    };
     let last = if op.overlay.is_some() {
         copied
     } else {
         before_overlay
     };
-    // The interface plane: the blit's writes made visible to the blend's
-    // reads and writes, the image to `COLOR_ATTACHMENT_OPTIMAL`.
+    // The interface plane (or menu when `ui` is absent): the blit's writes
+    // made visible to the blend's reads and writes, the image to
+    // `COLOR_ATTACHMENT_OPTIMAL`.
     let to_draw = [vk::ImageMemoryBarrier2::default()
         .src_stage_mask(blitted.0)
         .src_access_mask(blitted.1)
         .dst_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
         .dst_access_mask(A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE)
         .old_layout(blitted.2)
+        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .image(op.dst)
+        .subresource_range(range)];
+    let ui_to_menu = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(A::COLOR_ATTACHMENT_WRITE)
+        .dst_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
+        .dst_access_mask(A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE)
+        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
         .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
         .image(op.dst)
         .subresource_range(range)];
@@ -489,6 +519,81 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
             );
             super::composite::record(d, cb, ui);
         }
+        if let Some(up) = op.menu_upload.as_ref() {
+            let buf_in = [vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(S::HOST)
+                .src_access_mask(A::HOST_WRITE)
+                .dst_stage_mask(S::COPY)
+                .dst_access_mask(A::TRANSFER_READ)
+                .buffer(up.buffer)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            let img_to_dst = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(if up.first_use {
+                    S::NONE
+                } else {
+                    S::FRAGMENT_SHADER
+                })
+                .src_access_mask(A::NONE)
+                .dst_stage_mask(S::COPY)
+                .dst_access_mask(A::TRANSFER_WRITE)
+                .old_layout(if up.first_use {
+                    vk::ImageLayout::UNDEFINED
+                } else {
+                    vk::ImageLayout::GENERAL
+                })
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(up.image)
+                .subresource_range(range)];
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default()
+                    .buffer_memory_barriers(&buf_in)
+                    .image_memory_barriers(&img_to_dst),
+            );
+            let copy_region = [vk::BufferImageCopy2::default()
+                .buffer_offset(0)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(layers)
+                .image_offset(vk::Offset3D::default())
+                .image_extent(vk::Extent3D {
+                    width: up.extent.width,
+                    height: up.extent.height,
+                    depth: 1,
+                })];
+            let copy_info = vk::CopyBufferToImageInfo2::default()
+                .src_buffer(up.buffer)
+                .dst_image(up.image)
+                .dst_image_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .regions(&copy_region);
+            d.cmd_copy_buffer_to_image2(cb, &copy_info);
+            let img_to_gen = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(S::COPY)
+                .src_access_mask(A::TRANSFER_WRITE)
+                .dst_stage_mask(S::FRAGMENT_SHADER)
+                .dst_access_mask(A::SHADER_SAMPLED_READ)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .image(up.image)
+                .subresource_range(range)];
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&img_to_gen),
+            );
+        }
+        if let Some(menu) = op.menu.as_ref() {
+            let barrier = if op.ui.is_some() {
+                &ui_to_menu
+            } else {
+                &to_draw
+            };
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(barrier),
+            );
+            super::composite::record(d, cb, menu);
+        }
         if let Some((buffer, to_copy, box_in, region, n)) = overlay.as_ref() {
             d.cmd_pipeline_barrier2(
                 cb,
@@ -611,6 +716,18 @@ impl Swapchain {
         self.want_hdr10 = want;
         let would = want && self.hdr10_capable;
         would != self.hdr10
+    }
+
+    /// Asks for vsync (`FIFO`) or immediate/mailbox at the next (re-)make.
+    /// Returns whether a re-make is due.
+    pub fn want_vsync(&mut self, want: bool) -> bool {
+        let changed = self.vsync != want;
+        self.vsync = want;
+        changed
+    }
+
+    pub fn is_vsync(&self) -> bool {
+        self.vsync
     }
 
     /// H26: how many flips the title may leave un-presented (handed to the

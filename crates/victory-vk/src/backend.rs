@@ -86,6 +86,13 @@ pub struct Backend {
     pub flip: std::sync::Mutex<Option<Flip>>,
     /// Wave B: [`Config::hdr`] (HDR10 output wanted, the display's levels).
     pub hdr: Option<crate::hdr::HdrLevels>,
+    /// Live VSync override (0 = keep attach_window's choice, 1 = off, 2 = on).
+    vsync_override: std::sync::atomic::AtomicU8,
+    /// Fast check for whether the in-game menu overlay is currently active.
+    menu_active: std::sync::atomic::AtomicBool,
+    /// Active alpha-blended in-game menu plane (composited on every flip,
+    /// including Frame Generation frames).
+    menu: std::sync::Mutex<Option<FlipMenu>>,
 }
 
 /// How long `present` waits for frame N-2 (pacing) or for every flip (a
@@ -178,6 +185,36 @@ pub struct FlipOverlay {
     /// swapchain of either B8G8R8A8 format), or an HDR10 swapchain's own
     /// 10-bit format (PQ at paper white, `crate::hdr::OverlayPq`).
     pub format: vk::Format,
+}
+
+/// A device-local `R8G8B8A8_UNORM` image holding our rendered in-game menu
+/// (`SAMPLED | TRANSFER_DST`), kept alive until the last flip naming it retires.
+pub struct MenuImage {
+    dev: Arc<Device>,
+    pub image: vk::Image,
+    memory: vk::DeviceMemory,
+    pub extent: vk::Extent2D,
+}
+
+impl Drop for MenuImage {
+    fn drop(&mut self) {
+        // SAFETY: owned by us; only dropped after every flip holding an Arc
+        // to it has retired.
+        unsafe {
+            self.dev.device.destroy_image(self.image, None);
+            self.dev.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Active in-game menu plane composited on top of every swapchain flip.
+/// `pending_upload` is consumed by the next flip so steady frames upload 0 bytes.
+pub struct FlipMenu {
+    pub image: Arc<MenuImage>,
+    /// Normalized destination `[left, top, right, bottom]` in `0..=1` of the swapchain.
+    pub dest: Option<[f32; 4]>,
+    /// Optional staging buffer to copy into `image` on the next flip (`(buf, first_use)`).
+    pub pending_upload: Option<(Arc<OverlayBuf>, bool)>,
 }
 
 /// A host-visible buffer for flip overlays ([`Backend::overlay_buffer`]).
@@ -561,6 +598,9 @@ impl Backend {
             submit,
             flip: std::sync::Mutex::new(None),
             hdr: cfg.hdr,
+            vsync_override: std::sync::atomic::AtomicU8::new(0),
+            menu_active: std::sync::atomic::AtomicBool::new(false),
+            menu: std::sync::Mutex::new(None),
         })
     }
 
@@ -903,6 +943,21 @@ impl Backend {
         if self.submit.take_stale() {
             f.stale = true;
         }
+        // Live VSync toggle from the in-game menu.
+        let vsync_ov = self
+            .vsync_override
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if vsync_ov != 0 {
+            let want = vsync_ov == 2;
+            if f.sc.want_vsync(want) {
+                tracing::info!(
+                    frame,
+                    vsync = want,
+                    "vk: live VSync change: remaking swapchain"
+                );
+                f.stale = true;
+            }
+        }
         // Wave B: the swapchain follows the scene plane, HDR10 while it is
         // PQ (and the surface has HDR10), SDR otherwise: a change re-makes
         // it as out-of-date does (every flip in flight passes first).
@@ -1065,8 +1120,7 @@ impl Backend {
                             dst_extent,
                             picture,
                             out,
-                            self.hdr
-                                .map_or_else(crate::hdr::paper_white, |l| l.paper_white_nits),
+                            crate::hdr::paper_white(),
                         )
                     });
                 hdr_said(out, ui.as_ref(), src.sampled, drawn.is_some());
@@ -1113,6 +1167,72 @@ impl Backend {
         // A PQ flip's lay-over takes the plane's place (it draws the plane
         // too); the two are never both there.
         let ui = ui.or(hdr_draw);
+        // Alpha-blended in-game menu plane (composited after `ui`, in both SDR
+        // and HDR10, and on every Frame Generation flip). Zero cost when closed.
+        let (menu_upload, menu_draw, menu_keep): (
+            Option<crate::device::present::MenuUpload>,
+            Option<crate::device::composite::CompositeDraw>,
+            Option<Box<dyn std::any::Any + Send + Sync>>,
+        ) = if self.menu_active.load(std::sync::atomic::Ordering::Relaxed) {
+            let taken = {
+                let mut mg = self.menu.lock().unwrap_or_else(|e| e.into_inner());
+                mg.as_mut()
+                    .map(|m| (m.image.clone(), m.dest, m.pending_upload.take()))
+            };
+            if let Some((img, dest, pending)) = taken {
+                let c = f
+                    .composite
+                    .get_or_insert_with(|| {
+                        crate::device::composite::Composite::new(&self.dev).map_err(|e| {
+                            tracing::warn!(error = %e, "vk: menu composite could not be made");
+                        })
+                    })
+                    .as_mut()
+                    .ok();
+                let plane = FlipPlane {
+                    image: img.image,
+                    extent: img.extent,
+                    format: vk::Format::R8G8B8A8_UNORM,
+                    src: None,
+                    dest,
+                    sampled: true,
+                    color_space: crate::hdr::COLOR_SPACE_SDR,
+                    keep: None,
+                };
+                if let Some((draw, views)) = c.and_then(|c| {
+                    c.prepare_overlay_plane(
+                        &plane,
+                        f.sc.images[index as usize],
+                        f.sc.format,
+                        dst_extent,
+                        f.sc.hdr10,
+                        crate::hdr::paper_white(),
+                    )
+                }) {
+                    let (upload, upload_buf) = match pending {
+                        Some((buf, first_use)) => (
+                            Some(crate::device::present::MenuUpload {
+                                buffer: buf.buffer(),
+                                image: img.image,
+                                extent: img.extent,
+                                first_use,
+                            }),
+                            Some(buf),
+                        ),
+                        None => (None, None),
+                    };
+                    let keep: Box<dyn std::any::Any + Send + Sync> =
+                        Box::new((views, img, upload_buf));
+                    (upload, Some(draw), Some(keep))
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
         let op = PresentOp {
             src: src.image,
             src_extent: src.extent,
@@ -1132,6 +1252,8 @@ impl Backend {
             color_space: src.color_space,
             pace: opts.pace,
             ui: ui.as_ref().map(|(draw, _, _)| *draw),
+            menu_upload,
+            menu: menu_draw,
             overlay: overlay.as_ref().map(|ov| OverlayCopy {
                 buffer: ov.buffer.buffer(),
                 offset: ov.offset,
@@ -1149,6 +1271,11 @@ impl Backend {
         let keep: Option<Box<dyn std::any::Any + Send + Sync>> = match overlay {
             Some(ov) => Some(Box::new((src.keep, ov.buffer))),
             None => src.keep,
+        };
+        // Hold the menu views, image, and staging buffer until this flip retires.
+        let keep: Option<Box<dyn std::any::Any + Send + Sync>> = match menu_keep {
+            Some(mk) => Some(Box::new((mk, keep))),
+            None => keep,
         };
         // And the interface plane's views, then its image (the tuple's
         // fields drop in order).
@@ -1218,6 +1345,119 @@ impl Backend {
             dev: self.dev.clone(),
             buf,
         }))
+    }
+
+    /// Allocates a device-local `R8G8B8A8_UNORM` image (`SAMPLED | TRANSFER_DST`)
+    /// for the alpha-blended in-game menu overlay.
+    pub fn menu_image(&self, width: u32, height: u32) -> Result<Arc<MenuImage>> {
+        let extent = vk::Extent2D {
+            width: width.max(1),
+            height: height.max(1),
+        };
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: valid image create info and dedicated device-local allocation.
+        unsafe {
+            let image = self
+                .dev
+                .device
+                .create_image(&info, None)
+                .map_err(|r| crate::error::Error::vk("vkCreateImage (menu)", r))?;
+            let req = self.dev.device.get_image_memory_requirements(image);
+            let Some(ty) = self
+                .dev
+                .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            else {
+                self.dev.device.destroy_image(image, None);
+                return Err(crate::error::Error::Other(
+                    "no device-local memory type for menu image".into(),
+                ));
+            };
+            let alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(ty);
+            let memory = match self.dev.device.allocate_memory(&alloc, None) {
+                Ok(m) => m,
+                Err(r) => {
+                    self.dev.device.destroy_image(image, None);
+                    return Err(crate::error::Error::vk("vkAllocateMemory (menu)", r));
+                }
+            };
+            if let Err(r) = self.dev.device.bind_image_memory(image, memory, 0) {
+                self.dev.device.destroy_image(image, None);
+                self.dev.device.free_memory(memory, None);
+                return Err(crate::error::Error::vk("vkBindImageMemory (menu)", r));
+            }
+            Ok(Arc::new(MenuImage {
+                dev: self.dev.clone(),
+                image,
+                memory,
+                extent,
+            }))
+        }
+    }
+
+    /// Sets or clears the alpha-blended in-game menu overlay composited onto
+    /// every flip (including Frame Generation frames).
+    pub fn set_menu(&self, menu: Option<FlipMenu>) {
+        let on = menu.is_some();
+        *self.menu.lock().unwrap_or_else(|e| e.into_inner()) = menu;
+        self.menu_active
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Requests a live VSync change (`true` = FIFO, `false` = immediate/mailbox);
+    /// takes effect on the next flip via a clean swapchain remake.
+    pub fn set_vsync(&self, on: bool) {
+        self.vsync_override
+            .store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Forces a swapchain remake on the next flip (used when live Frame
+    /// Generation changes the required extra swapchain image count).
+    pub fn request_swapchain_remake(&self) {
+        if let Some(f) = self.flip.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            f.stale = true;
+        }
+    }
+
+    /// Whether VSync is currently active on the swapchain (or requested live).
+    pub fn vsync(&self) -> bool {
+        match self
+            .vsync_override
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            1 => false,
+            2 => true,
+            _ => self
+                .flip
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|f| f.sc.is_vsync()),
+        }
+    }
+
+    /// Whether the swapchain is currently presenting in HDR10 (PQ).
+    pub fn is_hdr10(&self) -> bool {
+        self.flip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|f| f.sc.hdr10)
     }
 
     /// The swapchain's format, once a window is attached (read-only).

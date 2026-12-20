@@ -869,6 +869,69 @@ impl Composite {
         ))
     }
 
+    /// Composites a premultiplied SDR RGBA8 overlay plane (e.g. our in-game
+    /// menu) over `dst` (`format`, `extent`), working in both SDR (`Kind::Plane`)
+    /// and HDR10 (`Kind::HdrBlend` with PQ encoding at `paper_nits`).
+    pub fn prepare_overlay_plane(
+        &mut self,
+        plane: &FlipPlane,
+        dst: vk::Image,
+        format: vk::Format,
+        extent: vk::Extent2D,
+        hdr10: bool,
+        paper_nits: f32,
+    ) -> Option<(CompositeDraw, ViewsHold)> {
+        let full = [0, 0, extent.width as i32, extent.height as i32];
+        if !hdr10 {
+            return self.prepare(plane, dst, format, extent, full);
+        }
+        if !plane.sampled
+            || plane.extent.width == 0
+            || plane.extent.height == 0
+            || !self.filters(plane.format)
+        {
+            return None;
+        }
+        let (viewport, area) = place(full, plane.dest, extent)?;
+        let pipeline = self.pipeline_for(format, Kind::HdrBlend)?;
+        let (offset, scale) = window(plane.src, plane.extent);
+        let mut flags = HDR_HAS_UI | HDR_BLEND_PQ;
+        if srgb(plane.format) {
+            flags |= HDR_UI_LINEAR;
+        }
+        let push = HdrPush {
+            ui_rect: [viewport.x, viewport.y, viewport.width, viewport.height],
+            picture: [0.0, 0.0, extent.width as f32, extent.height as f32],
+            offset,
+            scale,
+            paper: paper_nits / crate::hdr::PQ_MAX_NITS,
+            flags,
+        };
+        let src_view = self.view(plane.image, plane.format, vk::ImageUsageFlags::SAMPLED)?;
+        let Some(dst_view) = self.view(dst, format, vk::ImageUsageFlags::COLOR_ATTACHMENT) else {
+            // SAFETY: just made; nothing uses it.
+            unsafe { self.dev.device.destroy_image_view(src_view, None) };
+            return None;
+        };
+        Some((
+            CompositeDraw {
+                pipeline,
+                layout: self.hdr_layout,
+                push_set: self.push_set,
+                src_view,
+                scene_view: Some(src_view),
+                dst_view,
+                viewport,
+                area,
+                push: PushData::Hdr(push),
+            },
+            ViewsHold {
+                dev: self.dev.clone(),
+                views: [src_view, dst_view, vk::ImageView::null()],
+            },
+        ))
+    }
+
     /// One flip's lay-over of `plane` into `dst` (a `format` image of
     /// `extent`, the picture blitted into `picture`), and the views the flip
     /// must hold until it has passed. `None` (plane 0 is shown alone) when
@@ -1214,6 +1277,8 @@ mod tests {
             acquired: vk::Semaphore::null(),
             done: vk::Semaphore::null(),
             ui: Some(draw),
+            menu_upload: None,
+            menu: None,
             overlay: None,
             watch: None,
             value: 0,
@@ -1565,6 +1630,8 @@ mod tests {
                 acquired: vk::Semaphore::null(),
                 done: vk::Semaphore::null(),
                 ui: Some(draw),
+                menu_upload: None,
+                menu: None,
                 overlay: None,
                 watch: None,
                 value: 0,

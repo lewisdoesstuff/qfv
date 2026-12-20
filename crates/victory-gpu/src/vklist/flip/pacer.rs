@@ -16,7 +16,7 @@
 //!
 //! `VICTORY_BENCH` always wins: a benchmark is never capped.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The sleep stops this long before the deadline; the clock is spun on from
@@ -152,46 +152,78 @@ fn begin_fine_timer() {
 #[cfg(not(windows))]
 fn begin_fine_timer() {}
 
-/// The process's pacer: `None` inside when no cap is on.
-static PACER: OnceLock<Option<Mutex<FramePacer>>> = OnceLock::new();
+/// The process's pacer: `None` inside when no cap is on, mutable live by the
+/// in-game menu (`set_fps_limit`).
+static PACER: Mutex<Option<FramePacer>> = Mutex::new(None);
+static PACER_INIT: std::sync::Once = std::sync::Once::new();
+static LIVE_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-fn from_environment() -> Option<Mutex<FramePacer>> {
-    let var = |k: &str| std::env::var(k).ok();
-    let bench = std::env::var_os("VICTORY_BENCH").is_some();
-    match choose(
-        var("VICTORY_FPS_LIMIT").as_deref(),
-        var("VICTORY_MAX_FPS").as_deref(),
-        bench,
-    ) {
-        Choice::Off => None,
-        Choice::BenchBypass { fps, variable } => {
-            tracing::info!(
-                fps,
-                "vk: frame rate cap ({variable}) ignored: VICTORY_BENCH is set, benchmarks are never capped"
-            );
-            None
+fn ensure_init() {
+    PACER_INIT.call_once(|| {
+        let var = |k: &str| std::env::var(k).ok();
+        let bench = std::env::var_os("VICTORY_BENCH").is_some();
+        match choose(
+            var("VICTORY_FPS_LIMIT").as_deref(),
+            var("VICTORY_MAX_FPS").as_deref(),
+            bench,
+        ) {
+            Choice::Off => {}
+            Choice::BenchBypass { fps, variable } => {
+                tracing::info!(
+                    fps,
+                    "vk: frame rate cap ({variable}) ignored: VICTORY_BENCH is set, benchmarks are never capped"
+                );
+            }
+            Choice::Cap { fps, variable } => {
+                begin_fine_timer();
+                tracing::info!(
+                    interval_us = FramePacer::new(fps).interval().as_micros() as u64,
+                    "vk: frame rate cap enabled ({variable}={fps})"
+                );
+                LIVE_FPS.store(
+                    (fps.round() as u32).clamp(1, 1000),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                *PACER.lock().unwrap_or_else(|e| e.into_inner()) = Some(FramePacer::new(fps));
+            }
         }
-        Choice::Cap { fps, variable } => {
-            begin_fine_timer();
-            tracing::info!(
-                interval_us = FramePacer::new(fps).interval().as_micros() as u64,
-                "vk: frame rate cap enabled ({variable}={fps})"
-            );
-            Some(Mutex::new(FramePacer::new(fps)))
-        }
+    });
+}
+
+/// Current live frame-rate cap in FPS (`0` = uncapped).
+pub(crate) fn current_fps_limit() -> u32 {
+    ensure_init();
+    LIVE_FPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Changes the frame-rate cap live (`0` = unlimited / uncapped).
+pub(crate) fn set_fps_limit(fps: u32) {
+    ensure_init();
+    if fps == 0 {
+        LIVE_FPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        *PACER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        tracing::info!("vk: live frame rate cap disabled (unlimited)");
+    } else {
+        let clamped = fps.clamp(1, 1000);
+        begin_fine_timer();
+        LIVE_FPS.store(clamped, std::sync::atomic::Ordering::Relaxed);
+        *PACER.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(FramePacer::new(f64::from(clamped)));
+        tracing::info!(fps = clamped, "vk: live frame rate cap set");
     }
 }
 
 /// Holds the calling thread to the cap after a flip was queued; returns at
 /// once if no cap is on.
 pub(super) fn pace() {
-    let Some(pacer) = PACER.get_or_init(from_environment) else {
+    ensure_init();
+    if LIVE_FPS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         return;
-    };
+    }
     // The schedule moves under the lock; the wait is outside it.
     let deadline = {
-        let mut p = pacer.lock().unwrap_or_else(|e| e.into_inner());
-        p.deadline(Instant::now())
+        let mut g = PACER.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_mut().and_then(|p| p.deadline(Instant::now()))
     };
     if let Some(deadline) = deadline {
         wait_until(deadline);

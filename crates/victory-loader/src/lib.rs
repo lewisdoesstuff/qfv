@@ -29,6 +29,8 @@ mod console_insn;
 mod crash;
 pub mod frame_rate;
 pub mod heap_feed_hook;
+/// Verified live RAGE9 graphics settings access (1.0.2.1 BLAKE3-anchored).
+pub mod live_settings;
 /// The map data store's null-loader guard and its H1/H2 diagnostics.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod mapdata_guard;

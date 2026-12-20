@@ -200,6 +200,33 @@ pub fn run(
         }
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::frame_rate::apply_asked(image.base(), size) };
+        // Verified live RAGE9 graphics settings for the in-game menu (all 12
+        // BLAKE3 anchors checked; automatically disabled on other builds).
+        // SAFETY: image stays mapped and no title code has run yet.
+        if unsafe { victory_loader::live_settings::verify_and_arm(image.base(), size) } {
+            fn map_field(
+                f: victory_gpu::menu::RageField,
+            ) -> victory_loader::live_settings::LiveField {
+                use victory_gpu::menu::RageField as R;
+                use victory_loader::live_settings::LiveField as L;
+                match f {
+                    R::SharpenEnabled => L::SharpenEnabled,
+                    R::MotionBlurScale => L::MotionBlurScale,
+                    R::SharpenIntensity => L::SharpenIntensity,
+                    R::LodScale => L::LodScale,
+                    R::TexLodGlobal => L::TexLodGlobal,
+                    R::VehicleLodBias => L::VehicleLodBias,
+                    R::SmallCull => L::SmallCull,
+                    R::MaxTexUpgrades => L::MaxTexUpgrades,
+                }
+            }
+            victory_gpu::menu::register_rage_hooks(victory_gpu::menu::RageLiveHooks {
+                read_bool: |f| victory_loader::live_settings::read_bool(map_field(f)),
+                write_bool: |f, v| victory_loader::live_settings::write_bool(map_field(f), v),
+                read_f32: |f| victory_loader::live_settings::read_f32(map_field(f)),
+                write_f32: |f, v| victory_loader::live_settings::write_f32(map_field(f), v),
+            });
+        }
         // The title's fence busy-wait (VICTORY_OPT_FENCE_WAIT, on for the
         // 1.0.2.1 build unless `=0`/`off`; from ka1qux/clancy-larp, GPL-3.0):
         // it sleeps on the fence word, woken by our fence stores.

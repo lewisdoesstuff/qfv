@@ -742,6 +742,30 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // While the in-game settings menu is open, route the first real pad's
+        // navigation to the menu and feed the title neutral inputs so it stays
+        // connected without moving the camera or triggering game actions.
+        #[cfg(windows)]
+        if victory_gpu::menu::is_open() {
+            if let Some(p) = pads.iter().flatten().next() {
+                victory_gpu::menu::feed_gamepad(p.buttons, p.left_x, p.left_y);
+            }
+            let any_pad = pads.iter().any(Option::is_some);
+            for (slot, pad) in pads.into_iter().enumerate() {
+                let neutral = pad.map(|_| Value::Pad(PadState::default()));
+                self.update(devices, slot, neutral, now, &mut events);
+            }
+            let fb = (!any_pad).then_some(Value::Pad(PadState::default()));
+            self.update(devices, FALLBACK, fb, now, &mut events);
+            self.update(
+                devices,
+                KEYBOARD,
+                Some(Value::Keys(Vec::new())),
+                now,
+                &mut events,
+            );
+            return events;
+        }
         let any_pad = pads.iter().any(Option::is_some);
         // `VICTORY_BENCH`: the route's pad over the first real pad, or
         // over the stand-in pad when there is none (None without it).

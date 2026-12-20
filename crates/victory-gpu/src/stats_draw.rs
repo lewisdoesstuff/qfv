@@ -93,6 +93,8 @@ pub(crate) enum Corner {
     BottomRight,
 }
 
+static LIVE_CORNER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xFF);
+
 impl Corner {
     /// `tl`, `tr`, `bl` or `br`; the top left for anything else.
     pub(crate) fn parse(v: Option<&str>) -> Corner {
@@ -103,6 +105,46 @@ impl Corner {
             _ => Corner::TopLeft,
         }
     }
+
+    pub(crate) fn as_u8(self) -> u8 {
+        match self {
+            Corner::TopLeft => 0,
+            Corner::TopRight => 1,
+            Corner::BottomLeft => 2,
+            Corner::BottomRight => 3,
+        }
+    }
+
+    pub(crate) fn from_u8(v: u8) -> Corner {
+        match v {
+            1 => Corner::TopRight,
+            2 => Corner::BottomLeft,
+            3 => Corner::BottomRight,
+            _ => Corner::TopLeft,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Corner::TopLeft => "Top Left",
+            Corner::TopRight => "Top Right",
+            Corner::BottomLeft => "Bottom Left",
+            Corner::BottomRight => "Bottom Right",
+        }
+    }
+}
+
+pub(crate) fn live_corner() -> Corner {
+    let v = LIVE_CORNER.load(std::sync::atomic::Ordering::Relaxed);
+    if v != 0xFF {
+        Corner::from_u8(v)
+    } else {
+        Config::get().corner
+    }
+}
+
+pub(crate) fn set_live_corner(c: Corner) {
+    LIVE_CORNER.store(c.as_u8(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// What the switches say (the level is not here: F8 changes it, `stats::level`).

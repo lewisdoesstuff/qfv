@@ -1019,6 +1019,20 @@ fn meter_present() {
     crate::frame_line::vk_presented(hwnd);
 }
 
+/// Live frame-rate pacer controls exposed to the in-game menu.
+pub(crate) fn current_fps_limit() -> u32 {
+    pacer::current_fps_limit()
+}
+
+pub(crate) fn set_fps_limit(fps: u32) {
+    pacer::set_fps_limit(fps);
+}
+
+/// The attached flip window handle (for live display-mode toggling).
+pub(crate) fn flip_hwnd() -> Option<isize> {
+    attached_window()
+}
+
 /// The window's handle, once the swap chain is on it.
 fn attached_window() -> Option<isize> {
     let w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -1185,6 +1199,7 @@ fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
     // 1080p window drew dots of 4 pixels, not 2.)
     let image = b.swapchain_extent().unwrap_or(extent);
     let mut config = *crate::stats_draw::Config::get();
+    config.corner = crate::stats_draw::live_corner();
     config.scale = Some(overlay_scale(&config, extent, image));
     let mut guard = vk_overlay();
     let v = guard.get_or_insert_with(VkOverlay::default);
@@ -1462,6 +1477,22 @@ fn flip(
         skip("no window");
         return None;
     }
+    // Note frame duration for the in-game menu header and update the alpha-blended
+    // menu overlay plane (zero cost when closed).
+    {
+        static LAST_FLIP: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let now = std::time::Instant::now();
+        let mut g = LAST_FLIP.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = *g {
+            crate::menu::note_frame_us(
+                now.duration_since(prev)
+                    .as_micros()
+                    .min(u128::from(u32::MAX)) as u32,
+            );
+        }
+        *g = Some(now);
+    }
+    crate::menu::flip_step(b, extent);
     let src = FlipSource {
         image: tex.image,
         extent,

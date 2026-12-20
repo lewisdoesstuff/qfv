@@ -360,16 +360,16 @@ pub(crate) fn filled(bar_w: i32, fraction: f32) -> i32 {
 // ---- Cursive QFV mark rasterizer + emissive calligraphic reveal ----------
 
 /// Aspect ratio of QFV's viewBox (`28 -760 2021 1033`).
-const QFV_ASPECT: f32 = 1.956;
-const QFV_VB_X: f32 = 28.0;
-const QFV_VB_Y: f32 = -760.0;
-const QFV_VB_W: f32 = 2021.0;
-const QFV_VB_H: f32 = 1033.0;
+pub(crate) const QFV_ASPECT: f32 = 1.956;
+pub(crate) const QFV_VB_X: f32 = 28.0;
+pub(crate) const QFV_VB_Y: f32 = -760.0;
+pub(crate) const QFV_VB_W: f32 = 2021.0;
+pub(crate) const QFV_VB_H: f32 = 1033.0;
 
 /// The QFV wordmark outlines (Kaushan Script capitals, Copyright (c) 2011
 /// Pablo Impallari and Igino Marini, SIL Open Font License 1.1; matches
 /// `apps/victory-launcher/src/ui/icons.rs`).
-const QFV_PATH: &str = "
+pub(crate) const QFV_PATH: &str = "
 M597 -728 Q614 -720 633 -708 Q652 -695 668 -682 Q684 -668 695 -656 Q706 -643 706 -636
 Q692 -639 676 -641 Q659 -643 644 -643 Q590 -643 539 -620 Q488 -596 442 -552
 Q396 -508 358 -444 Q319 -381 291 -301 Q268 -234 254 -168 Q240 -103 240 -59 Q240 -3 263 -1

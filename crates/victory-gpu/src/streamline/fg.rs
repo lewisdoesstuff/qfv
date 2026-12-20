@@ -158,16 +158,65 @@ pub fn wanted() -> bool {
     asked().multiplier != 0 || crate::ab::bit("VICTORY_DLSS_G").is_some()
 }
 
-/// The switch as of this flip (`VICTORY_DLSS_G`, or its A/B bit).
+/// Live Frame Generation multiplier override (`u32::MAX` = use env/AB, `0` = off,
+/// `2`/`3`/`4` = 2x/3x/4x).
+static LIVE_MULT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The switch as of this flip (`VICTORY_DLSS_G`, its A/B bit, or live menu override).
 fn switch_on() -> bool {
-    crate::toggled!("VICTORY_DLSS_G")
+    match LIVE_MULT.load(Relaxed) {
+        u32::MAX => crate::toggled!("VICTORY_DLSS_G"),
+        0 => false,
+        _ => true,
+    }
 }
 
 /// The multiplier asked for (2 when only the A/B turned it on).
 fn multiplier() -> u32 {
-    match asked().multiplier {
-        0 => 2,
-        m => m,
+    match LIVE_MULT.load(Relaxed) {
+        u32::MAX => match asked().multiplier {
+            0 => 2,
+            m => m,
+        },
+        0 => 0,
+        m => m.clamp(2, 4),
+    }
+}
+
+/// Whether NGX Frame Generation is ready on this card (so the menu can toggle it live).
+pub fn ready() -> bool {
+    READY.load(Relaxed)
+}
+
+/// Maximum total frame multiplier the card supports (e.g. 2 on RTX 40, 4 on RTX 50).
+pub fn max_multiplier() -> u32 {
+    if !READY.load(Relaxed) {
+        return 1;
+    }
+    (MAX_GEN.load(Relaxed).clamp(1, 3)) + 1
+}
+
+/// Current live multiplier: `0` (off), `2`, `3`, or `4`.
+pub fn current_multiplier() -> u32 {
+    if !switch_on() {
+        0
+    } else {
+        multiplier().min(max_multiplier())
+    }
+}
+
+/// Sets DLSS Frame Generation live (`0` = off, `2`/`3`/`4` = multiplier) and
+/// updates swapchain extra-present count (remaking swapchain if needed).
+pub fn set_live_multiplier(mult: u32) {
+    let clamped = match mult {
+        0 => 0,
+        m => m.clamp(2, max_multiplier().max(2)),
+    };
+    LIVE_MULT.store(clamped, Relaxed);
+    let extra = clamped.saturating_sub(1).min(3);
+    victory_vk::fg::set_extra_presents(extra);
+    if let Some(b) = crate::backend::vk_if_made() {
+        b.request_swapchain_remake();
     }
 }
 
@@ -213,13 +262,23 @@ fn before_window() {
 
 /// The device was made and handed to Streamline (SR is ready): NGX is
 /// started on it, the feature's support asked and the device's extensions
-/// checked. Any failure leaves frame generation off (said once).
+/// checked. Pre-initializes silently when `nvngx_dlssg.dll` is present (unless
+/// `VICTORY_DLSS_G_PRELOAD=0`) so the in-game menu can enable FG live; zero
+/// GPU images or NGX feature handles are allocated until FG is armed.
 pub(crate) fn device_made(dev: &victory_vk::device::Device, model_dir: &std::path::Path) {
-    if !wanted() {
+    let explicitly_wanted = wanted();
+    let preload = !explicitly_wanted
+        && !std::env::var("VICTORY_DLSS_G_PRELOAD").is_ok_and(|v| v.trim() == "0")
+        && model_dir.join(FG_SIGNED[0]).is_file();
+    if !explicitly_wanted && !preload {
         return;
     }
     if let Err(why) = start(dev, model_dir) {
-        give_up(&why);
+        if explicitly_wanted {
+            give_up(&why);
+        } else {
+            tracing::info!("DLSS-G preload skipped: {why}");
+        }
     }
 }
 
@@ -297,16 +356,24 @@ fn start(dev: &victory_vk::device::Device, model_dir: &std::path::Path) -> Resul
         m + 1,
         if METER.load(Relaxed) { "present metering" } else { "CPU" }
     );
-    println!(
-        "dlss-g         frame generation {}x ({} generated per frame, {} pacing)",
-        m + 1,
-        m,
-        if METER.load(Relaxed) {
-            "metered"
-        } else {
-            "CPU"
-        }
-    );
+    if switch_on() {
+        println!(
+            "dlss-g         frame generation {}x ({} generated per frame, {} pacing)",
+            m + 1,
+            m,
+            if METER.load(Relaxed) {
+                "metered"
+            } else {
+                "CPU"
+            }
+        );
+    } else {
+        tracing::info!(
+            max_multiplier = max_multiplier(),
+            metering = METER.load(Relaxed),
+            "DLSS-G preloaded (off; ready for live toggle in F1 menu)"
+        );
+    }
     Ok(())
 }
 
