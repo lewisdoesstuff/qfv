@@ -1,111 +1,242 @@
-//! The window: a Play tab (paths, shader warming, the launch bar) and a
-//! Settings tab (graphics presets and switches, advanced options).
+//! The launcher's state and what it does: settings, the shader jobs, the
+//! game, the checks. The window (`ui`) reads it and calls into it; nothing
+//! here draws.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
-use eframe::egui::{self, RichText};
+use rune::{TextEdit, Tx};
+use rune_kit::{NumberFieldState, SelectState};
 
 use crate::bar;
 use crate::bindings;
 use crate::cache_check;
-use crate::config::{
-    self, FpsCap, FpsLimit, HdrMode, PresentMode, Preset, Resolution, Settings, ShaderMode,
-};
-use crate::dlss::{self, DlssFrameGen, DlssMode, DlssPreset};
+use crate::config::{self, Settings, ShaderMode};
+use crate::dlss::{self, DlssFrameGen};
 use crate::game_settings;
-use crate::graphics::{self, GraphicsPreset, Upscaler, WaterReflectionRes};
 use crate::launch;
 use crate::preset;
 use crate::process::{self, Output, Running};
-use crate::progress::{self, group};
-use crate::theme::{self, Theme, color, icon};
+use crate::progress;
+use crate::stage;
 
 /// Output lines kept for the console.
 const LOG_LINES: usize = 4000;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tone {
+/// Output lines the console shows (the newest).
+pub const LOG_SHOWN: usize = 400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
     Info,
     Success,
     Warning,
     Error,
 }
 
-struct Message {
-    tone: Tone,
-    text: String,
+pub struct Message {
+    pub tone: Tone,
+    pub text: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
     Play,
-    Settings,
+    Display,
+    Graphics,
+    Controls,
+    Advanced,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 5] = [
+        Tab::Play,
+        Tab::Display,
+        Tab::Graphics,
+        Tab::Controls,
+        Tab::Advanced,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Play => "Play",
+            Tab::Display => "Display",
+            Tab::Graphics => "Graphics",
+            Tab::Controls => "Controls",
+            Tab::Advanced => "Advanced",
+        }
+    }
+
+    /// The tab's name in element keys.
+    pub fn id(self) -> &'static str {
+        match self {
+            Tab::Play => "play",
+            Tab::Display => "display",
+            Tab::Graphics => "graphics",
+            Tab::Controls => "controls",
+            Tab::Advanced => "advanced",
+        }
+    }
 }
 
 /// How long a stopped warm or translation gets to save what it has made
 /// before it is ended.
 const STOP_GRACE: Duration = Duration::from_secs(120);
 
-struct WarmJob {
-    run: Running,
-    state: progress::Job,
-    mode: ShaderMode,
+pub struct WarmJob {
+    /// The child (none in a snapshot scene).
+    pub run: Option<Running>,
+    pub state: progress::Job,
+    pub mode: ShaderMode,
     /// The file that asks the child to stop where it is, saving what it has.
-    stop_file: PathBuf,
+    pub stop_file: PathBuf,
     /// A stop was asked and the child is saving.
-    stopping: Option<Stop>,
+    pub stopping: Option<Stop>,
     /// Started by Play ("Prepare shaders"): the game starts when it ends
     /// well.
-    then_play: bool,
+    pub then_play: bool,
+    pub started: Instant,
 }
 
-struct Stop {
-    at: Instant,
+pub struct Stop {
+    pub at: Instant,
     /// Start the game once the child has ended ("Stop & Play Now").
-    then_play: bool,
+    pub then_play: bool,
 }
+
+/// A started game.
+pub struct Game {
+    /// The child (none in a snapshot scene).
+    pub run: Option<Running>,
+    pub started: Instant,
+    pub log: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PathField {
+    Game,
+    Victory,
+    Cache,
+    Data,
+    /// The custom shader list (a file).
+    List,
+}
+
+/// What the window shows that comes from the disk, looked up outside the
+/// view (which only reads): the folders' checks, the shader list, the
+/// DLSS files.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Facts {
+    pub game: config::GameCheck,
+    /// `victory.exe` as Play would start it, if found.
+    pub victory_exe: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    /// The chosen shader list and what it says of itself.
+    pub list: Option<PathBuf>,
+    pub list_info: Option<Result<preset::ListInfo, String>>,
+    /// The pipeline blob's line ("Pipeline cache: 120 MB, 2 h ago").
+    pub blob: String,
+    /// The folder holding the DLSS files.
+    pub sdk: Option<PathBuf>,
+    pub sdk_rr: bool,
+    pub sdk_fg: bool,
+    /// `settings.xml`, when the data folder is known.
+    pub settings_xml: Option<String>,
+    /// The bindings file in use, and its text.
+    pub bindings_path: Option<PathBuf>,
+    pub bindings_text: String,
+    /// `extra_env` lines that are not `KEY=VALUE`.
+    pub env_errors: Vec<String>,
+}
+
+/// The text fields' editors (Rune keeps a caret and an undo history in
+/// each); their text is copied into `Settings` as it changes.
+pub struct Fields {
+    pub game_dir: TextEdit,
+    pub victory_exe: TextEdit,
+    pub cache_dir: TextEdit,
+    pub data_dir: TextEdit,
+    pub extra_env: TextEdit,
+    pub custom_width: NumberFieldState,
+    pub custom_height: NumberFieldState,
+}
+
+impl Fields {
+    fn of(s: &Settings) -> Fields {
+        Fields {
+            game_dir: TextEdit::new(s.game_dir.clone()),
+            victory_exe: TextEdit::new(s.victory_exe.clone()),
+            cache_dir: TextEdit::new(s.cache_dir.clone()),
+            data_dir: TextEdit::new(s.data_dir.clone()),
+            extra_env: TextEdit::new(s.extra_env.clone()),
+            custom_width: NumberFieldState::new(Some(s.custom_width as f64)),
+            custom_height: NumberFieldState::new(Some(s.custom_height as f64)),
+        }
+    }
+}
+
+/// Wakes the window from another thread.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct App {
-    tab: Tab,
-    s: Settings,
+    pub tab: Tab,
+    pub s: Settings,
     saved: Settings,
     changed_at: Option<Instant>,
     settings_path: PathBuf,
-    launcher_dir: PathBuf,
-    theme: Theme,
-    cores: usize,
-    message: Option<Message>,
-    warm: Option<WarmJob>,
+    pub launcher_dir: PathBuf,
+    pub cores: usize,
+    pub message: Option<Message>,
+    pub warm: Option<WarmJob>,
     /// The last warm's state, kept to show how it ended.
-    last_warm: Option<progress::Job>,
-    game: Option<Running>,
-    log: VecDeque<String>,
-    log_title: String,
-    output_open: bool,
+    pub last_warm: Option<progress::Job>,
+    pub game: Option<Game>,
+    pub log: VecDeque<String>,
+    pub log_title: String,
+    pub output_open: bool,
     counter: preset::Counter,
-    title_bar_styled: bool,
     /// The NVIDIA DLSS files' download, written by its thread.
-    dlss_download: dlss::Shared,
+    pub dlss_download: dlss::Shared,
     /// Why the last download failed (shown by its button).
-    dlss_error: Option<String>,
-    /// The folder holding the DLSS files, as of `sdk_checked`.
-    sdk: Option<PathBuf>,
-    sdk_checked: Option<Instant>,
+    pub dlss_error: Option<String>,
     /// The Resizable BAR check's verdict, once its thread has answered.
-    bar: Option<bar::Verdict>,
-    bar_rx: Option<std::sync::mpsc::Receiver<bar::Verdict>>,
+    pub bar: Option<bar::Verdict>,
+    bar_rx: Option<Receiver<bar::Verdict>>,
     /// `victory warm --status` for the game as Play would start it.
     check: cache_check::Checker,
+    /// The check's answer as the window shows it.
+    pub cache: Option<cache_check::Status>,
+    pub cache_checking: bool,
+    /// A check runs or is about to: poll again soon.
+    cache_wait: bool,
     /// Play was pressed before the check had answered: decide when it does.
     play_when_checked: bool,
+    pub facts: Facts,
+    /// The settings `facts` was looked up for, and when.
+    facts_for: Option<(Settings, Instant)>,
+    pub fields: Fields,
+    /// Which menus are open, by their key.
+    pub selects: HashMap<&'static str, SelectState>,
+    /// "Default Vulkan environment" is unfolded.
+    pub defaults_open: bool,
+    /// Wakes the window (a child's output, a finished check or dialog).
+    wake: Option<Wake>,
+    /// File dialogs' answers (each dialog has its own thread).
+    picks: (Sender<(PathField, String)>, Receiver<(PathField, String)>),
+    /// A snapshot scene or a test: nothing is read from or written to the
+    /// disk and no thread is started; `facts` stays as it was set.
+    pub fixture: bool,
+    /// The lighting and effects are on (`VICTORY_LAUNCHER_FX=0` turns them
+    /// off).
+    pub fx: bool,
+    closed: bool,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let theme = theme::apply(&cc.egui_ctx);
+    pub fn new() -> Self {
         let launcher_dir = config::exe_dir();
         let settings_path = launcher_dir.join(config::FILE);
         let (s, message) = match Settings::load(&settings_path) {
@@ -118,16 +249,35 @@ impl App {
                 }),
             ),
         };
+        let mut app = App::with(s, launcher_dir, settings_path);
+        app.message = message;
+        app
+    }
+
+    /// The state for a snapshot scene or a test: default settings, no disk,
+    /// no threads.
+    pub fn fixture() -> Self {
+        let mut app = App::with(
+            Settings::default(),
+            PathBuf::from(r"C:\Games\QFV"),
+            PathBuf::from(r"C:\Games\QFV").join(config::FILE),
+        );
+        app.fixture = true;
+        app.cores = 16;
+        app
+    }
+
+    fn with(s: Settings, launcher_dir: PathBuf, settings_path: PathBuf) -> Self {
         App {
             tab: Tab::Play,
             saved: s.clone(),
+            fields: Fields::of(&s),
             s,
             changed_at: None,
             settings_path,
             launcher_dir,
-            theme,
             cores: std::thread::available_parallelism().map_or(8, |n| n.get()),
-            message,
+            message: None,
             warm: None,
             last_warm: None,
             game: None,
@@ -135,31 +285,49 @@ impl App {
             log_title: String::new(),
             output_open: false,
             counter: preset::Counter::default(),
-            title_bar_styled: false,
             dlss_download: dlss::Shared::default(),
             dlss_error: None,
-            sdk: None,
-            sdk_checked: None,
             bar: None,
-            bar_rx: Some(Self::start_bar_check(&cc.egui_ctx)),
+            bar_rx: None,
             check: cache_check::Checker::default(),
+            cache: None,
+            cache_checking: false,
+            cache_wait: false,
             play_when_checked: false,
+            facts: Facts::default(),
+            facts_for: None,
+            selects: HashMap::new(),
+            defaults_open: false,
+            wake: None,
+            picks: channel(),
+            fixture: false,
+            fx: std::env::var("VICTORY_LAUNCHER_FX").map_or(true, |v| v.trim() != "0"),
+            closed: false,
+        }
+    }
+
+    /// The window is up: `wake` wakes it from other threads. Starts the
+    /// Resizable BAR check.
+    pub fn attach(&mut self, wake: Wake) {
+        self.wake = Some(wake);
+        if !self.fixture && self.bar.is_none() && self.bar_rx.is_none() {
+            self.bar_rx = Some(self.start_bar_check());
         }
     }
 
     /// The Resizable BAR / Above 4G Decoding check, on a thread (it loads
     /// Vulkan and asks Windows for the card's resources).
-    fn start_bar_check(ctx: &egui::Context) -> std::sync::mpsc::Receiver<bar::Verdict> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = ctx.clone();
+    fn start_bar_check(&self) -> Receiver<bar::Verdict> {
+        let (tx, rx) = channel();
+        let wake = self.notifier();
         std::thread::spawn(move || {
             let _ = tx.send(bar::check());
-            ctx.request_repaint();
+            wake();
         });
         rx
     }
 
-    fn say(&mut self, tone: Tone, text: impl Into<String>) {
+    pub fn say(&mut self, tone: Tone, text: impl Into<String>) {
         self.message = Some(Message {
             tone,
             text: text.into(),
@@ -174,19 +342,63 @@ impl App {
             .unwrap_or_else(|| self.launcher_dir.clone())
     }
 
-    /// The DLSS files' folder, looked for again at most every two seconds.
-    fn refresh_sdk(&mut self) {
-        if self
-            .sdk_checked
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
-        {
-            self.sdk = dlss::locate_sdk(&self.s.extra_env, &self.exe_dir());
-            self.sdk_checked = Some(Instant::now());
+    /// Looks up what the window shows from the disk: at once after a
+    /// setting changed, else at most every two seconds (the DLSS files and
+    /// the game folder can appear while the window is open).
+    fn refresh_facts(&mut self) -> bool {
+        if self.fixture {
+            return false;
         }
+        let due = match &self.facts_for {
+            Some((s, at)) => *s != self.s || at.elapsed() > Duration::from_secs(2),
+            None => true,
+        };
+        if !due {
+            return false;
+        }
+        let exe_dir = self.exe_dir();
+        let cache = self.cache_dir();
+        let list = preset::list_path(&self.s, &self.launcher_dir, cache.as_deref());
+        let list_info = list.as_deref().map(|p| self.counter.get(p));
+        let sdk = dlss::locate_sdk(&self.s.extra_env, &exe_dir);
+        let bindings_path = bindings::local_path().filter(|p| p.is_file()).or_else(|| {
+            bindings::shipped_candidates(&[&exe_dir, &self.launcher_dir])
+                .into_iter()
+                .find(|p| p.is_file())
+        });
+        let bindings_text = bindings_path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| bindings::TEMPLATE.to_owned());
+        let facts = Facts {
+            game: config::check_game_dir(&self.s.game_dir),
+            victory_exe: self.victory_exe(),
+            blob: preset::cache_status(cache.as_deref(), SystemTime::now()),
+            cache_dir: cache,
+            list,
+            list_info,
+            sdk_rr: sdk.as_deref().is_some_and(dlss::dir_has_rr),
+            sdk_fg: sdk.as_deref().is_some_and(dlss::dir_has_fg),
+            sdk,
+            settings_xml: launch::data_dir(&self.s)
+                .map(|d| game_settings::path(&d).display().to_string()),
+            bindings_path,
+            bindings_text,
+            env_errors: launch::parse_overrides(&self.s.extra_env).1,
+        };
+        self.facts_for = Some((self.s.clone(), Instant::now()));
+        let changed = facts != self.facts;
+        self.facts = facts;
+        changed
+    }
+
+    /// Looks the facts up again on the next poll (the DLSS files arrived).
+    fn forget_facts(&mut self) {
+        self.facts_for = None;
     }
 
     /// "Download NVIDIA DLSS SDK".
-    fn start_dlss_download(&mut self, ctx: &egui::Context) {
+    pub fn start_dlss_download(&mut self) {
         let Some(root) = dlss::install_root() else {
             self.say(
                 Tone::Error,
@@ -195,25 +407,33 @@ impl App {
             return;
         };
         self.dlss_error = None;
-        if let Err(e) = dlss::start_download(&self.dlss_download, &root, Self::notifier(ctx)) {
+        if let Err(e) = dlss::start_download(&self.dlss_download, &root, self.notifier()) {
             self.say(Tone::Error, e);
         }
     }
 
+    /// Whether the download runs, and the latest thing it said.
+    pub fn dlss_progress(&self) -> (bool, String) {
+        self.dlss_download
+            .lock()
+            .map(|d| (d.phase == dlss::Phase::Running, d.status.clone()))
+            .unwrap_or((false, String::new()))
+    }
+
     /// A finished download: say how it went, and look for the files again.
-    fn finish_dlss_download(&mut self) {
+    fn finish_dlss_download(&mut self) -> bool {
         let phase = {
             let Ok(mut d) = self.dlss_download.lock() else {
-                return;
+                return false;
             };
             match d.phase {
                 dlss::Phase::Done | dlss::Phase::Failed(_) => {
                     std::mem::replace(&mut d.phase, dlss::Phase::Idle)
                 }
-                _ => return,
+                _ => return false,
             }
         };
-        self.sdk_checked = None;
+        self.forget_facts();
         match phase {
             dlss::Phase::Done => {
                 self.dlss_error = None;
@@ -231,10 +451,14 @@ impl App {
             }
             _ => {}
         }
+        true
     }
 
     /// "Edit bindings.ini": the user's copy is made first if there is none.
-    fn edit_bindings(&mut self) {
+    pub fn edit_bindings(&mut self) {
+        if self.fixture {
+            return;
+        }
         let Some(local) = bindings::local_path() else {
             self.say(Tone::Error, "%LOCALAPPDATA% is not set.");
             return;
@@ -262,12 +486,18 @@ impl App {
                     ),
                 };
                 self.say(Tone::Info, msg);
+                self.forget_facts();
             }
             Err(e) => self.say(Tone::Error, format!("{}: {e}", local.display())),
         }
     }
 
     fn save_now(&mut self) {
+        if self.fixture {
+            self.saved = self.s.clone();
+            self.changed_at = None;
+            return;
+        }
         match self.s.save(&self.settings_path) {
             Ok(()) => self.saved = self.s.clone(),
             Err(e) => self.say(Tone::Error, format!("Couldn't save settings: {e}")),
@@ -275,16 +505,20 @@ impl App {
         self.changed_at = None;
     }
 
-    /// Saves a moment after the last change (not on every keystroke).
-    fn autosave(&mut self) {
+    /// Saves a moment after the last change (not on every keystroke). The
+    /// time left until then, when a save is waiting.
+    fn autosave(&mut self) -> Option<Duration> {
+        const AFTER: Duration = Duration::from_millis(800);
         if self.s == self.saved {
             self.changed_at = None;
-            return;
+            return None;
         }
         let at = *self.changed_at.get_or_insert_with(Instant::now);
-        if at.elapsed() >= Duration::from_millis(800) {
+        if at.elapsed() >= AFTER {
             self.save_now();
+            return None;
         }
+        Some(AFTER - at.elapsed())
     }
 
     fn victory_exe(&self) -> Option<PathBuf> {
@@ -306,7 +540,7 @@ impl App {
         let Some(exe) = self.victory_exe().filter(|p| p.is_file()) else {
             self.say(
                 Tone::Error,
-                "victory.exe not found. Put it next to the launcher or choose it under Setup.",
+                "victory.exe not found. Put it next to the launcher or choose it under Advanced.",
             );
             return None;
         };
@@ -322,14 +556,17 @@ impl App {
         Some((exe, cwd))
     }
 
-    fn notifier(ctx: &egui::Context) -> Arc<dyn Fn() + Send + Sync> {
-        let ctx = ctx.clone();
-        Arc::new(move || ctx.request_repaint_after(Duration::from_millis(100)))
+    /// Wakes the window, for another thread to call.
+    fn notifier(&self) -> Wake {
+        self.wake.clone().unwrap_or_else(|| Arc::new(|| {}))
     }
 
     /// Starts what the Shaders card is set to: a warm of the chosen list, or
     /// the pre-translation of `shaders.rpf`.
-    fn start_shader_job(&mut self, ctx: &egui::Context) {
+    pub fn start_shader_job(&mut self) {
+        if self.fixture {
+            return;
+        }
         if self.game.is_some() {
             self.say(Tone::Warning, "Stop the game before warming shaders.");
             return;
@@ -337,7 +574,7 @@ impl App {
         let mode = self.s.shader_mode;
         // "Precompile everything" is "Prepare shaders" with the PSO book.
         if mode == ShaderMode::Full {
-            return self.start_prepare(ctx, false);
+            return self.start_prepare(false);
         }
         let cache = self.cache_dir();
         let list = preset::list_path(&self.s, &self.launcher_dir, cache.as_deref());
@@ -403,7 +640,7 @@ impl App {
             log: logs.join(log),
             output: Output::Pipe,
         };
-        match process::spawn(&spec, Self::notifier(ctx)) {
+        match process::spawn(&spec, self.notifier()) {
             Ok(run) => {
                 self.log.clear();
                 self.log_title = title.into();
@@ -411,12 +648,13 @@ impl App {
                 self.message = None;
                 self.last_warm = None;
                 self.warm = Some(WarmJob {
-                    run,
+                    run: Some(run),
                     state: progress::Job::new(mode),
                     mode,
                     stop_file,
                     stopping: None,
                     then_play: false,
+                    started: Instant::now(),
                 });
             }
             Err(e) => self.say(
@@ -429,7 +667,7 @@ impl App {
     /// Asks the running warm or translation to stop where it is. It saves
     /// what it has made and ends by itself, which [`App::poll`] notices;
     /// `then_play` starts the game then.
-    fn request_stop(&mut self, then_play: bool) {
+    pub fn request_stop(&mut self, then_play: bool) {
         let Some(job) = &mut self.warm else {
             return;
         };
@@ -441,8 +679,10 @@ impl App {
                     then_play,
                 });
                 // No way to ask: end it (what it saved already stays).
-                if std::fs::write(&job.stop_file, b"stop").is_err() {
-                    job.run.stop();
+                if let Some(run) = &mut job.run
+                    && std::fs::write(&job.stop_file, b"stop").is_err()
+                {
+                    run.stop();
                 }
             }
         }
@@ -458,10 +698,12 @@ impl App {
 
     /// Ends the child now. What it saved already stays; the pipelines it was
     /// compiling are lost.
-    fn cancel_warm(&mut self) {
+    pub fn cancel_warm(&mut self) {
         if let Some(mut job) = self.warm.take() {
-            job.run.stop();
-            let _ = std::fs::remove_file(&job.stop_file);
+            if let Some(run) = &mut job.run {
+                run.stop();
+                let _ = std::fs::remove_file(&job.stop_file);
+            }
             self.push_log("--- ended ---".into());
             self.say(
                 Tone::Warning,
@@ -491,17 +733,28 @@ impl App {
         ))
     }
 
-    /// The check's answer for the game as Play would start it now.
-    fn cache_state(&self) -> Option<&cache_check::Status> {
-        self.check_key()
+    /// Copies the check's answer for the game as Play would start it now to
+    /// where the window reads it. `true` when it changed.
+    fn publish_cache(&mut self) -> bool {
+        if self.fixture {
+            return false;
+        }
+        let state = self
+            .check_key()
             .and_then(|k| self.check.status(&k).or(self.check.last()))
+            .cloned();
+        let checking = self.check.running();
+        let changed = state != self.cache || checking != self.cache_checking;
+        self.cache = state;
+        self.cache_checking = checking;
+        changed
     }
 
     /// "Prepare shaders": every compute pipeline, the chosen list and the
     /// runs' record, in resumable child batches; `then_play` starts the game
     /// when it ends well ("Launch Now" is offered at the core either way).
-    fn start_prepare(&mut self, ctx: &egui::Context, then_play: bool) {
-        if self.game.is_some() || self.warm.is_some() {
+    pub fn start_prepare(&mut self, then_play: bool) {
+        if self.fixture || self.game.is_some() || self.warm.is_some() {
             return;
         }
         let lists = self.prepare_lists();
@@ -522,7 +775,7 @@ impl App {
             log: logs.join("victory-warm-latest.log"),
             output: Output::Pipe,
         };
-        match process::spawn(&spec, Self::notifier(ctx)) {
+        match process::spawn(&spec, self.notifier()) {
             Ok(run) => {
                 self.log.clear();
                 self.log_title = "Preparing shaders".into();
@@ -539,12 +792,13 @@ impl App {
                     },
                 );
                 self.warm = Some(WarmJob {
-                    run,
+                    run: Some(run),
                     state: progress::Job::new(ShaderMode::Warm),
                     mode: ShaderMode::Warm,
                     stop_file,
                     stopping: None,
                     then_play,
+                    started: Instant::now(),
                 });
             }
             Err(e) => self.say(
@@ -557,7 +811,10 @@ impl App {
     /// Play: the shader cache checked first (when "Prepare shaders before
     /// Play" is on) and prepared if it is not warm for this game, else the
     /// game.
-    fn start_game(&mut self, ctx: &egui::Context) {
+    pub fn start_game(&mut self) {
+        if self.fixture {
+            return;
+        }
         if self.warm.is_some() {
             self.say(
                 Tone::Warning,
@@ -566,15 +823,15 @@ impl App {
             return;
         }
         if !self.s.auto_prepare {
-            return self.launch_game(ctx);
+            return self.launch_game();
         }
         let Some(key) = self.check_key() else {
             // No exe: `launch_game` says so.
-            return self.launch_game(ctx);
+            return self.launch_game();
         };
         match self.check.status(&key) {
-            Some(cache_check::Status::Stale(_)) => self.start_prepare(ctx, true),
-            Some(_) => self.launch_game(ctx),
+            Some(cache_check::Status::Stale(_)) => self.start_prepare(true),
+            Some(_) => self.launch_game(),
             None => {
                 self.play_when_checked = true;
                 self.check.tick(&key, Instant::now(), true);
@@ -584,7 +841,7 @@ impl App {
     }
 
     /// Starts the game now.
-    fn launch_game(&mut self, ctx: &egui::Context) {
+    fn launch_game(&mut self) {
         if self.warm.is_some() {
             self.say(
                 Tone::Warning,
@@ -597,7 +854,7 @@ impl App {
             self.say(
                 Tone::Error,
                 format!(
-                    "{} not found in the game folder. Choose the game folder under Setup.",
+                    "{} not found in the game folder. Choose the game folder under Advanced.",
                     config::GAME_EXE
                 ),
             );
@@ -619,7 +876,7 @@ impl App {
             log: self.logs_dir().join("victory-latest.log"),
             output: Output::File,
         };
-        match process::spawn(&spec, Self::notifier(ctx)) {
+        match process::spawn(&spec, self.notifier()) {
             Ok(run) => {
                 self.log.clear();
                 self.log_title = "Game output".into();
@@ -627,7 +884,7 @@ impl App {
                     None if dlss_missing => self.say(
                         Tone::Warning,
                         format!(
-                            "Game started without DLSS (SDK not installed; using built-in TAAU). Install it under Settings > Display. Log: {}",
+                            "Game started without DLSS (SDK not installed; using built-in TAAU). Install it under Display. Log: {}",
                             run.log.display()
                         ),
                     ),
@@ -643,7 +900,11 @@ impl App {
                         format!("Game started. Log: {}", run.log.display()),
                     ),
                 }
-                self.game = Some(run);
+                self.game = Some(Game {
+                    started: run.started,
+                    log: run.log.clone(),
+                    run: Some(run),
+                });
             }
             Err(e) => self.say(
                 Tone::Error,
@@ -652,9 +913,19 @@ impl App {
         }
     }
 
+    /// The dock's Stop: ends the game.
+    pub fn stop_game(&mut self) {
+        if let Some(mut game) = self.game.take() {
+            if let Some(run) = &mut game.run {
+                run.stop();
+            }
+            self.say(Tone::Info, "Game stopped.");
+        }
+    }
+
     /// Writes the graphics switches into the game's `settings.xml` (when the
-    /// Settings tab has that on). `Some(why)` if it could not be written: the
-    /// game still starts, with the file as it was.
+    /// Graphics tab has that on). `Some(why)` if it could not be written:
+    /// the game still starts, with the file as it was.
     fn write_game_settings(&self) -> Option<String> {
         if !self.s.apply_game_settings {
             return None;
@@ -672,8 +943,10 @@ impl App {
         self.log.push_back(line);
     }
 
-    /// Takes the children's new lines and notices when they end.
-    fn poll(&mut self, ctx: &egui::Context) {
+    /// Takes the children's new lines and notices when they end. `true`
+    /// when something the window shows changed.
+    fn poll(&mut self) -> bool {
+        let mut changed = false;
         if let Some(rx) = &self.bar_rx
             && let Ok(v) = rx.try_recv()
         {
@@ -682,11 +955,18 @@ impl App {
                 self.say(Tone::Warning, w);
             }
             self.bar = Some(v);
+            changed = true;
+        }
+        while let Ok((which, path)) = self.picks.1.try_recv() {
+            self.set_path(which, path);
+            changed = true;
         }
         let mut lines = Vec::new();
         let mut warm_ended = None;
-        if let Some(job) = &mut self.warm {
-            while let Ok(l) = job.run.lines.try_recv() {
+        if let Some(job) = &mut self.warm
+            && let Some(run) = &mut job.run
+        {
+            while let Ok(l) = run.lines.try_recv() {
                 job.state.feed(&l);
                 lines.push(l);
             }
@@ -696,12 +976,12 @@ impl App {
                 .as_ref()
                 .is_some_and(|s| s.at.elapsed() > STOP_GRACE)
             {
-                job.run.stop();
+                run.stop();
             }
-            if let Some(status) = job.run.finished() {
+            if let Some(status) = run.finished() {
                 // The last lines may still be in the pipe.
                 std::thread::sleep(Duration::from_millis(50));
-                while let Ok(l) = job.run.lines.try_recv() {
+                while let Ok(l) = run.lines.try_recv() {
                     job.state.feed(&l);
                     lines.push(l);
                 }
@@ -709,7 +989,9 @@ impl App {
             }
         }
         let mut game_ended = None;
-        if let Some(run) = &mut self.game {
+        if let Some(game) = &mut self.game
+            && let Some(run) = &mut game.run
+        {
             while let Ok(l) = run.lines.try_recv() {
                 lines.push(l);
             }
@@ -717,14 +999,16 @@ impl App {
                 game_ended = Some(status);
             }
         }
+        changed |= !lines.is_empty();
         for l in lines {
             self.push_log(l);
         }
-        self.finish_dlss_download();
+        changed |= self.finish_dlss_download();
         let mut play = false;
         if let Some(status) = warm_ended
             && let Some(job) = self.warm.take()
         {
+            changed = true;
             let _ = std::fs::remove_file(&job.stop_file);
             // The stamp may have changed: check again.
             self.check.invalidate();
@@ -750,41 +1034,45 @@ impl App {
             } else if status.success() {
                 self.say(Tone::Success, format!("{what}.{tail}"));
             } else {
+                let log = job
+                    .run
+                    .as_ref()
+                    .map(|r| r.log.display().to_string())
+                    .unwrap_or_default();
                 self.say(
                     Tone::Error,
-                    format!(
-                        "Shader compilation failed ({status}). See Output below or {}",
-                        job.run.log.display()
-                    ),
+                    format!("Shader compilation failed ({status}). See Output below or {log}"),
                 );
             }
             self.last_warm = Some(job.state);
         }
         if play {
-            self.launch_game(ctx);
+            self.launch_game();
         }
         // The shader cache's check, while nothing runs (a warm changes it,
         // a game holds the folder).
-        if self.warm.is_none()
+        self.cache_wait = false;
+        if !self.fixture
+            && self.warm.is_none()
             && self.game.is_none()
             && let Some(key) = self.check_key()
         {
             let came = self
                 .check
                 .tick(&key, Instant::now(), self.play_when_checked);
-            if self.check.running() || self.check.status(&key).is_none() {
-                ctx.request_repaint_after(Duration::from_millis(250));
-            }
+            self.cache_wait = self.check.running() || self.check.status(&key).is_none();
             if came && self.play_when_checked && self.check.status(&key).is_some() {
                 self.play_when_checked = false;
                 self.message = None;
-                self.start_game(ctx);
+                self.start_game();
+                changed = true;
             }
         }
         if let Some(status) = game_ended
-            && let Some(run) = self.game.take()
+            && let Some(game) = self.game.take()
         {
-            let secs = run.started.elapsed().as_secs();
+            changed = true;
+            let secs = game.started.elapsed().as_secs();
             if status.success() {
                 self.say(Tone::Info, format!("Game closed after {}.", clock(secs)));
             } else {
@@ -793,153 +1081,139 @@ impl App {
                     format!(
                         "Game exited ({status}) after {}. Log: {}",
                         clock(secs),
-                        run.log.display()
+                        game.log.display()
                     ),
                 );
             }
         }
+        changed |= self.publish_cache();
+        changed
     }
 
-    fn pick_folder(current: &str) -> Option<String> {
-        let mut d = rfd::FileDialog::new();
-        if !current.trim().is_empty() {
-            d = d.set_directory(current.trim());
+    /// One turn of the window's clock: the children, the checks, the save.
+    /// Asks to be called again while something is waited for. `true` when
+    /// the window has something new to show.
+    pub fn tick(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = self.poll();
+        changed |= self.refresh_facts();
+        let mut again: Option<Duration> = None;
+        let mut sooner = |d: Duration| again = Some(again.map_or(d, |a| a.min(d)));
+        if let Some(left) = self.autosave() {
+            sooner(left + Duration::from_millis(10));
         }
-        d.pick_folder().map(|p| p.to_string_lossy().into_owned())
-    }
-
-    fn pick_file(current: &str, name: &str, exts: &[&str]) -> Option<String> {
-        let mut d = rfd::FileDialog::new().add_filter(name, exts);
-        if let Some(dir) = Path::new(current.trim()).parent()
-            && dir.is_dir()
-        {
-            d = d.set_directory(dir);
+        if self.fixture {
+            return changed;
         }
-        d.pick_file().map(|p| p.to_string_lossy().into_owned())
+        if self.warm.is_some() || self.game.is_some() {
+            // The running clock and the bar.
+            sooner(Duration::from_millis(500));
+            changed = true;
+        }
+        if self.cache_wait {
+            sooner(Duration::from_millis(250));
+        }
+        if self.dlss_progress().0 {
+            sooner(Duration::from_millis(250));
+            changed = true;
+        }
+        if self.facts_for.is_none() {
+            sooner(Duration::from_millis(50));
+        }
+        if let Some(d) = again {
+            tx.wake_after(d);
+        }
+        changed
     }
 
-    // ---- drawing ----
-
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("QFV").heading().color(color::TEXT));
-                ui.label(
-                    RichText::new("Quite Fast Victory")
-                        .small()
-                        .color(color::TEXT_SECONDARY),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (text, fill) = if self.game.is_some() {
-                    ("Game running", color::SUCCESS)
-                } else if self.warm.is_some() {
-                    ("Warming shaders", self.theme.accent)
-                } else {
-                    ("Ready", color::CONTROL_STROKE)
-                };
-                // A pill of the text's own size (a Frame here would stretch
-                // to the header's height).
-                let galley = ui.painter().layout_no_wrap(
-                    text.to_owned(),
-                    egui::TextStyle::Small.resolve(ui.style()),
-                    color::TEXT,
-                );
-                let size = galley.size() + egui::vec2(24.0, 10.0);
-                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                let painter = ui.painter();
-                painter.rect(
-                    rect,
-                    size.y / 2.0,
-                    fill.gamma_multiply(0.25),
-                    egui::Stroke::new(1.0, fill),
-                    egui::StrokeKind::Inside,
-                );
-                painter.galley(rect.center() - galley.size() / 2.0, galley, color::TEXT);
-            });
-        });
-    }
-
-    fn message_bar(&mut self, ui: &mut egui::Ui) {
-        let Some(m) = &self.message else { return };
-        let (accent, glyph) = match m.tone {
-            Tone::Info => (self.theme.accent, icon::INFO),
-            Tone::Success => (color::SUCCESS, icon::CHECK),
-            Tone::Warning => (color::CAUTION, icon::WARNING),
-            Tone::Error => (color::CRITICAL, icon::ERROR),
+    /// A folder or file dialog for `which`, on its own thread (the window
+    /// keeps drawing); the answer comes in with the next poll.
+    pub fn pick(&mut self, which: PathField) {
+        if self.fixture {
+            return;
+        }
+        let current = match which {
+            PathField::Game => self.s.game_dir.clone(),
+            PathField::Victory => self.s.victory_exe.clone(),
+            PathField::Cache => self.s.cache_dir.clone(),
+            PathField::Data => self.s.data_dir.clone(),
+            PathField::List => self.s.custom_list.clone(),
         };
-        let text = m.text.clone();
-        let mut close = false;
-        egui::Frame::new()
-            .fill(accent.gamma_multiply(0.12))
-            .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.6)))
-            .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    if self.theme.icons {
-                        ui.label(RichText::new(glyph).color(accent));
-                    }
-                    ui.add(egui::Label::new(RichText::new(text).color(color::TEXT)).wrap());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let x = if self.theme.icons { icon::CANCEL } else { "x" };
-                        if ui.add(egui::Button::new(x).frame(false)).clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            });
-        if close {
-            self.message = None;
-        }
-        ui.add_space(4.0);
-    }
-
-    fn section_title(&self, ui: &mut egui::Ui, text: &str) {
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(text)
-                .family(theme::strong())
-                .size(15.0)
-                .color(color::TEXT),
-        );
-    }
-
-    /// One settings row: title and description on the left, the control on
-    /// the right.
-    fn row(ui: &mut egui::Ui, title: &str, description: &str, control: impl FnOnce(&mut egui::Ui)) {
-        ui.horizontal(|ui| {
-            ui.set_min_height(40.0);
-            ui.vertical(|ui| {
-                ui.set_width((ui.available_width() * 0.42).min(300.0));
-                ui.label(RichText::new(title).color(color::TEXT));
-                if !description.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(description)
-                                .small()
-                                .color(color::TEXT_TERTIARY),
-                        )
-                        .wrap(),
-                    );
-                }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+        let tx = self.picks.0.clone();
+        let wake = self.notifier();
+        std::thread::spawn(move || {
+            let picked = match which {
+                PathField::Victory => pick_file(&current, "victory.exe", &["exe"]),
+                PathField::List => pick_file(&current, "Shader list", &["txt", "gz"]),
+                _ => pick_folder(&current),
+            };
+            if let Some(p) = picked {
+                let _ = tx.send((which, p));
+                wake();
+            }
         });
     }
 
-    fn divider(ui: &mut egui::Ui) {
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, color::CARD_STROKE);
+    /// Sets a path setting and its text field.
+    pub fn set_path(&mut self, which: PathField, path: String) {
+        match which {
+            PathField::Game => {
+                self.fields.game_dir = TextEdit::new(path.clone());
+                self.s.game_dir = path;
+            }
+            PathField::Victory => {
+                self.fields.victory_exe = TextEdit::new(path.clone());
+                self.s.victory_exe = path;
+            }
+            PathField::Cache => {
+                self.fields.cache_dir = TextEdit::new(path.clone());
+                self.s.cache_dir = path;
+            }
+            PathField::Data => {
+                self.fields.data_dir = TextEdit::new(path.clone());
+                self.s.data_dir = path;
+            }
+            PathField::List => self.s.custom_list = path,
+        }
     }
 
-    fn path_row(&mut self, ui: &mut egui::Ui, title: &str, description: &str, which: PathField) {
-        let hint = match which {
+    /// Copies the text fields into the settings (a field changed).
+    pub fn sync_fields(&mut self) {
+        let f = &self.fields;
+        let s = &mut self.s;
+        for (text, to) in [
+            (&f.game_dir.text, &mut s.game_dir),
+            (&f.victory_exe.text, &mut s.victory_exe),
+            (&f.cache_dir.text, &mut s.cache_dir),
+            (&f.data_dir.text, &mut s.data_dir),
+            (&f.extra_env.text, &mut s.extra_env),
+        ] {
+            if text != to {
+                to.clone_from(text);
+            }
+        }
+        if self.fixture {
+            self.facts.env_errors = launch::parse_overrides(&self.s.extra_env).1;
+        }
+    }
+
+    /// The hint a path field shows while it is empty.
+    pub fn path_hint(&self, which: PathField) -> String {
+        if self.fixture {
+            // Not this PC's folders in a snapshot.
+            return match which {
+                PathField::Game => String::from(r"e.g. D:\Games\Title"),
+                PathField::Victory => r"auto: C:\Games\QFV\victory.exe".into(),
+                PathField::Cache => r"default: C:\Users\player\AppData\Local\victory\cache".into(),
+                PathField::Data => r"default: C:\Users\player\AppData\Local\victory\data".into(),
+                PathField::List => String::new(),
+            };
+        }
+        match which {
             PathField::Game => String::from(r"e.g. D:\Games\Title"),
             PathField::Victory => self
-                .victory_exe()
+                .facts
+                .victory_exe
+                .as_ref()
                 .map(|p| format!("auto: {}", p.display()))
                 .unwrap_or_else(|| "not found next to launcher".into()),
             PathField::Cache => launch::cache_dir(&Settings::default())
@@ -948,1243 +1222,209 @@ impl App {
             PathField::Data => launch::data_dir(&Settings::default())
                 .map(|p| format!("default: {}", p.display()))
                 .unwrap_or_default(),
+            PathField::List => String::new(),
+        }
+    }
+
+    /// "Copy Launch Command": the PowerShell line that starts the game as
+    /// Play would.
+    pub fn copy_launch_command(&mut self, tx: &mut Tx) {
+        let exe = if self.fixture {
+            self.facts.victory_exe.clone()
+        } else {
+            self.victory_exe()
         };
-        let browse = self.theme.with_icon(icon::FOLDER, "Browse");
-        let mut picked = None;
-        let value = match which {
-            PathField::Game => &mut self.s.game_dir,
-            PathField::Victory => &mut self.s.victory_exe,
-            PathField::Cache => &mut self.s.cache_dir,
-            PathField::Data => &mut self.s.data_dir,
-        };
-        Self::row(ui, title, description, |ui| {
-            if ui.button(browse).clicked() {
-                picked = match which {
-                    PathField::Victory => Self::pick_file(value, "victory.exe", &["exe"]),
-                    _ => Self::pick_folder(value),
-                };
-            }
-            ui.add(
-                egui::TextEdit::singleline(value)
-                    .hint_text(hint)
-                    .desired_width(ui.available_width().max(160.0)),
-            );
-        });
-        if let Some(p) = picked {
-            *value = p;
-        }
-    }
-
-    fn setup_card(&mut self, ui: &mut egui::Ui) {
-        self.section_title(ui, "Setup");
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            self.path_row(ui, "Game folder", "", PathField::Game);
-            let check = config::check_game_dir(&self.s.game_dir);
-            ui.horizontal(|ui| {
-                for (ok, what) in [(check.exe, config::GAME_EXE), (check.rpf, "shaders.rpf")] {
-                    let (glyph, c) = if ok {
-                        (icon::CHECK, color::SUCCESS)
-                    } else {
-                        (icon::ERROR, color::CRITICAL)
-                    };
-                    let text = if self.theme.icons {
-                        format!("{glyph} {what}")
-                    } else {
-                        format!("{} {what}", if ok { "found:" } else { "missing:" })
-                    };
-                    ui.label(RichText::new(text).small().color(c));
-                    ui.add_space(12.0);
-                }
-                // Resizable BAR / Above 4G Decoding (`bar`).
-                if let Some((ok, what)) = self.bar.as_ref().and_then(bar::Verdict::badge) {
-                    let (glyph, c) = if ok {
-                        (icon::CHECK, color::SUCCESS)
-                    } else {
-                        (icon::WARNING, color::CAUTION)
-                    };
-                    let text = if self.theme.icons {
-                        format!("{glyph} {what}")
-                    } else {
-                        what
-                    };
-                    let label = ui.label(RichText::new(text).small().color(c));
-                    if let Some(w) = self.bar.as_ref().and_then(bar::Verdict::warning) {
-                        label.on_hover_text(w);
-                    }
-                }
-            });
-            Self::divider(ui);
-            self.path_row(ui, "victory.exe", "", PathField::Victory);
-            Self::divider(ui);
-            self.path_row(
-                ui,
-                "Cache folder",
-                "Translated shaders and pipeline cache",
-                PathField::Cache,
-            );
-            Self::divider(ui);
-            self.path_row(
-                ui,
-                "Data folder",
-                "Saves, settings.xml, and logs",
-                PathField::Data,
-            );
-        });
-    }
-
-    /// A row with a switch on the right.
-    fn toggle_row(
-        ui: &mut egui::Ui,
-        accent: egui::Color32,
-        title: &str,
-        description: &str,
-        value: &mut bool,
-    ) {
-        Self::row(ui, title, description, |ui| {
-            theme::toggle(ui, value, accent);
-            ui.label(if *value { "On" } else { "Off" });
-        });
-    }
-
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        let accent = self.theme.accent;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (tab, label) in [(Tab::Play, "Play"), (Tab::Settings, "Settings")] {
-                if theme::tab(ui, label, self.tab == tab, accent).clicked() {
-                    self.tab = tab;
-                }
-            }
-        });
-        Self::divider(ui);
-        ui.add_space(2.0);
-    }
-
-    /// The Play tab's graphics line: the preset, what it comes to, and the
-    /// way to the Settings tab.
-    fn summary_card(&mut self, ui: &mut egui::Ui) {
-        self.section_title(ui, "Graphics");
-        let accent = self.theme.accent;
-        let preset = self.s.graphics_preset();
-        let summary = self.s.graphics_summary();
-        let mut open = false;
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.set_min_height(34.0);
-                theme::pill(ui, preset.label(), true, accent);
-                ui.add(
-                    egui::Label::new(RichText::new(summary).color(color::TEXT_SECONDARY)).wrap(),
+        match exe {
+            Some(exe) => {
+                let line = launch::powershell_command(
+                    &exe,
+                    &launch::game_args(&self.s),
+                    &launch::environment(&self.s, self.cores),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Configure").clicked() {
-                        open = true;
-                    }
-                });
-            });
-        });
-        if open {
-            self.tab = Tab::Settings;
-        }
-    }
-
-    fn preset_card(&mut self, ui: &mut egui::Ui) {
-        self.section_title(ui, "Graphics preset");
-        let accent = self.theme.accent;
-        let current = self.s.graphics_preset();
-        let summary = self.s.graphics_summary();
-        let mut chosen = None;
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                for p in GraphicsPreset::ALL {
-                    if theme::pill(ui, p.label(), current == p, accent).clicked() {
-                        chosen = Some(p);
-                    }
-                }
-                // Not a choice: lit when the controls below match no preset.
-                ui.add_enabled_ui(current == GraphicsPreset::Custom, |ui| {
-                    theme::pill(
-                        ui,
-                        GraphicsPreset::Custom.label(),
-                        current == GraphicsPreset::Custom,
-                        accent,
-                    );
-                });
-            });
-            ui.label(RichText::new(current.blurb()).color(color::TEXT_SECONDARY));
-            ui.label(RichText::new(summary).small().color(color::TEXT_TERTIARY));
-        });
-        if let Some(p) = chosen {
-            p.apply(&mut self.s);
-        }
-    }
-
-    fn display_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        self.refresh_sdk();
-        self.section_title(ui, "Display");
-        let accent = self.theme.accent;
-        let (iw, ih) = self.s.internal_size();
-        let sdk = self.sdk.clone();
-        let (downloading, status) = self
-            .dlss_download
-            .lock()
-            .map(|d| (d.phase == dlss::Phase::Running, d.status.clone()))
-            .unwrap_or((false, String::new()));
-        let dl_error = self.dlss_error.clone();
-        let mut start_download = false;
-        let mut open_sdk = false;
-        let s = &mut self.s;
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            Self::row(ui, "Console model", "", |ui| {
-                egui::ComboBox::from_id_salt("console")
-                    .width(200.0)
-                    .selected_text(s.console.label())
-                    .show_ui(ui, |ui| {
-                        for c in config::Console::ALL {
-                            ui.selectable_value(&mut s.console, c, c.label());
-                        }
-                    });
-            });
-            Self::divider(ui);
-            Self::row(ui, "Output resolution", "", |ui| {
-                if s.resolution == Resolution::Custom {
-                    ui.add(
-                        egui::DragValue::new(&mut s.custom_height)
-                            .range(config::HEIGHTS)
-                            .speed(4.0),
-                    );
-                    ui.label("x");
-                    ui.add(
-                        egui::DragValue::new(&mut s.custom_width)
-                            .range(config::WIDTHS)
-                            .speed(4.0),
-                    );
-                }
-                egui::ComboBox::from_id_salt("resolution")
-                    .width(200.0)
-                    .selected_text(s.resolution.label())
-                    .show_ui(ui, |ui| {
-                        for r in Resolution::ALL {
-                            ui.selectable_value(&mut s.resolution, r, r.label());
-                        }
-                    });
-            });
-            Self::divider(ui);
-            let scale_note = if s.dlss {
-                "Controlled by DLSS mode below.".to_owned()
-            } else {
-                format!("Internal resolution: {iw} x {ih} (default 67%).")
-            };
-            Self::row(ui, "Render scale", &scale_note, |ui| {
-                ui.add_enabled(
-                    !s.dlss,
-                    egui::Slider::new(&mut s.render_scale_pct, graphics::RENDER_SCALE_PCT)
-                        .suffix("%"),
-                );
-            });
-            Self::divider(ui);
-            Self::row(
-                ui,
-                "Upscaler",
-                "DLSS requires an NVIDIA RTX GPU. AMD FidelityFX currently renders black.",
-                |ui| {
-                    let shown = if s.dlss {
-                        DLSS_LABEL
-                    } else {
-                        s.upscaler.label()
-                    };
-                    egui::ComboBox::from_id_salt("upscaling")
-                        .width(240.0)
-                        .selected_text(shown)
-                        .show_ui(ui, |ui| {
-                            for u in Upscaler::ALL {
-                                if ui
-                                    .add(egui::Button::selectable(
-                                        !s.dlss && s.upscaler == u,
-                                        u.label(),
-                                    ))
-                                    .clicked()
-                                {
-                                    s.dlss = false;
-                                    s.upscaler = u;
-                                }
-                            }
-                            if ui
-                                .add(egui::Button::selectable(s.dlss, DLSS_LABEL))
-                                .clicked()
-                            {
-                                s.dlss = true;
-                            }
-                        });
-                },
-            );
-            if s.dlss {
-                Self::divider(ui);
-                let dlss_note = if s.dlss_mode == DlssMode::Dlaa {
-                    DLAA_NOTE
-                } else {
-                    ""
-                };
-                Self::row(ui, "DLSS quality mode", dlss_note, |ui| {
-                    egui::ComboBox::from_id_salt("dlss-mode")
-                        .width(240.0)
-                        .selected_text(s.dlss_mode.label())
-                        .show_ui(ui, |ui| {
-                            for m in DlssMode::ALL {
-                                ui.selectable_value(&mut s.dlss_mode, m, m.label());
-                            }
-                        });
-                });
-                Self::divider(ui);
-                Self::row(ui, "DLSS preset", "", |ui| {
-                    egui::ComboBox::from_id_salt("dlss-preset")
-                        .width(240.0)
-                        .selected_text(s.dlss_preset.label())
-                        .show_ui(ui, |ui| {
-                            for p in DlssPreset::ALL {
-                                ui.selectable_value(&mut s.dlss_preset, p, p.label());
-                            }
-                        });
-                });
-                Self::divider(ui);
-                Self::toggle_row(
-                    ui,
-                    accent,
-                    "DLSS Ray Reconstruction",
-                    RR_NOTE,
-                    &mut s.dlss_rr,
-                );
-                Self::divider(ui);
-                Self::row(ui, "DLSS Frame Generation", FG_NOTE, |ui| {
-                    egui::ComboBox::from_id_salt("dlss-fg")
-                        .width(240.0)
-                        .selected_text(s.dlss_fg.label())
-                        .show_ui(ui, |ui| {
-                            for f in DlssFrameGen::ALL {
-                                ui.selectable_value(&mut s.dlss_fg, f, f.label());
-                            }
-                        });
-                });
-                // Ticked, with an SDK that has only Super Resolution's
-                // files: the same download fetches the others.
-                let rr_missing = s.dlss_rr && sdk.as_deref().is_some_and(|d| !dlss::dir_has_rr(d));
-                let fg_missing = s.dlss_fg != DlssFrameGen::Off
-                    && sdk.as_deref().is_some_and(|d| !dlss::dir_has_fg(d));
-                Self::divider(ui);
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| match &sdk {
-                    Some(dir) => {
-                        badge(ui, &sdk_badge_text(true), color::SUCCESS);
-                        ui.label(
-                            RichText::new(dir.display().to_string())
-                                .small()
-                                .color(color::TEXT_TERTIARY),
-                        );
-                        if ui.button("Open Folder").clicked() {
-                            open_sdk = true;
-                        }
-                    }
-                    None => badge(ui, &sdk_badge_text(false), AMBER),
-                });
-                if rr_missing {
-                    ui.add_space(4.0);
-                    badge(ui, RR_MISSING, AMBER);
-                }
-                if fg_missing {
-                    ui.add_space(4.0);
-                    badge(ui, FG_MISSING, AMBER);
-                }
-                if sdk.is_none() || rr_missing || fg_missing {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let label = if downloading {
-                            "Downloading..."
-                        } else if sdk.is_some() && !rr_missing {
-                            "Download Frame Generation files"
-                        } else if sdk.is_some() {
-                            "Download Ray Reconstruction files"
-                        } else {
-                            "Download NVIDIA DLSS SDK"
-                        };
-                        let button = theme::accent_button(
-                            RichText::new(label).family(theme::strong()),
-                            accent,
-                        )
-                        .min_size(egui::vec2(220.0, 34.0));
-                        if ui.add_enabled(!downloading, button).clicked() {
-                            start_download = true;
-                        }
-                        if downloading {
-                            ui.add(egui::Spinner::new().size(16.0));
-                            ui.label(RichText::new(&status).small().color(color::TEXT_SECONDARY));
-                        }
-                    });
-                    if let Some(e) = &dl_error
-                        && !downloading
-                    {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("Download failed: {e}"))
-                                    .small()
-                                    .color(color::CRITICAL),
-                            )
-                            .wrap(),
-                        );
-                    }
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Downloads signed DLLs from NVIDIA's Streamline GitHub release.",
-                            )
-                            .small()
-                            .color(color::TEXT_TERTIARY),
-                        )
-                        .wrap(),
-                    );
-                }
-                ui.add_space(4.0);
+                tx.copy(line);
+                self.say(Tone::Info, "Copied PowerShell launch command.");
             }
-            Self::divider(ui);
-            Self::row(ui, "Title frame rate", "Target simulation FPS", |ui| {
-                egui::ComboBox::from_id_salt("fps")
-                    .width(200.0)
-                    .selected_text(s.fps.label())
-                    .show_ui(ui, |ui| {
-                        for f in FpsCap::ALL {
-                            ui.selectable_value(&mut s.fps, f, f.label());
-                        }
-                    });
-            });
-            Self::divider(ui);
-            Self::row(ui, "Frame rate limit", "Presented FPS cap", |ui| {
-                egui::ComboBox::from_id_salt("fps-limit")
-                    .width(200.0)
-                    .selected_text(s.fps_limit.label())
-                    .show_ui(ui, |ui| {
-                        for f in FpsLimit::ALL {
-                            ui.selectable_value(&mut s.fps_limit, f, f.label());
-                        }
-                    });
-            });
-            Self::divider(ui);
-            Self::toggle_row(ui, accent, "VSync", "", &mut s.vsync);
-            Self::divider(ui);
-            Self::row(ui, "Present mode", "Vulkan swapchain queue mode", |ui| {
-                egui::ComboBox::from_id_salt("present")
-                    .width(200.0)
-                    .selected_text(s.present.label())
-                    .show_ui(ui, |ui| {
-                        for p in PresentMode::ALL {
-                            ui.selectable_value(&mut s.present, p, p.label());
-                        }
-                    });
-            });
-            Self::divider(ui);
-            Self::row(ui, "HDR10", "Native HDR10 output (ST.2084 PQ)", |ui| {
-                egui::ComboBox::from_id_salt("hdr")
-                    .width(200.0)
-                    .selected_text(s.hdr.label())
-                    .show_ui(ui, |ui| {
-                        for h in HdrMode::ALL {
-                            ui.selectable_value(&mut s.hdr, h, h.label());
-                        }
-                    });
-            });
-            Self::divider(ui);
-            Self::toggle_row(
-                ui,
-                accent,
-                "FPS overlay",
-                "F8 toggles, Shift+F8 cycles detail",
-                &mut s.fps_overlay,
-            );
-        });
-        if start_download {
-            self.start_dlss_download(ctx);
+            None => self.say(Tone::Error, "victory.exe not found."),
         }
-        if open_sdk && let Some(dir) = &sdk {
+    }
+
+    pub fn open_cache_folder(&mut self) {
+        if self.fixture {
+            return;
+        }
+        match self.cache_dir() {
+            Some(d) => open_path(&d),
+            None => self.say(Tone::Error, "Cache folder is not set."),
+        }
+    }
+
+    /// "Open Log": the newest of the game's, the warm's and the
+    /// translation's.
+    pub fn open_log(&mut self) {
+        if self.fixture {
+            return;
+        }
+        let dir = self.logs_dir();
+        let game = dir.join("victory-latest.log");
+        let warm = dir.join("victory-warm-latest.log");
+        let translate = dir.join("victory-translate-latest.log");
+        let newest = [game, warm, translate]
+            .into_iter()
+            .filter(|p| p.is_file())
+            .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+        match newest {
+            Some(p) => open_path(&p),
+            None => self.say(Tone::Info, format!("No log yet in {}", dir.display())),
+        }
+    }
+
+    pub fn open_sdk_folder(&mut self) {
+        if !self.fixture
+            && let Some(dir) = &self.facts.sdk
+        {
             open_path(dir);
         }
     }
 
-    fn controls_card(&mut self, ui: &mut egui::Ui) {
-        self.section_title(ui, "Controls");
-        let accent = self.theme.accent;
-        let mut edit = false;
-        let s = &mut self.s;
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            Self::toggle_row(
-                ui,
-                accent,
-                "Generic HID controllers",
-                "Enables non-XInput controllers, flight sticks, and wheels. Turn off if a device interferes with keyboard input.",
-                &mut s.generic_hid_pads,
-            );
-            Self::divider(ui);
-            Self::row(
-                ui,
-                "Keyboard & mouse bindings",
-                "Opens %LOCALAPPDATA%\\victory\\bindings.ini in Notepad. Changes apply on next launch.",
-                |ui| {
-                    if ui
-                        .button("Edit bindings.ini")
-                        .on_hover_text(BINDINGS_NOTE)
-                        .clicked()
-                    {
-                        edit = true;
-                    }
-                },
-            );
-        });
-        if edit {
-            self.edit_bindings();
+    // ---- what the window asks ----
+
+    /// A ticked DLSS feature whose files the installed SDK lacks: the same
+    /// download fetches them.
+    pub fn rr_missing(&self) -> bool {
+        self.s.dlss_rr && self.facts.sdk.is_some() && !self.facts.sdk_rr
+    }
+
+    pub fn fg_missing(&self) -> bool {
+        self.s.dlss_fg != DlssFrameGen::Off && self.facts.sdk.is_some() && !self.facts.sdk_fg
+    }
+
+    /// The job whose progress the window shows: the running one, else how
+    /// the last ended.
+    pub fn job_state(&self) -> Option<&progress::Job> {
+        self.warm
+            .as_ref()
+            .map(|w| &w.state)
+            .or(self.last_warm.as_ref())
+    }
+
+    /// The running job's core is made: the game can start now.
+    pub fn core_ready(&self) -> bool {
+        self.warm
+            .as_ref()
+            .is_some_and(|w| w.stopping.is_none() && w.state.core_ready())
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.warm.as_ref().is_some_and(|w| w.stopping.is_some())
+    }
+
+    /// Play warms the shaders first.
+    pub fn prepare_first(&self) -> bool {
+        self.s.auto_prepare && self.cache.as_ref().is_some_and(cache_check::Status::stale)
+    }
+
+    /// The Launch button's words.
+    pub fn launch_label(&self) -> &'static str {
+        let ready = self.core_ready();
+        match self.warm.as_ref().map(|w| w.mode) {
+            Some(ShaderMode::Translate) if ready => "Stop & Play Now",
+            Some(_) if ready => "Stop Warm & Play Now",
+            Some(_) if self.stopping() => "Stopping...",
+            None if self.prepare_first() => "Warm Shaders & Launch",
+            _ => "Launch Game",
         }
     }
 
-    fn lighting_card(&mut self, ui: &mut egui::Ui) {
-        self.section_title(ui, "Ray tracing & shadows");
-        let accent = self.theme.accent;
-        let s = &mut self.s;
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            Self::toggle_row(
-                ui,
-                accent,
-                "Ray tracing",
-                "Hardware ray tracing. When off, uses flat ambient lighting.",
-                &mut s.ray_tracing,
-            );
-            if !s.ray_tracing {
-                ui.label(
-                    RichText::new("Ray-traced shadow options below require ray tracing.")
-                        .small()
-                        .color(color::CAUTION),
-                );
-            }
-            let g = &mut s.graphics;
-            Self::divider(ui);
-            Self::toggle_row(
-                ui,
-                accent,
-                "Ray-traced dynamic shadows",
-                "",
-                &mut g.rt_dynamic_shadows,
-            );
-            Self::divider(ui);
-            Self::toggle_row(
-                ui,
-                accent,
-                "Ray-traced LOD light shadows",
-                "Shadows from distant lights",
-                &mut g.rt_lod_light_shadows,
-            );
-            Self::divider(ui);
-            Self::toggle_row(
-                ui,
-                accent,
-                "Alpha-tinted shadows",
-                "Colored shadows through translucent surfaces",
-                &mut g.shadow_alpha_tinted_shadows,
-            );
-            Self::divider(ui);
-            Self::toggle_row(ui, accent, "Long shadows", "", &mut g.shadow_long_shadows);
-            Self::divider(ui);
-            Self::toggle_row(
-                ui,
-                accent,
-                "Particle shadows",
-                "",
-                &mut g.shadow_particle_shadows,
-            );
-            Self::divider(ui);
-            Self::row(ui, "Ambient occlusion samples", "", |ui| {
-                egui::ComboBox::from_id_salt("ssro")
-                    .width(200.0)
-                    .selected_text(match g.ssro_sample_count {
-                        0 => "Off".to_owned(),
-                        n => format!("{n} samples"),
-                    })
-                    .show_ui(ui, |ui| {
-                        for n in graphics::SSRO_SAMPLES {
-                            let label = if n == 0 {
-                                "Off".to_owned()
-                            } else {
-                                format!("{n} samples")
-                            };
-                            ui.selectable_value(&mut g.ssro_sample_count, n, label);
-                        }
-                    });
-            });
-        });
+    /// The Launch button can be pressed.
+    pub fn launch_enabled(&self) -> bool {
+        self.game.is_none() && (self.warm.is_none() || self.core_ready())
     }
 
-    fn detail_card(&mut self, ui: &mut egui::Ui) {
-        self.section_title(ui, "Detail");
-        let accent = self.theme.accent;
-        let g = &mut self.s.graphics;
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            Self::row(ui, "Grass detail", "", |ui| {
-                ui.add(
-                    egui::Slider::new(&mut g.grass_lod, graphics::GRASS_LOD)
-                        .step_by(0.05)
-                        .fixed_decimals(2),
-                );
-            });
-            Self::divider(ui);
-            Self::row(ui, "Level of detail scale", "", |ui| {
-                ui.add(
-                    egui::Slider::new(&mut g.lod_scale, graphics::LOD_SCALE)
-                        .step_by(0.05)
-                        .fixed_decimals(2),
-                );
-            });
-            Self::divider(ui);
-            Self::toggle_row(
-                ui,
-                accent,
-                "Tree tessellation",
-                "",
-                &mut g.tree_tessellation_enabled,
-            );
-            Self::divider(ui);
-            Self::toggle_row(
-                ui,
-                accent,
-                "Vehicle damage models",
-                "",
-                &mut g.damage_models_enabled,
-            );
-            Self::divider(ui);
-            Self::row(
-                ui,
-                "HD vehicles",
-                "Max vehicles drawn at full detail",
-                |ui| {
-                    ui.add(egui::Slider::new(
-                        &mut g.vehicle_hd_count,
-                        graphics::VEHICLE_HD,
-                    ));
-                },
-            );
-            Self::divider(ui);
-            Self::row(ui, "Decoration resolution", "", |ui| {
-                egui::ComboBox::from_id_salt("decoration")
-                    .width(200.0)
-                    .selected_text(shift_label(g.decoration_resolution_shift))
-                    .show_ui(ui, |ui| {
-                        for n in graphics::DECORATION_SHIFTS {
-                            ui.selectable_value(
-                                &mut g.decoration_resolution_shift,
-                                n,
-                                shift_label(n),
-                            );
-                        }
-                    });
-            });
-            Self::divider(ui);
-            Self::row(ui, "Anisotropic filtering", "", |ui| {
-                egui::ComboBox::from_id_salt("anisotropic_filtering")
-                    .width(200.0)
-                    .selected_text(g.anisotropic_filtering.label())
-                    .show_ui(ui, |ui| {
-                        for af in graphics::AnisotropicFiltering::ALL {
-                            ui.selectable_value(&mut g.anisotropic_filtering, af, af.label());
-                        }
-                    });
-            });
-            Self::divider(ui);
-            Self::row(
-                ui,
-                "Texture mip bias",
-                "Negative sharpens, positive blurs",
-                |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut g.manual_mip_bias, graphics::MIP_BIAS)
-                            .step_by(0.25)
-                            .fixed_decimals(2),
-                    );
-                },
-            );
-        });
+    /// A press would start the game (or the warm before it): the button
+    /// wears the accent. Without the game or victory.exe a press only says
+    /// what is missing, and the accent goes to what fixes that.
+    pub fn launch_ready(&self) -> bool {
+        self.launch_enabled() && self.facts.game.exe && self.facts.victory_exe.is_some()
     }
 
-    fn effects_card(&mut self, ui: &mut egui::Ui) {
-        self.section_title(ui, "Water & effects");
-        let accent = self.theme.accent;
-        let g = &mut self.s.graphics;
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            Self::toggle_row(
-                ui,
-                accent,
-                "Screen-space water reflections",
-                "",
-                &mut g.water_reflection_ssr,
-            );
-            Self::divider(ui);
-            Self::row(ui, "Water reflection resolution", "", |ui| {
-                egui::ComboBox::from_id_salt("water-res")
-                    .width(200.0)
-                    .selected_text(g.water_reflection_res.label())
-                    .show_ui(ui, |ui| {
-                        for r in WaterReflectionRes::ALL {
-                            ui.selectable_value(&mut g.water_reflection_res, r, r.label());
-                        }
-                    });
-            });
-            Self::divider(ui);
-            Self::toggle_row(
-                ui,
-                accent,
-                "Unclamped volumetrics resolution",
-                "",
-                &mut g.volumetrics_raymarch_resolution_unclamped,
-            );
-            Self::divider(ui);
-            Self::toggle_row(ui, accent, "Motion blur", "", &mut g.motion_blur);
-            Self::divider(ui);
-            Self::toggle_row(ui, accent, "Map anti-aliasing (MSAA)", "", &mut g.map_msaa);
-        });
-    }
-
-    /// Whether the launcher writes the switches into the game's file.
-    fn game_file_card(&mut self, ui: &mut egui::Ui) {
-        self.section_title(ui, "Game settings file");
-        let accent = self.theme.accent;
-        let file = launch::data_dir(&self.s)
-            .map(|d| game_settings::path(&d))
-            .map(|p| p.display().to_string());
-        let s = &mut self.s;
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            Self::toggle_row(
-                ui,
-                accent,
-                "Apply graphics settings to settings.xml on launch",
-                "Preserves other keys in settings.xml.",
-                &mut s.apply_game_settings,
-            );
-            if let Some(file) = file {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(file)
-                            .small()
-                            .monospace()
-                            .color(color::TEXT_TERTIARY),
-                    )
-                    .wrap(),
-                );
-            }
-        });
-    }
-
-    fn shaders_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        self.section_title(ui, "Shader warming");
-        let cache = self.cache_dir();
-        let list = preset::list_path(&self.s, &self.launcher_dir, cache.as_deref());
-        let info = list.as_deref().map(|p| self.counter.get(p));
-        let warming = self.warm.is_some();
-        let mode = self.warm.as_ref().map_or(self.s.shader_mode, |w| w.mode);
-        let stopping = self.warm.as_ref().is_some_and(|w| w.stopping.is_some());
-        let check = self.cache_state().cloned();
-        let checking = self.check.running();
-        let mut start = false;
-        let mut stop = false;
-        let mut play = false;
-        let mut force = false;
-        let mut prepare_now = false;
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let s = &mut self.s;
-            // What to run.
-            Self::row(
-                ui,
-                "Mode",
-                match s.shader_mode {
-                    ShaderMode::Warm => "Compiles pipelines from the selected list.",
-                    ShaderMode::Full => FULL_HELP,
-                    ShaderMode::Translate => TRANSLATE_HELP,
-                },
-                |ui| {
-                    ui.add_enabled_ui(!warming, |ui| {
-                        egui::ComboBox::from_id_salt("shader_mode")
-                            .width(300.0)
-                            .selected_text(s.shader_mode.label())
-                            .show_ui(ui, |ui| {
-                                for m in ShaderMode::ALL {
-                                    ui.selectable_value(&mut s.shader_mode, m, m.label());
-                                }
-                            });
-                    });
-                },
-            );
-            Self::divider(ui);
-            let mut pick = false;
-            Self::row(
-                ui,
-                "Shader list",
-                match s.shader_mode {
-                    ShaderMode::Warm => "",
-                    ShaderMode::Full => "Compiled first",
-                    ShaderMode::Translate => "Translated first",
-                },
-                |ui| {
-                    if s.preset == Preset::Custom {
-                        let b = self.theme.with_icon(icon::FOLDER, "Choose...");
-                        if ui.button(b).clicked() {
-                            pick = true;
-                        }
-                    }
-                    ui.add_enabled_ui(!warming, |ui| {
-                        egui::ComboBox::from_id_salt("preset")
-                            .width(300.0)
-                            .selected_text(s.preset.label())
-                            .show_ui(ui, |ui| {
-                                for p in Preset::ALL {
-                                    ui.selectable_value(&mut s.preset, p, p.label());
-                                }
-                            });
-                    });
-                },
-            );
-            if pick
-                && let Some(p) =
-                    Self::pick_file(&s.custom_list, "Shader list", &["txt", "gz"])
-            {
-                s.custom_list = p;
-            }
-            // What the list is.
-            let (what, tone) = match (&list, &info) {
-                (None, _) => ("No list chosen".to_owned(), color::TEXT_TERTIARY),
-                (Some(p), Some(Err(e))) => (
-                    format!("{}: {e}", p.display()),
-                    if s.preset == Preset::Recorded || s.shader_mode == ShaderMode::Translate {
-                        color::TEXT_TERTIARY
-                    } else {
-                        color::CRITICAL
-                    },
-                ),
-                (Some(_), Some(Ok(i))) => (
-                    format!(
-                        "{} pipelines ({} core)",
-                        group(i.records),
-                        group(i.core_records()),
-                    ),
-                    color::TEXT_SECONDARY,
-                ),
-                (Some(_), None) => (String::new(), color::TEXT_SECONDARY),
-            };
-            ui.add(egui::Label::new(RichText::new(what).small().color(tone)).wrap());
-            let blob = preset::cache_status(cache.as_deref(), SystemTime::now());
-            let (line, tone) = match &check {
-                Some(st) if st.stale() => (st.line(), color::CAUTION),
-                Some(st @ cache_check::Status::Fresh) => (st.line(), color::SUCCESS),
-                Some(st) => (st.line(), color::TEXT_TERTIARY),
-                None if checking => ("Shader cache: checking...".to_owned(), color::TEXT_TERTIARY),
-                None => (String::new(), color::TEXT_TERTIARY),
-            };
-            if !line.is_empty() {
-                ui.add(egui::Label::new(RichText::new(line).small().color(tone)).wrap());
-            }
-            ui.label(RichText::new(blob).small().color(color::TEXT_TERTIARY));
-            Self::divider(ui);
-            Self::toggle_row(
-                ui,
-                self.theme.accent,
-                "Warm shaders before launch",
-                "Automatically warms shaders when the exe, GPU driver, or settings change.",
-                &mut s.auto_prepare,
-            );
-            if check.as_ref().is_some_and(cache_check::Status::stale) && !warming {
-                ui.horizontal(|ui| {
-                    let b = self.theme.with_icon(icon::FLASH, "Warm Shaders Now");
-                    if ui
-                        .add_enabled(self.game.is_none(), egui::Button::new(b))
-                        .on_hover_text(
-                            "Compiles compute shaders, the preset list, and previously seen pipelines.",
-                        )
-                        .clicked()
-                    {
-                        prepare_now = true;
-                    }
-                });
-            }
-            Self::divider(ui);
-
-            let state = self
-                .warm
-                .as_ref()
-                .map(|w| &w.state)
-                .or(self.last_warm.as_ref());
-            let ready = self.warm.is_some() && state.is_some_and(|j| j.core_ready());
-            let play_label = match mode {
-                ShaderMode::Warm | ShaderMode::Full => "Stop Warm & Play Now",
-                ShaderMode::Translate => "Stop & Play Now",
-            };
-            ui.horizontal(|ui| {
-                if warming {
-                    if stopping {
-                        ui.add_enabled(
-                            false,
-                            egui::Button::new("Stopping...").min_size(egui::vec2(120.0, 34.0)),
-                        );
-                        if ui
-                            .button("Force stop")
-                            .on_hover_text("Stops immediately without saving the current batch.")
-                            .clicked()
-                        {
-                            force = true;
-                        }
-                    } else {
-                        let b = self.theme.with_icon(icon::CANCEL, "Cancel");
-                        if ui
-                            .add(egui::Button::new(b).min_size(egui::vec2(120.0, 34.0)))
-                            .on_hover_text("Stops and saves completed progress.")
-                            .clicked()
-                        {
-                            stop = true;
-                        }
-                        if ready {
-                            let b = RichText::new(self.theme.with_icon(icon::PLAY, play_label))
-                                .family(theme::strong());
-                            if ui
-                                .add(
-                                    theme::accent_button(b, self.theme.accent)
-                                        .min_size(egui::vec2(200.0, 34.0)),
-                                )
-                                .on_hover_text("Saves completed progress and launches the game.")
-                                .clicked()
-                            {
-                                play = true;
-                            }
-                        }
-                    }
-                } else {
-                    let label = match self.s.shader_mode {
-                        ShaderMode::Warm => "Warm Shaders",
-                        ShaderMode::Full => "Precompile Everything",
-                        ShaderMode::Translate => "Pre-translate shaders.rpf",
-                    };
-                    let b = self.theme.with_icon(icon::FLASH, label);
-                    // Only Warm needs a readable list: Full warms what it has.
-                    let enabled = self.game.is_none()
-                        && (self.s.shader_mode != ShaderMode::Warm
-                            || info.as_ref().is_some_and(|c| c.is_ok()));
-                    if ui
-                        .add_enabled(
-                            enabled,
-                            theme::accent_button(b, self.theme.accent)
-                                .min_size(egui::vec2(200.0, 34.0)),
-                        )
-                        .on_hover_text("Safe to cancel anytime; progress is saved.")
-                        .clicked()
-                    {
-                        start = true;
-                    }
-                }
-                if let Some(state) = state {
-                    ui.vertical(|ui| {
-                        let mut bar = egui::ProgressBar::new(state.fraction())
-                            .desired_height(8.0)
-                            .fill(self.theme.accent)
-                            .corner_radius(egui::CornerRadius::same(4));
-                        if warming {
-                            bar = bar.animate(!state.started());
-                        }
-                        let resp = ui.add(bar);
-                        // The core's end: from there the game can start.
-                        if let Some(mark) = state.core_mark() {
-                            let r = resp.rect;
-                            let x = r.left() + r.width() * mark;
-                            let tone = if state.core_ready() || state.fraction() >= mark {
-                                color::SUCCESS
-                            } else {
-                                color::TEXT
-                            };
-                            ui.painter().line_segment(
-                                [egui::pos2(x, r.top() - 3.0), egui::pos2(x, r.bottom() + 3.0)],
-                                egui::Stroke::new(2.0, tone),
-                            );
-                            resp.on_hover_text(
-                                "Core threshold: you can launch once progress passes this mark.",
-                            );
-                        }
-                        ui.label(
-                            RichText::new(state.status())
-                                .small()
-                                .color(if ready { color::SUCCESS } else { color::TEXT_SECONDARY }),
-                        );
-                    });
-                } else if self.game.is_some() {
-                    ui.label(
-                        RichText::new("Stop the game to warm shaders.")
-                            .small()
-                            .color(color::TEXT_TERTIARY),
-                    );
-                }
-            });
-        });
-        if force {
-            self.cancel_warm();
-        }
-        if stop {
-            self.request_stop(false);
-        }
-        if play {
-            self.request_stop(true);
-        }
-        if start {
-            self.start_shader_job(ctx);
-        }
-        if prepare_now {
-            self.start_prepare(ctx, false);
-        }
-    }
-
-    fn advanced_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.add_space(10.0);
-        egui::CollapsingHeader::new(
-            RichText::new("Advanced")
-                .family(theme::strong())
-                .size(15.0)
-                .color(color::TEXT),
-        )
-        .id_salt("advanced")
-        .show(ui, |ui| {
-            theme::card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let auto = launch::auto_compile_threads(self.cores);
-                let cores = self.cores as u32;
-                let s = &mut self.s;
-                Self::row(
-                    ui,
-                    "Shader compile threads",
-                    "0 = automatic",
-                    |ui| {
-                        let label = if s.compile_threads == 0 {
-                            format!("Auto ({auto})")
-                        } else {
-                            String::new()
-                        };
-                        ui.label(RichText::new(label).color(color::TEXT_SECONDARY));
-                        ui.add(egui::Slider::new(&mut s.compile_threads, 0..=cores.max(4)));
-                    },
-                );
-                Self::divider(ui);
-                ui.label(RichText::new("Extra environment").color(color::TEXT));
-                ui.label(
-                    RichText::new(
-                        "One KEY=VALUE per line (overrides defaults). Lines starting with # are comments.",
-                    )
-                    .small()
-                    .color(color::TEXT_TERTIARY),
-                );
-                ui.add(
-                    egui::TextEdit::multiline(&mut s.extra_env)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("VICTORY_VK_SYNC_THREADS=4"),
-                );
-                for e in launch::parse_overrides(&s.extra_env).1 {
-                    ui.label(RichText::new(e).small().color(color::CRITICAL));
-                }
-                Self::divider(ui);
-                ui.horizontal_wrapped(|ui| {
-                    let copy = self.theme.with_icon(icon::COPY, "Copy Launch Command");
-                    if ui.button(copy).clicked() {
-                        match self.victory_exe() {
-                            Some(exe) => {
-                                let line = launch::powershell_command(
-                                    &exe,
-                                    &launch::game_args(&self.s),
-                                    &launch::environment(&self.s, self.cores),
-                                );
-                                ctx.copy_text(line);
-                                self.say(Tone::Info, "Copied PowerShell launch command.");
-                            }
-                            None => self.say(Tone::Error, "victory.exe not found."),
-                        }
-                    }
-                    let open = self.theme.with_icon(icon::FOLDER, "Open Cache Folder");
-                    if ui.button(open).clicked() {
-                        match self.cache_dir() {
-                            Some(d) => open_path(&d),
-                            None => self.say(Tone::Error, "Cache folder is not set."),
-                        }
-                    }
-                    let log = self.theme.with_icon(icon::DOCUMENT, "Open Log");
-                    if ui.button(log).clicked() {
-                        let dir = self.logs_dir();
-                        let game = dir.join("victory-latest.log");
-                        let warm = dir.join("victory-warm-latest.log");
-                        let translate = dir.join("victory-translate-latest.log");
-                        let newest = [game, warm, translate]
-                            .into_iter()
-                            .filter(|p| p.is_file())
-                            .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
-                        match newest {
-                            Some(p) => open_path(&p),
-                            None => self.say(Tone::Info, format!("No log yet in {}", dir.display())),
-                        }
-                    }
-                });
-                Self::divider(ui);
-                egui::CollapsingHeader::new(format!(
-                    "Default Vulkan environment ({})",
-                    launch::vk_defaults().len()
-                ))
-                .id_salt("profile")
-                .show(ui, |ui| {
-                    egui::Grid::new("profile-grid")
-                        .num_columns(2)
-                        .spacing(egui::vec2(24.0, 2.0))
-                        .show(ui, |ui| {
-                            for (k, v) in launch::vk_defaults() {
-                                ui.label(RichText::new(*k).monospace().color(color::TEXT_SECONDARY));
-                                ui.label(RichText::new(*v).monospace());
-                                ui.end_row();
-                            }
-                        });
-                });
-            });
-        });
-    }
-
-    fn output_card(&mut self, ui: &mut egui::Ui) {
-        if self.log.is_empty() && self.warm.is_none() && self.game.is_none() {
+    /// The Launch button's press.
+    pub fn launch_pressed(&mut self) {
+        if !self.launch_enabled() {
             return;
         }
-        ui.add_space(10.0);
-        let title = if self.log_title.is_empty() {
-            "Output".to_owned()
+        if self.warm.is_some() {
+            self.request_stop(true);
         } else {
-            self.log_title.clone()
-        };
-        let r = egui::CollapsingHeader::new(
-            RichText::new(title)
-                .family(theme::strong())
-                .size(15.0)
-                .color(color::TEXT),
-        )
-        .id_salt("output")
-        .open(Some(self.output_open))
-        .show(ui, |ui| {
-            egui::Frame::new()
-                .fill(color::INPUT)
-                .stroke(egui::Stroke::new(1.0, color::CARD_STROKE))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .stick_to_bottom(true)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for l in &self.log {
-                                ui.label(RichText::new(l).monospace().color(color::TEXT_SECONDARY));
-                            }
-                        });
-                });
-        });
-        if r.header_response.clicked() {
-            self.output_open = !self.output_open;
+            self.start_game();
         }
     }
 
-    fn launch_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            ui.set_min_height(48.0);
-            let text = match &self.game {
-                Some(run) => format!(
-                    "Running for {}  ·  {}",
-                    clock(run.started.elapsed().as_secs()),
-                    self.s.console.label()
-                ),
-                None => {
-                    let (w, h) = self.s.display_size();
-                    format!(
-                        "{}  ·  {w} x {h}  ·  {} fps  ·  RT {}",
-                        self.s.graphics_preset().label(),
-                        self.s.fps.label(),
-                        if self.s.ray_tracing { "on" } else { "off" }
-                    )
+    /// The dock's line.
+    pub fn dock_line(&self) -> String {
+        match &self.game {
+            Some(game) => format!("Running for {}", clock(game.started.elapsed().as_secs())),
+            None => self.s.graphics_summary().replace("  \u{b7}  ", ", "),
+        }
+    }
+
+    /// The window closes: the settings are saved; a warm is asked to save
+    /// what it has made and ended if it is slow (it writes the cache's
+    /// blob: not left running headless). A game writes its own log file and
+    /// keeps running.
+    pub fn close(&mut self) {
+        if std::mem::replace(&mut self.closed, true) || self.fixture {
+            return;
+        }
+        if self.s != self.saved {
+            let _ = self.s.save(&self.settings_path);
+        }
+        if let Some(mut job) = self.warm.take()
+            && let Some(mut run) = job.run.take()
+        {
+            if job.stopping.is_none() && std::fs::write(&job.stop_file, b"stop").is_ok() {
+                let until = Instant::now() + Duration::from_secs(15);
+                while run.finished().is_none() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-            };
-            if self.theme.icons {
-                ui.label(
-                    RichText::new(icon::GAME)
-                        .size(18.0)
-                        .color(color::TEXT_SECONDARY),
-                );
             }
-            ui.label(RichText::new(text).color(color::TEXT_SECONDARY));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.game.is_some() {
-                    let b = self.theme.with_icon(icon::STOP, "Stop");
-                    if ui
-                        .add(egui::Button::new(b).min_size(egui::vec2(110.0, 40.0)))
-                        .clicked()
-                        && let Some(mut run) = self.game.take()
-                    {
-                        run.stop();
-                        self.say(Tone::Info, "Game stopped.");
-                    }
-                } else {
-                    let ready = self
-                        .warm
-                        .as_ref()
-                        .is_some_and(|w| w.stopping.is_none() && w.state.core_ready());
-                    let stopping = self.warm.as_ref().is_some_and(|w| w.stopping.is_some());
-                    let prepare_first = self.s.auto_prepare
-                        && self.cache_state().is_some_and(cache_check::Status::stale);
-                    let label = match self.warm.as_ref().map(|w| w.mode) {
-                        Some(ShaderMode::Translate) if ready => "Stop & Play Now",
-                        Some(_) if ready => "Stop Warm & Play Now",
-                        Some(_) if stopping => "Stopping...",
-                        None if prepare_first => "Warm Shaders & Launch",
-                        _ => "Launch Game",
-                    };
-                    let b = RichText::new(self.theme.with_icon(icon::PLAY, label))
-                        .size(16.0)
-                        .family(theme::strong());
-                    let r = ui
-                        .add_enabled(
-                            self.warm.is_none() || ready,
-                            theme::accent_button(b, self.theme.accent)
-                                .min_size(egui::vec2(240.0, 42.0)),
-                        )
-                        .on_disabled_hover_text("Available once core shaders finish compiling.");
-                    if r.clicked() {
-                        if self.warm.is_some() {
-                            self.request_stop(true);
-                        } else {
-                            self.start_game(ctx);
-                        }
-                    }
-                }
-            });
-        });
+            run.stop();
+            let _ = std::fs::remove_file(&job.stop_file);
+        }
     }
 }
 
-#[derive(Clone, Copy)]
-enum PathField {
-    Game,
-    Victory,
-    Cache,
-    Data,
+impl stage::Staged for App {
+    fn cues(&self) -> stage::Cues {
+        stage::Cues {
+            calm: self.game.is_some(),
+            cta_ready: self.launch_ready(),
+            warming: self.warm.is_some(),
+            plain: !self.fx,
+        }
+    }
 }
 
-const TRANSLATE_HELP: &str = "Pre-translates all shaders in shaders.rpf to SPIR-V (most common first). Safe to cancel anytime.";
+fn pick_folder(current: &str) -> Option<String> {
+    let mut d = rfd::FileDialog::new();
+    if !current.trim().is_empty() {
+        d = d.set_directory(current.trim());
+    }
+    d.pick_folder().map(|p| p.to_string_lossy().into_owned())
+}
 
-const FULL_HELP: &str = "Compiles all compute shaders, the selected list, and all recorded graphics pipelines. Slowest, but eliminates most in-game compile hitches.";
+fn pick_file(current: &str, name: &str, exts: &[&str]) -> Option<String> {
+    let mut d = rfd::FileDialog::new().add_filter(name, exts);
+    if let Some(dir) = Path::new(current.trim()).parent()
+        && dir.is_dir()
+    {
+        d = d.set_directory(dir);
+    }
+    d.pick_file().map(|p| p.to_string_lossy().into_owned())
+}
+
+pub const TRANSLATE_HELP: &str = "Pre-translates all shaders in shaders.rpf to SPIR-V (most common first). Safe to cancel anytime.";
+
+pub const FULL_HELP: &str = "Compiles all compute shaders, the selected list, and all recorded graphics pipelines. Slowest, but eliminates most in-game compile hitches.";
 
 /// Opens a folder or file with Explorer (its default app for a file).
 fn open_path(p: &Path) {
@@ -2202,37 +1442,22 @@ fn open_in_editor(p: &Path) {
     }
 }
 
-/// A rounded status tag: `text` on a faint wash of `tone`.
-fn badge(ui: &mut egui::Ui, text: &str, tone: egui::Color32) {
-    egui::Frame::new()
-        .fill(tone.gamma_multiply(0.16))
-        .stroke(egui::Stroke::new(1.0, tone.gamma_multiply(0.6)))
-        .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).small().color(tone));
-        });
-}
-
 /// The Upscaler choice that is DLSS.
-const DLSS_LABEL: &str = "NVIDIA DLSS Super Resolution";
+pub const DLSS_LABEL: &str = "NVIDIA DLSS Super Resolution";
 
-const DLAA_NOTE: &str = "Native resolution (sharpest, heaviest). Falls back to Quality on Series S, and on Series X above 1440p.";
+pub const DLAA_NOTE: &str = "Native resolution (sharpest, heaviest). Falls back to Quality on Series S, and on Series X above 1440p.";
 
-const RR_NOTE: &str = "Denoises and upscales in one pass (Vulkan backend). Falls back to Super Resolution where it can't run.";
+pub const RR_NOTE: &str = "Denoises and upscales in one pass (Vulkan backend). Falls back to Super Resolution where it can't run.";
 
-const RR_MISSING: &str = "Ray Reconstruction files not installed: Super Resolution is used";
-const FG_MISSING: &str =
+pub const RR_MISSING: &str = "Ray Reconstruction files not installed: Super Resolution is used";
+pub const FG_MISSING: &str =
     "Frame Generation files not installed: frames are shown as the game makes them";
-const FG_NOTE: &str = "Shows 2, 3 or 4 frames for each one the game makes. 3x and 4x need an RTX 50 card (the game uses the most your card supports). Best with VSync on and a VRR display. Adds a little latency. Off with HDR10 output for now.";
+pub const FG_NOTE: &str = "Shows 2, 3 or 4 frames for each one the game makes. 3x and 4x need an RTX 50 card (the game uses the most your card supports). Best with VSync on and a VRR display. Adds a little latency. Off with HDR10 output for now.";
 
-const BINDINGS_NOTE: &str = "Format: Control = Key, Key (one per line).\nSupports Mouse4, Mouse5, scroll wheel, and look Sensitivity (default 0.135).";
-
-/// Amber, for "not there yet".
-const AMBER: egui::Color32 = egui::Color32::from_rgb(0xff, 0xb9, 0x00);
+pub const BINDINGS_NOTE: &str = "Format: Control = Key, Key (one per line).\nSupports Mouse4, Mouse5, scroll wheel, and look Sensitivity (default 0.135).";
 
 /// The SDK badge's two texts.
-fn sdk_badge_text(found: bool) -> String {
+pub fn sdk_badge_text(found: bool) -> String {
     if found {
         format!(
             "NVIDIA Streamline SDK v{} installed",
@@ -2244,7 +1469,7 @@ fn sdk_badge_text(found: bool) -> String {
 }
 
 /// `decorationResolutionShift` as a size.
-fn shift_label(shift: u32) -> String {
+pub fn shift_label(shift: u32) -> String {
     match shift {
         0 => "Full (0)".into(),
         1 => "Half (1)".into(),
@@ -2254,7 +1479,7 @@ fn shift_label(shift: u32) -> String {
 }
 
 /// `1:02:03` / `2:03`.
-fn clock(secs: u64) -> String {
+pub fn clock(secs: u64) -> String {
     let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
     if h > 0 {
         format!("{h}:{m:02}:{s:02}")
@@ -2263,92 +1488,10 @@ fn clock(secs: u64) -> String {
     }
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll(ctx);
-        self.autosave();
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if !self.title_bar_styled {
-            theme::style_title_bar(frame);
-            self.title_bar_styled = true;
-        }
-        let ctx = ui.ctx().clone();
-        if self.warm.is_some() || self.game.is_some() {
-            // The running clock and the bar.
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
-        egui::Panel::bottom("launch")
-            .frame(
-                egui::Frame::new()
-                    .fill(color::CARD)
-                    .stroke(egui::Stroke::new(1.0, color::CARD_STROKE))
-                    .inner_margin(egui::Margin::symmetric(24, 12)),
-            )
-            .show(ui, |ui| self.launch_bar(ui, &ctx));
-        egui::CentralPanel::no_frame()
-            .frame(egui::Frame::new().fill(color::BASE))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(28, 20))
-                            .show(ui, |ui| {
-                                let width = ui.available_width().min(900.0);
-                                ui.set_max_width(width);
-                                self.header(ui);
-                                ui.add_space(8.0);
-                                self.tab_bar(ui);
-                                self.message_bar(ui);
-                                match self.tab {
-                                    Tab::Play => {
-                                        self.summary_card(ui);
-                                        self.setup_card(ui);
-                                        self.shaders_card(ui, &ctx);
-                                        self.output_card(ui);
-                                    }
-                                    Tab::Settings => {
-                                        self.preset_card(ui);
-                                        self.display_card(ui, &ctx);
-                                        self.controls_card(ui);
-                                        self.lighting_card(ui);
-                                        self.detail_card(ui);
-                                        self.effects_card(ui);
-                                        self.game_file_card(ui);
-                                        self.advanced_card(ui, &ctx);
-                                    }
-                                }
-                                ui.add_space(12.0);
-                            });
-                    });
-            });
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.s != self.saved {
-            let _ = self.s.save(&self.settings_path);
-        }
-        // A warm writes the cache's blob: not left running headless. It is
-        // asked to save what it has made first, and ended if it is slow. A
-        // game writes its own log file and keeps running.
-        if let Some(mut job) = self.warm.take() {
-            if job.stopping.is_none() && std::fs::write(&job.stop_file, b"stop").is_ok() {
-                let until = Instant::now() + Duration::from_secs(15);
-                while job.run.finished().is_none() && Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-            job.run.stop();
-            let _ = std::fs::remove_file(&job.stop_file);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::progress::group;
 
     #[test]
     fn formats() {
@@ -2368,5 +1511,59 @@ mod tests {
             "NVIDIA Streamline SDK v2.14.16 installed"
         );
         assert!(sdk_badge_text(false).starts_with("NVIDIA DLSS SDK not installed"));
+    }
+
+    #[test]
+    fn the_launch_button_follows_the_job() {
+        let mut app = App::fixture();
+        assert_eq!(app.launch_label(), "Launch Game");
+        assert!(app.launch_enabled());
+        app.cache = Some(cache_check::Status::Stale(vec![]));
+        assert_eq!(app.launch_label(), "Warm Shaders & Launch");
+        app.s.auto_prepare = false;
+        assert_eq!(app.launch_label(), "Launch Game");
+
+        let mut state = progress::Job::new(ShaderMode::Warm);
+        state.feed("vk made      1000/5585 made, core 1000/2793");
+        app.warm = Some(WarmJob {
+            run: None,
+            state,
+            mode: ShaderMode::Warm,
+            stop_file: PathBuf::new(),
+            stopping: None,
+            then_play: false,
+            started: Instant::now(),
+        });
+        // Before the core is made the button waits.
+        assert!(!app.launch_enabled());
+        assert_eq!(app.launch_label(), "Launch Game");
+        if let Some(w) = &mut app.warm {
+            w.state.feed("vk made      2840/5585 made, core 2793/2793");
+        }
+        assert!(app.launch_enabled());
+        assert_eq!(app.launch_label(), "Stop Warm & Play Now");
+        app.launch_pressed();
+        assert!(app.stopping());
+        assert!(
+            app.warm
+                .as_ref()
+                .is_some_and(|w| { w.stopping.as_ref().is_some_and(|s| s.then_play) })
+        );
+        assert_eq!(app.launch_label(), "Stopping...");
+        assert!(!app.launch_enabled());
+    }
+
+    #[test]
+    fn text_fields_reach_the_settings() {
+        let mut app = App::fixture();
+        app.fields.game_dir = TextEdit::new(r"D:\Games\Title");
+        app.fields.extra_env = TextEdit::new("A=1\nnot a pair");
+        app.sync_fields();
+        assert_eq!(app.s.game_dir, r"D:\Games\Title");
+        assert_eq!(app.s.extra_env, "A=1\nnot a pair");
+        assert_eq!(app.facts.env_errors.len(), 1);
+        app.set_path(PathField::Cache, r"E:\cache".into());
+        assert_eq!(app.s.cache_dir, r"E:\cache");
+        assert_eq!(app.fields.cache_dir.text, r"E:\cache");
     }
 }

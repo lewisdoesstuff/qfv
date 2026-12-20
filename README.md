@@ -33,12 +33,12 @@ the scenes. By default, QFV does **not**:
 ## Quick start (Launcher)
 
 1. Run **`victory-launcher.exe`** (next to `victory.exe`).
-2. Under **Setup**, select your content folder. Cache and data folders can be
-   left blank to use the defaults under `%LOCALAPPDATA%\victory`.
-3. Under **Settings**, pick a graphics preset and display options. If you have
-   an NVIDIA RTX GPU and want DLSS, select **NVIDIA DLSS Super Resolution**
-   under **Display** and click **Download NVIDIA DLSS SDK** (see
-   [docs/dlss.md](docs/dlss.md)).
+2. Under **Advanced**, select your content folder. Cache and data folders can
+   be left blank to use the defaults under `%LOCALAPPDATA%\victory`.
+3. Under **Graphics** and **Display**, pick a graphics preset and display
+   options. If you have an NVIDIA RTX GPU and want DLSS, select **NVIDIA DLSS
+   Super Resolution** under **Display** and click **Download NVIDIA DLSS SDK**
+   (see [docs/dlss.md](docs/dlss.md)).
 4. Click **Launch**. With **Warm shaders before launch** enabled, QFV
    automatically precompiles shaders on first run (or after a driver or
    settings change) before starting.
@@ -95,8 +95,15 @@ Vulkan is the sole backend and is enabled by default:
 
 ```powershell
 cargo build --release -p victory
-cargo build --release -p victory-launcher
 target\release\victory.exe run <dir>\<exe> --execute
+```
+
+The launcher is a workspace of its own (`apps/victory-launcher`, with its own
+toolchain file), so it is built from its folder:
+
+```powershell
+cd apps\victory-launcher
+cargo build --release
 ```
 
 Precompile shaders from the command line while closed:

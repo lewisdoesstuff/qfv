@@ -2,7 +2,9 @@
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
 # Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures"]
+# The launcher is a workspace of its own (its Cargo.toml says why): nothing
+# here depends on it or on its GUI library.
+exclude = ["tests/fixtures", "apps/victory-launcher"]
 
 [workspace.package]
 version = "0.1.0"

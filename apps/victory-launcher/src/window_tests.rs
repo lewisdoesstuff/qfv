@@ -1,0 +1,293 @@
+//! Tests of the window itself: Rune's runtime lays the view out and takes
+//! presses without a window or a card. Every state is a scene's
+//! (`scenes`): nothing is read from or written to the disk.
+
+use rune::{Env, Runtime};
+
+use crate::app::{App, Tab};
+use crate::config::{FpsCap, PresentMode};
+use crate::graphics::GraphicsPreset;
+use crate::{MIN_SIZE, SIZE, scenes, ui};
+
+fn window_of(app: App, size: (f32, f32)) -> Runtime<App> {
+    let mut rt = Runtime::new(app, ui::view, size, Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+fn scene(name: &str) -> App {
+    let mut app = App::fixture();
+    let (_, set) = scenes::ALL
+        .iter()
+        .find(|(n, _)| *n == name)
+        .unwrap_or_else(|| panic!("no scene {name}"));
+    set(&mut app);
+    app
+}
+
+fn window(name: &str) -> Runtime<App> {
+    window_of(scene(name), SIZE)
+}
+
+/// A window tall enough to show a whole page (a press needs its target in
+/// view).
+fn tall_window(name: &str) -> Runtime<App> {
+    window_of(scene(name), (SIZE.0, 2400.0))
+}
+
+/// Lets springs and transitions run out.
+fn rest(rt: &mut Runtime<App>) {
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+#[test]
+fn every_scene_lays_out_at_both_sizes() {
+    for (name, _) in scenes::ALL {
+        for size in [SIZE, MIN_SIZE] {
+            let mut rt = window_of(scene(name), size);
+            rest(&mut rt);
+            let tab = rt.state.tab;
+            for key in ["header", "tab-pill", "dock", "body"] {
+                assert!(rt.find(key).is_some(), "{name} at {size:?}: no {key}");
+            }
+            assert!(
+                rt.find(&format!("page-{}", tab.id())).is_some(),
+                "{name} at {size:?}: no page"
+            );
+            // The dock stays inside the window, under the page.
+            let (dock, _) = rt.presented("dock").expect("dock");
+            assert!(
+                dock[1] + dock[3] <= size.1 + 0.5 && dock[1] > size.1 * 0.5,
+                "{name} at {size:?}: dock at {dock:?}"
+            );
+            // The game's Stop takes the Launch button's place.
+            assert_eq!(
+                rt.find("cta").is_some(),
+                rt.state.game.is_none(),
+                "{name} at {size:?}"
+            );
+            assert_eq!(rt.find("stop-game").is_some(), rt.state.game.is_some());
+        }
+    }
+}
+
+#[test]
+fn tabs_switch_and_the_pill_follows() {
+    let mut rt = window("play");
+    let (at_play, _) = rt.presented("tab-pill").expect("pill");
+    for tab in Tab::ALL {
+        rt.click(&format!("tab-{}", tab.id()));
+        rest(&mut rt);
+        assert_eq!(rt.state.tab, tab);
+        assert!(rt.find(&format!("page-{}", tab.id())).is_some());
+    }
+    let (at_advanced, _) = rt.presented("tab-pill").expect("pill");
+    assert!(at_advanced[0] > at_play[0] + 300.0);
+}
+
+#[test]
+fn display_controls_change_the_settings() {
+    let mut rt = window("display");
+    let before = rt.state.s.vsync;
+    rt.click("vsync-switch");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.s.vsync, !before);
+
+    rt.click("fps-2");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.s.fps, FpsCap::ALL[2]);
+
+    rt.click("present-2");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.s.present, PresentMode::ALL[2]);
+
+    let rt_before = rt.state.s.ray_tracing;
+    rt.click("ray-tracing-switch");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.s.ray_tracing, !rt_before);
+}
+
+#[test]
+fn a_slider_drags_to_its_ends() {
+    let mut rt = window("display");
+    rest(&mut rt);
+    let (r, _) = rt.presented("render-scale-slider").expect("slider");
+    let y = r[1] + r[3] * 0.5;
+    rt.pointer_move(r[0] + r[2] * 0.5, y);
+    rt.pointer_down(r[0] + r[2] * 0.5, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(r[0] + r[2] + 40.0, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(r[0] + r[2] + 40.0, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.s.render_scale_pct, 100);
+
+    rt.pointer_down(r[0] + r[2] * 0.5, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(r[0] - 40.0, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(r[0] - 40.0, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.s.render_scale_pct, 50);
+}
+
+#[test]
+fn dlss_shows_its_rows_and_the_download() {
+    let mut rt = window("display");
+    assert!(rt.find("dlss-mode-row").is_none());
+    assert!(rt.find("sdk-row").is_none());
+
+    let mut rt2 = window("display-dlss");
+    rest(&mut rt2);
+    for key in [
+        "dlss-mode-row",
+        "dlss-preset",
+        "dlss-rr-switch",
+        "dlss-fg",
+        "sdk-badge",
+    ] {
+        assert!(rt2.find(key).is_some(), "no {key}");
+    }
+    // Installed: nothing to download.
+    assert!(rt2.find("sdk-download").is_none());
+    assert!(rt2.find("custom-width").is_some() && rt2.find("custom-height").is_some());
+
+    let rt3 = window("display-sdk-missing");
+    assert!(rt3.find("sdk-download").is_some());
+    assert!(rt3.find("sdk-error").is_some());
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn a_graphics_preset_applies_and_custom_lights() {
+    let mut rt = tall_window("graphics");
+    rt.click("preset-ultra");
+    rest(&mut rt);
+    assert_eq!(rt.state.s.graphics_preset(), GraphicsPreset::Ultra);
+    rt.click("preset-lowest");
+    rest(&mut rt);
+    assert_eq!(rt.state.s.graphics_preset(), GraphicsPreset::Lowest);
+    // A switch off the preset: Custom.
+    let before = rt.state.s.graphics.motion_blur;
+    rt.click("motion-blur-switch");
+    rest(&mut rt);
+    assert_eq!(rt.state.s.graphics.motion_blur, !before);
+    assert_eq!(rt.state.s.graphics_preset(), GraphicsPreset::Custom);
+}
+
+#[test]
+fn the_launch_button_waits_for_the_core() {
+    // Before the core is made a press does nothing.
+    let mut rt = window("prewarm");
+    assert!(rt.find("beam-fill").is_some() && rt.find("core-mark").is_some());
+    assert!(rt.find("job-cancel").is_some());
+    assert!(!rt.state.launch_enabled());
+    rt.click("cta");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.stopping());
+
+    // Once it is, the button stops the warm and plays.
+    let mut rt = window("prewarm-core");
+    assert_eq!(rt.state.launch_label(), "Stop Warm & Play Now");
+    rt.click("cta");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.stopping());
+    assert!(
+        rt.state
+            .warm
+            .as_ref()
+            .and_then(|w| w.stopping.as_ref())
+            .is_some_and(|s| s.then_play)
+    );
+    rest(&mut rt);
+    assert!(rt.find("job-force").is_some() && rt.find("job-cancel").is_none());
+}
+
+#[test]
+fn cancel_asks_the_job_to_stop_and_force_ends_it() {
+    let mut rt = window("prewarm");
+    rt.click("job-cancel");
+    rest(&mut rt);
+    assert!(rt.state.stopping());
+    assert!(
+        rt.state
+            .warm
+            .as_ref()
+            .and_then(|w| w.stopping.as_ref())
+            .is_some_and(|s| !s.then_play)
+    );
+    rt.click("job-force");
+    rest(&mut rt);
+    assert!(rt.state.warm.is_none());
+    assert!(rt.find("job-start").is_some());
+}
+
+#[test]
+fn a_banner_shows_and_is_dismissed() {
+    let mut rt = window("error");
+    assert!(rt.find("banner").is_some());
+    rt.click("banner-close");
+    rest(&mut rt);
+    assert!(rt.state.message.is_none());
+    assert!(rt.find("banner").is_none());
+}
+
+#[test]
+fn the_running_game_can_be_stopped() {
+    let mut rt = window("running");
+    assert!(rt.state.dock_line().starts_with("Running for "));
+    rt.click("stop-game");
+    rest(&mut rt);
+    assert!(rt.state.game.is_none());
+    assert!(rt.find("cta").is_some());
+}
+
+#[test]
+fn the_output_and_the_defaults_fold() {
+    let mut rt = tall_window("prewarm");
+    assert!(rt.state.output_open);
+    rt.click("output-head");
+    rest(&mut rt);
+    assert!(!rt.state.output_open);
+
+    let mut rt = tall_window("advanced");
+    assert!(!rt.state.defaults_open);
+    rt.click("defaults-head");
+    rest(&mut rt);
+    assert!(rt.state.defaults_open);
+}
+
+#[test]
+fn a_long_page_scrolls_under_the_dock() {
+    let mut rt = window("advanced");
+    rest(&mut rt);
+    let (body, _) = rt.presented("body").expect("body");
+    let (dock, _) = rt.presented("dock").expect("dock");
+    // The page is longer than the window, and ends above the dock.
+    assert!(body[1] + body[3] <= dock[1] + 1.0);
+    let (x, y) = (body[0] + body[2] * 0.5, body[1] + body[3] * 0.5);
+    let start = rt.scroll_offset_f64("body").map_or(0.0, |o| o.1);
+    for dy in [240.0, -240.0] {
+        for _ in 0..6 {
+            rt.wheel(x, y, dy);
+            rt.frame(1.0 / 60.0);
+        }
+        rest(&mut rt);
+        if rt.scroll_offset_f64("body").map_or(0.0, |o| o.1) != start {
+            return;
+        }
+    }
+    panic!("the page did not scroll");
+}
+
+#[test]
+fn a_first_start_points_at_the_game_folder() {
+    let rt = window("setup");
+    assert!(rt.find("choose-game").is_some());
+    assert!(rt.find("lamp-exe").is_some());
+    assert!(!rt.state.facts.game.exe);
+    assert!(rt.find("banner").is_some());
+}
