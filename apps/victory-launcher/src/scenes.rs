@@ -40,6 +40,7 @@ pub const ALL: &[(&str, fn(&mut App))] = &[
     ("advanced-open", advanced_open),
     ("error", error),
     ("plain", plain),
+    ("intro", intro),
 ];
 
 /// A set-up launcher: the game and `victory.exe` found, the shader cache
@@ -311,4 +312,10 @@ fn error(s: &mut App) {
 fn plain(s: &mut App) {
     *s = ready();
     s.fx = false;
+}
+
+/// The startup cursive-QFV glass intro (use `--at 0.45` etc. to sample frames).
+fn intro(s: &mut App) {
+    *s = ready();
+    s.intro = true;
 }

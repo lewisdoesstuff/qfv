@@ -19,6 +19,7 @@ use super::widgets::{
 
 pub fn page(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
     col()
+        .gap(18.0)
         .child(output(s, l, layer, width))
         .child(rendering(s, l, layer, width))
 }
@@ -67,7 +68,7 @@ fn size_field(l: &Look, s: &App, wide: bool) -> El {
 fn output(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
     let p = l.p;
     let st = &s.s;
-    let wide = width >= 900.0;
+    let wide = width >= 660.0;
     let mut rows = Vec::new();
     rows.push(setting(
         "console-row",
@@ -76,7 +77,7 @@ fn output(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
         enum_segments(
             "console",
             "Console model",
-            280.0,
+            if wide { 260.0 } else { 220.0 },
             &Console::ALL,
             |c| c.label().to_owned(),
             st.console,
@@ -97,7 +98,7 @@ fn output(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
         s,
         "resolution",
         "Output resolution",
-        200.0,
+        if wide { 200.0 } else { 170.0 },
         &Resolution::ALL,
         |r| r.label(),
         st.resolution,
@@ -108,11 +109,11 @@ fn output(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
     rows.push(setting(
         "fps-row",
         "Title frame rate",
-        "Target simulation FPS",
+        "",
         enum_segments(
             "fps",
             "Title frame rate",
-            if wide { 320.0 } else { 280.0 },
+            if wide { 290.0 } else { 236.0 },
             &FpsCap::ALL,
             |f| f.label().to_owned(),
             st.fps,
@@ -123,14 +124,14 @@ fn output(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
     rows.push(setting(
         "fps-limit-row",
         "Frame rate limit",
-        "Presented FPS cap",
+        "",
         enum_select(
             l,
             layer,
             s,
             "fps-limit",
             "Frame rate limit",
-            200.0,
+            if wide { 200.0 } else { 170.0 },
             &FpsLimit::ALL,
             |f| f.label(),
             st.fps_limit,
@@ -144,11 +145,11 @@ fn output(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
     rows.push(setting(
         "present-row",
         "Present mode",
-        "Vulkan swapchain queue mode",
+        "",
         enum_segments(
             "present",
             "Present mode",
-            if wide { 380.0 } else { 330.0 },
+            if wide { 340.0 } else { 270.0 },
             &PresentMode::ALL,
             |m| m.label().to_owned(),
             st.present,
@@ -159,14 +160,14 @@ fn output(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
     rows.push(setting(
         "hdr-row",
         "HDR10",
-        "Native HDR10 output (ST.2084 PQ)",
+        "",
         enum_select(
             l,
             layer,
             s,
             "hdr",
             "HDR10",
-            260.0,
+            if wide { 240.0 } else { 200.0 },
             &HdrMode::ALL,
             |h| h.label().to_owned(),
             st.hdr,
@@ -186,25 +187,24 @@ fn output(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
 
 fn rendering(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
     let st = &s.s;
-    let wide = width >= 900.0;
-    let (iw, ih) = st.internal_size();
+    let wide = width >= 660.0;
     let mut rows = Vec::new();
     rows.push(toggle_row(
         "ray-tracing",
         "Ray tracing",
-        "Hardware ray tracing. When off, uses flat ambient lighting.",
+        "When off, the game uses flat ambient lighting.",
         st.ray_tracing,
         |s| s.s.ray_tracing = !s.s.ray_tracing,
     ));
     let scale_note = if st.dlss {
-        "Controlled by DLSS mode below.".to_owned()
+        "Set by DLSS quality mode below."
     } else {
-        format!("Internal resolution: {iw} x {ih} (default 67%).")
+        "Default is 67%."
     };
     rows.push(setting(
         "render-scale-row",
         "Render scale",
-        &scale_note,
+        scale_note,
         slider(
             "render-scale",
             "Render scale",
@@ -231,7 +231,7 @@ fn rendering(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
     rows.push(setting(
         "upscaler-row",
         "Upscaler",
-        "DLSS requires an NVIDIA RTX GPU. AMD FidelityFX currently renders black.",
+        "DLSS requires an NVIDIA RTX card. AMD FidelityFX currently outputs a black screen.",
         select(
             l,
             layer,
@@ -281,7 +281,7 @@ fn rendering(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
             enum_segments(
                 "dlss-preset",
                 "DLSS preset",
-                if wide { 360.0 } else { 320.0 },
+                if wide { 320.0 } else { 252.0 },
                 &DlssPreset::ALL,
                 |x| x.label().to_owned(),
                 st.dlss_preset,
@@ -303,7 +303,7 @@ fn rendering(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
             enum_segments(
                 "dlss-fg",
                 "DLSS Frame Generation",
-                if wide { 380.0 } else { 340.0 },
+                if wide { 320.0 } else { 260.0 },
                 &DlssFrameGen::ALL,
                 |f| f.label().to_owned(),
                 st.dlss_fg,
@@ -417,7 +417,7 @@ fn sdk(s: &App, l: &Look) -> El {
         }
         body = body.child(note(
             "sdk-source",
-            "Downloads signed DLLs from NVIDIA's Streamline GitHub release.",
+            "Downloads signed DLLs from NVIDIA's Streamline release on GitHub.",
             p.text_tertiary,
         ));
     }

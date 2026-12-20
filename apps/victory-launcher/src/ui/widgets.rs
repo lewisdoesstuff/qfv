@@ -33,11 +33,11 @@ impl<'a> Look<'a> {
 }
 
 /// The corner radii: a card, a control on it, a part inside a control.
-pub const R_CARD: f32 = 14.0;
-pub const R_CONTROL: f32 = 10.0;
-pub const R_INNER: f32 = 7.0;
+pub const R_CARD: f32 = 8.0;
+pub const R_CONTROL: f32 = 6.0;
+pub const R_INNER: f32 = 4.0;
 /// A button's height.
-pub const BUTTON_H: f32 = 36.0;
+pub const BUTTON_H: f32 = 34.0;
 
 /// How a control moves: quick, with a little overshoot.
 pub const SPRING: Spring = Spring::new(0.34, 0.22);
@@ -132,22 +132,22 @@ pub fn card(l: &Look, key: &str, rows: Vec<El>) -> El {
         .w_full()
         .radius(R_CARD)
         .fill(l.p.card)
-        .gradient(l.p.card_edge.alpha(0.30), l.p.card.alpha(0.0))
+        .gradient(l.p.card_edge.alpha(0.12), l.p.card.alpha(0.0))
         .border(1.0, l.p.card_stroke)
-        .px(18.0)
+        .px(16.0)
         .py(4.0)
         .mark(mk(mat::CARD))
         .child(inner)
 }
 
-/// A card of anything (the hero deck, the log).
+/// A card of anything (a panel, the log).
 pub fn slab(l: &Look, key: &str, body: El) -> El {
     col()
         .key(key)
         .w_full()
         .radius(R_CARD)
         .fill(l.p.card)
-        .gradient(l.p.card_edge.alpha(0.30), l.p.card.alpha(0.0))
+        .gradient(l.p.card_edge.alpha(0.12), l.p.card.alpha(0.0))
         .border(1.0, l.p.card_stroke)
         .mark(mk(mat::CARD))
         .child(body.mark(flat()))
@@ -201,7 +201,7 @@ pub fn toggle(
     flip: impl Fn(&mut App) + 'static,
 ) -> El {
     let p = pal();
-    let (w, h, kd) = (44.0, 24.0, 18.0);
+    let (w, h, kd) = (40.0, 22.0, 16.0);
     let mut t = el()
         .key(key)
         .role("switch")
@@ -218,8 +218,12 @@ pub fn toggle(
                 .size(kd, kd)
                 .absolute(if on { w - kd - 3.0 } else { 3.0 }, 3.0)
                 .radius(kd / 2.0)
-                .fill(if on { Color::WHITE } else { p.text_secondary })
-                .shadow(1.0, 3.0, Color::BLACK.alpha(0.35))
+                .fill(if on {
+                    theme::on_accent(hex::ACCENT)
+                } else {
+                    p.text_secondary
+                })
+                .shadow(1.0, 2.0, Color::BLACK.alpha(0.3))
                 .mark(mk(mat::KNOB)),
         );
     if enabled {
@@ -439,9 +443,9 @@ pub fn segmented(
                 .absolute(2.0 + i as f32 * seg, 2.0)
                 .size(seg, h - 4.0)
                 .radius(R_INNER)
-                .fill(p.control_hover)
-                .gradient(Color::WHITE.alpha(0.10), Color::WHITE.alpha(0.0))
-                .border(1.0, p.control_stroke)
+                .fill(p.accent)
+                .gradient(Color::WHITE.alpha(0.14), Color::WHITE.alpha(0.0))
+                .border(1.0, p.accent_hi.alpha(0.75))
                 .lead(TRAVEL, TRAIL)
                 .mark(mk(mat::KNOB)),
         );
@@ -462,7 +466,11 @@ pub fn segmented(
                 text(name.clone())
                     .key("label")
                     .font(ty::SMALL_STRONG)
-                    .color(if selected { p.text } else { p.text_secondary }),
+                    .color(if selected {
+                        theme::on_accent(hex::ACCENT)
+                    } else {
+                        p.text_secondary
+                    }),
             );
         if enabled {
             let pick = pick.clone();
@@ -533,7 +541,7 @@ pub fn select(
 
 /// The accent's lighter rim.
 fn accent_rim() -> Color {
-    Color::srgb(0xff8fae)
+    pal().accent_hi
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

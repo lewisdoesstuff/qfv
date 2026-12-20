@@ -18,16 +18,18 @@ use super::widgets::{
     slab, slider,
 };
 
-pub fn page(s: &App, l: &Look) -> El {
+pub fn page(s: &App, l: &Look, width: f32) -> El {
     col()
-        .child(paths(s, l))
+        .gap(18.0)
+        .child(paths(s, l, width))
         .child(compile(s, l))
         .child(environment(s, l))
         .child(dlss_files(s, l))
         .child(defaults(s, l))
 }
 
-fn path_row(s: &App, l: &Look, title: &str, desc: &str, which: PathField) -> El {
+fn path_row(s: &App, l: &Look, title: &str, desc: &str, which: PathField, stack: bool) -> El {
+    let p = l.p;
     let (key, edit): (&str, _) = match which {
         PathField::Game => ("game-dir", &s.fields.game_dir),
         PathField::Victory => ("victory-exe", &s.fields.victory_exe),
@@ -49,37 +51,57 @@ fn path_row(s: &App, l: &Look, title: &str, desc: &str, which: PathField) -> El 
         .build(l.k)
         .key(format!("{key}-input"))
         .mark(mk(mat::WELL));
-    setting(
-        &format!("{key}-row"),
-        title,
-        desc,
-        row()
-            .key("control")
-            .w_frac(0.66)
-            .gap(8.0)
-            .center_y()
-            .child(
-                col()
-                    .key("field")
-                    .grow(1.0)
-                    .shrink()
-                    .flex_basis(0.0)
-                    .child(input),
-            )
-            .child(act(
-                button(
-                    &format!("{key}-browse"),
-                    "Browse",
-                    Some(&icons::FOLDER),
-                    Btn::Neutral,
-                ),
-                true,
-                move |s: &mut App, _| s.pick(which),
-            )),
-    )
+    let field_row = row()
+        .key("control")
+        .gap(8.0)
+        .center_y()
+        .child(
+            col()
+                .key("field")
+                .grow(1.0)
+                .shrink()
+                .flex_basis(0.0)
+                .child(input),
+        )
+        .child(act(
+            button(
+                &format!("{key}-browse"),
+                "Browse",
+                Some(&icons::FOLDER),
+                Btn::Neutral,
+            ),
+            true,
+            move |s: &mut App, _| s.pick(which),
+        ));
+    if stack {
+        let mut copy = col()
+            .key("copy")
+            .w_full()
+            .gap(2.0)
+            .child(text(title).key("title").font(ty::TITLE).color(p.text));
+        if !desc.is_empty() {
+            copy = copy.child(
+                text(desc)
+                    .key("desc")
+                    .font(ty::SMALL)
+                    .color(p.text_tertiary)
+                    .wrap(),
+            );
+        }
+        col()
+            .key(format!("{key}-row"))
+            .w_full()
+            .py(10.0)
+            .gap(7.0)
+            .child(copy)
+            .child(field_row.w_full())
+    } else {
+        setting(&format!("{key}-row"), title, desc, field_row.w_frac(0.66))
+    }
 }
 
-fn paths(s: &App, l: &Look) -> El {
+fn paths(s: &App, l: &Look, width: f32) -> El {
+    let stack = width < 600.0;
     let mut lamps = row().key("path-lamps").w_full().gap(18.0).flex_wrap();
     lamps = lamps
         .child(check_badge("path-exe", config::GAME_EXE, s.facts.game.exe))
@@ -97,15 +119,16 @@ fn paths(s: &App, l: &Look) -> El {
         lamps = lamps.child(b);
     }
     let rows = vec![
-        path_row(s, l, "Game folder", "", PathField::Game),
+        path_row(s, l, "Game folder", "", PathField::Game, stack),
         widgets::block("path-lamps-row", lamps),
-        path_row(s, l, "victory.exe", "", PathField::Victory),
+        path_row(s, l, "victory.exe", "", PathField::Victory, stack),
         path_row(
             s,
             l,
             "Cache folder",
             "Translated shaders and pipeline cache",
             PathField::Cache,
+            stack,
         ),
         path_row(
             s,
@@ -113,6 +136,7 @@ fn paths(s: &App, l: &Look) -> El {
             "Data folder",
             "Saves, settings.xml, and logs",
             PathField::Data,
+            stack,
         ),
     ];
     section(l, "paths", "Paths", None, rows)
@@ -304,7 +328,7 @@ fn defaults(s: &App, l: &Look) -> El {
         .px(18.0)
         .gap(10.0)
         .center_y()
-        .radius(16.0)
+        .radius(widgets::R_CARD)
         .cursor(Cursor::Pointer)
         .hover(Color::WHITE.alpha(0.04))
         .focusable(true)

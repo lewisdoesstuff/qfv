@@ -12,7 +12,7 @@ use super::widgets::{
 };
 
 pub fn page(s: &App, l: &Look) -> El {
-    col().child(devices(s, l)).child(bindings(s, l))
+    col().gap(18.0).child(devices(s, l)).child(bindings(s, l))
 }
 
 fn devices(s: &App, l: &Look) -> El {

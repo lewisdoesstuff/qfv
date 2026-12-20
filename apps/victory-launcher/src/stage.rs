@@ -1,55 +1,47 @@
-//! The lighting stage: Rune lays the window out as usual; this draws it.
+//! The lighting stage (Graphite): disciplined studio lighting over matte
+//! charcoal surfaces, a softly lit recessed resolution well, subtle satin
+//! control bevels, and an Apple-"hello"-style startup intro where cursive QFV
+//! writes itself across a refractive Rune glass plaque before optically
+//! un-lensing into the workspace.
 //!
-//! Every frame the window's rectangles become a lit scene (rune-light): the
-//! cards and controls stand on the window as short bevelled slabs (by their
-//! `El::mark`, `theme::mat`), and three lights fall on them: the sun, low on
-//! the upper left; its coral afterglow on the upper right; the water's cool
-//! light from the lower right. A fourth, faint, follows the pointer. What is
-//! lit in the accent (a switch that is on, the progress beam, the Launch
-//! button) is a light source too and tints the surfaces beside it. There
-//! are no halos: the only light is the light the scene computes.
-//!
-//! Effect layers (rune-fx) are few: the dusk under everything, and a sheen
-//! that crosses the progress beam while a shader job runs and the Launch
-//! button while the lights move. The frame is resolved once, dithered.
-//!
-//! Nothing here moves by itself for long: the lights drift for a few seconds
-//! after the pointer or the window's content last moved and then come to
-//! rest, and they hold still while a game runs, so an idle launcher draws no
-//! frames.
-//!
-//! The shape of the compositor is `examples/cursed-settings/src/gfx.rs` of
-//! anomalyco/rune (MIT, rev 236a3623bb42).
+//! Nothing here moves by itself for long: once the intro finishes and the
+//! pointer rests, the stage stops requesting frames so an idle launcher draws
+//! zero frames.
 
 mod gpu;
 
 use rune::compose::{Compositor, Frame, is_glyph};
 use rune::render::{Instance, Kind};
-use rune_fx::{
-    Fx, FxFrame, FxLayer, FxSlot, MeshGradientParams, Rect, Shape, ShimmerParams, Stops, rgb,
-};
+use rune_fx::{Fx, FxFrame, FxLayer, FxSlot, LensParams, Rect, Shape, ShimmerParams, rgb};
 use rune_light::{Gi, Light, LightRenderer, Prim, Scene as LightScene, Settings, TextPolicy};
 use rune_motion::{Animated, Spring, Vec2};
 
 use crate::theme::{mark_material, mat};
 use gpu::{HDR, Res, pass};
 
-/// How long the lights keep drifting after the last movement, in seconds
-/// (they ease to rest over the last third).
-const DRIFT_SECONDS: f64 = 9.0;
+/// How long subtle lights keep drifting after the last movement, in seconds.
+const DRIFT_SECONDS: f64 = 6.0;
+
+/// Total duration of the startup glass + cursive QFV intro, in seconds.
+pub const INTRO_SECONDS: f64 = 1.65;
+
+/// The Launch button's corner radius (`ui::cta`), in points.
+pub const CTA_RADIUS: f32 = 7.0;
 
 /// What the stage reads from the app.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Cues {
-    /// A game runs, or effects are turned down: no drift, no flowing metal.
+    /// A game runs, or effects are turned down: no drift, no shimmer.
     pub calm: bool,
     /// The Launch button can be pressed.
     pub cta_ready: bool,
-    /// A shader job runs: a sheen crosses the beam.
+    /// A shader job runs: a sheen crosses the progress beam.
     pub warming: bool,
     /// Draw the plain window, without lights or effects
     /// (`VICTORY_LAUNCHER_FX=0`).
     pub plain: bool,
+    /// Startup cursive-QFV glass intro is active.
+    pub intro: bool,
 }
 
 /// The app state the stage is attached to.
@@ -70,10 +62,9 @@ pub struct Stage {
     last_print: u64,
     /// Rune's clock at the last movement.
     stirred: f64,
-    /// The Launch button's readiness, eased.
+    /// The Launch button's readiness and shader job state, eased.
     cta: Animated<f32>,
     warm: Animated<f32>,
-    /// The two cues have been read once.
     cued: bool,
 }
 
@@ -101,15 +92,15 @@ fn lin(h: u32) -> [f32; 3] {
     [c.r, c.g, c.b]
 }
 
-/// How much a fill glows: nothing for the dark surfaces, all for a
-/// saturated accent. Rune springs colours, so a switch turning off cools
-/// through this instead of cutting.
+/// How much a fill glows: nothing for dark Graphite surfaces, restrained lift
+/// for saturated accents.
 fn glow_of(rgb: [f32; 3]) -> f32 {
     let hi = rgb[0].max(rgb[1]).max(rgb[2]);
     ((hi - 0.10) / 0.45).clamp(0.0, 1.0)
 }
 
-/// How a marked rect stands on the window (device px).
+/// How a marked rect stands on the window (device px) — sleek matte Graphite
+/// elevations rather than thick glossy glass pillows.
 fn prim(ins: &Instance, material: u8, s: f32) -> Option<Prim> {
     if ins.fill[3] < 0.02 {
         return None;
@@ -118,29 +109,29 @@ fn prim(ins: &Instance, material: u8, s: f32) -> Option<Prim> {
     let rgb = [ins.fill[0] / a, ins.fill[1] / a, ins.fill[2] / a];
     let p = Prim::from_rune(ins.rect, ins.radii).albedo(rgb);
     Some(match material {
-        mat::CARD => p.raised(6.0 * s).bevel(7.0 * s, 1.7 * s).gloss(0.5, 0.42),
-        mat::SLAB => p.raised(3.5 * s).bevel(5.0 * s, 1.2 * s).gloss(0.42, 0.5),
+        mat::CARD => p.raised(2.5 * s).bevel(3.2 * s, 0.7 * s).gloss(0.24, 0.62),
+        mat::SLAB => p.raised(1.5 * s).bevel(2.2 * s, 0.5 * s).gloss(0.20, 0.66),
         mat::CONTROL => p
-            .on(6.0 * s)
-            .raised(2.5 * s)
-            .bevel(3.5 * s, 1.1 * s)
-            .gloss(0.6, 0.36),
+            .on(2.5 * s)
+            .raised(1.8 * s)
+            .bevel(2.4 * s, 0.7 * s)
+            .gloss(0.42, 0.46),
         mat::KNOB => p
-            .on(8.5 * s)
-            .raised(2.5 * s)
-            .bevel(3.0 * s, 1.3 * s)
-            .gloss(0.78, 0.26),
+            .on(4.0 * s)
+            .raised(2.0 * s)
+            .bevel(2.4 * s, 0.9 * s)
+            .gloss(0.65, 0.32),
         mat::EMISSIVE => {
             let g = glow_of(rgb) * ins.fill[3];
             let p = p
-                .on(6.0 * s)
-                .raised(1.5 * s)
-                .bevel(2.0 * s, 0.6 * s)
-                .gloss(0.5, 0.4)
-                .emissive([rgb[0] * g * 0.22, rgb[1] * g * 0.22, rgb[2] * g * 0.22]);
+                .on(2.5 * s)
+                .raised(1.6 * s)
+                .bevel(2.2 * s, 0.7 * s)
+                .gloss(0.55, 0.34)
+                .emissive([rgb[0] * g * 0.13, rgb[1] * g * 0.13, rgb[2] * g * 0.13]);
             if g > 0.04 { p.unlit() } else { p }
         }
-        mat::WELL => p.gloss(0.2, 0.7),
+        mat::WELL => p.gloss(0.28, 0.54),
         _ => return None,
     })
 }
@@ -159,6 +150,95 @@ fn fingerprint(inst: &[Instance]) -> u64 {
 fn smooth(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Approximate UV position of the calligraphic pen tip along Q -> F -> V
+/// (`draw_p` in 0..1) so a real `rune-light` point light tracks the stroke.
+fn qfv_pen_uv(draw_p: f32) -> (f32, f32) {
+    const KNOTS: &[(f32, f32, f32)] = &[
+        (0.00, 0.328, 0.111),
+        (0.08, 0.149, 0.174),
+        (0.16, 0.079, 0.629),
+        (0.24, 0.261, 0.663),
+        (0.32, 0.373, 0.208),
+        (0.33, 0.016, 0.833),
+        (0.45, 0.346, 0.862),
+        (0.47, 0.454, 0.079),
+        (0.56, 0.691, 0.066),
+        (0.57, 0.538, 0.126),
+        (0.68, 0.409, 0.773),
+        (0.69, 0.422, 0.401),
+        (0.76, 0.612, 0.382),
+        (0.78, 0.738, 0.050),
+        (0.89, 0.752, 0.765),
+        (1.00, 0.975, 0.077),
+    ];
+    let p = draw_p.clamp(0.0, 1.0);
+    for w in KNOTS.windows(2) {
+        let (t0, x0, y0) = w[0];
+        let (t1, x1, y1) = w[1];
+        if p <= t1 {
+            let f = if t1 > t0 { (p - t0) / (t1 - t0) } else { 0.0 };
+            return (x0 + (x1 - x0) * f, y0 + (y1 - y0) * f);
+        }
+    }
+    (0.975, 0.077)
+}
+
+/// Intro animation curves at time `t` (in seconds, 0..INTRO_SECONDS).
+struct IntroCurves {
+    active: bool,
+    /// Full-window frosted glass & Liquid Glass optical presence (0..1).
+    glass_presence: f32,
+    /// Calligraphic stroke draw progress (0..1.18 so final stroke settles).
+    draw_p: f32,
+    /// Final diagonal glass sheen position (-0.2..1.35).
+    sheen_p: f32,
+    /// Overall QFV mark alpha.
+    mark_alpha: f32,
+    /// Gentle upward settle lift (points) as the mark dissolves.
+    lift_pt: f32,
+    /// Moving pen-tip light strength (0..1).
+    pen_light: f32,
+}
+
+fn intro_curves(active: bool, t: f32) -> IntroCurves {
+    if !active || t >= INTRO_SECONDS as f32 {
+        return IntroCurves {
+            active: false,
+            glass_presence: 0.0,
+            draw_p: 1.2,
+            sheen_p: 1.4,
+            mark_alpha: 0.0,
+            lift_pt: 0.0,
+            pen_light: 0.0,
+        };
+    }
+    let enter = smooth(0.0, 0.22, t);
+    let exit_glass = 1.0 - smooth(1.06, 1.62, t);
+    let exit_mark = 1.0 - smooth(1.10, 1.46, t);
+
+    // Smooth ease-in-out write-on of Q -> F -> V from 0.08s to 0.98s.
+    let raw_draw = ((t - 0.08) / 0.90).clamp(0.0, 1.15);
+    let draw_eased = if raw_draw <= 1.0 {
+        let e = raw_draw * raw_draw * (3.0 - 2.0 * raw_draw);
+        raw_draw * 0.45 + e * 0.55
+    } else {
+        raw_draw
+    };
+    let sheen_p = -0.20 + ((t - 0.88) / 0.38).clamp(0.0, 1.55);
+    let pen_light = smooth(0.06, 0.16, t) * (1.0 - smooth(0.92, 1.16, t));
+    let lift_pt = smooth(1.08, 1.48, t) * 12.0;
+
+    IntroCurves {
+        active: true,
+        glass_presence: (enter * exit_glass).clamp(0.0, 1.0),
+        draw_p: draw_eased,
+        sheen_p,
+        mark_alpha: (smooth(0.04, 0.14, t) * exit_mark).clamp(0.0, 1.0),
+        lift_pt,
+        pen_light,
+    }
 }
 
 impl<S: Staged> Compositor<S> for Stage {
@@ -206,31 +286,33 @@ impl<S: Staged> Compositor<S> for Stage {
         };
         let cta_rect = rect(rt, "cta");
         let beam_rect = rect(rt, "beam-fill");
-        let mut anim = false;
+        let res_well_rect = rect(rt, "res-well");
+        let intro_mark_rect = rect(rt, "intro-mark");
+        let intro = intro_curves(cues.intro, t);
+        let mut anim = intro.active;
 
-        // ---- what moves by itself: the pointer's light and two eased cues
+        // ---- pointer light and eased cues
         let moved = std::mem::replace(&mut self.last_pointer, pointer) != pointer;
         if let Some((x, y)) = pointer {
             let to = Vec2 { x, y };
             if self.torch_seen {
-                self.torch.animate_to(to, Spring::new(0.42, 0.0), now);
+                self.torch.animate_to(to, Spring::new(0.38, 0.0), now);
             } else {
                 self.torch.set(to);
                 self.torch_seen = true;
             }
-            self.torch_on.animate_to(1.0, Spring::new(0.5, 0.0), now);
+            self.torch_on.animate_to(1.0, Spring::new(0.45, 0.0), now);
         } else {
-            self.torch_on.animate_to(0.0, Spring::new(0.9, 0.0), now);
+            self.torch_on.animate_to(0.0, Spring::new(0.85, 0.0), now);
         }
         let (cta_to, warm_to) = (
             if cues.cta_ready { 1.0 } else { 0.0 },
             if cues.warming { 1.0 } else { 0.0 },
         );
         if std::mem::replace(&mut self.cued, true) {
-            self.cta.animate_to(cta_to, Spring::new(0.6, 0.0), now);
-            self.warm.animate_to(warm_to, Spring::new(0.7, 0.0), now);
+            self.cta.animate_to(cta_to, Spring::new(0.55, 0.0), now);
+            self.warm.animate_to(warm_to, Spring::new(0.65, 0.0), now);
         } else {
-            // The first frame shows things as they are.
             self.cta.set(cta_to);
             self.warm.set(warm_to);
         }
@@ -253,31 +335,24 @@ impl<S: Staged> Compositor<S> for Stage {
         if moved || content_moved || now < 0.05 {
             self.stirred = now;
         }
-        // The drift's strength: full for two thirds of its time, then down.
         let since = (now - self.stirred) as f32;
         let drift = if cues.calm {
             0.0
         } else {
-            1.0 - smooth(DRIFT_SECONDS as f32 * 0.66, DRIFT_SECONDS as f32, since)
+            1.0 - smooth(DRIFT_SECONDS as f32 * 0.65, DRIFT_SECONDS as f32, since)
         };
         anim |= drift > 0.0 && !cues.calm;
 
-        let (mut base, mut text, mut top) = (
+        let (mut base, mut text, mut top, mut intro_inst) = (
             Vec::with_capacity(inst.len()),
+            Vec::<Instance>::new(),
             Vec::<Instance>::new(),
             Vec::<Instance>::new(),
         );
         let mut prims: Vec<Prim> = Vec::new();
-        // Layers are flattened, as cursed-settings does: the lighting splits
-        // glyphs from their backgrounds, so a layer cannot be composited
-        // whole. Its opacity and its clip go to what is inside it (a layer's
-        // contents carry no clip of their own: a menu button's label inside
-        // the scrolled page would otherwise be drawn over the dock).
         let mut scope = (1.0f32, rune::render::NO_CLIP);
         let mut scopes = Vec::new();
         for (i, ins) in inst.iter().enumerate() {
-            // (`kind()`, not the raw field: inside a scroll view it also
-            // carries the view's tag.)
             let kind = ins.kind();
             if kind == Some(Kind::Layer) {
                 scopes.push(scope);
@@ -299,6 +374,10 @@ impl<S: Staged> Compositor<S> for Stage {
             let ins = &flat;
             let m = marks.get(i).copied().unwrap_or(0);
             let material = mark_material(m);
+            if material == mat::INTRO_MARK {
+                intro_inst.push(*ins);
+                continue;
+            }
             if material == mat::OVERLAY {
                 top.push(*ins);
                 continue;
@@ -308,7 +387,6 @@ impl<S: Staged> Compositor<S> for Stage {
                 continue;
             }
             base.push(*ins);
-            // A rect, or one with a gradient over it.
             if !matches!(kind, Some(Kind::Rect | Kind::Gradient)) {
                 continue;
             }
@@ -317,86 +395,99 @@ impl<S: Staged> Compositor<S> for Stage {
             }
         }
 
-        // ---- lights (device px)
+        // ---- Graphite studio lights (device px)
         let px = |x: f32, y: f32| (x * scale, y * scale);
         let sway = |speed: f32, phase: f32| (t * speed + phase).sin() * drift;
-        let mut lights: Vec<Light> = Vec::with_capacity(4);
-        // A light's strength is its irradiance 200 device px away, falling
-        // with the square of the distance: the three that light the whole
-        // window stand high and are strong, the pointer's is near and weak.
+        let mut lights: Vec<Light> = Vec::with_capacity(5);
         {
-            // The sun, low over the header's left.
+            // Soft cool studio key light from upper-left.
             let (x, y) = px(
-                wp * 0.18 + sway(0.21, 0.0) * wp * 0.05,
-                -300.0 + sway(0.17, 1.3) * 20.0,
+                wp * 0.24 + sway(0.18, 0.0) * wp * 0.03,
+                -340.0 + sway(0.14, 1.1) * 14.0,
             );
+            lights.push(
+                Light::point(x, y, 580.0 * scale)
+                    .color(lin(0xdcecff))
+                    .intensity(5.2 * scale * scale)
+                    .radius(42.0 * scale)
+                    .range(3400.0 * scale)
+                    .specular(0.85),
+            );
+            // Restrained warm studio fill from upper-right (avoids sterile grey).
+            let (x, y) = px(wp * 0.86 + sway(0.13, 2.3) * wp * 0.03, -290.0);
             lights.push(
                 Light::point(x, y, 520.0 * scale)
-                    .color(lin(0xffc79a))
-                    .intensity(8.0 * scale * scale)
-                    .radius(34.0 * scale)
-                    .range(3200.0 * scale)
-                    .specular(1.3),
-            );
-            // Its afterglow, further right.
-            let (x, y) = px(wp * 0.82 + sway(0.15, 2.1) * wp * 0.06, -280.0);
-            lights.push(
-                Light::point(x, y, 460.0 * scale)
-                    .color(lin(0xffa39a))
-                    .intensity(3.2 * scale * scale)
-                    .radius(36.0 * scale)
+                    .color(lin(0xffe1c4))
+                    .intensity(2.1 * scale * scale)
+                    .radius(40.0 * scale)
                     .range(3000.0 * scale)
-                    .specular(1.1),
+                    .specular(0.70),
             );
-            // The water: a cool rim from the lower right.
-            let (x, y) = px(wp + 300.0, hp * 0.84 + sway(0.19, 4.0) * hp * 0.05);
+            // Subtle sky-teal accent rim from lower-right toward the inspector & CTA.
+            let (x, y) = px(wp + 310.0, hp * 0.80 + sway(0.16, 4.0) * hp * 0.04);
             lights.push(
-                Light::point(x, y, 330.0 * scale)
-                    .color(lin(0x8fd3e6))
-                    .intensity(5.0 * scale * scale)
-                    .radius(24.0 * scale)
-                    .range(3000.0 * scale)
-                    .specular(1.0),
+                Light::point(x, y, 360.0 * scale)
+                    .color(lin(0x78d2f4))
+                    .intensity(3.4 * scale * scale)
+                    .radius(28.0 * scale)
+                    .range(2800.0 * scale)
+                    .specular(0.85),
             );
         }
-        if torch_on > 0.003 {
+        // Moving specular light tracking the calligraphic pen tip during intro!
+        if intro.active
+            && intro.pen_light > 0.005
+            && let Some((mr, _)) = intro_mark_rect
+        {
+            let (pu, pv) = qfv_pen_uv(intro.draw_p);
+            let (x, y) = px(mr.x + mr.w * pu, mr.y + mr.h * pv);
+            lights.push(
+                Light::point(x, y, 120.0 * scale)
+                    .color(lin(0x9cdbff))
+                    .intensity(1.85 * scale * scale * intro.pen_light)
+                    .radius(14.0 * scale)
+                    .range(920.0 * scale)
+                    .specular(1.8),
+            );
+        } else if torch_on > 0.003 {
             let (x, y) = px(torch.x, torch.y - 6.0);
             lights.push(
-                Light::point(x, y, 96.0 * scale)
-                    .color([1.0, 0.92, 0.86])
-                    .intensity(0.34 * scale * scale)
-                    .radius(9.0 * scale)
-                    .range(620.0 * scale)
-                    .specular(1.6)
+                Light::point(x, y, 108.0 * scale)
+                    .color(lin(0xe8f4ff))
+                    .intensity(0.24 * scale * scale)
+                    .radius(10.0 * scale)
+                    .range(520.0 * scale)
+                    .specular(1.25)
                     .scaled(torch_on),
             );
         }
+
         let settings = Settings {
-            ambient: [0.92, 0.92, 0.98],
+            ambient: [0.95, 0.96, 0.98],
             exposure: 1.0,
             text: TextPolicy {
-                floor: 0.92,
-                ceiling: 1.22,
+                floor: 0.94,
+                ceiling: 1.15,
                 lit: 1.0,
-                specular: 0.08,
+                specular: 0.05,
             },
             gi: Some(Gi {
-                strength: 0.7,
-                air: 0.10,
-                bounce: 0.2,
-                absorption: 0.4,
-                emission: 1.0,
+                strength: 0.42,
+                air: 0.06,
+                bounce: 0.14,
+                absorption: 0.45,
+                emission: 0.75,
             }),
-            background_gloss: 0.34,
-            background_roughness: 0.6,
-            contact_ao: 0.42,
-            rim: 0.34,
-            albedo_floor: 0.045,
+            background_gloss: 0.16,
+            background_roughness: 0.72,
+            contact_ao: 0.34,
+            rim: 0.22,
+            albedo_floor: 0.04,
             time: t,
             ..Default::default()
         };
 
-        // ---- effect layers: the dusk goes below the window's rects, the rest over the lit frame
+        // ---- effect layers (all over the lit Graphite scene)
         let mut layers: Vec<FxLayer> = Vec::new();
         let mut slots: Vec<FxSlot> = Vec::new();
         let mut needs_bd: Vec<bool> = Vec::new();
@@ -406,36 +497,51 @@ impl<S: Staged> Compositor<S> for Stage {
             layers.push(layer.reduced(cues.calm));
         };
         let plain_slot = || FxSlot::default().scale(scale);
-        // The dusk: a slow gradient the whole window stands on.
-        push(
-            Fx::fill(MeshGradientParams {
-                colors: Stops::hex(&[0x0a0c19, 0x111532, 0x2a1836, 0x0c1a33, 0x1a1430]),
-                drift: 0.10,
-                speed: 0.10,
-                sharpness: 1.35,
-                warp: 0.42,
-                ..MeshGradientParams::dusk()
-            })
-            .on(Shape::rounded(vp.x, vp.y, vp.w, vp.h, 0.0))
-            .at(t),
-            plain_slot(),
-            &mut layers,
-        );
-        // Everything after the dusk goes over the lit frame.
-        let under = 1;
+
+        // Subtle satin sheen inside the live resolution diagram well on motion.
+        if let Some((r, a)) = res_well_rect
+            && !intro.active
+            && drift > 0.0
+        {
+            push(
+                Fx::shimmer(ShimmerParams {
+                    color: rgb(0xb8e4ff),
+                    period: 5.5,
+                    band: 40.0,
+                    intensity: 0.10,
+                    pause: 1.2,
+                    feather: 8.0,
+                    ..Default::default()
+                })
+                .on(Shape::rounded(
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    crate::ui::widgets::R_CONTROL,
+                ))
+                .over()
+                .at(t)
+                .opacity(a * drift),
+                plain_slot(),
+                &mut layers,
+            );
+        }
+
+        // Subtle satin reflection on the Launch key when ready.
         if let Some((r, a)) = cta_rect
+            && !intro.active
             && cta_k > 0.003
             && drift > 0.0
         {
-            // Light slides across the Launch button while the lights move.
             push(
                 Fx::shimmer(ShimmerParams {
-                    color: rgb(0xfff4e2),
-                    period: 4.2,
-                    band: 44.0,
-                    intensity: 0.26,
-                    pause: 0.6,
-                    feather: 4.0,
+                    color: rgb(0xeaf7ff),
+                    period: 4.8,
+                    band: 42.0,
+                    intensity: 0.20,
+                    pause: 0.9,
+                    feather: 5.0,
                     ..Default::default()
                 })
                 .on(Shape::rounded(r.x, r.y, r.w, r.h, CTA_RADIUS))
@@ -446,16 +552,17 @@ impl<S: Staged> Compositor<S> for Stage {
                 &mut layers,
             );
         }
+
+        // Live progress beam sheen while shaders are warming.
         if let Some((r, a)) = beam_rect
             && warm_k > 0.003
         {
-            // A sheen crosses the beam while the job runs.
             push(
                 Fx::shimmer(ShimmerParams {
-                    color: rgb(0xfff1dc),
+                    color: rgb(0xe4fff8),
                     period: 1.8,
                     band: 26.0,
-                    intensity: 0.42,
+                    intensity: 0.36,
                     pause: 0.3,
                     ..Default::default()
                 })
@@ -467,10 +574,37 @@ impl<S: Staged> Compositor<S> for Stage {
                 &mut layers,
             );
         }
-        for l in &layers {
-            anim |= !cues.calm && drift > 0.0 && l.is_animating();
+
+        // Startup intro: full-window Rune Liquid Glass optical edge refraction
+        // layered over the smooth 2-pass Gaussian frosted glass (no inner box).
+        if intro.active && intro.glass_presence > 0.003 {
+            let angle = -2.35 + intro.draw_p.min(1.0) * 1.1;
+            push(
+                Fx::lens(LensParams {
+                    bevel: 24.0,
+                    depth: 14.0,
+                    dispersion: 0.16,
+                    magnification: 1.015,
+                    presence: intro.glass_presence,
+                    frost: 0.0,
+                    shadow: 0.0,
+                    rim: 1.35,
+                    light_angle: angle,
+                    tint: rgb(0x88ccff),
+                    tint_amount: 0.03 * intro.glass_presence,
+                    ..Default::default()
+                })
+                .on(Shape::rounded(vp.x, vp.y, vp.w, vp.h, 0.0))
+                .over()
+                .at(t),
+                plain_slot(),
+                &mut layers,
+            );
         }
-        // The beam's sheen keeps moving while a shader job runs.
+
+        for l in &layers {
+            anim |= !cues.calm && (drift > 0.0 || intro.active) && l.is_animating();
+        }
         anim |= warm_k > 0.003 && cues.warming;
 
         // ---- upload and draw
@@ -478,7 +612,7 @@ impl<S: Staged> Compositor<S> for Stage {
             f.device,
             f.queue,
             paint.atlas,
-            &[&base, &text, &top],
+            &[&base, &text, &top, &intro_inst],
             f.size,
         );
         res.fx.prepare_with_encoder(
@@ -502,14 +636,15 @@ impl<S: Staged> Compositor<S> for Stage {
                 &res.base.view,
                 Some([clear[0] / a, clear[1] / a, clear[2] / a, 1.0]),
             );
-            for i in 0..under {
-                res.fx.draw_layer(&mut p, i);
-            }
             f.ui.draw_range(&mut p, HDR, ranges[0].clone());
         }
         {
             let mut p = pass(enc, &res.text.view, Some([0.0; 4]));
             f.ui.draw_range(&mut p, HDR, ranges[1].clone());
+        }
+        if intro.active && !intro_inst.is_empty() {
+            let mut p = pass(enc, &res.intro.view, Some([0.0; 4]));
+            f.ui.draw_range(&mut p, HDR, ranges[3].clone());
         }
         let light = res
             .light
@@ -542,7 +677,42 @@ impl<S: Staged> Compositor<S> for Stage {
             f.ui.draw_range(&mut rp, HDR, ranges[0].clone());
             f.ui.draw_range(&mut rp, HDR, ranges[1].clone());
         }
-        for i in under..layers.len() {
+        // Silky 2-pass Gaussian frosted glass over the entire window during
+        // the startup intro (reuses `res.lit` as the intermediate pass).
+        if intro.active && intro.glass_presence > 0.003 {
+            drop(rp);
+            let (pen_x, pen_y) = if let Some((mr, _)) = intro_mark_rect {
+                let (pu, pv) = qfv_pen_uv(intro.draw_p);
+                ((mr.x + mr.w * pu) * scale, (mr.y + mr.h * pv) * scale)
+            } else {
+                (w as f32 * 0.5, h as f32 * 0.5)
+            };
+            f.queue.write_buffer(
+                &res.glass_uniform,
+                0,
+                bytemuck::cast_slice(&[
+                    20.0 * scale * intro.glass_presence,
+                    intro.glass_presence,
+                    intro.pen_light,
+                    intro.sheen_p.clamp(0.0, 1.0),
+                    pen_x,
+                    pen_y,
+                    1.0 / (w.max(1) as f32),
+                    1.0 / (h.max(1) as f32),
+                ]),
+            );
+            {
+                let mut p = pass(enc, &res.lit.view, None);
+                p.set_pipeline(&res.glass_blur_h.pipeline);
+                p.set_bind_group(0, &res.glass_h_bg, &[]);
+                p.draw(0..3, 0..1);
+            }
+            rp = pass(enc, &res.scene.view, None).forget_lifetime();
+            rp.set_pipeline(&res.glass_blur_v.pipeline);
+            rp.set_bind_group(0, &res.glass_v_bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+        for i in 0..layers.len() {
             if needs_bd[i] {
                 drop(rp);
                 enc.copy_texture_to_texture(
@@ -568,6 +738,30 @@ impl<S: Staged> Compositor<S> for Stage {
             }
             res.fx.draw_layer(&mut rp, i);
         }
+        // Composite the Apple-"hello" calligraphic QFV stroke over the glass plaque.
+        if intro.active
+            && intro.mark_alpha > 0.002
+            && !intro_inst.is_empty()
+            && let Some((mr, _)) = intro_mark_rect
+        {
+            f.queue.write_buffer(
+                &res.intro_uniform,
+                0,
+                bytemuck::cast_slice(&[
+                    mr.x * scale,
+                    mr.y * scale,
+                    mr.w * scale,
+                    mr.h * scale,
+                    intro.draw_p,
+                    intro.mark_alpha,
+                    intro.sheen_p,
+                    intro.lift_pt * scale,
+                ]),
+            );
+            rp.set_pipeline(&res.intro_draw.pipeline);
+            rp.set_bind_group(0, &res.intro_bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
         drop(rp);
         {
             let mut p = pass(enc, f.target, Some([0.0, 0.0, 0.0, 1.0]));
@@ -575,16 +769,12 @@ impl<S: Staged> Compositor<S> for Stage {
             p.set_bind_group(0, &res.resolve_bg, &[]);
             p.draw(0..3, 0..1);
             // Menus and tooltips go on the finished frame, in the window's
-            // own format: Rune's colours are sRGB-encoded, the scene is
-            // linear, and drawn there they come out too light.
+            // own format.
             f.ui.draw_range(&mut p, f.format, ranges[2].clone());
         }
         self.animating = anim;
     }
 }
-
-/// The Launch button's corner radius (`ui::cta`), in points.
-pub const CTA_RADIUS: f32 = 12.0;
 
 /// The part two clips (`[x0, y0, x1, y1]`) share.
 fn meet(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
@@ -607,14 +797,18 @@ mod tests {
 
     #[test]
     fn only_bright_fills_glow() {
-        // The surfaces are dark: no glow. The accents are saturated: all of it.
-        for dark in [hex::BASE, hex::CARD, hex::CONTROL, hex::INPUT] {
+        for dark in [
+            hex::BASE,
+            hex::BASE_DEEP,
+            hex::CARD,
+            hex::CONTROL,
+            hex::INPUT,
+        ] {
             assert_eq!(glow_of(lin(dark)), 0.0, "{dark:06x}");
         }
-        for bright in [hex::ACCENT, hex::CORAL, hex::SUCCESS, hex::SUN] {
+        for bright in [hex::ACCENT, hex::LAGOON, hex::SUCCESS, hex::CAUTION] {
             assert_eq!(glow_of(lin(bright)), 1.0, "{bright:06x}");
         }
-        // Between them a colour spring passes through part of it.
         let mid = glow_of([0.3, 0.05, 0.2]);
         assert!(mid > 0.0 && mid < 1.0);
     }
@@ -622,7 +816,6 @@ mod tests {
     #[test]
     fn a_layer_clips_what_is_inside_it() {
         let page = [0.0, 74.0, 780.0, 478.0];
-        // Unclipped contents take the layer's clip; clipped ones the part in both.
         assert_eq!(meet(rune::render::NO_CLIP, page), page);
         assert_eq!(
             meet([400.0, 500.0, 700.0, 530.0], page),
@@ -633,9 +826,23 @@ mod tests {
     #[test]
     fn the_drift_eases_out() {
         let end = DRIFT_SECONDS as f32;
-        assert_eq!(smooth(end * 0.66, end, 0.0), 0.0);
-        assert_eq!(smooth(end * 0.66, end, end), 1.0);
-        let mid = smooth(end * 0.66, end, end * 0.83);
+        assert_eq!(smooth(end * 0.65, end, 0.0), 0.0);
+        assert_eq!(smooth(end * 0.65, end, end), 1.0);
+        let mid = smooth(end * 0.65, end, end * 0.82);
         assert!(mid > 0.2 && mid < 0.8);
+    }
+
+    #[test]
+    fn intro_curves_progress_and_settle() {
+        let mid = intro_curves(true, 0.55);
+        assert!(mid.active);
+        assert!(mid.glass_presence > 0.9);
+        assert!(mid.draw_p > 0.3 && mid.draw_p < 0.8);
+        assert!(mid.pen_light > 0.5);
+
+        let end = intro_curves(true, INTRO_SECONDS as f32);
+        assert!(!end.active);
+        assert_eq!(end.glass_presence, 0.0);
+        assert_eq!(end.mark_alpha, 0.0);
     }
 }

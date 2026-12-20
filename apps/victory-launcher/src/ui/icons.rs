@@ -84,6 +84,31 @@ stroke!(
     "qfv-download",
     r#"<path d="M8 2.25v8M4.75 7.25 8 10.5l3.25-3.25M2.75 13.25h10.5"/>"#
 );
+stroke!(
+    TAB_PLAY,
+    "qfv-tab-play",
+    r#"<path d="M5 3.2 12.8 8 5 12.8V3.2Z"/>"#
+);
+stroke!(
+    TAB_DISPLAY,
+    "qfv-tab-display",
+    r#"<rect x="2" y="2.75" width="12" height="8.5" rx="1.4"/><path d="M5.5 13.5h5M8 11.25v2.25"/>"#
+);
+stroke!(
+    TAB_GRAPHICS,
+    "qfv-tab-graphics",
+    r#"<path d="M8 2.4 13.6 5.5 8 8.6 2.4 5.5 8 2.4Z"/><path d="M2.4 8.5 8 11.6l5.6-3.1"/><path d="M2.4 11.3 8 14.2l5.6-2.9"/>"#
+);
+stroke!(
+    TAB_CONTROLS,
+    "qfv-tab-controls",
+    r#"<rect x="1.75" y="4.25" width="12.5" height="7.5" rx="3"/><path d="M5 6.75v2.5M3.75 8h2.5"/><circle cx="10.2" cy="7.3" r=".6" fill="currentColor" stroke="none"/><circle cx="11.7" cy="8.7" r=".6" fill="currentColor" stroke="none"/>"#
+);
+stroke!(
+    TAB_ADVANCED,
+    "qfv-tab-advanced",
+    r#"<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/><circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="6.5" cy="11.5" r="1.4" fill="currentColor"/>"#
+);
 
 /// The wordmark's box: its width over its height.
 pub const QFV_ASPECT: f32 = 1.956;

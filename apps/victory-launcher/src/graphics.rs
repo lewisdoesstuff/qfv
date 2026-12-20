@@ -243,9 +243,9 @@ impl GraphicsPreset {
     /// One line on what the preset is for.
     pub fn blurb(self) -> &'static str {
         match self {
-            GraphicsPreset::Lowest => "720p, ray tracing off, lowest detail.",
+            GraphicsPreset::Lowest => "720p output with ray tracing off and minimum detail.",
             GraphicsPreset::SeriesS => {
-                "Xbox Series S profile: 1080p output (720p internal), ray-traced shadows, reduced detail."
+                "Xbox Series S profile: 1080p output (720p internal) with ray-traced shadows and reduced detail."
             }
             GraphicsPreset::Medium => {
                 "1440p output (960p internal) with Series X lighting and reduced detail."
@@ -253,8 +253,8 @@ impl GraphicsPreset {
             GraphicsPreset::SeriesX => {
                 "Xbox Series X profile: 4K output (1440p internal) with full ray tracing."
             }
-            GraphicsPreset::Ultra => "Native 4K with all detail settings maxed.",
-            GraphicsPreset::Custom => "Custom settings. Pick a preset above to reset.",
+            GraphicsPreset::Ultra => "Native 4K output with all detail settings at maximum.",
+            GraphicsPreset::Custom => "Modified from the presets above. Choose a preset to reset.",
         }
     }
 

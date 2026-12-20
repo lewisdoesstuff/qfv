@@ -51,7 +51,8 @@ fn spec() -> rune::AppSpec<app::App> {
         min_size: Some(MIN_SIZE),
         scenes: scenes::ALL,
         setup: Some(|s, waker| s.attach(waker)),
-        poll: Some(|s, _seconds, tx| s.tick(tx)),
+        poll: Some(|s, seconds, tx| s.tick(seconds, tx)),
+        fonts: theme::FONTS,
         families: theme::FAMILIES,
         ..rune::AppSpec::new("QFV Launcher", SIZE, app::App::new, ui::view)
     }

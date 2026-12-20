@@ -232,6 +232,9 @@ pub struct App {
     /// The lighting and effects are on (`VICTORY_LAUNCHER_FX=0` turns them
     /// off).
     pub fx: bool,
+    /// The startup glass + cursive QFV intro is playing (click or wait ~1.6 s
+    /// to enter the workspace; `VICTORY_LAUNCHER_NO_INTRO=1` skips it).
+    pub intro: bool,
     closed: bool,
 }
 
@@ -263,11 +266,15 @@ impl App {
             PathBuf::from(r"C:\Games\QFV").join(config::FILE),
         );
         app.fixture = true;
+        app.intro = false;
         app.cores = 16;
         app
     }
 
     fn with(s: Settings, launcher_dir: PathBuf, settings_path: PathBuf) -> Self {
+        let fx = std::env::var("VICTORY_LAUNCHER_FX").map_or(true, |v| v.trim() != "0");
+        let intro =
+            fx && std::env::var("VICTORY_LAUNCHER_NO_INTRO").map_or(true, |v| v.trim() != "1");
         App {
             tab: Tab::Play,
             saved: s.clone(),
@@ -301,9 +308,15 @@ impl App {
             wake: None,
             picks: channel(),
             fixture: false,
-            fx: std::env::var("VICTORY_LAUNCHER_FX").map_or(true, |v| v.trim() != "0"),
+            fx,
+            intro,
             closed: false,
         }
+    }
+
+    /// Ends the startup intro immediately (on click or Escape).
+    pub fn dismiss_intro(&mut self) {
+        self.intro = false;
     }
 
     /// The window is up: `wake` wakes it from other threads. Starts the
@@ -1093,11 +1106,20 @@ impl App {
     /// One turn of the window's clock: the children, the checks, the save.
     /// Asks to be called again while something is waited for. `true` when
     /// the window has something new to show.
-    pub fn tick(&mut self, tx: &mut Tx) -> bool {
+    pub fn tick(&mut self, seconds: f64, tx: &mut Tx) -> bool {
         let mut changed = self.poll();
         changed |= self.refresh_facts();
         let mut again: Option<Duration> = None;
         let mut sooner = |d: Duration| again = Some(again.map_or(d, |a| a.min(d)));
+        if self.intro && !self.fixture {
+            if seconds >= crate::stage::INTRO_SECONDS {
+                self.intro = false;
+                changed = true;
+            } else {
+                let left = (crate::stage::INTRO_SECONDS - seconds).max(0.02);
+                sooner(Duration::from_secs_f64(left));
+            }
+        }
         if let Some(left) = self.autosave() {
             sooner(left + Duration::from_millis(10));
         }
@@ -1400,6 +1422,7 @@ impl stage::Staged for App {
             cta_ready: self.launch_ready(),
             warming: self.warm.is_some(),
             plain: !self.fx,
+            intro: self.intro && self.fx,
         }
     }
 }
@@ -1422,9 +1445,10 @@ fn pick_file(current: &str, name: &str, exts: &[&str]) -> Option<String> {
     d.pick_file().map(|p| p.to_string_lossy().into_owned())
 }
 
-pub const TRANSLATE_HELP: &str = "Pre-translates all shaders in shaders.rpf to SPIR-V (most common first). Safe to cancel anytime.";
+pub const TRANSLATE_HELP: &str =
+    "Translates every shader in shaders.rpf to SPIR-V. Saves progress if you cancel.";
 
-pub const FULL_HELP: &str = "Compiles all compute shaders, the selected list, and all recorded graphics pipelines. Slowest, but eliminates most in-game compile hitches.";
+pub const FULL_HELP: &str = "Compiles all compute shaders, the selected list, and every recorded graphics pipeline. Takes the longest, but avoids most in-game shader stutters.";
 
 /// Opens a folder or file with Explorer (its default app for a file).
 fn open_path(p: &Path) {
@@ -1445,14 +1469,17 @@ fn open_in_editor(p: &Path) {
 /// The Upscaler choice that is DLSS.
 pub const DLSS_LABEL: &str = "NVIDIA DLSS Super Resolution";
 
-pub const DLAA_NOTE: &str = "Native resolution (sharpest, heaviest). Falls back to Quality on Series S, and on Series X above 1440p.";
+pub const DLAA_NOTE: &str =
+    "Runs at native resolution. Falls back to Quality on Series S, or on Series X above 1440p.";
 
-pub const RR_NOTE: &str = "Denoises and upscales in one pass (Vulkan backend). Falls back to Super Resolution where it can't run.";
+pub const RR_NOTE: &str =
+    "Denoises and upscales in one pass. Falls back to Super Resolution where unsupported.";
 
-pub const RR_MISSING: &str = "Ray Reconstruction files not installed: Super Resolution is used";
+pub const RR_MISSING: &str =
+    "Ray Reconstruction files are missing, so Super Resolution will be used.";
 pub const FG_MISSING: &str =
-    "Frame Generation files not installed: frames are shown as the game makes them";
-pub const FG_NOTE: &str = "Shows 2, 3 or 4 frames for each one the game makes. 3x and 4x need an RTX 50 card (the game uses the most your card supports). Best with VSync on and a VRR display. Adds a little latency. Off with HDR10 output for now.";
+    "Frame Generation files are missing, so frame generation will stay off.";
+pub const FG_NOTE: &str = "Generates 2x, 3x, or 4x frames (3x and 4x require an RTX 50 card). Works best with VSync and a VRR display, adds slight latency, and is disabled while HDR10 is on.";
 
 pub const BINDINGS_NOTE: &str = "Format: Control = Key, Key (one per line).\nSupports Mouse4, Mouse5, scroll wheel, and look Sensitivity (default 0.135).";
 
@@ -1464,7 +1491,7 @@ pub fn sdk_badge_text(found: bool) -> String {
             dlss::STREAMLINE_VERSION
         )
     } else {
-        "NVIDIA DLSS SDK not installed (~70 MB download from NVIDIA GitHub)".to_owned()
+        "NVIDIA DLSS SDK not installed (~70 MB download)".to_owned()
     }
 }
 

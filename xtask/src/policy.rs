@@ -28,10 +28,20 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/victory-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+    (
+        "apps/victory-launcher/assets/fonts/Geist-Variable.ttf",
+        "Vercel Geist variable sans font (SIL OFL 1.1) bundled for victory-launcher UI (owner's decision, 2026-12-20)",
+    ),
+    (
+        "apps/victory-launcher/assets/fonts/GeistMono-Variable.ttf",
+        "Vercel Geist Mono variable font (SIL OFL 1.1) bundled for victory-launcher UI (owner's decision, 2026-12-20)",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[

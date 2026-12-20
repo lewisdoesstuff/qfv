@@ -14,8 +14,8 @@ use super::widgets::{
 };
 
 pub fn page(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
-    let page = col().child(presets(s, l));
-    if width >= 1040.0 {
+    let page = col().gap(18.0).child(presets(s, l));
+    if width >= 920.0 {
         // Two lanes of cards.
         page.child(
             row()
@@ -380,7 +380,7 @@ fn game_file(s: &App, l: &Look) -> El {
     let mut rows = vec![toggle_row(
         "apply-settings",
         "Apply graphics settings to settings.xml on launch",
-        "Preserves other keys in settings.xml.",
+        "Keeps any other settings already in settings.xml.",
         s.s.apply_game_settings,
         |s| s.s.apply_game_settings = !s.s.apply_game_settings,
     )];

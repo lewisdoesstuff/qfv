@@ -57,10 +57,12 @@ fn every_scene_lays_out_at_both_sizes() {
                 rt.find(&format!("page-{}", tab.id())).is_some(),
                 "{name} at {size:?}: no page"
             );
-            // The dock stays inside the window, under the page.
+            // The right launch inspector stays inside the window beside the body.
             let (dock, _) = rt.presented("dock").expect("dock");
             assert!(
-                dock[1] + dock[3] <= size.1 + 0.5 && dock[1] > size.1 * 0.5,
+                dock[0] > size.0 * 0.5
+                    && dock[0] + dock[2] <= size.0 + 0.5
+                    && dock[1] + dock[3] <= size.1 + 0.5,
                 "{name} at {size:?}: dock at {dock:?}"
             );
             // The game's Stop takes the Launch button's place.
@@ -261,13 +263,13 @@ fn the_output_and_the_defaults_fold() {
 }
 
 #[test]
-fn a_long_page_scrolls_under_the_dock() {
+fn a_long_page_scrolls_beside_the_inspector() {
     let mut rt = window("advanced");
     rest(&mut rt);
     let (body, _) = rt.presented("body").expect("body");
     let (dock, _) = rt.presented("dock").expect("dock");
-    // The page is longer than the window, and ends above the dock.
-    assert!(body[1] + body[3] <= dock[1] + 1.0);
+    // The workspace sits to the left of the persistent launch inspector.
+    assert!(body[0] + body[2] <= dock[0] + 1.5);
     let (x, y) = (body[0] + body[2] * 0.5, body[1] + body[3] * 0.5);
     let start = rt.scroll_offset_f64("body").map_or(0.0, |o| o.1);
     for dy in [240.0, -240.0] {
@@ -281,6 +283,35 @@ fn a_long_page_scrolls_under_the_dock() {
         }
     }
     panic!("the page did not scroll");
+}
+
+#[test]
+fn intro_overlay_dismisses_on_press_and_res_diagram_scales() {
+    let mut rt = window("intro");
+    assert!(rt.state.intro);
+    assert!(rt.find("intro-veil").is_some() && rt.find("intro-mark").is_some());
+    rt.click("intro-veil");
+    rest(&mut rt);
+    assert!(!rt.state.intro);
+    assert!(rt.find("intro-veil").is_none());
+
+    let mut rt2 = tall_window("display");
+    rest(&mut rt2);
+    let (before, _) = rt2.presented("res-internal").expect("res-internal");
+    let (sl, _) = rt2.presented("render-scale-slider").expect("slider");
+    let y = sl[1] + sl[3] * 0.5;
+    rt2.pointer_move(sl[0] + sl[2] * 0.5, y);
+    rt2.pointer_down(sl[0] + sl[2] * 0.5, y);
+    rt2.frame(1.0 / 60.0);
+    rt2.pointer_move(sl[0] + sl[2] + 40.0, y);
+    rt2.frame(1.0 / 60.0);
+    rt2.pointer_up(sl[0] + sl[2] + 40.0, y);
+    rest(&mut rt2);
+    let (after, _) = rt2.presented("res-internal").expect("res-internal");
+    assert!(
+        after[2] > before[2] + 10.0,
+        "expected wider internal box: {before:?} -> {after:?}"
+    );
 }
 
 #[test]
