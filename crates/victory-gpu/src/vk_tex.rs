@@ -7146,6 +7146,7 @@ impl Textures {
         victory_vk::submit_hold::set_pump_hold(crate::toggled!("VICTORY_VK_PUMP_HOLD", on));
         victory_vk::submit_busy::set_busy_stamps(crate::toggled!("VICTORY_VK_BUSY_STAMPS", on));
         victory_vk::feed_prio::set(crate::toggled!("VICTORY_VK_FEED_PRIO", on));
+        victory_vk::mem::release::set_par_join(crate::toggled!("VICTORY_VK_PAR_JOIN", on));
         victory_vk::tex::set_class_b_gpu_detile(crate::toggled!(
             "VICTORY_VK_CLASS_B_GPU_DETILE",
             on

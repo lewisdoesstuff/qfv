@@ -604,10 +604,11 @@ fn reclaim_cold(
             "vk card memory by allocator"
         );
         tracing::info!(
-            "vk w28b rel (10 s): {} {} {}",
+            "vk w28b rel (10 s): {} {} {} {}",
             victory_mem::w28b::report(),
             take_w28b_pool_report(),
-            victory_mem::engine::take_hot_prejudge_report()
+            victory_mem::engine::take_hot_prejudge_report(),
+            take_par_join_report()
         );
     }
     let trigger = if cfg.reserve > 0 {
@@ -1335,6 +1336,48 @@ thread_local! {
     static IN_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// `VICTORY_VK_PAR_JOIN` ([`run_parallel`]): 0 the environment's (on unless
+/// `0`), 1 off, 2 on.
+static PAR_JOIN_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether [`run_parallel`] joins its workers while the job is open.
+pub fn par_join_on() -> bool {
+    match PAR_JOIN_SET.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var("VICTORY_VK_PAR_JOIN").map_or(true, |v| v.trim() != "0")
+            })
+        }
+    }
+}
+
+/// Sets `VICTORY_VK_PAR_JOIN` from the glue's in-run A/B (each release).
+pub fn set_par_join(on: bool) {
+    PAR_JOIN_SET.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// Joined [`run_parallel`] calls: `[calls, workers joined, shares the
+/// workers ran, ns the callers waited for joined workers]` since the last
+/// report.
+static PAR_JOIN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `par_join[on=.. calls=.. joined=.. by_workers=.. wait_ms=..]` since the
+/// last call (the `vk w28b rel` line).
+fn take_par_join_report() -> String {
+    let c: [u64; 4] = std::array::from_fn(|i| PAR_JOIN[i].swap(0, Ordering::Relaxed));
+    format!(
+        "par_join[on={} calls={} joined={} by_workers={} wait_ms={:.1}]",
+        par_join_on(),
+        c[0],
+        c[1],
+        c[2],
+        c[3] as f64 / 1e6
+    )
+}
+
 /// [`run_parallel`]'s counters: `(waited, inline, nested)` since the start.
 pub fn pool_stats() -> (u64, u64, u64) {
     (
@@ -1441,19 +1484,48 @@ impl Drop for PoolHeld {
 /// most [`pool_wait`], then runs its job inline; a nested call runs inline at
 /// once. So the pool's lock is never a wait that can close a cycle with the
 /// locks callers hold around it (run 1670: the submitter's `st`).
+///
+/// vk-record-idle (`VICTORY_VK_PAR_JOIN`, on; `=0` off; [`set_par_join`]
+/// flips it in-run): the shares are joined while the job is open, as
+/// `crate::mem::claim_pool` and victory-gpu's `sync_join` do, on these same
+/// `vk-par` threads (no new ones: H32's texture pool lost by adding five).
+/// The caller runs share 0 itself (callers record on their own thread
+/// there), then takes the next unclaimed share until none is left; the
+/// workers that wake while the job is open (at most `active - 1`) take
+/// shares too. The caller then closes the job and waits only for the workers
+/// that joined. Off, every worker must wake and check in, even one with no
+/// share: in the 12-20 nsys trace (4K drive) a parked `vk-par` worker waited
+/// p90 391 us, p99 1.5 ms for a core after its wake, so each call waited for
+/// the slowest of seven, on `vk-pipe-submit` (the texture walk's batches,
+/// ~6 a frame). Same answer either way: `f(share, active)` once for every
+/// share of `0..active`, share 0 on the caller.
 pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
     if threads <= 1 {
         f(0, 1);
         return;
     }
     struct Pool {
         run_lock: Mutex<()>,
+        /// `seq << 1 | join`: bumped by the caller for each job; the low bit
+        /// says how the workers take part (1: join while open).
         epoch: AtomicU64,
         fn_data: AtomicUsize,
         fn_vtable: AtomicUsize,
         active: AtomicUsize,
         done: AtomicUsize,
+        /// A joined job: `seq << 32 | CLOSED | joined`.
+        jstate: AtomicU64,
+        /// The next unclaimed share (from 1: share 0 is the caller's).
+        jnext: AtomicUsize,
+        /// Workers that joined and left.
+        jleft: AtomicU32,
+        /// At most this many workers join.
+        jlimit: AtomicU32,
+        /// Shares the workers ran.
+        jby: AtomicU64,
+        /// A worker's share panicked (the caller panics too).
+        jpanicked: AtomicBool,
         workers_parked: AtomicUsize,
         caller_parked: AtomicBool,
         park_lock: Mutex<()>,
@@ -1461,6 +1533,8 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
         finished: std::sync::Condvar,
         workers: usize,
     }
+    const J_CLOSED: u64 = 1 << 31;
+    const J_JOINED: u64 = J_CLOSED - 1;
     static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
     let pool = POOL.get_or_init(|| {
         // `VICTORY_VK_PAR_THREADS` / the host's topology: 7 workers (8 with
@@ -1474,6 +1548,12 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
             fn_vtable: AtomicUsize::new(0),
             active: AtomicUsize::new(1),
             done: AtomicUsize::new(0),
+            jstate: AtomicU64::new(J_CLOSED),
+            jnext: AtomicUsize::new(0),
+            jleft: AtomicU32::new(0),
+            jlimit: AtomicU32::new(0),
+            jby: AtomicU64::new(0),
+            jpanicked: AtomicBool::new(false),
             workers_parked: AtomicUsize::new(0),
             caller_parked: AtomicBool::new(false),
             park_lock: Mutex::new(()),
@@ -1524,6 +1604,68 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
                             }
                         }
                         seen_gen = my_gen;
+                        if my_gen & 1 == 1 {
+                            // A joined job: enter while it is open (and
+                            // still this job), take shares, leave.
+                            let seq = (my_gen >> 1) & 0xFFFF_FFFF;
+                            let mut s = pool.jstate.load(Ordering::Acquire);
+                            let entered = loop {
+                                if s >> 32 != seq
+                                    || s & J_CLOSED != 0
+                                    || s & J_JOINED
+                                        >= u64::from(pool.jlimit.load(Ordering::Relaxed))
+                                {
+                                    break false;
+                                }
+                                match pool.jstate.compare_exchange_weak(
+                                    s,
+                                    s + 1,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                ) {
+                                    Ok(_) => break true,
+                                    Err(now) => s = now,
+                                }
+                            };
+                            if !entered {
+                                continue;
+                            }
+                            let active = pool.active.load(Ordering::Relaxed);
+                            let fn_data = pool.fn_data.load(Ordering::Relaxed);
+                            let fn_vtable = pool.fn_vtable.load(Ordering::Relaxed);
+                            // SAFETY: entered while the job was open: its caller
+                            // waits for this worker's leave before it returns,
+                            // so the closure behind the words is alive.
+                            let trait_obj: &(dyn Fn(usize, usize) + Sync) =
+                                unsafe { std::mem::transmute([fn_data, fn_vtable]) };
+                            let ran =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let mut n = 0u64;
+                                    loop {
+                                        let k = pool.jnext.fetch_add(1, Ordering::Relaxed);
+                                        if k >= active {
+                                            return n;
+                                        }
+                                        trait_obj(k, active);
+                                        n += 1;
+                                    }
+                                }));
+                            match ran {
+                                Ok(n) => {
+                                    pool.jby.fetch_add(n, Ordering::Relaxed);
+                                }
+                                Err(_) => pool.jpanicked.store(true, Ordering::Relaxed),
+                            }
+                            pool.jleft.fetch_add(1, Ordering::SeqCst);
+                            if pool.caller_parked.load(Ordering::SeqCst) {
+                                let _g = pool
+                                    .park_lock
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                pool.finished.notify_one();
+                            }
+                            continue;
+                        }
                         let active = pool.active.load(Ordering::Relaxed);
                         if idx < active {
                             let fn_data = pool.fn_data.load(Ordering::Relaxed);
@@ -1567,7 +1709,70 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
     pool.fn_vtable.store(fn_vtable, Ordering::Relaxed);
     pool.active.store(active, Ordering::Relaxed);
     pool.done.store(0, Ordering::Relaxed);
-    pool.epoch.fetch_add(1, Ordering::SeqCst);
+    // Only the caller that holds `run_lock` bumps the epoch.
+    let seq = (pool.epoch.load(Ordering::Relaxed) >> 1).wrapping_add(1) & 0xFFFF_FFFF;
+    if par_join_on() {
+        pool.jnext.store(1, Ordering::Relaxed);
+        pool.jleft.store(0, Ordering::Relaxed);
+        pool.jlimit.store((active - 1) as u32, Ordering::Relaxed);
+        pool.jby.store(0, Ordering::Relaxed);
+        pool.jpanicked.store(false, Ordering::Relaxed);
+        pool.jstate.store(seq << 32, Ordering::SeqCst);
+        pool.epoch.store(seq << 1 | 1, Ordering::SeqCst);
+        if pool.workers_parked.load(Ordering::SeqCst) != 0 {
+            let _g = pool
+                .park_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pool.wake.notify_all();
+        }
+        // Closes the job and waits for the workers that joined, also when a
+        // share of the caller's panics: none is left with the closure.
+        struct Close<'a>(&'a Pool);
+        impl Drop for Close<'_> {
+            fn drop(&mut self) {
+                let p = self.0;
+                let joined = (p.jstate.fetch_or(J_CLOSED, Ordering::AcqRel) & J_JOINED) as u32;
+                let t = std::time::Instant::now();
+                let mut spins = 0u32;
+                while p.jleft.load(Ordering::Acquire) < joined {
+                    if spins < 1024 {
+                        std::hint::spin_loop();
+                        spins += 1;
+                        continue;
+                    }
+                    let mut g = p.park_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    p.caller_parked.store(true, Ordering::SeqCst);
+                    while p.jleft.load(Ordering::SeqCst) < joined {
+                        g = p.finished.wait(g).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    p.caller_parked.store(false, Ordering::SeqCst);
+                    break;
+                }
+                PAR_JOIN[1].fetch_add(u64::from(joined), Ordering::Relaxed);
+                PAR_JOIN[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+        {
+            let _close = Close(pool);
+            f(0, active);
+            loop {
+                let k = pool.jnext.fetch_add(1, Ordering::Relaxed);
+                if k >= active {
+                    break;
+                }
+                f(k, active);
+            }
+        }
+        PAR_JOIN[0].fetch_add(1, Ordering::Relaxed);
+        PAR_JOIN[2].fetch_add(pool.jby.load(Ordering::Relaxed), Ordering::Relaxed);
+        assert!(
+            !pool.jpanicked.load(Ordering::Relaxed),
+            "vk-par: a run_parallel share panicked on a worker"
+        );
+        return;
+    }
+    pool.epoch.store(seq << 1, Ordering::SeqCst);
     if pool.workers_parked.load(Ordering::SeqCst) != 0 {
         let _g = pool
             .park_lock
@@ -1730,6 +1935,74 @@ mod pool_tests {
         let (hits, cut) = covering(17);
         run_parallel(3, |tid, nthreads| share(&hits, &cut, tid, nthreads));
         assert!(all_once(&hits));
+    }
+
+    /// vk-record-idle (`VICTORY_VK_PAR_JOIN`): with the switch flipping
+    /// between calls (the in-run A/B), from several callers at once (a busy
+    /// pool runs inline), every share runs exactly once with the cut the
+    /// caller asked, share 0 always on the caller's thread, and slow shares
+    /// are waited for (the closure outlives them).
+    #[test]
+    fn vk_cpu_pool_par_join_every_share_once_share_zero_on_the_caller() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let mut on = false;
+                while !stop.load(Ordering::Relaxed) {
+                    set_par_join(on);
+                    on = !on;
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            });
+            let callers: Vec<_> = (0..3)
+                .map(|c| {
+                    sc.spawn(move || {
+                        let me = std::thread::current().id();
+                        for i in 0..300usize {
+                            let threads = 2 + (i + c) % 7;
+                            let (hits, cut) = covering(5 + i % 97);
+                            let zero_here = AtomicUsize::new(0);
+                            let done = AtomicUsize::new(0);
+                            run_parallel(threads, |tid, nthreads| {
+                                if tid == 0 && std::thread::current().id() == me {
+                                    zero_here.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if i % 50 == 0 {
+                                    std::thread::sleep(Duration::from_micros(200));
+                                }
+                                share(&hits, &cut, tid, nthreads);
+                                done.fetch_add(1, Ordering::SeqCst);
+                            });
+                            let nt = cut.load(Ordering::SeqCst);
+                            assert!(all_once(&hits), "call {i} of caller {c}: every index once");
+                            assert_eq!(
+                                done.load(Ordering::SeqCst),
+                                nt,
+                                "every share ran before return"
+                            );
+                            assert_eq!(
+                                zero_here.load(Ordering::SeqCst),
+                                1,
+                                "share 0 on the caller"
+                            );
+                        }
+                    })
+                })
+                .collect();
+            for h in callers {
+                h.join().unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        PAR_JOIN_SET.store(0, Ordering::Relaxed);
+        // Both ways once more, alone.
+        for on in [true, false, true] {
+            set_par_join(on);
+            let (hits, cut) = covering(64);
+            run_parallel(8, |tid, nthreads| share(&hits, &cut, tid, nthreads));
+            assert!(all_once(&hits));
+        }
+        PAR_JOIN_SET.store(0, Ordering::Relaxed);
     }
 }
 
