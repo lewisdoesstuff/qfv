@@ -45,7 +45,7 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 # (not called), and hot reload (feature `hot`, off). Processes are started
 # only by explicit open-url / open-path calls. The `tooling` feature below
 # adds rune-json and rune-preview (no sockets, no processes).
-rune = { git = "https://github.com/anomalyco/rune", rev = "236a3623bb421f5c9459c3d30b81c5b10b27b94f", default-features = false, features = ["full-runtime", "uber-shaders", "wgsl-compiler", "text-full", "embedded-fonts", "tt-hinting", "autohint", "icons", "text-edit", "text-selection", "virtual-list", "css-grid", "layer-effects", "desktop-shell", "retained-paint", "partial-damage", "cpu-boot", "png", "headless", "accessibility"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "236a3623bb421f5c9459c3d30b81c5b10b27b94f", default-features = false, features = ["full-runtime", "uber-shaders", "wgsl-compiler", "text-full", "embedded-fonts", "tt-hinting", "autohint", "icons", "text-edit", "text-selection", "virtual-list", "css-grid", "layer-effects", "desktop-shell", "retained-paint", "partial-damage", "png", "headless", "accessibility"] }
 # Its controls (menus, text fields, number fields).
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "236a3623bb421f5c9459c3d30b81c5b10b27b94f", default-features = false }
 # The lighting (`stage`): lit, bevelled surfaces under point lights.

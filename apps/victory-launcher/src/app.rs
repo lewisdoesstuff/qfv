@@ -254,6 +254,9 @@ impl App {
         };
         let mut app = App::with(s, launcher_dir, settings_path);
         app.message = message;
+        // Populate local filesystem facts (game exe/rpf, shader list count,
+        // cache blob) before frame 0 so Play never shifts layout on startup.
+        app.refresh_facts();
         app
     }
 

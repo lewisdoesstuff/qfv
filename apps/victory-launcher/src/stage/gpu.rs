@@ -1,8 +1,9 @@
 //! GPU resources for the lighting stage: the render targets, the blit, the
-//! Apple-"hello"-style cursive QFV calligraphic intro pass, and the resolve.
+//! full-window frosted glass blur, the all-emissive Apple-"hello"-style
+//! cursive QFV calligraphic intro passes, and the resolve.
 //!
 //! After `examples/cursed-settings/src/gfx/gpu.rs` of anomalyco/rune (MIT,
-//! rev 236a3623bb42), extended with the intro glyph reveal pass.
+//! rev 236a3623bb42), extended with the frosted glass and emissive QFV passes.
 
 use rune::compose::DeviceKey;
 use rune_fx::{FxOptions, FxRenderer};
@@ -92,19 +93,19 @@ fn fs_blit(in: V) -> @location(0) vec4f {
     return vec4f(rgb * params.x, params.x);
 }
 
-// ---- Full-window silky frosted glass blur + pen-tip light ----
-// glass.params = (radius_px, presence, pen_light, sheen_p)
-// glass.pen    = (pen_x_px, pen_y_px, inv_w, inv_h)
+// ---- Full-window silky frosted glass blur + emissive bloom ----
+// gu.params = (glass_radius_px, presence, glow_radius_px, sheen_p)
+// gu.extra  = (inv_w, inv_h, glow_strength, 0.0)
 struct GlassUniform {
     params: vec4f,
-    pen: vec4f,
+    extra: vec4f,
 }
 @group(0) @binding(0) var glass_src: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> gu: GlassUniform;
 
-fn load_clamped(p: vec2f, dim: vec2i) -> vec3f {
+fn load_clamped(p: vec2f, dim: vec2i) -> vec4f {
     let ip = clamp(vec2i(round(p)), vec2i(0, 0), dim - vec2i(1, 1));
-    return textureLoad(glass_src, ip, 0).rgb;
+    return textureLoad(glass_src, ip, 0);
 }
 
 @fragment
@@ -112,14 +113,14 @@ fn fs_glass_blur_h(in: V) -> @location(0) vec4f {
     let dim = vec2i(textureDimensions(glass_src));
     let r = gu.params.x;
     if (r <= 0.25) {
-        return vec4f(load_clamped(in.pos.xy, dim), 1.0);
+        return vec4f(load_clamped(in.pos.xy, dim).rgb, 1.0);
     }
     var acc = vec3f(0.0);
     var wsum = 0.0;
     for (var i = -12; i <= 12; i = i + 1) {
         let f = f32(i) / 12.0;
         let w = exp(-2.6 * f * f);
-        acc += load_clamped(in.pos.xy + vec2f(f * r, 0.0), dim) * w;
+        acc += load_clamped(in.pos.xy + vec2f(f * r, 0.0), dim).rgb * w;
         wsum += w;
     }
     return vec4f(acc / wsum, 1.0);
@@ -133,43 +134,78 @@ fn fs_glass_blur_v(in: V) -> @location(0) vec4f {
     var acc = vec3f(0.0);
     var wsum = 0.0;
     if (r <= 0.25) {
-        acc = load_clamped(in.pos.xy, dim);
+        acc = load_clamped(in.pos.xy, dim).rgb;
         wsum = 1.0;
     } else {
         for (var i = -12; i <= 12; i = i + 1) {
             let f = f32(i) / 12.0;
             let w = exp(-2.6 * f * f);
-            acc += load_clamped(in.pos.xy + vec2f(0.0, f * r), dim) * w;
+            acc += load_clamped(in.pos.xy + vec2f(0.0, f * r), dim).rgb * w;
             wsum += w;
         }
     }
     var rgb = acc / wsum;
 
-    // Cool-graphite frosted glass tint + subtle diagonal studio reflection.
-    let uv = in.pos.xy * gu.pen.zw;
-    let frost_tint = vec3f(0.036, 0.052, 0.068);
-    rgb = mix(rgb, frost_tint, 0.44 * presence);
+    // Calm dark-graphite frosted glass tint + subtle diagonal pane sheen.
+    let uv = in.pos.xy * gu.extra.xy;
+    let frost_tint = vec3f(0.032, 0.044, 0.056);
+    rgb = mix(rgb, frost_tint, 0.48 * presence);
 
-    // Gentle glass pane sheen sweeping diagonally across the whole window.
     let diag = uv.x * 0.72 + uv.y * 0.28;
-    let pane_sheen = exp(-pow((diag - (0.28 + gu.params.w * 0.35)) / 0.22, 2.0));
-    rgb += vec3f(0.11, 0.17, 0.23) * pane_sheen * 0.20 * presence;
-
-    // Soft sky-cobalt luminous bloom on the frosted glass right behind the
-    // moving calligraphic pen tip as Q -> F -> V writes on.
-    let d_pen = length((in.pos.xy - gu.pen.xy) * gu.pen.w);
-    let pen_halo = exp(-d_pen * d_pen * 18.0) * gu.params.z * presence;
-    let pen_core = exp(-d_pen * d_pen * 90.0) * gu.params.z * presence;
-    rgb += vec3f(0.12, 0.34, 0.56) * pen_halo * 0.36;
-    rgb += vec3f(0.30, 0.58, 0.84) * pen_core * 0.22;
+    let pane_sheen = exp(-pow((diag - (0.30 + gu.params.w * 0.28)) / 0.24, 2.0));
+    rgb += vec3f(0.09, 0.14, 0.19) * pane_sheen * 0.18 * presence;
 
     return vec4f(rgb, 1.0);
 }
 
+// Separable Gaussian bloom of the revealed QFV stroke: every drawn pixel
+// radiates soft cobalt-pearl light onto the frosted glass behind it.
+@fragment
+fn fs_glow_blur_h(in: V) -> @location(0) vec4f {
+    let dim = vec2i(textureDimensions(glass_src));
+    let r = gu.params.z;
+    var acc = vec4f(0.0);
+    var wsum = 0.0;
+    for (var i = -12; i <= 12; i = i + 1) {
+        let f = f32(i) / 12.0;
+        let w = exp(-2.4 * f * f);
+        acc += load_clamped(in.pos.xy + vec2f(f * r, 0.0), dim) * w;
+        wsum += w;
+    }
+    return acc / wsum;
+}
+
+@fragment
+fn fs_glow_blur_v(in: V) -> @location(0) vec4f {
+    let dim = vec2i(textureDimensions(glass_src));
+    let r = gu.params.z;
+    var wide = vec4f(0.0);
+    var tight = vec4f(0.0);
+    var w_wide = 0.0;
+    var w_tight = 0.0;
+    for (var i = -12; i <= 12; i = i + 1) {
+        let f = f32(i) / 12.0;
+        let s = load_clamped(in.pos.xy + vec2f(0.0, f * r), dim);
+        let ww = exp(-2.2 * f * f);
+        let wt = exp(-10.5 * f * f);
+        wide += s * ww;
+        tight += s * wt;
+        w_wide += ww;
+        w_tight += wt;
+    }
+    let broad = wide / w_wide;
+    let near = tight / w_tight;
+    let k = gu.extra.z;
+    // Cool sky-cobalt outer aura + soft pearl-blue inner halo around every
+    // drawn stroke segment.
+    let halo = vec3f(0.20, 0.56, 0.92) * broad.a * 0.62 * k
+        + vec3f(0.55, 0.82, 1.00) * near.a * 0.52 * k;
+    return vec4f(halo, 0.0);
+}
+
 // ---- Startup Apple-"hello"-style cursive QFV calligraphic reveal ----
-// params2:
-//   rect = (x0, y0, w, h) in device px
-//   anim = (draw_p, alpha, sheen_p, lift_px)
+// iu.rect = (x0, y0, w, h) in device px
+// iu.anim = (draw_p, alpha, sheen_p, lift_px)
 struct IntroUniform {
     rect: vec4f,
     anim: vec4f,
@@ -243,8 +279,10 @@ fn qfv_stroke_time(uv: vec2f) -> f32 {
     return best_t;
 }
 
+// Writes the revealed calligraphic portion of QFV (premultiplied HDR) into
+// `res.base`, which feeds both the emissive line bloom and final foreground.
 @fragment
-fn fs_intro_qfv(in: V) -> @location(0) vec4f {
+fn fs_intro_stroke(in: V) -> @location(0) vec4f {
     let alpha_all = iu.anim.y;
     if (alpha_all <= 0.001) {
         return vec4f(0.0);
@@ -255,54 +293,40 @@ fn fs_intro_qfv(in: V) -> @location(0) vec4f {
         return vec4f(0.0);
     }
     let g = textureLoad(intro_tex, vec2i(sample_pos), 0);
-    // Soft shadow offset slightly below-right so the cursive QFV sits cleanly
-    // on top of the frosted glass pane.
-    let sh_pos = sample_pos - vec2f(2.0, 4.0);
-    let g_sh = select(
-        vec4f(0.0),
-        textureLoad(intro_tex, vec2i(sh_pos), 0),
-        sh_pos.x >= 0.0 && sh_pos.y >= 0.0 && sh_pos.x < dim.x && sh_pos.y < dim.y,
-    );
-    if (g.a <= 0.002 && g_sh.a <= 0.002) {
+    if (g.a <= 0.002) {
         return vec4f(0.0);
     }
     let uv = (sample_pos - iu.rect.xy) / max(iu.rect.zw, vec2f(1.0));
     let t_pix = qfv_stroke_time(uv);
     let draw_p = iu.anim.x;
 
-    // Smooth calligraphic brush edge.
-    let reveal = smoothstep(t_pix - 0.022, t_pix + 0.042, draw_p);
+    let reveal = smoothstep(t_pix - 0.024, t_pix + 0.044, draw_p);
     if (reveal <= 0.001) {
         return vec4f(0.0);
     }
 
-    // Luminous pen-tip highlight traveling just behind the writing edge.
-    let dt = draw_p - t_pix;
-    let tip = exp(-pow((dt - 0.015) / 0.058, 2.0))
-        * smoothstep(0.0, 0.06, draw_p)
-        * (1.0 - smoothstep(0.96, 1.12, draw_p));
-
-    // Finishing glass sheen gliding diagonally across the completed mark.
+    // Gentle diagonal reflection gliding across the completed emissive mark.
     let sheen_p = iu.anim.z;
     let diag = uv.x * 0.78 + uv.y * 0.22;
-    let sheen = exp(-pow((diag - sheen_p) / 0.12, 2.0))
+    let sheen = exp(-pow((diag - sheen_p) / 0.14, 2.0))
         * smoothstep(0.0, 0.15, sheen_p)
         * (1.0 - smoothstep(0.95, 1.25, sheen_p));
 
-    // Crisp luminous white-pearl ink with subtle sky-teal edge tint.
-    let pearl = vec3f(0.94, 0.96, 0.99);
-    let sky = vec3f(0.36, 0.76, 1.00);
-    let teal = vec3f(0.28, 0.84, 0.78);
-    let base_ink = mix(pearl, mix(sky, teal, uv.x), 0.12 + 0.08 * uv.y);
-    let lit_ink = base_ink
-        + mix(sky, vec3f(1.0, 0.98, 0.94), 0.60) * tip * 0.90
-        + vec3f(0.88, 0.96, 1.0) * sheen * 0.70;
+    // Luminous white-pearl emissive stroke with a refined cobalt-teal tint.
+    let pearl = vec3f(0.98, 0.99, 1.00);
+    let sky = vec3f(0.45, 0.80, 1.00);
+    let teal = vec3f(0.36, 0.88, 0.84);
+    let ink = mix(pearl, mix(sky, teal, uv.x), 0.14 + 0.06 * uv.y)
+        + vec3f(0.35, 0.45, 0.55) * sheen;
 
-    let sh_a = g_sh.a * reveal * alpha_all * 0.34;
-    let fg_a = g.a * reveal * alpha_all;
-    let out_a = fg_a + sh_a * (1.0 - fg_a);
-    let out_rgb = lit_ink * fg_a + vec3f(0.01, 0.02, 0.03) * sh_a * (1.0 - fg_a);
-    return vec4f(out_rgb, out_a);
+    let a = g.a * reveal * alpha_all;
+    return vec4f(ink * a, a);
+}
+
+// Composites the crisp emissive QFV foreground (`res.base`) onto the glass.
+@fragment
+fn fs_intro_composite(in: V) -> @location(0) vec4f {
+    return textureLoad(src, vec2i(in.pos.xy), 0);
 }
 "#;
 
@@ -384,13 +408,14 @@ pub(super) struct Res {
     pub(super) scene: Tex,
     /// The scene as it was before an effect that reads what is behind it.
     pub(super) backdrop: Tex,
-    /// The window without its text: what the lights fall on.
+    /// The window without its text: what the lights fall on (also reused for
+    /// the revealed intro stroke after `LightRenderer` finishes).
     pub(super) base: Tex,
     /// The glyphs alone.
     pub(super) text: Tex,
     /// Dedicated target holding only the centered intro QFV glyph.
     pub(super) intro: Tex,
-    /// rune-light's output.
+    /// rune-light's output (also reused as horizontal blur intermediate).
     pub(super) lit: Tex,
     pub(super) light: Option<LightRenderer>,
     pub(super) fx: FxRenderer,
@@ -398,12 +423,18 @@ pub(super) struct Res {
     pub(super) blit: Fullscreen,
     pub(super) glass_blur_h: Fullscreen,
     pub(super) glass_blur_v: Fullscreen,
-    pub(super) intro_draw: Fullscreen,
+    pub(super) glow_blur_h: Fullscreen,
+    pub(super) glow_blur_v: Fullscreen,
+    pub(super) intro_stroke: Fullscreen,
+    pub(super) intro_composite: Fullscreen,
     pub(super) resolve_bg: rune_gpu::BindGroup,
     pub(super) blit_bg: rune_gpu::BindGroup,
     pub(super) glass_h_bg: rune_gpu::BindGroup,
     pub(super) glass_v_bg: rune_gpu::BindGroup,
-    pub(super) intro_bg: rune_gpu::BindGroup,
+    pub(super) glow_h_bg: rune_gpu::BindGroup,
+    pub(super) glow_v_bg: rune_gpu::BindGroup,
+    pub(super) intro_stroke_bg: rune_gpu::BindGroup,
+    pub(super) intro_comp_bg: rune_gpu::BindGroup,
     pub(super) blit_alpha: rune_gpu::Buffer,
     pub(super) glass_uniform: rune_gpu::Buffer,
     pub(super) intro_uniform: rune_gpu::Buffer,
@@ -435,6 +466,18 @@ impl Res {
             label: Some("launcher stage"),
             source: rune_gpu::ShaderSource::Wgsl(SHADERS.into()),
         });
+        let additive = rune_gpu::BlendState {
+            color: rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::One,
+                dst_factor: rune_gpu::BlendFactor::One,
+                operation: rune_gpu::BlendOperation::Add,
+            },
+            alpha: rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::Zero,
+                dst_factor: rune_gpu::BlendFactor::One,
+                operation: rune_gpu::BlendOperation::Add,
+            },
+        };
         let resolve = fullscreen(
             device,
             &module,
@@ -455,10 +498,13 @@ impl Res {
         );
         let glass_blur_h = fullscreen(device, &module, "fs_glass_blur_h", HDR, None);
         let glass_blur_v = fullscreen(device, &module, "fs_glass_blur_v", HDR, None);
-        let intro_draw = fullscreen(
+        let glow_blur_h = fullscreen(device, &module, "fs_glow_blur_h", HDR, None);
+        let glow_blur_v = fullscreen(device, &module, "fs_glow_blur_v", HDR, Some(additive));
+        let intro_stroke = fullscreen(device, &module, "fs_intro_stroke", HDR, None);
+        let intro_composite = fullscreen(
             device,
             &module,
-            "fs_intro_qfv",
+            "fs_intro_composite",
             HDR,
             Some(rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         );
@@ -500,7 +546,10 @@ impl Res {
         let blit_bg = bind(&blit, &lit.view, &blit_alpha);
         let glass_h_bg = bind(&glass_blur_h, &scene.view, &glass_uniform);
         let glass_v_bg = bind(&glass_blur_v, &lit.view, &glass_uniform);
-        let intro_bg = bind(&intro_draw, &intro.view, &intro_uniform);
+        let glow_h_bg = bind(&glow_blur_h, &base.view, &glass_uniform);
+        let glow_v_bg = bind(&glow_blur_v, &lit.view, &glass_uniform);
+        let intro_stroke_bg = bind(&intro_stroke, &intro.view, &intro_uniform);
+        let intro_comp_bg = bind(&intro_composite, &base.view, &blit_alpha);
         Res {
             device_key,
             size,
@@ -517,12 +566,18 @@ impl Res {
             blit,
             glass_blur_h,
             glass_blur_v,
-            intro_draw,
+            glow_blur_h,
+            glow_blur_v,
+            intro_stroke,
+            intro_composite,
             resolve_bg,
             blit_bg,
             glass_h_bg,
             glass_v_bg,
-            intro_bg,
+            glow_h_bg,
+            glow_v_bg,
+            intro_stroke_bg,
+            intro_comp_bg,
             blit_alpha,
             glass_uniform,
             intro_uniform,

@@ -170,6 +170,10 @@ pub mod mat {
     pub const OVERLAY: u8 = 7;
     /// Drawn into the dedicated intro glyph target for the calligraphic reveal.
     pub const INTRO_MARK: u8 = 8;
+    /// Soft localized emissive (resolution diagram internal frame, active tab mark).
+    pub const EMISSIVE_SOFT: u8 = 9;
+    /// Focused hardware LED lamp (header status indicator dot).
+    pub const EMISSIVE_LAMP: u8 = 10;
 }
 
 /// The component kit's tokens, from this palette (menus, sliders, fields).
@@ -271,6 +275,8 @@ mod tests {
             mat::NONE,
             mat::CARD,
             mat::EMISSIVE,
+            mat::EMISSIVE_SOFT,
+            mat::EMISSIVE_LAMP,
             mat::OVERLAY,
             mat::INTRO_MARK,
         ] {

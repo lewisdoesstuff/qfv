@@ -13,8 +13,7 @@ mod play;
 pub mod widgets;
 
 use rune::{
-    Align, Color, Cursor, Cx, El, Icon, ScrollSpec, Spring, Transition, col, el, icon, row, spacer,
-    text,
+    Align, Color, Cursor, Cx, El, Icon, ScrollSpec, Spring, col, el, icon, row, spacer, text,
 };
 
 use crate::app::{App, Tab};
@@ -58,12 +57,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .px(pad_x)
         .pt(20.0)
         .pb(24.0)
-        .gap(18.0)
-        .transition(Transition::asymmetric(
-            Transition::opacity(),
-            Transition::identity(),
-        ))
-        .opacity_motion(Spring::new(0.20, 0.0));
+        .gap(18.0);
     if let Some(b) = banner(s, &l) {
         content = content.child(b);
     }
@@ -151,7 +145,7 @@ fn tabs(s: &App, width: f32) -> El {
                         .size(tab_w - 20.0, 2.0)
                         .radius(1.0)
                         .fill(p.accent)
-                        .mark(mk(mat::EMISSIVE)),
+                        .mark(mk(mat::EMISSIVE_SOFT)),
                 ),
         );
 
@@ -253,7 +247,7 @@ fn status_chip(s: &App) -> El {
                 .size(7.0, 7.0)
                 .radius(3.5)
                 .fill(dot)
-                .mark(mk(mat::NONE)),
+                .mark(mk(mat::EMISSIVE_LAMP)),
         )
         .child(
             text(label)
@@ -397,17 +391,17 @@ fn resolution_diagram(s: &App, side_w: f32, compact: bool) -> El {
                 .motion(Spring::new(0.32, 0.0))
                 .mark(mk(mat::NONE))
                 .child(
-                    // Internal render frame (teal-cyan)
+                    // Internal render frame (teal-cyan, softly emissive inside the well)
                     el().key("res-internal")
                         .absolute(ix, iy)
                         .size(in_w, in_h)
                         .radius(2.0)
-                        .fill(p.lagoon.alpha(0.24))
-                        .gradient(p.lagoon.alpha(0.34), p.accent.alpha(0.14))
+                        .fill(p.lagoon.alpha(0.26))
+                        .gradient(p.lagoon.alpha(0.36), p.accent.alpha(0.14))
                         .border(1.5, p.lagoon)
                         .shadow(1.0, 5.0, Color::BLACK.alpha(0.45))
                         .motion(Spring::new(0.28, 0.0))
-                        .mark(mk(mat::NONE)),
+                        .mark(mk(mat::EMISSIVE_SOFT)),
                 ),
         )
         .child(

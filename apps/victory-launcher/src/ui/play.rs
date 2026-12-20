@@ -8,7 +8,6 @@ use std::f32::consts::FRAC_PI_2;
 use rune::{Align, Color, Cursor, El, ScrollSpec, Spring, col, el, icon, row, spacer, text};
 
 use crate::app::{self, App, LOG_SHOWN, PathField, Tone, clock};
-use crate::bar;
 use crate::cache_check;
 use crate::config::{self, Preset, ShaderMode};
 use crate::progress::{self, eta, group};
@@ -167,20 +166,45 @@ fn hero(s: &App, l: &Look, width: f32) -> El {
         }),
         None,
     ));
-    if let Some((ok, what)) = s.bar.as_ref().and_then(bar::Verdict::badge) {
-        let stripped = what.strip_prefix("Resizable BAR ").unwrap_or(&what);
-        let mut chars = stripped.chars();
-        let short = match chars.next() {
-            Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
-            None => String::new(),
-        };
-        rows.push(check_row(
-            "lamp-bar",
-            "Resizable BAR",
-            short,
-            Some(if ok { Tone::Success } else { Tone::Warning }),
-            s.bar.as_ref().and_then(bar::Verdict::warning),
-        ));
+    match s.bar.as_ref() {
+        Some(verdict) => {
+            if let Some((ok, what)) = verdict.badge() {
+                let stripped = what.strip_prefix("Resizable BAR ").unwrap_or(&what);
+                let mut chars = stripped.chars();
+                let short = match chars.next() {
+                    Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                };
+                rows.push(check_row(
+                    "lamp-bar",
+                    "Resizable BAR",
+                    short,
+                    Some(if ok { Tone::Success } else { Tone::Warning }),
+                    verdict.warning(),
+                ));
+            } else {
+                rows.push(check_row(
+                    "lamp-bar",
+                    "Resizable BAR",
+                    "Unknown",
+                    None,
+                    None,
+                ));
+            }
+        }
+        None => {
+            rows.push(check_row(
+                "lamp-bar",
+                "Resizable BAR",
+                if s.fixture {
+                    "Not checked"
+                } else {
+                    "Checking..."
+                },
+                None,
+                None,
+            ));
+        }
     }
     match &s.cache {
         Some(cache_check::Status::Fresh) => {
@@ -210,16 +234,20 @@ fn hero(s: &App, l: &Look, width: f32) -> El {
                 Some(st.line()),
             ));
         }
-        None if s.cache_checking => {
+        None => {
+            let pending = s.cache_checking || (!s.fixture && s.facts.game.exe);
             rows.push(check_row(
                 "lamp-cache",
                 "Shader cache",
-                "Checking...",
+                if pending {
+                    "Checking..."
+                } else {
+                    "Not checked"
+                },
                 None,
                 None,
             ));
         }
-        None => {}
     }
     if s.s.dlss {
         rows.push(check_row(
