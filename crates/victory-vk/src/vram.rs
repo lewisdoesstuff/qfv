@@ -158,6 +158,9 @@ pub enum MemKind {
     /// [`buf_sites_report`]: the 12-18 playtest's +320 MB cutscene jump in
     /// `buffers=` had no breakdown).
     LocalBuffer,
+    /// ReBAR shader input charged here because Device::free only deducts
+    /// unmapped buffers from Site::Buffer.
+    MappedInput,
     /// Anything else we count (image arena blocks, sparse pool blocks, BAR,
     /// system-memory buffers).
     Other,
@@ -198,9 +201,27 @@ pub fn mem_freed(memory: ash::vk::DeviceMemory) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(m) = m.as_mut()
-        && m.remove(&ash::vk::Handle::as_raw(memory)).is_some()
+        && let Some((kind, _, bytes)) = m.remove(&ash::vk::Handle::as_raw(memory))
     {
+        if kind == MemKind::MappedInput {
+            freed(Site::Buffer, bytes);
+        }
         LIVE_ALLOCS.fetch_sub(1, Relaxed);
+    }
+}
+
+pub(crate) fn mapped_input(memory: ash::vk::DeviceMemory, name: &'static str) {
+    let mut g = MEMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((kind, site, bytes)) = g
+        .as_mut()
+        .and_then(|m| m.get_mut(&ash::vk::Handle::as_raw(memory)))
+    {
+        debug_assert_eq!(*kind, MemKind::LocalBuffer);
+        *kind = MemKind::MappedInput;
+        *site = SysSite::Named(name);
+        made(Site::Buffer, *bytes);
     }
 }
 
@@ -258,7 +279,7 @@ pub fn buf_sites_report() -> String {
     let mut by: std::collections::HashMap<SysSite, (u64, u64)> = Default::default();
     let mut total = 0u64;
     for &(kind, site, bytes) in m.values() {
-        if kind != MemKind::LocalBuffer {
+        if kind == MemKind::Other {
             continue;
         }
         let e = by.entry(site).or_default();

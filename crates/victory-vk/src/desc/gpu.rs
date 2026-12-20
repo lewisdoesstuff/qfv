@@ -1804,7 +1804,17 @@ impl GpuDesc {
             Some(s) => Some(crate::desc::xlat::XlatGpu::new(dev, s)?),
             None => None,
         };
-        let ring = match mapped_zeroed(dev, (RING_ENTRIES * 16) as u64) {
+        // The host only publishes/cancels entries with stores. The compute
+        // pass consumes and clears them. PageTable is unused by Arch A.
+        let bytes = (RING_ENTRIES * 16) as u64;
+        let ring = match dev.shader_input(bytes, "desc_ops").map_or_else(
+            || mapped_zeroed(dev, bytes),
+            |b| {
+                // SAFETY: fresh coherent mapping of the entire ring.
+                unsafe { std::ptr::write_bytes(b.mapped, 0, bytes as usize) };
+                Ok(b)
+            },
+        ) {
             Ok(r) => r,
             Err(e) => {
                 if let Some(x) = &xg {
@@ -1894,7 +1904,7 @@ impl GpuDesc {
         };
         // SAFETY: the ring is mapped, zeroed, 16-aligned (a mapping), and
         // lives as long as `self`; the table likewise.
-        let core = unsafe {
+        let mut core = unsafe {
             Core::with_xlat(
                 ring.mapped.cast::<u32>(),
                 RING_ENTRIES,
@@ -1902,6 +1912,9 @@ impl GpuDesc {
                 xg.as_ref().map(|x| x.stage.mapped),
             )
         };
+        if xg.as_ref().is_some_and(|x| x.cache_stage) {
+            core.x.as_mut().unwrap().cache_stage();
+        }
         // SAFETY: as above.
         let pages = unsafe { PageTable::new(table.mapped.cast::<u64>()) };
         Ok(GpuDesc {

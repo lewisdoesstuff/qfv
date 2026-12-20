@@ -135,11 +135,19 @@ impl ClampPool {
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
         crate::vram::sys_site(ring.memory, "clamp_pool_ring");
-        let table = match dev.buffer(
-            table_bytes,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        ) {
+        let table = match dev
+            .shader_input(table_bytes, "clamp_pool_table")
+            .map_or_else(
+                || {
+                    dev.buffer(
+                        table_bytes,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+                },
+                Ok,
+            ) {
             Ok(t) => t,
             Err(e) => {
                 dev.free(&ring);

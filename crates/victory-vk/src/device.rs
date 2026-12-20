@@ -1584,6 +1584,50 @@ impl Device {
         self.buffer_on(size, usage, want, false)
     }
 
+    /// Track 3 (`VICTORY_VK_INPUT_VRAM`, on; `=0` / `off`: host memory, as
+    /// before): card memory the CPU maps (ReBAR) for the inputs of our own
+    /// small prelude passes, which the CPU only writes: the true Arch A
+    /// staging ring (`VICTORY_VK_STAGE_VRAM=0` keeps just it in host
+    /// memory), parameters, shapes and dictionary, the B4 op ring and the
+    /// clamp tables. Read from host memory, each of these passes waits on
+    /// PCIe round trips (nsys ns3: shader reads of system memory sit in the
+    /// issue-under-5 % samples). `None` (no ReBAR heap over 256 MiB, the
+    /// switch off, or no room): the caller's host allocation. `=force` also
+    /// takes a small (256 MiB) BAR heap: for card tests of these paths on a
+    /// card without ReBAR (t3).
+    #[track_caller]
+    pub(crate) fn shader_input(&self, size: u64, site: &'static str) -> Option<Buf> {
+        // 0: off, 1: on (ReBAR), 2: force (any mapped card heap).
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_VK_INPUT_VRAM") {
+            Ok(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("off") => 0,
+            Ok(v) if v.trim().eq_ignore_ascii_case("force") => 2,
+            _ => 1,
+        });
+        if mode == 0 || (mode == 1 && !crate::list::rv_ring::has_rebar(&self.mem)) {
+            return None;
+        }
+        use vk::MemoryPropertyFlags as M;
+        let b = self
+            .buffer(
+                size,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT,
+            )
+            .ok()?;
+        crate::vram::mapped_input(b.memory, site);
+        eprintln!(
+            "victory-vk: shader_input_vram=true {site} ({} KB)",
+            size >> 10
+        );
+        tracing::info!(
+            site,
+            kb = size >> 10,
+            "vk: shader input in card memory (VICTORY_VK_INPUT_VRAM)"
+        );
+        Some(b)
+    }
+
     /// [`Device::buffer`], shared with the copy lane
     /// ([`Device::share_copy_lane`]; Wave 10D).
     #[track_caller]
@@ -1618,9 +1662,11 @@ impl Device {
         let buffer = unsafe { d.create_buffer(&bci, None) }.map_err(|e| e.to_string())?;
         // SAFETY: our buffer.
         let req = unsafe { d.get_buffer_memory_requirements(buffer) };
-        let ty = self
-            .memory_type(req.memory_type_bits, want)
-            .ok_or_else(|| format!("no memory type {want:?}"))?;
+        let Some(ty) = self.memory_type(req.memory_type_bits, want) else {
+            // SAFETY: no binding or uses yet.
+            unsafe { d.destroy_buffer(buffer, None) };
+            return Err(format!("no memory type {want:?}"));
+        };
         let props = self.mem.memory_types[ty as usize].property_flags;
         let device_local = props.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
         let host_visible = props.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
@@ -1639,9 +1685,28 @@ impl Device {
             ai = ai.push_next(&mut prio);
         }
         // SAFETY: valid allocate info.
-        let memory = unsafe { d.allocate_memory(&ai, None) }.map_err(|e| e.to_string())?;
+        let memory = unsafe { d.allocate_memory(&ai, None) }.map_err(|e| {
+            // SAFETY: the buffer is unbound.
+            unsafe { d.destroy_buffer(buffer, None) };
+            e.to_string()
+        })?;
+        let cleanup = |e: vk::Result| {
+            // SAFETY: neither object has escaped or been submitted.
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+            e.to_string()
+        };
         // SAFETY: fresh buffer and memory.
-        unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(|e| e.to_string())?;
+        unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(cleanup)?;
+        let mapped = if host_visible {
+            // SAFETY: host-visible memory of ours.
+            unsafe { d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+                .map_err(cleanup)? as *mut u8
+        } else {
+            std::ptr::null_mut()
+        };
         crate::vram::sys_made(
             &self.mem,
             ty,
@@ -1652,13 +1717,6 @@ impl Device {
         if !host_visible {
             crate::vram::made(crate::vram::Site::Buffer, req.size);
         }
-        let mapped = if host_visible {
-            // SAFETY: host-visible memory of ours.
-            unsafe { d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
-                .map_err(|e| e.to_string())? as *mut u8
-        } else {
-            std::ptr::null_mut()
-        };
         // SAFETY: a buffer with device-address usage.
         let address = unsafe {
             d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))

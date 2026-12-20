@@ -415,6 +415,10 @@ struct XRing {
 pub struct XCore {
     /// The staging ring (mapped, `STAGE_RUNS * RUN_BYTES` bytes).
     stage: *mut u8,
+    /// The CPU edits headers with atomic RMWs. For a write-combined ring
+    /// edit cached memory and publish each sealed region in one copy.
+    shadow: Option<Box<[std::cell::UnsafeCell<u128>]>>,
+    card_stage: *mut u8,
     /// The card owns the slot (its shadows are stale).
     pub gpu: Bits,
     /// The CPU owns the slot but its binding 0 shadow is stale.
@@ -507,6 +511,8 @@ impl XCore {
     pub unsafe fn new(stage: *mut u8, slots: u32) -> XCore {
         XCore {
             stage,
+            shadow: None,
+            card_stage: stage,
             // Every slot starts as the CPU's.
             gpu: Bits::new(slots as usize, false),
             stale_b0: Bits::new(slots as usize, false),
@@ -578,6 +584,15 @@ impl XCore {
             })
         };
         busy(self.img_at.get(slot as usize)) || busy(self.i2_at.get(slot as usize))
+    }
+
+    /// Called before the first reservation, while the core is private.
+    pub(super) fn cache_stage(&mut self) {
+        let shadow: Box<[_]> = (0..STAGE_RUNS * RUN_BYTES / 16)
+            .map(|_| std::cell::UnsafeCell::new(0u128))
+            .collect();
+        self.stage = shadow.as_ptr().cast_mut().cast();
+        self.shadow = Some(shadow);
     }
 
     /// Run `idx`'s header word `w`.
@@ -858,7 +873,7 @@ impl XCore {
                 break;
             }
             r.inflight.pop_front();
-            if count > 0 && self.hdr(start, hdr::ANY_DEFERRED).load(Ordering::Acquire) != 0 {
+            if count > 0 && self.feedback(start, hdr::ANY_DEFERRED) != 0 {
                 self.collect_deferred(start, count);
             }
         }
@@ -884,12 +899,23 @@ impl XCore {
         }
     }
 
+    /// Read only after the batch's timeline has passed. The GPU reports
+    /// deferred slots in its own mapping, never in the CPU shadow.
+    fn feedback(&self, idx: usize, w: usize) -> u32 {
+        debug_assert!(idx < STAGE_RUNS && w < RUN_HDR / 4);
+        // SAFETY: a completed, still reserved run in the mapped ring.
+        unsafe {
+            AtomicU32::from_ptr(self.card_stage.add(idx * RUN_BYTES + w * 4).cast())
+                .load(Ordering::Acquire)
+        }
+    }
+
     fn collect_deferred(&self, start: usize, count: usize) {
         let mut out = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
         for idx in start..start + count {
             let g = self.hdr(idx, hdr::GROUP).load(Ordering::Relaxed);
             for w in 0..4 {
-                let mut m = self.hdr(idx, hdr::DEFERRED + w).load(Ordering::Acquire);
+                let mut m = self.feedback(idx, hdr::DEFERRED + w);
                 while m != 0 {
                     let b = m.trailing_zeros();
                     m &= m - 1;
@@ -911,6 +937,37 @@ impl XCore {
         let start = o.start;
         let mut r = self.ring.lock().unwrap_or_else(|e| e.into_inner());
         if count > 0 {
+            if self.shadow.is_some() {
+                // The card reads a run's header and its live lanes
+                // `[LO, HI)` only (`xlat.comp` `main`): just those cross
+                // the bus (a cancelled run is its header alone).
+                for idx in start..start + count {
+                    let lo = self.hdr(idx, hdr::LO).load(Ordering::Relaxed) as usize;
+                    let hi = self.hdr(idx, hdr::HI).load(Ordering::Relaxed) as usize;
+                    let hi = hi.min(GROUP_SLOTS as usize);
+                    let lo = lo.min(hi);
+                    let off = idx * RUN_BYTES;
+                    // SAFETY: the open write lock excludes every writer. Runs
+                    // are inside the ring, disjoint from all in-flight
+                    // regions, and the coherent mapping is published by the
+                    // following submit.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.stage.add(off),
+                            self.card_stage.add(off),
+                            RUN_HDR,
+                        );
+                        if hi > lo {
+                            let r = off + RUN_HDR + lo * 32;
+                            std::ptr::copy_nonoverlapping(
+                                self.stage.add(r),
+                                self.card_stage.add(r),
+                                (hi - lo) * 32,
+                            );
+                        }
+                    }
+                }
+            }
             r.inflight.push_back((serial, start, count));
             r.head = start + count;
         }
@@ -1184,9 +1241,14 @@ struct Versions {
 pub struct XlatGpu {
     device: ash::Device,
     pub stage: Buf,
+    pub(super) cache_stage: bool,
     params: Buf,
     shapes: Buf,
     dict: Buf,
+    /// `dict` is card memory (ReBAR, write-combined): the CPU's reads of it
+    /// ([`Self::dict_entry`]) go to this cached copy, which every
+    /// [`Self::put_dict`] writes first. `None`: `dict` is host memory.
+    dict_shadow: Option<Box<[AtomicU32]>>,
     gstate: Buf,
     /// The program's statistics (host-visible and read there with
     /// [`stats_direct_requested`]).
@@ -1286,10 +1348,38 @@ impl XlatGpu {
             Ok(b)
         };
         let res = (|| -> Result<_> {
-            let stage = take(host_buf(dev, (STAGE_RUNS * RUN_BYTES) as u64, ssbo))?;
-            let params = take(host_buf(dev, PARAMS_BYTES as u64, ssbo))?;
-            let shapes = take(host_buf(dev, (SHAPE_CAP * 16) as u64, ssbo))?;
-            let dict = take(host_buf(dev, (DICT_CAP * 2 * DICT_ENTRY) as u64, ssbo))?;
+            let bytes = (STAGE_RUNS * RUN_BYTES) as u64;
+            let local = std::env::var("VICTORY_VK_STAGE_VRAM")
+                .map_or(true, |v| v != "0")
+                .then(|| dev.shader_input(bytes, "desc_stage"))
+                .flatten();
+            let cache_stage = local.is_some();
+            let stage = take(local.map_or_else(|| host_buf(dev, bytes, ssbo), Ok))?;
+            let input = |size, site| {
+                dev.shader_input(size, site).map_or_else(
+                    || host_buf(dev, size, ssbo),
+                    |b| {
+                        // SAFETY: new coherent mapping of size bytes.
+                        unsafe { std::ptr::write_bytes(b.mapped, 0, size as usize) };
+                        Ok(b)
+                    },
+                )
+            };
+            let params = take(input(PARAMS_BYTES as u64, "desc_params"))?;
+            let shapes = take(input((SHAPE_CAP * 16) as u64, "desc_shapes"))?;
+            // The card reads an entry per dictionary slot it translates,
+            // behind the record's own load: card memory (the CPU reads its
+            // shadow, `dict_shadow`).
+            let dict_bytes = (DICT_CAP * 2 * DICT_ENTRY) as u64;
+            let dict_local = dev.shader_input(dict_bytes, "desc_dict");
+            let dict_shadow = dict_local.as_ref().map(|b| {
+                // SAFETY: new coherent mapping of `dict_bytes` bytes.
+                unsafe { std::ptr::write_bytes(b.mapped, 0, dict_bytes as usize) };
+                (0..dict_bytes / 4)
+                    .map(|_| AtomicU32::new(0))
+                    .collect::<Box<[_]>>()
+            });
+            let dict = take(dict_local.map_or_else(|| host_buf(dev, dict_bytes, ssbo), Ok))?;
             let img = take(dev_buf(
                 dev,
                 (DICT_CAP * IMG_ENTRY) as u64,
@@ -1346,7 +1436,17 @@ impl XlatGpu {
                 ))?);
             }
             Ok((
-                stage, params, shapes, dict, img, gstate, stats, stats_rb, ah, ad,
+                stage,
+                cache_stage,
+                params,
+                shapes,
+                (dict, dict_shadow),
+                img,
+                gstate,
+                stats,
+                stats_rb,
+                ah,
+                ad,
             ))
         })();
         let free_all = |made: &[Buf]| {
@@ -1354,7 +1454,19 @@ impl XlatGpu {
                 dev.free(b);
             }
         };
-        let (stage, params, shapes, dict, img, gstate, stats, stats_rb, ah, ad) = match res {
+        let (
+            stage,
+            cache_stage,
+            params,
+            shapes,
+            (dict, dict_shadow),
+            img,
+            gstate,
+            stats,
+            stats_rb,
+            ah,
+            ad,
+        ) = match res {
             Ok(v) => v,
             Err(e) => {
                 free_all(&made);
@@ -1478,9 +1590,11 @@ impl XlatGpu {
         Ok(XlatGpu {
             device: d.clone(),
             stage,
+            cache_stage,
             params,
             shapes,
             dict,
+            dict_shadow,
             gstate,
             stats,
             stats_rb,
@@ -1637,6 +1751,13 @@ impl XlatGpu {
         for k in 0..4 {
             w[8 + k] = u32::from_le_bytes(e.bytes[k * 4..k * 4 + 4].try_into().unwrap());
         }
+        if let Some(sh) = &self.dict_shadow {
+            let base = at / 4;
+            for (k, &x) in w.iter().enumerate().skip(1) {
+                sh[base + k].store(x, Ordering::Relaxed);
+            }
+            sh[base].store(generation, Ordering::Release);
+        }
         // SAFETY: mapped, inside the table; the generation word is stored
         // last (a batch only names this way once it is done being written).
         unsafe {
@@ -1654,14 +1775,22 @@ impl XlatGpu {
             return None;
         }
         let mut w = [0u32; DICT_ENTRY / 4];
-        // SAFETY: mapped, inside the table (host memory, cached).
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.dict.mapped.add(at),
-                w.as_mut_ptr().cast::<u8>(),
-                DICT_ENTRY,
-            )
-        };
+        if let Some(sh) = &self.dict_shadow {
+            let base = at / 4;
+            w[0] = sh[base].load(Ordering::Acquire);
+            for (k, x) in w.iter_mut().enumerate().skip(1) {
+                *x = sh[base + k].load(Ordering::Relaxed);
+            }
+        } else {
+            // SAFETY: mapped, inside the table (host memory, cached).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.dict.mapped.add(at),
+                    w.as_mut_ptr().cast::<u8>(),
+                    DICT_ENTRY,
+                )
+            };
+        }
         if w[0] != generation {
             return None;
         }
@@ -2406,6 +2535,60 @@ mod tests {
         assert!(x.take_slot(3 * 128 + 50, 2, |ser| ser != 1));
         assert!(!x.take_slot(3 * 128 + 50, 2, |_| true), "done: in place");
         assert!(!x.take_slot(4 * 128, 2, |_| false), "a group never staged");
+    }
+
+    #[test]
+    fn vk_cpu_xlat_cached_stage_publishes_runs_and_reads_back_only_after_retire() {
+        let (_m, mut x) = core(1024);
+        x.cache_stage();
+        let mut o = XOpen::default();
+        x.reopen(&mut o, &|_| true);
+        for g in [2, 3] {
+            let mut run = x.stage(&o, 1, g, 0, 128).unwrap();
+            run.records().fill(g as u8);
+        }
+        let batch = x.seal(&mut o, 1, &|_| false);
+        assert_eq!((batch.start, batch.count), (0, 2));
+        // SAFETY: stand in for the card between submission and retirement.
+        unsafe {
+            let second = x.card_stage.add(RUN_BYTES);
+            assert_eq!(*second.add(RUN_BYTES - 1), 3);
+            *second.cast::<u32>().add(hdr::DEFERRED + 1) = 1 << 5;
+            *x.card_stage.cast::<u32>().add(hdr::ANY_DEFERRED) = 1;
+        }
+        x.seal(&mut o, 2, &|_| false);
+        assert!(x.take_deferred().is_empty());
+        x.seal(&mut o, 3, &|s| s == 1);
+        assert_eq!(x.take_deferred(), vec![3 * GROUP_SLOTS + 37]);
+        drop(x.stage(&o, 4, 7, 0, 128).unwrap());
+        x.seal(&mut o, 4, &|_| true);
+        assert!(x.take_deferred().is_empty());
+    }
+
+    #[test]
+    fn vk_cpu_xlat_cached_stage_publishes_the_header_and_live_lanes_only() {
+        let (_m, mut x) = core(1024);
+        x.cache_stage();
+        let mut o = XOpen::default();
+        x.reopen(&mut o, &|_| true);
+        {
+            let mut run = x.stage(&o, 1, 2, 4, 8).unwrap();
+            run.records().fill(0xab);
+        }
+        let batch = x.seal(&mut o, 1, &|_| false);
+        assert_eq!((batch.start, batch.count), (0, 1));
+        // SAFETY: the card's copy of run 0, read where the card would.
+        unsafe {
+            let card = x.card_stage;
+            assert_eq!(*card.cast::<u32>().add(hdr::GROUP), 2);
+            assert_eq!(*card.cast::<u32>().add(hdr::LO), 4);
+            assert_eq!(*card.cast::<u32>().add(hdr::HI), 8);
+            let rec = card.add(RUN_HDR);
+            assert_eq!(*rec.add(4 * 32), 0xab, "first live lane");
+            assert_eq!(*rec.add(8 * 32 - 1), 0xab, "last live lane");
+            assert_eq!(*rec.add(3 * 32 + 31), 0, "below LO: not sent");
+            assert_eq!(*rec.add(8 * 32), 0, "from HI: not sent");
+        }
     }
 
     #[test]
