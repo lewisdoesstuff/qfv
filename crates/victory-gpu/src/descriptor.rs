@@ -1276,6 +1276,23 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                     ),
                     "vk w27a sync (10 s)"
                 );
+                // vk-record-wave3: `copy_views`' reverse-map shard takes
+                // (`VICTORY_VK_REV_RW`: source-only shards read).
+                {
+                    let cl = crate::vkdesc::take_copy_locks();
+                    tracing::info!(
+                        rev_rw = u8::from(crate::vkdesc::rev_rw_on()),
+                        copies = cl[0],
+                        shards_w = cl[1],
+                        shards_r = cl[2],
+                        waited_w = cl[3],
+                        waited_r = cl[4],
+                        waited_src = cl[6],
+                        waited_dst = cl[7],
+                        wait_ms = %format_args!("{:.2}", cl[5] as f64 / 1e6),
+                        "vk copy_views rev locks (10 s)"
+                    );
+                }
                 // Wave 31: the page sync's scan, its cost a page by the
                 // switch's state, and the heap's untag filter.
                 if let Some(line) = crate::vkdesc::w31::line() {

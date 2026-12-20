@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
 };
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ash::vk;
 use victory_decode::format::pc_format;
@@ -674,7 +674,7 @@ fn release_slots() {
     let mut gone = Vec::new();
     for (i, s) in rev_shards().iter().enumerate() {
         let map = {
-            let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = s.write().unwrap_or_else(|e| e.into_inner());
             let map = std::mem::replace(&mut *g, Rev::of_shard(i));
             // Under the lock: the shard's slots have no entry from here.
             map.by_slot.untrack_all();
@@ -4325,7 +4325,7 @@ pub(crate) fn tex_counts() -> TexCounts {
     let c = |i: usize| TEX[i].load(Relaxed);
     let mapped: u64 = rev_shards()
         .iter()
-        .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).by_slot.len() as u64)
+        .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).by_slot.len() as u64)
         .sum();
     TexCounts {
         views: c(T_VIEWS),
@@ -5660,7 +5660,7 @@ pub(crate) fn take_w27a_rev_stats() -> ([u64; W27A_REV_STATS], u64) {
     let mut out = [0u64; W27A_REV_STATS];
     let mut held = 0u64;
     for s in rev_shards() {
-        let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = s.write().unwrap_or_else(|e| e.into_inner());
         for (o, v) in out.iter_mut().zip(g.by_slot.stats.iter_mut()) {
             *o += std::mem::take(v);
         }
@@ -5680,7 +5680,7 @@ pub(crate) fn take_key_shard_locks() -> [u64; 4] {
 /// when no shard can (nothing to do). The caller has already made the
 /// change the shards' writers must see (the swap's new image, the release's
 /// lookups): the fence orders it before the read of the word ([`KEY_SHARDS`]).
-fn lock_key_shards(bucket: usize) -> Option<[Option<MutexGuard<'static, Rev>>; REV_SHARDS]> {
+fn lock_key_shards(bucket: usize) -> Option<[Option<RevGuard>; REV_SHARDS]> {
     use std::sync::atomic::Ordering::SeqCst;
     if !repoint_mask_on() {
         if KEY_REFS[bucket].load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -5758,7 +5758,7 @@ fn rev() -> RevAll {
         by_key: HashMap::new(),
     };
     for s in rev_shards() {
-        let g = s.lock().unwrap_or_else(|e| e.into_inner());
+        let g = s.read().unwrap_or_else(|e| e.into_inner());
         for (k, _) in g.by_key.iter() {
             all.by_key
                 .entry(k.clone())
@@ -5772,54 +5772,219 @@ fn rev() -> RevAll {
     all
 }
 
+/// vk-record-wave3: each shard is a reader-writer lock. Every taker that
+/// changes a shard (or must keep it from changing while it writes slots it
+/// covers) takes it for writing, as it took the mutex before; only a copy's
+/// shards that hold source slots and no destination slot are taken for
+/// reading ([`copy_views`], `VICTORY_VK_REV_RW`), so copies out of the same
+/// title table run beside each other instead of in turn.
 #[repr(align(64))]
-struct PaddedRev(Mutex<Rev>);
+struct PaddedRev(RwLock<Rev>);
 
 impl std::ops::Deref for PaddedRev {
-    type Target = Mutex<Rev>;
+    type Target = RwLock<Rev>;
     #[inline]
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
+/// A held reverse-map shard: written ([`RevGuard::W`], every taker but a
+/// copy's source-only shards) or read ([`RevGuard::R`]). A read shard is only
+/// read: [`std::ops::DerefMut`] on one is a bug (it panics).
+enum RevGuard {
+    R(RwLockReadGuard<'static, Rev>),
+    W(RwLockWriteGuard<'static, Rev>),
+}
+
+impl std::ops::Deref for RevGuard {
+    type Target = Rev;
+    #[inline]
+    fn deref(&self) -> &Rev {
+        match self {
+            RevGuard::R(g) => g,
+            RevGuard::W(g) => g,
+        }
+    }
+}
+
+impl std::ops::DerefMut for RevGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Rev {
+        match self {
+            RevGuard::W(g) => g,
+            RevGuard::R(_) => unreachable!("a reverse-map shard held for reading is written"),
+        }
+    }
+}
+
 fn rev_shards() -> &'static [PaddedRev; REV_SHARDS] {
     static REV: OnceLock<[PaddedRev; REV_SHARDS]> = OnceLock::new();
-    REV.get_or_init(|| std::array::from_fn(|i| PaddedRev(Mutex::new(Rev::of_shard(i)))))
+    REV.get_or_init(|| std::array::from_fn(|i| PaddedRev(RwLock::new(Rev::of_shard(i)))))
+}
+
+/// Shard `i` held for writing.
+#[inline]
+fn rev_write(i: usize) -> RwLockWriteGuard<'static, Rev> {
+    rev_shards()[i].write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Shard `i` held for reading (only to read it; tests).
+#[cfg(test)]
+fn rev_read(i: usize) -> RwLockReadGuard<'static, Rev> {
+    rev_shards()[i].read().unwrap_or_else(|e| e.into_inner())
 }
 
 #[inline]
-fn rev_slot(slot: u32) -> MutexGuard<'static, Rev> {
+fn rev_slot(slot: u32) -> RwLockWriteGuard<'static, Rev> {
     let m = &rev_shards()[rev_shard_of(slot)];
     // vk-xlat2-1200cyc: with the path meter, the takes that waited and how
-    // long (a `try_lock` first: the same one RMW when the lock is free).
+    // long (a `try_write` first: the same one RMW when the lock is free).
     if sync_cyc_on() && IN_SYNC.try_with(std::cell::Cell::get).unwrap_or(false) {
         st_add(S_REV_LOCKS, 0);
-        match m.try_lock() {
+        match m.try_write() {
             Ok(g) => return g,
             Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 let t = tsc();
-                let g = m.lock().unwrap_or_else(|e| e.into_inner());
+                let g = m.write().unwrap_or_else(|e| e.into_inner());
                 st(S_REV_WAIT, t);
                 return g;
             }
         }
     }
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Wave 26: lock only the shards whose bit is set in `mask`, in ascending
-/// shard order (deadlock-free with `rev_slot` and other `rev_masked` calls).
-fn rev_masked(mask: u64) -> [Option<MutexGuard<'static, Rev>>; REV_SHARDS] {
+/// Wave 26: lock only the shards whose bit is set in `mask` (each for
+/// writing), in ascending shard order (deadlock-free with `rev_slot` and
+/// other `rev_masked` / [`rev_masked_rw`] calls).
+fn rev_masked(mask: u64) -> [Option<RevGuard>; REV_SHARDS] {
+    std::array::from_fn(|i| ((mask >> i) & 1 != 0).then(|| RevGuard::W(rev_write(i))))
+}
+
+/// vk-record-wave3 (`VICTORY_VK_REV_RW`): the shards of `write` for writing
+/// and those of `read` that are not in `write` for reading, in ascending
+/// shard order like [`rev_masked`]. Each take tries first and counts in
+/// [`COPY_LOCKS`] when it had to wait, how long, and whether the shard held
+/// a destination slot (`dst`) or only source slots.
+fn rev_masked_rw(write: u64, read: u64, dst: u64) -> [Option<RevGuard>; REV_SHARDS] {
     let shards = rev_shards();
-    std::array::from_fn(|i| {
-        if (mask >> i) & 1 != 0 {
-            Some(shards[i].lock().unwrap_or_else(|e| e.into_inner()))
+    let read = read & !write;
+    let mut st = [0u64; COPY_LOCK_STATS];
+    let out = std::array::from_fn(|i| {
+        let m = &shards[i];
+        let waited = |st: &mut [u64; COPY_LOCK_STATS], which: usize, t: std::time::Instant| {
+            st[which] += 1;
+            st[if (dst >> i) & 1 != 0 {
+                CL_DST_WAITED
+            } else {
+                CL_SRC_WAITED
+            }] += 1;
+            st[CL_WAIT_NS] += t.elapsed().as_nanos() as u64;
+        };
+        if (write >> i) & 1 != 0 {
+            st[CL_W] += 1;
+            Some(RevGuard::W(match m.try_write() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let t = std::time::Instant::now();
+                    let g = m.write().unwrap_or_else(|e| e.into_inner());
+                    waited(&mut st, CL_W_WAITED, t);
+                    g
+                }
+            }))
+        } else if (read >> i) & 1 != 0 {
+            st[CL_R] += 1;
+            Some(RevGuard::R(match m.try_read() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let t = std::time::Instant::now();
+                    let g = m.read().unwrap_or_else(|e| e.into_inner());
+                    waited(&mut st, CL_R_WAITED, t);
+                    g
+                }
+            }))
         } else {
             None
         }
-    })
+    });
+    st[CL_CALLS] = 1;
+    copy_lock_count(&st);
+    out
+}
+
+/// [`copy_views`]' shard takes (vk-record-wave3), summed per thread and
+/// handed on every [`COPY_LOCK_FLUSH`] copies: copies, shards written,
+/// shards read, written takes that waited, read takes that waited, and the
+/// waits' ns; then, with the switch's role split whatever it is set to, the
+/// waited takes of shards that held only source slots and of shards that
+/// held a destination slot.
+const COPY_LOCK_STATS: usize = 8;
+const CL_CALLS: usize = 0;
+const CL_W: usize = 1;
+const CL_R: usize = 2;
+const CL_W_WAITED: usize = 3;
+const CL_R_WAITED: usize = 4;
+const CL_WAIT_NS: usize = 5;
+const CL_SRC_WAITED: usize = 6;
+const CL_DST_WAITED: usize = 7;
+const COPY_LOCK_FLUSH: u32 = 64;
+static COPY_LOCKS: [AtomicU64; COPY_LOCK_STATS] = [const { AtomicU64::new(0) }; COPY_LOCK_STATS];
+
+fn copy_lock_count(st: &[u64; COPY_LOCK_STATS]) {
+    thread_local! {
+        static LOCAL: std::cell::Cell<([u64; COPY_LOCK_STATS], u32)> =
+            const { std::cell::Cell::new(([0; COPY_LOCK_STATS], 0)) };
+    }
+    let _ = LOCAL.try_with(|c| {
+        let (mut acc, mut n) = c.get();
+        for (a, v) in acc.iter_mut().zip(st) {
+            *a += v;
+        }
+        n += 1;
+        if n >= COPY_LOCK_FLUSH {
+            for (g, a) in COPY_LOCKS.iter().zip(acc.iter_mut()) {
+                if *a != 0 {
+                    g.fetch_add(std::mem::take(a), Relaxed);
+                }
+            }
+            n = 0;
+        }
+        c.set((acc, n));
+    });
+}
+
+/// [`COPY_LOCKS`] taken (and zeroed), for the 10 s line.
+pub(crate) fn take_copy_locks() -> [u64; COPY_LOCK_STATS] {
+    std::array::from_fn(|i| COPY_LOCKS[i].swap(0, Relaxed))
+}
+
+/// `VICTORY_VK_REV_RW` (vk-record-wave3, on; `=0` off; flips in-run by A/B
+/// lap): a copy takes its source-only shards for reading.
+pub(crate) fn rev_rw_on() -> bool {
+    crate::toggled!("VICTORY_VK_REV_RW", on)
+}
+
+/// The shards (bits) that hold slots `start..start + n` (every shard when
+/// the run spans them all).
+#[inline]
+fn rev_range_mask(start: usize, n: usize) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    if n >= (REV_SHARDS << REV_PAGE_SHIFT) {
+        return u64::MAX;
+    }
+    let mut m = 0u64;
+    let p0 = start >> REV_PAGE_SHIFT;
+    let p1 = (start + n - 1) >> REV_PAGE_SHIFT;
+    for p in p0..=p1 {
+        m |= 1u64 << (p & (REV_SHARDS - 1));
+    }
+    m
 }
 
 /// Copies `count` slots from `from` to `to` across the sharded reverse map
@@ -5827,7 +5992,7 @@ fn rev_masked(mask: u64) -> [Option<MutexGuard<'static, Rev>>; REV_SHARDS] {
 /// `to..to+count` via `rev_masked`).
 #[cfg(test)]
 fn copy_sharded(
-    shards: &mut [Option<MutexGuard<'static, Rev>>; REV_SHARDS],
+    shards: &mut [Option<RevGuard>; REV_SHARDS],
     to: u32,
     from: u32,
     count: u32,
@@ -5959,7 +6124,7 @@ impl Drop for ScratchGuard {
 /// runs' shards held): `s.effects` gets the view cache index's ops, in slot
 /// order, and `s.named` the textures named for the first time.
 fn copy_sharded_into(
-    shards: &mut [Option<MutexGuard<'static, Rev>>; REV_SHARDS],
+    shards: &mut [Option<RevGuard>; REV_SHARDS],
     to: u32,
     from: u32,
     count: u32,
@@ -7486,7 +7651,7 @@ pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
         for s in rev_shards() {
             snap.clear();
             {
-                let rev = s.lock().unwrap_or_else(|e| e.into_inner());
+                let rev = s.read().unwrap_or_else(|e| e.into_inner());
                 snap.extend(
                     rev.by_key
                         .iter()
@@ -7506,7 +7671,7 @@ pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
         return totals;
     }
     for s in rev_shards() {
-        let rev = s.lock().unwrap_or_else(|e| e.into_inner());
+        let rev = s.read().unwrap_or_else(|e| e.into_inner());
         for &i in &asked {
             let (key, id) = &keys[i];
             totals[i] += rev
@@ -7670,7 +7835,7 @@ pub(crate) fn forget_key_to(old: TexKey, new: TexKey, t: &std::sync::Arc<VkTextu
 fn prune_shard(shard: usize) {
     let s = &rev_shards()[shard];
     let keys: Vec<(TexKey, u64)> = s
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .by_key
         .iter()
@@ -7684,7 +7849,7 @@ fn prune_shard(shard: usize) {
         .collect();
     let b = active();
     let mut unpin = Vec::new();
-    let mut rev = s.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rev = s.write().unwrap_or_else(|e| e.into_inner());
     let mut dropped = 0;
     for (k, id) in dead {
         if rev.by_key.get(&k).is_some_and(|e| e.id == id) {
@@ -8158,22 +8323,22 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     // Always lock the reverse-map shards covering `from` and `to` so a
     // concurrent `write_view` or `repoint` cannot race on `t.slots[..].kind`
     // and leave an untracked image descriptor in `to`.
-    let shard_mask = if n >= (REV_SHARDS << REV_PAGE_SHIFT) {
-        u64::MAX
+    // vk-record-wave3 (`VICTORY_VK_REV_RW`): the shards that hold only
+    // source slots are read here and nowhere written (`copy_sharded_into`
+    // reads the sources' entries; every write below is to a destination
+    // slot), so they are held for reading: every writer of a shard (a
+    // `write_view`, a `repoint`, another copy into it) still waits for this
+    // copy and this copy for it, while copies out of the same title table
+    // no longer wait for each other. Off: every shard for writing, as before.
+    let src_mask = rev_range_mask(first, n);
+    let dst_mask = rev_range_mask(second, n);
+    let shard_mask = src_mask | dst_mask;
+    let (w_mask, r_mask) = if rev_rw_on() {
+        (dst_mask, src_mask & !dst_mask)
     } else {
-        let mut m = 0u64;
-        let add_range = |m: &mut u64, start: usize| {
-            let p0 = start >> REV_PAGE_SHIFT;
-            let p1 = (start + n - 1) >> REV_PAGE_SHIFT;
-            for p in p0..=p1 {
-                *m |= 1u64 << (p & (REV_SHARDS - 1));
-            }
-        };
-        add_range(&mut m, first);
-        add_range(&mut m, second);
-        m
+        (shard_mask, 0)
     };
-    let mut texture_map = (shard_mask != 0).then(|| rev_masked(shard_mask));
+    let mut texture_map = (shard_mask != 0).then(|| rev_masked_rw(w_mask, r_mask, dst_mask));
     // Update the reverse map and ViewCache index BEFORE copying descriptor
     // bytes in `b.heap`, so a concurrent `forget_image` cannot miss `to`
     // while `to` already holds the copied image descriptor.
@@ -8441,7 +8606,7 @@ fn copy_retire_check(b: &Backend, to: u32, gen0: u64, noted: &mut [Option<vk::Im
 /// gave an image in the reverse map but not in the heap (`noted[i]` is
 /// `None`) keeps its entry (the key, for a later repoint) with no image.
 fn drop_dead_images(
-    shards: &mut [Option<MutexGuard<'static, Rev>>; REV_SHARDS],
+    shards: &mut [Option<RevGuard>; REV_SHARDS],
     to: u32,
     noted: &[Option<vk::Image>],
 ) {
@@ -10595,12 +10760,71 @@ mod tests {
     /// a copied stale entry always found.
     #[test]
     fn vk_cpu_repoint_never_misses_a_racing_writer_or_copy() {
+        repoint_race(false);
+    }
+
+    /// vk-record-wave3 (`VICTORY_VK_REV_RW`): the same race with each copy's
+    /// source shard held for reading, as `copy_views` holds it, so the four
+    /// copiers read the writers' shards beside each other.
+    #[test]
+    fn vk_cpu_repoint_never_misses_a_racing_writer_or_copy_with_read_sources() {
+        repoint_race(true);
+    }
+
+    /// vk-record-wave3: [`rev_masked_rw`] writes the destination shards and
+    /// reads the source-only ones (a shard of both is written); two readers
+    /// share a shard, a writer waits for them, and the waits are counted.
+    /// `serial_`: it asserts on whole global shards and the global counters.
+    #[test]
+    fn serial_rev_masked_rw_reads_only_source_shards() {
+        let (a, b, c) = (3usize, 4usize, 5usize);
+        let held = rev_masked_rw(1 << b | 1 << c, 1 << a | 1 << b, 1 << b | 1 << c);
+        for (i, g) in held.iter().enumerate() {
+            match i {
+                _ if i == a => assert!(matches!(g, Some(RevGuard::R(_))), "source-only shard {i}"),
+                _ if i == b || i == c => assert!(matches!(g, Some(RevGuard::W(_))), "shard {i}"),
+                _ => assert!(g.is_none(), "shard {i}"),
+            }
+        }
+        // A second reader of `a` gets in; a writer of `a` does not.
+        assert!(rev_shards()[a].try_read().is_ok());
+        assert!(rev_shards()[a].try_write().is_err());
+        assert!(rev_shards()[b].try_read().is_err());
+        drop(held);
+        assert!(rev_shards()[a].try_write().is_ok());
+        // A take that waits is counted (for the 10 s line), by its role.
+        let _ = take_copy_locks();
+        let reader = rev_read(a);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..COPY_LOCK_FLUSH {
+                    drop(rev_masked_rw(1 << c, 0, 1 << c));
+                }
+                // `a` as a destination: it waits for the reader.
+                drop(rev_masked_rw(1 << a, 0, 1 << a));
+                for _ in 1..COPY_LOCK_FLUSH {
+                    drop(rev_masked_rw(1 << c, 0, 1 << c));
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(reader);
+        });
+        let st = take_copy_locks();
+        assert_eq!(st[CL_CALLS], 2 * u64::from(COPY_LOCK_FLUSH), "{st:?}");
+        assert!(st[CL_W_WAITED] >= 1 && st[CL_DST_WAITED] >= 1, "{st:?}");
+        assert!(st[CL_WAIT_NS] >= 10_000_000, "{st:?}");
+    }
+
+    fn repoint_race(read_sources: bool) {
         use std::sync::atomic::Ordering::SeqCst;
         if !repoint_mask_on() {
             return;
         }
-        // Pages 9008-9015: shards 48-55 (writers 48-51, copies 52-55).
-        let page = |i: u32| (9008 + i) * 128;
+        // Pages 9008-9015: shards 48-55 (writers 48-51, copies 52-55); the
+        // read-source run on pages 9016-9023 (shards 56-63) with its own key,
+        // so the two runs can run at once.
+        let base = if read_sources { 9016 } else { 9008 };
+        let page = |i: u32| (base + i) * 128;
         let writers: Vec<u32> = (0..4).map(|i| page(i) + 7).collect();
         let copies: Vec<u32> = (4..8).map(|i| page(i) + 9).collect();
         let shards: std::collections::BTreeSet<usize> = writers
@@ -10609,7 +10833,11 @@ mod tests {
             .map(|&s| rev_shard_of(s))
             .collect();
         assert_eq!(shards.len(), 8);
-        let k = 0x5ee0_d000usize;
+        let k = if read_sources {
+            0x5ee0_d100usize
+        } else {
+            0x5ee0_d000usize
+        };
         let key = TexKey::Resource(k);
         let bucket = key_ref_bucket(&key);
         let cur = AtomicU64::new(1);
@@ -10643,8 +10871,12 @@ mod tests {
                     while !stop.load(Relaxed) {
                         i = (i + 1) % writers.len();
                         let src = writers[i];
-                        let mut held =
-                            rev_masked(1u64 << rev_shard_of(src) | 1u64 << rev_shard_of(dst));
+                        let (sm, dm) = (1u64 << rev_shard_of(src), 1u64 << rev_shard_of(dst));
+                        let mut held = if read_sources {
+                            rev_masked_rw(dm, sm, dm)
+                        } else {
+                            rev_masked(sm | dm)
+                        };
                         copy_sharded(&mut held, dst, src, 1);
                     }
                 });
