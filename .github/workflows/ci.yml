@@ -6,6 +6,10 @@ on:
     branches: [main]
   workflow_dispatch:
   workflow_call:
+    inputs:
+      build_artifacts:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -99,7 +103,7 @@ jobs:
 
   build-binaries:
     name: Build Release Artifacts
-    if: github.event_name != 'pull_request' && github.event_name != 'workflow_call'
+    if: github.event_name != 'pull_request' && inputs.build_artifacts != false
     needs: [fmt-and-policy, workspace-clippy, workspace-tests, launcher]
     runs-on: windows-latest
     timeout-minutes: 60
