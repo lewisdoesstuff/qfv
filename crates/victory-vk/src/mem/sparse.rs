@@ -1102,11 +1102,9 @@ impl SparsePool {
             Err(e) => Err(e),
         };
         let took: Duration = t0.elapsed();
-        if waited.is_err() {
-            // The bind may still be in flight: the fence and the handles it
-            // names stay (leaked) rather than being destroyed under it.
-            return waited;
-        }
+        // If the bind failed or timed out, it may still be in flight: the fence
+        // and the handles it names stay (leaked) rather than being destroyed under it.
+        waited?;
         // SAFETY: signalled.
         unsafe { d.destroy_fence(fence, None) };
         let grew = match (before, heap_usage(dev, heap)) {
@@ -1304,6 +1302,7 @@ impl SparsePool {
     /// H30: title range `r` (title addresses), as [`stamp`](Self::stamp);
     /// the part outside the pool's title window is left out.
     pub fn stamp_title(&mut self, q: usize, v: u64, r: victory_mem::Range) {
+        #[allow(clippy::unnecessary_min_or_max)]
         let start = r.start.max(POOL_BASE);
         let end = r.end.min(POOL_BASE + POOL_SIZE);
         if start < end {
@@ -2789,6 +2788,7 @@ mod tests {
         /// addresses themselves (`Home.offset`, `bind`'s offset and the
         /// parking pages stay as they are).
         #[test]
+        #[allow(clippy::absurd_extreme_comparisons)]
         fn vk_cpu_the_pool_window_covers_title_addresses_below_4_gib() {
             for at in [0x1_0000u64, 0x5b03_0000, 0x5bb3_0000, 0xffff_0000] {
                 assert!(

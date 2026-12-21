@@ -24,6 +24,7 @@ fn is_float(def: &TypeDef) -> bool {
     matches!(def, TypeDef::Float | TypeDef::Double)
 }
 
+#[allow(dead_code)]
 fn is_handle(def: &TypeDef) -> bool {
     matches!(def, TypeDef::Struct(Some(n), _) if n == "dx.types.Handle")
 }
@@ -91,6 +92,7 @@ fn bool_to_ret(ctx: &mut EmitCtx<'_>, b: u32, ret: Ty) -> Result<u32, String> {
 }
 
 /// The label of `bitcode` block `b`.
+#[allow(dead_code)]
 fn block_label(ctx: &EmitCtx<'_>, b: usize) -> Result<u32, String> {
     ctx.block_labels
         .get(b)
@@ -103,6 +105,7 @@ fn block_label(ctx: &EmitCtx<'_>, b: usize) -> Result<u32, String> {
 // ---------------------------------------------------------------------------
 
 /// Emits `OpPhi` into the ID pre-allocated for `phi_idx` by `emit_shader`.
+#[allow(dead_code)]
 pub(crate) fn emit_phi(ctx: &mut EmitCtx<'_>, phi_idx: u32) -> Result<(), String> {
     let m = ctx.m();
     let inst = &m.insts[phi_idx as usize];
@@ -130,6 +133,7 @@ pub(crate) fn emit_phi(ctx: &mut EmitCtx<'_>, phi_idx: u32) -> Result<(), String
 /// The SPIR-V ID of a phi incoming value. Handles have no ID (they are tracked
 /// symbolically), so they get a dummy `u32 0`. A not-yet-emitted instruction
 /// gets its ID reserved now; `emit_into` gives it to that instruction later.
+#[allow(dead_code)]
 fn phi_operand(ctx: &mut EmitCtx<'_>, v: V) -> Result<u32, String> {
     let ty = ctx.val_ty(v);
     if is_handle(def_of(ctx, ty)) {
@@ -155,6 +159,7 @@ fn phi_operand(ctx: &mut EmitCtx<'_>, v: V) -> Result<u32, String> {
 
 /// Emits a block terminator. Structured-control merge instructions
 /// (`OpSelectionMerge` / `OpLoopMerge`) are not emitted here.
+#[allow(dead_code)]
 pub(crate) fn emit_term(ctx: &mut EmitCtx<'_>, term: Term) -> Result<(), String> {
     match term {
         Term::Br(b) => {
@@ -349,7 +354,7 @@ fn emit_cmp(
     match p {
         pred::FALSE | pred::TRUE => {
             let c = ctx.w.const_bool(p == pred::TRUE);
-            return Ok(emit_into(ctx, inst, spv::OP_COPY_OBJECT, rty, &[c]));
+            Ok(emit_into(ctx, inst, spv::OP_COPY_OBJECT, rty, &[c]))
         }
         0..=15 => {
             if !is_float(kind) {

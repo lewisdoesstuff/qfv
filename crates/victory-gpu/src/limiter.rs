@@ -244,7 +244,7 @@ pub fn entry_code(base: usize) -> Vec<u8> {
     WAIT.store(base + WAIT_AT, Relaxed);
     PUSH.store(base + PUSH_AT, Relaxed);
     let mut code = vec![0x48, 0xB8];
-    code.extend_from_slice(&(entry as usize as u64).to_le_bytes());
+    code.extend_from_slice(&(entry as *const () as usize as u64).to_le_bytes());
     code.extend_from_slice(&[0xFF, 0xE0]);
     code
 }
@@ -586,9 +586,9 @@ mod tests {
     /// flight, and one more null in the release ring, once.
     #[test]
     fn keeps_k_minus_one_in_flight_and_lags_releases_once() {
-        BACK.store(fake_back as usize, Relaxed);
-        WAIT.store(fake_wait as usize, Relaxed);
-        PUSH.store(fake_push as usize, Relaxed);
+        BACK.store(fake_back as *const () as usize, Relaxed);
+        WAIT.store(fake_wait as *const () as usize, Relaxed);
+        PUSH.store(fake_push as *const () as usize, Relaxed);
         THREE.with(|t| t.set(Some(false)));
         assert!(call(u64::MAX));
         assert!(call(10));

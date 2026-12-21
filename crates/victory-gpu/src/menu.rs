@@ -447,8 +447,6 @@ pub(crate) fn handle_window_message(
                         s.adjust_selected(0, Some(frac));
                     } else if hit.left_arrow.is_some_and(|r| in_rect(nx, ny, r)) {
                         s.adjust_selected(-1, None);
-                    } else if hit.right_arrow.is_some_and(|r| in_rect(nx, ny, r)) {
-                        s.adjust_selected(1, None);
                     } else {
                         s.adjust_selected(1, None);
                     }

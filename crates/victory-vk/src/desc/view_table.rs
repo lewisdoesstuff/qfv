@@ -495,10 +495,9 @@ impl Records {
 
     /// Reads entry `i`'s record (tests only: the mapping is write-combined).
     pub fn read(&self, i: u32) -> Option<[u32; 4]> {
-        Some(std::array::from_fn(|w| {
-            self.word(i, w).map_or(0, |a| a.load(Ordering::Acquire))
-        }))
-        .filter(|_| i < self.cap)
+        (i < self.cap).then(|| {
+            std::array::from_fn(|w| self.word(i, w).map_or(0, |a| a.load(Ordering::Acquire)))
+        })
     }
 }
 
@@ -1022,7 +1021,8 @@ mod tests {
         );
         // The wrapped next generation (`forget`: `(g + 1) & GENERATIONS`,
         // at least 1) is another generation: a stale record reads null.
-        let next = ((GEN_MASK + 1) & GEN_MASK).max(1);
+        let wrapped = (GEN_MASK + 1) & GEN_MASK;
+        let next = if wrapped == 0 { 1 } else { wrapped };
         assert_eq!(next, 1);
         assert_eq!(decide([VIEW_TAG, 8, next], pubd), Decision::Null);
         // An entry with nothing published reads null.

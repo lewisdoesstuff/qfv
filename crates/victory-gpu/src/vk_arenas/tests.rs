@@ -2943,21 +2943,31 @@ fn high_band_the_xmem_entry_points_take_the_title_heap_under_vk() {
     }
     // The title's CPU heap (memory type 0) is not taken: the Rust heap answers,
     // and the probe counts it apart. Its frees take no lock.
+    let rust0 = vk_heap::probe_counts(vk_heap::Probe::XMemRust);
+    let refused0 = vk_heap::probe_counts(vk_heap::Probe::XMemRefused);
+    let region0 = vk_heap::probe_counts(vk_heap::Probe::XMemRegion);
+    let delta = |a: (u64, u64), b: (u64, u64)| (a.0 - b.0, a.1 - b.1);
     assert_eq!(crate::vk_heap_alloc(0x2000, 16, attrs(0)), None);
     crate::vk_heap_fell_back(0x2000, 0x2010fd50000, attrs(0));
-    assert_eq!(vk_heap::probe_counts(vk_heap::Probe::XMemRust), (1, 0x2000));
-    assert_eq!(vk_heap::probe_counts(vk_heap::Probe::XMemRefused), (0, 0));
+    assert_eq!(
+        delta(vk_heap::probe_counts(vk_heap::Probe::XMemRust), rust0),
+        (1, 0x2000)
+    );
+    assert_eq!(
+        delta(vk_heap::probe_counts(vk_heap::Probe::XMemRefused), refused0),
+        (0, 0)
+    );
     // A graphics allocation that fell back (the heap had no room) is a
     // refusal, counted apart.
     crate::vk_heap_fell_back(0x3000, 0x2010fd60000, attrs(1));
     assert_eq!(
-        vk_heap::probe_counts(vk_heap::Probe::XMemRefused),
+        delta(vk_heap::probe_counts(vk_heap::Probe::XMemRefused), refused0),
         (1, 0x3000)
     );
     // Graphics memory is.
     let at = crate::vk_heap_alloc(0x2_0000, 0x1_0000, attrs(1)).expect("heap memory") as u64;
     assert_eq!(
-        vk_heap::probe_counts(vk_heap::Probe::XMemRegion),
+        delta(vk_heap::probe_counts(vk_heap::Probe::XMemRegion), region0),
         (1, 0x2_0000)
     );
     assert!(at >= vk_heap::REGION_LOWEST && at + 0x2_0000 <= vk_heap::REGION_HIGHEST);

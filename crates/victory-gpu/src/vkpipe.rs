@@ -85,7 +85,11 @@ fn active() -> Option<&'static Backend> {
     if crate::backend::selected() != crate::backend::Backend::Vk {
         return None;
     }
-    crate::backend::vk()
+    if cfg!(test) {
+        crate::backend::vk_if_made()
+    } else {
+        crate::backend::vk()
+    }
 }
 
 /// The pipeline compile pool's load, for the stats overlay: compile jobs
@@ -776,6 +780,7 @@ pub(crate) struct GraphicsPso {
     /// The vertex (or mesh) stage, then pixel, then geometry.
     stages: Vec<Prepared>,
     /// Their translations, for the rectangle geometry stage.
+    #[allow(dead_code)]
     translated: Vec<Arc<Translated>>,
     /// The vertex shader's location of each input element.
     locations: Vec<u32>,

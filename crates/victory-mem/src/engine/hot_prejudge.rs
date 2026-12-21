@@ -685,7 +685,7 @@ impl Engine {
         }
         #[cfg(not(test))]
         {
-            return self.kept_effects_lean_prod(kept, hot_fx_memo_on());
+            self.kept_effects_lean_prod(kept, hot_fx_memo_on())
         }
         #[cfg(test)]
         {

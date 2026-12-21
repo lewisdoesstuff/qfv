@@ -1270,12 +1270,12 @@ struct Deferred {
 impl Deferred {
     /// The whole decode on this thread, into the destination.
     fn decode_on_cpu(&self, request: &Request) -> Result<(), HRESULT> {
-        self.into_destination(request, &Card::Nothing)
+        self.write_to_destination(request, &Card::Nothing)
     }
 
     /// Into the request's destination: copies the card's blocks, unpacks
     /// its records, or decodes the stream whole without either.
-    fn into_destination(&self, request: &Request, card: &Card) -> Result<(), HRESULT> {
+    fn write_to_destination(&self, request: &Request, card: &Card) -> Result<(), HRESULT> {
         let size = request.destination_size as usize;
         let mut copied = false;
         into_destination(request, size, |out| {
@@ -1467,7 +1467,7 @@ impl GpuDecode {
             prof::gpu_cpu_decode();
         }
         self.deferred
-            .into_destination(&self.job.request, &self.card)
+            .write_to_destination(&self.job.request, &self.card)
     }
 }
 
@@ -2728,9 +2728,8 @@ fn inflate_to_destination(source: &[u8], out: &mut [u8]) -> Result<usize, HRESUL
     let (phase, bytes) = (prof::decode_phase(false), out.len());
     let started = std::time::Instant::now();
     let mut stage_in = |scratch: &mut [u8]| {
-        inflate_engine(source, scratch).map(|n| {
+        inflate_engine(source, scratch).inspect(|&n| {
             out[..n].copy_from_slice(&scratch[..n]);
-            n
         })
     };
     let staged = if bytes <= STAGE_KEPT_BYTES {

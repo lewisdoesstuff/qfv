@@ -49,7 +49,7 @@ pub(super) fn program() -> NativeProgram {
         for k in 0..dwords {
             words.push(0x7E02_0200 | (sdata + k)); // v_mov_b32 v1, s(sdata + k)
             words.extend([
-                0x38 << 26 | 0x1C << 18 | 4 * n,
+                0x38 << 26 | 0x1C << 18 | (4 * n),
                 0x80 << 24 | 2 << 16 | 1 << 8,
             ]);
             n += 1;
@@ -295,14 +295,14 @@ fn program_dynamic() -> NativeProgram {
     for sreg in [16, 20, 21, 22, 23] {
         words.push(0x7E02_0200 | sreg); // v_mov_b32 v1, s(sreg)
         words.extend([
-            0x38 << 26 | 0x1C << 18 | 4 * n,
+            0x38 << 26 | 0x1C << 18 | (4 * n),
             0x80 << 24 | 2 << 16 | 1 << 8,
         ]);
         n += 1;
     }
     for vreg in [2u32, 3] {
         words.extend([
-            0x38 << 26 | 0x1C << 18 | 4 * n,
+            0x38 << 26 | 0x1C << 18 | (4 * n),
             0x80 << 24 | 2 << 16 | vreg << 8,
         ]);
         n += 1;

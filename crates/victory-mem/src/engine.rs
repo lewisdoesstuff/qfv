@@ -148,7 +148,7 @@ static NEXT_ID: StdAtomicU64 = StdAtomicU64::new(1);
 type Cache = RefCell<Vec<(u64, u64, Arc<RangeTable>)>>;
 
 crate::sync::thread_local! {
-    static SNAPSHOTS: Cache = RefCell::new(Vec::new());
+    static SNAPSHOTS: Cache = const { RefCell::new(Vec::new()) };
 }
 
 /// Work carried from one step of the submission to the next.

@@ -459,7 +459,7 @@ mod tests {
     fn the_shipped_profile_drives_the_stand_in_pad() {
         let b = shipped();
         // F is the Y button, W with D is the stick up and right.
-        let pad = b.stand_in(&keys(&[b'F', b'W', b'D']), None);
+        let pad = b.stand_in(&keys(b"FWD"), None);
         assert_eq!(pad.buttons, Y);
         assert_eq!((pad.left_x, pad.left_y), (1.0, 1.0));
         // The generic Shift is down when either side's key is.

@@ -97,7 +97,9 @@ fn gpu_a_table_reads_the_view_its_record_names_or_falls_back() {
     let mut strides = vec![0u32; (SLOT_VIEW_AT / 4) as usize + TITLE as usize + 2];
     strides[(SLOT_VIEW_AT / 4 + TITLE) as usize] = 0;
     strides[(SLOT_VIEW_AT / 4 + TITLE + 1) as usize] = 1;
-    assert!(SLOT_VIEW_AT / 4 + TITLE + 2 < SLOT_STRIDES_COUNT * 4);
+    const {
+        assert!(SLOT_VIEW_AT / 4 + TITLE + 2 < SLOT_STRIDES_COUNT * 4);
+    }
     let _ = RECORD_MAP_GROUPS_LOG2;
     let cases: [(&str, u32, Vec<u32>, Vec<u32>, usize, Vec<u32>); 4] = [
         (

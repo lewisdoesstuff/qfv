@@ -461,19 +461,19 @@ fn report_loop() {
             }
             text.push('\n');
         };
-        rows.sort_by(|a, b| b.1.blocks.cmp(&a.1.blocks));
+        rows.sort_by_key(|b| std::cmp::Reverse(b.1.blocks));
         for r in rows.iter().take(60) {
             line(&mut text, "B", r);
         }
-        rows.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes));
+        rows.sort_by_key(|b| std::cmp::Reverse(b.1.bytes));
         for r in rows.iter().take(40) {
             line(&mut text, "Y", r);
         }
-        rows.sort_by(|a, b| b.1.away.cmp(&a.1.away));
+        rows.sort_by_key(|b| std::cmp::Reverse(b.1.away));
         for r in rows.iter().take(40) {
             line(&mut text, "X", r);
         }
-        rows.sort_by(|a, b| b.2.cmp(&a.2));
+        rows.sort_by_key(|b| std::cmp::Reverse(b.2));
         for r in rows.iter().take(60) {
             line(&mut text, "L", r);
         }

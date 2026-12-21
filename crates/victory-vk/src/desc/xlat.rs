@@ -2246,7 +2246,9 @@ mod tests {
         assert!(spv::GLSL.contains("h.v[20u + word]") && spv::GLSL.contains("h.v[24u + word]"));
         assert!(spv::GLSL.contains("h.v[28u + word]"));
         assert_eq!((hdr::LIT_B0, hdr::LIT_ST, hdr::SEED_TEXEL), (20, 24, 28));
-        assert!(hdr::USED * 4 <= RUN_HDR);
+        const {
+            assert!(hdr::USED * 4 <= RUN_HDR);
+        }
         // V3's dictionary ways, flags, state bits and op type.
         assert!(spv::GLSL.contains("const uint DICT_ENTRY = 48u;"));
         assert_eq!(DICT_ENTRY, 48);
@@ -2280,7 +2282,9 @@ mod tests {
         assert_eq!(PROBE_STAT_AT, STAT_NAMES.len());
         assert!(PROBE_STAT_AT + PROBE_STAT_NAMES.len() <= STATS_WORDS);
         assert!(spv::GLSL.contains("const uint S_CBVP = 26u;"));
-        assert!(PARAMS_BYTES >= 184);
+        const {
+            assert!(PARAMS_BYTES >= 184);
+        }
         // The image table's entry: the version (16 bits), the flags, the
         // descriptor at 16.
         let e = ImgOp::entry_bytes(0x1_0005, true, &[7; 16]);

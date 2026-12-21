@@ -1120,7 +1120,7 @@ mod tests {
         // SAFETY: ours, 4096 bytes.
         let w = unsafe { std::slice::from_raw_parts_mut(up.ptr, 4096) };
         for (i, b) in w.iter_mut().enumerate() {
-            *b = (i * 7 ^ 0x3C) as u8;
+            *b = ((i * 7) ^ 0x3C) as u8;
         }
         d.once(|cb| {
             let r = [vk::BufferCopy::default()

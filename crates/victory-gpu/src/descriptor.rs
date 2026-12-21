@@ -1668,7 +1668,12 @@ pub(crate) fn read_heap_bytes(from: usize, out: &mut [u8]) -> bool {
         return true;
     }
     HEAP_READS[0].fetch_add(1, Relaxed);
-    let engine_read = crate::backend::vk().is_some_and(|b| b.engine.read_bytes(from as u64, out));
+    let backend = if cfg!(test) {
+        crate::backend::vk_if_made()
+    } else {
+        crate::backend::vk()
+    };
+    let engine_read = backend.is_some_and(|b| b.engine.read_bytes(from as u64, out));
     if engine_read {
         HEAP_READS[1].fetch_add(1, Relaxed);
     }

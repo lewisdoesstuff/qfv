@@ -147,7 +147,7 @@ struct Pages {
 
 impl Pages {
     fn in_heap(&self, pg: u64) -> bool {
-        let i = self.heaps.partition_point(|&(s, _)| s <= pg + PAGE - 1);
+        let i = self.heaps.partition_point(|&(s, _)| s < pg + PAGE);
         i > 0 && {
             let (s, l) = self.heaps[i - 1];
             pg < s.saturating_add(l)

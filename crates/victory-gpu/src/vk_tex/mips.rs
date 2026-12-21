@@ -1486,7 +1486,7 @@ fn times_line() -> String {
             })
         })
         .collect();
-    all.sort_by(|a, b| b.0.cmp(&a.0));
+    all.sort_by_key(|b| std::cmp::Reverse(b.0));
     let parts: Vec<String> = all.into_iter().map(|(_, s)| s).collect();
     format!(
         "mips times (10 s; calls/ms/max ms): {} {} {}",
@@ -4933,8 +4933,9 @@ mod tests {
         assert_eq!(c, ceiling);
         // Without a pressure seen (ceiling u64::MAX) the full cap comes back.
         let mut c: u64 = 768 << 20;
+        let ceiling_none = u64::MAX;
         for _ in 0..64 {
-            c = next_kept_cap(c, max.min(u64::MAX), 0, 0);
+            c = next_kept_cap(c, max.min(ceiling_none), 0, 0);
         }
         assert_eq!(c, max);
     }

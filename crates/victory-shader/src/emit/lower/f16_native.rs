@@ -48,7 +48,7 @@ impl Lower<'_> {
             let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
             let mut w = self.s.m.bin(c, Bin::Or, lo, hi);
             let flip =
-                u32::from(v.neg >> k & 1) * 0x8000 | u32::from(v.neg_hi >> k & 1) * 0x8000_0000;
+                (u32::from(v.neg >> k & 1) * 0x8000) | (u32::from(v.neg_hi >> k & 1) * 0x8000_0000);
             if flip != 0 {
                 let f = self.s.m.i32(flip);
                 w = self.s.m.bin(c, Bin::Xor, w, f);

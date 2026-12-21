@@ -204,7 +204,7 @@ impl<'a> Dec<'a> {
         Ok(s)
     }
     fn arr<const N: usize>(&mut self) -> Result<[u8; N], Short> {
-        Ok(self.take(N)?.try_into().map_err(|_| Short)?)
+        self.take(N)?.try_into().map_err(|_| Short)
     }
     pub fn u8(&mut self) -> Result<u8, Short> {
         Ok(self.take(1)?[0])

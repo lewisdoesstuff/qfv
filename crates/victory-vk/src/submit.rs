@@ -1826,6 +1826,7 @@ struct QsubInfo {
 }
 
 /// H24: what the `vk-qsub` thread does, in push order.
+#[allow(clippy::large_enum_variant)]
 enum QsubJob {
     /// One `vkQueueSubmit2` on `lane` under its locks. `title`: a title
     /// batch (counted in `qsub_lock_ms` / `qsub_call_ms`), else the ring's

@@ -119,9 +119,7 @@ fn first_fit() -> bool {
 /// - 2: mid (`1 MiB..16 MiB`)
 /// - 3: big (`>= 16 MiB`)
 fn class_of(size: u64) -> u8 {
-    if first_fit() {
-        0
-    } else if size <= (128 << 10) {
+    if first_fit() || size <= (128 << 10) {
         0
     } else if size < (1 << 20) {
         1
@@ -409,11 +407,10 @@ fn quarantine_reuse_on() -> bool {
 /// The card's fill now (`usage` of `budget` bytes), for #3. The residency
 /// feed and [`idle_tick`] call it.
 pub fn note_fill(usage: u64, budget: u64) {
-    let pm = if budget == 0 {
-        0
-    } else {
-        (usage.saturating_mul(1000) / budget).min(u64::from(u32::MAX)) as u32
-    };
+    let pm = usage
+        .saturating_mul(1000)
+        .checked_div(budget)
+        .map_or(0, |v| v.min(u64::from(u32::MAX)) as u32);
     stats::FILL_PM.store(pm, std::sync::atomic::Ordering::Relaxed);
 }
 

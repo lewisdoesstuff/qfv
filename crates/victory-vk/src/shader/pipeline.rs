@@ -938,6 +938,7 @@ impl PipeMeta {
 /// The job's SPIR-V is a [`Kept`] (`VICTORY_VK_SPIRV_DROP`): its words are
 /// let go once the pipeline has not been asked for a while and read from
 /// the translation cache again by [`RecreateSpec::job`].
+#[allow(clippy::large_enum_variant)]
 enum RecreateSpec {
     Compute {
         spirv: Kept,
@@ -2820,6 +2821,7 @@ fn stage_robust(push: &[StagePush; 6], stage: Stage) -> bool {
 }
 
 /// Whether any stage is robust (`Pipeline::robust`).
+#[allow(dead_code)]
 fn any_robust(push: &[StagePush; 6]) -> bool {
     push.iter().any(|p| p.bounded != 0 || p.rooms != 0)
 }

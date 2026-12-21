@@ -242,11 +242,11 @@ pub fn cool(frame: u64) -> Cooled {
         tracing::info!(
             stages = out.stages,
             held = out.held,
-            held_mb = out.held_words * 4 >> 20,
+            held_mb = (out.held_words * 4) >> 20,
             dropped_total = dropped,
-            dropped_total_mb = dropped_words * 4 >> 20,
+            dropped_total_mb = (dropped_words * 4) >> 20,
             reloads = RELOADS[0].load(Relaxed),
-            reloaded_mb = RELOADS[1].load(Relaxed) * 4 >> 20,
+            reloaded_mb = (RELOADS[1].load(Relaxed) * 4) >> 20,
             reload_failed = RELOADS[2].load(Relaxed),
             "vk kept SPIR-V (VICTORY_VK_SPIRV_DROP=0 keeps it all): words held only while in use, read from the translation cache again when needed"
         );

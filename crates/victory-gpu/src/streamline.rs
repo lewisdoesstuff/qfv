@@ -422,8 +422,7 @@ pub fn init(asked: &Asked) -> bool {
                 "DLSS: Streamline loaded for Vulkan (manual hooking, no downloads); the device gets what DLSS needs"
             );
             println!(
-                "dlss           Streamline {} from {} ({} scale {:.3})",
-                "2.14.16",
+                "dlss           Streamline 2.14.16 from {} ({} scale {:.3})",
                 plan.dir.display(),
                 plan.asked.mode.name(),
                 plan.asked.mode.scale()

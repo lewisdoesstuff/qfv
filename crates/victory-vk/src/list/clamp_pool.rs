@@ -180,6 +180,7 @@ impl ClampPool {
     }
 
     /// Table chunk `id` as words (write-only use) and its device address.
+    #[allow(clippy::mut_from_ref)]
     pub fn table_chunk(&self, id: u32) -> (&mut [u32], vk::DeviceAddress) {
         let off = self.table_alloc.offset(id);
         // SAFETY: `id < chunks`, so `[off, off + TABLE_CHUNK)` lies in the

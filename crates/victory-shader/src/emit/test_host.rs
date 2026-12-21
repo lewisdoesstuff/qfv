@@ -12,8 +12,8 @@
 //!
 //! Card tests still run only through a GPU lock (`VICTORY_GPU_LOCK=1`:
 //! gpu-test.sh here, t3-gpu-test.sh on t3).
-// Off Windows nothing reads what the D3D12 dispatch reads (the suites skip there).
-#![cfg_attr(not(windows), allow(dead_code))]
+// Some test-host variants/fields mirror `host::*` and are only used by certain suites.
+#![allow(dead_code)]
 
 use super::HostShader;
 

@@ -461,8 +461,8 @@ mod tests {
         assert_eq!(push_hook(slot(N as u64)), TAG | LO);
         assert_eq!(first(N as u64), u32::MAX);
         assert_eq!(IN_SLOT.load(SeqCst), 1);
-        assert_eq!(word(G_HEAD).load(SeqCst), 2 * TAG | N as u64);
-        assert_eq!(pop_hook(&mut out), 2 * TAG | N as u64);
+        assert_eq!(word(G_HEAD).load(SeqCst), (2 * TAG) | N as u64);
+        assert_eq!(pop_hook(&mut out), (2 * TAG) | N as u64);
         assert_eq!(out, slot(N as u64));
         assert_eq!(IN_SLOT.load(SeqCst), 2);
     }

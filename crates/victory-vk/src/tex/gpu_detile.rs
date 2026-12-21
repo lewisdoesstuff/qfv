@@ -1197,7 +1197,7 @@ mod tests {
     /// One invocation of the shader: word `gx` of row `gy`, or `None`
     /// outside the dispatch.
     fn ref_word(p: &GpuDetileParams, src: &[u32], gx: u32, gy: u32) -> Option<u32> {
-        if gx >= (p.width * p.bpp + 3) / 4 || gy >= p.height {
+        if gx >= (p.width * p.bpp).div_ceil(4) || gy >= p.height {
             return None;
         }
         let (n, wpe) = if p.bpp < 4 {

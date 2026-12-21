@@ -455,7 +455,7 @@ mod tests {
             let mut exe = 0usize;
             let mut me = 0usize;
             // SAFETY: plain queries (from address, refcount unchanged).
-            unsafe { GetModuleHandleExW(6, handler as usize, &mut me) };
+            unsafe { GetModuleHandleExW(6, handler as *const () as usize, &mut me) };
             let code_at = CODE.load(SeqCst);
             let frames = &frames[..n];
             let after = frames

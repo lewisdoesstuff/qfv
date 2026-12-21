@@ -1088,12 +1088,10 @@ impl Backend {
         // composited in linear light on an HDR10 swapchain, or the whole
         // picture tone-mapped on an SDR one. An SDR scene: as before.
         let picture = fit.unwrap_or([0, 0, dst_extent.width as i32, dst_extent.height as i32]);
-        let hdr_out = pq.then(|| {
-            if f.sc.hdr10 {
-                crate::device::composite::HdrOut::Pq
-            } else {
-                crate::device::composite::HdrOut::Sdr
-            }
+        let hdr_out = pq.then_some(if f.sc.hdr10 {
+            crate::device::composite::HdrOut::Pq
+        } else {
+            crate::device::composite::HdrOut::Sdr
         });
         let (ui, hdr_draw) = match hdr_out {
             None => (ui, None),

@@ -2715,12 +2715,12 @@ impl WrittenPages {
 
     /// The pages `r` covers, or `None` when there are too many to walk.
     #[inline]
-    fn pages(r: victory_mem::Range) -> Option<std::ops::RangeInclusive<u64>> {
+    fn pages(r: victory_mem::Range) -> Option<std::ops::Range<u64>> {
         if r.end <= r.start {
-            return Some(1..=0);
+            return Some(0..0);
         }
         let (a, b) = (r.start >> Self::SHIFT, (r.end - 1) >> Self::SHIFT);
-        (b - a < Self::MAX_PAGES).then_some(a..=b)
+        (b - a < Self::MAX_PAGES).then_some(a..b + 1)
     }
 
     fn add(&mut self, r: victory_mem::Range) {

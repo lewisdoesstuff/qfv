@@ -64,16 +64,20 @@ fn the_view_table_lies_past_the_vk_hosts_slots_and_tables() {
     // The counters fit the verify buffer, past the D3D12 host's dwords there.
     let end = BINDLESS_VERIFY_AT + BINDLESS_VERIFY_CLASSES * BINDLESS_VERIFY_COPIES;
     assert!(end <= RECORD_VERIFY_DWORDS, "{end}");
-    assert!(
-        BINDLESS_VERIFY_AT
-            >= crate::emit::RECORD_BUFFERS_DUMP_AT + 32 * crate::emit::RECORD_BUFFERS_DUMPS
-    );
+    const {
+        assert!(
+            BINDLESS_VERIFY_AT
+                >= crate::emit::RECORD_BUFFERS_DUMP_AT + 32 * crate::emit::RECORD_BUFFERS_DUMPS
+        );
+    }
     assert_eq!(
         BindlessVerify::Unchecked as u32,
         BINDLESS_VERIFY_CLASSES - 1
     );
     // A view table descriptor index never reaches the tag bits a slot could.
-    assert!(VT_DESC_END < 1 << 27);
+    const {
+        assert!(VT_DESC_END < 1 << 27);
+    }
 }
 
 #[test]
@@ -217,7 +221,9 @@ fn table_bytes_pick_the_view_table_record_for_its_descriptors() {
             );
         }
     }
-    assert!(VT_REC_AT + (VT_CAP - 1) * 16 + VT_REC_ADDR + 8 <= VT_STRIDES_BYTES);
+    const {
+        assert!(VT_REC_AT + (VT_CAP - 1) * 16 + VT_REC_ADDR + 8 <= VT_STRIDES_BYTES);
+    }
 }
 
 #[test]
@@ -363,7 +369,7 @@ type Mem<'a> = &'a dyn Fn(u8, u32) -> Option<u32>;
 /// Bits of an integer type (0 for others).
 fn bits(s: &Shader, ty: crate::emit::bitcode::Ty) -> u32 {
     match s.m.types[ty.0 as usize] {
-        TypeDef::Int(b) => u32::from(b),
+        TypeDef::Int(b) => b,
         _ => 32,
     }
 }

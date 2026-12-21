@@ -414,7 +414,7 @@ impl Neg {
     pub(crate) fn has(seq: u64, address: u64) -> bool {
         seq != 0
             && NEG
-                .try_with(|c| c.get().0.iter().any(|&e| e == (seq, address)))
+                .try_with(|c| c.get().0.contains(&(seq, address)))
                 .unwrap_or(false)
     }
 

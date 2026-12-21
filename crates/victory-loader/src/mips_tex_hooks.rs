@@ -406,7 +406,12 @@ mod tests {
         let (ff, gg): (
             extern "system" fn(u64, u64) -> u64,
             extern "system" fn(u64) -> u64,
-        ) = unsafe { (std::mem::transmute(page), std::mem::transmute(page + g_at)) };
+        ) = unsafe {
+            (
+                std::mem::transmute::<usize, extern "system" fn(u64, u64) -> u64>(page),
+                std::mem::transmute::<usize, extern "system" fn(u64) -> u64>(page + g_at),
+            )
+        };
         assert_eq!(ff(4, 2), 402);
         assert_eq!(gg(7), 1007);
     }

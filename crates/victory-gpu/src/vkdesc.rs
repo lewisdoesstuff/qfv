@@ -119,7 +119,11 @@ fn active() -> Option<&'static Backend> {
     if !selected() {
         return None;
     }
-    crate::backend::vk()
+    if cfg!(test) {
+        crate::backend::vk_if_made()
+    } else {
+        crate::backend::vk()
+    }
 }
 
 // ---- counters ---------------------------------------------------------
@@ -1050,11 +1054,11 @@ pub(crate) fn sampler_desc(s: &Sampler) -> SamplerDesc {
     let addresses = s.address.map(address);
     // The border color only matters to a sampler that uses it; the rest share
     // one object whatever the title left there.
-    let border = addresses
-        .iter()
-        .any(|&a| a == vk::SamplerAddressMode::CLAMP_TO_BORDER)
-        .then(|| border_of(s.border))
-        .unwrap_or((vk::BorderColor::FLOAT_TRANSPARENT_BLACK, None));
+    let border = if addresses.contains(&vk::SamplerAddressMode::CLAMP_TO_BORDER) {
+        border_of(s.border)
+    } else {
+        (vk::BorderColor::FLOAT_TRANSPARENT_BLACK, None)
+    };
     SamplerDesc {
         mag: filter(s.mag_linear),
         min: filter(s.min_linear),
@@ -2263,7 +2267,7 @@ fn sync_page_body(
     }
     let settle_t0 = if cyc_on { tsc() } else { 0 };
     if let Some(p) = card {
-        p.close(b, t, snap.as_deref_mut());
+        p.close(b, t, snap);
     }
     // The page's batched stores reach the mapping here (they did at the
     // function's end before; nothing after this reads the heap).
@@ -5139,6 +5143,7 @@ impl SlotMap {
         self.find(*slot).map(|i| self.hot_at(i))
     }
 
+    #[allow(dead_code)]
     fn contains_key(&self, slot: &u32) -> bool {
         self.find(*slot).is_some()
     }
@@ -5513,6 +5518,7 @@ impl Rev {
     /// texture now. A key whose slots were written against another texture
     /// (`KeySlots::id` differs) does not count; one whose slots wait for a
     /// texture (`id` 0) does.
+    #[allow(dead_code)]
     fn counts(&self, keys: &[(TexKey, u64)]) -> Vec<u32> {
         keys.iter()
             .map(|(key, id)| {
@@ -5533,6 +5539,7 @@ impl Rev {
     /// reports none: its sources name their textures already. Only an
     /// overlapping run that overwrites a texture's only slot before copying
     /// it on can report one.
+    #[allow(dead_code)]
     fn copy(&mut self, to: u32, from: u32, count: u32) -> (Vec<IndexOp>, Vec<(TexKey, u64)>) {
         // Sources first: the runs may overlap.
         let sources: Vec<Option<Named>> = (0..count)
@@ -5580,6 +5587,7 @@ impl Rev {
     }
 
     /// Drops every entry of `key`.
+    #[allow(dead_code)]
     fn drop_key(&mut self, key: &TexKey) -> usize {
         self.drop_key_slots(key).len()
     }
@@ -5759,11 +5767,8 @@ fn rev() -> RevAll {
     };
     for s in rev_shards() {
         let g = s.read().unwrap_or_else(|e| e.into_inner());
-        for (k, _) in g.by_key.iter() {
-            all.by_key
-                .entry(k.clone())
-                .or_default()
-                .extend(g.slots_of(k));
+        for k in g.by_key.keys() {
+            all.by_key.entry(*k).or_default().extend(g.slots_of(k));
         }
         for (slot, n) in g.by_slot.iter() {
             all.by_slot.insert(slot, n);
@@ -7897,7 +7902,7 @@ fn write_view_out(
     b: &Backend,
     index: u32,
     view: Option<View>,
-    mut snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+    snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
     out: Option<&mut Option<Xlat>>,
     tex_out: Option<&mut Option<TexXlat>>,
 ) -> usize {
@@ -7994,24 +7999,22 @@ fn write_view_out(
             let len = u64::from(size);
             let mut pinned = false;
             let wrote = len > 0
-                && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(
-                    |(card_addr, class)| {
-                        let desc = BufferDesc::Cbv {
-                            address: card_addr,
-                            len,
-                        };
-                        let pin = (class == victory_mem::Class::Section)
-                            .then_some(Range::new(address, len));
-                        pinned = pin.is_some();
-                        let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
-                        // vk-desc-micro-opt: a pinned one is kept for the
-                        // wide apply (its kind byte says it pins).
-                        if ok && (!pinned || keep_pinned) {
-                            plain_desc = Some(desc);
-                        }
-                        ok
-                    },
-                );
+                && resolve_with(b, snap, address, len).is_some_and(|(card_addr, class)| {
+                    let desc = BufferDesc::Cbv {
+                        address: card_addr,
+                        len,
+                    };
+                    let pin =
+                        (class == victory_mem::Class::Section).then_some(Range::new(address, len));
+                    pinned = pin.is_some();
+                    let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
+                    // vk-desc-micro-opt: a pinned one is kept for the
+                    // wide apply (its kind byte says it pins).
+                    if ok && (!pinned || keep_pinned) {
+                        plain_desc = Some(desc);
+                    }
+                    ok
+                });
             if !wrote {
                 pinned = false;
                 put_null(b, index, NullKind::Uniform);
@@ -8035,46 +8038,44 @@ fn write_view_out(
             };
             let mut pinned = false;
             let wrote = len > 0
-                && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(
-                    |(card_addr, class)| {
-                        let desc = match shape {
-                            Shape::Texel(format) if both => {
-                                texel = Some(BufferDesc::Texel {
-                                    address: card_addr,
-                                    len,
-                                    format,
-                                    writable,
-                                });
-                                BufferDesc::Storage {
-                                    address: card_addr,
-                                    len,
-                                    writable,
-                                }
-                            }
-                            Shape::Storage => BufferDesc::Storage {
-                                address: card_addr,
-                                len,
-                                writable,
-                            },
-                            Shape::Texel(format) => BufferDesc::Texel {
+                && resolve_with(b, snap, address, len).is_some_and(|(card_addr, class)| {
+                    let desc = match shape {
+                        Shape::Texel(format) if both => {
+                            texel = Some(BufferDesc::Texel {
                                 address: card_addr,
                                 len,
                                 format,
                                 writable,
-                            },
-                        };
-                        let pin = (class == victory_mem::Class::Section)
-                            .then_some(Range::new(address, len));
-                        pinned = pin.is_some();
-                        let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
-                        // vk-desc-micro-opt: a pinned one is kept for the
-                        // wide apply (its kind byte says it pins).
-                        if ok && (!pinned || keep_pinned) {
-                            plain_desc = Some(desc);
+                            });
+                            BufferDesc::Storage {
+                                address: card_addr,
+                                len,
+                                writable,
+                            }
                         }
-                        ok
-                    },
-                );
+                        Shape::Storage => BufferDesc::Storage {
+                            address: card_addr,
+                            len,
+                            writable,
+                        },
+                        Shape::Texel(format) => BufferDesc::Texel {
+                            address: card_addr,
+                            len,
+                            format,
+                            writable,
+                        },
+                    };
+                    let pin =
+                        (class == victory_mem::Class::Section).then_some(Range::new(address, len));
+                    pinned = pin.is_some();
+                    let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
+                    // vk-desc-micro-opt: a pinned one is kept for the
+                    // wide apply (its kind byte says it pins).
+                    if ok && (!pinned || keep_pinned) {
+                        plain_desc = Some(desc);
+                    }
+                    ok
+                });
             if !wrote {
                 pinned = false;
                 texel = None;
@@ -8695,7 +8696,10 @@ mod tests {
             no_view_why([tag, 0, (2 << 30) | 0x3FFF_FF00]),
             Some("unknown shape")
         );
-        assert_eq!(no_view_why([tag, 0, 3 << 30]), Some("other kind"));
+        assert_eq!(
+            no_view_why([tag, 0, (3 << 30) | 0x3FFF_FF00]),
+            Some("other kind")
+        );
         // A constant (kind 1) always names a view.
         assert_eq!(no_view_why([tag, 0x1000, (1 << 30) | 0x100]), None);
         let mut r = [0u8; 32];
@@ -8898,7 +8902,7 @@ mod tests {
                 len: 400,
                 shape: Shape::Storage,
                 writable: true,
-                stride: 0
+                stride: 1
             }
         );
         // Typed: R32_FLOAT (41), shader and unordered.
@@ -9404,7 +9408,9 @@ mod tests {
         assert_eq!(m.x2[xlat2::TEX_CHECK_OK], 1);
         assert_eq!(m.x2[xlat2::TEX_CHECK_BAD], 6);
         assert_eq!(m.x2[xlat2::CHECK_BAD], 6, "in the line's check_bad too");
-        assert!(xlat2::TEX_CHECK_BAD < xlat2::N_COUNTS);
+        const {
+            assert!(xlat2::TEX_CHECK_BAD < xlat2::N_COUNTS);
+        }
         // A slot a texture hit can take: no title range, texel, record or
         // acceleration structure (an image or a strided buffer before is
         // fine).

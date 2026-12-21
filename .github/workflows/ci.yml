@@ -29,5 +29,6 @@ jobs:
       - name: Clippy, diagnostics build
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # Includes xtask's repository_passes_policy, the asset-policy check.
+      # Skip tests that require a physical Vulkan 1.4 / D3D12 GPU on headless CI runners.
       - name: Tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked -- --skip ::gpu_ --skip ::vk_gpu_ --skip ::warp_

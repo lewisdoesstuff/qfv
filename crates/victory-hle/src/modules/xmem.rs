@@ -887,15 +887,14 @@ fn hooks() -> [usize; 2] {
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
-    let at = match hooks()[0] {
+    match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
             alloc(size, attributes)
         }
-    };
-    at
+    }
 }
 
 /// See [`XMemAlloc`].
@@ -2610,7 +2609,7 @@ fn alias_census(physical: &Physical) {
                 "{}: {} pages shown ({} MB), {} at more than one address (at most {}); a second: {:.1} maps ({:.1} pages a call), {:.1} unmaps ({:.1} pages a call), {:.1} pages mapped that showed elsewhere already",
                 names[c],
                 by[c][0],
-                by[c][0] * PAGE >> 20,
+                (by[c][0] * PAGE) >> 20,
                 by[c][1],
                 by[c][2],
                 m[0],

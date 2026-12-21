@@ -211,10 +211,10 @@ pub(super) fn verify(
     let last = last.min(first + 4096);
     let mut wrong = 0u64;
     for b in first..last {
-        let want = u8::from(protected.contains(&b)) * PROTECTED
-            | u8::from(clean.contains(&b)) * CLEAN
-            | u8::from(absent.contains(&b)) * ABSENT
-            | u8::from(viewed.contains(&b)) * VIEWED;
+        let want = (u8::from(protected.contains(&b)) * PROTECTED)
+            | (u8::from(clean.contains(&b)) * CLEAN)
+            | (u8::from(absent.contains(&b)) * ABSENT)
+            | (u8::from(viewed.contains(&b)) * VIEWED);
         if STATES.get(b) & (PROTECTED | CLEAN | ABSENT | VIEWED) != want {
             if cfg!(test) {
                 panic!(

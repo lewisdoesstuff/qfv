@@ -586,7 +586,10 @@ mod tests {
             return;
         }
         let d = &dev.device;
-        if d.fp_v1_3().cmd_pipeline_barrier2 as usize != barrier2 as usize {
+        if !std::ptr::eq(
+            d.fp_v1_3().cmd_pipeline_barrier2 as *const (),
+            barrier2 as *const (),
+        ) {
             // The guard wraps the process's first device (the game has one);
             // an earlier test made another. Run this test alone.
             eprintln!("SKIPPED (this device is not the guarded one: run the test alone)");

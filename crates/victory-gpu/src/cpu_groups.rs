@@ -146,7 +146,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let mut groups: Vec<(String, (u64, u32))> = by.into_iter().collect();
-    groups.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    groups.sort_by_key(|b| std::cmp::Reverse(b.1.0));
     let text: Vec<String> = groups
         .iter()
         .take(10)

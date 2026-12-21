@@ -328,6 +328,7 @@ fn decode_blob_owned(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 fn encode_blob(blob: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(BLOB_MAGIC.len() + 8 + blob.len() + SUM_LEN);
     out.extend_from_slice(BLOB_MAGIC);
@@ -337,6 +338,7 @@ fn encode_blob(blob: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 fn decode_blob(bytes: &[u8]) -> Option<Vec<u8>> {
     decode_blob_owned(bytes.to_vec())
 }

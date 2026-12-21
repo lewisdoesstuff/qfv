@@ -50,7 +50,7 @@ fn program_with(indexed: bool) -> NativeProgram {
     for n in 0..AT.len() as u32 {
         // buffer_store_dword v(1 + n), off, s[8:11], 0 offset:4n
         words.extend([
-            0x38 << 26 | 0x1C << 18 | 4 * n,
+            0x38 << 26 | 0x1C << 18 | (4 * n),
             0x80 << 24 | 2 << 16 | (1 + n) << 8,
         ]);
     }

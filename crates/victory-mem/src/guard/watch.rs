@@ -219,12 +219,29 @@ use super::{
 use crate::page::PageTable;
 use crate::{PAGE, PhysPage, PhysRange, Range, SectionId, TextureId};
 
+#[cfg(not(test))]
+static WATCH_WHOLE_PAGE_TEST_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Disables whole-page CPU-watch fault opening for downstream unit tests
+/// (matches `#[cfg(test)]` behavior inside `victory-mem`).
+#[doc(hidden)]
+pub fn set_watch_whole_page_for_tests(on: bool) {
+    #[cfg(not(test))]
+    WATCH_WHOLE_PAGE_TEST_OFF.store(!on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    let _ = on;
+}
+
 /// Wave 14: on a non-backed CPU watch (descriptor heap) fault, open all armed
 /// units of the covering 64 KiB physical page in one `VirtualProtect(64 KiB)`
 /// instead of faulting 16 separate times on 4 KiB units (`VICTORY_VK_WATCH_WHOLE_PAGE`,
 /// default on in production; false in unit tests).
 #[cfg(not(test))]
 fn watch_whole_page() -> bool {
+    if WATCH_WHOLE_PAGE_TEST_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("VICTORY_VK_WATCH_WHOLE_PAGE").map_or(true, |s| s != "0"))
 }
@@ -2704,7 +2721,7 @@ impl GuardTable {
         let w = ws.watches.get_mut(&id)?;
         w.takes = w.takes.wrapping_add(1);
         ws.c.takes += 1;
-        let mut items: Vec<u32> = w.dirty.drain(..).collect();
+        let mut items: Vec<u32> = std::mem::take(&mut w.dirty);
         let units = &w.units;
         items.extend(
             w.hot

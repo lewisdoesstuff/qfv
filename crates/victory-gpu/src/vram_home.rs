@@ -1032,6 +1032,9 @@ thread_local! {
 mod tests {
     use super::*;
 
+    #[cfg(all(windows, feature = "vk"))]
+    static SERIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// vk-take-pin-batch: the descriptor sync's range drain (the take
     /// narrowed to the heap's overlap) over a real `MEM_WRITE_WATCH` ring,
     /// then writes after it (the title going on past its ECL), then the VRAM
@@ -1044,6 +1047,7 @@ mod tests {
     #[cfg(all(windows, feature = "vk"))]
     #[test]
     fn serial_vk_ring_desc_range_drain_misses_no_page() {
+        let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::collections::BTreeSet;
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
@@ -1187,6 +1191,7 @@ mod tests {
     #[cfg(all(windows, feature = "vk"))]
     #[test]
     fn serial_vk_ring_ww_prefetch_misses_no_page() {
+        let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::collections::BTreeSet;
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,

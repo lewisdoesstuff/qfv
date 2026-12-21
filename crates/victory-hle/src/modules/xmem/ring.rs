@@ -100,8 +100,7 @@ pub(super) fn wc_split(base: usize, protect: u32, size: usize) -> bool {
         && std::env::var("VICTORY_VK_RING_BAR").as_deref() == Ok("1")
         && protect == WC_PROTECT
         && (base as u64) < (4u64 << 30)
-        && size >= MIN_BAR
-        && size <= MOST
+        && (MIN_BAR..=MOST).contains(&size)
         && size % PAGE == 0
 }
 
@@ -131,8 +130,7 @@ pub(super) fn cached_split(base: usize, protect: u32, size: usize) -> bool {
         && std::env::var("VICTORY_VK_RING_CACHED").as_deref() == Ok("1")
         && protect == CACHED_PROTECT
         && (base as u64) < (4u64 << 30)
-        && size >= MIN_CACHED
-        && size <= MOST
+        && (MIN_CACHED..=MOST).contains(&size)
         && size % PAGE == 0
 }
 
@@ -853,7 +851,7 @@ mod tests {
 
         assert_eq!(XMemMapPhysicalPages(ring as _, 2, p.as_ptr()), ring as _);
         assert_eq!(byte(ring + 7), 0x11, "the page's bytes, copied");
-        assert!(physical().views.get(&ring).is_none(), "no view");
+        assert!(!physical().views.contains_key(&ring), "no view");
         assert_eq!(physical().homed.range(ring..ring + 2 * PAGE).count(), 2);
 
         // A title write to the ring, then the page at a second address.

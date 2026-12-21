@@ -202,6 +202,7 @@ macro_rules! plain {
         ];
 
         /// Calls plain method `id` again (`None`: not a plain method).
+        #[allow(clippy::redundant_closure_call)]
         fn replay_plain(id: u16, this: This, d: &mut Dec<'_>, cx: &Ctx) -> Option<Result<(), Short>> {
             match id {
                 $(

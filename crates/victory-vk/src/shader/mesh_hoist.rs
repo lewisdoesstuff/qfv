@@ -1362,8 +1362,8 @@ impl Module {
                 groups.entry((x, guard)).or_default().push((pi, ci));
             }
         }
-        let mut order = 1;
-        for ((x, guard), copies) in groups {
+        for (idx, ((x, guard), copies)) in groups.into_iter().enumerate() {
+            let order = idx + 1;
             let lii = fresh();
             let mut insts = vec![Inst::new(op::LOAD, &[plan.uint_ty, lii, plan.lii_var])];
             let guard = guard.map(|len| {
@@ -1407,7 +1407,6 @@ impl Module {
             ins.entry(x.b)
                 .or_default()
                 .push((x.i, order, Group { insts, guard }));
-            order += 1;
         }
 
         // Rebuild the blocks, splitting a guarded group into its own block.

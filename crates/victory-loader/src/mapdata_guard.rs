@@ -659,9 +659,11 @@ mod tests {
             assert!(site.bytes.len() >= 5);
         }
         // A's call lies in register and reaches the insert.
-        assert!(
-            INSERT_CALL > REGISTER_FN.at && INSERT_CALL + 5 <= REGISTER_FN.at + REGISTER_FN.len
-        );
+        const {
+            assert!(
+                INSERT_CALL > REGISTER_FN.at && INSERT_CALL + 5 <= REGISTER_FN.at + REGISTER_FN.len
+            );
+        }
         assert_eq!(
             call_rel32(INSERT_CALL, INSERT_FN.at),
             Some(INSERT_CALL_BYTES)

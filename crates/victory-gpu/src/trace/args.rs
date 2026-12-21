@@ -330,8 +330,8 @@ mod tests {
         assert_eq!(unsafe { *P::<[u32; 6]>::get(&mut h) }, v);
         let mut h = P::<[u32; 6]>::dec(&mut d, &rx).unwrap();
         assert!(P::<[u32; 6]>::get(&mut h).is_null());
-        let mut h = Skip::<*const u8>::dec(&mut d, &rx).unwrap();
-        assert!(Skip::<*const u8>::get(&mut h).is_null());
+        Skip::<*const u8>::dec(&mut d, &rx).unwrap();
+        assert!(Skip::<*const u8>::get(&mut ()).is_null());
         assert_eq!(dec_arr::<u64>(&mut d).unwrap(), Some(vec![9, 8]));
         assert_eq!(dec_arr::<u64>(&mut d).unwrap(), None);
         assert_eq!(d.left(), 0);

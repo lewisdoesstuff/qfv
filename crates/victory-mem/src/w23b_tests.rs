@@ -739,12 +739,20 @@ fn w23b_concurrent_faults_and_arms_push_every_opened_unit() {
     e.arm(&plan);
     e.take_binds();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready = Arc::new(std::sync::Barrier::new(5));
     // Every unit any fault opened (page, unit), and every unit pushed.
     let faulted: Arc<Mutex<Vec<(PhysPage, u16)>>> = Arc::new(Mutex::new(Vec::new()));
     let mut hs = Vec::new();
     for t in 0..4u64 {
-        let (e, os, stop, faulted) = (e.clone(), os.clone(), stop.clone(), faulted.clone());
+        let (e, os, stop, ready, faulted) = (
+            e.clone(),
+            os.clone(),
+            stop.clone(),
+            ready.clone(),
+            faulted.clone(),
+        );
         hs.push(std::thread::spawn(move || {
+            ready.wait();
             let mut rng = Rng(t * 77 + 5);
             let mut n = 0;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) && n < 4000 {
@@ -766,6 +774,7 @@ fn w23b_concurrent_faults_and_arms_push_every_opened_unit() {
             }
         }));
     }
+    ready.wait();
     let mut pushed: std::collections::HashMap<PhysPage, u16> = Default::default();
     for f in 2..200u32 {
         let plan = e.begin_submission(f, &[]);
@@ -773,6 +782,14 @@ fn w23b_concurrent_faults_and_arms_push_every_opened_unit() {
             *pushed.entry(r.page).or_default() |= crate::guard::unit_mask(r.offset, r.len);
         }
         e.arm(&plan);
+    }
+    // Under heavy parallel test load the main loop can outrun the workers;
+    // yield briefly so at least one worker fault is observed before stopping.
+    for _ in 0..1000 {
+        if !faulted.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::yield_now();
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for h in hs {

@@ -44,13 +44,25 @@ const DEC_SET: u32 = 34;
 
 #[derive(Clone, Copy)]
 enum Ty {
-    Image { dim: u32, sampled: u32 },
+    Image {
+        dim: u32,
+        sampled: u32,
+    },
     Sampler,
     SampledImage,
-    Array { elem: u32, len: u32 },
-    Runtime { elem: u32 },
+    Array {
+        elem: u32,
+        len: u32,
+    },
+    Runtime {
+        elem: u32,
+    },
     Struct,
-    Pointer { class: u32, pointee: u32 },
+    Pointer {
+        #[allow(dead_code)]
+        class: u32,
+        pointee: u32,
+    },
     Accel,
 }
 

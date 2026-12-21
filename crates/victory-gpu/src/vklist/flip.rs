@@ -281,12 +281,12 @@ fn ensure_window(b: &Backend, frame: u64, extent: vk::Extent2D) -> bool {
 
 // ---- the present ------------------------------------------------------
 
-/// PresentX on a title queue (`graphics`: the direct queue), frame `frame`
-/// (1-based, `FRAMES`), showing `resource`, plane 0's first. Called by
-/// `queue::present_now` on a vk queue, after the frame count and before the
-/// after-present hooks. Never blocks without a limit: `Backend::present`
-/// skips a flip whose waits run out, and the capture's read-back waits 10 s
-/// at most (only on a captured frame).
+// PresentX on a title queue (`graphics`: the direct queue), frame `frame`
+// (1-based, `FRAMES`), showing `resource`, plane 0's first. Called by
+// `queue::present_now` on a vk queue, after the frame count and before the
+// after-present hooks. Never blocks without a limit: `Backend::present`
+// skips a flip whose waits run out, and the capture's read-back waits 10 s
+// at most (only on a captured frame).
 // ---- what the presented texture was given (run 1116: a black picture) ----
 
 /// A colour target as the diagnostics count it.

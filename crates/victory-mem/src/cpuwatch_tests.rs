@@ -193,9 +193,8 @@ fn store(e: &Engine, os: &Os, mem: &Mem, va: u64, bytes: &[u8]) {
                 return;
             }
         }
-        match e.on_touch(page, off, true) {
-            Touch::NotOurs => panic!("a store at {va:#x} faulted and was not ours"),
-            _ => {}
+        if e.on_touch(page, off, true) == Touch::NotOurs {
+            panic!("a store at {va:#x} faulted and was not ours")
         }
     }
     panic!("a store at {va:#x} faulted four times");
@@ -1633,13 +1632,13 @@ fn bench_take_cost_on_the_fake_os() {
     );
 }
 
-/// Model-checked tests (loom, t3 only; see `crate::sync`).
-///
-/// The consumer is modelled by a mirror of the unit's first byte, read after
-/// a take that reported the unit (as vkdesc reads the bytes after the take).
-/// A take that races a store may or may not report it; the safety property
-/// is that after one more take the mirror is current: a store is reported by
-/// the take it raced or by the next, never by neither.
+// Model-checked tests (loom, t3 only; see `crate::sync`).
+//
+// The consumer is modelled by a mirror of the unit's first byte, read after
+// a take that reported the unit (as vkdesc reads the bytes after the take).
+// A take that races a store may or may not report it; the safety property
+// is that after one more take the mirror is current: a store is reported by
+// the take it raced or by the next, never by neither.
 // ---- batched remaps (`Engine::map_many` / `unmap_many`) ----------------------
 
 fn protects(t: &Env) -> u64 {

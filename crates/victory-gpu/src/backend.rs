@@ -13,13 +13,25 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
     Vk,
-    /// Built without the `vk` feature.
-    #[cfg(not(feature = "vk"))]
+    /// Built without the `vk` feature, or disabled by CPU-only tests.
     None,
+}
+
+static TEST_NO_VK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Disables the Vulkan backend for the rest of the process (used by CPU-only
+/// unit tests in downstream crates so they never touch the card or attach the
+/// real memory engine).
+#[doc(hidden)]
+pub fn disable_vk_for_tests() {
+    TEST_NO_VK.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The backend this build runs.
 pub(crate) fn selected() -> Backend {
+    if TEST_NO_VK.load(std::sync::atomic::Ordering::Relaxed) {
+        return Backend::None;
+    }
     // The D3D12 host was removed: say so once if a run asked for it.
     static ASKED: OnceLock<()> = OnceLock::new();
     ASKED.get_or_init(|| {

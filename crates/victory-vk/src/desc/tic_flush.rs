@@ -100,7 +100,7 @@ pub fn unregister(heap: vk::DeviceAddress) {
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&heap);
-    if let Some(f) = f.and_then(|f| Arc::into_inner(f)) {
+    if let Some(f) = f.and_then(Arc::into_inner) {
         // SAFETY: the heap's end: nothing uses the image (its views are
         // destroyed at once), and the memory is ours.
         unsafe {

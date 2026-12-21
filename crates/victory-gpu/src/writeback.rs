@@ -157,7 +157,7 @@ pub fn said_hooked(done: &str) {
 /// jmp rax` (12 bytes).
 pub fn entry_code() -> Vec<u8> {
     let mut code = vec![0x48, 0xB8];
-    code.extend_from_slice(&(thunk as usize as u64).to_le_bytes());
+    code.extend_from_slice(&(thunk as *const () as usize as u64).to_le_bytes());
     code.extend_from_slice(&[0xFF, 0xE0]);
     code
 }
@@ -525,6 +525,10 @@ pub(crate) fn protected(at: usize, len: usize, protect: u32, ns: u64) {
 /// The helper's replacement: the title's registers as a call leaves them
 /// (every volatile one kept, so a caller that knows the helper's own few
 /// is safe), [`note`] called with its two arguments.
+///
+/// # Safety
+/// Must only be invoked via the patched write-back helper trampoline with the
+/// x64 Win64 register state expected by [`note`].
 #[unsafe(naked)]
 pub unsafe extern "C" fn thunk() {
     core::arch::naked_asm!(

@@ -134,12 +134,15 @@ pub(super) fn changed(at: usize, len: usize) {
 }
 
 /// 2 MiB chunks.
+#[allow(dead_code)]
 const CHUNK_SHIFT: u32 = 21;
 
 /// Streak buckets: askings in a row that found the chunk unwritten.
+#[allow(dead_code)]
 const BUCKETS: [u32; 5] = [0, 1, 4, 16, 64];
 
 /// The bucket of a streak: 0, 1-3, 4-15, 16-63, 64 and more.
+#[allow(dead_code)]
 pub(super) fn bucket(streak: u32) -> usize {
     BUCKETS.iter().rposition(|&b| streak >= b).unwrap_or(0)
 }

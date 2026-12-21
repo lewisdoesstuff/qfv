@@ -80,7 +80,7 @@ pub use own_write::{OwnWrites, take_own_counts};
 pub(crate) use watch::DueArm;
 #[cfg(test)]
 pub(crate) use watch::set_tex_card_whole_page;
-pub use watch::{CpuWatchCounters, TexSourceCounters};
+pub use watch::{CpuWatchCounters, TexSourceCounters, set_watch_whole_page_for_tests};
 
 /// The guard unit (the OS page).
 pub const UNIT: u32 = 0x1000;
@@ -3400,7 +3400,7 @@ impl GuardTable {
             *buckets.entry(bucket).or_insert(0) += n;
         }
         let mut sorted: Vec<(u64, u32)> = buckets.into_iter().collect();
-        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        sorted.sort_by_key(|b| std::cmp::Reverse(b.1));
         sorted
             .into_iter()
             .take(6)

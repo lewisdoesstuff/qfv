@@ -70,7 +70,7 @@ fn program_of(loads: &[u32], stored: &[(u32, u32)]) -> NativeProgram {
             words.push(0x7E02_0200 | (sdata + k)); // v_mov_b32 v1, s(sdata + k)
             // buffer_store_dword v1, off, s[8:11], 0 offset:4n
             words.extend([
-                0x38 << 26 | 0x1C << 18 | 4 * n,
+                0x38 << 26 | 0x1C << 18 | (4 * n),
                 0x80 << 24 | 2 << 16 | 1 << 8,
             ]);
             n += 1;

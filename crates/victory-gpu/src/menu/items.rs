@@ -330,7 +330,6 @@ impl CachedSettings {
         let dlss_mode_str = env_mode
             .as_deref()
             .map(str::trim)
-            .or_else(|| None)
             .map(ToOwned::to_owned)
             .or_else(|| persist::read_toml_string(&toml, None, "dlss_mode"))
             .unwrap_or_else(|| "quality".into());
@@ -1112,9 +1111,7 @@ pub(crate) fn adjust(
             Some(format!("Frame cap: {label}"))
         }
         ItemId::Vsync => {
-            let Some(b) = crate::backend::vk_if_made() else {
-                return None;
-            };
+            let b = crate::backend::vk_if_made()?;
             let next = !b.vsync();
             b.set_vsync(next);
             let _ = persist::save_launcher_key(None, "vsync", if next { "true" } else { "false" });

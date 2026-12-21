@@ -116,6 +116,7 @@ const TICKET_LIMIT: Duration = Duration::from_secs(5);
 /// 1119: a title thread waited 1-2.5 s per draw, back to back, until the
 /// title's 30 s heartbeat watchdog took the process down).
 const WAIT_WINDOW: Duration = Duration::from_secs(10);
+#[allow(dead_code)]
 const WAIT_BUDGET: Duration = Duration::from_secs(3);
 
 /// `VICTORY_VK_WAIT_BUDGET_S=n` (main 12-03, run 1176): a title thread may
@@ -184,7 +185,11 @@ fn active() -> Option<&'static Backend> {
     if crate::backend::selected() != crate::backend::Backend::Vk {
         return None;
     }
-    crate::backend::vk()
+    if cfg!(test) {
+        crate::backend::vk_if_made()
+    } else {
+        crate::backend::vk()
+    }
 }
 
 // ---- counters ---------------------------------------------------------
@@ -2243,7 +2248,7 @@ impl Side {
             return;
         }
         crate::vkrt::rt10(crate::vkrt::R_W17_BATCHES, 1);
-        crate::vkrt::record(*b, snap, rec, rt, crate::vkrt::VkRtOp::Build(builds));
+        crate::vkrt::record(b, snap, rec, rt, crate::vkrt::VkRtOp::Build(builds));
     }
 
     /// Wave 17A: every twin holding this recording's writes is copied back
@@ -2336,7 +2341,7 @@ impl Side {
                 b, snap, phase, rt, ..
             } = self;
             if let Phase::Open(rec) = phase {
-                crate::vkrt::record(*b, snap, rec, rt, op);
+                crate::vkrt::record(b, snap, rec, rt, op);
             }
             return;
         }
@@ -2354,7 +2359,7 @@ impl Side {
         if failed.is_some() {
             return;
         }
-        crate::vkrt::record(*b, snap, rec, rt, op);
+        crate::vkrt::record(b, snap, rec, rt, op);
     }
 
     /// `Reset[X]`: the old recording is dropped, a new one begins with
@@ -2677,7 +2682,7 @@ impl Side {
         } = self;
         let w17a = *w17a;
         let w28a = *w28a;
-        let b: &'static Backend = *b;
+        let b = *b;
         let opt = *opt;
         let Phase::Open(rec) = phase else {
             skip(Skip::Failed, "dispatch on a list that is not recording");
@@ -3357,7 +3362,7 @@ impl Side {
             split_marks,
             ..
         } = self;
-        let b: &'static Backend = *b;
+        let b = *b;
         let opt = *opt;
         let w28a = *w28a;
         let rec_opt = *rec_opt;
@@ -3464,7 +3469,7 @@ impl Side {
                 && cs == targets.samples
                 && cr == ia_rects
             {
-                Some(cached.clone())
+                Some(*cached)
             } else {
                 None
             };
@@ -3524,7 +3529,7 @@ impl Side {
                             targets.depth_format,
                             targets.samples,
                             ia_rects,
-                            p.clone(),
+                            p,
                         ));
                     }
                 }
@@ -3939,7 +3944,7 @@ impl Side {
             && flip::draw_log_wanted(&targets.notes)
         {
             let ids: Vec<u64> = targets.notes.iter().map(|t| t.id).collect();
-            say_tables("draw", &ids, &shaders, &roots[0], heaps);
+            say_tables("draw", &ids, shaders, &roots[0], heaps);
         }
         split_marks.mark(6);
     }
@@ -4228,12 +4233,9 @@ fn watch_list(v: &str) -> Vec<String> {
 
 /// The listed hash a call's `hashes` match first (its ring's key).
 fn watch_key(watch: &[String], hashes: &[&str]) -> Option<String> {
-    hashes.iter().find_map(|h| {
-        watch
-            .iter()
-            .find(|w| w.eq_ignore_ascii_case(h))
-            .map(|w| w.clone())
-    })
+    hashes
+        .iter()
+        .find_map(|h| watch.iter().find(|w| w.eq_ignore_ascii_case(h)).cloned())
 }
 
 /// Keeps `w`, dropping the oldest call of its key when that key already has
@@ -6575,11 +6577,11 @@ fn note_readers(roots: &[Root], shader: &Shader, call: &str) {
         else {
             continue;
         };
-        let id = tex.id() as u64;
+        let id = tex.id();
         if !readers_of().contains(&id) {
             continue;
         }
-        let name = shader.program_name().map(String::from).unwrap_or_default();
+        let name = shader.program_name().unwrap_or_default();
         let fresh = SEEN
             .get_or_init(Default::default)
             .lock()

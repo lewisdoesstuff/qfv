@@ -159,7 +159,7 @@ fn maybe_log_cb_split() {
                 let mut tm = CB_TOP.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut entries: Vec<(u64, (u32, u32, u32))> =
                     tm.as_mut().map(|m| m.drain().collect()).unwrap_or_default();
-                entries.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0));
+                entries.sort_unstable_by_key(|b| std::cmp::Reverse(b.1.0));
                 entries.truncate(8);
                 if verify_on() {
                     top_vas = entries.iter().map(|e| e.0).collect();
@@ -1353,7 +1353,7 @@ mod tests {
             while t0.elapsed() < Duration::from_secs(secs) {
                 let j = (r.next() % u64::from(PAGES)) as u32;
                 let off = ((r.next() % 0xF00) & !15) as usize;
-                let len = (16 + (r.next() % 0x100) & !15) as usize;
+                let len = ((16 + (r.next() % 0x100)) & !15) as usize;
                 rig.bytes.patch(
                     pages[j as usize],
                     off,

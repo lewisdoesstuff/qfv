@@ -1057,6 +1057,7 @@ static GENS_INIT: Mutex<Vec<vk::Image>> = Mutex::new(Vec::new());
 /// picture (with its HUD), `ui` its interface plane (a two-plane present;
 /// none on this title). `Err` hands them back: not ours to show (off, or
 /// the frame has no inputs), the plain flip shows them.
+#[allow(clippy::result_large_err)]
 pub(crate) fn try_flip(
     b: &Backend,
     frame: u64,

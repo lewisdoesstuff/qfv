@@ -119,7 +119,7 @@ fn is_const_zero_float(ctx: &EmitCtx<'_>, v: V) -> bool {
     match v {
         V::Const(i) => matches!(
             ctx.shader.m.consts[i as usize].1,
-            Const::Float(bits) if (bits as u32) & 0x7FFF_FFFF == 0
+            Const::Float(bits) if bits & 0x7FFF_FFFF == 0
         ),
         _ => false,
     }

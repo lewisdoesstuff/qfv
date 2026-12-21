@@ -296,6 +296,7 @@ pub(crate) fn rgb9e5_decode(bits: u32) -> [f64; 3] {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 

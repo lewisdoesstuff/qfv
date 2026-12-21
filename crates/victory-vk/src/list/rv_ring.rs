@@ -449,7 +449,7 @@ mod tests {
 
     #[test]
     fn vk_cpu_rv_ring_alloc_bumps_then_runs_out() {
-        let a = ChunkAlloc::new(4 * 64 << 10, 64 << 10);
+        let a = ChunkAlloc::new(4 * (64 << 10), 64 << 10);
         assert_eq!(a.chunks(), 4);
         let ids: Vec<u32> = (0..4).map(|_| a.alloc().unwrap()).collect();
         assert_eq!(ids, vec![0, 1, 2, 3]);
@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn vk_cpu_rv_ring_wraps_through_the_free_list() {
-        let a = ChunkAlloc::new(2 * 64 << 10, 64 << 10);
+        let a = ChunkAlloc::new(2 * (64 << 10), 64 << 10);
         let x = a.alloc().unwrap();
         let y = a.alloc().unwrap();
         assert_eq!(a.alloc(), None);
@@ -479,10 +479,10 @@ mod tests {
     /// whose list the card finished) gives it back, never while held.
     #[test]
     fn vk_cpu_rv_ring_chunks_are_reclaimed_only_when_given_back() {
-        let a = ChunkAlloc::new(3 * 64 << 10, 64 << 10);
+        let a = ChunkAlloc::new(3 * (64 << 10), 64 << 10);
         // Two "lists in flight" hold chunks.
-        let in_flight_1 = vec![a.alloc().unwrap(), a.alloc().unwrap()];
-        let in_flight_2 = vec![a.alloc().unwrap()];
+        let in_flight_1 = [a.alloc().unwrap(), a.alloc().unwrap()];
+        let in_flight_2 = [a.alloc().unwrap()];
         // A third recording finds the ring full: it overflows (None).
         assert_eq!(a.alloc(), None);
         // List 1's last execution passes: its chunks come back.
@@ -501,7 +501,7 @@ mod tests {
     fn vk_cpu_rv_ring_chunk_offsets_keep_record_alignment() {
         // Records aligned inside a chunk stay aligned in the buffer for any
         // alignment up to the chunk size (descriptorBufferOffsetAlignment).
-        let a = ChunkAlloc::new(16 * 64 << 10, 64 << 10);
+        let a = ChunkAlloc::new(16 * (64 << 10), 64 << 10);
         for id in 0..16 {
             let base = a.offset(id);
             for align in [1u64, 4, 16, 64, 256, 4096, 64 << 10] {

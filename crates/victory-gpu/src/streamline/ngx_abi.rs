@@ -399,6 +399,7 @@ impl Params {
     }
     /// A pointer NGX reads at the next call that takes the map: it must
     /// live until then.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn set_ptr(&self, k: &CStr, v: *mut c_void) {
         // SAFETY: as above.
         unsafe { (self.vt().set_ptr)(self.0, k.as_ptr(), v) }

@@ -134,7 +134,7 @@ pub fn host_buf_sites() -> String {
         e.1 += 1;
     }
     let mut v: Vec<_> = by.into_iter().collect();
-    v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    v.sort_by_key(|b| std::cmp::Reverse(b.1.0));
     v.iter()
         .take(6)
         .map(|(k, (b, n))| format!("{k}={}MB/{n}", b >> 20))

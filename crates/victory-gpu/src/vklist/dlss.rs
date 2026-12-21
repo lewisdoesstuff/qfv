@@ -56,9 +56,8 @@ fn texture_of(resource: usize) -> Result<Arc<VkTexture>, &'static str> {
             &desc.plain(),
             data as usize as u64,
         )
-        .map(|t| {
+        .inspect(|t| {
             t.note_copy_src();
-            t
         })
         .map_err(|e| {
             sl::once!(warn, error = ?e, "DLSS: no Vulkan texture for an upscaling texture");

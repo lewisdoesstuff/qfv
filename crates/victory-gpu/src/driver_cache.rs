@@ -174,7 +174,7 @@ fn scan(trim: bool) {
     }
     let after = working_set();
     let mut top: Vec<_> = by_file.into_iter().collect();
-    top.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    top.sort_by_key(|b| std::cmp::Reverse(b.1.0));
     let top: Vec<String> = top
         .iter()
         .take(6)

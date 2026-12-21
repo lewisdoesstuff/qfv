@@ -52,6 +52,7 @@ use super::Shader;
 use super::vk_list::{self, CONTAINERS, CREATED_FILE, RECORD_FILE};
 
 /// What a note asks the writer to write.
+#[allow(clippy::large_enum_variant)]
 enum Body {
     /// A line of the record (`vk-warm.txt`), deduplicated by the sender.
     Line(String),
@@ -573,6 +574,7 @@ pub fn run(
     // multiple bound-format variants share one `vkpipe::make` translation,
     // then translate & submit across multiple worker threads in parallel.
     // Each record keeps its place in the list.
+    #[allow(clippy::large_enum_variant)]
     enum Work {
         Compute(usize, Vec<Arc<Shader>>),
         Graphics {

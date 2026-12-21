@@ -736,7 +736,9 @@ fn shrink_happens_only_under_pressure_and_takes_the_coldest_first() {
     let warm = partial(&t, &card, 3, 0);
     // Frames 10, 50 and 200: at clock 200 only the first two are past
     // EVICT_MIN_AGE; `warm` was just used.
-    assert!(EVICT_MIN_AGE <= 120);
+    const {
+        assert!(EVICT_MIN_AGE <= 120);
+    }
     card.policy.stamp(&[colder.texture_id()], 10);
     card.policy.stamp(&[cold.texture_id()], 50);
     card.policy.stamp(&[warm.texture_id()], 200);
@@ -834,7 +836,9 @@ fn vk_cpu_reclaim_prefer_order_and_burst_budget() {
     let burst = pressure_step_budget(32, true);
     assert_eq!(burst.max_items, BURST_STEP_ITEMS);
     assert!(burst.max_time > calm.max_time);
-    assert!(BURST_BEGIN_CAP > 6 && BURST_MIN_AGE < EVICT_MIN_AGE);
+    const {
+        assert!(BURST_BEGIN_CAP > 6 && BURST_MIN_AGE < EVICT_MIN_AGE);
+    }
     let b = |usage_mb: u64, budget_mb: u64| victory_mem::Budget {
         device_usage: usage_mb << 20,
         device_budget: budget_mb << 20,
@@ -900,18 +904,33 @@ fn no_lock_of_ours_is_held_over_a_card_call() {
         t1.residency_step(BIG)
     });
     assert_eq!(step.finished, 0);
+    assert_eq!(card.violations.load(Relaxed), 0);
     *card.reached_to.lock().unwrap() = e(10);
+    // Single-threaded phase 2: still no lock held across any card call.
+    let t2 = t.clone();
+    within("phase 2 without locks held", move || {
+        t2.residency_step(BIG);
+    });
+    assert_eq!(card.violations.load(Relaxed), 0);
+    // Start a fresh swap and race a concurrent release against `residency_step`:
+    // must complete without deadlocking (do not assert `violations` across two
+    // racing threads, since `try_lock()` cannot tell which thread holds a mutex).
+    let ts2: Vec<_> = (4..=6).map(|n| partial(&t, &card, n, 2)).collect();
+    for a in &ts2 {
+        used(&t, &card, a, 100);
+    }
+    t.residency_step(BIG);
+    *card.reached_to.lock().unwrap() = e(20);
     let t2 = t.clone();
     within("a step and a release", move || {
         let t3 = t2.clone();
         let racer = std::thread::spawn(move || {
-            t3.release(&key(2), || {}, || {}, || {});
+            t3.release(&key(5), || {}, || {}, || {});
         });
         t2.residency_step(BIG);
         racer.join().unwrap();
     });
-    assert_eq!(card.violations.load(Relaxed), 0);
-    drop(ts);
+    drop((ts, ts2));
 }
 
 /// Not ignored: the other tests lean on it. `sub_range(&a, i)` dirties only

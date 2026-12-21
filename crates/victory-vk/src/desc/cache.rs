@@ -2705,27 +2705,27 @@ mod tests {
         assert_eq!(effective_anisotropy(&base, 16), 16);
         assert_eq!(effective_anisotropy(&base, 32), 16);
 
-        let mut already_higher = base.clone();
+        let mut already_higher = base;
         already_higher.max_anisotropy = 8;
         assert_eq!(effective_anisotropy(&already_higher, 4), 8);
 
-        let mut nearest = base.clone();
+        let mut nearest = base;
         nearest.min = vk::Filter::NEAREST;
         assert_eq!(effective_anisotropy(&nearest, 16), 1);
 
-        let mut compare = base.clone();
+        let mut compare = base;
         compare.compare = Some(vk::CompareOp::LESS_OR_EQUAL);
         assert_eq!(effective_anisotropy(&compare, 16), 1);
 
-        let mut min_red = base.clone();
+        let mut min_red = base;
         min_red.reduction = vk::SamplerReductionMode::MIN;
         assert_eq!(effective_anisotropy(&min_red, 16), 1);
 
-        let mut single_mip = base.clone();
+        let mut single_mip = base;
         single_mip.max_lod = 0f32.to_bits();
         assert_eq!(effective_anisotropy(&single_mip, 16), 1);
 
-        let mut unnorm = base.clone();
+        let mut unnorm = base;
         unnorm.unnormalized = true;
         assert_eq!(effective_anisotropy(&unnorm, 16), 1);
     }

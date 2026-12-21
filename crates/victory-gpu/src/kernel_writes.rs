@@ -79,6 +79,7 @@ impl<T> Pending<T> {
     }
 
     /// Kept writes now.
+    #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
         self.count.load(Ordering::Acquire)
     }
@@ -288,7 +289,8 @@ mod tests {
         let mut o = [STATUS_PENDING, 0usize, 0, 0];
         let at = o.as_ptr() as usize;
         assert!(overlapped_pending(at));
-        o[0] = 0;
+        // SAFETY: `o` is a live stack array.
+        unsafe { std::ptr::write_volatile(&mut o[0], 0) };
         assert!(!overlapped_pending(at));
         assert!(!overlapped_pending(8), "unreadable: done");
     }

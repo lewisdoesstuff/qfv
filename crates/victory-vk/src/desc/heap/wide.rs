@@ -1536,7 +1536,7 @@ mod tests {
             // Binding 0: buffers, CBV, typed, copy, nulls of each kind.
             let base = heap_read_at(&[]);
             let got = run_read(
-                &k,
+                k,
                 heap,
                 &samplers,
                 &base,
@@ -1557,7 +1557,7 @@ mod tests {
             assert_eq!(got[10], 0xC0FFEE, "{what}");
             // Binding 0: real texel and image views in the "null" places.
             let got = run_read(
-                &k,
+                k,
                 heap,
                 &samplers,
                 &base,
@@ -1603,7 +1603,7 @@ mod tests {
             assert_eq!(heap.copy_slots(copy_tex, stex_s, 1).unwrap(), vec![]);
             let side = heap_read_at(&[(TYPED, 1), (STEXEL, 1), (SAMPLED, 2), (SIMAGE, 2)]);
             let got = run_read(
-                &k,
+                k,
                 heap,
                 &samplers,
                 &side,
@@ -1633,7 +1633,7 @@ mod tests {
             )
             .unwrap();
             let got = run_read(
-                &k,
+                k,
                 heap,
                 &samplers,
                 &side,

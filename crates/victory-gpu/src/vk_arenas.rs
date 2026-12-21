@@ -600,6 +600,7 @@ impl State {
         let (len, kind, committed) = (rec.r.len, rec.r.kind, !rec.r.committed.is_empty());
         let range = Range::new(at, len);
         if is_placeholder(kind) {
+            #[allow(clippy::absurd_extreme_comparisons)]
             if at < POOL_BASE || at.saturating_add(len) > POOL_END {
                 self.window_full(at, len, "reported outside");
                 return true;
@@ -1701,7 +1702,7 @@ fn ring_dma_line() {
             q = format_args!("{q0}/{q1}/{q2}"),
             copies,
             mb = format_args!("{:.1}", bytes as f64 / (1024.0 * 1024.0)),
-            avg_kb = if subs > 0 { (bytes / subs) >> 10 } else { 0 },
+            avg_kb = bytes.checked_div(subs).map_or(0, |v| v >> 10),
             ww_ms,
             ring_ww_wait_ms = ww_wait_ms,
             cmd_ms,

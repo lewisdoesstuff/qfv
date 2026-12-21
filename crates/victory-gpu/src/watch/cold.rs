@@ -319,7 +319,7 @@ pub(super) fn line(frames: f64) {
          of walks, {missed:.2} found written by a walk anyway (missed)",
         u8::from(on()),
         if verify() { ", verify" } else { "" },
-        n * CHUNK >> 20,
+        (n * CHUNK) >> 20,
         skipped / (1 << 20) as f64
     );
     let [turned, lazy, not_whole, wc, failed] =

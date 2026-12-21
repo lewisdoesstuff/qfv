@@ -173,6 +173,7 @@ pub(crate) fn large_pages_line() {
 }
 
 /// Which allocator the Rust side uses, for the log.
+#[allow(dead_code)]
 pub(crate) fn name() -> &'static str {
     if system() {
         "the process heap (VICTORY_ALLOC=system)"

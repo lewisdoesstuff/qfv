@@ -118,7 +118,7 @@ fn settle(hashes: &mut Vec<(u32, u64)>, stripes: &mut Vec<(u32, Vec<u64>)>, p: &
     }
     for (s, v) in &p.stripes {
         stripes.retain(|(k, _)| k != s);
-        stripes.push((*s, v.clone().into()));
+        stripes.push((*s, v.clone()));
     }
 }
 
@@ -500,7 +500,7 @@ fn vk_cpu_partial_stripes_of_an_image_are_used_only_while_they_are_its_digest() 
     };
     let s: Vec<u64> = (0..8).map(|i| i * 77 + 1).collect();
     let d = stripe_hash::combine(8 * PAGE, s.iter().copied());
-    let st: Vec<(u32, Vec<u64>)> = vec![(3, s.clone().into())];
+    let st: Vec<(u32, Vec<u64>)> = vec![(3, s.clone())];
     let plan = |prev: &[(u32, u64)], st: &[(u32, Vec<u64>)]| -> Option<Vec<u64>> {
         HashPlan {
             prev,
@@ -517,7 +517,7 @@ fn vk_cpu_partial_stripes_of_an_image_are_used_only_while_they_are_its_digest() 
     assert_eq!(plan(&[(3, d ^ 1)], &st), None, "another digest");
     assert_eq!(plan(&[(4, d)], &st), None, "no digest for it");
     assert_eq!(plan(&[(3, d)], &[]), None, "no stripes");
-    let short: Vec<(u32, Vec<u64>)> = vec![(3, s[..7].to_vec().into())];
+    let short: Vec<(u32, Vec<u64>)> = vec![(3, s[..7].to_vec())];
     let d7 = stripe_hash::combine(8 * PAGE, s[..7].iter().copied());
     assert_eq!(
         plan(&[(3, d7)], &short),
@@ -528,7 +528,7 @@ fn vk_cpu_partial_stripes_of_an_image_are_used_only_while_they_are_its_digest() 
         start: 16 * PAGE,
         end: 19 * PAGE,
     };
-    let s3: Vec<(u32, Vec<u64>)> = vec![(3, s[..3].to_vec().into())];
+    let s3: Vec<(u32, Vec<u64>)> = vec![(3, s[..3].to_vec())];
     let d3 = stripe_hash::combine(3 * PAGE, s[..3].iter().copied());
     let p = HashPlan {
         prev: &[(3, d3)],

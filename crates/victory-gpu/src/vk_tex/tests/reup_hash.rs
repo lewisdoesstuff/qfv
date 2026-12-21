@@ -315,7 +315,16 @@ fn streaming_write_bypass_then_skip_once_they_stop(
             "no skip within a run and its probe"
         );
     }
-    assert_eq!(a.stream_write.load(Relaxed), 0, "a skip ends the streak");
+    let want_sw = if stream_write::high_chg_on() {
+        (stream_write::WASTE_LIMIT - 1).saturating_sub(stream_write::SKIP_CREDIT)
+    } else {
+        0
+    };
+    assert_eq!(
+        a.stream_write.load(Relaxed),
+        want_sw,
+        "a skip credits/ends the streak"
+    );
     mark(t, a, 0);
     assert_eq!(ups(), 1 + n as usize + extra, "and it keeps skipping");
 }

@@ -173,6 +173,7 @@ pub(crate) struct Globals {
     pub readback_item: usize,
     pub readback_table: usize,
     pub readback_hash: u64,
+    #[allow(dead_code)]
     pub tls_index: usize,
     pub loaded_vtable: usize,
     pub view_params_all: usize,

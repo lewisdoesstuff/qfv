@@ -33,7 +33,7 @@ static OUTPUT: AtomicU32 = AtomicU32::new(0);
 /// A viewport's table key, if it can be the scene's: wider than high, at
 /// least [`MIN_WIDTH`] wide, and both under 65536.
 pub(crate) fn key(width: u32, height: u32) -> Option<u32> {
-    (width > height && width >= MIN_WIDTH && width < 0x1_0000).then_some(width << 16 | height)
+    (width > height && (MIN_WIDTH..0x1_0000).contains(&width)).then_some(width << 16 | height)
 }
 
 /// `draws` draws were recorded under the viewport `key`.

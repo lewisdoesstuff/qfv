@@ -332,9 +332,9 @@ mod tests {
     /// Plays `script` (a restart before each sound) through `cache` with the
     /// switch at `on(step)`, as `apu.rs` and `audio.rs` drive [`Follow`].
     fn play(cache: &Cache<i16>, script: &[Vec<u8>], on: &dyn Fn(usize) -> bool) -> Vec<Vec<i16>> {
-        let (mut decoder, mut follow, mut out) = (Fake(0), Follow::default(), Vec::new());
+        let (mut follow, mut out) = (Follow::default(), Vec::new());
         for (step, sound) in script.chunks(6).enumerate() {
-            decoder = Fake(0);
+            let mut decoder = Fake(0);
             follow.restart(link(0, b"fake", 0), on(step));
             for (i, packet) in sound.iter().enumerate() {
                 let on = on(step * 6 + i);

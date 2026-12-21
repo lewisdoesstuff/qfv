@@ -662,7 +662,7 @@ pub fn tlas_for_slot(console_va: u64, heap_slot: u32) -> u64 {
 /// overwrites that slot with a non-acceleration-structure descriptor.
 pub fn forget_slot(heap_slot: u32) {
     #[cfg(all(windows, feature = "vk"))]
-    if let Some(m) = host::manager() {
+    if let Some(m) = host::manager_if_made() {
         m.forget_slot(heap_slot);
     }
     let _ = heap_slot;
@@ -679,7 +679,7 @@ pub fn accel_tag(console_va: u64) -> u32 {
 /// Image provenance: the console TLAS `heap_slot` is refreshed with, if any.
 pub fn refresh_va_of(heap_slot: u32) -> Option<u64> {
     #[cfg(all(windows, feature = "vk"))]
-    if let Some(m) = host::manager() {
+    if let Some(m) = host::manager_if_made() {
         return m.refresh_va_of(heap_slot);
     }
     let _ = heap_slot;
@@ -691,7 +691,7 @@ pub fn refresh_va_of(heap_slot: u32) -> Option<u64> {
 /// updates reach copied slots too.
 pub fn copy_slots(to: u32, from: u32, count: u32) {
     #[cfg(all(windows, feature = "vk"))]
-    if let Some(m) = host::manager() {
+    if let Some(m) = host::manager_if_made() {
         m.copy_slots(to, from, count);
     }
     let _ = (to, from, count);
@@ -716,7 +716,7 @@ pub fn title_memory_freed(start: u64, len: u64) {
         return;
     }
     #[cfg(all(windows, feature = "vk"))]
-    if let Some(m) = host::manager() {
+    if let Some(m) = host::manager_if_made() {
         m.title_memory_freed(start, len);
     }
     let _ = start;
@@ -731,7 +731,7 @@ pub fn title_bvh_freed(start: u64, len: u64) {
         return;
     }
     #[cfg(all(windows, feature = "vk"))]
-    if let Some(m) = host::manager() {
+    if let Some(m) = host::manager_if_made() {
         m.title_bvh_freed(start, len);
     }
     let _ = start;
@@ -1002,7 +1002,7 @@ pub(crate) fn rt10(i: usize, n: u64) {
 /// from `descriptor`'s 10 s split, beside it.
 pub fn log_10s() {
     #[cfg(all(windows, feature = "vk"))]
-    if let Some(m) = host::manager() {
+    if let Some(m) = host::manager_if_made() {
         m.log_10s();
     }
     // Wave 16A audit (any vk run): the recorder's copies by site.
@@ -1825,11 +1825,19 @@ mod host {
         last_defrag_frame: AtomicU64,
     }
 
+    static MGR: OnceLock<VkRtManager> = OnceLock::new();
+
+    /// Returns the RT manager only if it has already been initialized.
+    /// Eviction, slot-cleanup, and diagnostic hooks use this so they never
+    /// lazily boot the Vulkan backend when no acceleration structures exist.
+    pub(super) fn manager_if_made() -> Option<&'static VkRtManager> {
+        MGR.get()
+    }
+
     /// The manager, made at first use; `None` when hardware RT is not
     /// requested, the backend or the card cannot, or it could not be made
     /// (a few tries: the card's queue may be busy at the first).
     pub(super) fn manager() -> Option<&'static VkRtManager> {
-        static MGR: OnceLock<VkRtManager> = OnceLock::new();
         static INIT: Mutex<()> = Mutex::new(());
         static TRIES: AtomicU32 = AtomicU32::new(0);
         if !requested() {
@@ -1898,7 +1906,7 @@ mod host {
             };
             if !done? {
                 // Leaked on purpose: the card may still use it.
-                std::mem::forget(tlas);
+                let _ = tlas;
                 return Err("the empty structure's build timed out".into());
             }
             Ok(VkRtManager {
@@ -4505,10 +4513,7 @@ mod host {
                 };
                 let (at, which) = match direct {
                     Some(at) => (Some(at), R_TX_DIRECT),
-                    None => match decode
-                        .as_deref_mut()
-                        .and_then(|d| d.transform3x4(transform3x4))
-                    {
+                    None => match decode.as_mut().and_then(|d| d.transform3x4(transform3x4)) {
                         Some(at) => (Some(at), R_TX_STAGED),
                         None => (None, R_TX_MISSING),
                     },

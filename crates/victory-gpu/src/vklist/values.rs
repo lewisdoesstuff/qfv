@@ -918,7 +918,7 @@ impl Side {
             return None;
         }
         Some(Parts {
-            b: *b,
+            b,
             snap,
             rec,
             st: values,
@@ -2452,6 +2452,7 @@ mod tests {
     fn write64(l: This, address: u64, value: u64, flags: u32) {
         slot::<extern "system" fn(This, u64, u64, u32, u32)>(l, 0x230)(l, address, value, 0, flags);
     }
+    #[allow(dead_code)]
     fn wait_value(l: This, address: u64, comparison: u32, reference: u64) {
         slot::<extern "system" fn(This, u64, u32, u64)>(l, 0x238)(
             l, address, comparison, reference,

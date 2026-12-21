@@ -45,7 +45,7 @@ static TOTALS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static SLOTS: AtomicU64 = AtomicU64::new(0);
 
 std::thread_local! {
-    static LOCAL: [Cell<u64>; N] = [const { Cell::new(0) }; N];
+    static LOCAL: [Cell<u64>; N] = const { [const { Cell::new(0) }; N] };
     static LOCAL_SLOTS: Cell<u64> = const { Cell::new(0) };
 }
 

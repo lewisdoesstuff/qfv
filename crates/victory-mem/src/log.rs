@@ -113,7 +113,7 @@ thread_local! {
     /// can't be reused by a new log while the slot lives; a slot whose log
     /// is gone (the token's only holder is the slot) is pruned when the
     /// thread registers with another log.
-    static SLOTS: RefCell<Vec<(Arc<()>, Arc<Buffer>)>> = RefCell::new(Vec::new());
+    static SLOTS: RefCell<Vec<(Arc<()>, Arc<Buffer>)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn relock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -414,7 +414,7 @@ mod os {
 
     /// The poll thread's message-only window and its high-resolution timer.
     pub(in super::super) struct Raw {
-        hwnd: HWND,
+        _hwnd: HWND,
         timer: HANDLE,
     }
 
@@ -468,7 +468,7 @@ mod os {
                     0x1F_0003,
                 );
                 RAW_HWND.store(hwnd as usize, Relaxed);
-                Some(Raw { hwnd, timer })
+                Some(Raw { _hwnd: hwnd, timer })
             }
         }
 

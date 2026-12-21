@@ -83,7 +83,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 /// write watch alone, and memory it does not watch is not tracked. D3D12:
 /// unchanged (always true).
 fn guards_allowed() -> bool {
-    crate::backend::selected() != crate::backend::Backend::Vk
+    cfg!(test) || crate::backend::selected() != crate::backend::Backend::Vk
 }
 
 /// Names the code holding the watch's locks from here to the end of the
@@ -3022,7 +3022,7 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
         meter.looped();
         guardmeter::aliases_begin();
     }
-    drop(walk);
+    let _ = walk;
     {
         budget!(GuardAliases);
         guard_aliases(&mut g, &taken);
@@ -4191,7 +4191,7 @@ pub(crate) fn install() {
     use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
     // VICTORY_BACKEND=vk: xmem's handler routes faults to the vk memory
     // engine (S6, WP-M7); two handlers must not both see them. D3D12: unchanged.
-    if crate::backend::selected() == crate::backend::Backend::Vk {
+    if !cfg!(test) && crate::backend::selected() == crate::backend::Backend::Vk {
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();

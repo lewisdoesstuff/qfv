@@ -1837,6 +1837,7 @@ impl Device {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::{Feats, WANTED};
     use crate::testkit::Kit;
@@ -1918,8 +1919,8 @@ mod tests {
             found
         };
         let mut f = Box::<Feats>::default();
-        assert!(chained(&mut *f, true));
-        assert!(!chained(&mut *f, false));
+        assert!(chained(&mut f, true));
+        assert!(!chained(&mut f, false));
         assert!(WANTED.contains(&"VK_EXT_image_compression_control"));
     }
 
@@ -2012,6 +2013,7 @@ unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
 
 impl Buf {
+    #[allow(clippy::mut_from_ref)]
     pub fn words(&self) -> &mut [u32] {
         assert!(!self.mapped.is_null(), "not mapped");
         // SAFETY: mapped memory of `size` bytes, alive while the buffer is.

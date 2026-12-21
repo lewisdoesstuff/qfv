@@ -2701,7 +2701,7 @@ impl Heap {
         }
         let needles: Vec<(u64, u64)> = targets
             .iter()
-            .filter_map(|d| {
+            .map(|d| {
                 // A wide slot's descriptor: its head (the shadow's two words;
                 // the tails are not compared, a diagnostic).
                 let s = &d.as_slice()[..d.as_slice().len().min(16)];
@@ -2709,7 +2709,7 @@ impl Heap {
                 tmp[..s.len()].copy_from_slice(s);
                 let lo = u64::from_le_bytes(tmp[..8].try_into().unwrap());
                 let hi = u64::from_le_bytes(tmp[8..].try_into().unwrap());
-                Some((lo, hi))
+                (lo, hi)
             })
             .collect();
         self.image_shadow.find(&needles)
@@ -4145,7 +4145,7 @@ impl SamplerHeap {
             slots,
             set_layout,
             base: base as usize,
-            stride: stride as usize,
+            stride,
             title_top: AtomicU32::new(0),
             static_low: AtomicU32::new(slots),
             statics: Mutex::new(statics),
@@ -5157,7 +5157,7 @@ mod tests {
         // vk-lead 12-02 (run 1118): D3D12 null descriptors drop stores; with
         // nullDescriptor ours must too, also in a program that is not robust.
         let Some(k) = Kit::for_test() else { return };
-        let (finished, marker) = store_through(&k, |heap| {
+        let (finished, marker) = store_through(k, |heap| {
             heap.write_null(1000, NullKind::Storage).unwrap();
             heap.write_null(1001, NullKind::StorageTexel).unwrap();
             eprintln!(
@@ -5177,7 +5177,7 @@ mod tests {
         // title wrote its record as raw bytes nobody saw) must not take the
         // card down. Run alone: a failure loses the device.
         let Some(k) = Kit::for_test() else { return };
-        let (finished, marker) = store_through(&k, |_| {});
+        let (finished, marker) = store_through(k, |_| {});
         assert!(
             finished,
             "a store through a never-written slot lost the device (run 1118)"
@@ -5638,7 +5638,7 @@ mod tests {
         // buffer read of the image-null bytes is safe too, never-written slots
         // can hold them. Run alone (t3 first): a failure loses the device.
         let Some(k) = Kit::for_test() else { return };
-        let (finished, marker) = store_through(&k, |heap| {
+        let (finished, marker) = store_through(k, |heap| {
             let n = heap.nulls[NullKind::SampledImage.index()];
             eprintln!("image null bytes: {n:02x?}");
             heap.store(1000, &n);
@@ -5985,7 +5985,7 @@ mod tests {
                         x ^= x << 13;
                         x ^= x >> 7;
                         x ^= x << 17;
-                        let first = FROM + (x % u64::from(N - 128)) as u32 & !1;
+                        let first = (FROM + (x % u64::from(N - 128)) as u32) & !1;
                         let _batch = heap.wc_batch();
                         for i in 0..64 {
                             x ^= x << 13;

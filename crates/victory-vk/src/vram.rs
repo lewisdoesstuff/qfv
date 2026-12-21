@@ -110,7 +110,7 @@ pub fn report() -> String {
             e.1 += size;
         }
         let mut v: Vec<(u64, (u32, u64))> = sizes.into_iter().collect();
-        v.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+        v.sort_by_key(|b| std::cmp::Reverse(b.1.1));
         s.push_str(&format!(" | h0 imports={}MB, by size:", imp >> 20));
         for (size, (n, total)) in v.iter().take(10) {
             s.push_str(&format!(" {}KBx{n}={}MB", size >> 10, total >> 20));
@@ -628,6 +628,10 @@ fn type_name(ty: i32) -> String {
 }
 
 /// `VK_EXT_device_memory_report`'s callback.
+///
+/// # Safety
+/// `data` must be null or a valid pointer to a Vulkan
+/// `VkDeviceMemoryReportCallbackDataEXT` for the duration of this call.
 pub unsafe extern "system" fn driver_report(
     data: *const ash::vk::DeviceMemoryReportCallbackDataEXT<'_>,
     _user: *mut std::ffi::c_void,

@@ -464,6 +464,7 @@ impl Fixture {
             let a = loop {
                 let a = host_alloc(opts.class_a_bytes, false).expect("host_alloc");
                 let at = a.ptr as u64;
+                #[allow(clippy::absurd_extreme_comparisons)]
                 if at + a.len as u64 <= POOL_BASE || at >= POOL_BASE + POOL_SIZE {
                     break a;
                 }
@@ -962,6 +963,7 @@ mod tests {
             for (addr, r) in &all {
                 let r = r.unwrap_or_else(|m| panic!("{addr:#x} missed: {m:?}"));
                 assert_ne!(r.address, 0);
+                #[allow(clippy::absurd_extreme_comparisons)]
                 if *addr >= POOL_BASE && *addr < POOL_BASE + POOL_SIZE {
                     assert_eq!(r.arena, SPARSE_ARENA);
                     assert_eq!(r.offset, addr - POOL_BASE);

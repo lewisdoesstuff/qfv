@@ -441,7 +441,7 @@ pub(crate) fn presented() {
             if sites.is_empty() && m[4] == 0 {
                 continue;
             }
-            sites.sort_by(|a, b| b.1.cmp(&a.1));
+            sites.sort_by_key(|b| std::cmp::Reverse(b.1));
             let total: u64 = sites.iter().map(|x| x.1).sum();
             let cover = |share: f64| {
                 let mut acc = 0u64;
@@ -501,7 +501,7 @@ pub(crate) fn presented() {
             } else {
                 Vec::new()
             };
-            bits.sort_by(|a, b| b.1.cmp(&a.1));
+            bits.sort_by_key(|b| std::cmp::Reverse(b.1));
             let deltas: Vec<String> = sites
                 .iter()
                 .take(4)
@@ -527,7 +527,7 @@ pub(crate) fn presented() {
                 .filter(|(k, _)| k.0 == c)
                 .map(|(k, v)| (k.1, *v))
                 .collect();
-            by_site.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+            by_site.sort_by_key(|b| std::cmp::Reverse(b.1.0));
             let (pages_all, named_all) = by_site
                 .iter()
                 .fold((0, 0), |acc, (_, v)| (acc.0 + v.0, acc.1 + v.1));

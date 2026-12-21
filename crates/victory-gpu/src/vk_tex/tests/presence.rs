@@ -18,6 +18,7 @@ const MIPS: u16 = 4;
 /// Bytes of the levels `first..` in the fake's sizes.
 const BYTES: [u64; 4] = [262_144, 65_536, 16_384, 4_096];
 
+#[allow(dead_code)]
 fn bytes_from(first: usize) -> u64 {
     BYTES[first..].iter().sum()
 }
@@ -107,7 +108,7 @@ fn a_texture_is_made_at_the_unbroken_present_run() {
         let (t, card) = presence_setup();
         let a = made(&t, &card, 1, levels);
         assert_eq!(a.first_level(), first, "{levels:?}");
-        assert_eq!(image_of(&a) != 0, true);
+        assert_ne!(image_of(&a), 0);
         let held = card.policy.resident(a.texture_id()).expect("tracked");
         assert_eq!(
             held.first_level, first,
@@ -625,12 +626,12 @@ fn under_the_high_line_nothing_shrinks_and_above_it_the_coldest_goes() {
         (BUDGET, 9_000_000, 0)
     );
     assert_eq!(c.steps_under_pressure, 0);
-    // Over the high line: free down to the low line, the oldest first.
-    next_reading(&card, 9_300_000); // 800_000 over the low line
+    // Over the high line: free down to the low line (84% of budget), the oldest first.
+    next_reading(&card, 9_300_000); // 900_000 over the low line
     let r = t.residency_step(BIG);
     assert!(r.shrinks >= 1, "{r:?}");
     let c = t.counters();
-    assert_eq!((c.pressure_bytes, c.steps_under_pressure), (800_000, 1));
+    assert_eq!((c.pressure_bytes, c.steps_under_pressure), (900_000, 1));
     assert_eq!(
         begins(&card)[0].0,
         all[0].texture_id(),
@@ -750,7 +751,7 @@ fn the_budget_counters_follow_the_reading() {
     let c = t.counters();
     assert_eq!(c.budget_bytes, BUDGET);
     assert_eq!(c.usage_bytes, 9_400_000);
-    assert_eq!(c.pressure_bytes, 900_000);
+    assert_eq!(c.pressure_bytes, 1_000_000);
     assert_eq!(c.steps_under_pressure, 1);
     next_reading(&card, 1_000_000);
     t.residency_step(BIG);

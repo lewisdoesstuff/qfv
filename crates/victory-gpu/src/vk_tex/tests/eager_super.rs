@@ -271,7 +271,7 @@ fn hold_a_coalesced_mark_waits_for_a_later_frame_out_of_the_walk() {
     t.table.lock().unwrap().held_frame = u32::MAX;
     t.on_release_with(&rec(), &[], &mut Vec::new());
     let table = t.table.lock().unwrap();
-    assert!(table.pending.get(&id).is_none());
+    assert!(!table.pending.contains_key(&id));
     assert_eq!(table.held_frame, crate::frame::current() as u32);
     assert!(table.held.contains_key(&id));
 }

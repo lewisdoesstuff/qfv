@@ -917,7 +917,7 @@ impl Side {
             return None;
         };
         Some(Open {
-            b: *b,
+            b,
             snap,
             rec,
             holds,
@@ -1385,9 +1385,8 @@ fn texture_of(resource: This) -> Result<Arc<VkTexture>, Why> {
             &desc.plain(),
             data as usize as u64,
         )
-        .map(|t| {
+        .inspect(|t| {
             t.note_copy_src();
-            t
         })
         .map_err(|e| {
             tracing::warn!(error = ?e, "vk: no texture for a copy");

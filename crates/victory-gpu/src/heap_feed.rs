@@ -1107,7 +1107,7 @@ impl FeedState {
         };
         let unfed_top = {
             let mut v: Vec<(u64, u64)> = self.unfed_by_16m.drain().collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.sort_by_key(|b| std::cmp::Reverse(b.1));
             v.iter()
                 .take(6)
                 .map(|(k, b)| format!("{:#x}:{}KB", k << 24, b >> 10))

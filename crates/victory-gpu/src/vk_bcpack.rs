@@ -983,7 +983,7 @@ mod imp {
         let lane = part.lane.take()?;
         let Some(b) = crate::backend::vk_if_made() else {
             part.results = Some(Vec::new());
-            std::mem::forget(lane);
+            let _ = lane; // intentionally not returned to d.lanes
             return None;
         };
         let t = Instant::now();
@@ -999,7 +999,7 @@ mod imp {
             part.results = Some(Vec::new());
             // The lane's buffers may still be written: never used again
             // (nor freed).
-            std::mem::forget(lane);
+            let _ = lane; // intentionally not returned to d.lanes
             return None;
         }
         d.ring
@@ -1242,7 +1242,7 @@ mod imp {
                 d.lanes.give(lane);
             } else {
                 // The card may still write it: never used again.
-                std::mem::forget(lane);
+                let _ = lane; // intentionally not returned to d.lanes
             }
             ok
         }
@@ -1372,7 +1372,7 @@ mod imp {
                 match claim(d, &b.dev, &b.staging, &mut lane, start, end) {
                     Some(s) => seq = Some(s),
                     None if BROKEN.load(Ordering::Relaxed) => {
-                        std::mem::forget(lane);
+                        let _ = lane; // intentionally not returned to d.lanes
                         break;
                     }
                     None => {
@@ -1385,14 +1385,14 @@ mod imp {
                 if BROKEN.load(Ordering::Relaxed) {
                     // A copy-back on this lane failed: it may still be
                     // written.
-                    std::mem::forget(lane);
+                    let _ = lane; // intentionally not returned to d.lanes
                     break;
                 }
             }
             // On the device's background queue: never in a title queue's
             // order, never under the submitter's lock (run 1603).
             let Some(value) = send(d, &b.dev, &mut lane, &staged) else {
-                std::mem::forget(lane);
+                let _ = lane; // intentionally not returned to d.lanes
                 break;
             };
             add(0, 1);
@@ -1444,7 +1444,7 @@ mod imp {
             if wait != 0 && !matches!(d.gpu.wait(&b.dev, wait, TIMEOUT_NS), Ok(true)) {
                 BROKEN.store(true, Ordering::Relaxed);
                 drop(ring);
-                std::mem::forget(lane);
+                let _ = lane; // intentionally not returned to d.lanes
                 return None;
             }
             ring.reached(wait);
@@ -1456,7 +1456,7 @@ mod imp {
             return None;
         };
         let Some(value) = send(d, &b.dev, &mut lane, &staged) else {
-            std::mem::forget(lane);
+            let _ = lane; // intentionally not returned to d.lanes
             return None;
         };
         Some(InFlight {

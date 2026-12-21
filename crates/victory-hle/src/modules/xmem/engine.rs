@@ -1091,7 +1091,7 @@ fn guard_new_view(s: &State, page: PhysPage, at: usize) {
     s.engine.with_protection(page, |now, part| {
         if let Some(now @ (Protect::WriteGuard | Protect::NoAccess)) = now {
             let views = s.views.read();
-            views.set_units(page, at, u16::MAX & !part, os_protection(now));
+            views.set_units(page, at, !part, os_protection(now));
             if part != 0 {
                 views.set_units(page, at, part, PAGE_NOACCESS);
             }
@@ -1737,8 +1737,30 @@ mod tests {
         Arc::new(engine)
     }
 
+    /// Process-wide serialization and teardown guard for `serial_*` tests:
+    /// they mutate global `STATE` (the attached memory engine and VEH), so
+    /// running them concurrently would deadlock, and a real Vulkan backend
+    /// attached earlier in the test binary would block `attach`.
+    static SERIAL_LOCK: Mutex<()> = Mutex::new(());
+
+    struct SerialGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    impl Drop for SerialGuard {
+        fn drop(&mut self) {
+            detach();
+        }
+    }
+
+    fn serial_guard() -> SerialGuard {
+        let g = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        victory_gpu::disable_vk_for_tests();
+        victory_mem::guard::set_watch_whole_page_for_tests(false);
+        detach();
+        SerialGuard(g)
+    }
+
     #[test]
     fn serial_engine_guards_fault_once_at_every_view_and_fetch_on_claim() {
+        let _serial = serial_guard();
         let mut pages = [0usize; 1];
         let mut n = 1;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -1870,6 +1892,7 @@ mod tests {
     /// not swallow the title's own faults or other handlers').
     #[test]
     fn serial_an_unknown_address_is_not_ours() {
+        let _serial = serial_guard();
         assert_eq!(phys_of(0x10), None);
     }
 
@@ -1919,6 +1942,7 @@ mod tests {
     /// view wrote, refuses a range leaving the page, and an unknown section.
     #[test]
     fn serial_page_bytes_read_matches_the_title_view() {
+        let _serial = serial_guard();
         let (pages, at) = pages_and_views(1, 1);
         let id = page_id(pages[0]);
         let want = 0x0102_0304_0506_0708u64.to_le_bytes();
@@ -1946,6 +1970,7 @@ mod tests {
     /// it without a fault, and a freed section gives `None`.
     #[test]
     fn serial_page_bytes_meet_every_title_view_and_go_with_their_section() {
+        let _serial = serial_guard();
         let (pages, at) = pages_and_views(2, 2);
         let (a, b) = (at[0], at[1]);
         let ids = [page_id(pages[0]), page_id(pages[1])];
@@ -2012,6 +2037,7 @@ mod tests {
     /// touched.
     #[test]
     fn serial_the_protector_marks_every_title_view_and_never_our_own() {
+        let _serial = serial_guard();
         let mut pages = [0usize; 2];
         let mut n = 2;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -2189,6 +2215,7 @@ mod tests {
     /// only the remapped page's bytes are dirty.
     #[test]
     fn serial_a_remap_marks_the_texture_over_it_dirty_and_a_cut_leaves_the_rest() {
+        let _serial = serial_guard();
         let (pages, a, engine) = watched_window();
         let mid = a + PAGE;
         // Page 3 shows at the middle of the view (page 1 leaves it; the
@@ -2221,6 +2248,7 @@ mod tests {
     /// may run in between) before it maps them under a texture.
     #[test]
     fn serial_a_first_map_marks_the_texture_over_it_dirty() {
+        let _serial = serial_guard();
         let (pages, a, engine) = watched_window();
         let last = a + 2 * PAGE;
         assert_eq!(
@@ -2256,6 +2284,7 @@ mod tests {
     /// feed is on); ones outside any texture queue nothing.
     #[test]
     fn serial_a_map_and_an_unmap_queue_the_texture_for_the_presence_step() {
+        let _serial = serial_guard();
         let (pages, a, engine) = watched_window();
         let last = a + 2 * PAGE;
         // Feed off: the unmap queues nothing.
@@ -2296,6 +2325,7 @@ mod tests {
     ///   they were), and nothing is refused: no write was logged.
     #[test]
     fn serial_a_remap_of_a_backed_page_marks_only_its_address_and_pushes_nothing() {
+        let _serial = serial_guard();
         let (pages, at) = pages_and_views(6, 1);
         let a = at[0] as usize;
         let engine = rest_off(Engine::new(Range::new(a as u64, (5 * PAGE) as u64)));
@@ -2366,6 +2396,7 @@ mod tests {
     /// `settled` must act on what shows there now, and so leave it alone.
     #[test]
     fn serial_settled_leaves_an_address_that_shows_another_page_now() {
+        let _serial = serial_guard();
         let (pages, a, engine) = attached(2);
         let (p0, p1) = (page_id(pages[0]), page_id(pages[1]));
         assert_eq!(engine.guards.tracked(p1), None);
@@ -2385,6 +2416,7 @@ mod tests {
     /// table has never tracked is the title's own; the fault goes on.
     #[test]
     fn serial_settled_passes_on_a_protection_the_title_set() {
+        let _serial = serial_guard();
         let (pages, a, engine) = attached(1);
         let p = page_id(pages[0]);
         set_os_prot(a, PAGE_NOACCESS);
@@ -2405,6 +2437,7 @@ mod tests {
     /// the armed rest read-only; `settled` never opens a claimed unit.
     #[test]
     fn serial_a_new_view_of_a_partly_claimed_page_hides_the_claimed_units_only() {
+        let _serial = serial_guard();
         let (pages, a, engine) = attached(1);
         let p = page_id(pages[0]);
         // Backed (armed whole), then units 14..15 claimed.
@@ -2459,20 +2492,18 @@ mod tests {
     /// engine's table and the OS views both say open afterwards.
     #[test]
     fn serial_a_failed_fetch_gives_the_page_up_in_the_table_too() {
+        let _serial = serial_guard();
         struct Failing;
         impl CopyBackExec for Failing {
             fn copy_back(&self, _: &CopyBackPlan) -> bool {
                 false
             }
         }
-        let (pages, a, engine) = (|| {
-            let (pages, at) = pages_and_views(1, 1);
-            let a = at[0] as usize;
-            let engine = rest_off(Engine::new(Range::new(a as u64, PAGE as u64)));
-            engine.set_copy_back(Box::new(Failing));
-            attach(engine.clone());
-            (pages, a, engine)
-        })();
+        let (pages, at) = pages_and_views(1, 1);
+        let a = at[0] as usize;
+        let engine = rest_off(Engine::new(Range::new(a as u64, PAGE as u64)));
+        engine.set_copy_back(Box::new(Failing));
+        attach(engine.clone());
         let phys = page_id(pages[0]);
         let plan = engine.begin_submission(1, &[Range::new(a as u64, 4)]);
         assert_eq!(plan.back, vec![phys]);
@@ -2527,6 +2558,7 @@ mod tests {
     /// retries) instead of passed on as the title's own fault.
     #[test]
     fn serial_a_view_a_fault_left_guarded_opens_by_its_shadow_once_the_page_is_let_go() {
+        let _serial = serial_guard();
         if !shadow::on() {
             return;
         }
@@ -2573,6 +2605,7 @@ mod tests {
     /// are guarded whole gets one `VirtualProtect` for all of them.
     #[test]
     fn serial_the_shadow_skips_what_is_set_and_a_new_view_is_guarded_in_one_run() {
+        let _serial = serial_guard();
         if !shadow::on() {
             return;
         }
@@ -2666,6 +2699,7 @@ mod tests {
     /// - `unwatch_cpu` opens everything.
     #[test]
     fn serial_a_cpu_watch_hears_title_stores_at_every_view_and_hot_units_take_no_faults() {
+        let _serial = serial_guard();
         let (pages, at) = pages_and_views(4, 2);
         let (a, b) = (at[0] as usize, at[1] as usize);
         let engine = rest_off(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
@@ -2795,6 +2829,7 @@ mod tests {
     ///   it marks), and releasing the guard opens everything.
     #[test]
     fn serial_a_texture_source_guard_marks_its_texture_on_a_title_store_at_every_view() {
+        let _serial = serial_guard();
         use victory_mem::{ArenaId, Class, Home, Kind};
         let (pages, at) = pages_and_views(4, 2);
         let (a, b) = (at[0] as usize, at[1] as usize);
@@ -2980,6 +3015,7 @@ mod tests {
     /// opens it everywhere and forgets it, with no mark (it is nobody's).
     #[test]
     fn serial_a_lazy_pages_new_view_is_left_open() {
+        let _serial = serial_guard();
         use victory_mem::{ArenaId, Class, Home, Kind};
         let (pages, at) = pages_and_views(4, 2);
         let (a, b) = (at[0] as usize, at[1] as usize);
@@ -3063,6 +3099,7 @@ mod tests {
     /// that has it. Two textures share the page, half each.
     #[test]
     fn serial_a_new_view_is_protected_over_the_armed_units_only() {
+        let _serial = serial_guard();
         use victory_mem::{ArenaId, Class, Home, Kind};
         let (pages, at) = pages_and_views(2, 1);
         let a = at[0] as usize;
@@ -3161,6 +3198,7 @@ mod tests {
     /// page at both views again.
     #[test]
     fn serial_a_resting_unit_stays_open_is_marked_again_and_takes_a_kernel_write_at_any_view() {
+        let _serial = serial_guard();
         use std::io::Read;
         use victory_mem::{ArenaId, Class, Home, Kind};
         let (pages, at) = pages_and_views(2, 2);
@@ -3239,6 +3277,7 @@ mod tests {
     /// the units again. Also for a page a CPU watch guards.
     #[test]
     fn serial_a_readfile_into_a_guarded_page_fails_unannounced_and_succeeds_announced() {
+        let _serial = serial_guard();
         use std::io::Read;
         use victory_mem::{ArenaId, Class, Home, Kind};
         let (pages, at) = pages_and_views(4, 1);
@@ -3324,6 +3363,7 @@ mod tests {
     #[test]
     #[ignore = "bench: prints numbers"]
     fn serial_bench_cpu_watch_costs() {
+        let _serial = serial_guard();
         use std::time::Instant;
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
         // ---- 10,000 scattered units -----------------------------------------
@@ -3337,7 +3377,7 @@ mod tests {
         eprintln!(
             "scattered: watch of {} pages ({} MiB): {:.0} us",
             n,
-            n * PAGE >> 20,
+            (n * PAGE) >> 20,
             us(t0.elapsed())
         );
         let units: Vec<usize> = (0..n * 8)
@@ -3430,8 +3470,9 @@ mod tests {
     /// not let go on the thread that reads through `PageBytes`.
     #[test]
     fn serial_a_section_freed_during_a_read_closes_on_xmems_thread() {
+        let _serial = serial_guard();
         let (pages, at) = pages_and_views(1, 1);
-        let a = at[0] as *mut c_void;
+        let a = at[0];
         let id = page_id(pages[0]);
         XPageBytes.with(&[id], &mut |_| {
             assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);

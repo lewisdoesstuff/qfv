@@ -43,6 +43,7 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    #[allow(clippy::declare_interior_mutable_const)]
     const EMPTY: Slot = Slot {
         seq: AtomicU64::new(0),
         key: AtomicU64::new(0),
@@ -716,7 +717,9 @@ mod tests {
         s.seq.store(seq, Ordering::Relaxed);
         assert_eq!(Why::Absent.counter(), MISS_BY_WHY);
         assert_eq!(Why::Busy.counter(), MISS_GONE - 1);
-        assert!(UNKEPT_OTHER < N_COUNTS);
+        const {
+            assert!(UNKEPT_OTHER < N_COUNTS);
+        }
     }
 
     /// Hashed keys that share `key(0)`'s set (4-way) and its direct-mapped

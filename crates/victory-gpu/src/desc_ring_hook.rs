@@ -202,7 +202,7 @@ unsafe fn check_sites(sites: &[Site], base: usize, size: usize) -> Result<(), St
         };
         // SAFETY: inside the mapped image, by the check above.
         let found = unsafe { std::slice::from_raw_parts((base + s.thunk) as *const u8, s.len) };
-        if &found[body_off..body_off + PROLOGUE.len()] != &PROLOGUE {
+        if found[body_off..body_off + PROLOGUE.len()] != PROLOGUE {
             return Err(format!("{} prologue differs at +{:#x}", s.name, s.body));
         }
         let got = blake3::hash(found).to_hex();

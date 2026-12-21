@@ -625,6 +625,7 @@ unsafe impl Send for Ctx {}
 unsafe impl Sync for Ctx {}
 
 impl Buf {
+    #[allow(clippy::mut_from_ref)]
     pub fn words(&self) -> &mut [u32] {
         assert!(!self.mapped.is_null(), "not mapped");
         // SAFETY: mapped memory of `size` bytes, alive while the buffer is.

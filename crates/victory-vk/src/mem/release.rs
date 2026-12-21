@@ -981,6 +981,7 @@ fn stamp_unpinned(pool: &mut SparsePool, ranges: &[Range], sent: [u64; 2]) {
         buf.clear();
         let hi_limit = crate::mem::sparse::POOL_BASE + crate::mem::sparse::POOL_SIZE;
         for &r in ranges {
+            #[allow(clippy::unnecessary_min_or_max)]
             let s = r.start.max(crate::mem::sparse::POOL_BASE);
             let e = r.end.min(hi_limit);
             if s < e {
@@ -2096,9 +2097,7 @@ impl Sink<'_> {
                 }
             }
         }
-        let Some((i, used)) = self.spill else {
-            return None;
-        };
+        let (i, used) = self.spill?;
         let buf = &self.overflow[i];
         // SAFETY: `used + padded <= buf.size`.
         let ptr = unsafe { buf.mapped.add(used as usize) };
@@ -2241,6 +2240,7 @@ impl MemRelease {
             let hi_limit = crate::mem::sparse::POOL_BASE + crate::mem::sparse::POOL_SIZE;
             for l in lists {
                 for &r in l.named.iter().chain(l.named_weak.iter()) {
+                    #[allow(clippy::unnecessary_min_or_max)]
                     let s = r.start.max(crate::mem::sparse::POOL_BASE);
                     let e = r.end.min(hi_limit);
                     if s < e {

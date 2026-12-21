@@ -255,6 +255,7 @@ pub(crate) enum NoSource {
     /// More than one plane (depth-stencil).
     Planes,
     /// 3-D with more than one slab: a mip is not one byte range.
+    #[allow(dead_code)]
     Slabs,
     /// The layout library has none for the description. A texture is still
     /// made (from the description alone) when its extents are valid;
@@ -266,6 +267,7 @@ pub(crate) enum NoSource {
 }
 
 impl NoSource {
+    #[allow(dead_code)]
     pub(crate) const ALL: [NoSource; 5] = [
         NoSource::NotAddressable,
         NoSource::Planes,
@@ -2325,7 +2327,7 @@ impl WalkBudget {
             };
         }
         let limit_us = tex_budget_us();
-        let frame = u64::from(crate::frame::current());
+        let frame = crate::frame::current();
         let mut b = WalkBudget {
             start: None,
             limit_us,
@@ -2648,6 +2650,7 @@ static TEX_HOOK_STATS: TexHookStats = TexHookStats {
 };
 
 impl TexHookStats {
+    #[allow(dead_code)]
     fn record_tex(&self, t: &VkTexture, cur: &TexImage, bytes: u64) {
         self.record_visit(
             t,
@@ -2794,7 +2797,7 @@ impl TexHookStats {
             .get()
             .map(|m| lock(m).drain().collect())
             .unwrap_or_default();
-        top.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes));
+        top.sort_by_key(|b| std::cmp::Reverse(b.1.bytes));
         // The bytes' prefix as before; then (vk-reup-killer) the source
         // class, visits by hash mode First/Fused/CopyOnly/none, skips (and
         // of them found by the copy), the miss streak, card-written,
@@ -3227,6 +3230,10 @@ pub(crate) struct Textures {
     audit_full: AtomicBool,
     /// Opt-in retirement of dead superseded textures (`vk_tex/retire.rs`).
     retire: retire::Retire,
+    /// Unit tests call `retire_pass` directly so `audit()` does not unlink
+    /// fixtures out from under them before their assertions run.
+    #[cfg(test)]
+    retire_in_audit: AtomicBool,
     /// Sampled class C textures re-uploaded from the card once a frame while
     /// in use (`vk_tex/class_c_refresh.rs`: the UI glyph cache).
     class_c_refresh: class_c_refresh::Refresh,
@@ -4036,11 +4043,10 @@ pub(crate) const BURST_STEP_MS: u64 = 3;
 
 /// The card's fill in per mille of its budget (0 without a figure).
 fn fill_pm(b: &victory_mem::Budget) -> u64 {
-    if b.device_budget == 0 {
-        0
-    } else {
-        b.device_usage.saturating_mul(1000) / b.device_budget
-    }
+    b.device_usage
+        .saturating_mul(1000)
+        .checked_div(b.device_budget)
+        .unwrap_or(0)
 }
 
 /// #5: whether this step runs the burst, at fill `fill`.
@@ -4493,7 +4499,7 @@ impl Textures {
         // WP-M18b: over the title heap's unwatched Buffer region, the CPU's
         // texel writes are never seen: counted and logged.
         let footprint = victory_decode::texture::footprint(desc).map_or(0, |a| a.size);
-        crate::vk_heap::note_texture(address, footprint, desc.format as u32);
+        crate::vk_heap::note_texture(address, footprint, desc.format);
         // WP-M20a: where the source bytes are (and, for the write-watched
         // kinds, the range joins the CPU-write harvest).
         let (class, bytes) = match &td.source {
@@ -4547,7 +4553,7 @@ impl Textures {
             );
         }
         let twin = if desc.flags & 4 != 0 && is_depth_stencil(desc.flags, td.dxgi) {
-            twin::make(card, &td, desc.format as u32, &self.next_id, &self.dead)
+            twin::make(card, &td, desc.format, &self.next_id, &self.dead)
         } else {
             None
         };
@@ -4624,6 +4630,16 @@ impl Textures {
         let mut h = victory_mem::fxhash::FxHasher::default();
         key.hash(&mut h);
         &self.fast_slots.0[(h.finish() as usize) & (FAST_SLOT_SHARDS - 1)].0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_slots_for_test(&self) {
+        let mut table = lock(&self.table);
+        table.slots.clear();
+        table.by_id.clear();
+        for shard in self.fast_slots.0.iter() {
+            shard.0.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
     }
 
     pub(crate) fn lookup(&self, key: &TexKey) -> Option<Arc<VkTexture>> {
@@ -4820,7 +4836,11 @@ impl Textures {
                 }
             }
             t5 = std::time::Instant::now();
-            if retire::on() {
+            #[cfg(test)]
+            let run_retire = retire::on() && self.retire_in_audit.load(Relaxed);
+            #[cfg(not(test))]
+            let run_retire = retire::on();
+            if run_retire {
                 let cands = retire::candidates(&live, &items, now);
                 let _normal = audit_prio::Normal::raise();
                 self.retire_pass(card, cands);
@@ -6923,7 +6943,7 @@ impl Textures {
         h31::add(h31::C::PoolNs, prep_ns);
         h31::add(h31::C::Batches, 1);
         let mid_stop = mid_stopped.load(Relaxed);
-        drop(uploads_cell);
+        let _ = uploads_cell;
         // Emitted on the first thread (or nothing to emit).
         debug_assert!(
             pending_emit
@@ -8338,6 +8358,7 @@ pub(crate) fn global() -> &'static Arc<Textures> {
 /// Whether this process runs the Vulkan backend (the call sites' `if vk`).
 pub(crate) fn active() -> bool {
     crate::backend::selected() == crate::backend::Backend::Vk
+        && (!cfg!(test) || crate::backend::vk_if_made().is_some())
 }
 
 /// Call site (`create_heap`), under vk only.
@@ -8380,6 +8401,7 @@ fn dead_batch() -> usize {
 /// `CreatePlacedResource` / `CreateCommittedResource` calls (~42 calls/frame
 /// in `canal-fast`). Full `title_entry()` (including `residency_step()`) still
 /// runs on every `ExecuteCommandLists` (~20×/frame).
+#[allow(dead_code)]
 pub fn drain_dead_entry() {
     if active() {
         register();
@@ -8755,9 +8777,7 @@ fn pressure_budget(t: &Textures) -> Option<StepBudget> {
     if last != 0 && now.saturating_sub(last) < PRESSURE_STEP_EVERY_MS {
         return None;
     }
-    let Some(card) = t.card.get().filter(|c| c.pressure() > 0) else {
-        return None;
-    };
+    let card = t.card.get().filter(|c| c.pressure() > 0)?;
     if LAST_MS
         .compare_exchange(last, now, Relaxed, Relaxed)
         .is_err()

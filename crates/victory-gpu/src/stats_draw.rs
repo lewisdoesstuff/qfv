@@ -1753,8 +1753,8 @@ mod tests {
                     for (item, y) in l.rows() {
                         assert!(y >= end, "{item:?} at {y} over what is above (to {end})");
                         end = y + item_h(item, scale);
-                        assert!(end + 1 <= h, "{item:?}");
-                        assert!(end + PAD_Y_D * scale + 1 <= h);
+                        assert!(end < h, "{item:?}");
+                        assert!(end + PAD_Y_D * scale < h);
                         end += item_after(item, scale);
                     }
                     assert_eq!(l.rows().last().map(|(i, _)| i), l.items().last().copied());
@@ -1782,7 +1782,9 @@ mod tests {
         assert_eq!(Layout::with_ab(9, 2, false).level, 3);
         // A bar a frame, a bar a dot wide: the bars fill the graph.
         assert_eq!(SAMPLES as u32, INNER_D);
-        assert!(SAMPLES <= stats::RING - 16);
+        const {
+            assert!(SAMPLES <= stats::RING - 16);
+        }
     }
 
     #[test]
@@ -1988,7 +1990,6 @@ mod tests {
         c.text(-30, -3, "FPS 12.3", 3, red);
         c.text(7, 5, "MS", 4, red);
         c.text(i64::MIN / 2, 0, "A", 2, red);
-        drop(c);
         // Only pixels inside 10 by 8 changed; the padding of each row and the
         // rows below are as they were.
         for y in 0..20usize {
@@ -2013,7 +2014,6 @@ mod tests {
             h: 40,
         };
         let end = c.text(10, 5, "1.", 2, colour::VALUE);
-        drop(c);
         // "1" row 0 is 00100: dot 2 of the glyph at x = 10, 2 pixels a dot.
         let at = |x: u32, y: u32| -> Px {
             buf[y as usize * 256 + x as usize * 4..][..4]
@@ -2063,7 +2063,6 @@ mod tests {
         for (row, bits) in DOT.into_iter().enumerate() {
             c.dots(0, row as i64 * 2, u32::from(bits), 5, 2, rgb(1, 2, 3));
         }
-        drop(c);
         let lit: u32 = (0..12usize)
             .flat_map(|y| (0..16usize).map(move |x| (x, y)))
             .filter(|&(x, y)| buf[y * 64 + x * 4..][..4] == rgb(1, 2, 3))

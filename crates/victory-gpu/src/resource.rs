@@ -1026,9 +1026,22 @@ pub(crate) fn resource_flags(this: This) -> Option<u32> {
     (!this.is_null()).then(|| resource(this).desc.flags)
 }
 
+#[cfg(test)]
+static LIVE_TEST_RESOURCES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
+        return None;
+    }
+    #[cfg(test)]
+    if !LIVE_TEST_RESOURCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(this as usize))
+    {
         return None;
     }
     let r = resource(this);
@@ -1115,6 +1128,14 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::title_buffers::register(at, resource.data() as u64, desc.width);
     }
+    #[cfg(test)]
+    {
+        let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+        LIVE_TEST_RESOURCES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(at);
+    }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
@@ -1177,6 +1198,11 @@ impl Drop for Resource {
         if self.desc.dimension == BUFFER {
             crate::title_buffers::unregister(at, self.data() as u64);
         }
+        #[cfg(test)]
+        LIVE_TEST_RESOURCES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&at);
     }
 }
 

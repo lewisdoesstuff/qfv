@@ -38,7 +38,7 @@ pub(super) fn icon_rgba(size: u32) -> Vec<u8> {
     let segment = |p: (f32, f32), a: (f32, f32), b: (f32, f32)| {
         let (abx, aby) = (b.0 - a.0, b.1 - a.1);
         let t = (((p.0 - a.0) * abx + (p.1 - a.1) * aby) / (abx * abx + aby * aby)).clamp(0.0, 1.0);
-        ((p.0 - a.0 - t * abx).hypot(p.1 - a.1 - t * aby)) as f32
+        (p.0 - a.0 - t * abx).hypot(p.1 - a.1 - t * aby)
     };
     // Coverage of a pixel from a signed distance (negative inside), in
     // pixels.
@@ -104,7 +104,10 @@ mod os {
                     return None;
                 }
                 let f = GetProcAddress(lib, c"DwmSetWindowAttribute".as_ptr().cast())?;
-                Some(std::mem::transmute::<_, SetAttribute>(f))
+                Some(std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    SetAttribute,
+                >(f))
             }
         })
     }

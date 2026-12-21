@@ -166,6 +166,7 @@ pub const BT709_TO_BT2020: [[f32; 3]; 3] = [
 
 /// Linear BT.2020 RGB to linear BT.709 RGB (the inverse of
 /// [`BT709_TO_BT2020`]).
+#[allow(clippy::excessive_precision)]
 pub const BT2020_TO_BT709: [[f32; 3]; 3] = [
     [1.660_491, -0.587_641, -0.072_850],
     [-0.124_550, 1.132_900, -0.008_349],

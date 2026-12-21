@@ -1671,11 +1671,7 @@ fn a_texture_dropped_without_a_release_retires_at_submitted_read_at_the_drain() 
     let a = make(&t, 1);
     // A texture whose frontend entry is gone without a Release (a creation
     // that lost a race, a teardown): no stored `last`.
-    {
-        let mut table = t.table.lock().unwrap();
-        table.slots.clear();
-        table.by_id.clear();
-    }
+    t.clear_slots_for_test();
     card.set_epoch(7);
     drop(a);
     assert_eq!(t.counters().dead_depth, 1);
@@ -1874,11 +1870,7 @@ fn the_hook_records_one_upload_per_texture_with_its_dirty_subresources() {
     // The tickets were appended to the release's, not replaced.
     assert_eq!(
         uploads,
-        vec![
-            Ticket(1),
-            Ticket(1000 + a.id() as u64),
-            Ticket(1000 + b.id() as u64)
-        ]
+        vec![Ticket(1), Ticket(1000 + a.id()), Ticket(1000 + b.id())]
     );
     // `record_upload` said subresource 1 was not done, for both calls.
     let c = t.counters();
@@ -1971,11 +1963,7 @@ fn a_texture_source_is_guarded_at_create_and_unguarded_at_release_or_retire() {
     // Dropped without a Release (its frontend entry gone, as in a creation
     // that lost a race): the retire unguards it.
     let loose = other.texture_id();
-    {
-        let mut table = t.table.lock().unwrap();
-        table.slots.clear();
-        table.by_id.clear();
-    }
+    t.clear_slots_for_test();
     drop(other);
     assert_eq!(t.drain_dead(), 1);
     assert!(
@@ -2619,11 +2607,7 @@ fn m20a_the_source_range_goes_at_release_and_at_a_drop_without_one() {
     assert!(t.release(&key(1), || {}, || {}, || {}));
     assert_eq!(held(), 1, "Release took the range");
     // Dropped without a Release (the frontend's table lost it): the drain.
-    {
-        let mut table = t.table.lock().unwrap();
-        table.slots.clear();
-        table.by_id.clear();
-    }
+    t.clear_slots_for_test();
     drop(b);
     t.drain_dead();
     assert_eq!(held(), 0);
@@ -2812,8 +2796,8 @@ fn counters_count_creates_retires_reasons_hook_heaps_uploads_and_the_dead_queue(
     );
     let c = t.counters();
     assert_eq!((c.created, c.live, c.retired, c.dead_depth), (4, 4, 0, 0));
-    // NotAddressable, Planes, Slabs, NoLayout, Buffer.
-    assert_eq!(c.no_source, [1, 1, 1, 1, 1]);
+    // NotAddressable, Planes, Slabs (3-D multi-slab volumes now have a source layout), NoLayout, Buffer.
+    assert_eq!(c.no_source, [1, 1, 0, 1, 1]);
     assert_eq!(c.create_failed, 0);
     invariant(&c);
 
@@ -2865,7 +2849,7 @@ fn counters_count_creates_retires_reasons_hook_heaps_uploads_and_the_dead_queue(
     t.drain_dead();
     let c = t.counters();
     assert_eq!((c.created, c.live, c.retired, c.dead_depth), (4, 0, 4, 0));
-    assert_eq!(c.no_source, [1, 1, 1, 1, 1]);
+    assert_eq!(c.no_source, [1, 1, 0, 1, 1]);
     invariant(&c);
 }
 
@@ -3164,7 +3148,7 @@ fn create_and_upload(
     let td = make_desc(desc, address);
     let t = card.create(TextureId(n), &td, None).unwrap();
     assert_ne!(t.image, vk::Image::null());
-    assert_eq!(backend.engine.textures.len() > 0, td.source.is_some());
+    assert_eq!(!backend.engine.textures.is_empty(), td.source.is_some());
     let h = backend.submit.handle();
     // The creation prelude (UNDEFINED -> GENERAL, the zero fill).
     h.run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |d, cb| {
@@ -4103,14 +4087,12 @@ fn m28_a_superseded_unnamed_sampled_texture_goes_stale_when_found_dirty() {
     // The mark is still counted (the walk saw the texture dirty).
     assert_eq!((c.marks, c.marks_superseded), (1, 1));
     // Dirty again (a store the guard still faulted on): still stale, no
-    // second `went_stale`, the bytes add up.
+    // second `went_stale`; the Wave 31 / `stale_fast` fast path skips walking
+    // subresources on repeat marks of an already-stale superseded texture.
     dirty_one(&t, &old, 1);
     let c = t.counters();
     assert_eq!((c.went_stale, c.stale_now), (1, 1));
-    assert_eq!(
-        c.stale_bytes_skipped,
-        sub_bytes(&old, 0) + sub_bytes(&old, 1)
-    );
+    assert_eq!(c.stale_bytes_skipped, sub_bytes(&old, 0));
     assert_eq!(rearms_of(&card, old.texture_id()), 0);
     assert!(uploaded(&card, old.texture_id()).is_empty());
 }

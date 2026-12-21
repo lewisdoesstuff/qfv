@@ -161,7 +161,10 @@ fn scene() -> Scene {
                 continue;
             }
             rt0.push([r.byte(), r.byte(), r.byte(), 255]);
-            let (a, b) = (r.unit() * 6.28, r.unit() * 3.14);
+            let (a, b) = (
+                r.unit() * std::f32::consts::TAU,
+                r.unit() * std::f32::consts::PI,
+            );
             let nrm = [b.sin() * a.cos(), b.sin() * a.sin(), b.cos()];
             let e = reference::oct24_encode(nrm);
             rt1.push([r.byte(), e[0], e[1], e[2]]);

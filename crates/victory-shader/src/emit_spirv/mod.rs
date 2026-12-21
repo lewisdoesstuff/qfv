@@ -135,6 +135,7 @@ pub(crate) enum HandleKind {
     UserData,
     /// Root CBV/SRV/UAV (`b/t/u<reg>, space 1`).
     RootView {
+        #[allow(dead_code)]
         reg: u32,
         kind: SpirvRootViewKind,
         /// Index in `layout.root_views` (push slot offset = `push_base + push_slot * 8`).
@@ -786,7 +787,7 @@ pub fn translate_spirv(
 /// (NVIDIA's SPIR-V constant-bank promotion cliff is 16 KiB / 4096 dwords).
 fn elem_byte_size(types: &[TypeDef], ty: Ty) -> Option<u32> {
     match types.get(ty.0 as usize)? {
-        TypeDef::Int(bits) => Some(((*bits).max(8) as u32).div_ceil(8)),
+        TypeDef::Int(bits) => Some((*bits).max(8).div_ceil(8)),
         TypeDef::Float => Some(4),
         _ => None,
     }
@@ -810,7 +811,7 @@ fn global_is_readonly_direct_gep(ctx: &EmitCtx<'_>, g_idx: u32) -> bool {
                 gep_insts.insert(V::Inst(i as u32));
             }
             Op::Gep(_, ptr, indices) => {
-                if *ptr == target || indices.iter().any(|&v| v == target) {
+                if *ptr == target || indices.contains(&target) {
                     return false;
                 }
             }
@@ -830,7 +831,7 @@ fn global_is_readonly_direct_gep(ctx: &EmitCtx<'_>, g_idx: u32) -> bool {
                 }
             }
             Op::Call(_, args) => {
-                if args.iter().any(|&v| v == target) {
+                if args.contains(&target) {
                     return false;
                 }
             }

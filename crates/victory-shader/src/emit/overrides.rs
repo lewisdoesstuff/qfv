@@ -177,6 +177,7 @@ pub(crate) fn with_program<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
 
 /// `f` with `o` as the current program's override (tests: the file is process-wide).
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn with_override<R>(o: Override, f: impl FnOnce() -> R) -> R {
     let o: &'static Override = Box::leak(Box::new(o));
     let was = CURRENT.replace(Some(o));

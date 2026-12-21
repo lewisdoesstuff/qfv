@@ -18,6 +18,7 @@ pub struct Host {
     /// The direct queue every run uses, made at the first run: creating
     /// one costs the driver 13-34 ms, as much as a whole case took
     /// (11-30: the 1,400-case tests spent 80 % of their time in it).
+    #[allow(dead_code)]
     queue: std::sync::OnceLock<ID3D12CommandQueue>,
 }
 
@@ -103,6 +104,7 @@ fn err(e: windows::core::Error) -> String {
 
 impl Host {
     /// The direct queue (see the field).
+    #[allow(dead_code)]
     fn queue(&self) -> Result<ID3D12CommandQueue, String> {
         if let Some(q) = self.queue.get() {
             return Ok(q.clone());

@@ -9,7 +9,7 @@ exclude = ["tests/fixtures", "apps/victory-launcher"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.98"
 license = "GPL-3.0-or-later"
 publish = false
 
@@ -80,6 +80,11 @@ collapsible_match = "allow"
 manual_clamp = "allow"
 implicit_saturating_sub = "allow"
 min_max = "allow"
+manual_is_multiple_of = "allow"
+collapsible_if = "allow"
+doc_lazy_continuation = "allow"
+too_many_arguments = "allow"
+field_reassign_with_default = "allow"
 # Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
 # this fork's newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"

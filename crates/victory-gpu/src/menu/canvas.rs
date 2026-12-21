@@ -38,6 +38,7 @@ pub(crate) struct RowHit {
     pub(crate) row_idx: usize,
     pub(crate) rect: [f32; 4],
     pub(crate) left_arrow: Option<[f32; 4]>,
+    #[allow(dead_code)]
     pub(crate) right_arrow: Option<[f32; 4]>,
     pub(crate) slider: Option<[f32; 4]>,
 }

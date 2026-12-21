@@ -160,10 +160,10 @@ pub fn submit_thread_priority() -> i32 {
 
 /// [`submit_thread_priority`]'s reading of the switch's value.
 pub fn parse_submit_prio(v: Option<&str>) -> i32 {
-    match v.map(str::trim).and_then(|s| s.parse::<i32>().ok()) {
-        Some(p @ (-2..=2 | 15)) => p,
-        _ => 2,
-    }
+    v.map(str::trim)
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|p| matches!(p, -2..=2 | 15))
+        .unwrap_or(2)
 }
 
 /// Sets the calling thread to [`submit_thread_priority`] (unless

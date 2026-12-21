@@ -1128,7 +1128,7 @@ mod tests {
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
         let handle = connect_for_test(true, 4, 4);
         // SAFETY: a live connection.
-        let event = unsafe { (&(*handle).shared).event };
+        let event = unsafe { (&*handle).shared.event };
         assert!(!event.is_null());
         activate(handle, 1, 0);
         wait_ready(handle, 1);

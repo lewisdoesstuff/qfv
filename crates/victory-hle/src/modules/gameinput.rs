@@ -2010,7 +2010,7 @@ mod tests {
         // released before GetAsyncKeyState polled while W is still held.
         mask[0] |= 1u64 << 0x0D;
         mask[1] |= 1u64 << (b'W' - 64);
-        latch.latch(mask, &QUIET_KEYS, &[b'W'], t0);
+        latch.latch(mask, &QUIET_KEYS, b"W", t0);
 
         let mut out = vec![b'W'];
         latch.merge_into(t0 + Duration::from_millis(20), &mut out);

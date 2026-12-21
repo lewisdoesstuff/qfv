@@ -11,9 +11,9 @@
 //! list names and `containers/` lacks). So a preset carries no game data.
 //!
 //! Line formats (tab separated):
-//! - `c	<stages>`
-//! - `g	<stages>	<state hex>	<colors>	<depth>	<samples>	<ia rects>`
-//! - `p	<stages>	<state hex>`: a graphics PSO the title created (the PSO
+//! - `c <tab> <stages>`
+//! - `g <tab> <stages> <tab> <state hex> <tab> <colors> <tab> <depth> <tab> <samples> <tab> <ia rects>`
+//! - `p <tab> <stages> <tab> <state hex>`: a graphics PSO the title created (the PSO
 //!   book, `vk/vk-created.txt`, [`CREATED_FILE`]), drawn or not: `victory
 //!   warm --all-graphics` primes its format-free shader libraries.
 //!

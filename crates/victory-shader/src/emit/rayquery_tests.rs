@@ -144,6 +144,17 @@ fn with_the_switch_off_the_program_is_unchanged() {
     }
 }
 
+/// Inserts `hw` into `off` before any trailing suffix that
+/// `translation_settings` appends after the hardware ray-tracing tokens
+/// (such as `lower::class_slice::settings_key()`).
+fn with_hw_rt(off: &str, hw: &str) -> String {
+    let tail = crate::emit::lower::class_slice::settings_key();
+    match off.strip_suffix(tail) {
+        Some(head) => format!("{head}{hw}{tail}"),
+        None => format!("{off}{hw}"),
+    }
+}
+
 /// The translation key names the switch only when it is on.
 #[test]
 fn the_translation_key_names_hardware_ray_tracing_only_when_on() {
@@ -162,7 +173,7 @@ fn the_translation_key_names_hardware_ray_tracing_only_when_on() {
     } else {
         ""
     };
-    assert_eq!(on, off + " hw-rt=1" + guard);
+    assert_eq!(on, with_hw_rt(&off, &format!(" hw-rt=1{guard}")));
     let unlifted = {
         let _g = HwRt::on(true);
         let old = super::TEST_HW_RT_LIFT.replace(Some(false));
@@ -170,7 +181,7 @@ fn the_translation_key_names_hardware_ray_tracing_only_when_on() {
         super::TEST_HW_RT_LIFT.set(old);
         s
     };
-    assert!(unlifted.ends_with(" hw-rt=1 hw-rt-lift=0"), "{unlifted}");
+    assert_eq!(unlifted, with_hw_rt(&off, " hw-rt=1 hw-rt-lift=0"));
 }
 
 /// `ray_queries` (the TLAS slots beside `HostShader`): empty with the switch
@@ -933,7 +944,7 @@ fn a_miss_gives_the_software_loop_s_values() {
     let miss = [Some(tmax_i), None, Some(u0), Some(v0), Some(ff0), None];
     let (join, vals) = rq_emit::committed_live_outs(&mut s, rq, done, &KINDS, &miss, &[]);
     assert_ne!(join, done);
-    let Some(Term::CondBr(_, hit_blk, to_join)) = s.m.blocks[done].term.clone() else {
+    let Some(Term::CondBr(_, hit_blk, to_join)) = s.m.blocks[done].term else {
         panic!("done_blk branches on the status")
     };
     assert_eq!(to_join, join, "a miss goes straight to the join");
@@ -1129,12 +1140,15 @@ fn the_translation_key_names_the_miss_guard_when_lifting() {
         off,
         "no hardware ray tracing: unchanged"
     );
-    assert_eq!(key(true, true, false), off.clone() + " hw-rt=1");
+    assert_eq!(key(true, true, false), with_hw_rt(&off, " hw-rt=1"));
     assert_eq!(
         key(true, true, true),
-        off.clone() + " hw-rt=1 rq-miss-guard=1"
+        with_hw_rt(&off, " hw-rt=1 rq-miss-guard=1")
     );
-    assert_eq!(key(true, false, true), off + " hw-rt=1 hw-rt-lift=0");
+    assert_eq!(
+        key(true, false, true),
+        with_hw_rt(&off, " hw-rt=1 hw-rt-lift=0")
+    );
     // On by default.
     assert!(super::rq_miss_guard() || std::env::var_os("VICTORY_SHADER_RQ_MISS_GUARD").is_some());
 }
@@ -1576,16 +1590,16 @@ fn the_translation_key_names_min_t_only_when_on_and_lifting() {
     );
     assert_eq!(
         key(true, true, false),
-        off.clone() + " hw-rt=1 rq-miss-guard=1",
+        with_hw_rt(&off, " hw-rt=1 rq-miss-guard=1"),
         "off: the key as before"
     );
     assert_eq!(
         key(true, true, true),
-        off.clone() + " hw-rt=1 rq-miss-guard=1 hw-rt-min-t=1"
+        with_hw_rt(&off, " hw-rt=1 rq-miss-guard=1 hw-rt-min-t=1")
     );
     assert_eq!(
         key(true, false, true),
-        off + " hw-rt=1 hw-rt-lift=0",
+        with_hw_rt(&off, " hw-rt=1 hw-rt-lift=0"),
         "unlifted: nothing to clamp"
     );
     // Off by default; `=0` is off.

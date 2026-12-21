@@ -444,7 +444,6 @@ mod tests {
         st.give(blocks[0].chunk, blocks[0].slot);
         st.give(blocks[1].chunk, blocks[1].slot);
         let small = st.alloc(300, cap, &mut make, &mut free).unwrap();
-        drop(free);
         assert_eq!(freed, vec![CHUNK_MAX]);
         assert_eq!(small.len, 512);
         assert_eq!(st.bytes, CHUNK_MAX + CHUNK_MIN);
@@ -466,7 +465,6 @@ mod tests {
         st.give(big.chunk, big.slot);
         assert_eq!(st.used, 0);
         let again = st.alloc(5 << 20, cap, &mut make, &mut free).unwrap();
-        drop(free);
         assert_eq!(freed, vec![5 << 20]);
         assert_eq!(again.chunk, big.chunk);
     }

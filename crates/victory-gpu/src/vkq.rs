@@ -31,11 +31,18 @@ pub(crate) const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const WAIT_SAYS: Duration = Duration::from_secs(2);
 
 /// The vk backend, when this process runs on it and it was made.
+/// In unit tests, only uses an already-created backend so CPU-only tests
+/// (like COM interface queries on a fence) never open the card; `gpu_vk_*`
+/// tests initialize the backend explicitly first.
 fn active() -> Option<&'static Backend> {
     if crate::backend::selected() != crate::backend::Backend::Vk {
         return None;
     }
-    crate::backend::vk()
+    if cfg!(test) {
+        crate::backend::vk_if_made()
+    } else {
+        crate::backend::vk()
+    }
 }
 
 /// A title fence under vk: a slot of the backend's slab and the epoch of the

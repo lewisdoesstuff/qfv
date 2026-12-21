@@ -1133,7 +1133,11 @@ pub(crate) mod reference {
     }
 
     fn hit_distance(i: &Inputs, use_b: bool, x: u32, y: u32, rough: f32, has_hit: bool) -> f32 {
-        if !has_hit || !(rough < ROUGH_CUTOFF) || i.hit_size[0] == 0 || i.hit_size[1] == 0 {
+        if !has_hit
+            || rough.partial_cmp(&ROUGH_CUTOFF) != Some(std::cmp::Ordering::Less)
+            || i.hit_size[0] == 0
+            || i.hit_size[1] == 0
+        {
             return SKY_HIT;
         }
         let has_depth = i.flags & super::F_DEPTH != 0;
