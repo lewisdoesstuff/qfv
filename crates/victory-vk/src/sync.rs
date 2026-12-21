@@ -1541,13 +1541,13 @@ pub fn lost(call: &'static str) {
     }
 }
 
-/// `VICTORY_VK_EXIT_ON_LOST=1` (main/Neon 12-03: run 1130 kept calling
-/// Vulkan for 31 s after the loss; run 1134 wedged the PC): once the fault
-/// report is written, the process ends at once with code
+/// `VICTORY_VK_EXIT_ON_LOST` (default on; `=0` off; main/Neon 12-03: run 1130
+/// kept calling Vulkan for 31 s after the loss; run 1134 wedged the PC): once
+/// the fault report is written, the process ends at once with code
 /// [`EXIT_ON_LOST_CODE`], running no destructors, DLL detach or Vulkan teardown.
 pub fn exit_on_lost() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_EXIT_ON_LOST").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var("VICTORY_VK_EXIT_ON_LOST").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// The process's exit code under [`exit_on_lost`].

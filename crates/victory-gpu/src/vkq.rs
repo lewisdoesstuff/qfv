@@ -1928,15 +1928,13 @@ mod coalesce {
             /// AGENTS.md "Disk": D: keeps 20 GB free.
             const MIN_FREE: u64 = 20 << 30;
 
-            /// `VICTORY_VK_PIPE_HANG_DUMP` (a directory, default
-            /// `D:/victory-data/dumps`; `0`: none)`/pipe-hang-<pid>.dmp`: the
-            /// threads, their stacks and the modules (a few MB), unless the
-            /// volume has under 20 GB free.
+            /// `VICTORY_VK_PIPE_HANG_DUMP` (a directory; unset or `0`: none)
+            /// `/pipe-hang-<pid>.dmp`: the threads, their stacks and the
+            /// modules (a few MB), unless the volume has under 20 GB free.
             pub(super) fn write() -> Option<PathBuf> {
                 let dir = match std::env::var("VICTORY_VK_PIPE_HANG_DUMP") {
-                    Ok(v) if v.trim() == "0" => return None,
-                    Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
-                    _ => PathBuf::from("D:/victory-data/dumps"),
+                    Ok(v) if !v.trim().is_empty() && v.trim() != "0" => PathBuf::from(v.trim()),
+                    _ => return None,
                 };
                 let free = free_bytes(&dir);
                 if free.is_none_or(|f| f < MIN_FREE) {

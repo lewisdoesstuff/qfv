@@ -24,7 +24,6 @@ use crate::graphics::DEFAULT_RENDER_SCALE_PCT;
 pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_RES_SHRINK_FRAMES", "20"),
     ("VICTORY_VK_BREADCRUMBS", "0"),
-    ("VICTORY_VK_EXIT_ON_LOST", "1"),
     ("VICTORY_VK_CMD_POOL", "release"),
     ("VICTORY_VK_CLASS_C", "1"),
     ("VICTORY_VK_RES_HIGH", "90"),
@@ -42,12 +41,10 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_MAGENTA_WATCH", "0"),
     ("VICTORY_WAVE_SELECTIVE_SKIPS", "1"),
     ("VICTORY_VK_RV_RING", "global"),
-    ("VICTORY_VK_ADDR_REPORT", "1"),
     ("VICTORY_VK_QUEUE_MODE", "async_compute"),
     ("VICTORY_VK_KEPT_MIPS_MB", "1536"),
     ("VICTORY_VK_TEX_RETIRE_FRAMES", "12"),
     ("VICTORY_VK_TEX_RETIRE_DROPS", "128"),
-    ("VICTORY_VK_PIPE_HANG_DUMP", "0"),
 ];
 
 /// The validated Vulkan profile ([`VK_DEFAULTS`]).

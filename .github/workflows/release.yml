@@ -73,7 +73,7 @@ jobs:
           }
           Write-Host "Fetched PGO profile ($size bytes)."
           "PGO_PATH=$pgoPath" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "PGO_RUSTFLAGS=-Ctarget-cpu=x86-64-v3 -Cprofile-use=$pgoPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "PGO_RUSTFLAGS=-Ctarget-cpu=x86-64-v3 -Cprofile-use=$pgoPath -Cllvm-args=-no-pgo-warn-mismatch" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Build runtime (release-thin, x86-64-v3 + PGO)
         env:
           RUSTFLAGS: ${{ env.PGO_RUSTFLAGS }}
