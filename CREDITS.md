@@ -102,7 +102,8 @@ model-checked tests in `victory-mem` only. The launcher UI uses
 **[Rune](https://github.com/anomalyco/rune)** (MIT, Anomaly) and bundles the
 **Geist** / **Geist Mono** fonts (SIL Open Font License 1.1; see
 `apps/victory-launcher/assets/fonts/OFL.txt`), with the cursive `QFV` mark
-geometry derived from **Playwrite** (SIL Open Font License 1.1).
+geometry derived from **Kaushan Script** (Copyright © 2011 Pablo Impallari and
+Igino Marini, SIL Open Font License 1.1).
 
 Other software and references:
 

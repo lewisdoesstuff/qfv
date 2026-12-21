@@ -1,6 +1,10 @@
 <div align="center">
 
-# QFV
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/qfv-mark-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/qfv-mark-light.svg">
+  <img alt="QFV" src="docs/qfv-mark-dark.svg" width="240">
+</picture>
 
 **A native Vulkan Windows runtime for Xbox Series X|S software.**
 
