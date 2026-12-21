@@ -224,7 +224,7 @@ mod tests {
             "\\device\\h\\victory-cache\\vk-launcher\\pipelines.bin"
         ));
         assert!(!is_driver_cache(
-            "\\device\\h\\games\\gta6\\game_scarlett_master.exe"
+            "\\device\\h\\games\\title\\game_scarlett_master.exe"
         ));
     }
 }

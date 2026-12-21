@@ -94,7 +94,7 @@ mod gate;
 pub mod hdr;
 /// Input-to-present latency telemetry (`VICTORY_INPUT_LATENCY_LOG=1`).
 pub mod input_latency;
-/// Native GTA VI-styled in-game settings menu (`F1` to open/close).
+/// Native pause-drawer-styled in-game settings menu (`F1` to open/close).
 #[cfg(windows)]
 pub mod menu;
 /// Alt+Enter borderless toggle and `VICTORY_FIT_MONITOR`.

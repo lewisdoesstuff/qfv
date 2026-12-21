@@ -1,6 +1,6 @@
-//! Native GTA VI-styled premultiplied RGBA8 renderer for the in-game menu.
+//! Native pause-drawer-styled premultiplied RGBA8 renderer for the in-game menu.
 //!
-//! Visual grammar modeled directly on GTA VI's Pause Drawer + Settings UI:
+//! Visual grammar:
 //! - Full-height left translucent charcoal-indigo drawer (`~52%` of width,
 //!   clamped on ultrawide so proportions stay crisp from 720p to 4K/32:9),
 //!   leaving the right side open over the live 3D game.
@@ -149,7 +149,7 @@ pub(crate) fn render(w: u32, h: u32, dst: &mut [u8], input: &FrameInput<'_>) -> 
         );
     }
 
-    // 4. GTA VI slanted parallelogram tab bar (`LB` [TAB] [TAB] [TAB] [TAB] `RB`).
+    // 4. Slanted parallelogram tab bar (`LB` [TAB] [TAB] [TAB] [TAB] `RB`).
     let tab_y = top_y + mark_h + px(28);
     let tab_h = px(42).max(24);
     let slant = px(9).max(4);
@@ -249,8 +249,8 @@ pub(crate) fn render(w: u32, h: u32, dst: &mut [u8], input: &FrameInput<'_>) -> 
         let hovered = input.hover_row == Some(row_idx) && !selected;
 
         if selected {
-            // Signature GTA VI sharp-cornered diagonal white-to-grey sheen bar.
-            c.draw_gta_active_bar(content_x, ry, row_w, row_h);
+            // Sharp-cornered diagonal white-to-grey sheen highlight bar.
+            c.draw_active_bar(content_x, ry, row_w, row_h);
             // Crisp Vice Rose left vertical accent tick (from Map rail motif).
             c.fill_rect(content_x, ry, px(4).max(2), row_h, VICE_ROSE);
         } else {
@@ -421,7 +421,7 @@ pub(crate) fn render(w: u32, h: u32, dst: &mut [u8], input: &FrameInput<'_>) -> 
         });
     }
 
-    // Thin vertical scrollbar matching GTA VI's Settings screen.
+    // Thin vertical scrollbar.
     if has_scroll {
         let sb_x = content_x + row_w + sb_gap;
         let sb_h = visible_rows as i32 * row_h;
@@ -463,7 +463,7 @@ pub(crate) fn render(w: u32, h: u32, dst: &mut [u8], input: &FrameInput<'_>) -> 
         );
     }
 
-    // 7. Bottom-right GTA VI action prompt strip over the live viewport.
+    // 7. Bottom-right action prompt strip over the live viewport.
     let prompt_y = hi - px(58);
     let prompt_sz = px(22).max(13);
     let badge_h = px(28).max(18);
@@ -620,9 +620,9 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// GTA VI signature sharp-cornered active highlight bar: crisp pure white
-    /// on the left ~52%, diagonal sheen feathering to translucent silver-grey.
-    fn draw_gta_active_bar(&mut self, x: i32, y: i32, rw: i32, rh: i32) {
+    /// Sharp-cornered active highlight bar: crisp pure white on the left ~52%,
+    /// diagonal sheen feathering to translucent silver-grey.
+    fn draw_active_bar(&mut self, x: i32, y: i32, rw: i32, rh: i32) {
         let x0 = x.max(0);
         let y0 = y.max(0);
         let x1 = (x + rw).min(self.w as i32);
@@ -636,7 +636,7 @@ impl<'a> Canvas<'a> {
             let v = (py - y) as f32 * inv_h;
             for px in x0..x1 {
                 let u = (px - x) as f32 * inv_w;
-                // Diagonal sheen ramp matching frame-6061.png & frame-6361.png.
+                // Diagonal sheen ramp.
                 let diag = u + (0.5 - v) * 0.10;
                 let t = ((diag - 0.50) / 0.50).clamp(0.0, 1.0);
                 let s = t * t * (3.0 - 2.0 * t);
@@ -651,8 +651,7 @@ impl<'a> Canvas<'a> {
         self.fill_rect(x + rw - 1, y, 1, rh, [255, 255, 255, 110]);
     }
 
-    /// Slanted parallelogram tab (positive `slant` leans top edge right, matching
-    /// GTA VI's Settings tab bar).
+    /// Slanted parallelogram tab (positive `slant` leans top edge right).
     fn fill_parallelogram(
         &mut self,
         x: i32,
@@ -724,7 +723,7 @@ impl<'a> Canvas<'a> {
 
     fn draw_prompt_badge(&mut self, x: i32, y: i32, rw: i32, rh: i32, key: &str, font_sz: i32) {
         let r = (rh / 2).min(14);
-        // Subtle dark outer halo + crisp white pill matching GTA VI prompt icons.
+        // Subtle dark outer halo + crisp white pill for prompt icons.
         self.fill_rounded_rect(x - 1, y - 1, rw + 2, rh + 2, r + 1, [10, 12, 18, 200]);
         self.fill_rounded_rect(x, y, rw, rh, r, WHITE);
         let tw = self.measure_text(key, FontKind::CondensedBold, font_sz);
@@ -797,8 +796,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Strokes our cursive `QFV` brand mark as a crisp thin outline (matching
-    /// GTA VI's pink outlined `VI` header mark).
+    /// Strokes our cursive `QFV` brand mark as a crisp thin outline.
     fn draw_qfv_outline(&mut self, x: i32, y: i32, mw: i32, mh: i32, stroke: f32, col: [u8; 4]) {
         let edges = parse_qfv_outline_edges();
         for &[u0, v0, u1, v1] in edges {

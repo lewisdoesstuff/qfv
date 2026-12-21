@@ -225,8 +225,13 @@ set.
 ## Documentation
 
 - [docs/dlss.md](docs/dlss.md): NVIDIA DLSS Super Resolution setup and switches.
+- [docs/ultrawide.md](docs/ultrawide.md): ultrawide (`21:9`, `32:9`) aspect-ratio support and switches.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be stored
   in the repository, and how that is enforced.
+
+Press **`F1`** in-game to open the live settings overlay (DLSS Super
+Resolution / Ray Reconstruction / Frame Generation, VSync, FPS limit, HDR paper
+white, overlay, input, and graphics settings).
 
 ## Credits
 
@@ -322,12 +327,17 @@ hashes in those comments identify the exact revisions.
 
 ### Libraries and tools
 
-Rust crates (see `Cargo.toml` and `Cargo.lock`): `ash` (Vulkan bindings,
-MIT OR Apache-2.0), `libloading` (ISC), `windows` and `windows-sys`, `object`,
-`blake3`, `twox-hash` (MIT), `zlib-rs` (Zlib), `opus-pure` (BSD-3-Clause),
-`mimalloc`, `memchr`, `clap`, `serde`, `toml`, `tracing` and
-`tracing-subscriber`, `anyhow`, `thiserror`, `walkdir` and `tempfile`. `loom`
-is used for model-checked tests in `victory-mem` only.
+Rust crates (see `Cargo.toml`, `Cargo.lock`, and
+`apps/victory-launcher/Cargo.toml`): `ash` (Vulkan bindings, MIT OR Apache-2.0),
+`libloading` (ISC), `windows` and `windows-sys`, `object`, `blake3`, `twox-hash`
+(MIT), `zlib-rs` (Zlib), `opus-pure` (BSD-3-Clause), `mimalloc`, `memchr`,
+`clap`, `serde`, `toml`, `tracing` and `tracing-subscriber`, `anyhow`,
+`thiserror`, `walkdir`, `tempfile`, and `rfd` (MIT). `loom` is used for
+model-checked tests in `victory-mem` only. The launcher UI uses
+**[Rune](https://github.com/anomalyco/rune)** (MIT, Anomaly) and bundles the
+**Geist** / **Geist Mono** fonts (SIL Open Font License 1.1; see
+`apps/victory-launcher/assets/fonts/OFL.txt`), with the cursive `QFV` mark
+geometry derived from **Playwrite** (SIL Open Font License 1.1).
 
 Other software and references:
 

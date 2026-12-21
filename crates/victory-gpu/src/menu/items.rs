@@ -1,4 +1,4 @@
-//! Settings catalog for the in-game menu: four GTA VI-style tabs
+//! Settings catalog for the in-game menu: four tabs
 //! (`UPSCALING`, `DISPLAY`, `GRAPHICS`, `INPUT`), live runtime getters/setters,
 //! optional live RAGE9 memory hooks, and launcher / `settings.xml` persistence.
 

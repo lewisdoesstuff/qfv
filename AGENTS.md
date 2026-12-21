@@ -1,7 +1,6 @@
-# Rules for agents working on VIctory (this private build)
+# Rules for agents working on QFV
 
-The full rules live in **`D:\src\victory-notes\AGENTS.md`**. Read that file first; this copy is only a pointer, so it can't go stale.
-
-The two rules that must be visible even without it:
-- Private only: never push, fork, or open issues or PRs. Never comment on GitHub, and never post logs or code anywhere.
-- Don't decrypt `gameos.xvd` or extract console keys. Nothing decrypted leaves this PC, and nothing from the game goes into this repo (`docs/asset-policy.md`).
+- **Asset policy (`docs/asset-policy.md`):** Never commit proprietary game assets, decrypted files, executable bytes/strings, screenshots, or unscrubbed run logs to this repository. Keep git hooks enabled (`cargo xtask install-hooks`) and never bypass `cargo xtask policy`.
+- **Console keys & system images:** Never decrypt `gameos.xvd` or extract console keys.
+- **Licensing (`LICENSE`):** This repository is licensed under **GPL-3.0-or-later**. Audit third-party code before porting, verify license compatibility, and cite source repository and commit in the commit message and `README.md`.
+- **Builds & formatting:** Run `cargo fmt --all` before committing and keep `cargo test --workspace` passing without external game data.

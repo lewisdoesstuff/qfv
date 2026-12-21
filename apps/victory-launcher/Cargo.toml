@@ -19,9 +19,8 @@ publish = false
 
 [features]
 # Rune's headless command line in a release exe (`--snap out.png --scene x`,
-# `--tree`, `--script`): how the screenshots under
-# `victory-notes/scratch/rune-launcher-shots` are made. Debug builds have it
-# without the feature. Off by default: the shipped exe parses no Rune flags.
+# `--tree`, `--script`) for taking scripted launcher screenshots. Debug builds
+# have it without the feature. Off by default: the shipped exe parses no Rune flags.
 tooling = ["rune/tooling"]
 
 [dependencies]

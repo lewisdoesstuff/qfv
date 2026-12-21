@@ -1,4 +1,4 @@
-//! In-game GTA VI-styled settings menu (`F1` to open/close; `VICTORY_MENU=0`
+//! In-game settings menu (`F1` to open/close; `VICTORY_MENU=0`
 //! disables it completely).
 //!
 //! While closed, [`is_open`] is a single relaxed atomic load and [`flip_step`]
@@ -8,7 +8,7 @@
 //!   navigation events to [`feed_gamepad`].
 //! - `window_mode::handle` routes `F1` (toggle), keyboard navigation, mouse
 //!   hover/click/drag, and scroll wheel to [`handle_window_message`].
-//! - [`flip_step`] rasterizes the GTA VI-styled translucent drawer ONLY when
+//! - [`flip_step`] rasterizes the translucent drawer ONLY when
 //!   state changes (`version` bumped) and composites it on top of every flip
 //!   (both SDR and HDR10, and every DLSS Frame Generation frame).
 
