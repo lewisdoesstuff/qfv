@@ -49,28 +49,22 @@ jobs:
       - name: Fetch PGO profile
         shell: pwsh
         env:
-          PGO_PROFDATA_URL: ${{ secrets.PGO_PROFDATA_URL }}
-          PGO_PROFDATA_AUTH: ${{ secrets.PGO_PROFDATA_AUTH }}
+          GH_TOKEN: ${{ secrets.PGO_PROFDATA_TOKEN }}
         run: |
           $isTag = $env:GITHUB_REF -like "refs/tags/v*"
-          if (-not $env:PGO_PROFDATA_URL) {
+          if (-not $env:GH_TOKEN) {
             if ($isTag) {
-              Write-Error "PGO_PROFDATA_URL secret is required for tagged releases."
+              Write-Error "PGO_PROFDATA_TOKEN secret is required for tagged releases."
               exit 1
             }
-            Write-Host "PGO_PROFDATA_URL not configured; building without PGO."
+            Write-Host "PGO_PROFDATA_TOKEN not configured; building without PGO."
             "PGO_RUSTFLAGS=-Ctarget-cpu=x86-64-v3" | Out-File -FilePath $env:GITHUB_ENV -Append
             exit 0
           }
           $pgoPath = (Join-Path $env:RUNNER_TEMP "qfv.profdata") -replace '\\', '/'
-          $curlArgs = @("-sSLf", "-o", $pgoPath)
-          if ($env:PGO_PROFDATA_AUTH) {
-            $curlArgs += @("-H", "Authorization: $($env:PGO_PROFDATA_AUTH)")
-          }
-          $curlArgs += $env:PGO_PROFDATA_URL
-          & curl.exe @curlArgs
+          gh release download pgo-latest -R lewisdoesstuff/qfv-pgo -p qfv.profdata -O $pgoPath --clobber
           if ($LASTEXITCODE -ne 0) {
-            Write-Error "Failed to download PGO profile (curl exit $LASTEXITCODE)."
+            Write-Error "Failed to download qfv.profdata from lewisdoesstuff/qfv-pgo."
             exit 1
           }
           $size = (Get-Item $pgoPath).Length
