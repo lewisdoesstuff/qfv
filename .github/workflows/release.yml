@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Bundle label when running manually (does not publish a GitHub Release)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Build & Package Windows Release
+    needs: [verify]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchains
+        shell: pwsh
+        run: |
+          rustup toolchain install
+          Push-Location apps/victory-launcher
+          rustup toolchain install
+          Pop-Location
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/victory-launcher -> target
+          key: release-build
+      - name: Build runtime (release-thin, x86-64-v3)
+        env:
+          RUSTFLAGS: -Ctarget-cpu=x86-64-v3
+        run: cargo build --profile release-thin -p victory --locked
+      - name: Build diagnostics runtime (diag, x86-64-v3)
+        env:
+          RUSTFLAGS: -Ctarget-cpu=x86-64-v3
+        run: cargo build --profile diag -p victory --features diagnostics --locked
+      - name: Build launcher (release)
+        working-directory: apps/victory-launcher
+        run: cargo build --release --locked
+      - name: Package archives and SHA256SUMS
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } elseif ($env:INPUT_TAG) { $env:INPUT_TAG } else { "dev" }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          $relDir = "dist/qfv-$tag-windows-x64"
+          $diagDir = "dist/qfv-$tag-windows-x64-diag"
+          New-Item -ItemType Directory -Force -Path $relDir, $diagDir | Out-Null
+
+          Copy-Item target/release-thin/victory.exe $relDir/
+          Copy-Item apps/victory-launcher/target/release/victory-launcher.exe $relDir/
+          Copy-Item bindings.ini, README.md, CREDITS.md, LICENSE $relDir/
+
+          Copy-Item target/diag/victory.exe $diagDir/victory-diag.exe
+          Copy-Item README.md, CREDITS.md, LICENSE $diagDir/
+
+          $relZip = "dist/qfv-$tag-windows-x64.zip"
+          $diagZip = "dist/qfv-$tag-windows-x64-diag.zip"
+          Compress-Archive -Path "$relDir/*" -DestinationPath $relZip -Force
+          Compress-Archive -Path "$diagDir/*" -DestinationPath $diagZip -Force
+
+          $sums = @($relZip, $diagZip) | ForEach-Object {
+            $h = (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $(Split-Path $_ -Leaf)"
+          }
+          $sums | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+      - name: Upload release archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: qfv-${{ env.TAG }}-windows-x64
+          path: |
+            dist/qfv-${{ env.TAG }}-windows-x64.zip
+            dist/qfv-${{ env.TAG }}-windows-x64-diag.zip
+            dist/SHA256SUMS.txt
+          retention-days: 30
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $args = @(
+            "release", "create", $env:TAG,
+            "dist/qfv-$($env:TAG)-windows-x64.zip",
+            "dist/qfv-$($env:TAG)-windows-x64-diag.zip",
+            "dist/SHA256SUMS.txt",
+            "--title", "QFV $($env:TAG)",
+            "--generate-notes"
+          )
+          if ($env:TAG -match "-") {
+            $args += "--prerelease"
+          }
+          gh @args

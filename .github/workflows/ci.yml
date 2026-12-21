@@ -4,31 +4,140 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  fmt-and-policy:
+    name: Format & Asset Policy
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchains
+        shell: pwsh
+        run: |
+          rustup toolchain install
+          Push-Location apps/victory-launcher
+          rustup toolchain install
+          Pop-Location
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: xtask
+      - name: Check root formatting
+        run: cargo fmt --all -- --check
+      - name: Check launcher formatting
+        working-directory: apps/victory-launcher
+        run: cargo fmt -- --check
+      - name: Run asset policy check
+        run: cargo xtask policy
+      - name: Test xtask
+        run: cargo test -p xtask --locked
+
+  workspace-clippy:
+    name: Workspace Clippy
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ws-clippy
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy (all features / diagnostics)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  workspace-tests:
+    name: Workspace Tests
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      # The version and components pinned in rust-toolchain.toml.
-      - run: rustup toolchain install
+      - name: Install toolchain
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Clippy, diagnostics build
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      # Includes xtask's repository_passes_policy, the asset-policy check.
+        with:
+          key: ws-tests
       # Skip tests that require a physical Vulkan 1.4 / D3D12 GPU on headless CI runners.
-      - name: Tests
+      - name: Run CPU test suite
         run: cargo test --workspace --locked -- --skip ::gpu_ --skip ::vk_gpu_ --skip ::warp_
+
+  launcher:
+    name: Launcher (Clippy & Tests)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: apps/victory-launcher
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install launcher toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/victory-launcher -> target
+          key: launcher
+      - name: Clippy (default features)
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Clippy (all features / tooling)
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - name: Run launcher tests
+        run: cargo test --locked
+
+  build-binaries:
+    name: Build Release Artifacts
+    if: github.event_name != 'pull_request' && github.event_name != 'workflow_call'
+    needs: [fmt-and-policy, workspace-clippy, workspace-tests, launcher]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchains
+        shell: pwsh
+        run: |
+          rustup toolchain install
+          Push-Location apps/victory-launcher
+          rustup toolchain install
+          Pop-Location
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/victory-launcher -> target
+          key: build-release
+      - name: Build runtime (release-thin, x86-64-v3)
+        env:
+          RUSTFLAGS: -Ctarget-cpu=x86-64-v3
+        run: cargo build --profile release-thin -p victory --locked
+      - name: Build shader hot-reload DLL (diag)
+        run: cargo build --profile diag -p victory-shader-dll --locked
+      - name: Build launcher (release)
+        working-directory: apps/victory-launcher
+        run: cargo build --release --locked
+      - name: Stage artifact bundle
+        shell: pwsh
+        run: |
+          $stage = "dist/qfv-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release-thin/victory.exe $stage/
+          Copy-Item apps/victory-launcher/target/release/victory-launcher.exe $stage/
+          Copy-Item bindings.ini, README.md, CREDITS.md, LICENSE $stage/
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qfv-windows-x64
+          path: dist/qfv-windows-x64
+          retention-days: 14
