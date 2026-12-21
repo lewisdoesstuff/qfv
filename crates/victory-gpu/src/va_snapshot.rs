@@ -377,11 +377,31 @@ mod tests {
 
     #[test]
     fn a_walk_sees_a_new_commit() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const LEN: usize = 64 << 20;
         let before = Snapshot::take();
-        let v = vec![1u8; 64 << 20];
+        // SAFETY: private test allocation, freed before return.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!ptr.is_null());
+        let base = ptr as usize;
+        // SAFETY: `LEN` committed writable bytes at `ptr`.
+        unsafe { std::ptr::write_bytes(ptr as *mut u8, 1, LEN) };
         let after = Snapshot::take();
-        let total = |s: &Snapshot| s.allocs.values().map(|a| a.commit).sum::<usize>();
-        assert!(total(&after) >= total(&before) + (60 << 20));
-        drop(v);
+        assert!(!before.allocs.contains_key(&base));
+        assert!(
+            after.allocs.get(&base).is_some_and(|a| a.commit >= LEN),
+            "walk missed new 64 MiB commit at {base:#x}"
+        );
+        // SAFETY: frees the allocation from `VirtualAlloc` above.
+        unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
     }
 }

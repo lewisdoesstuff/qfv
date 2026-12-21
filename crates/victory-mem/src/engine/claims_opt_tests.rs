@@ -431,10 +431,12 @@ fn race_with(opt: bool, flip: bool) {
     back_pages(&e, PAGES, PAGES);
     let runs: Vec<PhysRange> = (0..PAGES).map(whole).collect();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = Arc::new(std::sync::Barrier::new(4));
     let readers: Vec<_> = (0..3u32)
         .map(|t| {
-            let (e, stop) = (e.clone(), stop.clone());
+            let (e, stop, started) = (e.clone(), stop.clone(), started.clone());
             std::thread::spawn(move || {
+                started.wait();
                 let mut i = t;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     if flip {
@@ -446,6 +448,7 @@ fn race_with(opt: bool, flip: bool) {
             })
         })
         .collect();
+    started.wait();
     let pages = claim_pages(&runs);
     const CLAIMS: u64 = 4_000;
     for k in 1..=CLAIMS {
@@ -458,6 +461,13 @@ fn race_with(opt: bool, flip: bool) {
         } else {
             e.claim_runs_old(&runs, ep, &[]);
         }
+        if k % 256 == 0 {
+            std::thread::yield_now();
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fetches.0.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for r in readers {
