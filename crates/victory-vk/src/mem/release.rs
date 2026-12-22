@@ -208,23 +208,17 @@ fn report_final_violations(engine: &victory_mem::Engine) {
 /// loses its backing instead of being hashed, pushed and re-armed. A list or descriptor that names it again backs and fills it
 /// before it runs.
 fn tex_sparse_bypass_on() -> bool {
-    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let env = *ENV.get_or_init(|| match std::env::var("VICTORY_VK_TEX_SPARSE_BYPASS") {
-        Ok(v) if v.trim() == "1" || v.trim().eq_ignore_ascii_case("on") => Some(true),
-        Ok(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("off") => Some(false),
-        _ => None,
-    });
-    let on = env.unwrap_or_else(super::tight_vram);
-    static SAID: std::sync::Once = std::sync::Once::new();
-    if on {
-        SAID.call_once(|| {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_TEX_SPARSE_BYPASS").is_ok_and(|v| v.trim() == "1");
+        if on {
             tracing::info!(
                 frames = tex_sparse_bypass_frames(),
                 "vk memory path: texture-only class B pages leave the sparse pool (VICTORY_VK_TEX_SPARSE_BYPASS)"
             );
-        });
-    }
-    on
+        }
+        on
+    })
 }
 
 /// `VICTORY_VK_TEX_SPARSE_BYPASS_FRAMES=<n>` (default 20): frames since a
