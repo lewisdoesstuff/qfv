@@ -428,27 +428,25 @@ fn stats(s: &App, job: &progress::Job) -> Vec<(&'static str, String, bool)> {
                 "Pipelines",
                 match (w.made, w.last) {
                     (Some(m), _) => pair(m.made, m.total),
+                    // Pass 1's `vk warm` counts queued records, not completed ones;
+                    // show 0 / total until `vk made` reports real completions.
+                    (None, Some(t)) if w.pass <= 1 => pair(0, t.total),
                     (None, Some(t)) => pair(t.done, t.total),
                     (None, None) => w.listed.map_or_else(dash, group),
                 },
                 false,
             ));
+            let (rate, eta_s) = w.rate_and_eta();
             out.push((
                 "Speed",
-                w.last
-                    .filter(|t| t.rate > 0.0)
-                    .map_or_else(dash, |t| format!("{:.1} /s", t.rate)),
+                rate.filter(|&r| r > 0.0)
+                    .map_or_else(dash, |r| format!("{r:.1} /s")),
                 false,
             ));
-            let left = match (w.made, w.last) {
-                _ if w.summary.is_some() => Some("done".to_owned()),
-                (Some(m), Some(t)) if t.elapsed_s > 0.0 && m.made > 0 => {
-                    Some(eta(
-                        m.total.saturating_sub(m.made) as f64 * t.elapsed_s / m.made as f64
-                    ))
-                }
-                (None, Some(t)) => Some(eta(t.eta_s)),
-                _ => None,
+            let left = if w.summary.is_some() {
+                Some("done".to_owned())
+            } else {
+                eta_s.map(eta)
             };
             out.push(("Time left", left.unwrap_or_else(dash), false));
         }

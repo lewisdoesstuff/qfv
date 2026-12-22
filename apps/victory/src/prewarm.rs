@@ -163,8 +163,14 @@ impl Progress {
                 && let Some((m, t)) = counts.split_once('/')
                 && let Some((_, c)) = core.split_once('/')
             {
-                self.made = m.trim().parse().unwrap_or(self.made);
-                self.total = t.trim().parse().unwrap_or(self.total);
+                let new_total = t.trim().parse().unwrap_or(self.total);
+                let new_made = m.trim().parse().unwrap_or(self.made);
+                self.made = if new_total == self.total {
+                    new_made.max(self.made)
+                } else {
+                    new_made
+                };
+                self.total = new_total;
                 self.core = c.trim().parse().unwrap_or(self.core);
                 self.reading = false;
             }

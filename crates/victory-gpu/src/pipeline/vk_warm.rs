@@ -661,6 +661,7 @@ pub fn run(
         core_said: false,
     };
     let mut stop = false;
+    (ctl.made)(mon.made());
 
     std::thread::scope(|s| {
         for _ in 0..threads {

@@ -49,6 +49,11 @@ pub enum Event {
     },
     /// `vk book      no created PSOs recorded yet`
     NoPsoBook,
+    /// `vk resume    an earlier warm of this queue made its first <from> of <total> records`
+    Resumed {
+        from: usize,
+        total: usize,
+    },
     /// The closing summary.
     Summary(String),
     /// `vk made`: pipelines made, of the list, and of its core.
@@ -148,6 +153,15 @@ pub fn parse(line: &str) -> Option<Event> {
     if line.starts_with("vk archive") {
         return Some(Event::Archive);
     }
+    if let Some(rest) = line.strip_prefix("vk resume") {
+        let (_, rest) = rest.split_once("made its first ")?;
+        let (from, rest) = rest.split_once(" of ")?;
+        let (total, _) = rest.split_once(" records")?;
+        return Some(Event::Resumed {
+            from: num(from)?,
+            total: num(total)?,
+        });
+    }
     if let Some(rest) = line.strip_prefix("vk book") {
         return rest
             .contains("no created PSOs recorded yet")
@@ -236,6 +250,8 @@ pub struct Warm {
     pub created: usize,
     /// `vk book      no created PSOs recorded yet` was printed.
     pub no_pso_book: bool,
+    /// Records already completed before this resumed run started (`vk resume`).
+    pub resumed_from: usize,
 }
 
 /// How many pipelines are made, of the list and of its core.
@@ -256,12 +272,22 @@ impl Warm {
                 core_made,
                 core,
             }) => {
+                // Keep counts monotonic if a child batch splits and retries.
+                let (made, core_made) = match self.made {
+                    Some(prev) if prev.total == total => {
+                        (made.max(prev.made), core_made.max(prev.core_made))
+                    }
+                    _ => (made, core_made),
+                };
                 self.made = Some(Made {
-                    made,
+                    made: made.min(total),
                     total,
-                    core_made,
+                    core_made: core_made.min(core),
                     core,
-                })
+                });
+            }
+            Some(Event::Resumed { from, .. }) => {
+                self.resumed_from = from;
             }
             Some(Event::CoreReady) => self.core_said = true,
             Some(Event::Tick(t)) => {
@@ -337,6 +363,25 @@ impl Warm {
         }
     }
 
+    /// Compile rate (pipelines/s) and estimated seconds remaining, measured
+    /// from pipelines actually completed during this run (excluding any
+    /// `resumed_from` records already finished before resume).
+    pub fn rate_and_eta(&self) -> (Option<f64>, Option<f64>) {
+        if let (Some(m), Some(t)) = (self.made, self.last) {
+            let made_here = m.made.saturating_sub(self.resumed_from);
+            if t.elapsed_s > 0.0 && made_here > 0 {
+                let rate = made_here as f64 / t.elapsed_s;
+                let left = m.total.saturating_sub(m.made) as f64 / rate;
+                return (Some(rate), Some(left));
+            }
+            return (None, None);
+        }
+        match self.last {
+            Some(t) if t.rate > 0.0 => (Some(t.rate), Some(t.eta_s)),
+            _ => (None, None),
+        }
+    }
+
     /// One line for under the bar.
     pub fn status(&self) -> String {
         if let Some(s) = &self.summary {
@@ -347,11 +392,8 @@ impl Warm {
         }
         if let Some(m) = self.made {
             let left = self
-                .last
-                .map(|t| t.elapsed_s)
-                .filter(|&e| e > 0.0 && m.made > 0)
-                .map(|e| m.total.saturating_sub(m.made) as f64 * e / m.made as f64);
-            let left = left
+                .rate_and_eta()
+                .1
                 .map(|s| format!(", ~{} left", eta(s)))
                 .unwrap_or_default();
             if self.core_ready() {
@@ -748,6 +790,21 @@ mod tests {
         n.feed("vk made      10/100 made, core 0/0");
         assert!(!n.core_ready());
         assert_eq!(n.core_mark(), None);
+        // Batch retry / bisection cannot move the made count backwards.
+        n.feed("vk made      40/100 made, core 0/0");
+        n.feed("vk made      12/100 made, core 0/0");
+        assert_eq!(n.made.unwrap().made, 40);
+        // Resumed runs compute rate and ETA from work done in this run, not prior progress.
+        let mut r = Warm::default();
+        r.feed("vk resume    an earlier warm of this queue made its first 1000 of 2000 records: going on from there");
+        r.feed("vk warm      1000/2000 asked or made, pool busy 0 (0.0 s, 0.0/s, ~0 s left)");
+        r.feed("vk made      1000/2000 made, core 1000/1000");
+        assert_eq!(r.rate_and_eta(), (None, None));
+        r.feed("vk warm      1100/2000 asked or made, pool busy 0 (10.0 s, 10.0/s, ~90 s left)");
+        r.feed("vk made      1100/2000 made, core 1000/1000");
+        let (rate, left) = r.rate_and_eta();
+        assert!((rate.unwrap() - 10.0).abs() < 1e-6);
+        assert!((left.unwrap() - 90.0).abs() < 1e-6);
     }
 
     #[test]

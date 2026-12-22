@@ -490,8 +490,20 @@ fn run_batched(
     };
     let last_said = std::cell::Cell::new(None::<std::time::Instant>);
     let last_made = std::cell::Cell::new(usize::MAX);
+    let high_water = std::cell::Cell::new(0usize);
+    let start_from = std::cell::Cell::new(None::<usize>);
     let made = |n: usize| {
-        let n = n.min(total);
+        let clamped = n.min(total);
+        let from = match start_from.get() {
+            Some(f) => f,
+            None => {
+                start_from.set(Some(clamped));
+                clamped
+            }
+        };
+        // Never go backwards if a failed/hung batch is split and retried.
+        let n = clamped.max(high_water.get());
+        high_water.set(n);
         // Every two seconds or so, and the end at once.
         let due = last_said
             .get()
@@ -503,8 +515,17 @@ fn run_batched(
         last_made.set(n);
         last_said.set(Some(std::time::Instant::now()));
         let elapsed = started.elapsed().as_secs_f64();
-        let rate = n as f64 / elapsed.max(0.001);
-        let left = total.saturating_sub(n) as f64 / rate.max(1e-9);
+        let made_here = n.saturating_sub(from);
+        let rate = if made_here > 0 {
+            made_here as f64 / elapsed.max(0.001)
+        } else {
+            0.0
+        };
+        let left = if rate > 0.0 {
+            total.saturating_sub(n) as f64 / rate
+        } else {
+            0.0
+        };
         say!(
             "vk warm      {n}/{total} asked or made, pool busy 0 ({elapsed:.1} s, {rate:.1}/s, ~{left:.0} s left)"
         );
