@@ -46,6 +46,10 @@ pub(crate) struct Item {
     pub unmapped_src_bytes: u64,
     /// Residency may swap this image (sampled-only usage).
     pub eligible: bool,
+    /// Max resident width/height (`max(w, h) >> first_level`) for budget breakdown.
+    pub res_max_dim: u32,
+    /// Managed by `mips` handles (`TexKey::Handle`).
+    pub is_handle: bool,
     // ---- WP-M25: superseded textures ----
     /// Set by [`analyse`]: not the newest of its overlap cluster (the cluster
     /// buckets' "old").
@@ -169,6 +173,8 @@ pub(crate) struct Report {
     /// WP-M25: set by the caller from [`tally`] once the old textures' slots
     /// and last uses are read.
     pub sup: Superseded,
+    /// Bytes by category: `[non_elig, elig_2k+, elig_1k, elig_512, elig_<512, handles]`.
+    pub split_bytes: [u64; 6],
 }
 
 /// WP-M25: the superseded-texture figures of `items` at clock `now`. Reads
@@ -271,6 +277,7 @@ pub(crate) fn analyse(items: &mut [Item]) -> Report {
             r.no_source += 1;
         }
         r.image_bytes += it.image_bytes;
+        add_split(&mut r.split_bytes, it);
         if it.unmapped_src_bytes > 0 {
             r.unmapped_textures += 1;
             r.unmapped_src_bytes += it.unmapped_src_bytes;
@@ -340,9 +347,27 @@ pub(crate) fn analyse_lean(items: &mut [Item]) -> Report {
             r.no_source += 1;
         }
         r.image_bytes += it.image_bytes;
+        add_split(&mut r.split_bytes, it);
     }
     mark_superseded(items);
     r
+}
+
+fn add_split(split: &mut [u64; 6], it: &Item) {
+    if it.is_handle {
+        split[5] += it.image_bytes;
+    }
+    if !it.eligible {
+        split[0] += it.image_bytes;
+    } else if it.res_max_dim >= 2048 {
+        split[1] += it.image_bytes;
+    } else if it.res_max_dim >= 1024 {
+        split[2] += it.image_bytes;
+    } else if it.res_max_dim >= 512 {
+        split[3] += it.image_bytes;
+    } else {
+        split[4] += it.image_bytes;
+    }
 }
 
 const MB: u64 = 1 << 20;
@@ -417,7 +442,7 @@ pub(crate) fn format_line(
         ages(&s.retirable_by_age),
     );
     format!(
-        "vk texture budget: made {} so far, released by the title {}, retired {}; live {} (resource keys {}, placed keys {}, no source {}), images {} MB | \
+        "vk texture budget: made {} so far, released by the title {}, retired {}; live {} (resource keys {}, placed keys {}, no source {}), images {} MB (split: non_elig={}MB 2k+={}MB 1k={}MB 512={}MB <512={}MB handles={}MB) | \
          overlapping live sources: same shape [{}]; same range in two formats [{}]; other [{}] | \
          superseded: {} | \
          levels held over unmapped pages: {} textures, {} MB of source, ~{} MB of image (~{} MB in textures residency may swap) | \
@@ -432,6 +457,12 @@ pub(crate) fn format_line(
         r.placed,
         r.no_source,
         r.image_bytes / MB,
+        r.split_bytes[0] / MB,
+        r.split_bytes[1] / MB,
+        r.split_bytes[2] / MB,
+        r.split_bytes[3] / MB,
+        r.split_bytes[4] / MB,
+        r.split_bytes[5] / MB,
         b(&r.same_shape),
         b(&r.format_dup),
         b(&r.other),

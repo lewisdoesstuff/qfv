@@ -118,7 +118,7 @@ pub fn cap_bytes() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse().ok())
     });
-    let default_mb = if crate::mem::tight_vram() { 192 } else { 1024 };
+    let default_mb = if crate::mem::tight_vram() { 96 } else { 1024 };
     env.unwrap_or(default_mb) << 20
 }
 
@@ -158,7 +158,7 @@ pub fn min_hold() -> Duration {
             .and_then(|v| v.trim().parse().ok())
     });
     let default_ms = if crate::mem::tight_vram() {
-        12_000
+        6_000
     } else {
         30_000
     };

@@ -2122,13 +2122,18 @@ mod host {
         /// WDDM paged. Only idle BLASes (no TLAS for `BLAS_IDLE_FRAMES`)
         /// go, as under the normal cap; one named again is built again.
         fn pressure_cap_mb() -> u64 {
-            static CAP: OnceLock<u64> = OnceLock::new();
-            *CAP.get_or_init(|| {
+            static ENV: OnceLock<Option<u64>> = OnceLock::new();
+            let env = *ENV.get_or_init(|| {
                 std::env::var("VICTORY_VK_RT_BLAS_PRESSURE_CAP_MB")
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(192)
-            })
+            });
+            let default_mb = if victory_vk::mem::tight_vram() {
+                128
+            } else {
+                192
+            };
+            env.unwrap_or(default_mb)
         }
 
         /// The BLAS LRU cap for a sweep: `normal` (0: no idle eviction at

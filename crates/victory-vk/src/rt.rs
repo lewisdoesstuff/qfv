@@ -845,14 +845,31 @@ const ACCEL_OFFSET_ALIGN: u64 = 256;
 const ACCEL_SMALL_CLASS_MAX: u64 = 256 << 10;
 const ACCEL_SMALL_SLAB_BYTES: u64 = 8 << 20;
 const ACCEL_SLAB_BYTES: u64 = 16 << 20;
+const ACCEL_SMALL_SLAB_BYTES_TIGHT: u64 = 4 << 20;
+const ACCEL_SLAB_BYTES_TIGHT: u64 = 8 << 20;
 /// Allocations larger than this use a dedicated `dev.buffer(...)`.
 const ACCEL_SLAB_MAX_ALLOC: u64 = 8 << 20;
 
 fn accel_slab_class(aligned: u64) -> (u8, u64) {
+    let tight = crate::mem::tight_vram();
     if aligned <= ACCEL_SMALL_CLASS_MAX {
-        (0, ACCEL_SMALL_SLAB_BYTES)
+        (
+            0,
+            if tight {
+                ACCEL_SMALL_SLAB_BYTES_TIGHT
+            } else {
+                ACCEL_SMALL_SLAB_BYTES
+            },
+        )
     } else {
-        (1, ACCEL_SLAB_BYTES)
+        (
+            1,
+            if tight {
+                ACCEL_SLAB_BYTES_TIGHT
+            } else {
+                ACCEL_SLAB_BYTES
+            },
+        )
     }
 }
 

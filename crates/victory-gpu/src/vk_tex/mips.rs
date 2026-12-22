@@ -1730,15 +1730,20 @@ fn mips_max_dim() -> u32 {
     })
 }
 
+fn is_bc_dxgi(dxgi: u32) -> bool {
+    matches!(dxgi, 70..=84 | 94..=99)
+}
+
 /// Returns the effective first resident mip level for `td` when clamping
 /// multi-mip sampled 2D textures to at most `max_dim` on each axis (`0`: no
-/// clamp). Never clamps non-2D, MSAA, non-residency-eligible (RT/UAV), or
-/// small/flat (< 4 mip) textures such as UI atlases and LUTs.
+/// clamp). Never clamps non-2D, MSAA, non-residency-eligible (RT/UAV), 1-mip
+/// textures, or non-BC textures with < 4 mips (such as UI atlases and LUTs).
 fn clamped_first(td: &tex::TextureDesc, req_first: u32, max_dim: u32) -> u32 {
+    let min_mips = if is_bc_dxgi(td.dxgi) { 2 } else { 4 };
     if max_dim == 0
         || td.image_type != vk::ImageType::TYPE_2D
         || td.samples != vk::SampleCountFlags::TYPE_1
-        || td.mips < 4
+        || td.mips < min_mips
         || !tex::residency_eligible(td.usage)
     {
         return req_first;
@@ -4424,15 +4429,12 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             return None;
         }
         src.address = l.memory as u64;
-        let first = if row_prefix.is_none() {
-            let f = clamped_first(&td, 0, mips_max_dim());
-            if f > 0 {
-                CLAMPED_LOADED.fetch_add(1, Relaxed);
-            }
-            f
-        } else {
-            0
-        };
+        // `row_prefix` and `level_image` read from CPU placement memory, not
+        // the Vulkan image, so loaded textures can safely clamp `first_level`.
+        let first = clamped_first(&td, 0, mips_max_dim());
+        if first > 0 {
+            CLAMPED_LOADED.fetch_add(1, Relaxed);
+        }
         let id = TextureId(next_id());
         match card.handle_image(id, &td, first, true) {
             Ok(t) => Some(t),
@@ -6058,5 +6060,10 @@ mod tests {
             0
         );
         assert_eq!(clamped_first(&mk(2048, 2048, 1, sampled), 0, 1024), 0);
+        // BC textures with 2 mips clamp, while uncompressed 2-mip textures do not.
+        assert_eq!(clamped_first(&mk(2048, 2048, 2, sampled), 0, 1024), 1);
+        let mut rgba = mk(2048, 2048, 2, sampled);
+        rgba.dxgi = 28;
+        assert_eq!(clamped_first(&rgba, 0, 1024), 0);
     }
 }

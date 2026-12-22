@@ -1910,12 +1910,21 @@ fn audit_item(card: Option<&dyn TexCard>, a: &VkTexture, full: bool) -> audit::I
     } else {
         0
     };
+    let res_max_dim = d
+        .extent
+        .width
+        .max(d.extent.height)
+        .checked_shr(image.first_level)
+        .unwrap_or(1)
+        .max(1);
     let mut it = audit::Item {
         id: a.texture_id().0,
         placed: matches!(a.key(), TexKey::Placed { .. }),
         shape,
         image_bytes: image.place.size,
         eligible: tex::residency_eligible(d.usage),
+        res_max_dim,
+        is_handle: a.handle,
         ..audit::Item::default()
     };
     let Some(src) = &d.source else {
