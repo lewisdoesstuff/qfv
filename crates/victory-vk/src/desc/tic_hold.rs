@@ -110,16 +110,16 @@ pub fn max_age() -> Duration {
 }
 
 /// Held memory over this goes back oldest first
-/// (`VICTORY_VK_W24A_HOLD_CAP_MB`, default 1024).
+/// (`VICTORY_VK_W24A_HOLD_CAP_MB`, default 1024; 192 on tight-VRAM cards).
 pub fn cap_bytes() -> u64 {
-    static B: OnceLock<u64> = OnceLock::new();
-    *B.get_or_init(|| {
+    static ENV: OnceLock<Option<u64>> = OnceLock::new();
+    let env = *ENV.get_or_init(|| {
         std::env::var("VICTORY_VK_W24A_HOLD_CAP_MB")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1024u64)
-            << 20
-    })
+    });
+    let default_mb = if crate::mem::tight_vram() { 192 } else { 1024 };
+    env.unwrap_or(default_mb) << 20
 }
 
 /// Turns the hold on for a device whose sampled-image descriptors are
@@ -148,10 +148,21 @@ pub fn w35_on() -> bool {
 }
 
 /// W35: the least time memory is held past its quarantine before the budget
-/// may take it (`VICTORY_VK_W35_MIN_HOLD_MS`, default 30000).
+/// may take it (`VICTORY_VK_W35_MIN_HOLD_MS`, default 30000; 12000 on
+/// tight-VRAM cards, still 17 s after views went vs ~10 s max seen).
 pub fn min_hold() -> Duration {
-    static D: OnceLock<Duration> = OnceLock::new();
-    *D.get_or_init(|| env_ms("VICTORY_VK_W35_MIN_HOLD_MS", 30_000))
+    static ENV: OnceLock<Option<u64>> = OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        std::env::var("VICTORY_VK_W35_MIN_HOLD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    });
+    let default_ms = if crate::mem::tight_vram() {
+        12_000
+    } else {
+        30_000
+    };
+    Duration::from_millis(env.unwrap_or(default_ms))
 }
 
 /// W35 counters: ghost keys dropped (a key `held` kept after its memory

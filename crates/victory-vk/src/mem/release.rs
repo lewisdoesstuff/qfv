@@ -627,16 +627,38 @@ fn reclaim_cold(
     let ceiling = super::grow_reserve::sparse_ceiling(&cfg.marks, now_g);
     let lowered = ceiling < cfg.marks.high;
     super::grow_reserve::set_lowered(lowered);
+    // On tight-VRAM cards under High/Over pressure (>= 95% budget), don't stop
+    // reclaiming once `pool_free` reaches 128 MiB: scattered cold pages pin
+    // partially-empty sparse blocks from returning to WDDM. Drain genuinely
+    // cold pages (age >= 120 frames) up to 512 MiB of free list so empty
+    // blocks `vkFreeMemory` back to the OS.
+    static PRESSURE_DRAIN_ON: OnceLock<bool> = OnceLock::new();
+    let pressure_drain = *PRESSURE_DRAIN_ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_RECLAIM_PRESSURE_DRAIN").map_or(true, |v| {
+            v.trim() != "0" && !v.trim().eq_ignore_ascii_case("off")
+        })
+    }) && super::tight_vram()
+        && super::vram_pressure() >= super::VramPressure::High;
+    let eff_trigger = if pressure_drain {
+        trigger.max(512 << 20)
+    } else {
+        trigger
+    };
+    let eff_frames = if pressure_drain && pool_free >= trigger {
+        cfg.frames.max(120)
+    } else {
+        cfg.frames
+    };
     // H29: a scan's cold pages are reclaimed a chunk a release.
     let chunk = reclaim_chunk_pages();
     if chunk > 0
-        && let Some(freed) = reclaim_chunk(engine, frame, cfg.frames, pool_free, trigger, chunk)
+        && let Some(freed) = reclaim_chunk(engine, frame, eff_frames, pool_free, eff_trigger, chunk)
     {
         let n = freed.len() as u64;
         PAGES.fetch_add(n, Ordering::Relaxed);
         return freed;
     }
-    if pool_free >= trigger {
+    if pool_free >= eff_trigger {
         return Vec::new();
     }
     let next = NEXT_MS.load(Ordering::Relaxed);
@@ -677,15 +699,19 @@ fn reclaim_cold(
     let r = b.reclaim(target, u64::MAX, 0);
     let mut want = (r.section_bytes / PAGE).clamp(1, cfg.max_pages as u64) as usize;
     if cfg.reserve > 0 {
-        // What refills the free list to twice the reserve, no more.
-        let refill = ((2 * cfg.reserve).saturating_sub(pool_free) / PAGE).max(1) as usize;
+        let cap = if pressure_drain {
+            eff_trigger
+        } else {
+            2 * cfg.reserve
+        };
+        let refill = (cap.saturating_sub(pool_free) / PAGE).max(1) as usize;
         want = want.min(refill);
     }
     if chunk > 0 {
         // H29: the scan once; its pages go a chunk a release from here.
         // 12-17: without the card-owned pages (the reclaim cannot free
         // them; `victory_mem::Engine::cold_for_reclaim`).
-        let cold = engine.cold_for_reclaim(frame, cfg.frames, want);
+        let cold = engine.cold_for_reclaim(frame, eff_frames, want);
         let found = cold.len();
         tracing::info!(
             frame,
@@ -695,6 +721,7 @@ fn reclaim_cold(
             want,
             found,
             chunk,
+            pressure_drain,
             total_freed_mb = (PAGES.load(Ordering::Relaxed) * PAGE) >> 20,
             card_total = CARD_LEFT.load(Ordering::Relaxed),
             "vk memory path: budget reclaim of cold pages (chunked scan)"
@@ -708,12 +735,12 @@ fn reclaim_cold(
             c.pages = cold.into();
             c.frame = frame;
         }
-        let freed =
-            reclaim_chunk(engine, frame, cfg.frames, pool_free, trigger, chunk).unwrap_or_default();
+        let freed = reclaim_chunk(engine, frame, eff_frames, pool_free, eff_trigger, chunk)
+            .unwrap_or_default();
         PAGES.fetch_add(freed.len() as u64, Ordering::Relaxed);
         return freed;
     }
-    let (freed, card) = engine.reclaim_sections(frame, cfg.frames, want);
+    let (freed, card) = engine.reclaim_sections(frame, eff_frames, want);
     if freed.is_empty() {
         // Back off empty scans (250 -> 1000 ms) so hot streaming windows don't
         // re-scan the whole page table 4x/sec for 0 freed pages.

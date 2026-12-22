@@ -396,11 +396,12 @@ pub const SPARSE_ARENA: victory_mem::ArenaId = victory_mem::ArenaId(u32::MAX - 1
 /// programs 15-40x slower). Smaller blocks empty and go back sooner;
 /// requests over a block get their own memory.
 fn image_block() -> u64 {
+    let default_mb = if crate::mem::tight_vram() { 16 } else { 32 };
     let mb = std::env::var("VICTORY_VK_IMAGE_BLOCK_MB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&m| m > 0)
-        .unwrap_or(32);
+        .unwrap_or(default_mb);
     mb << 20
 }
 
@@ -459,6 +460,7 @@ impl Backend {
             .map_err(Error::Other)?,
         );
         let sim_ballast = crate::mem::allocate_sim_vram_ballast(&dev);
+        crate::mem::init_vram_profile(&dev);
         log_vram(&dev, "after Device::new");
         let sparse = SparsePool::new(&dev, SPARSE_ARENA)?;
         log_vram(&dev, "after SparsePool::new");

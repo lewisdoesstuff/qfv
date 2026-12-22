@@ -640,9 +640,19 @@ pub(super) struct DecodeCache {
 }
 
 /// Whether new decoded blocks go to card memory (`VICTORY_VK_W16A_OPT`, and
-/// the card has resizable-BAR memory).
+/// the card has resizable-BAR memory). Kept in host memory on tight-VRAM cards
+/// (<= 13 GiB) to save 64 MiB of BAR VRAM unless `VICTORY_VK_RT_DECODE_BAR=1`.
 fn want_bar(dev: &Device) -> bool {
-    super::w16a_opt() && victory_vk::rt::bar_usable(dev)
+    static FORCE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let force = *FORCE.get_or_init(|| match std::env::var("VICTORY_VK_RT_DECODE_BAR") {
+        Ok(v) if v.trim() == "1" || v.trim().eq_ignore_ascii_case("on") => Some(true),
+        Ok(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("off") => Some(false),
+        _ => None,
+    });
+    if let Some(b) = force {
+        return b && victory_vk::rt::bar_usable(dev);
+    }
+    super::w16a_opt() && !victory_vk::mem::tight_vram() && victory_vk::rt::bar_usable(dev)
 }
 
 impl DecodeCache {

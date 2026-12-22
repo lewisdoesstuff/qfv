@@ -1597,14 +1597,18 @@ impl Device {
     /// card without ReBAR (t3).
     #[track_caller]
     pub(crate) fn shader_input(&self, size: u64, site: &'static str) -> Option<Buf> {
-        // 0: off, 1: on (ReBAR), 2: force (any mapped card heap).
+        // 0: off, 1: explicit on (ReBAR), 2: force (any mapped card heap), 3: default (ReBAR unless tight VRAM).
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_VK_INPUT_VRAM") {
             Ok(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("off") => 0,
+            Ok(v) if v.trim() == "1" || v.trim().eq_ignore_ascii_case("on") => 1,
             Ok(v) if v.trim().eq_ignore_ascii_case("force") => 2,
-            _ => 1,
+            _ => 3,
         });
-        if mode == 0 || (mode == 1 && !crate::list::rv_ring::has_rebar(&self.mem)) {
+        if mode == 0
+            || (mode == 3 && crate::mem::tight_vram())
+            || ((mode == 1 || mode == 3) && !crate::list::rv_ring::has_rebar(&self.mem))
+        {
             return None;
         }
         use vk::MemoryPropertyFlags as M;

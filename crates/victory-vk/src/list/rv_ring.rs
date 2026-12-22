@@ -78,12 +78,21 @@ pub fn mode() -> Mode {
 
 /// Default ring and chunk sizes.
 pub const RING_DEFAULT: u64 = 64 << 20;
+pub const RING_DEFAULT_TIGHT: u64 = 4 << 20;
 pub const CHUNK_DEFAULT: u64 = 64 << 10;
 
 /// (ring bytes, chunk bytes) from `VICTORY_VK_RV_RING_MB` and
 /// `VICTORY_VK_RV_RING_CHUNK_KB`: the chunk a power of two in [4 KiB, 4 MiB],
 /// the ring a whole number of chunks, at least one.
 pub fn sizes(ring_mb: Option<&str>, chunk_kb: Option<&str>) -> (u64, u64) {
+    sizes_with_default(ring_mb, chunk_kb, RING_DEFAULT)
+}
+
+fn sizes_with_default(
+    ring_mb: Option<&str>,
+    chunk_kb: Option<&str>,
+    default_ring: u64,
+) -> (u64, u64) {
     let num = |v: Option<&str>| v.and_then(|s| s.trim().parse::<u64>().ok());
     let chunk = num(chunk_kb)
         .map(|kb| kb.saturating_mul(1 << 10))
@@ -95,7 +104,7 @@ pub fn sizes(ring_mb: Option<&str>, chunk_kb: Option<&str>) -> (u64, u64) {
     let ring = num(ring_mb)
         .map(|mb| mb.saturating_mul(1 << 20))
         .filter(|&b| b > 0)
-        .unwrap_or(RING_DEFAULT)
+        .unwrap_or(default_ring)
         .min(1 << 30);
     let ring = (ring / chunk).max(1) * chunk;
     (ring, chunk)
@@ -230,9 +239,15 @@ impl GlobalRing {
     /// if that allocation fails, in host-visible memory), zero-filled (a
     /// write-only fill of the mapping).
     pub fn new(dev: &crate::device::Device) -> Result<GlobalRing, String> {
-        let (ring, chunk) = sizes(
+        let default_ring = if crate::mem::tight_vram() {
+            RING_DEFAULT_TIGHT
+        } else {
+            RING_DEFAULT
+        };
+        let (ring, chunk) = sizes_with_default(
             std::env::var("VICTORY_VK_RV_RING_MB").ok().as_deref(),
             std::env::var("VICTORY_VK_RV_RING_CHUNK_KB").ok().as_deref(),
+            default_ring,
         );
         // Every set-2 offset must stay inside one binding's range
         // (`maxResourceDescriptorBufferRange`): the ring is cut to it.

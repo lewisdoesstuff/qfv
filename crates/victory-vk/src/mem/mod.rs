@@ -70,6 +70,72 @@ pub const SPARSE_PAGE: u64 = 0x1_0000;
 /// physical limit.
 static SIM_BALLAST_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Effective `DEVICE_LOCAL` VRAM capacity recorded by [`init_vram_profile`]
+/// (`total_device_local - SIM_BALLAST_BYTES`; 0 before device startup).
+static EFFECTIVE_VRAM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Cards at or below 13 GiB effective VRAM (12 GB, 10 GB, 8 GB GPUs and
+/// `VICTORY_VK_SIM_VRAM_MB<=12288`) activate the tight-VRAM profile. 16 GB+
+/// cards (~15,995 MiB) stay on the unconstrained profile.
+pub const TIGHT_VRAM_CEILING_BYTES: u64 = 13_312 << 20;
+
+/// Records the effective `DEVICE_LOCAL` VRAM size for [`tight_vram`] after
+/// optional [`allocate_sim_vram_ballast`] has run.
+pub fn init_vram_profile(dev: &Device) {
+    let mut total_local: u64 = 0;
+    for i in 0..dev.mem.memory_heap_count as usize {
+        if dev.mem.memory_heaps[i]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        {
+            total_local += dev.mem.memory_heaps[i].size;
+        }
+    }
+    let ballast = SIM_BALLAST_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let effective = total_local.saturating_sub(ballast);
+    EFFECTIVE_VRAM_BYTES.store(effective, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        total_vram_mb = total_local >> 20,
+        ballast_mb = ballast >> 20,
+        effective_vram_mb = effective >> 20,
+        tight_vram = tight_vram(),
+        "vk vram profile initialized"
+    );
+}
+
+/// Effective `DEVICE_LOCAL` VRAM capacity in bytes (0 before [`init_vram_profile`]).
+pub fn effective_vram_bytes() -> u64 {
+    EFFECTIVE_VRAM_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn tight_vram_for(env: Option<&str>, effective_bytes: u64) -> bool {
+    match env.map(str::trim) {
+        Some("1") | Some("on") | Some("true") => true,
+        Some("0") | Some("off") | Some("false") => false,
+        _ => effective_bytes > 0 && effective_bytes <= TIGHT_VRAM_CEILING_BYTES,
+    }
+}
+
+/// Whether this card is on the tight-VRAM profile (<= 13 GiB effective VRAM,
+/// e.g. 12 GB cards or `VICTORY_VK_SIM_VRAM_MB=12288`). Overridable with
+/// `VICTORY_VK_TIGHT_VRAM=1` / `=0`.
+#[inline]
+pub fn tight_vram() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let override_opt = *ENV.get_or_init(|| match std::env::var("VICTORY_VK_TIGHT_VRAM") {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" => Some(true),
+            "0" | "off" | "false" => Some(false),
+            _ => None,
+        },
+        Err(_) => None,
+    });
+    if let Some(b) = override_opt {
+        return b;
+    }
+    tight_vram_for(None, effective_vram_bytes())
+}
+
 /// Live physical VRAM ballast allocated for `VICTORY_VK_SIM_VRAM_MB`.
 /// Holds an `Arc<Device>` so teardown always destroys its buffers and frees
 /// its memory before the Vulkan device drops.
@@ -402,5 +468,17 @@ mod sim_vram_tests {
         let clamped = apply_sim_ballast(raw, 20000 << 20);
         assert_eq!(clamped.device_usage, 0);
         assert_eq!(clamped.device_budget, 0);
+    }
+
+    #[test]
+    fn tight_vram_detection_matches_12gb_and_16gb_cards() {
+        assert!(!tight_vram_for(None, 0));
+        assert!(tight_vram_for(None, 8192 << 20));
+        assert!(tight_vram_for(None, 12288 << 20));
+        assert!(tight_vram_for(None, 13312 << 20));
+        assert!(!tight_vram_for(None, 15995 << 20));
+        assert!(!tight_vram_for(None, 24576 << 20));
+        assert!(tight_vram_for(Some("1"), 15995 << 20));
+        assert!(!tight_vram_for(Some("0"), 12288 << 20));
     }
 }

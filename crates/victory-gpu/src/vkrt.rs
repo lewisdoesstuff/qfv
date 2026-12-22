@@ -1085,13 +1085,18 @@ mod host {
     /// of 64 MB and 29 of 32 MB and still made and freed ~10 chunks a second,
     /// so the cap gets a third more room for the rounding.
     fn stock_cap() -> u64 {
-        static MB: OnceLock<u64> = OnceLock::new();
-        *MB.get_or_init(|| {
+        static ENV: OnceLock<Option<u64>> = OnceLock::new();
+        let env = *ENV.get_or_init(|| {
             std::env::var("VICTORY_VK_RT_STOCK_MB")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(96)
-        }) << 20
+        });
+        let default_mb = if victory_vk::mem::tight_vram() {
+            24
+        } else {
+            96
+        };
+        env.unwrap_or(default_mb) << 20
     }
 
     /// `VICTORY_VK_RT_REMAP_CACHE` (default on): a TLAS build takes the BLAS

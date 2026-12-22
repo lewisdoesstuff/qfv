@@ -79,15 +79,26 @@ const BUFFER_SIZE: u64 = POOL_SIZE + PARK_SIZE;
 /// (a reclaim that packs blocks first).
 pub fn block_pages() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *N.get_or_init(|| block_pages_for(std::env::var("VICTORY_VK_SPARSE_BLOCK_MB").ok().as_deref()))
+    *N.get_or_init(|| {
+        let default_mb = if super::tight_vram() { 2 } else { 4 };
+        block_pages_for_default(
+            std::env::var("VICTORY_VK_SPARSE_BLOCK_MB").ok().as_deref(),
+            default_mb,
+        )
+    })
 }
 
-/// [`block_pages`] for a switch value.
+/// [`block_pages`] for a switch value (4 MiB default).
+#[cfg(test)]
 fn block_pages_for(v: Option<&str>) -> u32 {
+    block_pages_for_default(v, 4)
+}
+
+fn block_pages_for_default(v: Option<&str>, default_mb: u64) -> u32 {
     let mb = v
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&m| m > 0)
-        .unwrap_or(4)
+        .unwrap_or(default_mb)
         .clamp(1, 64);
     ((mb << 20) / PAGE) as u32
 }

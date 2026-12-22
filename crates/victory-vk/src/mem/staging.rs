@@ -84,30 +84,32 @@ pub fn detile_vram() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_DETILE_VRAM").map_or(true, |v| v != "0"))
 }
 
-/// Bytes the `Card` direction may hold (`VICTORY_VK_DETILE_VRAM_MB`, 128).
+/// Bytes the `Card` direction may hold (`VICTORY_VK_DETILE_VRAM_MB`, 128;
+/// 32 on tight-VRAM cards <= 13 GiB).
 pub(crate) fn card_cap() -> u64 {
-    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
+    static ENV: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
         std::env::var("VICTORY_VK_DETILE_VRAM_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(128)
-            << 20
-    })
+    });
+    let default_mb = if super::tight_vram() { 32 } else { 128 };
+    env.unwrap_or(default_mb) << 20
 }
 
-/// Bytes of one `Card` slab (`VICTORY_VK_DETILE_SLAB_MB`, 16; at most the
-/// cap). A piece bigger than this goes to an up piece ([`CARD_BIG`]).
+/// Bytes of one `Card` slab (`VICTORY_VK_DETILE_SLAB_MB`, 16; 8 on tight-VRAM
+/// cards; at most the cap). A piece bigger than this goes to an up piece
+/// ([`CARD_BIG`]).
 pub(crate) fn card_slab() -> u64 {
-    static SLAB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SLAB.get_or_init(|| {
-        let mb = std::env::var("VICTORY_VK_DETILE_SLAB_MB")
+    static ENV: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        std::env::var("VICTORY_VK_DETILE_SLAB_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(16)
-            .max(1);
-        (mb << 20).min(card_cap().max(1 << 20))
-    })
+    });
+    let default_mb = if super::tight_vram() { 8 } else { 16 };
+    let mb = env.unwrap_or(default_mb).max(1);
+    (mb << 20).min(card_cap().max(1 << 20))
 }
 
 /// The most `Card` slabs (the cap over the slab size, 1..=256).

@@ -1706,9 +1706,72 @@ fn levels_slices(s: &Shape) -> (u32, u32) {
 
 // ---- the title's mip calls ---------------------------------------------------
 
+/// Tight-VRAM mip dimension cap (`VICTORY_VK_MIPS_MAX_DIM`, default 1024 on
+/// cards with <= 13 GiB effective VRAM, 0 = off on 16 GB+ cards). Multi-mip
+/// sampled 2D textures larger than this drop their finest mip(s) so 2K/4K
+/// world textures use 75–94% less VRAM and bandwidth; `vkdesc::resident`
+/// clamps sampled views to `image.first_level` automatically.
+static CLAMPED_STREAMED: AtomicU64 = AtomicU64::new(0);
+static CLAMPED_LOADED: AtomicU64 = AtomicU64::new(0);
+
+fn mips_max_dim() -> u32 {
+    static ENV: OnceLock<Option<u32>> = OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        std::env::var("VICTORY_VK_MIPS_MAX_DIM")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+    });
+    env.unwrap_or_else(|| {
+        if victory_vk::mem::tight_vram() {
+            1024
+        } else {
+            0
+        }
+    })
+}
+
+/// Returns the effective first resident mip level for `td` when clamping
+/// multi-mip sampled 2D textures to at most `max_dim` on each axis (`0`: no
+/// clamp). Never clamps non-2D, MSAA, non-residency-eligible (RT/UAV), or
+/// small/flat (< 4 mip) textures such as UI atlases and LUTs.
+fn clamped_first(td: &tex::TextureDesc, req_first: u32, max_dim: u32) -> u32 {
+    if max_dim == 0
+        || td.image_type != vk::ImageType::TYPE_2D
+        || td.samples != vk::SampleCountFlags::TYPE_1
+        || td.mips < 4
+        || !tex::residency_eligible(td.usage)
+    {
+        return req_first;
+    }
+    let mut first = req_first.min(td.mips.saturating_sub(1));
+    while first + 1 < td.mips {
+        let w = (td.extent.width >> first).max(1);
+        let h = (td.extent.height >> first).max(1);
+        if w <= max_dim && h <= max_dim {
+            break;
+        }
+        first += 1;
+    }
+    first
+}
+
 /// Opens a change of `r` to the levels from `first` on, bringing `new`.
 fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     CHANGES.fetch_add(1, Relaxed);
+    let max_dim = mips_max_dim();
+    let (first, new) = if max_dim > 0 && !r.range.cpu_read && !r.range.shifted {
+        if let Some(shape) = r.shape.as_ref() {
+            let eff = clamped_first(&shape.td, first, max_dim);
+            if eff > first {
+                CLAMPED_STREAMED.fetch_add(1, Relaxed);
+            }
+            (eff, (new.0.max(eff), new.1.max(eff)))
+        } else {
+            (first, new)
+        }
+    } else {
+        (first, new)
+    };
     let name = r
         .range
         .content
@@ -3098,7 +3161,18 @@ fn round(jobs: Vec<Job>) {
         if source.is_none() {
             j.done.upload.clear();
         }
-        let first = j.done.first.min(td.mips.saturating_sub(1));
+        let first = {
+            let req = j.done.first.min(td.mips.saturating_sub(1));
+            if !j.cpu_read && !j.shifted {
+                clamped_first(&td, req, mips_max_dim())
+            } else {
+                req
+            }
+        };
+        if j.old.as_ref().is_some_and(|o| o.first_level == first) && j.done.upload.is_empty() {
+            direct.push((j, None));
+            continue;
+        }
         let new = match card.handle_image(j.id, &td, first, false) {
             Ok(t) => t,
             Err(e) => {
@@ -3728,16 +3802,21 @@ fn finish(handle: u64, image: Option<(Arc<TexImage>, bool)>, done: Done, cpu: Op
 
 // ---- the kept textures --------------------------------------------------------
 
-/// The kept side's cap (`VICTORY_VK_KEPT_MIPS_MB`, default 1536).
+/// The kept side's cap (`VICTORY_VK_KEPT_MIPS_MB`, default 1536; 256 on
+/// tight-VRAM cards <= 13 GiB).
 fn kept_cap() -> u64 {
-    static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| {
+    static ENV: OnceLock<Option<u64>> = OnceLock::new();
+    let env = *ENV.get_or_init(|| {
         std::env::var("VICTORY_VK_KEPT_MIPS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(1536)
-            << 20
-    })
+    });
+    let default_mb = if victory_vk::mem::tight_vram() {
+        256
+    } else {
+        1536
+    };
+    env.unwrap_or(default_mb) << 20
 }
 
 /// Auto-trim kept textures when VRAM residency pressure fires
@@ -4345,8 +4424,17 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             return None;
         }
         src.address = l.memory as u64;
+        let first = if row_prefix.is_none() {
+            let f = clamped_first(&td, 0, mips_max_dim());
+            if f > 0 {
+                CLAMPED_LOADED.fetch_add(1, Relaxed);
+            }
+            f
+        } else {
+            0
+        };
         let id = TextureId(next_id());
-        match card.handle_image(id, &td, 0, true) {
+        match card.handle_image(id, &td, first, true) {
             Ok(t) => Some(t),
             Err(e) => {
                 premise(Premise::Card, || format!("no image for a loaded texture: {e}"));
@@ -4362,6 +4450,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             )
         });
     }
+    let loaded_first = made.as_ref().map_or(0, |t| t.first_level);
     let image = made.map(|t| {
         let image = TexImage::new(t, super::global().dead.clone());
         image.replace_later();
@@ -4372,13 +4461,13 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         key,
         shape,
         shown: image.as_ref().map(|i| Shown {
-            first: 0,
+            first: loaded_first,
             image: i.clone(),
             name: None,
             whole: true,
         }),
         vk: None,
-        target: 0,
+        target: loaded_first,
         changes: VecDeque::new(),
         next_change: 0,
         ready: VecDeque::new(),
@@ -4399,7 +4488,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     // Its texture enters the table and its subresources are pending: under
     // the records' lock as run 2002, or (with [`split`] on) after it: no one
     // knows the handle before it is returned, so no release can come first.
-    let enter = |handle: u64, vk: &Arc<VkTexture>, n: u32| {
+    let enter = |handle: u64, vk: &Arc<VkTexture>, n: u32, mips: u32, first: u32| {
         let t = super::global();
         t.handle_insert(TexKey::Handle(handle), vk);
         if n > 0 {
@@ -4408,7 +4497,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 .pending
                 .entry(vk.texture_id())
                 .or_default()
-                .extend(0..n);
+                .extend((0..n).filter(|&sub| mips == 0 || sub % mips >= first));
         }
     };
     let split = split();
@@ -4424,18 +4513,20 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 .source
                 .as_ref()
                 .map_or(0, |s| s.subresources.len() as u32);
+            let mips = image.desc.mips;
+            let first = image.first_level;
             let vk = handle_texture(TexKey::Handle(handle), image);
             if split {
-                later = Some((vk.clone(), n));
+                later = Some((vk.clone(), n, mips, first));
             } else {
-                enter(handle, &vk, n);
+                enter(handle, &vk, n, mips, first);
             }
             r.vk = Some(vk);
         }
         (handle, later)
     });
-    if let Some((vk, n)) = later {
-        enter(handle, &vk, n);
+    if let Some((vk, n, mips, first)) = later {
+        enter(handle, &vk, n, mips, first);
     }
     handle
 }
@@ -4681,7 +4772,7 @@ pub(crate) fn line() -> String {
          found={} stored={} kept={} kept_mb={} kept_hot={} kept_hot_mb={} kept_back={} space_blocks={} space_refused={} kept_cap_mb={} kept_dropped={} items={} shows={} uploaded={} \
          retries={} views={} objects={} nulls={} inherited={} level_images={} regions={} region_mb={} pool_hits={} \
          pool_misses={} pool_fit={} pool_evicted={} pool_prefilled={} pooled_mb={} premises={:?} w27b_trim={} \
-         w27b_held={} w27b_acute={} peak_trims={} inherit_no={} forget_successor={} found_imm={} swap_unshown={}",
+         w27b_held={} w27b_acute={} peak_trims={} inherit_no={} forget_successor={} found_imm={} swap_unshown={} clamped={}/{}(max={})",
         LIVE.load(Relaxed),
         HANDED.load(Relaxed),
         HANDED_LOADED.load(Relaxed),
@@ -4728,6 +4819,9 @@ pub(crate) fn line() -> String {
         forget_successor_line(),
         FOUND_IMMEDIATE.load(Relaxed),
         SWAP_UNSHOWN.load(Relaxed),
+        CLAMPED_STREAMED.load(Relaxed),
+        CLAMPED_LOADED.load(Relaxed),
+        mips_max_dim(),
     )
 }
 
@@ -5929,5 +6023,40 @@ mod tests {
             assert_eq!(r.ready.len(), 1, "its next change waits for `finish`");
             assert!(m.work.is_empty(), "`finish` queues it again");
         }
+    }
+
+    #[test]
+    fn clamped_first_drops_finest_mips_for_large_sampled_2d_only() {
+        let sampled = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let mk = |w: u32, h: u32, mips: u32, usage: vk::ImageUsageFlags| tex::TextureDesc {
+            dxgi: 98,
+            image_type: vk::ImageType::TYPE_2D,
+            extent: vk::Extent3D {
+                width: w,
+                height: h,
+                depth: 1,
+            },
+            mips,
+            layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            usage,
+            source: None,
+        };
+        assert_eq!(clamped_first(&mk(4096, 4096, 13, sampled), 0, 0), 0);
+        assert_eq!(clamped_first(&mk(4096, 4096, 13, sampled), 0, 1024), 2);
+        assert_eq!(clamped_first(&mk(2048, 2048, 12, sampled), 0, 1024), 1);
+        assert_eq!(clamped_first(&mk(2048, 1024, 12, sampled), 0, 1024), 1);
+        assert_eq!(clamped_first(&mk(1024, 1024, 11, sampled), 0, 1024), 0);
+        assert_eq!(clamped_first(&mk(2048, 2048, 12, sampled), 3, 1024), 3);
+        // Never clamps render targets, UAVs, or flat (<4 mip) UI textures.
+        assert_eq!(
+            clamped_first(
+                &mk(2048, 2048, 12, sampled | vk::ImageUsageFlags::STORAGE),
+                0,
+                1024
+            ),
+            0
+        );
+        assert_eq!(clamped_first(&mk(2048, 2048, 1, sampled), 0, 1024), 0);
     }
 }

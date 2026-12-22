@@ -72,6 +72,15 @@ pub fn on() -> bool {
 /// (ring bytes, table bytes) from the two `_MB` switches: whole chunks, at
 /// least one each, at most 1 GiB.
 pub fn sizes(ring_mb: Option<&str>, table_mb: Option<&str>) -> (u64, u64) {
+    sizes_with_defaults(ring_mb, table_mb, 32, 8)
+}
+
+fn sizes_with_defaults(
+    ring_mb: Option<&str>,
+    table_mb: Option<&str>,
+    default_ring_mb: u64,
+    default_table_mb: u64,
+) -> (u64, u64) {
     let mb = |v: Option<&str>, d: u64| {
         v.and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|&n| n > 0)
@@ -79,8 +88,8 @@ pub fn sizes(ring_mb: Option<&str>, table_mb: Option<&str>) -> (u64, u64) {
             .min(1024)
             << 20
     };
-    let ring = (mb(ring_mb, 32) / RING_CHUNK).max(1) * RING_CHUNK;
-    let table = (mb(table_mb, 8) / TABLE_CHUNK).max(1) * TABLE_CHUNK;
+    let ring = (mb(ring_mb, default_ring_mb) / RING_CHUNK).max(1) * RING_CHUNK;
+    let table = (mb(table_mb, default_table_mb) / TABLE_CHUNK).max(1) * TABLE_CHUNK;
     (ring, table)
 }
 
@@ -122,9 +131,16 @@ pub struct ClampPool {
 
 impl ClampPool {
     pub fn new(dev: &crate::device::Device) -> Result<ClampPool, String> {
-        let (ring_bytes, table_bytes) = sizes(
+        let (default_ring, default_table) = if crate::mem::tight_vram() {
+            (4, 1)
+        } else {
+            (32, 8)
+        };
+        let (ring_bytes, table_bytes) = sizes_with_defaults(
             std::env::var("VICTORY_VK_CLAMP_POOL_MB").ok().as_deref(),
             std::env::var("VICTORY_VK_CLAMP_TABLE_MB").ok().as_deref(),
+            default_ring,
+            default_table,
         );
         let ring = dev.buffer(
             ring_bytes,
