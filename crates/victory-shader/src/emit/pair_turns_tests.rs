@@ -736,6 +736,7 @@ fn turns_run_as_without() {
     let seeds: Vec<u64> = (0..number("VICTORY_TURNS_DIFF_SEEDS", 8)).collect();
     super::lower::set_host_max_wave(32);
     super::shader::set_view_heap_limit(999_999);
+    wave_interp::WHOLE_GROUP.set(true);
     wave_interp::SEEDS
         .with(|s| *s.borrow_mut() = (seeds.clone(), number("VICTORY_TURNS_DIFF_STEPS", 2_000_000)));
     let list = std::fs::read_to_string(list).unwrap();
@@ -794,6 +795,89 @@ fn turns_run_as_without() {
     println!(
         "{programs} programs, {stretches} stretches: {alike} runs alike ({writes} writes), {long} \
          not finished, {} programs apart",
+        wrong.len()
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every program of the list in `VICTORY_TURNS_DIFF_LIST` that runs as two host waves per
+/// console wave and can take two console lanes per host thread too, in both forms on the CPU
+/// with made-up inputs: every console lane must write the same. Run by hand:
+/// `<test exe> pairs_run_as_two_host_waves --ignored --nocapture`.
+#[test]
+#[ignore = "needs a list of the title's containers"]
+fn pairs_run_as_two_host_waves() {
+    let Some(list) = std::env::var_os("VICTORY_TURNS_DIFF_LIST") else {
+        return;
+    };
+    let number = |name: &str, or: u64| {
+        let v = std::env::var(name).ok();
+        v.and_then(|v| v.parse().ok()).unwrap_or(or)
+    };
+    let seeds: Vec<u64> = (0..number("VICTORY_TURNS_DIFF_SEEDS", 4)).collect();
+    super::lower::set_host_max_wave(32);
+    super::shader::set_view_heap_limit(999_999);
+    wave_interp::WHOLE_GROUP.set(true);
+    wave_interp::SEEDS
+        .with(|s| *s.borrow_mut() = (seeds.clone(), number("VICTORY_TURNS_DIFF_STEPS", 200_000)));
+    let list = std::fs::read_to_string(list).unwrap();
+    let (mut programs, mut empty, mut alike, mut long) = (0, 0, 0, 0);
+    let mut wrong = Vec::new();
+    for path in list.lines() {
+        let name = std::path::Path::new(path).file_stem().unwrap();
+        let name = name.to_string_lossy().into_owned();
+        let container = std::fs::read(path).unwrap();
+        let mut runs = Vec::new();
+        for mode in [Some("always"), None] {
+            super::TEST_PAIRS.set(mode);
+            LAST.set((false, 0));
+            let ok = super::translate(&container).is_ok();
+            if !ok || LAST.get().0 != mode.is_some() {
+                break;
+            }
+            runs.push(wave_interp::LAST.with(|l| std::mem::take(&mut *l.borrow_mut())));
+        }
+        super::TEST_PAIRS.set(None);
+        let [pairs, split] = &runs[..] else { continue };
+        programs += 1;
+        let (mut bad, before) = (None, long);
+        let (mut writes, mut shared) = (0, 0);
+        for (seed, (a, b)) in seeds.iter().zip(pairs.iter().zip(split)) {
+            // (one form that runs on where the other ends would hang the card; the paired form
+            // counts two lanes' work, so it alone may run into the limit)
+            let runs_on = [a, b].map(|r| r.ended == Ended::Steps);
+            if runs_on[0] {
+                long += 1;
+                continue;
+            }
+            if runs_on[1] {
+                bad.get_or_insert(format!("{name} seed {seed}: two waves run on"));
+                continue;
+            }
+            match wave_interp::same_writes(a, b) {
+                Ok((w, s)) => {
+                    alike += 1;
+                    writes += w;
+                    shared += s;
+                }
+                Err(e) if bad.is_none() => bad = Some(format!("{name} seed {seed}: {e}")),
+                Err(_) => {}
+            }
+        }
+        // (a program that stored nothing in these runs has shown nothing)
+        empty += usize::from(bad.is_none() && writes + shared == 0);
+        println!(
+            "{name}: {}, {writes} writes and {shared} shared dwords compared, {} of {} runs not \
+             finished",
+            bad.as_deref().unwrap_or("alike"),
+            long - before,
+            seeds.len()
+        );
+        wrong.extend(bad);
+    }
+    println!(
+        "{programs} programs: {alike} runs alike, {long} not finished; {} programs apart, {empty} \
+         without a store to compare",
         wrong.len()
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

@@ -1,19 +1,24 @@
 //! Tests: runs a finished compute module on one whole host wave of 32 lanes, which meet at
 //! every wave operation and barrier, for a differential check of two translations of one
 //! program: the console's 64 lanes run two to a host thread, with turns (`lower::turns`) and
-//! without.
+//! without. With [`WHOLE_GROUP`], on all host waves of a thread group, which meet at its group
+//! barriers: the console's 64 lanes as two host waves against two to a host thread.
 //!
 //! As in [`super::interp`], LLVM's own instructions are computed exactly and a `dx.op` call is a
 //! function of its arguments and the run's seed. What differs:
-//! - wave and quad operations are computed over the lanes, which must all be at the same one: a
-//!   lane that is elsewhere, or has left, ends the run ([`Ended::Parted`]);
+//! - wave and quad operations are computed over the wave's lanes, which must all be at the same
+//!   one: a lane that is elsewhere, or has left, ends the run ([`Ended::Parted`]), and so does a
+//!   wave that waits at another group barrier than the rest;
+//! - a whole group's threads have their own numbers, and a wave's lanes take shared memory in
+//!   step, those furthest behind in the program first (as the card runs them: the console's
+//!   lanes read there what others of their wave have written without a barrier);
 //! - bit counts, minima, field extracts and the like are computed, so that a loop over the bits
 //!   of a mask ends, and what memory reads give is mostly small numbers, so that other loops do;
 //! - a read's result does not depend on what was written before it, and a lane's writes are
 //!   compared as a set: the two forms run the halves' writes in different orders, which the
 //!   console does not promise either.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
 use super::opt::Effect;
@@ -32,7 +37,7 @@ pub(crate) enum Ended {
     Parted(String),
 }
 
-/// One run of one wave.
+/// One run of one wave, or of a group's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WaveRun {
     /// Per lane: its writes (what, arguments), sorted.
@@ -48,15 +53,60 @@ thread_local! {
     pub(crate) static SEEDS: RefCell<(Vec<u64>, u64)> = const { RefCell::new((Vec::new(), 0)) };
     /// The runs of the last module finished.
     pub(crate) static LAST: RefCell<Vec<WaveRun>> = const { RefCell::new(Vec::new()) };
+    /// Whether a run is of all host waves of a thread group, not of one.
+    pub(crate) static WHOLE_GROUP: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Called by `Shader::clean_up`: runs the module on [`SEEDS`] into [`LAST`].
-pub(crate) fn capture(m: &Module) {
+/// Whether a group run two console lanes to a host thread (`pairs`) wrote what it writes with
+/// each console wave as two host waves (`split`), and left the same in shared memory: the number
+/// of writes and of dwords there, or what is apart. Host lane n of wave w holds console lanes n
+/// and n + 32 of console wave w. (The split form has dwords of its own beside the program's, for
+/// its exchanges.)
+pub(crate) fn same_writes(pairs: &WaveRun, split: &WaveRun) -> Result<(usize, usize), String> {
+    let (x, y) = (&pairs.ended, &split.ended);
+    if *x != Ended::Returned || *y != Ended::Returned {
+        return Err(format!("two lanes a thread {x:?}, two waves {y:?}"));
+    }
+    let of = |n: usize| split.writes.get(n).cloned().unwrap_or_default();
+    let mut all = 0;
+    for (l, got) in pairs.writes.iter().enumerate() {
+        let low = l / LANES * 2 * LANES + l % LANES;
+        let mut want = [of(low), of(low + LANES)].concat();
+        want.sort_unstable();
+        if let Some(k) = (0..got.len().max(want.len())).find(|&k| got.get(k) != want.get(k)) {
+            let sum = |r: &WaveRun| r.writes.iter().map(Vec::len).sum::<usize>();
+            return Err(format!(
+                "lane {l}: {} writes against {} (in all lanes {} against {}), number {k} is {:?} \
+                 against {:?}",
+                got.len(),
+                want.len(),
+                sum(pairs),
+                sum(split),
+                got.get(k),
+                want.get(k)
+            ));
+        }
+        all += want.len();
+    }
+    let apart = |&(p, v): &(&u64, &u64)| split.shared.get(p) != Some(v);
+    match pairs.shared.iter().filter(apart).count() {
+        0 => Ok((all, pairs.shared.len())),
+        n => Err(format!(
+            "{n} of {} dwords of shared memory",
+            pairs.shared.len()
+        )),
+    }
+}
+
+/// Called by `Shader::clean_up`: runs the module, whose groups have `threads`, on [`SEEDS`]
+/// into [`LAST`].
+pub(crate) fn capture(m: &Module, threads: Option<[u32; 3]>) {
     let (seeds, steps) = SEEDS.with(|s| s.borrow().clone());
     if seeds.is_empty() {
         return;
     }
-    let runs = seeds.iter().map(|&s| run(m, s, steps)).collect();
+    let group = threads.filter(|_| WHOLE_GROUP.get());
+    let runs = seeds.iter().map(|&s| run(m, s, steps, group)).collect();
     LAST.with(|l| *l.borrow_mut() = runs);
 }
 
@@ -201,6 +251,8 @@ struct Lane {
     left: u64,
     /// Meetings so far.
     met: u64,
+    /// Its next access of shared memory may go ahead.
+    turn: bool,
     writes: Vec<(String, Vec<u64>)>,
 }
 
@@ -209,6 +261,8 @@ struct Lane {
 enum Stop {
     /// At this instruction, which all lanes take together, with its arguments.
     Meets(u32, Vec<u64>),
+    /// Before an access of shared memory ([`Lane::turn`]).
+    Shared,
     Returned,
     Steps,
 }
@@ -220,18 +274,92 @@ struct Wave<'a> {
     shared: BTreeMap<u64, u64>,
     /// Results of several parts, by the number that stands for them.
     parts: HashMap<u64, [u64; 4]>,
+    /// The threads of the group, where all its waves run.
+    group: Option<[u32; 3]>,
+    /// Per block its place in the program (loops before what follows them).
+    place: Vec<usize>,
 }
 
-/// Runs `m` with `seed` on one wave, each lane for at most `steps` instructions.
-pub(crate) fn run(m: &Module, seed: u64, steps: u64) -> WaveRun {
+/// Each block's place in the order a wave comes to them: a reverse postorder from the entry
+/// with the blocks of a loop before what follows it.
+fn places(m: &Module) -> Vec<usize> {
+    let n = m.blocks.len();
+    let ways = |b: usize| super::successors(m.blocks[b].term);
+    let idom = m.idoms();
+    let reached = |b: usize| idom[b] != usize::MAX;
+    let dominates = |a: usize, mut b: usize| {
+        while b != a && b != 0 {
+            b = idom[b];
+        }
+        b == a
+    };
+    let mut preds = vec![Vec::new(); n];
+    for b in (0..n).filter(|&b| reached(b)) {
+        for &to in ways(b).iter() {
+            preds[to].push(b);
+        }
+    }
+    // the innermost loop of each block: the smallest that holds it
+    let mut inner: Vec<Option<Vec<bool>>> = vec![None; n];
+    for h in (0..n).filter(|&b| reached(b)) {
+        let mut stack: Vec<usize> = preds[h].clone();
+        stack.retain(|&b| dominates(h, b));
+        if stack.is_empty() {
+            continue;
+        }
+        let mut body = vec![false; n];
+        body[h] = true;
+        while let Some(b) = stack.pop() {
+            if !std::mem::replace(&mut body[b], true) {
+                stack.extend(&preds[b]);
+            }
+        }
+        let size = |x: &[bool]| x.iter().filter(|&&x| x).count();
+        for b in (0..n).filter(|&b| body[b]) {
+            if inner[b].as_ref().is_none_or(|x| size(x) > size(&body)) {
+                inner[b] = Some(body.clone());
+            }
+        }
+    }
+    let (mut place, mut left) = (vec![usize::MAX; n], n);
+    let mut seen = vec![false; n];
+    // (the ways out of a loop first: what is left last comes first)
+    let order = |b: usize| {
+        let mut to = ways(b).to_vec();
+        to.sort_by_key(|&x| inner[b].as_ref().is_some_and(|l| l[x]));
+        to
+    };
+    let mut stack = vec![(0, order(0))];
+    seen[0] = true;
+    while let Some((b, next)) = stack.last_mut() {
+        if next.is_empty() {
+            left -= 1;
+            place[*b] = left;
+            stack.pop();
+        } else {
+            let to = next.remove(0);
+            if !std::mem::replace(&mut seen[to], true) {
+                stack.push((to, order(to)));
+            }
+        }
+    }
+    place
+}
+
+/// Runs `m` with `seed` on one wave, or on all of a `group` with that many threads, each lane
+/// for at most `steps` instructions.
+pub(crate) fn run(m: &Module, seed: u64, steps: u64, group: Option<[u32; 3]>) -> WaveRun {
+    let waves = group.map_or(1, |n| (n.iter().product::<u32>() as usize).div_ceil(LANES));
     let mut w = Wave {
         m,
         seed,
         effects: m.effects(),
         shared: BTreeMap::new(),
         parts: HashMap::new(),
+        group,
+        place: places(m),
     };
-    let mut lanes: Vec<Lane> = (0..LANES)
+    let mut lanes: Vec<Lane> = (0..LANES * waves)
         .map(|_| Lane {
             vals: vec![0; m.insts.len()],
             block: 0,
@@ -239,50 +367,43 @@ pub(crate) fn run(m: &Module, seed: u64, steps: u64) -> WaveRun {
             at: 0,
             left: steps,
             met: 0,
+            turn: false,
             writes: Vec::new(),
         })
         .collect();
     let ended = loop {
-        let stops: Vec<Stop> = lanes
-            .iter_mut()
-            .enumerate()
-            .map(|(n, l)| w.go(n, l))
-            .collect();
-        if stops.contains(&Stop::Steps) {
-            break Ended::Steps;
+        // Each wave to its next group barrier or its end.
+        let mut at = Vec::new();
+        let stopped = lanes.chunks_mut(LANES).enumerate().find_map(|(k, wave)| {
+            w.until_barrier(k * LANES, wave)
+                .map(|barrier| at.push(barrier))
+                .err()
+        });
+        if let Some(stopped) = stopped {
+            break stopped;
         }
-        if stops.iter().all(|s| *s == Stop::Returned) {
-            break Ended::Returned;
-        }
-        let Stop::Meets(i, _) = stops[0] else {
-            break Ended::Parted("lane 0 returned before the others".into());
+        let Some(i) = at[0] else {
+            break match at.iter().position(Option::is_some) {
+                None => Ended::Returned,
+                Some(k) => Ended::Parted(format!("wave {k} waits for others that have left")),
+            };
         };
-        let mut args = Vec::new();
-        for (n, s) in stops.into_iter().enumerate() {
-            match s {
-                Stop::Meets(j, a) if j == i && lanes[n].met == lanes[0].met => args.push(a),
-                other => {
-                    return WaveRun {
-                        writes: Vec::new(),
-                        shared: BTreeMap::new(),
-                        ended: Ended::Parted(format!(
-                            "lane 0 waits at instruction {i} ({}), lane {n}: {other:?}",
-                            w.name(i)
-                        )),
-                    };
-                }
-            }
+        if let Some(k) = at.iter().position(|&x| x != Some(i)) {
+            break Ended::Parted(format!("waves 0 and {k} wait at {i} and {:?}", at[k]));
         }
-        let results = match w.meet(i, &args) {
-            Ok(r) => r,
-            Err(what) => break Ended::Parted(what),
-        };
-        for (l, r) in lanes.iter_mut().zip(results) {
-            l.vals[i as usize] = r;
+        for l in &mut lanes {
+            l.vals[i as usize] = 0;
             l.met += 1;
             l.at += 1;
         }
     };
+    if matches!(ended, Ended::Parted(_)) {
+        return WaveRun {
+            writes: Vec::new(),
+            shared: BTreeMap::new(),
+            ended,
+        };
+    }
     WaveRun {
         writes: lanes
             .into_iter()
@@ -333,8 +454,65 @@ impl Wave<'_> {
         match v {
             V::Inst(i) => l.vals[i as usize],
             V::Const(c) => self.konst(c),
-            V::Global(g) => mix(0x6106, u64::from(g)),
+            // (by name: two forms of a program do not make them in one order)
+            V::Global(g) => mix_str(0x6106, &self.m.globals[g as usize].name),
             V::Func(f) => mix(0xf0, u64::from(f)),
+        }
+    }
+
+    /// Runs a wave, whose lanes are the group's from `first`, until it waits at a group barrier
+    /// (which one) or has returned (`None`).
+    fn until_barrier(&mut self, first: usize, lanes: &mut [Lane]) -> Result<Option<u32>, Ended> {
+        loop {
+            let mut stops: Vec<Stop> = lanes
+                .iter_mut()
+                .enumerate()
+                .map(|(n, l)| self.go(first + n, l))
+                .collect();
+            let at = |w: &Self, l: &Lane| (w.place[l.block], l.at);
+            while let Some(next) = (0..lanes.len())
+                .filter(|&n| stops[n] == Stop::Shared)
+                .map(|n| at(self, &lanes[n]))
+                .min()
+            {
+                for (n, l) in lanes.iter_mut().enumerate() {
+                    if stops[n] == Stop::Shared && at(self, l) == next {
+                        l.turn = true;
+                        stops[n] = self.go(first + n, l);
+                    }
+                }
+            }
+            if stops.contains(&Stop::Steps) {
+                return Err(Ended::Steps);
+            }
+            if stops.iter().all(|s| *s == Stop::Returned) {
+                return Ok(None);
+            }
+            let Stop::Meets(i, _) = stops[0] else {
+                let what = "lane 0 returned before the others";
+                return Err(Ended::Parted(what.into()));
+            };
+            let mut args = Vec::new();
+            for (n, s) in stops.into_iter().enumerate() {
+                match s {
+                    Stop::Meets(j, a) if j == i && lanes[n].met == lanes[0].met => args.push(a),
+                    other => {
+                        return Err(Ended::Parted(format!(
+                            "lane 0 waits at instruction {i} ({}), lane {n}: {other:?}",
+                            self.name(i)
+                        )));
+                    }
+                }
+            }
+            if self.name(i).starts_with("dx.op.barrier") {
+                return Ok(Some(i));
+            }
+            let results = self.meet(i, &args).map_err(Ended::Parted)?;
+            for (l, r) in lanes.iter_mut().zip(results) {
+                l.vals[i as usize] = r;
+                l.met += 1;
+                l.at += 1;
+            }
         }
     }
 
@@ -362,6 +540,13 @@ impl Wave<'_> {
             while let Some(&i) = blk.body.get(l.at) {
                 if l.left == 0 {
                     return Stop::Steps;
+                }
+                let shared = matches!(
+                    m.insts[i as usize].op,
+                    Op::Load(_) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)
+                );
+                if shared && self.group.is_some() && !std::mem::take(&mut l.turn) {
+                    return Stop::Shared;
                 }
                 l.left -= 1;
                 match self.step(n, l, i) {
@@ -476,10 +661,27 @@ impl Wave<'_> {
             Op::Call(f, args) => {
                 let a: Vec<u64> = args.iter().map(|&v| self.eval(l, v)).collect();
                 let name = &m.funcs[*f as usize].name;
-                if name.starts_with("dx.op.waveGetLaneIndex")
-                    || name.starts_with("dx.op.flattenedThreadIdInGroup")
-                {
+                if name.starts_with("dx.op.waveGetLaneIndex") {
+                    return Ok((n % LANES) as u64);
+                }
+                if name.starts_with("dx.op.flattenedThreadIdInGroup") {
                     return Ok(n as u64);
+                }
+                if let Some(threads) = self.group
+                    && (name.starts_with("dx.op.threadId") || name.starts_with("dx.op.groupId"))
+                {
+                    let ([x, y, z], c) = (threads.map(u64::from), a[1]);
+                    // (a group near the origin: its threads are inside the images)
+                    let group = mix(mix(self.seed, 0x6709), c) % 4;
+                    if name.starts_with("dx.op.groupId") {
+                        return Ok(group);
+                    }
+                    let n = n as u64;
+                    let own = [n % x, n / x % y, n / (x * y)][c as usize];
+                    if name.starts_with("dx.op.threadIdInGroup") {
+                        return Ok(own);
+                    }
+                    return Ok(group * [x, y, z][c as usize] + own);
                 }
                 let effect = self.effects[*f as usize];
                 if effect == Effect::Lanes || name.starts_with("dx.op.barrier") {
@@ -557,8 +759,8 @@ impl Wave<'_> {
         h
     }
 
-    /// Instruction `i`, a wave or quad operation or a barrier, in all lanes: `a` their
-    /// arguments, the opcode first.
+    /// Instruction `i`, a wave or quad operation, in all lanes of a wave: `a` their arguments,
+    /// the opcode first.
     fn meet(&mut self, i: u32, a: &[Vec<u64>]) -> Result<Vec<u64>, String> {
         let k = self.kind(self.m.insts[i as usize].ty);
         let name = self.name(i).to_owned();
@@ -568,7 +770,6 @@ impl Wave<'_> {
         // (of a lane's own arguments, the way the operation is asked must be all lanes')
         let same = |j: usize| a.iter().all(|x| x[j] == a[0][j]);
         Ok(match code {
-            80 => all(0),
             113 => all(u64::from(truth(a) != 0)),
             114 => all(u64::from(truth(a) == u64::from(u32::MAX))),
             116 => {

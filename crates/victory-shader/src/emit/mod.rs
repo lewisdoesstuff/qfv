@@ -1542,6 +1542,12 @@ fn geometry_state(
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's `VICTORY_WAVE_PAIRS`, for its thread only.
+    static TEST_PAIRS: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
 /// [`emit`] without the optimiser.
 fn emit_plain(
     c: &Container,
@@ -1558,6 +1564,8 @@ fn emit_plain(
     // can take it, before anything else (to check the form on programs that translate
     // otherwise); `=0`: never.
     let pairs_mode = std::env::var("VICTORY_WAVE_PAIRS").unwrap_or_default();
+    #[cfg(test)]
+    let pairs_mode = TEST_PAIRS.get().map_or(pairs_mode, str::to_owned);
     let pairs_on = pairs_mode != "0";
     if pairs_mode == "always" && pairs_fit(native) {
         let r = pairs(c, native, p, why);

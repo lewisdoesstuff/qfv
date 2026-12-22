@@ -1348,7 +1348,7 @@ impl Shader {
         #[cfg(test)]
         {
             super::bitcode::interp::capture(&self.m);
-            super::bitcode::wave_interp::capture(&self.m);
+            super::bitcode::wave_interp::capture(&self.m, self.threads);
         }
         let used = self.m.usage();
         for (flag, used) in [
