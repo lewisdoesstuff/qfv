@@ -93,6 +93,7 @@ pub struct Backend {
     /// Active alpha-blended in-game menu plane (composited on every flip,
     /// including Frame Generation frames).
     menu: std::sync::Mutex<Option<FlipMenu>>,
+    _sim_ballast: Option<crate::mem::VramBallast>,
 }
 
 /// How long `present` waits for frame N-2 (pacing) or for every flip (a
@@ -457,6 +458,7 @@ impl Backend {
             })
             .map_err(Error::Other)?,
         );
+        let sim_ballast = crate::mem::allocate_sim_vram_ballast(&dev);
         log_vram(&dev, "after Device::new");
         let sparse = SparsePool::new(&dev, SPARSE_ARENA)?;
         log_vram(&dev, "after SparsePool::new");
@@ -603,6 +605,7 @@ impl Backend {
             vsync_override: std::sync::atomic::AtomicU8::new(0),
             menu_active: std::sync::atomic::AtomicBool::new(false),
             menu: std::sync::Mutex::new(None),
+            _sim_ballast: sim_ballast,
         })
     }
 

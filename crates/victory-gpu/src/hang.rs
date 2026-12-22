@@ -45,6 +45,13 @@ fn watch(still: Duration) {
                 "victory: no frame for {} s (frame {now}); every thread's stack, innermost first (r1x):",
                 still.as_secs()
             );
+            if let Some(b) = crate::backend::vk_if_made() {
+                let (used, budget, shared) = b.vram_mb();
+                eprintln!(
+                    "victory: vk submitter: {} | vram: {used}/{budget} MB, shared {shared} MB",
+                    b.submit.hang_summary()
+                );
+            }
             eprint!("{}", crate::profile::all_stacks(DEPTH));
             eprintln!("victory: (end of the stacks)");
             let _ = std::io::stderr().flush();

@@ -4098,8 +4098,14 @@ fn watch(sh: Arc<Shared>) {
                 hook();
             }
         }
-        let (busy, handed, blocked, flips) = {
+        let (busy, handed, blocked, flips, failed) = {
             let mut st = lock(&sh.st);
+            if let Some(pq) = &sh.present_q
+                && let Some(e) = pq.take_failed()
+            {
+                st.failed.get_or_insert(e);
+            }
+            sh.fold_qsub_failed(&mut st);
             st.core.completed(done.0);
             let mut flips = Vec::new();
             if st.core.any_held() {
@@ -4115,8 +4121,30 @@ fn watch(sh: Arc<Shared>) {
             }
             st.kick = false;
             let busy = st.core.any_held() || !st.waiters.is_empty();
-            (busy, st.core.handed(), st.core.blocked_heads(), flips)
+            (
+                busy,
+                st.core.handed(),
+                st.core.blocked_heads(),
+                flips,
+                st.failed.clone(),
+            )
         };
+        if let Some(err) = failed {
+            static LOGGED_FAIL: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_FAIL.swap(true, Ordering::Relaxed) {
+                tracing::error!(
+                    error = %err,
+                    handed = ?handed,
+                    completed = ?done.0,
+                    "vk-submit-watch: submitter failed; timelines may never advance"
+                );
+            }
+            if crate::sync::is_lost() {
+                sh.wake_all();
+                return;
+            }
+        }
         rate.note(&handed, &done.0);
         let _ = sh.flip_presents(flips);
         note_card_idle(&handed, &done.0);
@@ -4351,6 +4379,9 @@ impl Submitter {
                         QsubJob::joins,
                         |jobs| {
                             let r = w.qsub_jobs(jobs);
+                            if let Err(ref e) = r {
+                                tracing::error!(error = %e, "vk-qsub: submission failed");
+                            }
                             // Its priority for the next wait (vk-record-idle).
                             crate::feed_prio::apply(crate::submit_thread_priority());
                             r
@@ -4373,13 +4404,17 @@ impl Submitter {
                     // As the title's submitting thread it stands in for.
                     crate::raise_gating_thread();
                     crate::submit_present::run(&pq, |(qi, op)| {
-                        if let Some(pres_q) = dedicated {
+                        let r = if let Some(pres_q) = dedicated {
                             w.queue_present_on(qi, pres_q, &op, false)
                                 .map_err(|e| e.to_string())
                         } else {
                             // `gfx_queue` around the driver call only.
                             w.queue_present(qi, &op).map_err(|e| e.to_string())
+                        };
+                        if let Err(ref e) = r {
+                            tracing::error!(error = %e, "vk-present: present failed");
                         }
+                        r
                     })
                 })
                 .map_err(|e| Error::Other(format!("present thread: {e}")))?;
@@ -4962,11 +4997,13 @@ impl Submitter {
     pub fn hang_summary(&self) -> String {
         let done = self.sh.retire.done();
         // H24: jobs still in the `vk-qsub` FIFO (its own lock, never `st`).
-        let qsub = self
-            .sh
-            .qsub
-            .as_ref()
-            .map_or_else(|| "off".to_string(), |q| format!("backlog {}", q.backlog()));
+        let qsub = self.sh.qsub.as_ref().map_or_else(
+            || "off".to_string(),
+            |q| match q.peek_failed() {
+                Some(e) => format!("backlog {} failed={e:?}", q.backlog()),
+                None => format!("backlog {}", q.backlog()),
+            },
+        );
         match self.sh.st.try_lock() {
             Ok(st) => format!(
                 "handed {:?} completed {:?} held [{} {} {}] waiters {} failed {:?} qsub {qsub}",

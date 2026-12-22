@@ -61,6 +61,159 @@ use crate::device::Device;
 /// Bytes of one sparse page (the card's sparse block: 64 KiB on NVIDIA).
 pub const SPARSE_PAGE: u64 = 0x1_0000;
 
+/// Simulated VRAM cap ballast (`VICTORY_VK_SIM_VRAM_MB`, default off): bytes
+/// of high-priority `DEVICE_LOCAL` VRAM held exclusively to physically shrink
+/// a larger GPU (e.g. 16 GB RTX 5070 Ti) down to a smaller VRAM size (e.g.
+/// 12288 MiB for a 12 GB card). Subtracted from both `device_usage` and
+/// `device_budget` in [`budget`] / [`budget_fast`] so allocators and logs see
+/// the simulated card's true usable budget while WDDM genuinely enforces the
+/// physical limit.
+static SIM_BALLAST_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Live physical VRAM ballast allocated for `VICTORY_VK_SIM_VRAM_MB`.
+/// Holds an `Arc<Device>` so teardown always destroys its buffers and frees
+/// its memory before the Vulkan device drops.
+pub struct VramBallast {
+    dev: std::sync::Arc<Device>,
+    chunks: Vec<(vk::Buffer, vk::DeviceMemory, u64)>,
+    total_bytes: u64,
+}
+
+impl Drop for VramBallast {
+    fn drop(&mut self) {
+        if self.total_bytes > 0 {
+            SIM_BALLAST_BYTES.fetch_sub(self.total_bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        for (buf, mem, _) in self.chunks.drain(..) {
+            // SAFETY: owned exclusively by this ballast and never exposed to any queue after init.
+            unsafe {
+                self.dev.device.destroy_buffer(buf, None);
+                self.dev.device.free_memory(mem, None);
+            }
+        }
+    }
+}
+
+/// Allocates physical `DEVICE_LOCAL` ballast if `VICTORY_VK_SIM_VRAM_MB` is set
+/// below the physical device's `DEVICE_LOCAL` heap size.
+pub fn allocate_sim_vram_ballast(dev: &std::sync::Arc<Device>) -> Option<VramBallast> {
+    let sim_mb: u64 = std::env::var("VICTORY_VK_SIM_VRAM_MB")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|&mb| mb > 0)?;
+    let mut total_local: u64 = 0;
+    for i in 0..dev.mem.memory_heap_count as usize {
+        if dev.mem.memory_heaps[i]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        {
+            total_local += dev.mem.memory_heaps[i].size;
+        }
+    }
+    let sim_bytes = sim_mb << 20;
+    if total_local <= sim_bytes {
+        tracing::info!(
+            sim_vram_mb = sim_mb,
+            total_vram_mb = total_local >> 20,
+            "vk sim vram: physical VRAM already <= cap; no ballast needed"
+        );
+        return None;
+    }
+    let want = (total_local - sim_bytes) & !((64u64 << 20) - 1);
+    if want == 0 {
+        return None;
+    }
+    let d = &dev.device;
+    let real_before = budget(dev);
+    let mut chunks = Vec::new();
+    let mut remaining = want;
+    let mut allocated = 0u64;
+    const CHUNK_MAX: u64 = 256 << 20;
+    while remaining >= (64 << 20) {
+        let sz = remaining.min(CHUNK_MAX);
+        let bci = vk::BufferCreateInfo::default()
+            .size(sz)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let Ok(buf) = (unsafe { d.create_buffer(&bci, None) }) else {
+            break;
+        };
+        let req = unsafe { d.get_buffer_memory_requirements(buf) };
+        let Some(ty) = (0..dev.mem.memory_type_count).find(|&i| {
+            let flags = dev.mem.memory_types[i as usize].property_flags;
+            req.memory_type_bits & (1 << i) != 0
+                && flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                && !flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+        }) else {
+            unsafe { d.destroy_buffer(buf, None) };
+            break;
+        };
+        let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
+        let mut ai = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(ty);
+        if dev.feats.priority.memory_priority != 0 {
+            ai = ai.push_next(&mut prio);
+        }
+        let mem = match unsafe { d.allocate_memory(&ai, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(error = ?e, sz_mb = sz >> 20, "vk sim vram: ballast chunk alloc failed");
+                unsafe { d.destroy_buffer(buf, None) };
+                break;
+            }
+        };
+        if let Err(e) = unsafe { d.bind_buffer_memory(buf, mem, 0) } {
+            tracing::warn!(error = ?e, "vk sim vram: ballast bind failed");
+            unsafe {
+                d.destroy_buffer(buf, None);
+                d.free_memory(mem, None);
+            }
+            break;
+        }
+        chunks.push((buf, mem, sz));
+        allocated += req.size;
+        remaining -= sz;
+    }
+    if chunks.is_empty() {
+        return None;
+    }
+    // Touch every chunk on the GPU once so WDDM physically commits the pages
+    // into dedicated VRAM at priority 1.0 before the game starts allocating.
+    if let Err(e) = dev.once(|cb| {
+        for &(buf, _, sz) in &chunks {
+            // SAFETY: recording; every ballast buffer has TRANSFER_DST and is bound.
+            unsafe { d.cmd_fill_buffer(cb, buf, 0, sz, 0x5a5a_5a5a) };
+        }
+    }) {
+        tracing::warn!(error = %e, "vk sim vram: ballast GPU touch failed");
+    }
+    SIM_BALLAST_BYTES.fetch_add(allocated, std::sync::atomic::Ordering::Relaxed);
+    let eff = budget(dev);
+    tracing::info!(
+        sim_vram_mb = sim_mb,
+        total_vram_mb = total_local >> 20,
+        ballast_mb = allocated >> 20,
+        real_budget_mb = real_before.device_budget >> 20,
+        effective_budget_mb = eff.device_budget >> 20,
+        effective_usage_mb = eff.device_usage >> 20,
+        "vk sim vram: physical VRAM ballast active (VICTORY_VK_SIM_VRAM_MB)"
+    );
+    Some(VramBallast {
+        dev: dev.clone(),
+        chunks,
+        total_bytes: allocated,
+    })
+}
+
+fn apply_sim_ballast(mut out: victory_mem::Budget, ballast: u64) -> victory_mem::Budget {
+    if ballast > 0 {
+        out.device_usage = out.device_usage.saturating_sub(ballast);
+        out.device_budget = out.device_budget.saturating_sub(ballast);
+    }
+    out
+}
+
 /// The budget now (`VK_EXT_memory_budget`, plus the WDDM figure on Windows).
 ///
 /// Device = the DEVICE_LOCAL heaps, host = the others. On Windows the card's
@@ -108,6 +261,10 @@ pub fn budget(dev: &Device) -> victory_mem::Budget {
         };
         OS_BUDGET.store(os.budget, std::sync::atomic::Ordering::Relaxed);
     }
+    let out = apply_sim_ballast(
+        out,
+        SIM_BALLAST_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+    );
     note_fill(&out);
     out
 }
@@ -216,6 +373,34 @@ pub fn budget_fast(dev: &Device) -> victory_mem::Budget {
             out.device_budget.min(os)
         };
     }
+    let out = apply_sim_ballast(
+        out,
+        SIM_BALLAST_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+    );
     note_fill(&out);
     out
+}
+
+#[cfg(test)]
+mod sim_vram_tests {
+    use super::*;
+
+    #[test]
+    fn apply_sim_ballast_subtracts_usage_and_budget() {
+        let raw = victory_mem::Budget {
+            device_usage: 5000 << 20,
+            device_budget: 14900 << 20,
+            host_usage: 500 << 20,
+            host_budget: 16000 << 20,
+        };
+        let eff = apply_sim_ballast(raw, 4000 << 20);
+        assert_eq!(eff.device_usage, 1000 << 20);
+        assert_eq!(eff.device_budget, 10900 << 20);
+        assert_eq!(eff.host_usage, raw.host_usage);
+        assert_eq!(eff.host_budget, raw.host_budget);
+
+        let clamped = apply_sim_ballast(raw, 20000 << 20);
+        assert_eq!(clamped.device_usage, 0);
+        assert_eq!(clamped.device_budget, 0);
+    }
 }

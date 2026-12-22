@@ -328,6 +328,11 @@ impl<T> QsubQueue<T> {
         lock(&self.st).parked.take()
     }
 
+    /// Snapshot of any parked failure without consuming it (diagnostics / hang dump).
+    pub(crate) fn peek_failed(&self) -> Option<String> {
+        lock(&self.st).parked.clone()
+    }
+
     /// The worker runs what is queued, then exits.
     pub(crate) fn stop(&self) {
         lock(&self.st).stop = true;
