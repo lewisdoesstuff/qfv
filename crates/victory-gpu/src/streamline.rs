@@ -148,7 +148,7 @@ impl Asked {
             Some(name) => plan::preset(&name).ok_or_else(|| {
                 format!("VICTORY_DLSS_PRESET={name}: not one of default, auto, e, f, j, k, l, m")
             })?,
-            None => 0,
+            None => plan::DEFAULT_PRESET,
         };
         Ok(Asked {
             dlss: var("VICTORY_DLSS").is_some_and(|v| v.trim() == "1"),
@@ -1227,7 +1227,7 @@ pub fn sr_preset_live() -> u32 {
     if v != PRESET_UNSET {
         v
     } else {
-        PLAN.get().map_or(0, |p| p.asked.preset)
+        PLAN.get().map_or(plan::DEFAULT_PRESET, |p| p.asked.preset)
     }
 }
 

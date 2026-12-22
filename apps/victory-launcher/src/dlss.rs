@@ -124,10 +124,10 @@ impl DlssMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DlssPreset {
-    #[default]
     Default,
     Auto,
     J,
+    #[default]
     K,
     L,
     M,
