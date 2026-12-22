@@ -4888,7 +4888,7 @@ impl Textures {
                     e.1 += img.place.size;
                 }
                 let mut rows: Vec<_> = by_shape.into_iter().collect();
-                rows.sort_unstable_by(|a, b| b.1.1.cmp(&a.1.1));
+                rows.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.1));
                 let summary: Vec<String> = rows
                     .into_iter()
                     .take(20)
