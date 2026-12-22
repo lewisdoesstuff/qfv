@@ -1615,9 +1615,14 @@ impl Shared {
 pub const EVICT_FRAMES_DEFAULT: u64 = 18_000;
 
 /// The eviction age in frames for `VICTORY_VK_PIPE_EVICT_FRAMES` = `v`.
+#[cfg(test)]
 fn evict_frames_of(v: Option<&str>) -> u64 {
+    evict_frames_with_default(v, EVICT_FRAMES_DEFAULT)
+}
+
+fn evict_frames_with_default(v: Option<&str>, default: u64) -> u64 {
     v.and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(EVICT_FRAMES_DEFAULT)
+        .unwrap_or(default)
 }
 
 /// `VICTORY_VK_PIPE_EVICT_UNUSED_FRAMES` when unset or not a number.
@@ -1639,10 +1644,15 @@ pub const EVICT_UNUSED_FRAMES_DEFAULT: u64 = 3_600;
 /// cache as any evicted one is. Run 12-19 with every age at 3,600: the
 /// 512 MB step did not happen and pipeline memory was 225 MB for 495 MB
 /// (about 780 MB of card memory), 155 pipelines made again.
+#[cfg(test)]
 fn evict_unused_frames_of(v: Option<&str>, evict_frames: u64) -> u64 {
+    evict_unused_frames_with_default(v, evict_frames, EVICT_UNUSED_FRAMES_DEFAULT)
+}
+
+fn evict_unused_frames_with_default(v: Option<&str>, evict_frames: u64, default: u64) -> u64 {
     match v
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(EVICT_UNUSED_FRAMES_DEFAULT)
+        .unwrap_or(default)
     {
         0 => evict_frames,
         n => n.min(evict_frames),
@@ -2172,23 +2182,29 @@ impl CompilePool {
         // disables). Evicted handles go into `retire_fast` and are destroyed
         // `retire_frames` later; if needed again, `get()` recreates them from
         // `VkPipelineCache`.
-        static EVICT_FRAMES: OnceLock<u64> = OnceLock::new();
-        let evict_frames = *EVICT_FRAMES.get_or_init(|| {
-            evict_frames_of(
-                std::env::var("VICTORY_VK_PIPE_EVICT_FRAMES")
-                    .ok()
-                    .as_deref(),
-            )
-        });
-        static EVICT_UNUSED_FRAMES: OnceLock<u64> = OnceLock::new();
-        let evict_unused_frames = *EVICT_UNUSED_FRAMES.get_or_init(|| {
-            evict_unused_frames_of(
-                std::env::var("VICTORY_VK_PIPE_EVICT_UNUSED_FRAMES")
-                    .ok()
-                    .as_deref(),
-                evict_frames,
-            )
-        });
+        static EVICT_FRAMES_ENV: OnceLock<Option<String>> = OnceLock::new();
+        let evict_frames = evict_frames_with_default(
+            EVICT_FRAMES_ENV
+                .get_or_init(|| std::env::var("VICTORY_VK_PIPE_EVICT_FRAMES").ok())
+                .as_deref(),
+            if crate::mem::tight_vram() {
+                2_400
+            } else {
+                EVICT_FRAMES_DEFAULT
+            },
+        );
+        static EVICT_UNUSED_ENV: OnceLock<Option<String>> = OnceLock::new();
+        let evict_unused_frames = evict_unused_frames_with_default(
+            EVICT_UNUSED_ENV
+                .get_or_init(|| std::env::var("VICTORY_VK_PIPE_EVICT_UNUSED_FRAMES").ok())
+                .as_deref(),
+            evict_frames,
+            if crate::mem::tight_vram() {
+                600
+            } else {
+                EVICT_UNUSED_FRAMES_DEFAULT
+            },
+        );
         // `VICTORY_VK_SPIRV_DROP`: the words of stages no pipeline was made
         // from for a while are let go (`keep`; one pass, no reads).
         if frame > 0 && frame % 60 == 0 {

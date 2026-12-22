@@ -2159,7 +2159,11 @@ mod host {
         /// is back under the cap.
         fn maybe_evict_idle(&self) {
             const SWEEP_INTERVAL: u64 = 120;
-            const BLAS_IDLE_FRAMES: u64 = 600;
+            let blas_idle_frames: u64 = if victory_vk::mem::tight_vram() {
+                240
+            } else {
+                600
+            };
             let cap_mb = Self::lru_cap_now_mb();
             if cap_mb == 0 {
                 return;
@@ -2196,7 +2200,7 @@ mod host {
                     let sz = e.accel.size();
                     total += sz;
                     let used = e.last_used.load(Ordering::Relaxed);
-                    if now.saturating_sub(used) >= BLAS_IDLE_FRAMES {
+                    if now.saturating_sub(used) >= blas_idle_frames {
                         if rebuild && e.recipe_now().is_none() {
                             no_recipe += 1;
                             continue;
@@ -2238,7 +2242,7 @@ mod host {
                         let still_stale = map.get(&va).is_some_and(|e| {
                             e.kind == AsKind::Blas
                                 && now.saturating_sub(e.last_used.load(Ordering::Relaxed))
-                                    >= BLAS_IDLE_FRAMES
+                                    >= blas_idle_frames
                                 && (!rebuild || e.recipe_now().is_some())
                         });
                         if still_stale {

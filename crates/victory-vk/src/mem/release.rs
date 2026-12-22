@@ -208,17 +208,23 @@ fn report_final_violations(engine: &victory_mem::Engine) {
 /// loses its backing instead of being hashed, pushed and re-armed. A list or descriptor that names it again backs and fills it
 /// before it runs.
 fn tex_sparse_bypass_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_VK_TEX_SPARSE_BYPASS").is_ok_and(|v| v.trim() == "1");
-        if on {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| match std::env::var("VICTORY_VK_TEX_SPARSE_BYPASS") {
+        Ok(v) if v.trim() == "1" || v.trim().eq_ignore_ascii_case("on") => Some(true),
+        Ok(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("off") => Some(false),
+        _ => None,
+    });
+    let on = env.unwrap_or_else(super::tight_vram);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if on {
+        SAID.call_once(|| {
             tracing::info!(
                 frames = tex_sparse_bypass_frames(),
                 "vk memory path: texture-only class B pages leave the sparse pool (VICTORY_VK_TEX_SPARSE_BYPASS)"
             );
-        }
-        on
-    })
+        });
+    }
+    on
 }
 
 /// `VICTORY_VK_TEX_SPARSE_BYPASS_FRAMES=<n>` (default 20): frames since a
@@ -651,8 +657,14 @@ fn reclaim_cold(
     };
     // H29: a scan's cold pages are reclaimed a chunk a release.
     let chunk = reclaim_chunk_pages();
-    if chunk > 0
-        && let Some(freed) = reclaim_chunk(engine, frame, eff_frames, pool_free, eff_trigger, chunk)
+    let eff_chunk = if chunk > 0 && pressure_drain {
+        chunk.max(512)
+    } else {
+        chunk
+    };
+    if eff_chunk > 0
+        && let Some(freed) =
+            reclaim_chunk(engine, frame, eff_frames, pool_free, eff_trigger, eff_chunk)
     {
         let n = freed.len() as u64;
         PAGES.fetch_add(n, Ordering::Relaxed);
@@ -707,7 +719,7 @@ fn reclaim_cold(
         let refill = (cap.saturating_sub(pool_free) / PAGE).max(1) as usize;
         want = want.min(refill);
     }
-    if chunk > 0 {
+    if eff_chunk > 0 {
         // H29: the scan once; its pages go a chunk a release from here.
         // 12-17: without the card-owned pages (the reclaim cannot free
         // them; `victory_mem::Engine::cold_for_reclaim`).
@@ -720,7 +732,7 @@ fn reclaim_cold(
             pool_free_mb = pool_free >> 20,
             want,
             found,
-            chunk,
+            chunk = eff_chunk,
             pressure_drain,
             total_freed_mb = (PAGES.load(Ordering::Relaxed) * PAGE) >> 20,
             card_total = CARD_LEFT.load(Ordering::Relaxed),
@@ -735,7 +747,7 @@ fn reclaim_cold(
             c.pages = cold.into();
             c.frame = frame;
         }
-        let freed = reclaim_chunk(engine, frame, eff_frames, pool_free, eff_trigger, chunk)
+        let freed = reclaim_chunk(engine, frame, eff_frames, pool_free, eff_trigger, eff_chunk)
             .unwrap_or_default();
         PAGES.fetch_add(freed.len() as u64, Ordering::Relaxed);
         return freed;

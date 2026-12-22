@@ -1723,7 +1723,7 @@ fn mips_max_dim() -> u32 {
     });
     env.unwrap_or_else(|| {
         if victory_vk::mem::tight_vram() {
-            1024
+            512
         } else {
             0
         }

@@ -4858,6 +4858,55 @@ impl Textures {
         if eager_super::on() {
             self.eager.prune();
         }
+        if report.split_bytes[0] >= (2048 << 20) {
+            static DUMPED_NON_ELIG: Once = Once::new();
+            DUMPED_NON_ELIG.call_once(|| {
+                let mut by_shape: HashMap<
+                    (u32, i32, u32, u32, u32, u32, u32, u32, bool),
+                    (u32, u64),
+                > = HashMap::new();
+                for a in &live {
+                    let img = a.texture();
+                    let d = &img.desc;
+                    if tex::residency_eligible(d.usage) {
+                        continue;
+                    }
+                    let aliased = img.place.block == victory_vk::mem::image_arena::ALIAS_BLOCK;
+                    let key = (
+                        d.dxgi,
+                        d.image_type.as_raw(),
+                        d.extent.width,
+                        d.extent.height,
+                        d.extent.depth,
+                        d.layers,
+                        d.mips,
+                        d.usage.as_raw(),
+                        aliased,
+                    );
+                    let e = by_shape.entry(key).or_default();
+                    e.0 += 1;
+                    e.1 += img.place.size;
+                }
+                let mut rows: Vec<_> = by_shape.into_iter().collect();
+                rows.sort_unstable_by(|a, b| b.1.1.cmp(&a.1.1));
+                let summary: Vec<String> = rows
+                    .into_iter()
+                    .take(20)
+                    .map(|((dxgi, ty, w, h, d, l, m, u, al), (n, bytes))| {
+                        format!(
+                            "dxgi={dxgi} t={ty} {w}x{h}x{d} L{l} M{m} u={u:#x} al={} n={n}={}MB",
+                            u8::from(al),
+                            bytes >> 20
+                        )
+                    })
+                    .collect();
+                tracing::info!(
+                    total_mb = report.split_bytes[0] >> 20,
+                    top = %summary.join(" | "),
+                    "vk texture non_elig top groups"
+                );
+            });
+        }
         let t6 = std::time::Instant::now();
         drop(items);
         drop(live);

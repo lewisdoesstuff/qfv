@@ -2065,24 +2065,26 @@ impl PageTable {
             }
         }
         // Order:
-        // 1. 100%-drainable blocks first (`total == cold`), smallest live count
+        // 1. 100%-drainable blocks first (`rem == 0`), smallest live count
         //    first so one reclaim pass frees the maximum number of whole blocks.
-        // 2. Non-drainable blocks by oldest page age first (classic LRU).
-        // The key is computed once per page (the comparator used to look the
-        // blocks up in two maps for each comparison).
+        // 2. Nearly-drainable blocks (`1..=4` live pages left) grouped by
+        //    `(rem, block)` so they empty completely as soon as their last
+        //    warm pages cool.
+        // 3. Other non-drainable blocks by oldest page age first (classic LRU).
         // Recalled pages last of all (`false` sorts first).
-        let mut keyed: Vec<((bool, bool, u32, u32, u32), PhysPage)> = cold
+        let mut keyed: Vec<((bool, u32, u32, u32, u32), PhysPage)> = cold
             .into_iter()
             .map(|(blk, age, phys)| {
                 let b = blk as usize;
-                let drain = block_total[b].saturating_sub(block_cold[b]) == 0;
-                // Drainable first (false sorts first), then by live count and
-                // block; others tie there and go oldest first.
-                let (total, block) = if drain { (block_total[b], blk) } else { (0, 0) };
-                (
-                    (recalled(&phys), !drain, total, block, u32::MAX - age),
-                    phys,
-                )
+                let rem = block_total[b].saturating_sub(block_cold[b]);
+                let (tier, total, block) = if rem == 0 {
+                    (0, block_total[b], blk)
+                } else if rem <= 4 {
+                    (rem, block_total[b], blk)
+                } else {
+                    (u32::MAX, 0, 0)
+                };
+                ((recalled(&phys), tier, total, block, u32::MAX - age), phys)
             })
             .collect();
         if keyed.len() > limit {
