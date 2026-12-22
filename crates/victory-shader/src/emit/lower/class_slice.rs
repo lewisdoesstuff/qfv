@@ -30,6 +30,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::emit::bitcode::legacy;
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
 
 #[cfg(test)]
@@ -71,7 +72,19 @@ fn moves(inst: &Inst) -> bool {
     matches!(
         inst.name(),
         "v_mov_b32" | "s_mov_b32" | "s_mov_b64" | "v_cndmask_b32" | "v_readfirstlane_b32"
-    )
+    ) || swizzles(inst)
+}
+
+/// `ds_swizzle_b32` hands a value to another lane and touches no memory. (Before
+/// `VICTORY_MUL_NARROW` it counted as LDS: one of a tested value, as a derivative takes it, tied
+/// all of a pixel program's multiplies, up to 1,085 of them in the largest material programs.)
+fn swizzles(inst: &Inst) -> bool {
+    inst.name() == "ds_swizzle_b32" && legacy::narrow()
+}
+
+/// Whether `inst` reads or writes group memory.
+fn in_lds(inst: &Inst) -> bool {
+    inst.name().starts_with("ds_") && !swizzles(inst)
 }
 
 /// The values `p`'s class tests read, wherever moves and joins take them from or to.
@@ -113,7 +126,7 @@ pub(super) fn tied(p: &Program) -> Option<HashSet<Value>> {
         match defs.get(&v) {
             Some(&Def::Inst(b, i)) => {
                 let inst = &p.blocks[b].insts[i];
-                if inst.name().starts_with("ds_") {
+                if in_lds(inst) {
                     return None;
                 }
                 if moves(inst) {
@@ -141,7 +154,7 @@ pub(super) fn tied(p: &Program) -> Option<HashSet<Value>> {
     while let Some(v) = work.pop() {
         for &(b, i) in inst_users.get(&v).map_or(&[][..], |u| u) {
             let inst = &p.blocks[b].insts[i];
-            if inst.name().starts_with("ds_") {
+            if in_lds(inst) {
                 return None;
             }
             if moves(inst) {
@@ -263,5 +276,18 @@ mod tests {
     fn no_test_ties_nothing() {
         let p = program(&[mul(4, 0, 1), END]);
         assert_eq!(muls(&p), [false]);
+    }
+
+    /// A lane swizzle hands the tested value on, as a move does, and ties nothing else: it
+    /// touches no group memory, which a load of a tested value does.
+    #[test]
+    fn a_swizzle_moves_and_a_group_memory_load_ties_all() {
+        let c = class(8);
+        let swizzle = [0xD8D4_80B1, 0x0800_0004]; // ds_swizzle_b32 v8, v4 offset:0x80B1
+        let load = [0xD8D8_0000, 0x0800_0004]; // ds_read_b32 v8, v4
+        let code =
+            |ds: [u32; 2]| program(&[mul(4, 0, 1), mul(5, 2, 3), ds[0], ds[1], c[0], c[1], END]);
+        assert_eq!(muls(&code(swizzle)), [true, false]);
+        assert!(tied(&code(load)).is_none());
     }
 }

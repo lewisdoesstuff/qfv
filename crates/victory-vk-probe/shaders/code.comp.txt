@@ -1,0 +1,16 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+// The code-size bench (`draws::code`): the one `fma` below becomes a run of
+// them, each with its own constant (`grow`), so the loop is as long as asked.
+layout(local_size_x = 32) in;
+layout(buffer_reference, std430) buffer Out { float v[]; };
+layout(push_constant) uniform P { Out o; uint iters; uint spin; float y; } p;
+void main() {
+    float x = float(gl_GlobalInvocationID.x);
+    // The subgroups come to the loop at different times.
+    uint n = (gl_WorkGroupID.x * 2654435761u >> 16) % (p.spin + 1u);
+    for (uint i = 0u; i < n; i++) x = sqrt(x + p.y);
+    for (uint i = 0u; i < p.iters; i++) x = fma(x, p.y, 1.2345);
+    if (x == 42.0) p.o.v[0] = x;
+}

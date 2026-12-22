@@ -10,6 +10,7 @@
 //!
 //! The programs are ours (the console compiler's shape of a per-lane loop); none is a title's.
 
+use super::bitcode::wave_interp;
 use super::compute_pair_tests::{Asm, ROW, S_WAITCNT_LGKM, native, store};
 use super::{HostShader, lower};
 use crate::native::{NativeProgram, StageIo};
@@ -277,4 +278,36 @@ fn an_exchange_in_a_loop_each_lane_leaves_on_its_own_count_is_refused() {
     let (_, paired, barriers) = translate(&four);
     assert!(paired);
     assert!(barriers.iter().all(|&b| !loops[b]), "{barriers:?}");
+}
+
+#[test]
+fn both_forms_of_a_group_store_the_same() {
+    let native = native(&program(false, Body::LdsAdd), 256, 1024);
+    wave_interp::WHOLE_GROUP.set(true);
+    wave_interp::SEEDS.with(|s| *s.borrow_mut() = ((0..8).collect(), 20_000));
+    let [split, pairs] = [None, Some("always")].map(|mode| {
+        super::TEST_PAIRS.set(mode);
+        let (_, paired, _) = translate(&native);
+        super::TEST_PAIRS.set(None);
+        assert_eq!(paired, mode.is_some());
+        wave_interp::LAST.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    });
+    wave_interp::SEEDS.with(|s| *s.borrow_mut() = (Vec::new(), 0));
+    wave_interp::WHOLE_GROUP.set(false);
+    assert_eq!((split.len(), pairs.len()), (8, 8));
+    assert_eq!((split[0].writes.len(), pairs[0].writes.len()), (256, 128));
+    // (the loop's bound is a made-up root constant: some are too long to follow)
+    let done = |r: &wave_interp::WaveRun| r.ended != wave_interp::Ended::Steps;
+    let mut same = 0;
+    for (seed, (a, b)) in pairs.iter().zip(&split).enumerate() {
+        assert_eq!(done(a), done(b), "seed {seed}");
+        if done(a) {
+            // one store in each of the 256 lanes, and the sums in shared memory
+            let (writes, shared) = wave_interp::same_writes(a, b).expect("both forms alike");
+            assert_eq!(writes, 256, "seed {seed}");
+            assert!(shared > 0, "seed {seed}");
+            same += 1;
+        }
+    }
+    assert!(same > 1, "{same} runs finished");
 }

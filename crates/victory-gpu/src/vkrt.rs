@@ -3202,6 +3202,7 @@ mod host {
                     // dispatches before their barrier, which then orders
                     // both before its builds (`build_tlas_batch`).
                     let dev = &self.b.dev;
+                    card_stamp(dev, cb, "begin", [builds.len() as u32, 0, 0, 0]);
                     let mut bars = rt::OpBarriers::new(w36_on() && tlas_batch_on());
                     // Evicted BLASes an instance named since (`recipes`):
                     // built again from their recipes first, so this op's
@@ -3260,6 +3261,7 @@ mod host {
                     }
                     if let Some(b) = bars.op_ends() {
                         b.record(dev, cb);
+                        card_stamp(dev, cb, "blas", take_blas_counts());
                     }
                 }
                 VkRtOp::Copy { dest, src, mode } => self.copy(cb, dest, src, mode),
@@ -3589,6 +3591,17 @@ mod host {
                 return 0;
             }
             let n_jobs = jobs.len();
+            if victory_vk::list::card_time::on() {
+                BLAS_COUNTS.with(|c| {
+                    let mut n = c.get();
+                    for j in &jobs {
+                        let refit = usize::from(j.update_from.is_some());
+                        n[refit] += 1;
+                        n[2 + refit] += j.geometry.iter().map(|g| g.triangles).sum::<u32>();
+                    }
+                    c.set(n);
+                });
+            }
             let opts = rt::JobOpts {
                 cache_sizes: sizes_cache_on(),
             };
@@ -4239,6 +4252,7 @@ mod host {
             // The remap barrier (Wave 36, after BLAS builds: the BLAS
             // barrier and it as one).
             bars.after_remaps().record(dev, cb);
+            card_stamp(dev, cb, "blas+remap", take_blas_counts());
             let all: Vec<rt::TlasFromBuffer<'_>> = pending
                 .iter()
                 .map(|p| rt::TlasFromBuffer {
@@ -4259,6 +4273,10 @@ mod host {
                 return;
             }
             rt::barrier(dev, cb);
+            if victory_vk::list::card_time::on() {
+                let instances = pending.iter().map(|p| p.b.num_descs).sum();
+                card_stamp(dev, cb, "tlas", [pending.len() as u32, instances, 0, 0]);
+            }
             rt10(R_TLAS_BATCHES, 1);
             if sample_liveness && !table_at.is_null() {
                 keep.liveness_tables
@@ -4334,7 +4352,32 @@ mod host {
             }
             if any {
                 refresh_barrier(self.b, cb);
+                card_stamp(&self.b.dev, cb, "slots", [built.len() as u32, 0, 0, 0]);
             }
+        }
+    }
+
+    std::thread_local! {
+        /// The BLAS jobs recorded since the last [`take_blas_counts`]: new
+        /// builds, refits, and the triangles of each.
+        static BLAS_COUNTS: std::cell::Cell<[u32; 4]> = const { std::cell::Cell::new([0; 4]) };
+    }
+
+    fn take_blas_counts() -> [u32; 4] {
+        BLAS_COUNTS.with(|c| c.replace([0; 4]))
+    }
+
+    /// A stamp inside a structure build (`VICTORY_VK_CARD_TIME=steps` with a
+    /// dump: `card_time::rt_stamp`).
+    #[inline]
+    fn card_stamp(
+        dev: &victory_vk::device::Device,
+        cb: vk::CommandBuffer,
+        what: &'static str,
+        n: [u32; 4],
+    ) {
+        if victory_vk::list::card_time::on() {
+            victory_vk::list::card_time::rt_stamp(&dev.device, cb, what, n);
         }
     }
 

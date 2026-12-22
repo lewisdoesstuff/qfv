@@ -128,6 +128,8 @@ mod lower;
 mod mesh_count_tests;
 #[cfg(test)]
 mod nan_scrub_tests;
+#[cfg(test)]
+mod pair_turns_tests;
 // T3.4 P4: per-program overrides (`VICTORY_SHADER_OVERRIDES`).
 pub(crate) mod overrides;
 mod own_bits;
@@ -937,6 +939,8 @@ pub fn translation_settings() -> String {
     } + &overrides::settings_key()
         // On by default, so unset keys apart from before; `=0` adds nothing.
         + lower::class_slice::settings_key()
+        + bitcode::legacy::settings_key()
+        + lower::turns::settings_key()
         // Wave 13B: only when on (unset and `=0` keep every key), so not in
         // `TRANSLATION_SWITCHES`, which would key `=0` too.
         + lower::nan_scrub::settings_key()
@@ -1538,6 +1542,12 @@ fn geometry_state(
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's `VICTORY_WAVE_PAIRS`, for its thread only.
+    static TEST_PAIRS: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
 /// [`emit`] without the optimiser.
 fn emit_plain(
     c: &Container,
@@ -1554,6 +1564,8 @@ fn emit_plain(
     // can take it, before anything else (to check the form on programs that translate
     // otherwise); `=0`: never.
     let pairs_mode = std::env::var("VICTORY_WAVE_PAIRS").unwrap_or_default();
+    #[cfg(test)]
+    let pairs_mode = TEST_PAIRS.get().map_or(pairs_mode, str::to_owned);
     let pairs_on = pairs_mode != "0";
     if pairs_mode == "always" && pairs_fit(native) {
         let r = pairs(c, native, p, why);
@@ -1848,35 +1860,119 @@ fn pairs_fit(native: &NativeProgram) -> bool {
 }
 
 /// `p` lowered two console lanes per host thread ([`lower::with_pairs`]), every per-lane
-/// branch taken wave-wide as the console takes it (repeated until no per-lane branch is
-/// left: a wave-wide branch can leave what follows it per-lane again).
+/// branch taken wave-wide as the console takes it, but for the stretches run one lane at a time
+/// ([`turns_form`]).
 fn pairs(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     why: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    let mut wide = std::collections::HashSet::new();
-    let st = loop {
-        let st = structure::structure_wide(p, &wide)?;
-        let more: Vec<usize> = lower::lane_branches(&st)
-            .into_iter()
-            .filter(|b| !wide.contains(b))
-            .collect();
-        if more.is_empty() {
-            break st;
-        }
-        wide.extend(more);
-    };
+    let (plain, wide) = pairs_form(native, p)?;
     if why {
         eprintln!("WAVE64-PAIRS {} branches taken wave-wide", wide.len());
     }
-    let io = io::raise(p, native)?;
-    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    let emit =
+        |s: &Shape| lower::with_pairs(|| emit_program(c, native, &s.p, &s.st, &s.io, &s.res));
+    if lower::turns::on() {
+        // First with the blocks cut around what needs all lanes in them.
+        for cut in [true, false] {
+            let Some(s) = turns_form(native, &plain, &wide, cut) else {
+                continue;
+            };
+            lower::take_needs();
+            match emit(&s) {
+                Ok(r) => return Ok(r),
+                Err(e) if why => {
+                    let n = s.st.turns.len();
+                    eprintln!("WAVE64-TURNS {n} (blocks cut: {cut}) refused: {e}");
+                }
+                Err(_) => {}
+            }
+        }
+    }
     lower::take_needs();
-    let r = lower::with_pairs(|| emit_program(c, native, p, &st, &io, &res));
+    let r = emit(&plain);
     lower::take_needs();
     r
+}
+
+type Blocks = std::collections::HashSet<usize>;
+
+/// A program with what its lowering asks for.
+struct Shape {
+    p: ir::Program,
+    st: structure::Structured,
+    io: io::Io,
+    res: resource::Resources,
+}
+
+/// `p` for [`pairs`] with every per-lane branch taken wave-wide, and those branches.
+fn pairs_form(native: &NativeProgram, p: &ir::Program) -> Result<(Shape, Blocks), ShaderError> {
+    let mut wide = Blocks::new();
+    let st = lanes_part_only(p, &mut wide, |_| false)?;
+    let shape = Shape {
+        p: p.clone(),
+        io: io::raise(p, native)?,
+        res: resource::track(p, &native.layout, native.stage, Some(&st))?,
+        st,
+    };
+    Ok((shape, wide))
+}
+
+/// The structure of `p` with every per-lane branch taken wave-wide but those `own` keeps the
+/// lanes'; `wide`, the wave-wide ones, is added to (repeated until none is left: a wave-wide
+/// branch can leave what follows it per-lane again).
+fn lanes_part_only(
+    p: &ir::Program,
+    wide: &mut Blocks,
+    own: impl Fn(usize) -> bool,
+) -> Result<structure::Structured, ShaderError> {
+    loop {
+        let st = structure::structure_wide(p, wide)?;
+        let more: Vec<usize> = lower::lane_branches(&st)
+            .into_iter()
+            .filter(|b| !wide.contains(b) && !own(*b))
+            .collect();
+        if more.is_empty() {
+            return Ok(st);
+        }
+        wide.extend(more);
+    }
+}
+
+/// `plain` for [`pairs`] with the stretches that need no other lane run one console lane at a
+/// time ([`lower::turns`]): their branches are each lane's own again, all others the wave's
+/// (`wide`: those of the plain form). None where there are none. `cut`: with the program's blocks
+/// cut for it ([`lower::turns::cut`]).
+fn turns_form(native: &NativeProgram, plain: &Shape, wide: &Blocks, cut: bool) -> Option<Shape> {
+    let track = |p: &ir::Program, st: &structure::Structured| {
+        resource::track(p, &native.layout, native.stage, Some(st)).ok()
+    };
+    let (p, wide, io, mut turns) = if cut {
+        let p = lower::turns::cut(&plain.p, &plain.st, &plain.res.waterfall.reads)?;
+        let mut wide = Blocks::new();
+        let st = lanes_part_only(&p, &mut wide, |_| false).ok()?;
+        let turns = lower::turns::find(&p, &st, &track(&p, &st)?.waterfall.reads);
+        let io = io::raise(&p, native).ok()?;
+        (p, wide, io, turns)
+    } else {
+        let turns = lower::turns::find(&plain.p, &plain.st, &plain.res.waterfall.reads);
+        (plain.p.clone(), wide.clone(), plain.io.clone(), turns)
+    };
+    while !turns.is_empty() {
+        let own = |b: usize| turns.iter().any(|t| t.leaves_from(b));
+        let mut wide: Blocks = wide.iter().copied().filter(|&b| !own(b)).collect();
+        let mut st = lanes_part_only(&p, &mut wide, own).ok()?;
+        let res = track(&p, &st)?;
+        let found = turns.len();
+        lower::turns::keep(&p, &st, &res.waterfall.reads, &mut turns);
+        if turns.len() == found {
+            st.turns = turns;
+            return Some(Shape { p, st, io, res });
+        }
+    }
+    None
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -2325,6 +2421,10 @@ mod tests {
             "VICTORY_EARLY_DEPTH_KILL_LATE",
             // ` mul-class-slice=1` unless `=0` (`lower::class_slice::settings_key`).
             "VICTORY_MUL_CLASS_SLICE",
+            // ` mul-narrow=1` unless `=0` (`bitcode::legacy::settings_key`).
+            "VICTORY_MUL_NARROW",
+            // ` pair-turns=1` unless `=0` (`lower::turns::settings_key`).
+            "VICTORY_PAIR_TURNS",
         ];
         // Logging, host checks, test inputs, and the build's own fingerprint.
         const NEUTRAL: &[&str] = &[
@@ -2349,6 +2449,10 @@ mod tests {
             "VICTORY_EMIT_DUMP",
             "VICTORY_REF_VS",
             "VICTORY_REF_PS",
+            // Read by tests only (`pair_turns_tests.rs`).
+            "VICTORY_TURNS_DIFF_LIST",
+            "VICTORY_TURNS_DIFF_SEEDS",
+            "VICTORY_TURNS_DIFF_STEPS",
             // Read by tests only (`record_buffers_tests.rs`, `record_views_tests.rs`).
             "VICTORY_RB_DUMP_IN",
             "VICTORY_RB_DUMP_OUT",

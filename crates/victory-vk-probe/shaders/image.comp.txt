@@ -1,0 +1,49 @@
+#version 460
+// Scaling bench: reads or writes a whole image, a 8x8 group a tile.
+//   mode 0: 16 texel fetches around each pixel; mode 1: 16 bilinear taps at
+//   random places (one a thread); mode 2: a store of one colour; mode 3: a
+//   store of a hash of the pixel; mode 4: as 1, one random place a group.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D tex;
+layout(set = 0, binding = 1) uniform sampler smp;
+layout(set = 0, binding = 2) uniform writeonly image2D img;
+layout(set = 0, binding = 3) writeonly buffer Out { vec4 sink[]; };
+layout(push_constant) uniform P { uint mode; uint seed; uint w; uint h; } p;
+uint hash(uint x) {
+    x = (x ^ 61u) ^ (x >> 16);
+    x *= 9u;
+    x ^= x >> 4;
+    x *= 0x27d4eb2du;
+    return x ^ (x >> 15);
+}
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    if (p.mode == 2u) {
+        imageStore(img, ivec2(at), vec4(0.25, 0.5, 0.75, 0.5));
+        return;
+    }
+    if (p.mode == 3u) {
+        uint h = hash(at.x + at.y * 8192u + p.seed);
+        imageStore(img, ivec2(at), vec4(h & 255u, (h >> 8) & 255u, (h >> 16) & 255u, h >> 24) / 255.0);
+        return;
+    }
+    vec4 sum = vec4(0.0);
+    if (p.mode == 0u) {
+        for (int i = 0; i < 16; i++) {
+            ivec2 q = ivec2(at) + ivec2(i & 3, i >> 2) * 2;
+            sum += texelFetch(tex, min(q, ivec2(p.w - 1u, p.h - 1u)), 0);
+        }
+    } else {
+        uvec2 g = gl_WorkGroupID.xy;
+        uint id = p.mode == 4u ? g.x + g.y * 8192u : at.x + at.y * 65536u;
+        vec2 in_group = p.mode == 4u ? vec2(gl_LocalInvocationID.xy) / vec2(p.w, p.h) : vec2(0.0);
+        uint r = hash(id + p.seed);
+        for (int i = 0; i < 16; i++) {
+            r = hash(r + uint(i));
+            vec2 uv = vec2(r & 65535u, r >> 16) / 65536.0;
+            sum += textureLod(sampler2D(tex, smp), uv + in_group, 0.0);
+        }
+    }
+    if (sum.x == 12345.678) sink[at.x & 63u] = sum;
+}
