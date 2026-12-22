@@ -3108,6 +3108,12 @@ impl Prepared {
     pub fn reads_card(&self) -> bool {
         self.base.is_some() || self.audit.is_some()
     }
+
+    /// What `record` writes: copies, their KiB, pages zeroed.
+    pub(crate) fn pushed(&self) -> [usize; 3] {
+        let bytes: u64 = self.copies.iter().map(|c| c.len).sum();
+        [self.copies.len(), (bytes >> 10) as usize, self.zeros.len()]
+    }
 }
 
 impl MemRelease {

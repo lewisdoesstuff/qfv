@@ -32,6 +32,9 @@ pub(crate) const OWN_AFTER_RT: u64 = u64::MAX - 3;
 /// marks, so this is charged apart ([`PreludeClock`]) and not counted in
 /// the lists' busy total.
 pub(crate) const PRELUDE_DESC: u64 = u64::MAX - 4;
+/// [`Mode::Steps`]: a barrier the recorder emitted; the interval after it is
+/// what ran until the next one.
+pub(crate) const STEP: u64 = u64::MAX - 6;
 /// The recorder's own commands by kind ([`own_op`]): `OWN_OPS - op`.
 const OWN_OPS: u64 = u64::MAX - 16;
 /// Kinds of [`crate::sync::CrumbOp`] (it has 9).
@@ -48,6 +51,7 @@ pub(crate) fn own_op(op: crate::sync::CrumbOp) -> u64 {
 fn is_own(label: u64) -> bool {
     label == OWN
         || label == OWN_AFTER_RT
+        || label == STEP
         || (OWN_OPS - (OWN_OP_KINDS - 1)..=OWN_OPS).contains(&label)
 }
 
@@ -59,6 +63,9 @@ fn own_name(label: u64) -> String {
     }
     if label == OWN_AFTER_RT {
         return "(recorder: after vkrt)".to_string();
+    }
+    if label == STEP {
+        return "(recorder: a step with no call)".to_string();
     }
     let ops = [
         C::CopyBuffer,
@@ -88,12 +95,18 @@ pub fn on() -> bool {
 /// the RT builds, each segment named by its first call's program, so the
 /// card's per-list times come without a timestamp between every two draws
 /// (an `ALL_COMMANDS` mark waits for all earlier work and changes the
-/// frame it measures).
+/// frame it measures); `steps` at the same places and after every barrier
+/// the recorder emits. The card drains there anyway, so the marks add no
+/// wait of their own and an interval is a *step*: everything that ran
+/// between two barriers and the second one's drain, with the programs,
+/// calls and direct workgroups in it ([`Notes`]). `1` sums the draws of a
+/// pass as if each ran alone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Off,
     Calls,
     Lists,
+    Steps,
 }
 
 pub fn mode() -> Mode {
@@ -101,20 +114,91 @@ pub fn mode() -> Mode {
     *M.get_or_init(|| match std::env::var("VICTORY_VK_CARD_TIME").as_deref() {
         Ok("1") => Mode::Calls,
         Ok("lists") => Mode::Lists,
+        Ok("steps") => Mode::Steps,
         _ => Mode::Off,
     })
 }
 
-/// Whether a mark with `label` writes a timestamp in [`Mode::Lists`]: the
-/// start and end of a command buffer and the RT builds' edges.
-fn list_edge(label: u64) -> bool {
-    label == OWN || label == END || label == RT || label == OWN_AFTER_RT
+/// Whether a mark with `label` writes a timestamp in `mode`:
+/// [`Mode::Lists`] at the start and end of a command buffer and the RT
+/// builds' edges, [`Mode::Steps`] also at the recorder's barriers.
+fn stamped(mode: Mode, label: u64) -> bool {
+    match mode {
+        Mode::Off => false,
+        Mode::Calls => label != STEP,
+        Mode::Lists => label == OWN || label == END || label == RT || label == OWN_AFTER_RT,
+        Mode::Steps => label == STEP || stamped(Mode::Lists, label),
+    }
+}
+
+/// What one mark's interval ran, in recording order ([`Mode::Steps`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Note {
+    /// The mark (its index among the arena's).
+    mark: u32,
+    /// A program's hash or one of the recorder's own labels.
+    label: u64,
+    calls: u32,
+    /// Workgroups of its direct dispatches (0: draws, indirect calls).
+    groups: u64,
+}
+
+/// The arena's [`Note`]s, sorted by mark; calls of one program in a row are
+/// one note.
+#[derive(Default)]
+struct Notes(Vec<Note>);
+
+impl Notes {
+    fn add(&mut self, mark: u32, label: u64) {
+        match self.0.last_mut() {
+            Some(n) if n.mark == mark && n.label == label => n.calls += 1,
+            _ => self.0.push(Note {
+                mark,
+                label,
+                calls: 1,
+                groups: 0,
+            }),
+        }
+    }
+
+    /// The last call was a direct dispatch of `n` workgroups.
+    fn groups(&mut self, n: u64) {
+        if let Some(l) = self.0.last_mut() {
+            l.groups += n;
+        }
+    }
+
+    /// The notes of `mark`.
+    fn of(&self, mark: u32) -> &[Note] {
+        let a = self.0.partition_point(|n| n.mark < mark);
+        let z = self.0.partition_point(|n| n.mark <= mark);
+        &self.0[a..z]
+    }
+}
+
+/// `VICTORY_VK_CARD_DUMP=<file>` with [`Mode::Steps`]: the timeline window's
+/// steps go to this file as they are (see [`write_steps`]), to be joined
+/// with a trace of the card's counters, and not to the log line by line.
+fn dump_path() -> Option<&'static std::path::Path> {
+    static P: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    P.get_or_init(|| {
+        (mode() == Mode::Steps)
+            .then(|| std::env::var_os("VICTORY_VK_CARD_DUMP"))
+            .flatten()
+            .map(Into::into)
+    })
+    .as_deref()
+}
+
+/// Whether [`rt_stamp`] stamps (the steps dump is on).
+pub(crate) fn dumps() -> bool {
+    dump_path().is_some()
 }
 
 /// A timeline asked for now (`timeline_start`), taken at the next harvest.
 static TIMELINE_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Starts the 3 s timeline at the next harvest (once a run; the bench's
+/// Starts the timeline at the next harvest (once a run; the bench's
 /// `VICTORY_VK_CARD_TIMELINE_SEG` calls it as the named segment opens).
 pub fn timeline_start() {
     TIMELINE_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -138,8 +222,8 @@ struct Seg {
 
 /// `VICTORY_VK_CARD_TIMELINE=<s>` (main 12-04: frames alternate ~70 / ~550
 /// ms on vk): the segments harvested from <s> seconds after the first
-/// harvest, for 3 s, logged once as a timeline (start, length, gap to the
-/// last end, calls, top programs).
+/// harvest, for [`window_s`], logged once as a timeline (start, length, gap
+/// to the last end, calls, top programs).
 fn timeline_from() -> Option<f64> {
     static T: OnceLock<Option<f64>> = OnceLock::new();
     *T.get_or_init(|| {
@@ -149,12 +233,25 @@ fn timeline_from() -> Option<f64> {
     })
 }
 
-/// H28: after the 3 s window, lists are still harvested this long (they
+/// `VICTORY_VK_CARD_TIMELINE_S`: the window's length in seconds (3).
+fn window_s() -> f64 {
+    static S: OnceLock<f64> = OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_VK_CARD_TIMELINE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite())
+            .unwrap_or(3.0)
+            .clamp(0.1, 20.0)
+    })
+}
+
+/// H28: after the window, lists are still harvested this long (they
 /// finish on the card after the window's last submissions) before the dump;
 /// only the parts inside the window are kept ([`card_gap`]).
 const TIMELINE_GRACE_S: f64 = 0.75;
 
-fn timeline_due(b: &mut Books) -> bool {
+fn timeline_due(b: &mut Books, d: &ash::Device) -> bool {
     if b.timeline_done {
         return false;
     }
@@ -169,7 +266,7 @@ fn timeline_due(b: &mut Books) -> bool {
     if s < from {
         return false;
     }
-    if s < from + 3.0 {
+    if s < from + window_s() {
         if !b.timeline_open {
             b.timeline_open = true;
             card_gap::open();
@@ -179,12 +276,12 @@ fn timeline_due(b: &mut Books) -> bool {
     // H28: the window closes to new spans; lists finishing on the card
     // after it are still taken for a short grace (kept only inside it).
     card_gap::close();
-    if card_gap::calibrated() && s < from + 3.0 + TIMELINE_GRACE_S {
+    if card_gap::calibrated() && s < from + window_s() + TIMELINE_GRACE_S {
         b.timeline_grace = true;
         return true;
     }
     b.timeline_done = true;
-    dump_timeline(b);
+    dump_timeline(b, d);
     false
 }
 
@@ -200,7 +297,7 @@ fn label_name(b: &Books, l: u64) -> String {
     }
 }
 
-fn dump_timeline(b: &mut Books) {
+fn dump_timeline(b: &mut Books, d: &ash::Device) {
     use card_gap::Item;
     let segs = std::mem::take(&mut b.segs);
     let period = PERIOD_NS.get().copied().unwrap_or(1.0);
@@ -209,6 +306,21 @@ fn dump_timeline(b: &mut Books) {
     let taken = card_gap::take();
     let period = taken.as_ref().map_or(period, |t| t.period_ns);
     let calib = taken.as_ref().and_then(|t| t.calib);
+    if let Some(path) = dump_path() {
+        let steps = std::mem::take(&mut b.steps);
+        let notes = std::mem::take(&mut b.step_notes);
+        let r = std::fs::File::create(path).and_then(|f| {
+            let mut w = std::io::BufWriter::new(f);
+            write_steps(&mut w, &steps, &notes, &b.names, taken.as_ref(), period)?;
+            write_rt(&mut w, d)?;
+            std::io::Write::flush(&mut w)
+        });
+        tracing::info!(
+            steps = steps.len(),
+            ok = r.is_ok(),
+            "vk card timeline: steps written (VICTORY_VK_CARD_DUMP)"
+        );
+    }
     let ticks = |t: Instant| calib.map(|c| card_gap::to_ticks(c, period, t));
     let window = taken
         .as_ref()
@@ -312,14 +424,16 @@ fn dump_timeline(b: &mut Books) {
             |(_, z)| format!("{:.2}", (s.start as f64 - z as f64) * period / 1e6),
         );
         let ahead = s.ahead.map_or_else(|| "-".to_string(), |a| a.to_string());
-        tracing::info!(
-            "vk card timeline: {:9.2} {:7.2} {:7.2} {:5} {} q={q} ahead={ahead} sub={sub}",
-            ms(s.start),
-            (s.end - s.start) as f64 * period / 1e6,
-            gap,
-            s.calls,
-            s.detail,
-        );
+        if dump_path().is_none() {
+            tracing::info!(
+                "vk card timeline: {:9.2} {:7.2} {:7.2} {:5} {} q={q} ahead={ahead} sub={sub}",
+                ms(s.start),
+                (s.end - s.start) as f64 * period / 1e6,
+                gap,
+                s.calls,
+                s.detail,
+            );
+        }
         last_end = last_end.max(s.end);
         busy_to = busy_to.max(s.end);
     }
@@ -331,11 +445,160 @@ fn dump_timeline(b: &mut Books) {
     card_gap::summary(&items, &host, period, &notes);
 }
 
+/// One step of the window ([`Mode::Steps`] with [`dump_path`]).
+struct Step {
+    /// The timeline of its list (0 G, 1 C, 2 T; `None`: recorded before the
+    /// window opened).
+    q: Option<u8>,
+    /// Its command buffer (a list's steps share one).
+    cb: u64,
+    start: u64,
+    end: u64,
+    /// The mark that began it.
+    label: u64,
+    /// Its notes in [`Books::step_notes`].
+    notes: std::ops::Range<usize>,
+}
+
+/// The window's steps as text, a record a line, times in card ticks:
+/// `P` ns a tick; `C` a calibration (`open` / `close`: ticks, ns since the
+/// Unix epoch); `W` the window's bounds (ns since the epoch); `N` a label's
+/// name; `X` a span outside the lists (kind, queue, start, end); `S` a step
+/// (queue, command buffer, start, end, the mark that began it, then
+/// `label:calls:groups` for what it ran). Names are the title's: the file
+/// stays on this PC.
+fn write_steps(
+    w: &mut impl std::io::Write,
+    steps: &[Step],
+    notes: &[Note],
+    names: &HashMap<u64, String>,
+    taken: Option<&card_gap::Taken>,
+    period_ns: f64,
+) -> std::io::Result<()> {
+    writeln!(w, "P {period_ns}")?;
+    if let Some(t) = taken {
+        let (now, utc) = (Instant::now(), std::time::SystemTime::now());
+        let ns = |i: Instant| {
+            let at = utc - now.saturating_duration_since(i);
+            at.duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        };
+        for (at, c) in [("open", t.calib), ("close", t.calib_close)] {
+            if let Some((ticks, i)) = c {
+                writeln!(w, "C {at} {ticks} {}", ns(i))?;
+            }
+        }
+        if let (Some(a), Some(z)) = (t.open, t.close) {
+            writeln!(w, "W {} {}", ns(a), ns(z))?;
+        }
+        for s in &t.spans {
+            writeln!(w, "X {} {} {} {}", s.kind.name(), s.q, s.start, s.end)?;
+        }
+    }
+    let mut used: Vec<u64> = notes.iter().map(|n| n.label).collect();
+    used.extend([OWN, STEP, RT, OWN_AFTER_RT]);
+    used.sort_unstable();
+    used.dedup();
+    for l in used {
+        let name = match l {
+            RT => "(vkrt)".to_string(),
+            l if is_own(l) => own_name(l),
+            l => names.get(&l).cloned().unwrap_or_default(),
+        };
+        writeln!(w, "N {l:x} {name}")?;
+    }
+    for s in steps {
+        let q = s.q.map_or(-1, i32::from);
+        write!(w, "S {q} {:x} {} {} {:x}", s.cb, s.start, s.end, s.label)?;
+        for n in &notes[s.notes.clone()] {
+            write!(w, " {:x}:{}:{}", n.label, n.calls, n.groups)?;
+        }
+        writeln!(w)?;
+    }
+    Ok(())
+}
+
+/// [`Mode::Steps`] with [`dump_path`]: the stamps inside structure builds
+/// ([`rt_stamp`]).
+struct RtStamps {
+    pool: vk::QueryPool,
+    /// Per slot: what ended there, and its counts.
+    said: Mutex<Vec<(&'static str, [u32; 4])>>,
+}
+
+const RT_STAMPS: u32 = 1 << 16;
+static RT_STAMP: OnceLock<Option<RtStamps>> = OnceLock::new();
+
+/// A timestamp on `cb` just after a barrier inside a structure build, for
+/// the steps dump: `what` ran since the one before it, `n` counts of it.
+/// Nothing unless [`Mode::Steps`] dumps, or once its slots are used up.
+pub fn rt_stamp(d: &ash::Device, cb: vk::CommandBuffer, what: &'static str, n: [u32; 4]) {
+    if dump_path().is_none() {
+        return;
+    }
+    let Some(s) = RT_STAMP.get_or_init(|| {
+        let ci = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(RT_STAMPS);
+        // SAFETY: a valid create info; the pool lives as long as the
+        // process (a diagnostic). `hostQueryReset` is enabled (device.rs).
+        unsafe {
+            let pool = d.create_query_pool(&ci, None).ok()?;
+            d.reset_query_pool(pool, 0, RT_STAMPS);
+            Some(RtStamps {
+                pool,
+                said: Mutex::new(Vec::new()),
+            })
+        }
+    }) else {
+        return;
+    };
+    let mut said = s.said.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = said.len() as u32;
+    if slot < RT_STAMPS {
+        said.push((what, n));
+        // SAFETY: recording outside a pass; the slot was reset and is used
+        // once.
+        unsafe { d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, s.pool, slot) };
+    }
+}
+
+/// The [`rt_stamp`]s that ran: `R <ticks> <what> <counts>`.
+fn write_rt(w: &mut impl std::io::Write, d: &ash::Device) -> std::io::Result<()> {
+    let Some(s) = RT_STAMP.get().and_then(Option::as_ref) else {
+        return Ok(());
+    };
+    let said = s.said.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = vec![[0u64; 2]; said.len()];
+    if t.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: our pool; a slot whose list has not run comes back unavailable
+    // (the second word 0).
+    let _ = unsafe {
+        d.get_query_pool_results(
+            s.pool,
+            0,
+            &mut t,
+            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+        )
+    };
+    for ((what, n), [ticks, there]) in said.iter().zip(&t) {
+        if *there != 0 {
+            writeln!(w, "R {ticks} {what} {} {} {} {}", n[0], n[1], n[2], n[3])?;
+        }
+    }
+    Ok(())
+}
+
 static PERIOD_NS: OnceLock<f64> = OnceLock::new();
 
 #[derive(Default)]
 struct Books {
     segs: Vec<Seg>,
+    /// [`Mode::Steps`] with [`dump_path`]: the window's steps and notes.
+    steps: Vec<Step>,
+    step_notes: Vec<Note>,
     t0: Option<Instant>,
     timeline_done: bool,
     /// H28: the window was opened (`card_gap::open`) / is in its grace.
@@ -405,8 +668,11 @@ pub(crate) struct Marks {
     /// H28: the command buffer of each mark (a segment's first one names
     /// its submission, `card_gap::list_sub`).
     cbs: Vec<vk::CommandBuffer>,
-    /// [`Mode::Lists`]: the first program after each mark (0: none yet).
+    /// [`Mode::Lists`] and [`Mode::Steps`]: the first program after each
+    /// mark (0: none yet).
     first: Vec<u64>,
+    /// [`Mode::Steps`]: what ran after each mark.
+    notes: Notes,
     dropped: u64,
 }
 
@@ -424,13 +690,24 @@ impl Marks {
             labels: Vec::new(),
             cbs: Vec::new(),
             first: Vec::new(),
+            notes: Notes::default(),
             dropped: 0,
         })
     }
 
+    /// The last mark's call was a direct dispatch of `n` workgroups.
+    pub(crate) fn groups(&mut self, n: u64) {
+        if mode() == Mode::Steps {
+            self.notes.groups(n);
+        }
+    }
+
     /// A timestamp into `cb` charged to `label` until the next one.
     pub(crate) fn mark(&mut self, d: &ash::Device, cb: vk::CommandBuffer, label: u64) {
-        if mode() == Mode::Lists && !list_edge(label) {
+        if !stamped(mode(), label) {
+            if mode() == Mode::Steps && !self.labels.is_empty() {
+                self.notes.add(self.labels.len() as u32 - 1, label);
+            }
             // Names the interval of the last mark (its first program).
             if !is_own(label)
                 && let Some(f) = self.first.last_mut()
@@ -472,7 +749,7 @@ impl Marks {
         }
         .is_ok();
         let mut b = books().lock().unwrap_or_else(|e| e.into_inner());
-        if ok && timeline_due(&mut b) {
+        if ok && timeline_due(&mut b, d) {
             // Segments: from the mark after an END (or the first) to the END.
             let mut first = 0usize;
             for i in 0..n {
@@ -491,7 +768,7 @@ impl Marks {
                     let mut v: Vec<(u64, f64)> = by.into_iter().collect();
                     v.sort_by(|x, y| y.1.total_cmp(&x.1));
                     let mut top: Vec<(u64, f64)> = v.into_iter().take(3).collect();
-                    if mode() == Mode::Lists {
+                    if mode() != Mode::Calls {
                         // The segment by its first program.
                         let name = self.first[first..i].iter().copied().find(|&f| f != 0);
                         top = vec![(name.unwrap_or(OWN), (z - a) as f64 * period_ns / 1e6)];
@@ -508,6 +785,22 @@ impl Marks {
                         ahead: reg.map(|r| r.ahead),
                         sub: reg.and_then(|r| r.sub),
                     });
+                    if dump_path().is_some() {
+                        use vk::Handle;
+                        for j in first..i {
+                            let from = b.step_notes.len();
+                            b.step_notes.extend_from_slice(self.notes.of(j as u32));
+                            let to = b.step_notes.len();
+                            b.steps.push(Step {
+                                q: reg.map(|r| r.q),
+                                cb: self.cbs[j].as_raw(),
+                                start: t[j],
+                                end: t[j + 1],
+                                label: self.labels[j],
+                                notes: from..to,
+                            });
+                        }
+                    }
                 }
                 first = i + 1;
             }
@@ -515,7 +808,7 @@ impl Marks {
         if ok {
             for i in 0..n.saturating_sub(1) {
                 let mut label = self.labels[i];
-                if mode() == Mode::Lists && label == OWN && self.first[i] != 0 {
+                if mode() != Mode::Calls && (label == OWN || label == STEP) && self.first[i] != 0 {
                     label = self.first[i];
                 }
                 if label == END {
@@ -551,6 +844,7 @@ impl Marks {
         self.labels.clear();
         self.cbs.clear();
         self.first.clear();
+        self.notes.0.clear();
     }
 
     pub(crate) fn destroy(self, d: &ash::Device) {
@@ -720,6 +1014,98 @@ fn report(b: &mut Books, secs: f64) {
 mod tests {
     use super::*;
     use crate::testkit::Kit;
+
+    #[test]
+    fn vk_cpu_card_time_modes_stamp_their_own_marks() {
+        let program = 0x1234;
+        for (m, step, call, edge) in [
+            (Mode::Off, false, false, false),
+            (Mode::Calls, false, true, true),
+            (Mode::Lists, false, false, true),
+            (Mode::Steps, true, false, true),
+        ] {
+            assert_eq!(stamped(m, STEP), step, "{m:?}: a barrier");
+            assert_eq!(stamped(m, program), call, "{m:?}: a call");
+            assert_eq!(
+                stamped(m, own_op(crate::sync::CrumbOp::CopyBuffer)),
+                call,
+                "{m:?}: a copy"
+            );
+            for l in [OWN, END, RT, OWN_AFTER_RT] {
+                assert_eq!(stamped(m, l), edge, "{m:?}: a list's edge {l:x}");
+            }
+        }
+    }
+
+    #[test]
+    fn vk_cpu_card_time_notes_keep_what_each_step_ran() {
+        let mut n = Notes::default();
+        // A group count with no call before it goes nowhere.
+        n.groups(9);
+        n.add(0, 7);
+        n.groups(100);
+        n.add(0, 7);
+        n.groups(20);
+        n.add(0, 8);
+        n.add(0, 7);
+        // Mark 1 ran nothing.
+        n.add(2, 7);
+        let note = |mark, label, calls, groups| Note {
+            mark,
+            label,
+            calls,
+            groups,
+        };
+        assert_eq!(
+            n.of(0),
+            [note(0, 7, 2, 120), note(0, 8, 1, 0), note(0, 7, 1, 0)]
+        );
+        assert_eq!(n.of(1), []);
+        assert_eq!(n.of(2), [note(2, 7, 1, 0)]);
+        assert_eq!(n.of(3), []);
+    }
+
+    #[test]
+    fn vk_cpu_card_time_steps_dump_is_a_record_a_line() {
+        let notes = [
+            Note {
+                mark: 0,
+                label: 0xab,
+                calls: 2,
+                groups: 64,
+            },
+            Note {
+                mark: 0,
+                label: own_op(crate::sync::CrumbOp::CopyBuffer),
+                calls: 1,
+                groups: 0,
+            },
+        ];
+        let step = |q, start, end, label, notes| Step {
+            q,
+            cb: 0x10,
+            start,
+            end,
+            label,
+            notes,
+        };
+        let steps = [step(Some(1), 5, 9, OWN, 0..2), step(None, 9, 9, STEP, 2..2)];
+        let names = HashMap::from([(0xab, "a program".to_string())]);
+        let mut out = Vec::new();
+        write_steps(&mut out, &steps, &notes, &names, None, 1.0).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "P 1");
+        assert!(lines.contains(&"N ab a program"), "{out}");
+        let own = own_op(crate::sync::CrumbOp::CopyBuffer);
+        assert_eq!(
+            lines[lines.len() - 2..],
+            [
+                format!("S 1 10 5 9 {OWN:x} ab:2:64 {own:x}:1:0").as_str(),
+                format!("S -1 10 9 9 {STEP:x}").as_str()
+            ]
+        );
+    }
 
     #[test]
     fn vk_gpu_card_time_h25_prelude_clock_charges_each_span_once_round() {

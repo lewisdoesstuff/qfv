@@ -1082,7 +1082,7 @@ pub struct CmdArena {
     /// `ts_used` slots are taken in the current recording.
     ts_pools: Vec<vk::QueryPool>,
     ts_used: u32,
-    /// Card-time marks (`VICTORY_VK_CARD_TIME=1`), made at the first mark.
+    /// Card-time marks (`VICTORY_VK_CARD_TIME`), made at the first mark.
     marks: Option<card_time::Marks>,
     /// The arena's clamp rings ([`Recorder::indirect`]), made on demand;
     /// `ring_at` is the one slots come from now (checkout resets them all).
@@ -4158,6 +4158,7 @@ impl Recorder {
                 &vk::DependencyInfo::default().memory_barriers(&mb),
             );
         }
+        self.card_step();
         #[cfg(test)]
         self.fence_log.push(FenceEv::Barrier(ss, sa, ds, da));
         self.tracker.recorded += 1;
@@ -5325,6 +5326,27 @@ impl Recorder {
         }
     }
 
+    /// `VICTORY_VK_CARD_TIME=steps`: a mark just after a barrier (before
+    /// one, NVIDIA's `ALL_COMMANDS` timestamp does not wait for dispatches
+    /// still running: `victory-vk-probe`'s `scaling::stamps`).
+    #[inline]
+    fn card_step(&mut self) {
+        if card_time::mode() == card_time::Mode::Steps {
+            self.card_mark(card_time::STEP);
+        }
+    }
+
+    /// `VICTORY_VK_CARD_TIME=steps`: the call just marked dispatches `n`
+    /// workgroups.
+    #[inline]
+    fn card_groups(&mut self, n: u64) {
+        if card_time::mode() == card_time::Mode::Steps
+            && let Some(m) = self.arena.as_mut().and_then(|a| a.marks.as_mut())
+        {
+            m.groups(n);
+        }
+    }
+
     /// A card-time mark charging the interval after it to the recorder's
     /// own `op` (`card_time::own_op`).
     fn card_mark_op(&mut self, op: crate::sync::CrumbOp) {
@@ -5423,6 +5445,7 @@ impl Recorder {
         }
         if self.flush_compute() {
             self.crumb();
+            self.card_groups(u64::from(x) * u64::from(y) * u64::from(z));
             chain_trace::note(|| format!("dispatch {x}x{y}x{z} cb={:?}", self.cb));
             // SAFETY: recording outside a pass with the state emitted above.
             unsafe { self.dev.cmd_dispatch(self.cb, x, y, z) };
@@ -6713,6 +6736,7 @@ impl Recorder {
         // SAFETY: `self.cb` is recording outside a render pass and every image
         // is kept alive by the caller's list holds until submission completes.
         unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
+        self.card_step();
         self.seg_work += 1;
         {
             use vk::AccessFlags2 as A;
@@ -6779,6 +6803,7 @@ impl Recorder {
         let dep = vk::DependencyInfo::default().memory_barriers(&mb);
         // SAFETY: recording outside a render pass.
         unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
+        self.card_step();
         self.seg_work += 1;
         self.stages = StageTrack::COVERED;
         self.shader_dirty = 0;
