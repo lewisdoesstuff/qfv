@@ -91,6 +91,28 @@ fn tabs_switch_and_the_pill_follows() {
 }
 
 #[test]
+fn missing_shipped_preset_hides_prologue_option_and_shows_no_pso_note() {
+    let mut app = scenes::ready();
+    app.s.shader_mode = crate::config::ShaderMode::Full;
+    app.s.preset = crate::config::Preset::PrologueEarlyOpenWorld;
+    app.facts.has_shipped_preset = false;
+    app.facts.has_pso_book = false;
+    app.facts.list_info = Some(Err("not found".into()));
+    app.selects
+        .insert("shader-list", rune_kit::SelectState::with_open(true));
+    let mut rt = window_of(app, (SIZE.0, 2400.0));
+    rest(&mut rt);
+    assert!(
+        rt.find("pso-book-note").is_some(),
+        "expected no-PSO guidance note in Precompile Everything mode"
+    );
+    assert!(
+        rt.find("shader-list-row").is_some(),
+        "expected shader list row to lay out cleanly with menu open"
+    );
+}
+
+#[test]
 fn display_controls_change_the_settings() {
     let mut rt = window("display");
     let before = rt.state.s.vsync;

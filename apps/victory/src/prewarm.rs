@@ -146,6 +146,11 @@ pub struct Progress {
     pub reading: bool,
     pub core_ready: bool,
     pub ended: bool,
+    pub checked: bool,
+    pub compute: usize,
+    pub graphics: usize,
+    pub created: usize,
+    pub no_book: bool,
 }
 
 impl Progress {
@@ -163,6 +168,29 @@ impl Progress {
                 self.core = c.trim().parse().unwrap_or(self.core);
                 self.reading = false;
             }
+        } else if let Some(rest) = line.strip_prefix("vk check") {
+            if let Some((_, rest)) = rest.trim_start().split_once(" records: ")
+                && let Some((compute, rest)) = rest.split_once(" compute, ")
+                && let Some((graphics, after_g)) = rest.split_once(" graphics")
+                && let (Ok(c), Ok(g)) = (
+                    compute.trim().parse::<usize>(),
+                    graphics.trim().parse::<usize>(),
+                )
+            {
+                let created = after_g
+                    .strip_prefix(", ")
+                    .and_then(|s| s.split_once(" created PSOs"))
+                    .and_then(|(n, _)| n.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                self.checked = true;
+                self.compute = c;
+                self.graphics = g;
+                self.created = created;
+            }
+        } else if let Some(rest) = line.strip_prefix("vk book") {
+            if rest.contains("no created PSOs recorded yet") {
+                self.no_book = true;
+            }
         } else if let Some(rest) = line.strip_prefix("vk warm") {
             let rest = rest.trim_start();
             if rest.starts_with("records ") {
@@ -178,6 +206,13 @@ impl Progress {
         } else if line.starts_with("vk archive   reading") {
             self.reading = true;
         }
+    }
+
+    /// True when the warm compiled only compute pipelines (no graphics list
+    /// records and no saved graphics PSO book entries).
+    pub fn compute_only_no_psos(&self) -> bool {
+        (self.checked && self.compute > 0 && self.graphics == 0 && self.created == 0)
+            || (self.no_book && self.graphics == 0 && self.created == 0)
     }
 
     /// The pipelines this gate waits for: the core in compute mode (when
@@ -316,6 +351,11 @@ pub fn gate() {
         return;
     };
     let record = dir.join("vk").join("vk-warm.txt");
+    let book = dir.join("vk").join("vk-created.txt");
+    let has_saved_graphics = preset.is_some()
+        || (matches!(mode, Mode::Full | Mode::All) && record.is_file())
+        || (mode == Mode::All
+            && std::fs::metadata(&book).is_ok_and(|m| m.is_file() && m.len() > 0));
     let stop = dir
         .join("vk")
         .join(format!("prewarm-{}.stop", std::process::id()));
@@ -335,17 +375,27 @@ pub fn gate() {
         &exe,
         &args,
         mode,
+        !has_saved_graphics,
         &stop,
         reasons.first().copied().unwrap_or(""),
     );
     let _ = std::fs::remove_file(&stop);
 }
 
-fn run_warm(exe: &Path, args: &[String], mode: Mode, stop: &Path, why: &str) {
+fn run_warm(exe: &Path, args: &[String], mode: Mode, compute_only: bool, stop: &Path, why: &str) {
     use victory_gpu::splash;
-    let title = "Preparing shaders: once after an update, a new driver or new settings";
+    let title = if compute_only {
+        "Preparing compute shaders (no saved graphics PSOs yet)"
+    } else {
+        "Preparing shaders: once after an update, a new driver or new settings"
+    };
+    let hint = if compute_only {
+        "Graphics compile as you play; run Precompile Everything after booting once to precompile them  ·  Enter or Esc: skip"
+    } else {
+        "Enter or Esc: skip and start now (the rest compiles while you play)"
+    };
     splash::set(title, why, None);
-    splash::hint("Enter or Esc: skip and start now (the rest compiles while you play)");
+    splash::hint(hint);
     splash::gate(true);
     let mut child = match Command::new(exe)
         .args(args)
@@ -440,6 +490,11 @@ fn run_warm(exe: &Path, args: &[String], mode: Mode, stop: &Path, why: &str) {
         p.made,
         p.total
     );
+    if p.compute_only_no_psos() {
+        println!(
+            "prewarm      compute shaders only (no saved graphics PSOs yet): launch to the main menu once to record vk-created.txt, then re-warm for graphics"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -603,5 +658,21 @@ mod tests {
         let named =
             |k: &str| (k == "VICTORY_PREWARM_LIST").then(|| mine.to_string_lossy().into_owned());
         assert_eq!(preset(dir.path(), &named), Some(mine.clone()));
+    }
+
+    #[test]
+    fn progress_detects_compute_only_warm_without_saved_psos() {
+        let mut p = Progress::default();
+        assert!(!p.compute_only_no_psos());
+        p.feed(
+            "vk check     2400 records: 2400 compute, 0 graphics, 0 created PSOs; 0 unreadable, 0 without a shader",
+        );
+        assert!(p.compute_only_no_psos());
+
+        let mut with_book = Progress::default();
+        with_book.feed(
+            "vk check     52400 records: 2400 compute, 0 graphics, 50000 created PSOs; 0 unreadable, 0 without a shader",
+        );
+        assert!(!with_book.compute_only_no_psos());
     }
 }

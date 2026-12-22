@@ -137,6 +137,10 @@ pub struct Facts {
     /// The chosen shader list and what it says of itself.
     pub list: Option<PathBuf>,
     pub list_info: Option<Result<preset::ListInfo, String>>,
+    /// Whether a shipped area preset file exists beside the launcher.
+    pub has_shipped_preset: bool,
+    /// Whether the game has recorded its graphics PSO book (`vk-created.txt`).
+    pub has_pso_book: bool,
     /// The pipeline blob's line ("Pipeline cache: 120 MB, 2 h ago").
     pub blob: String,
     /// The folder holding the DLSS files.
@@ -254,6 +258,12 @@ impl App {
         };
         let mut app = App::with(s, launcher_dir, settings_path);
         app.message = message;
+        if !preset::has_shipped_preset(&app.launcher_dir)
+            && app.s.preset == config::Preset::PrologueEarlyOpenWorld
+        {
+            app.s.preset = config::Preset::Recorded;
+            app.saved.preset = config::Preset::Recorded;
+        }
         // Populate local filesystem facts (game exe/rpf, shader list count,
         // cache blob) before frame 0 so Play never shifts layout on startup.
         app.refresh_facts();
@@ -374,7 +384,11 @@ impl App {
         }
         let exe_dir = self.exe_dir();
         let cache = self.cache_dir();
-        let list = preset::list_path(&self.s, &self.launcher_dir, cache.as_deref());
+        let has_shipped_preset = preset::has_shipped_preset(&self.launcher_dir);
+        let has_pso_book = preset::has_pso_book(cache.as_deref());
+        let mut effective = self.s.clone();
+        effective.preset = preset::effective_preset(effective.preset, has_shipped_preset);
+        let list = preset::list_path(&effective, &self.launcher_dir, cache.as_deref());
         let list_info = list.as_deref().map(|p| self.counter.get(p));
         let sdk = dlss::locate_sdk(&self.s.extra_env, &exe_dir);
         let bindings_path = bindings::local_path().filter(|p| p.is_file()).or_else(|| {
@@ -393,6 +407,8 @@ impl App {
             cache_dir: cache,
             list,
             list_info,
+            has_shipped_preset,
+            has_pso_book,
             sdk_rr: sdk.as_deref().is_some_and(dlss::dir_has_rr),
             sdk_fg: sdk.as_deref().is_some_and(dlss::dir_has_fg),
             sdk,
@@ -593,7 +609,12 @@ impl App {
             return self.start_prepare(false);
         }
         let cache = self.cache_dir();
-        let list = preset::list_path(&self.s, &self.launcher_dir, cache.as_deref());
+        let mut effective = self.s.clone();
+        effective.preset = preset::effective_preset(
+            effective.preset,
+            preset::has_shipped_preset(&self.launcher_dir),
+        );
+        let list = preset::list_path(&effective, &self.launcher_dir, cache.as_deref());
         if mode == ShaderMode::Warm {
             let Some(list) = &list else {
                 self.say(Tone::Error, "Choose a shader list first.");
@@ -732,7 +753,12 @@ impl App {
     /// record.
     fn prepare_lists(&self) -> Vec<PathBuf> {
         let cache = self.cache_dir();
-        let chosen = preset::list_path(&self.s, &self.launcher_dir, cache.as_deref());
+        let mut effective = self.s.clone();
+        effective.preset = preset::effective_preset(
+            effective.preset,
+            preset::has_shipped_preset(&self.launcher_dir),
+        );
+        let chosen = preset::list_path(&effective, &self.launcher_dir, cache.as_deref());
         let record = cache.map(|c| c.join("pipelines").join("vk").join(preset::RECORD_FILE));
         launch::prepare_lists(chosen.as_deref(), record.as_deref())
     }
@@ -797,20 +823,36 @@ impl App {
                 self.log_title = "Preparing shaders".into();
                 self.output_open = true;
                 self.last_warm = None;
+                let job_mode = if self.s.shader_mode == ShaderMode::Full {
+                    ShaderMode::Full
+                } else {
+                    ShaderMode::Warm
+                };
+                let no_graphics = lists.is_empty() && !self.facts.has_pso_book;
                 self.say(
                     Tone::Info,
                     if then_play {
-                        "Preparing shaders before launch. The game starts automatically when done, or click Stop Warm & Play Now once the core shaders finish."
-                    } else if self.s.shader_mode == ShaderMode::Full {
-                        "Precompiling all compute shaders, the preset list, and recorded graphics pipelines..."
+                        if no_graphics {
+                            "Preparing compute shaders before launch (no saved graphics PSOs yet). The game starts automatically when done."
+                        } else {
+                            "Preparing shaders before launch. The game starts automatically when done, or click Stop Warm & Play Now once the core shaders finish."
+                        }
+                    } else if job_mode == ShaderMode::Full {
+                        if no_graphics {
+                            "Precompiling all compute shaders (no saved graphics PSOs yet — boot to the main menu once, then run again for graphics)..."
+                        } else {
+                            "Precompiling all compute shaders and recorded graphics pipelines..."
+                        }
+                    } else if lists.is_empty() {
+                        "Preparing compute shaders (no saved graphics list yet)..."
                     } else {
-                        "Preparing compute shaders and the preset list..."
+                        "Preparing compute shaders and the selected shader list..."
                     },
                 );
                 self.warm = Some(WarmJob {
                     run: Some(run),
-                    state: progress::Job::new(ShaderMode::Warm),
-                    mode: ShaderMode::Warm,
+                    state: progress::Job::new(job_mode),
+                    mode: job_mode,
                     stop_file,
                     stopping: None,
                     then_play,
@@ -1046,6 +1088,13 @@ impl App {
                 self.say(
                     Tone::Success,
                     format!("Stopped early; progress saved.{tail}"),
+                );
+            } else if status.success() && job.state.compute_only_no_psos() {
+                self.say(
+                    Tone::Warning,
+                    format!(
+                        "Compute shaders warmed, but no saved graphics PSOs were found. Boot to the main menu once to record graphics PSOs, then run Precompile Everything again for graphics.{tail}"
+                    ),
                 );
             } else if status.success() {
                 self.say(Tone::Success, format!("{what}.{tail}"));
@@ -1451,7 +1500,7 @@ fn pick_file(current: &str, name: &str, exts: &[&str]) -> Option<String> {
 pub const TRANSLATE_HELP: &str =
     "Translates every shader in shaders.rpf to SPIR-V. Saves progress if you cancel.";
 
-pub const FULL_HELP: &str = "Compiles all compute shaders, the selected list, and every recorded graphics pipeline. Takes the longest, but avoids most in-game shader stutters.";
+pub const FULL_HELP: &str = "Compiles all compute shaders and every recorded graphics pipeline. Avoids most in-game shader stutters once graphics PSOs are recorded.";
 
 /// Opens a folder or file with Explorer (its default app for a file).
 fn open_path(p: &Path) {

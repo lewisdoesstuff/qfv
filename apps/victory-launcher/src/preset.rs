@@ -19,10 +19,53 @@ pub const PROLOGUE_OPEN_WORLD: &str = "prologue-early-openworld-vk.txt.gz";
 pub const INTRO_CANAL: &str = "intro-canal-vk.txt.gz";
 /// The runs' own record, in `<cache>/pipelines/vk/`.
 pub const RECORD_FILE: &str = "vk-warm.txt";
+/// Every graphics PSO the game has created (the PSO book), in `<cache>/pipelines/vk/`.
+pub const CREATED_FILE: &str = "vk-created.txt";
 
 /// Where the presets shipped with the launcher are.
 pub fn presets_dir(launcher_dir: &Path) -> PathBuf {
     launcher_dir.join("presets").join("shaders")
+}
+
+/// Whether a shipped area preset (`PROLOGUE_OPEN_WORLD` or `INTRO_CANAL`,
+/// packed or unpacked) exists beside the launcher.
+pub fn has_shipped_preset(launcher_dir: &Path) -> bool {
+    let dir = presets_dir(launcher_dir);
+    [PROLOGUE_OPEN_WORLD, INTRO_CANAL]
+        .into_iter()
+        .flat_map(|name| [dir.join(name), dir.join(name.trim_end_matches(".gz"))])
+        .any(|p| p.is_file())
+}
+
+/// Whether the game has recorded its graphics PSO book (`vk-created.txt`)
+/// in `cache`.
+pub fn has_pso_book(cache: Option<&Path>) -> bool {
+    let Some(cache) = cache else {
+        return false;
+    };
+    let book = cache.join("pipelines").join("vk").join(CREATED_FILE);
+    std::fs::metadata(book).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// Presets shown in the Shader list menu: omits `Prologue + Early Open World`
+/// when no shipped preset file is present beside the launcher.
+pub fn available_presets(has_shipped: bool) -> &'static [Preset] {
+    const WITHOUT_SHIPPED: [Preset; 2] = [Preset::Recorded, Preset::Custom];
+    if has_shipped {
+        &Preset::ALL
+    } else {
+        &WITHOUT_SHIPPED
+    }
+}
+
+/// Maps `PrologueEarlyOpenWorld` to `Recorded` when no shipped preset file
+/// exists beside the launcher.
+pub fn effective_preset(preset: Preset, has_shipped: bool) -> Preset {
+    if !has_shipped && preset == Preset::PrologueEarlyOpenWorld {
+        Preset::Recorded
+    } else {
+        preset
+    }
 }
 
 /// The first of the preset's files that exists: the packed list, or the
@@ -368,6 +411,21 @@ mod tests {
             list_path(&s, launcher, Some(cache)),
             Some(presets_dir(launcher).join(PROLOGUE_OPEN_WORLD))
         );
+        assert!(!has_shipped_preset(launcher));
+        assert_eq!(
+            available_presets(false),
+            &[Preset::Recorded, Preset::Custom]
+        );
+        assert_eq!(available_presets(true), &Preset::ALL);
+        assert_eq!(
+            effective_preset(Preset::PrologueEarlyOpenWorld, false),
+            Preset::Recorded
+        );
+        assert_eq!(
+            effective_preset(Preset::PrologueEarlyOpenWorld, true),
+            Preset::PrologueEarlyOpenWorld
+        );
+        assert_eq!(effective_preset(Preset::Custom, false), Preset::Custom);
         s.preset = Preset::Recorded;
         assert_eq!(
             list_path(&s, launcher, Some(cache)),

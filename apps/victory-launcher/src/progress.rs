@@ -43,7 +43,12 @@ pub enum Event {
     Checked {
         records: usize,
         usable: usize,
+        compute: usize,
+        graphics: usize,
+        created: usize,
     },
+    /// `vk book      no created PSOs recorded yet`
+    NoPsoBook,
     /// The closing summary.
     Summary(String),
     /// `vk made`: pipelines made, of the list, and of its core.
@@ -143,15 +148,28 @@ pub fn parse(line: &str) -> Option<Event> {
     if line.starts_with("vk archive") {
         return Some(Event::Archive);
     }
+    if let Some(rest) = line.strip_prefix("vk book") {
+        return rest
+            .contains("no created PSOs recorded yet")
+            .then_some(Event::NoPsoBook);
+    }
     if let Some(rest) = line.strip_prefix("vk check") {
         let (records, rest) = rest.trim_start().split_once(" records: ")?;
         let (compute, rest) = rest.split_once(" compute, ")?;
-        let graphics = rest.split_once(" graphics")?.0;
+        let (graphics, after_g) = rest.split_once(" graphics")?;
+        let created = after_g
+            .strip_prefix(", ")
+            .and_then(|s| s.split_once(" created PSOs"))
+            .and_then(|(c, _)| num::<usize>(c))
+            .unwrap_or(0);
         let (records, compute, graphics): (usize, usize, usize) =
             (num(records)?, num(compute)?, num(graphics)?);
         return Some(Event::Checked {
             records,
-            usable: compute + graphics,
+            usable: compute + graphics + created,
+            compute,
+            graphics,
+            created,
         });
     }
     None
@@ -211,6 +229,13 @@ pub struct Warm {
     pub made: Option<Made>,
     /// `vk core ... ready` was said.
     pub core_said: bool,
+    /// Counts from `vk check`.
+    pub checked: bool,
+    pub compute: usize,
+    pub graphics: usize,
+    pub created: usize,
+    /// `vk book      no created PSOs recorded yet` was printed.
+    pub no_pso_book: bool,
 }
 
 /// How many pipelines are made, of the list and of its core.
@@ -253,10 +278,21 @@ impl Warm {
             }
             Some(Event::Listed(n)) => self.listed = Some(n),
             Some(Event::Archive) => self.reading_archive = true,
-            Some(Event::Checked { usable, .. }) => {
+            Some(Event::Checked {
+                usable,
+                compute,
+                graphics,
+                created,
+                ..
+            }) => {
                 self.reading_archive = false;
                 self.usable = Some(usable);
+                self.checked = true;
+                self.compute = compute;
+                self.graphics = graphics;
+                self.created = created;
             }
+            Some(Event::NoPsoBook) => self.no_pso_book = true,
             Some(Event::Summary(s)) => self.summary = Some(s),
             _ => {}
         }
@@ -483,6 +519,18 @@ impl Job {
             Job::Translate(t) => t.summary.as_deref(),
         }
     }
+    /// True when a warm checked its queue and found only compute pipelines
+    /// (zero graphics records and zero saved PSO book entries).
+    pub fn compute_only_no_psos(&self) -> bool {
+        match self {
+            Job::Warm(w) => {
+                (w.checked && w.compute > 0 && w.graphics == 0 && w.created == 0)
+                    || (w.no_pso_book && w.graphics == 0 && w.created == 0)
+            }
+            Job::Translate(_) => false,
+        }
+    }
+
     /// Whether it has begun (its bar is not just starting up).
     pub fn started(&self) -> bool {
         match self {
@@ -553,9 +601,40 @@ mod tests {
             ),
             Some(Event::Checked {
                 records: 5173,
-                usable: 5173
+                usable: 5173,
+                compute: 1500,
+                graphics: 3673,
+                created: 0,
             })
         );
+        assert_eq!(
+            parse(
+                "vk check     2400 records: 2400 compute, 0 graphics, 0 created PSOs; 0 unreadable, 0 without a shader"
+            ),
+            Some(Event::Checked {
+                records: 2400,
+                usable: 2400,
+                compute: 2400,
+                graphics: 0,
+                created: 0,
+            })
+        );
+        assert_eq!(
+            parse(
+                "vk book      no created PSOs recorded yet (C:\\cache\\vk-created.txt): a run fills it"
+            ),
+            Some(Event::NoPsoBook)
+        );
+        let mut compute_only = Job::new(crate::config::ShaderMode::Full);
+        compute_only.feed(
+            "vk check     2400 records: 2400 compute, 0 graphics, 0 created PSOs; 0 unreadable, 0 without a shader",
+        );
+        assert!(compute_only.compute_only_no_psos());
+        let mut with_psos = Job::new(crate::config::ShaderMode::Full);
+        with_psos.feed(
+            "vk check     52400 records: 2400 compute, 0 graphics, 50000 created PSOs; 0 unreadable, 0 without a shader",
+        );
+        assert!(!with_psos.compute_only_no_psos());
         assert_eq!(
             parse("vk archive   reading D:\\g\\shaders.rpf"),
             Some(Event::Archive)

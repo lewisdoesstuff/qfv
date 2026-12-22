@@ -10,6 +10,7 @@ use rune::{Align, Color, Cursor, El, ScrollSpec, Spring, col, el, icon, row, spa
 use crate::app::{self, App, LOG_SHOWN, PathField, Tone, clock};
 use crate::cache_check;
 use crate::config::{self, Preset, ShaderMode};
+use crate::preset;
 use crate::progress::{self, eta, group};
 use crate::theme::{mat, mk, ty};
 
@@ -549,13 +550,18 @@ fn manual_warm_action(s: &App) -> Option<El> {
         || s.facts.list_info.as_ref().is_some_and(|c| c.is_ok());
     let mut line = row().key("warm-actions").gap(8.0).center_y();
     if s.cache.as_ref().is_some_and(cache_check::Status::stale) {
+        let help = if s.facts.has_shipped_preset {
+            "Compiles compute shaders, the preset list, and previously seen pipelines."
+        } else {
+            "Compiles all compute shaders and any previously recorded pipelines."
+        };
         line = line.child(
             act(
                 button("job-prepare", "Warm Now", Some(&icons::BOLT), Btn::Neutral),
                 true,
                 |s: &mut App, _| s.start_prepare(false),
             )
-            .help("Compiles compute shaders, the preset list, and previously seen pipelines."),
+            .help(help),
         );
     }
     line = line.child(
@@ -599,8 +605,10 @@ fn shaders(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
         ),
     ));
 
+    let effective_preset = preset::effective_preset(s.s.preset, s.facts.has_shipped_preset);
+    let presets = preset::available_presets(s.facts.has_shipped_preset);
     let mut list_control = row().key("list-control").gap(8.0).center_y();
-    if s.s.preset == Preset::Custom {
+    if effective_preset == Preset::Custom {
         list_control = list_control.child(act(
             button(
                 "list-choose",
@@ -619,9 +627,9 @@ fn shaders(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
         "shader-list",
         "Shader list",
         field_w,
-        &Preset::ALL,
+        presets,
         |x| x.label().to_owned(),
-        s.s.preset,
+        effective_preset,
         !warming,
         |s, x| s.s.preset = x,
     ));
@@ -637,11 +645,16 @@ fn shaders(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
     ));
 
     // List pipeline counts and cache blob info.
+    let list_missing = !s.facts.list_info.as_ref().is_some_and(Result::is_ok);
     let (what, tone) = match (&s.facts.list, &s.facts.list_info) {
         (None, _) => ("No list chosen".to_owned(), p.text_tertiary),
+        (Some(_), Some(Err(_))) if effective_preset == Preset::Recorded => (
+            "No recorded pipelines yet — launch the game once to record them.".to_owned(),
+            p.text_tertiary,
+        ),
         (Some(path), Some(Err(e))) => (
             format!("{}: {e}", path.display()),
-            if s.s.preset == Preset::Recorded || mode == ShaderMode::Translate {
+            if mode == ShaderMode::Translate {
                 p.text_tertiary
             } else {
                 p.critical
@@ -660,6 +673,13 @@ fn shaders(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
     let mut info = col().key("list-info").w_full().gap(4.0);
     if !what.is_empty() {
         info = info.child(note("list-what", what, tone));
+    }
+    if mode == ShaderMode::Full && !s.facts.has_pso_book && list_missing {
+        info = info.child(note(
+            "pso-book-note",
+            "No saved graphics PSOs yet — warms compute shaders only. Boot to the main menu once, then run Precompile Everything again for graphics.",
+            p.caution,
+        ));
     }
     let (line, line_tone) = match &s.cache {
         Some(cache_check::Status::Stale(why)) if !why.is_empty() => (why.join("; "), p.caution),

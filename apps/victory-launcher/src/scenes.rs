@@ -66,6 +66,8 @@ pub fn ready() -> App {
             records: 5585,
             core: Some(2793),
         })),
+        has_shipped_preset: true,
+        has_pso_book: true,
         blob: "Pipeline cache: 118 MB (updated 2 h ago)".into(),
         sdk: Some(PathBuf::from(
             r"C:\Users\player\AppData\Local\victory\nvidia\Streamline",
