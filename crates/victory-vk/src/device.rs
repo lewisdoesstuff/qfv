@@ -1028,6 +1028,58 @@ impl Device {
         let props = unsafe { instance.get_physical_device_properties(pdev) };
         // SAFETY: plain query.
         let mem = unsafe { instance.get_physical_device_memory_properties(pdev) };
+        let gpu_name = props
+            .device_name_as_c_str()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let api_str = format!(
+            "{}.{}.{}",
+            vk::api_version_major(props.api_version),
+            vk::api_version_minor(props.api_version),
+            vk::api_version_patch(props.api_version),
+        );
+        let driver_label = if props.api_version >= vk::API_VERSION_1_2 {
+            let mut drv = vk::PhysicalDeviceDriverProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
+            // SAFETY: a plain query into a valid chain (core since Vulkan 1.2).
+            unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
+            let name = drv
+                .driver_name_as_c_str()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let info = drv
+                .driver_info_as_c_str()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match (name.is_empty(), info.is_empty()) {
+                (false, false) => format!("{name} ({info})"),
+                (false, true) => name,
+                (true, false) => info,
+                (true, true) => format!("{:#x}", props.driver_version),
+            }
+        } else {
+            format!("{:#x}", props.driver_version)
+        };
+        let vram_mb: u64 = (0..mem.memory_heap_count as usize)
+            .filter(|&i| {
+                mem.memory_heaps[i]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            })
+            .map(|i| mem.memory_heaps[i].size >> 20)
+            .sum();
+        tracing::info!(
+            gpu = %gpu_name,
+            vendor = format_args!("{:#06x}", props.vendor_id),
+            device = format_args!("{:#06x}", props.device_id),
+            kind = ?props.device_type,
+            vulkan = %api_str,
+            driver = %driver_label,
+            driver_raw = format_args!("{:#x}", props.driver_version),
+            vram_mb,
+            devices = pdevs.len(),
+            "vk: physical device selected"
+        );
         // SAFETY: plain query.
         let exts: BTreeSet<String> =
             unsafe { instance.enumerate_device_extension_properties(pdev) }
@@ -1325,8 +1377,19 @@ impl Device {
         }
         // SAFETY: valid create info; the feature chain lives in `feats`, the
         // diagnostics config in `dcfg`, both alive for the call.
-        let device = unsafe { instance.create_device(pdev, &dci, None) }
-            .map_err(|e| format!("device: {e}"))?;
+        let device = unsafe { instance.create_device(pdev, &dci, None) }.map_err(|e| {
+            tracing::error!(
+                error = %e,
+                gpu = %gpu_name,
+                vulkan = %api_str,
+                driver = %driver_label,
+                mode = mode.name(),
+                extensions = enabled.len(),
+                enabled = ?enabled,
+                "vk: vkCreateDevice failed"
+            );
+            format!("device: {e}")
+        })?;
         // Wave 17B: barriers and timestamps on command buffers of the
         // compute-only family lose their graphics-only stages (`cq`), before
         // any pool is made or the device is cloned.
