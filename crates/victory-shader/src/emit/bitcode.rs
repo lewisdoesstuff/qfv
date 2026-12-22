@@ -17,6 +17,9 @@ pub(crate) mod legacy;
 pub mod opt;
 #[cfg(test)]
 mod skip_edges_tests;
+#[cfg(test)]
+pub(crate) mod wave_interp;
+mod whole;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(pub(crate) u32);
@@ -234,6 +237,8 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Joins whose loops are to stay whole ([`Module::whole_loop`]).
+    whole: std::collections::HashSet<u32>,
 }
 
 impl Module {

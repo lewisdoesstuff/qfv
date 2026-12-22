@@ -149,7 +149,8 @@ fn with_the_switch_off_the_program_is_unchanged() {
 /// (such as `lower::class_slice::settings_key()`).
 fn with_hw_rt(off: &str, hw: &str) -> String {
     let tail = crate::emit::lower::class_slice::settings_key().to_owned()
-        + crate::emit::bitcode::legacy::settings_key();
+        + crate::emit::bitcode::legacy::settings_key()
+        + crate::emit::lower::turns::settings_key();
     match off.strip_suffix(&tail) {
         Some(head) => format!("{head}{hw}{tail}"),
         None => format!("{off}{hw}"),

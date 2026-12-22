@@ -1346,7 +1346,10 @@ impl Shader {
             self.m.prune_barriers();
         }
         #[cfg(test)]
-        super::bitcode::interp::capture(&self.m);
+        {
+            super::bitcode::interp::capture(&self.m);
+            super::bitcode::wave_interp::capture(&self.m);
+        }
         let used = self.m.usage();
         for (flag, used) in [
             (flags::WAVE_OPS, used.wave_ops),

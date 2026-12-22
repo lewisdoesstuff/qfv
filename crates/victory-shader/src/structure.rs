@@ -444,6 +444,26 @@ pub struct Structured {
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
     pub scc_some: HashMap<Value, Bool>,
+    /// The stretches two console lanes of one host thread run one after the other
+    /// (`emit::lower::turns`, which finds them; none otherwise).
+    pub turns: Vec<Turn>,
+}
+
+/// A stretch of the program ([`Structured::turns`]): entered from one block alone, and left for
+/// one other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub from: usize,
+    pub to: usize,
+    /// Per block: whether it is part of the stretch.
+    pub blocks: Vec<bool>,
+}
+
+impl Turn {
+    /// Whether an edge from block `b` to [`Self::to`] is one of the stretch's.
+    pub fn leaves_from(&self, b: usize) -> bool {
+        self.blocks[b] || self.from == b
+    }
 }
 
 impl Structured {
@@ -866,6 +886,7 @@ impl<'a> Lanes<'a> {
             exits,
             guards,
             reach: cond.to_vec(),
+            turns: Vec::new(),
         })
     }
 
