@@ -6736,6 +6736,54 @@ impl Recorder {
         self.shader_dirty = 0;
     }
 
+    /// Zero-clears aliased colour images immediately after a takeover discard
+    /// (`alias_discard_images`), preventing stale raw bytes from previous
+    /// aliased targets from decoding as NaN/Inf/neon fringes in float HDR
+    /// formats (`dxgi=10`, `dxgi=26`). Valid on both graphics and compute queues.
+    pub fn alias_clear_color_images(&mut self, imgs: &[vk::Image]) {
+        live!(self);
+        if imgs.is_empty() {
+            return;
+        }
+        self.end_pass(PassEnd::Barrier);
+        let range = [vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: vk::REMAINING_MIP_LEVELS,
+            base_array_layer: 0,
+            layer_count: vk::REMAINING_ARRAY_LAYERS,
+        }];
+        let zero = vk::ClearColorValue {
+            float32: [0.0, 0.0, 0.0, 0.0],
+        };
+        for &image in imgs {
+            // SAFETY: caller just transitioned each image to GENERAL outside a
+            // render pass, and every texture carries TRANSFER_DST.
+            unsafe {
+                self.dev.cmd_clear_color_image(
+                    self.cb,
+                    image,
+                    vk::ImageLayout::GENERAL,
+                    &zero,
+                    &range,
+                );
+            }
+        }
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::CLEAR)
+            .src_access_mask(A::TRANSFER_WRITE)
+            .dst_stage_mask(S::ALL_COMMANDS)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+        let dep = vk::DependencyInfo::default().memory_barriers(&mb);
+        // SAFETY: recording outside a render pass.
+        unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
+        self.seg_work += 1;
+        self.stages = StageTrack::COVERED;
+        self.shader_dirty = 0;
+    }
+
     /// `write32` / `write64`: the card writes `w.value` at `w.gpu` after the
     /// work before it (one aligned store by the [`ValueWriter`], visible to
     /// the host); recorded in the segment's `writes`, and its title range

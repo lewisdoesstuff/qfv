@@ -838,21 +838,42 @@ pub(crate) fn exclude_hdr_format(dxgi: u32) -> bool {
     hdr_index(dxgi).is_some_and(|i| exclude_hdr_mask() & (1 << i) != 0)
 }
 
+/// Whether tight-VRAM cards pool float HDR formats (`dxgi=10`, `dxgi=26`) with
+/// a zero-clear on every takeover (`VICTORY_VK_ALIAS_HDR_ZERO_CLEAR`, default
+/// on for tight VRAM when `VICTORY_VK_ALIAS_EXCLUDE_HDR` is unset; `=0` off).
+pub(crate) fn hdr_zero_clear_on() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| match std::env::var("VICTORY_VK_ALIAS_HDR_ZERO_CLEAR") {
+        Ok(v) if v.trim() == "1" || v.trim().eq_ignore_ascii_case("on") => Some(true),
+        Ok(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("off") => Some(false),
+        _ => None,
+    });
+    env.unwrap_or_else(victory_vk::mem::tight_vram)
+}
+
+/// Whether pooled float HDR format `dxgi` (`10` = R16G16B16A16_FLOAT, `26` =
+/// R11G11B10_FLOAT) should be zero-cleared on takeover discard so unwritten
+/// pixels never expose stale float garbage from previous aliased targets.
+pub(crate) fn hdr_zero_clear_format(dxgi: u32) -> bool {
+    hdr_zero_clear_on() && matches!(dxgi, 10 | 26)
+}
+
 /// The [`HDR_FORMATS`] bits `VICTORY_VK_ALIAS_EXCLUDE_HDR` leaves off.
 fn exclude_hdr_mask() -> u8 {
-    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MASK.get_or_init(|| {
-        let v = std::env::var("VICTORY_VK_ALIAS_EXCLUDE_HDR").ok();
-        let (mask, bad) = parse_exclude_hdr(v.as_deref());
+    static ENV: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    let explicit = *ENV.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_ALIAS_EXCLUDE_HDR").ok()?;
+        let (mask, bad) = parse_exclude_hdr(Some(&v));
         if !bad.is_empty() {
             tracing::warn!(
-                value = v.as_deref().unwrap_or(""),
+                value = %v,
                 unknown = %bad.join(","),
                 "vk VICTORY_VK_ALIAS_EXCLUDE_HDR: unknown formats ignored (an empty list excludes all)"
             );
         }
-        mask
-    })
+        Some(mask)
+    });
+    explicit.unwrap_or_else(|| if hdr_zero_clear_on() { 0 } else { HDR_DEFAULT })
 }
 
 /// All [`HDR_FORMATS`].

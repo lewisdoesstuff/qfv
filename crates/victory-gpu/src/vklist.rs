@@ -1067,7 +1067,11 @@ pub(crate) fn alias_title_discard(
     let Some(a) = snap.alias() else {
         return;
     };
-    if snap.image != image || !crate::vk_alias_own::on() || !crate::vk_alias_own::title_claim_on() {
+    if snap.image != image
+        || !crate::vk_alias_own::on()
+        || !crate::vk_alias_own::title_claim_on()
+        || crate::vk_alias_own::hdr_zero_clear_format(snap.desc.dxgi)
+    {
         return;
     }
     let first = !alias.used_bits().get(a.slot);
@@ -1095,6 +1099,9 @@ pub(crate) fn alias_note(
     if alias.used(a.slot, kind, || snap.clone()) {
         if ahead {
             rec.alias_discard_images(&[(snap.image, a.aspect)]);
+            if crate::vk_alias_own::hdr_zero_clear_format(snap.desc.dxgi) {
+                rec.alias_clear_color_images(&[snap.image]);
+            }
             crate::vk_alias_own::STATS[crate::vk_alias_own::IN_LIST].fetch_add(1, Relaxed);
         } else {
             crate::vk_alias_own::STATS[crate::vk_alias_own::LATE].fetch_add(1, Relaxed);
@@ -7479,6 +7486,12 @@ fn alias_prelude(
     if take.is_empty() {
         return None;
     }
+    let clear: Vec<vk::Image> = group
+        .iter()
+        .flat_map(|&j| takes[j].iter())
+        .filter(|img| img.alias().is_some() && own::hdr_zero_clear_format(img.desc.dxgi))
+        .map(|img| img.image)
+        .collect();
     own::STATS[own::AHEAD].fetch_add(take.len() as u64, Relaxed);
     let moved: usize = group.iter().skip(1).map(|&j| takes[j].len()).sum();
     own::STATS[own::MOVED].fetch_add(moved as u64, Relaxed);
@@ -7495,6 +7508,9 @@ fn alias_prelude(
         }
     };
     rec.alias_discard_images(&take);
+    if !clear.is_empty() {
+        rec.alias_clear_color_images(&clear);
+    }
     match rec.finish() {
         Ok(r) => {
             own::STATS[own::PRELUDES].fetch_add(1, Relaxed);
