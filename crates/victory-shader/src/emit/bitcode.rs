@@ -13,6 +13,7 @@ pub mod cfg;
 pub mod guards;
 #[cfg(test)]
 pub(crate) mod interp;
+pub(crate) mod legacy;
 pub mod opt;
 #[cfg(test)]
 mod skip_edges_tests;

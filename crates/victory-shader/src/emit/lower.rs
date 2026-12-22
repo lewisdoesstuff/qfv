@@ -4261,16 +4261,16 @@ impl<'a> Lower<'a> {
     /// `VICTORY_MUL_LEGACY=exact` restores the exact form (the tests always
     /// take it); a picture fault that it cures is one of these three cases.
     ///
-    /// A program that moves 16-bit halves as bits (`halves_only`, the face
-    /// network's) keeps the exact form: with the plain product and the
-    /// halves fix together the player's face was black at the house (run
-    /// 1018; fine with either alone, runs 1002 and 1021).
+    /// Exact where the program can tell (below), as little of it as that takes
+    /// ([`legacy`]; `VICTORY_MUL_NARROW=0`: all of it, and every multiply of a
+    /// program that moves 16-bit halves as bits, `halves_only`).
     /// `VICTORY_MUL_LEGACY=plain` takes the plain product there too.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         #[cfg(not(test))]
         {
+            use super::bitcode::legacy;
             // 0: by the program; 1: exact everywhere; 2: plain everywhere;
             // 3 (`halves`): by the program, halves alone (before f9586a2).
             static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -4290,20 +4290,23 @@ impl<'a> Lower<'a> {
             if mode == 2 || mode == 3 && self.halves_only.is_empty() {
                 return m;
             }
-            // By the program: exact where it moves halves, where a factor or
-            // the product is a value it classifies (`class_slice`; every
-            // multiply of a program that classifies floats with
-            // `VICTORY_MUL_CLASS_SLICE=0`), or a factor may be an infinity or
-            // NaN from a reciprocal, log, rsqrt or exp (`ShallowWaterSim`'s
-            // `1 / 0`, `PS_FoamIntensity`'s `exp2(log2(0) * k)`: the console's
-            // `0 * inf` is 0, the host's NaN; vodka f9586a2, spiky water).
-            if mode == 0
-                && self.halves_only.is_empty()
-                && !self.class_here()
-                && !self.s.m.may_be_non_finite(a, 3)
-                && !self.s.m.may_be_non_finite(b, 3)
-            {
-                return m;
+            // By the program: exact where a factor or the product is a value
+            // it classifies (`class_slice`; every multiply of a program that
+            // classifies floats with `VICTORY_MUL_CLASS_SLICE=0`), or a
+            // factor may be an infinity or NaN from a reciprocal, log, rsqrt
+            // or exp (`ShallowWaterSim`'s `1 / 0`, `PS_FoamIntensity`'s
+            // `exp2(log2(0) * k)`: the console's `0 * inf` is 0, the host's
+            // NaN; vodka f9586a2, spiky water).
+            if mode == 0 && !self.class_here() {
+                let near = if legacy::narrow() {
+                    self.s.m.legacy_near(c, a, b, m)
+                } else {
+                    let may = |v| self.s.m.may_be_non_finite(v, 3);
+                    (self.halves_only.is_empty() && !may(a) && !may(b)).then_some(m)
+                };
+                if let Some(r) = near {
+                    return r;
+                }
             }
         }
         let zero = self.s.m.f32(0);
