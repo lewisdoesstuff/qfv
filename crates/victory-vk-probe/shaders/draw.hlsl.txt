@@ -1,0 +1,148 @@
+// The draw benches' programs (`src/draws.rs`). Compiled by RGA's DXC:
+//   dxc -spirv -fspv-target-env=vulkan1.3 -T ms_6_5 -E mesh -D MAXV=128 -D MAXP=128 -D ATTRS=12 -D THREADS=128
+//   (the same with -D SHARED or -D AHEAD, and -T as_6_5 -E task)
+//   dxc -spirv -fspv-target-env=vulkan1.3 -T ps_6_0 -E frag -D ATTRS=12
+//   (the same with -D USED=1 or 2: the components of each slot it reads)
+//   dxc -spirv -fspv-target-env=vulkan1.3 -T vs_6_0 -E vert -D ATTRS=1
+#ifndef MAXV
+#define MAXV 3
+#define MAXP 1
+#define THREADS 3
+#endif
+#ifndef ATTRS
+#define ATTRS 1
+#endif
+#ifndef USED
+#define USED 4
+#endif
+
+// Makes many programs of one module: it is in the code of each.
+[[vk::constant_id(0)]] const uint VARIANT = 0;
+
+struct Push {
+    // Bit 0: the triangles are on a pixel of their own (else off the screen);
+    // bit 1: a meshlet's threads read neighbouring rows (else each its own);
+    // bit 2: the task program makes the reads a meshlet shares; bit 3: the
+    // draw has a task group a meshlet, and one in `per` hands on all of theirs.
+    // Then the first pixel, the vertices and the triangles a meshlet writes.
+    uint place, pixel, verts, prims;
+    // A buffer, the mask of its 16-byte rows, dependent reads a thread.
+    uint lo, hi, mask, reads;
+    float4 colour;
+    // The meshlets of the draw and those of a task group, 32 at most (`task`).
+    uint count, per;
+};
+[[vk::push_constant]] Push p;
+
+struct V {
+    float4 at : SV_Position;
+    float4 a[ATTRS] : A;
+};
+
+float4 corner(uint i, uint n) {
+    float2 o = (p.place & 1u) == 0u ? float2(3.0, 3.0)
+                             : float2(-1.0 + (n % 1900u) / 960.0, -1.0 + (n / 1900u % 1070u) / 540.0);
+    return float4(o + float2(i == 1u ? 0.002 : 0.0, i == 2u ? 0.0037 : 0.0), 0.5, 1.0);
+}
+
+uint chain(uint g, uint i) {
+    uint64_t base = ((uint64_t)p.hi << 32) | p.lo;
+    bool near = (p.place & 2u) != 0u;
+    uint x = (near ? g : g * 128u + i) * 2654435761u + VARIANT;
+    for (uint k = 0; k < p.reads; k++) {
+        uint row = (x >> 5) & p.mask;
+        row = near ? (row & ~127u) + i : row;
+        x = x * 1664525u + 1013904223u + vk::RawBufferLoad<uint>(base + (uint64_t)row * 16);
+    }
+    return x;
+}
+
+V vertex(uint i, uint n, uint x) {
+    V v;
+    v.at = corner(i % 3u, n);
+    for (uint k = 0; k < ATTRS; k++)
+        v.a[k] = float4(x & 255u, i + k, k * 3u, VARIANT) / 255.0;
+    // As in `frag`: a long mesh program is made here (`grow`).
+    v.a[0].x = mad(v.a[0].x, v.a[0].y, 1.2345);
+    return v;
+}
+
+// What a task group hands on: its first meshlet, then the reads that the threads of each of its
+// 32 meshlets share, made ahead of them. (One member: DXC makes a payload variable of each, and
+// a stage may have one.)
+struct Ahead {
+    uint v[33];
+};
+groupshared Ahead ahead;
+
+// The low 16 bits of `reads` are those a meshlet shares, the others each thread's own after them.
+uint shared_reads(uint n) {
+    uint64_t base = ((uint64_t)p.hi << 32) | p.lo;
+    uint x = n * 2654435761u + VARIANT;
+    for (uint k = 0; k < (p.reads & 0xffffu); k++)
+        x = x * 1664525u + 1013904223u + vk::RawBufferLoad<uint>(base + (uint64_t)((x >> 5) & p.mask) * 16);
+    return x;
+}
+
+uint own_reads(uint x, uint i) {
+    uint64_t base = ((uint64_t)p.hi << 32) | p.lo;
+    for (uint k = 0; k < (p.reads >> 16); k++) {
+        uint row = (((x >> 5) & p.mask) & ~127u) + i;
+        x = x * 1664525u + 1013904223u + vk::RawBufferLoad<uint>(base + (uint64_t)row * 16);
+    }
+    return x;
+}
+
+[numthreads(32, 1, 1)]
+void task(uint g : SV_GroupID, uint i : SV_GroupIndex) {
+    bool all = (p.place & 8u) != 0u;
+    uint first = all ? g : g * p.per;
+    uint n = all && g % p.per != 0u ? 0u : min(p.count - first, p.per);
+    ahead.v[0] = first;
+    ahead.v[1u + i] = (p.place & 4u) != 0u && i < n ? shared_reads(p.pixel + first + i) : 0u;
+    DispatchMesh(n, 1u, 1u, ahead);
+}
+
+[outputtopology("triangle")]
+[numthreads(THREADS, 1, 1)]
+void mesh(uint g : SV_GroupID, uint i : SV_GroupIndex,
+#ifdef AHEAD
+          in payload Ahead a,
+#endif
+          out vertices V v[MAXV], out indices uint3 t[MAXP]) {
+    uint nv = min(p.verts, MAXV), np = min(p.prims, MAXP);
+    SetMeshOutputCounts(nv, np);
+#if defined(AHEAD)
+    uint at = g;
+    g += a.v[0];
+    uint x = own_reads((p.place & 4u) != 0u ? a.v[1u + (at & 31u)] : shared_reads(p.pixel + g), i);
+#elif defined(SHARED)
+    uint x = own_reads(shared_reads(p.pixel + g), i);
+#else
+    uint x = chain(p.pixel + g, i);
+#endif
+    if (i < nv)
+        v[i] = vertex(i, p.pixel + g, x);
+    if (i < np)
+        t[i] = uint3(i % nv, (i + 1u) % nv, (i + 2u) % nv);
+}
+
+V vert(uint i : SV_VertexID) {
+    return vertex(i, p.pixel, chain(p.pixel, i));
+}
+
+float4 frag(V v) : SV_Target {
+    float4 s = p.colour;
+    for (uint k = 0; k < ATTRS; k++) {
+#if USED == 1
+        s.x += v.a[k].x;
+#elif USED == 2
+        s.xy += v.a[k].xy;
+#else
+        s += v.a[k];
+#endif
+    }
+    // The bench puts a run of these in its place (`grow`).
+    s.x = mad(s.x, s.y, 1.2345);
+    return s + VARIANT / 65536.0;
+}
