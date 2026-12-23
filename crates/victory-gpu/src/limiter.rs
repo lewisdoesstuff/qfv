@@ -118,7 +118,7 @@ fn pair_watch() {
             let protection = if p == 0 {
                 0
             } else {
-                crate::writeback::protection_of(p as usize)
+                crate::reservations::protection_of(p as usize)
             };
             format!("[+{at:#x}] {p:#x} (protection {protection:#x})")
         })

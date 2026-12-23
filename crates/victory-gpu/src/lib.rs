@@ -15,27 +15,6 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-/// Diagnostics: times a step for the frame budget (`crate::budget`,
-/// `VICTORY_FRAME_BUDGET=1`); the step ends with the enclosing block.
-macro_rules! budget {
-    ($k:ident) => {
-        #[cfg(feature = "diagnostics")]
-        let _budget = crate::budget::span(crate::budget::K::$k);
-    };
-}
-
-/// [`budget!`] as a value, to end before its scope does (`drop`); `()`
-/// without diagnostics.
-macro_rules! budget_span {
-    ($k:ident) => {{
-        #[cfg(feature = "diagnostics")]
-        let span = Some(crate::budget::span(crate::budget::K::$k));
-        #[cfg(not(feature = "diagnostics"))]
-        let span: Option<()> = None;
-        span
-    }};
-}
-
 /// (`ab`) An on/off switch read at its decision point. Off unless its variable is
 /// set and not `0` (`toggled!("VICTORY_X")`), or on unless it is `0`
 /// (`toggled!("VICTORY_X", on)`). Read once, except in diagnostics builds when
@@ -99,35 +78,25 @@ pub mod menu;
 /// Alt+Enter borderless toggle and `VICTORY_FIT_MONITOR`.
 pub mod window_mode;
 
-/// Whether `switch` is one of those `VICTORY_AB` flips, and if so whether it
-/// is on now (for crates that poll it instead of `toggled!`). `None` outside
-/// diagnostics builds.
-/// U4's pool census (`VICTORY_POOL_CENSUS=1`, diagnostics builds): whether
-/// it is on; the class of the title's reservation bits at `at` (0x801,
-/// 0x8404, 0x2404, other); our own write of `len` bytes at `at` (0
-/// DirectStorage, 1 copy-back). Off and 3 without diagnostics.
+/// xmem's census of the title's page mappings (`VICTORY_POOL_CENSUS=1`,
+/// diagnostics builds; off in others): whether it is on.
 pub fn pool_census_on() -> bool {
     #[cfg(all(windows, feature = "diagnostics"))]
-    return poolcensus::on();
+    return reservations::census_on();
     #[cfg(not(all(windows, feature = "diagnostics")))]
     false
 }
 
+/// The census's class of the title's reservation at `at`
+/// (`reservations::class_of`).
 pub fn pool_census_class(at: usize) -> usize {
     #[cfg(all(windows, feature = "diagnostics"))]
-    return poolcensus::class_of(writeback::protection_of(at));
+    return reservations::class_of(at);
     #[cfg(not(all(windows, feature = "diagnostics")))]
     {
         let _ = at;
         3
     }
-}
-
-pub fn pool_census_ours(kind: usize, at: usize, len: usize) {
-    #[cfg(all(windows, feature = "diagnostics"))]
-    poolcensus::ours(kind, at, len);
-    #[cfg(not(all(windows, feature = "diagnostics")))]
-    let _ = (kind, at, len);
 }
 
 /// `VICTORY_QUIET_SYSCALLS` (reaudit 12-01, an A/B bit): fewer system calls
@@ -186,6 +155,9 @@ pub fn w27b_ds_opt() -> bool {
     toggled!("VICTORY_VK_W27B_DS_OPT", on)
 }
 
+/// Whether `switch` is one of those `VICTORY_AB` flips, and if so whether it
+/// is on now (for crates that poll it instead of `toggled!`). `None` outside
+/// diagnostics builds.
 pub fn ab_switched(switch: &str) -> Option<bool> {
     #[cfg(all(windows, feature = "diagnostics"))]
     {
@@ -580,28 +552,16 @@ pub mod trace;
 #[cfg(windows)]
 mod cpu_split;
 mod gpu_class;
-pub mod io_meter;
-pub mod list;
-pub mod object;
-#[cfg(windows)]
-mod res_meter;
-#[cfg(windows)]
-mod stats;
-#[cfg(windows)]
-mod stats_draw;
-mod thread_list;
-// S4, lazy copy-back by ownership (inplace/S4.md), behind
-// VICTORY_LAZY_BACK.
-mod alloc_free;
 #[cfg(windows)]
 mod hang;
+pub mod io_meter;
+pub mod list;
 #[cfg(windows)]
 mod memory_second;
+pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
 mod plaincopy;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod poolcensus;
 #[cfg(windows)]
 mod profile;
 pub mod query;
@@ -610,6 +570,10 @@ pub mod queue;
 mod readback_probe;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod reload;
+#[cfg(windows)]
+mod res_meter;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod reservations;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -617,7 +581,12 @@ mod safe_copy;
 #[cfg(windows)]
 pub mod shader_cache;
 pub mod signature;
+#[cfg(windows)]
+mod stats;
+#[cfg(windows)]
+mod stats_draw;
 mod switches;
+mod thread_list;
 /// `VICTORY_MEM_SNAPSHOT`: address-space walks and their differences (Wave 5).
 #[cfg(windows)]
 mod va_snapshot;
@@ -651,20 +620,15 @@ mod vkpipe;
 pub mod vkrt;
 #[cfg(windows)]
 mod watch;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod write_sites;
 
 #[cfg(windows)]
 pub use resource::set_physical_pages_of;
 #[cfg(windows)]
-pub use title_mem::title_memory_view;
-#[cfg(windows)]
 pub use watch::{
-    Remapping, Writing as KernelWrite, lock_waits, set_title_alias_writer, title_memory_committed,
-    title_memory_reading, title_memory_remap_counted, title_memory_remapped,
-    title_memory_remapping, title_memory_reserved, title_memory_reserved_to, title_memory_written,
-    title_pages_written, writing as kernel_will_write,
-    writing_scatter as kernel_will_write_scatter, writing_vk_only as kernel_will_write_vk,
+    Remapping, Writing as KernelWrite, title_memory_committed, title_memory_reading,
+    title_memory_remapped, title_memory_remapping, title_memory_reserved, title_memory_written,
+    writing as kernel_will_write, writing_scatter as kernel_will_write_scatter,
+    writing_vk_only as kernel_will_write_vk,
 };
 /// Ends the vk engine's part of the overlapped reads that have completed
 /// (WP-M20e; called at every title entry point and every new kernel write).

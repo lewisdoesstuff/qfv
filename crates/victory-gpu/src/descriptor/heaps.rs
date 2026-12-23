@@ -276,7 +276,7 @@ pub(crate) extern "system" fn create_heap(
         memory,
         #[cfg(windows)]
         written: (placed && visible)
-            .then(|| crate::watch::track(start as usize, size as usize, true))
+            .then(|| crate::watch::track(start as usize, size as usize))
             .flatten(),
     });
     #[cfg(windows)]

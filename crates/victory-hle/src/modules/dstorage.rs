@@ -1013,7 +1013,6 @@ fn run<'a>(
     drop(lanes);
     let started = std::time::Instant::now();
     let cpu = prof::thread_cpu();
-    let waits = victory_gpu::lock_waits();
     if batch_notify() {
         GATHER.set(Some(super::xmem::Written::default()));
     }
@@ -1050,17 +1049,6 @@ fn run<'a>(
         Ok(None) => Ok(()),
         Err(hr) => Err(hr),
     };
-    let waited = victory_gpu::lock_waits();
-    prof::add(
-        Phase::GuardsLock,
-        std::time::Duration::from_nanos(waited[0] - waits[0]),
-        0,
-    );
-    prof::add(
-        Phase::ShownLock,
-        std::time::Duration::from_nanos(waited[1] - waits[1]),
-        0,
-    );
     prof::add_cpu(cpu, prof::thread_cpu());
     walls_request(&job.request, &result, started);
     let mut lanes = scheduler.complete(&job, result, written, started);
@@ -1838,7 +1826,7 @@ fn early_complete(batch: &mut [GpuDecode], sent: &GpuSent, scheduler: &'static S
             if !slot.aligned_for(va) {
                 continue;
             }
-            victory_gpu::title_memory_written(va, slot.len(), false);
+            victory_gpu::title_memory_written(va, slot.len());
             if !victory_gpu::bcpack_produced_early(va, slot.len(), slot, d.deferred.bc) {
                 v2(11, 1);
                 continue;
@@ -1866,7 +1854,7 @@ fn early_title_write(va: usize, bytes: &[u8]) -> bool {
     // covered whole; the title holds it while it holds the texture there
     // (a write or a remap there copied it back or dropped it first).
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), va as *mut u8, bytes.len()) };
-    victory_gpu::title_memory_written(va, bytes.len(), false);
+    victory_gpu::title_memory_written(va, bytes.len());
     drop(writing);
     true
 }
@@ -1891,7 +1879,7 @@ fn raw_early(request: &Request, buffers: &mut io::Buffers) -> Result<bool, HRESU
         let slot = f.slots().first().copied().flatten();
         let back = f.finish();
         if let (Some(slot), Some(Some(_))) = (slot, back.first()) {
-            victory_gpu::title_memory_written(va, size, false);
+            victory_gpu::title_memory_written(va, size);
             if victory_gpu::bcpack_produced_early(va, size, slot, 0) {
                 v2(7, 1);
                 return Ok(true);
@@ -2613,13 +2601,13 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
             return Ok(None);
         }
         // A file read into a title address is the kernel's write, and the
-        // kernel does not fault into the GPU side's guard: a block guarded
-        // again between `kernel_will_write` and the read (the guard over all
-        // the views of a page protects other views from other threads) made
-        // the read fail with ERROR_INVALID_USER_BUFFER, and the title stops
-        // at the failed request (runs amd-C and amd-C2, seconds after the
-        // world's first frame). It is read beside and copied in: our copy
-        // faults into the guard like the title's own writes.
+        // kernel does not fault into the GPU side's guards: a page guarded
+        // when it writes makes the read fail with
+        // ERROR_INVALID_USER_BUFFER, and the title stops at the failed
+        // request (runs amd-C and amd-C2, seconds after the world's first
+        // frame, with the D3D12 host's guards, which could close again
+        // after `kernel_will_write`). It is read beside and copied in: our
+        // copy faults into the guard like the title's own writes.
         let bounce = options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0;
         into_destination(request, size, |out| {
             if !bounce {
@@ -3140,10 +3128,10 @@ fn into_destination(
         {
             prof::plain_in_view(len * 8);
         }
-        // Opens the guarded blocks and tells the GPU side a placed texture
-        // there changes. `fill` writes from user mode (a file read is read
-        // beside first, see `execute`), so a block guarded again meanwhile
-        // faults into the guard instead of failing the write.
+        // Opens the memory engine's guards there and tells it the bytes
+        // change once `writing` is dropped. `fill` writes from user mode (a
+        // file read is read beside first, see `execute`), so a page guarded
+        // meanwhile faults into the guard instead of failing the write.
         let writing = prof::timed(Phase::PlainOpen, 0, || {
             victory_mem::final_class::with_source(
                 victory_mem::final_class::Source::DirectStorage,
@@ -3154,13 +3142,10 @@ fn into_destination(
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = prof::writing_to(Dest::Plain, || fill(out)).map(drop);
-        // Said again now that the bytes are there (upstream's c75fdba holds
-        // the blocks open over the read and marks them once more at its
-        // end): a copy or a texture pass that took the memory while the
-        // read was under way took what was there before. Counted; acted on
-        // only with `VICTORY_PAGE_WRITES=all`.
+        // Said again now that the bytes are there: what the card was given
+        // for this range while the read was under way is not them.
         prof::timed(Phase::PlainDone, 0, || {
-            victory_gpu::title_memory_written(request.destination as usize, len, false);
+            victory_gpu::title_memory_written(request.destination as usize, len);
             drop(writing);
         });
         return filled;

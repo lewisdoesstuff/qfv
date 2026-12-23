@@ -498,7 +498,8 @@ pub fn run(
                 );
             }
         }
-        // The title's write-back helper (VICTORY_CLWB_HOOK=1, a counter).
+        // The title's cache write-backs (VICTORY_CLWB_HOOK, on): the heap
+        // feed's ring cover takes the graphics ring's writes from them.
         if victory_gpu::writeback::on() {
             let site = victory_loader::resolution::Site {
                 at: victory_gpu::writeback::HELPER,
