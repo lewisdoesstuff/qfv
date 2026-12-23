@@ -190,26 +190,7 @@ pub(crate) struct HeapCounters {
     pub harvest_pages: u64,
 }
 
-/// Where a title allocation path gets its memory under vk (`route`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Path {
-    /// `XMemAllocDefault`, the general path, with the title's allocation
-    /// `attributes` and the purpose a caller set on this thread
-    /// ([`with_purpose`]: `for_resource` around the title's hook).
-    XMemAllocDefault {
-        attributes: u64,
-        purpose: Option<Purpose>,
-    },
-    /// `XMemAllocDefault` with the 32-bit attribute (an `XMemVirtualAlloc`).
-    XMemAlloc32Bit,
-    /// `create_heap`'s `Memory::new`.
-    CreateHeap,
-    /// `allocate_upload`.
-    AllocateUpload,
-    /// Descriptor heap memory (`Memory::zeroed`): the card reads vk's own.
-    DescriptorHeap,
-}
-
+/// Where a title allocation gets its memory ([`route`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
     /// From the region, for this purpose.
@@ -235,28 +216,19 @@ pub(crate) fn is_graphics_type(memory_type: u32) -> bool {
 /// Bit 33 of the attributes: a 32-bit address (an `XMemVirtualAlloc`).
 const ADDRESS_32BIT: u64 = 1 << 33;
 
-/// Which paths use the region: only memory the card can name, and only under
-/// vk. `XMemAllocDefault` is most of the title's CPU heap, which the card
-/// never sees: it takes the region only for a caller that says what it is for
-/// ([`with_purpose`]: `for_resource`), or when the attributes name a graphics
-/// memory type (then `Other`: written by the CPU, perhaps textures'). All the
-/// rest stays in the Rust heap.
-pub(crate) fn route(path: Path, vk: bool) -> Route {
-    if !vk {
-        return Route::Rust;
-    }
-    match path {
-        Path::XMemAllocDefault {
-            attributes,
-            purpose,
-        } => match purpose {
-            _ if attributes & ADDRESS_32BIT != 0 => Route::Rust,
-            Some(p) => Route::Region(p),
-            None if is_graphics_type(memory_type(attributes)) => Route::Region(Purpose::Other),
-            None => Route::Rust,
-        },
-        Path::CreateHeap | Path::AllocateUpload => Route::Region(Purpose::Buffer),
-        Path::XMemAlloc32Bit | Path::DescriptorHeap => Route::Rust,
+/// Where an `XMemAllocDefault` (the general path) with these `attributes`
+/// goes; `purpose`: what a caller set on this thread ([`with_purpose`]:
+/// `for_resource` around the title's hook). Only memory the card can name uses
+/// the region: most of this path is the title's CPU heap, which the card never
+/// sees, so it takes a caller that says what it is for, or attributes that
+/// name a graphics memory type (then `Other`: written by the CPU, perhaps
+/// textures'). All the rest stays in the Rust heap.
+pub(crate) fn route(attributes: u64, purpose: Option<Purpose>) -> Route {
+    match purpose {
+        _ if attributes & ADDRESS_32BIT != 0 => Route::Rust,
+        Some(p) => Route::Region(p),
+        None if is_graphics_type(memory_type(attributes)) => Route::Region(Purpose::Other),
+        None => Route::Rust,
     }
 }
 

@@ -41,9 +41,9 @@
 //! list; its drop is then just a count, and the list's final drop queues the
 //! image as before (the drainer drains it on the next wake).
 //!
-//! **Shutdown and tests.** [`Textures::stop_dead_drain`] stops the thread,
-//! drops what it was handed and drains everything synchronously
-//! ([`Textures::drain_dead_all`]). The drainer holds a `Weak` of the table,
+//! **The end.** The process goes with the thread running; the tests stop it
+//! (`Textures::stop_dead_drain`: what it was handed is dropped and the queue
+//! drained there). The drainer holds a `Weak` of the table,
 //! so a table that goes away ends it too.
 
 use std::sync::Condvar;
@@ -253,9 +253,8 @@ impl Textures {
     }
 
     /// Stops `vk-dead-drain` (joins it), drops what it was handed and
-    /// drains the whole queue here (shutdown, tests). Returns the textures
-    /// that drain retired.
-    #[allow(dead_code)]
+    /// drains the whole queue here. Returns the textures that drain retired.
+    #[cfg(test)]
     pub(crate) fn stop_dead_drain(&self) -> usize {
         self.drainer.running.store(false, Release);
         let h = lock(&self.drainer.thread).take();

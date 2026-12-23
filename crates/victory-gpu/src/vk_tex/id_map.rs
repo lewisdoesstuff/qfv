@@ -26,15 +26,11 @@ struct Chunk<T> {
 
 pub(super) struct IdMap<T> {
     chunks: Vec<Option<Box<Chunk<T>>>>,
-    len: usize,
 }
 
 impl<T> Default for IdMap<T> {
     fn default() -> Self {
-        IdMap {
-            chunks: Vec::new(),
-            len: 0,
-        }
+        IdMap { chunks: Vec::new() }
     }
 }
 
@@ -71,7 +67,6 @@ impl<T> IdMap<T> {
         let old = chunk.slots[i].replace(w);
         if old.is_none() {
             chunk.live += 1;
-            self.len += 1;
         }
         old
     }
@@ -82,7 +77,6 @@ impl<T> IdMap<T> {
         let chunk = cell.as_mut()?;
         let old = chunk.slots[i].take()?;
         chunk.live -= 1;
-        self.len -= 1;
         if chunk.live == 0 {
             *cell = None;
         }
@@ -102,12 +96,11 @@ impl<T> IdMap<T> {
 
     pub(super) fn clear(&mut self) {
         self.chunks.clear();
-        self.len = 0;
     }
 
-    #[allow(dead_code)]
-    pub(super) fn len(&self) -> usize {
-        self.len
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.iter().count()
     }
 
     /// Chunks allocated now (tests).

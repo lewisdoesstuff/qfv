@@ -501,49 +501,11 @@ fn high_band_the_counters_follow_alloc_and_free() {
     );
 }
 
-#[test]
-fn high_band_only_what_the_card_can_name_is_routed_to_the_region() {
-    assert_eq!(
-        vk_heap::route(xmem(attrs(1), None), true),
-        Route::Region(Purpose::Other),
-        "graphics memory"
-    );
-    assert_eq!(
-        vk_heap::route(Path::CreateHeap, true),
-        Route::Region(Purpose::Buffer)
-    );
-    assert_eq!(
-        vk_heap::route(Path::AllocateUpload, true),
-        Route::Region(Purpose::Buffer)
-    );
-    assert_eq!(vk_heap::route(Path::DescriptorHeap, true), Route::Rust);
-    assert_eq!(
-        vk_heap::route(Path::XMemAlloc32Bit, true),
-        Route::Rust,
-        "already an XMemVirtualAlloc, already homed"
-    );
-    for p in [
-        xmem(attrs(1), None),
-        xmem(attrs(0), Some(Purpose::Buffer)),
-        Path::CreateHeap,
-        Path::AllocateUpload,
-    ] {
-        assert_eq!(vk_heap::route(p, false), Route::Rust, "not vk: as before");
-    }
-}
-
 /// XMem allocation attributes of the title's D3D allocator with this memory
 /// type (xmem.h: object type 0-13, page size 14-15, allocator id 16-23,
 /// alignment 24-28, memory type 29-32, 32-bit mapping 33).
 fn attrs(memory_type: u64) -> u64 {
     128 << 16 | 1 << 14 | 16 << 24 | memory_type << 29
-}
-
-fn xmem(attributes: u64, purpose: Option<Purpose>) -> Path {
-    Path::XMemAllocDefault {
-        attributes,
-        purpose,
-    }
 }
 
 /// `XMemAllocDefault` is most of the title's CPU heap: it takes the region
@@ -554,16 +516,12 @@ fn xmem(attributes: u64, purpose: Option<Purpose>) -> Path {
 fn high_band_the_title_cpu_heap_stays_in_the_rust_heap() {
     // A cacheable CPU allocation, and the physical types: the Rust heap.
     for t in [0u64, 7, 8, 9, 0xd, 0xf] {
-        assert_eq!(
-            vk_heap::route(xmem(attrs(t), None), true),
-            Route::Rust,
-            "type {t:#x}"
-        );
+        assert_eq!(vk_heap::route(attrs(t), None), Route::Rust, "type {t:#x}");
     }
     // Every graphics type: the region, as `Other` (watched) with no purpose.
     for t in [1u64, 2, 3, 4, 5, 6, 0xa, 0xb, 0xc] {
         assert_eq!(
-            vk_heap::route(xmem(attrs(t), None), true),
+            vk_heap::route(attrs(t), None),
             Route::Region(Purpose::Other),
             "type {t:#x}"
         );
@@ -572,17 +530,17 @@ fn high_band_the_title_cpu_heap_stays_in_the_rust_heap() {
     // region, whatever the type.
     for t in [0u64, 1, 7] {
         assert_eq!(
-            vk_heap::route(xmem(attrs(t), Some(Purpose::Buffer)), true),
+            vk_heap::route(attrs(t), Some(Purpose::Buffer)),
             Route::Region(Purpose::Buffer)
         );
         assert_eq!(
-            vk_heap::route(xmem(attrs(t), Some(Purpose::Other)), true),
+            vk_heap::route(attrs(t), Some(Purpose::Other)),
             Route::Region(Purpose::Other)
         );
     }
     // The 32-bit mapping is an XMemVirtualAlloc, already homed.
     assert_eq!(
-        vk_heap::route(xmem(attrs(1) | 1 << 33, Some(Purpose::Buffer)), true),
+        vk_heap::route(attrs(1) | 1 << 33, Some(Purpose::Buffer)),
         Route::Rust
     );
     assert_eq!(vk_heap::memory_type(attrs(0xa)), 0xa);

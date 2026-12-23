@@ -27,7 +27,7 @@ pub(super) enum Started {
 /// single-swap card call), so nothing else starts or finishes a swap of it.
 pub(crate) struct SwapBatch {
     /// Begin each job as soon as it is queued (`VICTORY_VK_RESID_BATCH=0`,
-    /// and [`Textures::start_swap`], the tests' single swap).
+    /// and `Textures::start_swap`, the tests' single swap).
     immediate: bool,
     pub(super) jobs: Vec<BatchJob>,
 }
@@ -208,6 +208,7 @@ impl Textures {
     /// free, for the pressure accounting.
     /// Begun on its own item at once (the tests' single swap; the step
     /// queues into its batch with [`Self::queue_swap`]).
+    #[cfg(test)]
     pub(super) fn start_swap(
         &self,
         card: &dyn TexCard,

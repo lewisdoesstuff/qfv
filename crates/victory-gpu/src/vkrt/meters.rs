@@ -85,8 +85,8 @@ pub(crate) const R_AS_FREED: usize = 17;
 /// pool or stock, the structures let go).
 pub(crate) const R_KEEP_DROP: usize = 18;
 pub(crate) const R_KEEP_DROP_NS: usize = 19;
-/// Batched TLAS build calls (`VICTORY_VK_RT_TLAS_BATCH`): `tlas` over this
-/// is the TLASes per call.
+/// TLAS build calls (one a run, `tlas_run`): `tlas` over this is the TLASes
+/// per call.
 pub(crate) const R_TLAS_BATCHES: usize = 20;
 /// TLAS slot refreshes recorded (`Heap::record_refresh_accel`, the tagged
 /// compare-and-swap), the slots they name, and refreshes that could not be

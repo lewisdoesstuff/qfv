@@ -230,7 +230,7 @@ fn eager_a_retired_texture_is_not_flagged() {
     t.drain_dead_all();
     let _new = over(&t, 101, 1);
     assert_eq!(t.eager.queued(), 0);
-    assert_eq!(t.eager.overlaps.load(Relaxed), 0);
+    assert_eq!(t.eager.marked.load(Relaxed), 0);
     t.eager.prune();
     assert!(t.by_id(id).is_none());
 }

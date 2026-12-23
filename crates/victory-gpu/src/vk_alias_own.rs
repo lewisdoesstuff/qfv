@@ -239,34 +239,21 @@ fn reg() -> std::sync::RwLockReadGuard<'static, Reg> {
     REG.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A pooled image's place on the pool: its id (unique for good), its tiles,
-/// its slot in [`Reg`] (while it lives), the aspects a discard names, and
-/// whether it has not been discarded ahead of a list yet (counted).
+/// A pooled image's place on the pool: its slot in [`Reg`] (while it lives;
+/// its tiles are there), the aspects a discard names, and whether it has not
+/// been discarded ahead of a list yet (counted).
 pub(crate) struct Alias {
-    #[allow(dead_code)] // kept for debugging dumps
-    pub(crate) id: u64,
-    #[allow(dead_code)] // kept for debugging dumps
-    pub(crate) tiles: std::sync::Arc<[u32]>,
     pub(crate) slot: u32,
     pub(crate) aspect: vk::ImageAspectFlags,
     unclaimed: AtomicBool,
 }
 
 impl Alias {
-    pub(crate) fn new(
-        id: u64,
-        tiles: std::sync::Arc<[u32]>,
-        aspect: vk::ImageAspectFlags,
-    ) -> Alias {
-        let slot = REG
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .add(tiles.clone());
+    pub(crate) fn new(tiles: std::sync::Arc<[u32]>, aspect: vk::ImageAspectFlags) -> Alias {
+        let slot = REG.write().unwrap_or_else(|e| e.into_inner()).add(tiles);
         // A slot used before starts owning nothing.
         owners().valid.clear(slot);
         Alias {
-            id,
-            tiles,
             slot,
             aspect,
             unclaimed: AtomicBool::new(true),

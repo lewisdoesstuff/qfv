@@ -85,11 +85,6 @@ impl VkRtManager {
         slots.remove_slot(heap_slot);
     }
 
-    pub(in crate::vkrt) fn refresh_va_of(&self, heap_slot: u32) -> Option<u64> {
-        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        slots.by_slot.get(&heap_slot).copied()
-    }
-
     pub(in crate::vkrt) fn copy_slots(&self, to: u32, from: u32, count: u32) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let src_vas: Vec<Option<u64>> = (0..count)

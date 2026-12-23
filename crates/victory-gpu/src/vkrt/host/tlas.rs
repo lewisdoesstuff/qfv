@@ -90,149 +90,16 @@ impl VkRtManager {
         address
     }
 
-    pub(super) fn build_tlas(
-        &self,
-        snap: &mut Arc<AddrTable>,
-        cb: vk::CommandBuffer,
-        scratch: &mut BuildScratch,
-        keep: &RtKeep,
-        b: &OwnedBuild,
-        done: &mut Executed,
-    ) -> bool {
-        let count_in = b.num_descs;
-        if b.dest_va == 0 || count_in == 0 || b.instance_descs_va == 0 {
-            SKIP_WHY[W_TLAS_EMPTY].fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        let bytes = u64::from(count_in) * 64;
-        let Ok(src) = self.b.resolve(snap, b.instance_descs_va, Some(bytes)) else {
-            SKIP_WHY[W_TLAS_RESOLVE].fetch_add(1, Ordering::Relaxed);
-            return false;
-        };
-        // The console BLAS addresses the manager knows, and the host
-        // structures they name (held by the list: a later rebuild of a
-        // BLAS must not free what this TLAS is built over).
-        let Some((table, refs)) = self.remap_for_tlas() else {
-            SKIP_WHY[W_TLAS_ERR].fetch_add(1, Ordering::Relaxed);
-            return false;
-        };
-        let dev = &self.b.dev;
-        let mut liveness_table: Option<(usize, usize)> = None;
-        let sample_liveness = crate::frame::current() % 64 == 0;
-        let w16a = w16a_opt();
-        let made = (|| -> Result<TlasStorage, String> {
-            // Wave 16A: as `build_tlas_batch` (card memory for the table
-            // unless sampled for liveness, and for the remapped records).
-            let (table_va, table_at) = if w16a && !sample_liveness {
-                rt10(R_TABLE_BAR, 1);
-                scratch.stage_bar(dev, table.bytes(), 16)
-            } else {
-                scratch.stage(dev, table.bytes(), 16)
-            }
-            .map_err(|e| e.to_string())?;
-            let dst_va = if w16a {
-                scratch
-                    .stage_device(dev, bytes, 16)
-                    .map_err(|e| e.to_string())?
-            } else {
-                scratch.stage(dev, bytes, 16).map_err(|e| e.to_string())?.0
-            };
-            // SAFETY: `table.bytes()` of host-visible coherent memory of
-            // the scratch, 16-aligned (`stage`); the card reads it after
-            // the submit.
-            let words = unsafe {
-                std::slice::from_raw_parts_mut(table_at.cast::<u32>(), table.words().len() * 2)
-            };
-            table.write_to(words);
-            if sample_liveness && !table_at.is_null() {
-                liveness_table = Some((table_at as usize, table.words().len()));
-            }
-            let tlas = self.tlas_storage(b.dest_va, count_in)?;
-            // Ensure the title's GPU-written instance descriptors are visible
-            // to the compute remap shader before `remap_and_build_tlas`,
-            // and every earlier reader of an in-place TLAS is done
-            // before the build writes it.
-            let pre = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
-                )
-                .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
-            // SAFETY: `cb` is recording outside a render pass.
-            unsafe {
-                dev.device.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().memory_barriers(&pre),
-                );
-            }
-            let (stats_va, stats_at) = scratch
-                .stage(dev, rt::remap::STATS_BYTES, 16)
-                .map_err(|e| e.to_string())?;
-            // SAFETY: 16 bytes of host-visible coherent scratch memory.
-            unsafe {
-                std::ptr::write_bytes(stats_at, 0, rt::remap::STATS_BYTES as usize);
-            }
-            if !stats_at.is_null() {
-                keep.remap_stats
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(stats_at as usize);
-            }
-            if let Err(e) = rt::remap::remap_and_build_tlas_with_stats(
-                dev,
-                cb,
-                &self.remap,
-                scratch,
-                tlas.accel(),
-                src.address,
-                dst_va,
-                table_va,
-                stats_va,
-                table.mask(),
-                count_in,
-            ) {
-                tlas.discard(dev);
-                return Err(e.to_string());
-            }
-            rt::barrier(dev, cb);
-            Ok(tlas)
-        })();
-        let tlas = match made {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(error = %e, dest = %format_args!("{:#x}", b.dest_va), "vk RT: a TLAS build failed");
-                return false;
-            }
-        };
-        let size = self.tlas_told(b, tlas.accel());
-        if let Some(lt) = liveness_table {
-            keep.liveness_tables
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(lt);
-        }
-        let address = self.tlas_built(keep, b.dest_va, tlas, &refs);
-        self.refresh_slots(cb, b.dest_va, address);
-        done.named.push(Range::new(b.instance_descs_va, bytes));
-        postbuild(b, size, done);
-        count(S_TLAS, "TLAS builds");
-        rt10(R_TLAS, 1);
-        self.maybe_evict_idle();
-        self.maybe_log_memory();
-        true
-    }
-
-    /// [`Self::build_tlas`] for a run of TLAS builds with distinct
-    /// destinations ([`tlas_run`], `VICTORY_VK_RT_TLAS_BATCH`): the
-    /// BLAS set cannot change inside the run, so one remap table serves
-    /// every build; one pre-barrier orders the title's instance writes
-    /// before every remap dispatch; one remap barrier, one build call
-    /// over all of them, one build barrier; then the entries and the
-    /// descriptor slots in title order behind one slot barrier. A build
-    /// that cannot be prepared is skipped alone (as before); a failed
-    /// build call skips the run.
+    /// A run of TLAS builds of one title call with distinct destinations
+    /// ([`tlas_run`]), recorded together: the BLAS set cannot change
+    /// inside the run, so one remap table serves every build; one
+    /// pre-barrier orders the title's instance writes before every remap
+    /// dispatch; one remap barrier, one build call over all of them (the
+    /// card overlaps the builds), one build barrier; then the entries and
+    /// the descriptor slots in title order behind one slot barrier. (That
+    /// chain once per TLAS had an `ALL_COMMANDS` drain between two; run
+    /// 1786: ~2 TLAS per call, 5 a frame.) A build that cannot be
+    /// prepared is skipped alone; a failed build call skips the run.
     ///
     /// The barriers come from the op's `bars` ([`rt::OpBarriers`]). Wave
     /// 36 (W36-1): no pre-barrier (the op's entry barrier,
@@ -363,8 +230,7 @@ impl VkRtManager {
         }
         // The title's card-written instance records before every remap
         // dispatch, and every earlier reader of an in-place TLAS before
-        // the builds (as `build_tlas`, once for the run;
-        // `rt::PRE_REMAP_BARRIER`). Wave 36: the op's entry barrier is
+        // the builds (`rt::PRE_REMAP_BARRIER`, once for the run). Wave 36: the op's entry barrier is
         // that barrier (this function's doc).
         if let Some(b) = bars.before_remaps() {
             b.record(dev, cb);

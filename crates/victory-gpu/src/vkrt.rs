@@ -14,7 +14,7 @@
 //! - a TLAS: a [`RemapTable`] of the console BLAS addresses the manager knows
 //!   goes to the card, the remap pass rewrites the title's instance records
 //!   (which the title wrote on the card) to host BLAS addresses, and
-//!   `rt::build_tlas_from_buffer` builds over them (step 5b).
+//!   `rt::build_tlases_from_buffers` builds over them (step 5b).
 //!
 //! The manager keys every structure by the console address the title gave it
 //! (`as_map`); the console structure memory itself is never written. A TLAS

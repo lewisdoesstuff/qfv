@@ -399,7 +399,7 @@ fn a_blas_shape_ignores_addresses_and_the_descriptor_key_ignores_perform_update(
     assert_ne!(host::desc_key(&build(TITLE_ALLOW_UPDATE, vec![other])), d);
 }
 
-/// `VICTORY_VK_RT_TLAS_BATCH`: a batch is the consecutive TLAS builds
+/// `tlas_run`: a batch is the consecutive TLAS builds
 /// at the head, up to a BLAS build or a destination already in it (the
 /// later build of one address must land after the earlier one).
 #[cfg(windows)]

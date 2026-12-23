@@ -73,18 +73,6 @@ pub(super) fn transform_on() -> bool {
     crate::toggled!("VICTORY_VK_RT_TRANSFORM", on)
 }
 
-/// Always on:
-/// consecutive TLAS builds of one title call ([`tlas_run`]) are recorded
-/// together: one remap table upload, one pre-barrier, every remap
-/// dispatch, one remap barrier, one `vkCmdBuildAccelerationStructuresKHR`
-/// over all of them (the card overlaps the builds), one build barrier and
-/// one descriptor-slot barrier, instead of that chain once per TLAS with
-/// an `ALL_COMMANDS` drain between them (run 1786: ~2 TLAS per call, 5 a
-/// frame). The same structures, slots and postbuild sizes, in title order.
-pub(super) fn tlas_batch_on() -> bool {
-    true
-}
-
 /// `VICTORY_VK_W36_OPT` (Wave 36; on unless `0`, lap-flippable with
 /// `VICTORY_BENCH_AB` / `VICTORY_AB`, which set victory-vk's switch in
 /// `ab::sync_switches`): fewer barriers per structure build op

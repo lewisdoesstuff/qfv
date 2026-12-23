@@ -1783,7 +1783,10 @@ fn a_dirty_mark_of_a_level_the_image_does_not_hold_is_not_uploaded() {
     let c = t.counters();
     assert_eq!(c.hook_uploads, before.hook_uploads, "no upload counted");
     assert_eq!(c.done_subs, before.done_subs);
-    assert_eq!(t.counts.unheld_drops.load(Relaxed), 6);
+    let mut subs = vec![0, 1, 2, 3];
+    assert!(drop_unheld(&a.texture(), &mut subs));
+    assert_eq!(subs, [2, 3], "the levels the image holds");
+    assert!(!drop_unheld(&a.texture(), &mut vec![0, 1]));
     assert_eq!(a.reup_count.load(Relaxed), 0, "not a hot texture");
     assert!(
         !lock(&t.table).pending.contains_key(&id),
@@ -1798,7 +1801,6 @@ fn a_dirty_mark_of_a_level_the_image_does_not_hold_is_not_uploaded() {
         &mut Vec::new(),
     );
     assert_eq!(uploads_to(&card, old), vec![vec![3]]);
-    assert_eq!(t.counts.unheld_drops.load(Relaxed), 7);
 }
 
 #[test]

@@ -11,32 +11,21 @@ use super::*;
 pub(crate) enum NoSource {
     /// An XOR swizzle or MSAA (render targets and depth, which the card
     /// writes): `record_upload` could not detile it.
-    NotAddressable,
+    NotAddressable = 0,
     /// More than one plane (depth-stencil).
-    Planes,
-    /// 3-D with more than one slab: a mip is not one byte range.
-    #[allow(dead_code)]
-    Slabs,
+    Planes = 1,
     /// The layout library has none for the description. A texture is still
     /// made (from the description alone) when its extents are valid;
     /// never the packed `footprint` size as a layout.
-    NoLayout,
+    NoLayout = 3,
     /// A buffer: there is no image to make ([`texture_desc`] returns it as
     /// the error).
-    Buffer,
+    Buffer = 4,
 }
 
 impl NoSource {
-    #[allow(dead_code)]
-    pub(crate) const ALL: [NoSource; 5] = [
-        NoSource::NotAddressable,
-        NoSource::Planes,
-        NoSource::Slabs,
-        NoSource::NoLayout,
-        NoSource::Buffer,
-    ];
-
-    /// Index into the counters' per-reason array (the order of [`ALL`]).
+    /// Index into the counters' per-reason array. 2 was a volume of more
+    /// than one slab, which has a source layout now: always 0.
     pub(crate) fn index(self) -> usize {
         self as usize
     }
@@ -53,7 +42,7 @@ impl NoSource {
 ///   console bits above them): [`usage_of`].
 /// - `source` is `Some(Source { address, tiling: layout.swizzle,
 ///   subresources })` unless a reason holds (checked in this order:
-///   not addressable, planes, slabs), and then `None` with the reason.
+///   not addressable, planes), and then `None` with the reason.
 ///
 /// `Err(NoSource::Buffer)`: a buffer. A description with no layout but
 /// non-zero extents that fit `u32` and explicit mips is

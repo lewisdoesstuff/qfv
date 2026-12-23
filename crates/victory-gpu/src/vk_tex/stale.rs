@@ -92,14 +92,13 @@ pub(crate) static UNHELD_DROPS: AtomicU64 = AtomicU64::new(0);
 ///
 /// The frame coalescing path, which puts `subs` back into `pending` without
 /// a window note, keeps them all; the visit that takes them later drops them.
-pub(super) fn drop_unheld(counts: &Counts, cur: &tex::Texture, subs: &mut Vec<u32>) -> bool {
+pub(super) fn drop_unheld(cur: &tex::Texture, subs: &mut Vec<u32>) -> bool {
     if cur.first_level > 0 {
         let before = subs.len();
         subs.retain(|&s| cur.holds(s));
         let dropped = before - subs.len();
         if dropped > 0 {
             UNHELD_DROPS.fetch_add(dropped as u64, Relaxed);
-            counts.unheld_drops.fetch_add(dropped as u64, Relaxed);
         }
     }
     !subs.is_empty()

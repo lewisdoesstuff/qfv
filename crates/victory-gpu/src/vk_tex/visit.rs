@@ -205,7 +205,7 @@ impl Textures {
         let cur = t.texture();
         // vk-residency-batch: the levels the snapshot does not hold are
         // dropped here, after the window has them (all of them).
-        if !drop_unheld(&self.counts, &cur, &mut subs) {
+        if !drop_unheld(&cur, &mut subs) {
             return Begun::Skip;
         }
         // vk-tex-super-and-res-opt: subresources newer textures own
@@ -478,7 +478,6 @@ impl Textures {
                     chg,
                     part: (part_subs, part_dense),
                 },
-                true,
             );
             if t.superseded() {
                 self.counts.done_subs_superseded.fetch_add(n_done, Relaxed);

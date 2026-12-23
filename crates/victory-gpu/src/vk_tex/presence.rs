@@ -96,6 +96,7 @@ impl Textures {
     }
 
     /// Presence grows waiting, and shrinks waiting out the hysteresis.
+    #[cfg(test)]
     pub(crate) fn presence_waiting(&self) -> (usize, usize) {
         let r = lock(&self.resid);
         (r.presence_grow.len(), r.shrink_wait.len())
@@ -117,8 +118,8 @@ impl Textures {
     /// so a texture named again within its epoch costs one relaxed load of
     /// its own word. No lock, no hash, no thread-local cache. The grow-set
     /// check runs only for the call that stored the epoch's stamp.
-    #[inline]
-    #[cfg_attr(not(test), allow(dead_code))] // `vk_tex::note_use` inlines it
+    /// `vk_tex::note_use` has it inline, with the policy it cached.
+    #[cfg(test)]
     pub(crate) fn note_use_epoch_id(&self, id: TextureId, frame: u32) {
         if let Some(card) = self.card.get()
             && card
@@ -559,7 +560,7 @@ impl Textures {
     }
 
     /// The textures with presence work waiting (the recompute set).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn presence_recompute_len(&self) -> usize {
         lock(&self.resid).recompute.len()
     }

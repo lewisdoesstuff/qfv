@@ -101,13 +101,7 @@ impl TexImage {
         let alias = (tex.place.block == victory_vk::mem::image_arena::ALIAS_BLOCK)
             .then(|| victory_vk::mem::image_arena::alias_tiles(tex.place.offset))
             .flatten()
-            .map(|tiles| {
-                crate::vk_alias_own::Alias::new(
-                    tex.place.offset,
-                    tiles,
-                    alias_aspect(tex.desc.dxgi),
-                )
-            });
+            .map(|tiles| crate::vk_alias_own::Alias::new(tiles, alias_aspect(tex.desc.dxgi)));
         Arc::new(TexImage {
             tex: Some(tex),
             last: OnceLock::new(),
@@ -121,7 +115,7 @@ impl TexImage {
         })
     }
 
-    /// Its id and tiles on the alias pool, if it is on it.
+    /// Its place on the alias pool, if it is on it.
     pub(crate) fn alias(&self) -> Option<&crate::vk_alias_own::Alias> {
         self.alias.as_ref()
     }

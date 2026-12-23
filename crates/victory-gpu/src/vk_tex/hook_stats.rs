@@ -213,28 +213,8 @@ pub(super) static TEX_HOOK_STATS: TexHookStats = TexHookStats {
 };
 
 impl TexHookStats {
-    #[allow(dead_code)]
-    fn record_tex(&self, t: &VkTexture, cur: &TexImage, bytes: u64) {
-        self.record_visit(
-            t,
-            cur,
-            &Visit {
-                bytes,
-                mode: None,
-                bypass: false,
-                skips: 0,
-                after_copy: 0,
-                dirty: false,
-                chg: (0, 0),
-                part: (0, 0),
-            },
-            false,
-        );
-    }
-
-    /// One visit of `t` (bytes staged, hash mode, skips...). `full`: the
-    /// visit's own counters too (not only the bytes).
-    pub(super) fn record_visit(&self, t: &VkTexture, cur: &TexImage, v: &Visit, full: bool) {
+    /// One visit of `t` (bytes staged, hash mode, skips...).
+    pub(super) fn record_visit(&self, t: &VkTexture, cur: &TexImage, v: &Visit) {
         let map = self.hot.get_or_init(|| Mutex::new(HashMap::new()));
         let mut g = lock(map);
         let e = g.entry(t.texture_id().0).or_insert_with(|| HotTex {
@@ -252,24 +232,22 @@ impl TexHookStats {
         }
         e.sup = t.superseded();
         e.unsl = t.superseded_unslotted.load(Relaxed);
-        if full {
-            e.modes[mode_index(v.mode)] += 1;
-            e.skips += v.skips;
-            e.after_copy += v.after_copy;
-            e.misses = t.hash_misses.load(Relaxed);
-            e.cw = card_wrote(t);
-            e.al = cur.alias().is_some();
-            if v.dirty {
-                e.dirty += 1;
-            } else {
-                e.pend += 1;
-            }
-            e.chg += v.chg.0;
-            e.tot += v.chg.1;
-            e.part += v.part.0;
-            e.pdense += v.part.1;
-            e.bypass += u32::from(v.bypass);
+        e.modes[mode_index(v.mode)] += 1;
+        e.skips += v.skips;
+        e.after_copy += v.after_copy;
+        e.misses = t.hash_misses.load(Relaxed);
+        e.cw = card_wrote(t);
+        e.al = cur.alias().is_some();
+        if v.dirty {
+            e.dirty += 1;
+        } else {
+            e.pend += 1;
         }
+        e.chg += v.chg.0;
+        e.tot += v.chg.1;
+        e.part += v.part.0;
+        e.pdense += v.part.1;
+        e.bypass += u32::from(v.bypass);
     }
 
     pub(super) fn maybe_report(&self) {

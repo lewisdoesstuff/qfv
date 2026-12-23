@@ -174,8 +174,6 @@ pub(super) struct Counts {
     pub(super) stale_now: AtomicU64,
     pub(super) super_shrinks: AtomicU64,
     pub(super) super_named: AtomicU64,
-    /// vk-residency-batch: dirty subresources dropped by [`drop_unheld`].
-    pub(super) unheld_drops: AtomicU64,
     pub(super) presence_recomputed: AtomicU64,
     pub(super) presence_grows_queued: AtomicU64,
     pub(super) presence_shrinks_started: AtomicU64,
