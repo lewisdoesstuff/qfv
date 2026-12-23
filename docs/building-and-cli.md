@@ -55,13 +55,11 @@ victory inspect <exe|dll> [--imports] [--exports]
 victory census [paths...] [--missing] [--strict]
 victory lib-exports <import.lib> [--list]
 victory shader-info [paths...] [--verbose] [--disasm]
-victory translate [paths...] [--validate] [--pipelines] [--list] [--jobs N]
+victory translate [paths...] [--list] [--jobs N]
 victory shaders [paths...] [--jobs N]   # pre-translate shaders into the Vulkan cache
-victory dxilq [...]                     # DXIL quality of a sample
 victory run <exe> [--execute] [--unimplemented trap|zero] [--strict]
             [--console series-x|series-s] [-- <arguments>]
 victory warm [--vk] [--out DIR] [--jobs N] [--dry-run] [...]
-victory library info|split|retire|bench
 victory pads                            # inspect HID button numbers
 victory config
 ```
@@ -100,14 +98,10 @@ Common switches:
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | Save guest memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | Save presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
 | `VICTORY_DUMP_TARGETS=1` | With `VICTORY_CAPTURE`, save every render target of captured frames |
-| `VICTORY_SHOT=<dir>` | Frame shot: every command of one frame, with timestamps and texture dumps |
 | `VICTORY_VK_VVL=1` | Khronos Vulkan validation layer (`VICTORY_VK_VVL_SYNC=1` and `VICTORY_VK_VVL_GPUAV=1` add extra checks) |
-| `VICTORY_GPU_TIMING=1` | Run and time each command list independently |
-| `VICTORY_SKIP_PIPELINES=<hash>,...` | Omit draws/dispatches whose pipeline contains a listed 16-digit shader hash |
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | Stop translated shader loops after `n` iterations per lane |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | Record audio output |
 | `VICTORY_XMA_DUMP=<dir>` | Save the first 32 XMA voices' context and input |
-| `VICTORY_RENDERDOC=<dll>` | Load RenderDoc into the process |
 | `VICTORY_BENCH=<route file>` | Scripted benchmark route with per-segment frame statistics |
 
 Most other switches are named and documented where the code reads them—search
