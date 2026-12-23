@@ -372,7 +372,7 @@ impl Textures {
         // The hashes compared with, when a hashed prepare went through.
         let compared = mode.and(prev_hashes.as_deref());
         let chg = if !fresh_stripes.is_empty() && t.reup_count.load(Relaxed) >= STRIPE_DIAG_HOT {
-            stripe_changes(id.0, fresh_stripes.clone())
+            stripe_changes(id.0, &fresh_stripes)
         } else {
             (0, 0)
         };

@@ -37,7 +37,7 @@
 //! `wanted` needs it present. A texture with no levels is never wanted.
 //!
 //! **Untracked ids and bad arguments** are ignored, never a panic:
-//! `set_present`/`set_resident`/`forget`/`stamp` of an id that is not tracked
+//! `set_present*`/`set_resident`/`forget`/`stamp` of an id that is not tracked
 //! do nothing, a level out of range is ignored, `set_resident(Some(first))`
 //! with `first` past the last level counts as `None`, and `track` of an id
 //! that is already tracked starts it over (nothing present, nothing
@@ -105,6 +105,10 @@ impl Tex {
 
     fn wanted(&self) -> Option<u32> {
         wanted_first(&self.present, self.tail_first)
+    }
+
+    fn target(&self) -> u32 {
+        self.wanted().unwrap_or_else(|| self.floor())
     }
 }
 
@@ -367,6 +371,19 @@ impl ResidencyPolicy {
         }
     }
 
+    /// [`Self::set_present`] for levels `0..present.len()` of `t` under
+    /// **one** lock, and [`Self::target`] just before and just after. `None`:
+    /// not tracked.
+    pub fn set_present_levels(&self, t: TextureId, present: &[bool]) -> Option<(u32, u32)> {
+        let mut g = self.lock();
+        let tex = g.textures.get_mut(&t)?;
+        let before = tex.target();
+        for (p, &there) in tex.present.iter_mut().zip(present) {
+            *p = there;
+        }
+        Some((before, tex.target()))
+    }
+
     /// The finest level `t` should hold: the smallest `l` such that every
     /// level from `l` to the end is present. `None` while any tail level is
     /// missing (then the texture holds nothing and views read a null).
@@ -472,9 +489,7 @@ impl ResidencyPolicy {
     /// first level while the tail is not whole (the image holds at least the
     /// tail, whatever the title has mapped). `None`: not tracked.
     pub fn target(&self, t: TextureId) -> Option<u32> {
-        let g = self.lock();
-        let tex = g.textures.get(&t)?;
-        Some(tex.wanted().unwrap_or_else(|| tex.floor()))
+        self.lock().textures.get(&t).map(Tex::target)
     }
 
     /// Bytes of levels `first..` of `t` (`None`: not tracked). What a grow to
@@ -677,6 +692,46 @@ mod tests {
     /// every one of them is a candidate.
     fn grow(p: &ResidencyPolicy, since: u32, limit: usize) -> Vec<(TextureId, u32)> {
         p.to_grow_among(since, limit, &[T, U])
+    }
+
+    /// [`ResidencyPolicy::set_present_levels`] is `target`, `set_present`
+    /// for each level and `target` again, for any tail and any number of
+    /// levels given (fewer than the texture's, more, none).
+    #[test]
+    fn setting_every_level_at_once_is_setting_each() {
+        let (one, each) = (ResidencyPolicy::new(), ResidencyPolicy::new());
+        let mut seed = 0x7e57_ab1e_5eed_0001u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        assert_eq!(one.set_present_levels(T, &[true]), None, "not tracked");
+        for levels in 0..7u64 {
+            let bytes: Vec<u64> = (0..levels).map(|l| 1 << (2 * (levels - l))).collect();
+            for tail in 0..=levels as u32 {
+                one.track(T, &bytes, tail);
+                each.track(T, &bytes, tail);
+                for _ in 0..40 {
+                    let mut present: Vec<bool> = (0..rnd(9)).map(|_| rnd(4) != 0).collect();
+                    if rnd(3) == 0 {
+                        present.iter_mut().for_each(|p| *p = true);
+                    }
+                    let before = each.target(T).unwrap();
+                    for (l, &there) in present.iter().enumerate() {
+                        each.set_present(T, l as u32, there);
+                    }
+                    let after = each.target(T).unwrap();
+                    assert_eq!(
+                        one.set_present_levels(T, &present),
+                        Some((before, after)),
+                        "{levels} levels, tail {tail}, {present:?}"
+                    );
+                    assert_eq!(one.wanted(T), each.wanted(T));
+                }
+            }
+        }
     }
 
     #[test]

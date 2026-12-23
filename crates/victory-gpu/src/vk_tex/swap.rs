@@ -183,6 +183,24 @@ pub(super) struct Resid {
     /// have not shown in the budget reading yet.
     pub(super) freed_recent: Vec<(u64, u64)>,
 }
+
+impl Resid {
+    /// Removes and returns the swap in flight of `id`, if any.
+    pub(super) fn take_pending(&mut self, id: TextureId) -> Option<Pending> {
+        let at = self.pending.iter().position(|p| p.id == id)?;
+        Some(self.pending.remove(at))
+    }
+
+    /// Forgets `id`'s presence work (Release).
+    pub(super) fn forget_presence(&mut self, id: TextureId) {
+        self.recompute.remove(&id);
+        if self.presence_set.remove(&id) {
+            self.presence_grow.retain(|&g| g != id);
+        }
+        self.shrink_wait.remove(&id);
+    }
+}
+
 impl Textures {
     /// Phase 1 for `id`: levels `to..`. The pending entry is made first (so
     /// hook calls during the card call are in its window), the card called
@@ -418,7 +436,13 @@ impl Textures {
             let Some(n) = p.new.as_ref() else {
                 return SwapViews::Ready;
             };
-            (p.views_gate, (n.image, n.desc.clone(), n.first_level))
+            // Without the source: no view depends on it, and it is the one
+            // part of a description that owns memory.
+            let desc = tex::TextureDesc {
+                source: None,
+                ..n.desc
+            };
+            (p.views_gate, (n.image, desc, n.first_level))
         };
         if let Some(g) = gate
             && !card.reached(g)

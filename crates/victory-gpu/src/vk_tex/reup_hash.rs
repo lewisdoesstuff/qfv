@@ -342,8 +342,8 @@ const STRIPE_DIAG_MAX: usize = 1024;
 pub(super) const STRIPE_DIAG_HOT: u32 = 8;
 
 /// Compares `fresh` stripe hashes with the last ones kept for the same
-/// subresources: `(changed, compared)` stripes. Keeps `fresh`.
-pub(super) fn stripe_changes(id: u32, fresh: Vec<(u32, Vec<u64>)>) -> (u64, u64) {
+/// subresources: `(changed, compared)` stripes. Keeps a copy of `fresh`.
+pub(super) fn stripe_changes(id: u32, fresh: &[(u32, Vec<u64>)]) -> (u64, u64) {
     let map = STRIPE_DIAG.get_or_init(|| Mutex::new(HashMap::new()));
     let mut g = lock(map);
     if g.len() > STRIPE_DIAG_MAX {
@@ -351,13 +351,13 @@ pub(super) fn stripe_changes(id: u32, fresh: Vec<(u32, Vec<u64>)>) -> (u64, u64)
     }
     let (mut chg, mut tot) = (0u64, 0u64);
     for (sub, new) in fresh {
-        if let Some(old) = g.get(&(id, sub))
-            && old.len() == new.len()
-        {
+        // One not seen before starts empty: it adds to neither count.
+        let old = g.entry((id, *sub)).or_default();
+        if old.len() == new.len() {
             tot += new.len() as u64;
-            chg += old.iter().zip(&new).filter(|(a, b)| a != b).count() as u64;
+            chg += old.iter().zip(new).filter(|(a, b)| a != b).count() as u64;
         }
-        g.insert((id, sub), new);
+        old.clone_from(new);
     }
     (chg, tot)
 }

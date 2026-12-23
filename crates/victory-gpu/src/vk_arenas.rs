@@ -1551,35 +1551,28 @@ pub(crate) fn sync_ring_vram(
     // H24 Cut 1: the drain this release kicked on `vk-ring-ww`, if any
     // (`vram_home::ring_ww_async`); `wait_ns` of `ww_ns` waited for it.
     #[cfg(windows)]
-    let (spans, wait_ns) = crate::vram_home::take_vk_ring_vram_dirty_spans_prefetched();
+    let (mut regions, wait_ns) = crate::vram_home::take_vk_ring_vram_dirty_spans_prefetched();
     #[cfg(not(windows))]
-    let (spans, wait_ns): (Vec<(u64, u64)>, u64) = (Vec::new(), 0);
+    let (mut regions, wait_ns): (Vec<ash::vk::BufferCopy>, u64) = (Vec::new(), 0);
     let ww_ns = t0.elapsed().as_nanos() as u64;
     WW_NS.fetch_add(ww_ns, Relaxed);
     WW_WAIT_NS.fetch_add(wait_ns, Relaxed);
-    if spans.is_empty() {
+    if regions.is_empty() {
         EMPTY.fetch_add(1, Relaxed);
         return wait_ns;
     }
     let mut total_bytes = 0u64;
-    let mut regions = Vec::with_capacity(spans.len());
-    for (off, sz) in spans {
-        if off >= len {
-            continue;
+    regions.retain_mut(|r| {
+        let off = r.src_offset;
+        r.size = r.size.min(len.saturating_sub(off));
+        if r.size == 0 {
+            return false;
         }
-        let sz = sz.min(len - off);
-        if sz == 0 {
-            continue;
-        }
-        total_bytes += sz;
+        total_bytes += r.size;
         MIN_OFF.fetch_min(off, Relaxed);
-        MAX_END.fetch_max(off + sz, Relaxed);
-        regions.push(ash::vk::BufferCopy {
-            src_offset: off,
-            dst_offset: off,
-            size: sz,
-        });
-    }
+        MAX_END.fetch_max(off + r.size, Relaxed);
+        true
+    });
     if regions.is_empty() {
         return wait_ns;
     }

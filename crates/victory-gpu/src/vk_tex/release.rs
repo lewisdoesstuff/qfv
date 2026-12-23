@@ -165,12 +165,11 @@ impl Textures {
         // WP-20b: a swap in flight is dropped here; its new image (if phase 1
         // has returned it) retires at `last` below. A phase 1 still running
         // finds its entry gone and retires the image itself.
-        let pending_swap = held
-            .as_ref()
-            .and_then(|a| self.take_pending(a.texture_id()));
-        if let Some(a) = &held {
-            self.forget_presence(a.texture_id());
-        }
+        let pending_swap = held.as_ref().and_then(|a| {
+            let mut r = lock(&self.resid);
+            r.forget_presence(a.texture_id());
+            r.take_pending(a.texture_id())
+        });
         // 1b, 2. The engine and the policy stop watching it now (the title
         // memory may be reused before the deferred retire); then `last`.
         // `submitted()` takes the submitter's lock: nothing of ours is held.

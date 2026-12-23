@@ -1025,3 +1025,21 @@ fn a_class_c_source_is_never_hashed() {
         assert_eq!(hash_class_ok(c), c != S::ClassC, "{c:?}");
     }
 }
+
+/// The changed-stripe count of a re-upload is against the one before it:
+/// nothing for a subresource not seen before or hashed in another number of
+/// stripes, and the newest hashes are the ones kept. (The map is the
+/// process's; no other test names this texture.)
+#[test]
+fn changed_stripes_are_counted_against_the_last_upload() {
+    let id = 0xf00d_0001;
+    let up = |subs: &[(u32, &[u64])]| {
+        let subs: Vec<(u32, Vec<u64>)> = subs.iter().map(|(s, h)| (*s, h.to_vec())).collect();
+        stripe_changes(id, &subs)
+    };
+    assert_eq!(up(&[(0, &[1, 2, 3]), (1, &[])]), (0, 0), "first seen");
+    assert_eq!(up(&[(0, &[1, 9, 3]), (1, &[])]), (1, 3));
+    assert_eq!(up(&[(0, &[1, 9])]), (0, 0), "another number of stripes");
+    assert_eq!(up(&[(0, &[1, 9]), (1, &[4])]), (0, 2));
+    assert_eq!(up(&[(0, &[2, 8]), (1, &[4])]), (2, 3));
+}

@@ -460,7 +460,7 @@ impl Textures {
                 out.push((a.clone(), backlog, at));
             }
         }
-        // Their presence work goes (`forget_presence` for each, under one
+        // Their presence work goes (`Resid::forget_presence` for each, under one
         // `resid` lock and one pass over the presence grows).
         if !out.is_empty() {
             let gone: HashSet<TextureId> = out.iter().map(|(a, ..)| a.texture_id()).collect();

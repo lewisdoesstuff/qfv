@@ -141,16 +141,6 @@ impl Textures {
         }
     }
 
-    /// Forgets `id`'s presence work (Release).
-    pub(super) fn forget_presence(&self, id: TextureId) {
-        let mut r = lock(&self.resid);
-        r.recompute.remove(&id);
-        if r.presence_set.remove(&id) {
-            r.presence_grow.retain(|&g| g != id);
-        }
-        r.shrink_wait.remove(&id);
-    }
-
     /// Whether a swap of `id` is between its phases.
     pub(super) fn has_pending(&self, id: TextureId) -> bool {
         lock(&self.resid).pending.iter().any(|p| p.id == id)
@@ -242,13 +232,7 @@ impl Textures {
         };
         drop(shape);
         let policy = card.policy();
-        let Some(before) = policy.target(id) else {
-            return;
-        };
-        for (level, there) in levels.iter().enumerate() {
-            policy.set_present(id, level as u32, *there);
-        }
-        let Some(after) = policy.target(id) else {
+        let Some((before, after)) = policy.set_present_levels(id, &levels) else {
             return;
         };
         self.counts.presence_recomputed.fetch_add(1, Relaxed);

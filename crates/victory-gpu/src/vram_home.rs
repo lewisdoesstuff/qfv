@@ -12,6 +12,9 @@ use std::sync::atomic::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+#[cfg(windows)]
+use ash::vk::BufferCopy;
+
 /// Whether the title's bits ask for class C: write-combined, 2 MiB pages
 /// without the 64 KiB-page bit, committed at once (`watch`'s rule for
 /// lazy copy-back of private memory, plus the commit).
@@ -811,7 +814,7 @@ use victory_vk::submit::RingPrefetch;
 /// takes the spans with no syscall of its own; with none asked (or the wait
 /// run out), as before. Also returns the ns it waited.
 #[cfg(windows)]
-pub(crate) fn take_vk_ring_vram_dirty_spans_prefetched() -> (Vec<(u64, u64)>, u64) {
+pub(crate) fn take_vk_ring_vram_dirty_spans_prefetched() -> (Vec<BufferCopy>, u64) {
     let need = PREFETCH_NEED.swap(0, Relaxed);
     if need == 0 {
         return (take_vk_ring_vram_dirty_spans_for(0), 0);
@@ -874,10 +877,12 @@ pub(crate) fn clear_vk_ring_ww_cache() {
     }
 }
 
-/// Drains OS write-watch bits and returns coalesced `(offset_from_ring_base, byte_len)`
-/// dirty spans for the contiguous VRAM ring shadow, clearing `vram_dirty` (leaving `desc_dirty` intact).
+/// Drains OS write-watch bits and returns the coalesced dirty spans for the
+/// contiguous VRAM ring shadow, clearing `vram_dirty` (leaving `desc_dirty`
+/// intact): each as the copy it asks for, at one offset from the ring's base
+/// in both buffers.
 #[cfg(all(windows, test))]
-pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
+pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<BufferCopy> {
     take_vk_ring_vram_dirty_spans_for(0)
 }
 
@@ -886,7 +891,7 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
 /// have read for this take (H24 Cut 1 / H26, [`ring_ww_async`]): when the
 /// hub's latest one did, the kernel is not asked again.
 #[cfg(windows)]
-fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<(u64, u64)> {
+fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<BufferCopy> {
     let mut g = VK_RING_DIRTY_HUB.lock();
     let Some(hub) = g.as_mut() else {
         return Vec::new();
@@ -932,17 +937,23 @@ fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<(u64, u64)> {
     };
     RING_WW[path].fetch_add(1, Relaxed);
     RING_WW_NS[path].fetch_add(t_ww.elapsed().as_nanos() as u64, Relaxed);
-    let mut spans: Vec<(u64, u64)> = Vec::new();
+    // Pages `[from, to)`.
+    let span = |from: usize, to: usize| {
+        let at = (from * RING_OS_PAGE) as u64;
+        BufferCopy {
+            src_offset: at,
+            dst_offset: at,
+            size: ((to - from) * RING_OS_PAGE) as u64,
+        }
+    };
+    let mut spans = Vec::new();
     let mut run_start: Option<usize> = None;
     let mut run_end: usize = 0;
     for (w, slot) in hub.vram_dirty.iter_mut().enumerate() {
         let mut bits = *slot;
         if bits == 0 {
             if let Some(s) = run_start.take() {
-                spans.push((
-                    (s * RING_OS_PAGE) as u64,
-                    ((run_end - s) * RING_OS_PAGE) as u64,
-                ));
+                spans.push(span(s, run_end));
             }
             continue;
         }
@@ -954,10 +965,7 @@ fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<(u64, u64)> {
             match run_start {
                 Some(_) if run_end == p0 => run_end = p1,
                 Some(s) => {
-                    spans.push((
-                        (s * RING_OS_PAGE) as u64,
-                        ((run_end - s) * RING_OS_PAGE) as u64,
-                    ));
+                    spans.push(span(s, run_end));
                     run_start = Some(p0);
                     run_end = p1;
                 }
@@ -978,10 +986,7 @@ fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<(u64, u64)> {
             match run_start {
                 Some(_) if run_end == p => run_end = p + 1,
                 Some(s) => {
-                    spans.push((
-                        (s * RING_OS_PAGE) as u64,
-                        ((run_end - s) * RING_OS_PAGE) as u64,
-                    ));
+                    spans.push(span(s, run_end));
                     run_start = Some(p);
                     run_end = p + 1;
                 }
@@ -993,10 +998,7 @@ fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<(u64, u64)> {
         }
     }
     if let Some(s) = run_start {
-        spans.push((
-            (s * RING_OS_PAGE) as u64,
-            ((run_end - s) * RING_OS_PAGE) as u64,
-        ));
+        spans.push(span(s, run_end));
     }
     spans
 }
@@ -1079,6 +1081,17 @@ mod tests {
             init_vk_ring_dirty_hub(base, len);
             let _ = take_vk_ring_vram_dirty_spans();
             WatchedRing { base }
+        }
+
+        /// The pages of `spans`, which ask for each at its own offset.
+        fn pages(spans: &[BufferCopy]) -> std::collections::BTreeSet<usize> {
+            let mut got = std::collections::BTreeSet::new();
+            for s in spans {
+                assert_eq!(s.src_offset, s.dst_offset);
+                let p = s.src_offset as usize / RING_OS_PAGE;
+                got.extend(p..p + s.size as usize / RING_OS_PAGE);
+            }
+            got
         }
 
         /// A store to page `p`.
@@ -1184,11 +1197,7 @@ mod tests {
                     );
                 }
                 _ => {
-                    let mut got = BTreeSet::new();
-                    for (off, len) in take_vk_ring_vram_dirty_spans() {
-                        let p = off as usize / RING_OS_PAGE;
-                        got.extend(p..p + len as usize / RING_OS_PAGE);
-                    }
+                    let got = WatchedRing::pages(&take_vk_ring_vram_dirty_spans());
                     for p in &got {
                         assert!(
                             take_owes.contains(p) || again.contains(p),
@@ -1292,12 +1301,7 @@ mod tests {
             if rnd(2) == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            let mut copied: BTreeSet<usize> = BTreeSet::new();
-            for (off, len) in take_vk_ring_vram_dirty_spans() {
-                for p in off as usize / P..(off + len) as usize / P {
-                    copied.insert(p);
-                }
-            }
+            let copied = WatchedRing::pages(&take_vk_ring_vram_dirty_spans());
             for p in before.iter().chain(copy_owes.iter()) {
                 assert!(
                     copied.contains(p),
@@ -1329,12 +1333,7 @@ mod tests {
             }
         });
         assert!(desc_owes.is_subset(&got));
-        let mut copied = BTreeSet::new();
-        for (off, len) in take_vk_ring_vram_dirty_spans() {
-            for p in off as usize / P..(off + len) as usize / P {
-                copied.insert(p);
-            }
-        }
+        let copied = WatchedRing::pages(&take_vk_ring_vram_dirty_spans());
         assert!(copy_owes.is_subset(&copied));
     }
 
@@ -1382,13 +1381,7 @@ mod tests {
             } else {
                 take_vk_ring_vram_dirty_spans()
             };
-            let mut got = BTreeSet::new();
-            for (off, len) in spans {
-                for p in off as usize / P..(off + len) as usize / P {
-                    got.insert(p);
-                }
-            }
-            got
+            WatchedRing::pages(&spans)
         };
         let used0 = PREFETCH_DIAG[3].load(Relaxed);
         let ready0 = PREFETCH_DIAG[7].load(Relaxed);
