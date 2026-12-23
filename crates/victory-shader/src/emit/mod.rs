@@ -558,7 +558,7 @@ thread_local! {
 }
 
 /// Wave 25A (`VICTORY_SHADER_RQ_MISS_GUARD`, on unless `=0`): a lifted ray query
-/// (`lower/rayquery.rs`) reads its committed hit's `T`, barycentrics, front face and
+/// (`rayquery/emit_query.rs`) reads its committed hit's `T`, barycentrics, front face and
 /// attributes only where `CommittedStatus` says a triangle was committed, and gives a
 /// miss the value the console's software loop leaves (the ray's `TMax`, the loop's
 /// initial value, or 0 for an attribute). `SPV_KHR_ray_query` leaves a committed
@@ -584,7 +584,7 @@ thread_local! {
 }
 
 /// `VICTORY_HWRT_MIN_T=1` (off by default; unset or any other value: off): a lifted
-/// ray query's running minimum of hit distances (`lower/rayquery.rs`'s
+/// ray query's running minimum of hit distances (`rayquery/live_outs.rs`'s
 /// `accumulator_is_min_t`) is kept only below the committed hit's `T` (the ray's
 /// `TMax` on a miss), as the console's nearest-first, pruned walk leaves it; else it
 /// is the loop's initial value. With [`rq_miss_guard`] the committed `T` it compares
@@ -780,7 +780,7 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_VK_ROBUST_NARROW",
     // Wave 19C (`w19c`): default on; `=0` translates as before.
     "VICTORY_SHADER_W19C_OPT",
-    // Wave 25A (`lower/rayquery.rs`): committed ray-query getters only on a hit; on
+    // Wave 25A (`rayquery/emit_query.rs`): committed ray-query getters only on a hit; on
     // unless `=0` (also keyed by `rq-miss-guard=1` below when lifting).
     "VICTORY_SHADER_RQ_MISS_GUARD",
     // Wave H19 (all on unless `=0`/`off`): empty join edges left out before structurizing

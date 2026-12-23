@@ -7,7 +7,7 @@
 //!   (in its forced-miss form), and says why.
 //! - With the switch off nothing is counted and nothing about the program or
 //!   the translation key changes.
-//! - A `RayQuery` program as `rayquery.rs` emits it (handle in the entry, the
+//! - A `RayQuery` program as `rayquery/emit_query.rs` emits it (handle in the entry, the
 //!   structure at [`SLOT_TLAS_BASE`], `Proceed` loop, committed getters)
 //!   passes `dxil.dll`, makes a compute pipeline on WARP with the root
 //!   signature the host builds for it, and goes through vk-main's
@@ -561,7 +561,7 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
 // with `RayQueryCommittedIntersectionKHR` undefined while `CommittedStatus` is
 // `CommittedNothing`; on Blackwell the missed rays of `prologue`'s dark hallway read NaNs
 // there. With the guard, `emit_ray_query` reads them only behind a branch on
-// `CommittedStatus == COMMITTED_TRIANGLE_HIT` (`rayquery.rs`'s `committed_live_outs`,
+// `CommittedStatus == COMMITTED_TRIANGLE_HIT` (`rayquery/emit_query.rs`'s `committed_live_outs`,
 // `committed_so_far`, `committed_branch`). A synthetic traversal loop the analysis would
 // lift is out of reach here (as for the tests above), so these build a program as
 // `emit_ray_query` does, through the same functions, and read the SPIR-V the vk backend
