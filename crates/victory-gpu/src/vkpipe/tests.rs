@@ -23,7 +23,7 @@ fn vk_cpu_the_cache_revision_is_the_one_the_warm_cache_was_made_with() {
     assert_eq!(
         revision(),
         format!(
-            "dxil-spirv b540c8a2 api-2.79 victory-vk-options/1 extra=19,52,56 direct-spv-v12{options}"
+            "dxil-spirv b540c8a2 api-2.79 victory-vk-options/1 extra=19,52,56 direct-spv-v13{options}"
         )
     );
 }

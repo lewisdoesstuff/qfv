@@ -660,6 +660,10 @@ pub fn set_view_heap_limit(null_slot: u32) {
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
+    #[cfg(test)]
+    if let Some((null_slot, _)) = VIEW_LIMITS_HERE.get() {
+        return null_slot;
+    }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -677,11 +681,17 @@ pub fn set_memory_view_limit(last_slot: u32) {
 
 /// See [`MEMORY_VIEW_LIMIT`] (0: none set).
 pub fn memory_view_limit() -> u32 {
+    #[cfg(test)]
+    if let Some((_, last_slot)) = VIEW_LIMITS_HERE.get() {
+        return last_slot;
+    }
     MEMORY_VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
 thread_local! {
+    /// For a test's thread alone: [`view_heap_limit`] and [`memory_view_limit`].
+    pub(crate) static VIEW_LIMITS_HERE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
     /// For a test's thread alone: [`constants_mode`].
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
@@ -1243,10 +1253,7 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        let limit = view_index_clamp(
-            VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed),
-            super::lower::bindless::live(),
-        );
+        let limit = view_index_clamp(view_heap_limit(), super::lower::bindless::live());
         self.heap_handle_to(block, index, sampler, nonuniform, props, limit)
     }
 

@@ -43,7 +43,7 @@ const LEGACY_OPTIONS_KEY: &str = "extra=19,52,56";
 /// first value it is asked for, so asking before the backend would key
 /// every translation wrongly. The stamp's switches and card stand for it.
 pub fn revision_base() -> String {
-    format!("{CONVERTER_REV} {LEGACY_OPTIONS_KEY} direct-spv-v12")
+    format!("{CONVERTER_REV} {LEGACY_OPTIONS_KEY} direct-spv-v13")
 }
 
 /// The translation cache's revision string: [`CONVERTER_REV`], the legacy

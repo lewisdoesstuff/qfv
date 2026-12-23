@@ -17,7 +17,7 @@
 
 use super::writer::{ImageTypeKey, spv};
 use super::{EmitCtx, HEAP_SET, HandleKind, ROOT_VIEW_SET, SpirvRootViewKind};
-use crate::emit::bitcode::{Const, Ty, TypeDef, V};
+use crate::emit::bitcode::{Const, Op, Ty, TypeDef, V};
 
 /// victory-shader's register spaces (`emit/shader.rs`).
 const USER_DATA_SPACE: u32 = 0;
@@ -616,7 +616,9 @@ fn create_handle_from_heap(ctx: &mut EmitCtx<'_>, inst_v: V, args: &[V]) -> Resu
             non_uniform,
         }
     } else {
-        let clamped = if crate::emit::bindless::live() {
+        let clamped = if in_memory_run(ctx, args[1]) {
+            index_spv
+        } else if crate::emit::bindless::live() {
             bindless_clamp(ctx, index_spv)
         } else if ctx.layout.view_heap_limit != 0 {
             let u32_ty = ctx.w.ty_u32();
@@ -633,6 +635,27 @@ fn create_handle_from_heap(ctx: &mut EmitCtx<'_>, inst_v: V, args: &[V]) -> Resu
     };
     ctx.handles.insert(inst_v, kind);
     Ok(index_spv)
+}
+
+/// Whether `index` is a view of title memory by address (`emit/lower/memory.rs`), which the
+/// lowering has clamped to the last slot of their run (`set_memory_view_limit`). The run lies
+/// past the null slot every other index is clamped to (`view_heap_limit`): clamped to that as
+/// well, each of them read null and wrote nothing.
+fn in_memory_run(ctx: &EmitCtx<'_>, index: V) -> bool {
+    /// `dx.op.binary`'s `UMin`.
+    const U_MIN: u32 = 40;
+    let last = crate::emit::memory_view_limit();
+    let V::Inst(i) = index else { return false };
+    let m = ctx.m();
+    let Op::Call(f, args) = &m.insts[i as usize].op else {
+        return false;
+    };
+    last > ctx.layout.view_heap_limit
+        && m.funcs[*f as usize].name == "dx.op.binary.i32"
+        && ctx.const_u32_val(args[0]) == Some(U_MIN)
+        && args[2..]
+            .iter()
+            .any(|&a| ctx.const_u32_val(a) == Some(last))
 }
 
 /// `VICTORY_VK_BINDLESS_VIEWS=1` (`emit/lower/bindless.rs`): a view index at or past
@@ -662,6 +685,9 @@ fn bindless_clamp(ctx: &mut EmitCtx<'_>, index: u32) -> u32 {
 #[cfg(test)]
 #[path = "bindless_tests.rs"]
 mod bindless_tests;
+#[cfg(test)]
+#[path = "memory_view_tests.rs"]
+mod memory_view_tests;
 
 fn annotate_handle(ctx: &mut EmitCtx<'_>, inst_v: V, args: &[V]) -> Result<u32, String> {
     let mut kind = lookup_handle(ctx, args[1], "annotateHandle")?;
