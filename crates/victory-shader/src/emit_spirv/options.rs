@@ -103,7 +103,7 @@ pub fn options_key() -> String {
 /// Float-control bit (Wave 21A): `SignedZeroInfNanPreserve 32`.
 pub const PRESERVE_F32: u32 = 2;
 /// Float-control bit (Wave 21A): `DenormFlushToZero 32`, as the console's float mode (192:
-/// f32 denormals flushed on input and output; `valu_tests::host_denormals_probe`).
+/// f32 denormals flushed on input and output; `valu_tests::host_float::host_denormals_probe`).
 pub const FTZ_F32: u32 = 0x20;
 
 static DEVICE_FLOAT_CONTROLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -156,7 +156,7 @@ fn wanted_float_controls() -> u32 {
 /// it likes, where the spelled-out forms pinned the console's results with integer tests (run
 /// 2084, bare forms without float controls, lit the house black; on the card, the forms differ
 /// only in a denormal a min/max passes to a store:
-/// `valu_tests::gpu_host_float_forms_give_the_spelled_out_bits_on_the_direct_path`). 0
+/// `valu_tests::host_float::gpu_host_float_forms_give_the_spelled_out_bits_on_the_direct_path`). 0
 /// otherwise, as before.
 pub fn module_float_controls() -> u32 {
     if crate::emit::bare_max_min() {

@@ -46,7 +46,7 @@ pub(crate) mod host_float {
     /// `v_max_f32` and the like: the host's FMax/FMin as they are, without the
     /// code that orders -0 below +0. DXIL lets either zero come out; NVIDIA
     /// cards order them as the console does (foxhound's card test; ours:
-    /// `valu_tests::host_float_forms_give_the_spelled_out_bits`). Not exact by
+    /// `valu_tests::host_float::gpu_host_float_forms_give_the_spelled_out_bits`). Not exact by
     /// the spec: a driver may still rewrite an FMax.
     pub const MAX_MIN: u32 = 1;
     /// `v_mul_legacy_f32` and the like: one compare of `min(|a|, |b|)` with 0,
