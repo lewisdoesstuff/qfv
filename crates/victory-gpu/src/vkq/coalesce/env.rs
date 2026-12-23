@@ -60,10 +60,6 @@ pub(super) fn env() -> &'static Env {
     })
 }
 
-pub(in crate::vkq) fn on() -> bool {
-    true
-}
-
 /// T2.3 v2 phase B is on (see `pipe::present_on`).
 pub(in crate::vkq) fn pipe_present_on() -> bool {
     pipe::present_on()

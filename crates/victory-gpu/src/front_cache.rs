@@ -182,22 +182,6 @@ pub(crate) fn heap_put(generation: u64, start: u64, end: u64, at: usize) {
     LAST_HEAP.with(|l| l.set((generation, start, end, at)));
 }
 
-thread_local! {
-    /// `State::tables`: the tables made afresh.
-    pub(crate) static FRESH: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-    /// `State::tables`: which tables are read on the card.
-    pub(crate) static CARD: RefCell<Vec<Vec<(u8, bool)>>> = const { RefCell::new(Vec::new()) };
-    /// `State::tables`: a table's entries picked by index.
-    pub(crate) static SELECTED: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
-    /// `State::tables`: a table's record words.
-    pub(crate) static RECORDS: RefCell<Vec<Vec<[u32; 3]>>> = const { RefCell::new(Vec::new()) };
-    /// `State::tables`: a table's used resources, and with
-    /// `VICTORY_TABLES_TIGHT` the same placed by slot (null: none). Pointers
-    /// into the call's used-resource list, never kept past the call.
-    pub(crate) static USED: RefCell<Vec<Vec<*const victory_shader::UsedResource>>> =
-        const { RefCell::new(Vec::new()) };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

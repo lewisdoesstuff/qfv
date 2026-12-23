@@ -94,8 +94,13 @@ pub(crate) fn execute_taken_then_signal(
     } else {
         recs
     };
-    // r1z3: the recordings, for their watched calls (`watched_ran`).
-    let seqs: Vec<u32> = recs.iter().map(|(e, _)| e.rec().seq).collect();
+    // r1z3: the recordings, for their watched calls (`watched_ran`): none
+    // unless `VICTORY_VK_WATCH_SHADERS` names a shader.
+    let seqs: Vec<u32> = if watch().is_empty() {
+        Vec::new()
+    } else {
+        recs.iter().map(|(e, _)| e.rec().seq).collect()
+    };
     // Each execution holds its list's `Executable` (and so its textures,
     // the P2b contract) until it has run.
     let r = match b
@@ -104,7 +109,9 @@ pub(crate) fn execute_taken_then_signal(
     {
         Ok((epoch, sigs)) => {
             count(C::Executed, n);
-            watched_ran(&seqs, epoch);
+            if !seqs.is_empty() {
+                watched_ran(&seqs, epoch);
+            }
             // The images the lists recorded against retire (if a swap
             // replaced them) at the later of their `last` and the latest
             // epoch of any execution (WP-20b): `used_until` keeps the max, and

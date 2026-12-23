@@ -93,7 +93,7 @@ pub(crate) fn present(graphics: bool, frame: u64, scene: Scene, ui: Option<crate
     }
 }
 
-/// T2.3 v2 phase B (`VICTORY_VK_PIPE_PRESENT=1`): what the title's half of
+/// T2.3 v2 phase B: what the title's half of
 /// a present left to do.
 pub(crate) enum PresentSplit {
     /// Nothing (skipped, as [`present`] skips).

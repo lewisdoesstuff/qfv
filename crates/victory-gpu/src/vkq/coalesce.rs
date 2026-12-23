@@ -150,8 +150,7 @@ fn kind_of(qi: usize) -> QueueKind {
 #[cfg(test)]
 mod w39_tests;
 
-/// T2.3 (`VICTORY_VK_PIPE_SUBMIT=1`, default off; only with coalescing
-/// on): the submit side of each coalesced flush runs on one
+/// T2.3: the submit side of each coalesced flush runs on one
 /// `vk-pipe-submit` thread, at most one flush in flight
 /// (`victory_vk::pipe`). The worker is marked `IN_FLUSH` for good, so
 /// anything it calls back into here goes straight through and it never

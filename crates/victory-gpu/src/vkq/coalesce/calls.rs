@@ -1,10 +1,10 @@
-//! The title's queue calls with coalescing on: parked, flushed, or put behind
+//! The title's queue calls: parked, flushed, or put behind
 //! the pipe, in the order the title made them.
 
 use super::*;
 
-/// `ExecuteCommandLists` on `q` with coalescing on: the recordings are
-/// taken now and parked, or flushed with what is parked.
+/// `ExecuteCommandLists` on a queue of `kind`: the recordings are taken
+/// now and parked, or flushed with what is parked.
 pub(in crate::vkq) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
     if IN_FLUSH.with(Cell::get) {
         // A call made by the pipeline itself: as without coalescing.
@@ -17,9 +17,11 @@ pub(in crate::vkq) fn execute(b: &'static Backend, kind: QueueKind, lists: &[Thi
     if recs.is_empty() {
         return;
     }
-    let writes = recs
-        .iter()
-        .any(|e| e.rec().segments.iter().any(|s| !s.writes.is_empty()));
+    // Asked for only where a value write flushes (not by default).
+    let writes = !env().cfg.hold_writes
+        && recs
+            .iter()
+            .any(|e| e.rec().segments.iter().any(|s| !s.writes.is_empty()));
     let n = recs.len();
     let w18b = crate::w18b_opt();
     if w18b && BACKEND.load(Ordering::Relaxed).is_null() {
@@ -81,7 +83,7 @@ pub(in crate::vkq) fn signal(
 ) -> bool {
     // Nothing parked (one atomic load), or a call made by the pipeline
     // itself: as without coalescing.
-    if !on() || PENDING.load(Ordering::Acquire) == 0 || IN_FLUSH.with(Cell::get) {
+    if PENDING.load(Ordering::Acquire) == 0 || IN_FLUSH.with(Cell::get) {
         return false;
     }
     let mut g = lock();
@@ -204,7 +206,7 @@ pub(in crate::vkq) fn wait_behind_pipe(
     true
 }
 
-/// T2.3 v2 phase B (`VICTORY_VK_PIPE_PRESENT=1`): `PresentX`'s flip as a
+/// T2.3 v2 phase B: `PresentX`'s flip as a
 /// light job behind the frame's flushes (the present's flush did not
 /// drain). The title keeps the frame accounting and the texture lookup
 /// (`flip::present_split`); the job does the swapchain and the

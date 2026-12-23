@@ -11,10 +11,6 @@ use super::Push;
 pub(super) fn q() -> Option<&'static PipeQueue> {
     static Q: OnceLock<Option<PipeQueue>> = OnceLock::new();
     Q.get_or_init(|| {
-        // On (Stage 0 cleanup, runs 2072..2089).
-        if !super::on() {
-            return None;
-        }
         let depth = super::env_u64("VICTORY_VK_PIPE_DEPTH", 8).clamp(1, 32) as usize;
         match PipeQueue::new("vk-pipe-submit", depth, || {
             super::IN_FLUSH.with(|c| c.set(true));

@@ -370,37 +370,21 @@ pub(crate) fn note_page_call(q: &QueueVk, pages: crate::vk_pages::Pages) {
     crate::vk_pages::note_page_call(q.kind, held, pages);
 }
 
-/// Lists named by `ExecuteCommandLists[X]` under vk (null entries too).
-static LISTS: AtomicU64 = AtomicU64::new(0);
-
-/// `ExecuteCommandLists[X]`: whether the vk backend took the call; the lists
-/// named are counted (null entries too). The recordings go to the submitter
-/// in [`execute_on`].
-pub(crate) fn execute(count: u32, lists: *const This) -> bool {
-    if active().is_none() {
-        return false;
-    }
-    if !lists.is_null() {
-        LISTS.fetch_add(u64::from(count), Ordering::Relaxed);
-    }
-    true
-}
-
 /// `ExecuteCommandLists[X]` on queue `q`: the lists' recordings go to the
-/// submitter in the title's order (`vklist::execute`, P5).
-pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
-    if !execute(count, lists) || lists.is_null() {
+/// submitter in the title's order, coalesced (see the notes below).
+pub(crate) fn execute(q: &QueueVk, count: u32, lists: *const This) {
+    if lists.is_null() {
         return;
     }
     // SAFETY: the title passes `count` lists.
     let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
     #[cfg(windows)]
-    crate::vklist::execute(q.b, q.kind, lists);
+    coalesce::execute(q.b, q.kind, lists);
     #[cfg(not(windows))]
     let _ = (q, lists);
 }
 
-// ---- B1: ECL coalescing (`VICTORY_VK_ECL_COALESCE=1`, default off) -------
+// ---- B1: ECL coalescing (always on) ----------------------------------------
 //
 // research-streaming-split-2026-12-07 §2b, roadmap-30fps B1. The title makes
 // ~20 `ExecuteCommandLists` calls a frame and each one ran the whole
@@ -416,7 +400,7 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 //
 // B1.2 (1599: `signal=` 60% and `cap=` 36% of flushes, ratio 1.00x):
 // - the cap counts calls, `VICTORY_VK_ECL_COALESCE_MAX` (default 8), with
-//   a list backstop `VICTORY_VK_ECL_COALESCE_MAX_LISTS` (default 64, 0 =
+//   a list backstop `VICTORY_VK_ECL_COALESCE_MAX_LISTS` (default 128, 0 =
 //   none); the title gives ~10 lists a call;
 // - a queue `Signal` on the queue with parked lists parks behind them
 //   (`VICTORY_VK_ECL_COALESCE_SIGNALS=0`: off, every `Signal` flushes).
@@ -427,8 +411,7 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 //   second poll without the value moving). `sig_parked=` / `sig_polls=` in
 //   the 10 s line.
 //
-// T1.5 (`VICTORY_VK_ECL_COALESCE_PERQ=1`, default off; `diff_q` was 55-60%
-// of flushes): one batch per queue in the core; another queue's call never
+// T1.5 (always on; `diff_q` was 55-60% of flushes): one batch per queue in the core; another queue's call never
 // flushes. Every `flush` (`Wait` on any queue, `Present`, CPU wait, pages,
 // release) runs all queues' batches, oldest first; polls and the stall
 // breaker each queue past its limit. `perq_parallel_parks=` in the 10 s
@@ -443,12 +426,12 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 // parked list would write (no API call to see) waits at most that long.
 // Its count is `stall=` in the 10 s line; it should stay 0.
 //
-// T2.3 (`VICTORY_VK_PIPE_SUBMIT=1`, default off; `coalesce::pipe`): the
+// T2.3 (always on; `coalesce::pipe`): the
 // submit side of a flush runs on `vk-pipe-submit`, one flush in flight at
 // most.
 //
-// T2.3 v2 (`vk/STRUCTURAL-REWRITES-PLAN-2026-12-08.md` §3, under the same
-// switch; run 1665 hung with v1):
+// T2.3 v2 (`vk/STRUCTURAL-REWRITES-PLAN-2026-12-08.md` §3; run 1665 hung
+// with v1):
 // - a queue `Wait` goes behind the pipe as a light job and a CPU wait
 //   registers at once: neither drains (v1 drained at every flush reason);
 //   pages and a queue's release still drain;
@@ -460,7 +443,7 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 //   `CO`: with the pipe full the work stays parked;
 // - `CO`, the submitter's `st` and the ring hub are ranked locks
 //   (`victory_vk::lockrank`; `VICTORY_LOCK_RANK=1` checks I2/I3, on by
-//   default in diagnostics builds with the pipe on);
+//   default in diagnostics builds);
 // - a wait on the pipe that lasts `VICTORY_VK_PIPE_HANG_MS` (3000; 0 =
 //   never) logs the worker's phase and the lock holders once and writes a
 //   minidump (`VICTORY_VK_PIPE_HANG_DUMP`: a directory, default
@@ -474,8 +457,8 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 //   watchdog (`vk-pipe-watch`) reports a stall no pipe wait sees: the
 //   worker in one job, `CO` taken, or a CPU fence wait with the card idle,
 //   past the hang limit;
-// - phase B (`VICTORY_VK_PIPE_PRESENT=1`, default off): a present's flip is
-//   a light job too, one present in flight at most.
+// - phase B: a present's flip is a light job too, one present in flight at
+//   most.
 //
 // Lock order: `CO` before anything the pipeline takes (the submitter's
 // lock, the descriptor and texture locks). Nothing under those calls back
@@ -502,25 +485,6 @@ pub(crate) const RS_WAITED: usize = 1;
 #[cfg(windows)]
 mod coalesce;
 
-/// B1: whether `ExecuteCommandLists` calls are coalesced
-/// (`VICTORY_VK_ECL_COALESCE`, on unless `=0`).
-#[cfg(windows)]
-pub(crate) fn coalesce_on() -> bool {
-    coalesce::on()
-}
-
-/// B1: `ExecuteCommandLists[X]` on `q`, coalesced (see the section notes).
-/// The caller checked [`coalesce_on`].
-#[cfg(windows)]
-pub(crate) fn coalesce_execute(q: &QueueVk, count: u32, lists: *const This) {
-    if !execute(count, lists) || lists.is_null() {
-        return;
-    }
-    // SAFETY: the title passes `count` lists.
-    let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-    coalesce::execute(q.b, q.kind, lists);
-}
-
 /// T2.3: the pipelined submit's running totals (`None` with it off), for
 /// the frame trace.
 #[cfg(windows)]
@@ -529,10 +493,10 @@ pub(crate) fn pipe_stats() -> Option<victory_vk::pipe::PipeStats> {
 }
 
 /// T2.3 v2 phase B: whether a present's flip goes to `vk-pipe-submit` as a
-/// job (`VICTORY_VK_PIPE_PRESENT=1` with the pipe on).
+/// job (always, unless the pipe's thread could not be made).
 #[cfg(windows)]
 pub(crate) fn pipe_present_on() -> bool {
-    coalesce::on() && coalesce::pipe_present_on()
+    coalesce::pipe_present_on()
 }
 
 /// T2.3 v2 phase B: `PresentX`'s vk side with [`pipe_present_on`] (see
@@ -554,12 +518,6 @@ pub(crate) fn coalesce_flush(reason: victory_vk::submit::FlushReason) {
     coalesce::flush(reason);
     #[cfg(not(windows))]
     let _ = reason;
-}
-
-/// Lists counted by [`execute`].
-#[cfg(test)]
-fn lists_counted() -> u64 {
-    LISTS.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]

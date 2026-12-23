@@ -261,11 +261,9 @@ fn gpu_vk_two_queues_signal_and_wait() {
         "compute passes its wait and sets G"
     );
 
-    // The lists of ExecuteCommandLists are counted and nothing runs.
-    let before = lists_counted();
+    // Null lists are given: nothing runs, nothing parks.
     let lists = [std::ptr::null::<crate::object::Object>(); 2];
     execute_lists(graphics, &lists);
-    assert_eq!(lists_counted() - before, 2);
 
     for o in [f, g, graphics, compute] {
         assert_eq!(release(o), 0);
