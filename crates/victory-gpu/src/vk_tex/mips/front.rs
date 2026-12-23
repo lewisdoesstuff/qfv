@@ -76,26 +76,27 @@ use super as layer;
 use super::table::{self as game, Function};
 use super::{Kind, Range};
 
-mod title;
-use title::*;
-mod handles;
-use handles::*;
-mod residency;
-use residency::*;
-mod views;
-use views::*;
-mod loaded;
-use loaded::*;
-mod plain_layout;
-pub use plain_layout::*;
 mod fills;
-use fills::*;
-mod rows;
-use rows::*;
+mod handles;
+mod loaded;
+mod plain_layout;
 mod readback;
-use readback::*;
+mod residency;
+mod rows;
 mod sites;
+mod title;
+mod views;
+
+use fills::*;
+use handles::*;
+use loaded::*;
+pub use plain_layout::*;
+use readback::*;
+use residency::*;
+use rows::*;
 pub use sites::*;
+use title::*;
+use views::*;
 
 #[cfg(test)]
 mod row_tests;

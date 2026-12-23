@@ -54,18 +54,19 @@ pub(crate) mod banner;
 use crate::fpsbox::{DOT, glyph};
 use crate::stats::{self, F, Line, Snap, Source, Tone};
 
-mod layout;
-pub(crate) use layout::*;
 mod canvas;
-use canvas::*;
-mod graph;
-pub(crate) use graph::*;
-mod text;
-use text::*;
 mod card;
-use card::*;
+mod graph;
+mod layout;
 mod overlay;
+mod text;
+
+use canvas::*;
+use card::*;
+pub(crate) use graph::*;
+pub(crate) use layout::*;
 pub(crate) use overlay::*;
+use text::*;
 
 /// A pixel as the swap chain image holds it: blue, green, red, alpha.
 type Px = [u8; 4];

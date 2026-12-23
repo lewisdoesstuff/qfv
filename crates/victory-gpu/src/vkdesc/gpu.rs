@@ -377,7 +377,7 @@ pub(super) fn gx_of(words: [u32; 3]) -> Option<Gx> {
 /// null=... cpu_fallback=...`, then the ops' and the page table's
 /// counters), and CHECK's mismatches. Nothing with the card path off.
 pub(crate) fn log_10s(b: &Backend) {
-    // True Architecture A's line is `vkdesc_arch_a::log_10s`.
+    // True Architecture A's line is `vkdesc::arch_a::log_10s`.
     if b.heap.gpu_desc().is_none_or(|g| g.is_xlat()) {
         return;
     }

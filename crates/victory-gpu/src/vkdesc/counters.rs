@@ -119,7 +119,7 @@ pub(crate) fn counts() -> Counts {
 }
 
 /// Why record words `words` name no view (r1s), `None` if they name one.
-/// The kind is the generation word's top two bits (`descriptor.rs`:
+/// The kind is the generation word's top two bits (`descriptor/record_words.rs`:
 /// 0 an entry, 1 a constant, 2 a placed view).
 pub(crate) fn no_view_why(words: [u32; 3]) -> Option<&'static str> {
     if words == [0; 3] {

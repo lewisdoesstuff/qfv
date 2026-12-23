@@ -42,24 +42,25 @@ use crate::vk_tex::{TexKey, VkTexture};
 
 mod pacer;
 
-mod counters;
-pub(crate) use counters::*;
-mod window;
-pub(crate) use window::*;
-mod writes;
-pub(crate) use writes::*;
-mod small_textures;
-pub(crate) use small_textures::*;
-mod present;
-pub(crate) use present::*;
-mod magenta;
-use magenta::*;
-mod overlay;
-pub(crate) use overlay::*;
 mod capture;
-pub(crate) use capture::*;
 mod capture_picks;
+mod counters;
+mod magenta;
+mod overlay;
+mod present;
+mod small_textures;
+mod window;
+mod writes;
+
+pub(crate) use capture::*;
 pub(crate) use capture_picks::*;
+pub(crate) use counters::*;
+use magenta::*;
+pub(crate) use overlay::*;
+pub(crate) use present::*;
+pub(crate) use small_textures::*;
+pub(crate) use window::*;
+pub(crate) use writes::*;
 
 /// `VICTORY_VSYNC`: wait for the display's vertical blank. Off unless
 /// `1`/`true`/`on` (the D3D12 presenter's `Present(0, 0)`, not

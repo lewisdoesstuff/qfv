@@ -47,9 +47,9 @@ pub enum Rank {
     TexResid,
     /// vk_tex's texture table.
     TexTable,
-    /// The descriptor views (`descriptor.rs` `VIEWS`).
+    /// The descriptor views (`descriptor/view_table.rs` `VIEWS`).
     Views,
-    /// The reverse-map shards (`vkdesc.rs` `rev_masked`).
+    /// The reverse-map shards (`vkdesc/rev_shards.rs` `rev_masked`).
     RevShard,
     /// The ring's write-watch hub (`vram_home.rs` `VK_RING_DIRTY_HUB`).
     Hub,

@@ -74,14 +74,15 @@ pub(super) static INJECTED_CPU_WRITES: Mutex<Vec<Range>> = Mutex::new(Vec::new()
 // class B texture made with only its tail mapped; `slot_after_grow.rs`).
 mod slot_after_grow;
 
-mod looks;
-mod plans;
-mod samplers;
-mod translations;
-use looks::*;
 mod audit;
-mod harness;
-mod rev_map;
-use harness::*;
 mod gpu_textures;
 mod gpu_views;
+mod harness;
+mod looks;
+mod plans;
+mod rev_map;
+mod samplers;
+mod translations;
+
+use harness::*;
+use looks::*;

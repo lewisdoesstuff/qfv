@@ -12,47 +12,49 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 mod buffer_view;
-#[cfg(windows)]
-pub(crate) use buffer_view::buffer_range;
 /// Views at texture handles go with the handle.
 #[cfg(windows)]
 mod handle_views;
 // vk-sync-page-fast: the submit thread's sync as one pipeline.
 #[cfg(windows)]
 mod sync_pipe;
+
+#[cfg(windows)]
+pub(crate) use buffer_view::buffer_range;
 #[cfg(windows)]
 pub(crate) use handle_views::{handle_gone, handles_waited};
 
-mod heaps;
-pub(crate) use heaps::*;
-mod sync_take;
-use sync_take::*;
-mod sync_background;
-use sync_background::*;
-mod sync_vk;
-pub(crate) use sync_vk::*;
-mod sync_report;
-use sync_report::*;
-mod sync_pages;
-pub(crate) use sync_pages::*;
-mod target_records;
-pub(crate) use target_records::*;
-mod view_table;
-pub(crate) use view_table::*;
-mod record_words;
-pub(crate) use record_words::*;
-mod shapes;
-pub(crate) use shapes::*;
-mod entry_memo;
-use entry_memo::*;
-mod quick;
-pub(crate) use quick::*;
-mod records;
-pub(crate) use records::*;
-mod create;
-pub(crate) use create::*;
 mod copy;
+mod create;
+mod entry_memo;
+mod heaps;
+mod quick;
+mod record_words;
+mod records;
+mod shapes;
+mod sync_background;
+mod sync_pages;
+mod sync_report;
+mod sync_take;
+mod sync_vk;
+mod target_records;
+mod view_table;
+
 pub(crate) use copy::*;
+pub(crate) use create::*;
+use entry_memo::*;
+pub(crate) use heaps::*;
+pub(crate) use quick::*;
+pub(crate) use record_words::*;
+pub(crate) use records::*;
+pub(crate) use shapes::*;
+use sync_background::*;
+pub(crate) use sync_pages::*;
+use sync_report::*;
+use sync_take::*;
+pub(crate) use sync_vk::*;
+pub(crate) use target_records::*;
+pub(crate) use view_table::*;
 
 /// A shader view or sampler as the title described it: the neutral type in
 /// victory-decode, shared with the Vulkan path.

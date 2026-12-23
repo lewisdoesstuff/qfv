@@ -57,18 +57,19 @@ use crate::object::This;
 use crate::resource::PlacedFootprint;
 use crate::vk_tex::{TexImage, TexKey, VkTexture};
 
-mod counters;
-pub(crate) use counters::*;
-mod subresource;
-pub(crate) use subresource::*;
-mod footprint;
-pub(crate) use footprint::*;
 mod barriers;
-pub(crate) use barriers::*;
 mod clears;
+mod copy;
+mod counters;
+mod footprint;
+mod subresource;
+
+pub(crate) use barriers::*;
 #[cfg(test)]
 use clears::*;
-mod copy;
+pub(crate) use counters::*;
+pub(crate) use footprint::*;
+pub(crate) use subresource::*;
 
 /// The use kind of a clear of `m`: `CLEAR_FULL` when `whole` (every texel
 /// of the view, every aspect) and the view is all of the image (its only

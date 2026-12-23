@@ -15,7 +15,7 @@ use crate::queue::for_tests::{execute_lists, queue};
 
 const MIB: usize = 1 << 20;
 
-// --- fixtures (the shaders and helpers are P5's, vklist.rs's tests, copied: those are private) ---
+// --- fixtures (the shaders and helpers are P5's, `vklist/tests/`, copied: those are private) ---
 
 // DXIL of a tiny compute shader (SM 6.6), compiled once with the Windows SDK's dxc 1.9
 // (`-T cs_6_6 -E main`) from this source (ours, not a title's):

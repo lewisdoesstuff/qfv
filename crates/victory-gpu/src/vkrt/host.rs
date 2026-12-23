@@ -17,30 +17,31 @@ use victory_vk::submit::QueueKind;
 
 use super::*;
 
-mod switches;
-pub(crate) use switches::*;
-mod keys;
-pub(in crate::vkrt) use keys::*;
-mod structures;
-pub(in crate::vkrt) use structures::*;
-mod remap;
-use remap::*;
-mod keep;
-pub(crate) use keep::*;
-mod slots;
-use slots::*;
+mod blas;
 mod compact;
 mod entries;
 mod evict;
-mod ops;
-mod report;
-pub(crate) use ops::*;
-mod blas;
 mod geometry;
+mod keep;
+mod keys;
+mod ops;
+mod remap;
+mod report;
+mod slots;
+mod structures;
+mod switches;
 mod tlas;
+
 use geometry::*;
 #[cfg(test)]
 pub(in crate::vkrt) use geometry::{resolve_geometry, resolve_geometry_token};
+pub(crate) use keep::*;
+pub(in crate::vkrt) use keys::*;
+pub(crate) use ops::*;
+use remap::*;
+use slots::*;
+pub(in crate::vkrt) use structures::*;
+pub(crate) use switches::*;
 
 pub(super) struct VkRtManager {
     b: &'static Backend,

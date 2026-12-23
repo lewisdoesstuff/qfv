@@ -52,22 +52,23 @@ use victory_vk::shader::times::{self, Work};
 
 use crate::pipeline::{Shader, Translated};
 
-mod stream;
-pub(crate) use stream::*;
 mod bound;
-pub(crate) use bound::*;
 mod key;
-pub(crate) use key::*;
-mod pso;
-pub(crate) use pso::*;
-mod revision;
-pub use revision::*;
-mod passes;
-use passes::*;
-mod translate;
-pub(crate) use translate::*;
 mod make;
+mod passes;
+mod pso;
+mod revision;
+mod stream;
+mod translate;
+
+pub(crate) use bound::*;
+pub(crate) use key::*;
 pub(crate) use make::*;
+use passes::*;
+pub(crate) use pso::*;
+pub use revision::*;
+pub(crate) use stream::*;
+pub(crate) use translate::*;
 
 /// The console's own primitive topology types (`pipeline/host.rs`).
 const RECTANGLES: u32 = 19;

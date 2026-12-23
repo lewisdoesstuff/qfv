@@ -66,20 +66,21 @@ use super::*;
 /// V4: texture views on the card (the image table's book and its hooks).
 pub(super) mod img;
 
+mod classify;
 mod counters;
+mod page;
+mod report;
+mod stage;
+mod verify;
+
 pub(crate) use counters::*;
 // `vkdesc` has counters of its own by these names.
-use counters::{COUNTS, N};
-mod classify;
 use classify::*;
-mod stage;
-use stage::*;
-mod page;
+use counters::{COUNTS, N};
 pub(in crate::vkdesc) use page::*;
-mod verify;
-use verify::*;
-mod report;
 pub(crate) use report::*;
+use stage::*;
+use verify::*;
 
 pub(crate) use img::met_lately as entry_met_lately;
 

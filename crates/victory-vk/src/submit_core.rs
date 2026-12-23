@@ -568,7 +568,7 @@ enum Res {
 //
 // The decision half of coalescing the title's `ExecuteCommandLists` calls
 // (research-streaming-split-2026-12-07 §2b, roadmap-30fps B1). The glue
-// (`victory-gpu/src/vkq.rs`) takes each call's recordings at once, on the
+// (`victory-gpu/src/vkq/coalesce.rs`) takes each call's recordings at once, on the
 // title thread, and parks them here instead of running the whole submit
 // pipeline (title entry, descriptor sync, `MemRelease::before`, ring sync,
 // `vkQueueSubmit2`, `MemRelease::after`) per call. Parked lists go to the

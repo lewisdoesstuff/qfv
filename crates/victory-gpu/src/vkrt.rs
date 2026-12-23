@@ -182,12 +182,13 @@ mod decode;
 mod recipes;
 
 mod abi;
-pub use abi::*;
 mod build;
-pub(crate) use build::*;
 mod calls;
-pub use calls::*;
 mod meters;
+
+pub use abi::*;
+pub(crate) use build::*;
+pub use calls::*;
 pub use meters::*;
 
 #[cfg(windows)]

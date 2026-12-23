@@ -53,22 +53,23 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-mod roles;
-pub(crate) use roles::*;
-mod tree;
-use tree::*;
-mod sampler;
-use sampler::*;
-mod symbols;
-mod walk;
-use symbols::*;
-#[cfg(test)]
-use walk::*;
 mod report;
+mod roles;
+mod run;
+mod sampler;
+mod symbols;
+mod tree;
+mod walk;
+
 #[cfg(test)]
 use report::*;
-mod run;
+pub(crate) use roles::*;
 pub(crate) use run::*;
+use sampler::*;
+use symbols::*;
+use tree::*;
+#[cfg(test)]
+use walk::*;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HMODULE, LocalFree,

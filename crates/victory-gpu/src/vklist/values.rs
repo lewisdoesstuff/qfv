@@ -53,15 +53,16 @@ use super::{Draw, Phase, Side, active};
 use crate::object::This;
 
 mod counters;
-pub(crate) use counters::*;
 mod indirect;
-pub(crate) use indirect::*;
-mod query_heap;
-pub(crate) use query_heap::*;
 mod queries;
+mod query_heap;
+mod write_values;
+
+pub(crate) use counters::*;
+pub(crate) use indirect::*;
 #[cfg(test)]
 use queries::*;
-mod write_values;
+pub(crate) use query_heap::*;
 pub(crate) use write_values::*;
 
 /// `write64`'s flags: the GPU timestamp and the system timestamp.

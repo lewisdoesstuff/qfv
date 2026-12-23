@@ -41,7 +41,7 @@
 //! ([`Textures::retire_limbo_tick`]), each texture once it has sat there
 //! `VICTORY_VK_TEX_RETIRE_LIMBO_MS` (default 500; `=0`: at the next pass, as
 //! before). The least age is 12 frames, and the audit runs every
-//! `VICTORY_VK_AUDIT_MS` (`vk_tex.rs`, default 2000).
+//! `VICTORY_VK_AUDIT_MS` (default 2000).
 //!
 //! "Goes" = into `ready`; each title entry drops a few
 //! (`VICTORY_VK_TEX_RETIRE_DROPS`, 64), and the dead-queue drain right after
