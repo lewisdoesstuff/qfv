@@ -1035,8 +1035,8 @@ struct Slot {
     /// Raw `vk::Pipeline` handle of the live compute / opt / monolithic
     /// pipeline (`0` if not yet built or currently evicted).
     live_opt: AtomicU64,
-    /// The age clock ([`Shared::age`]) when a recording last asked for this
-    /// slot.
+    /// The age clock's stamp ([`Shared::age`]) when a recording last asked
+    /// for this slot.
     last_used: AtomicU64,
     /// A recording asked for this slot's pipeline at least once
     /// ([`evict_unused_frames_of`]).
@@ -1432,8 +1432,8 @@ struct Shared {
     queues: Mutex<Queues>,
     /// Latest presented frame number, updated by `CompilePool::on_frame`.
     frame: AtomicU64,
-    /// The clock evictions go by: the scene count of [`super::age`], or the
-    /// frame number with `VICTORY_VK_PIPE_AGE_CLOCK=0`.
+    /// The clock evictions go by: the stamp of [`super::age`]'s last tick,
+    /// or of the frame number with `VICTORY_VK_PIPE_AGE_CLOCK=0`.
     age: AtomicU64,
     /// Different pipelines asked for since the clock's last tick.
     age_used: AtomicU64,
@@ -2005,16 +2005,11 @@ impl CompilePool {
         let slot = self.shared.slot(t.0)?;
         let raw = slot.live_opt.load(Ordering::Acquire);
         if raw != 0 {
-            let f = self.shared.age.load(Ordering::Relaxed);
-            // H23: stored only when it changes. Every recording thread asks
-            // for the same hot pipelines all frame; a store each time moved
-            // the slot's cache line between their cores for the same value.
-            if slot.last_used.load(Ordering::Relaxed) != f {
-                slot.last_used.store(f, Ordering::Relaxed);
-                self.shared.age_used.fetch_add(1, Ordering::Relaxed);
-                if !slot.asked.load(Ordering::Relaxed) {
-                    slot.asked.store(true, Ordering::Relaxed);
-                }
+            let now = self.shared.age.load(Ordering::Relaxed);
+            if super::age::ask(&slot.last_used, now, &self.shared.age_used)
+                && !slot.asked.load(Ordering::Relaxed)
+            {
+                slot.asked.store(true, Ordering::Relaxed);
             }
             if let Some(&meta) = slot.opt_meta.get() {
                 return Some(Ok(meta.with_handle(vk::Pipeline::from_raw(raw))));
@@ -2250,15 +2245,14 @@ impl CompilePool {
             let mut clock = lock(&sh.age_clock);
             if clock.due(now) {
                 let t = clock.tick(now, sh.age_used.swap(0, Ordering::Relaxed));
-                if let Some(age) = t.scene {
-                    sh.age.store(age, Ordering::Relaxed);
-                }
+                sh.age.store(t.stamp, Ordering::Relaxed);
                 (Some(t.paced), t.scene)
             } else {
                 (None, None)
             }
         } else {
-            sh.age.store(frame, Ordering::Relaxed);
+            sh.age
+                .store(super::age::stamp(frame, frame), Ordering::Relaxed);
             (Some(frame), Some(frame))
         };
         let whole_second = |t: &u64| *t > 0 && *t % 60 == 0;
@@ -2285,7 +2279,7 @@ impl CompilePool {
                     if slot.live_opt.load(Ordering::Relaxed) == 0 {
                         continue;
                     }
-                    let last = slot.last_used.load(Ordering::Relaxed);
+                    let last = super::age::scene_of(slot.last_used.load(Ordering::Relaxed));
                     let age = if slot.asked.load(Ordering::Relaxed) {
                         evict_frames
                     } else {
@@ -2327,7 +2321,7 @@ impl CompilePool {
                 total_fast = tf,
                 total_libs = tl,
                 total_evicted = te,
-                age = sh.age.load(Ordering::Relaxed),
+                age = super::age::scene_of(sh.age.load(Ordering::Relaxed)),
                 mono_hits = sh.mono_hits.load(Ordering::Relaxed),
                 "vk: trimmed superseded/evicted pipelines"
             );

@@ -18,8 +18,15 @@
 //! menu (3 to 13 draws a frame) or a loading screen says nothing about which
 //! of the world's pipelines are cold, and the card's memory is not tight
 //! there, which is all that an eviction is for.
+//!
+//! A pipeline remembers both counts as they were when it was last asked for
+//! ([`stamp`]): its age goes by the scene count, and whether this ask is the
+//! first since the last tick ([`ask`]) by the paced one, which never stands
+//! still. (By the scene count alone, pipelines made before the first scene
+//! never looked asked for, and the count they were to move never moved.)
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// The shortest time between two ticks: a little under a 60 Hz frame, so the
@@ -36,12 +43,40 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_PIPE_AGE_CLOCK").map_or(true, |v| v.trim() != "0"))
 }
 
-/// What a tick gives: the paced count, and the scene count if the frame drew
-/// a scene.
+/// The scene count (upper half) and the paced count (lower half) in one word.
+/// At 66 ticks a second neither fills its half in two years.
+pub fn stamp(scene: u64, paced: u64) -> u64 {
+    scene << 32 | paced & 0xFFFF_FFFF
+}
+
+/// The scene count of a [`stamp`].
+pub fn scene_of(stamp: u64) -> u64 {
+    stamp >> 32
+}
+
+/// A recording asks for the pipeline last asked for at `last`: whether that is
+/// the first ask since the tick that gave `now`, which `used` counts.
+///
+/// H23: `last` is stored only when it changes. Every recording thread asks
+/// for the same hot pipelines all frame; a store each time moved the slot's
+/// cache line between their cores for the same value.
+#[inline]
+pub fn ask(last: &AtomicU64, now: u64, used: &AtomicU64) -> bool {
+    if last.load(Relaxed) == now {
+        return false;
+    }
+    last.store(now, Relaxed);
+    used.fetch_add(1, Relaxed);
+    true
+}
+
+/// What a tick gives: the paced count, the scene count if the frame drew a
+/// scene, and the [`stamp`] of the asks from now on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tick {
     pub paced: u64,
     pub scene: Option<u64>,
+    pub stamp: u64,
 }
 
 /// The clock (module docs).
@@ -70,6 +105,7 @@ impl AgeClock {
         Tick {
             paced: self.paced,
             scene: scene.then_some(self.scene),
+            stamp: stamp(self.scene, self.paced),
         }
     }
 }
@@ -132,10 +168,48 @@ mod tests {
     #[test]
     fn vk_cpu_age_clock_says_whether_the_frame_drew_a_scene() {
         let (mut c, t) = (AgeClock::default(), Instant::now());
-        let tick = |paced, scene| Tick { paced, scene };
-        assert_eq!(c.tick(t, SCENE_PIPES), tick(1, Some(1)));
+        let tick = |paced, scene, count| Tick {
+            paced,
+            scene,
+            stamp: stamp(count, paced),
+        };
+        assert_eq!(c.tick(t, SCENE_PIPES), tick(1, Some(1), 1));
         assert!(!c.due(t + TICK / 2), "too soon");
-        assert_eq!(c.tick(t + TICK, SCENE_PIPES - 1), tick(2, None));
-        assert_eq!(c.tick(t + TICK * 2, 400), tick(3, Some(2)));
+        assert_eq!(c.tick(t + TICK, SCENE_PIPES - 1), tick(2, None, 1));
+        assert_eq!(c.tick(t + TICK * 2, 400), tick(3, Some(2), 2));
+        assert_eq!(scene_of(stamp(2, 3)), 2);
+    }
+
+    /// The warm-up makes the world's pipelines before the world's first
+    /// frame; the count of scenes moves all the same, and one that is asked
+    /// for no more grows old by it.
+    #[test]
+    fn vk_cpu_age_clock_moves_with_pipelines_made_before_the_scene() {
+        let (mut c, mut t) = (AgeClock::default(), Instant::now());
+        let (mut now, used) = (stamp(0, 0), AtomicU64::new(0));
+        let slots: Vec<AtomicU64> = (0..400).map(|_| AtomicU64::new(now)).collect();
+        let mut frame = |asked: &[AtomicU64]| {
+            // Twice each, as two recording threads.
+            for s in asked.iter().chain(asked) {
+                ask(s, now, &used);
+            }
+            t += TICK;
+            now = c.tick(t, used.swap(0, Relaxed)).stamp;
+            now
+        };
+        for _ in 0..100 {
+            frame(&slots[..13]);
+        }
+        assert_eq!(scene_of(frame(&slots[..13])), 0, "a menu");
+        for n in 1..=50 {
+            assert_eq!(scene_of(frame(&slots)), n, "the world, standing still");
+        }
+        for _ in 0..50 {
+            frame(&slots[100..]);
+        }
+        let age = |s: &AtomicU64| 100 - scene_of(s.load(Relaxed));
+        assert_eq!((age(&slots[0]), age(&slots[200])), (51, 1));
+        // Back in the menu nothing ages.
+        assert_eq!(scene_of(frame(&slots[..13])), 100);
     }
 }
