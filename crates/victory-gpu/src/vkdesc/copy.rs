@@ -177,26 +177,53 @@ pub(super) fn copy_sharded_into(
     }
 }
 
-/// `CopyDescriptorsSimple` of `count` descriptors of `kind` from `src` to
-/// `dst` (the title's bytes are copied already). True if this took the whole
-/// call: nothing to do (the destination is no shader-visible heap), or
+/// The two ends of one descriptor copy in the shader-visible heaps, looked
+/// up once for every step of the call.
+///
+/// The title may not release a heap while it copies in it, so what was found
+/// at the call's start holds to its end.
+#[derive(Clone, Copy)]
+pub(crate) struct CopyEnds<'a> {
+    /// The destination's heap and slot (`None`: no shader-visible heap).
+    pub(crate) to: Option<(&'a Heap, u32)>,
+    /// The source's, asked for only when a slot copy could take the call: a
+    /// copy of views into a view heap. `None` otherwise.
+    pub(crate) from: Option<(&'a Heap, u32)>,
+}
+
+impl CopyEnds<'_> {
+    /// Looks up both ends of a copy of descriptors of `kind`.
+    #[inline]
+    pub(crate) fn find(kind: u32, dst: u64, src: u64) -> Self {
+        let to = crate::descriptor::shader_slot(dst);
+        let views = kind == 0 && to.is_some_and(|(heap, _)| !heap.samplers());
+        CopyEnds {
+            to,
+            from: views.then(|| crate::descriptor::shader_slot(src)).flatten(),
+        }
+    }
+}
+
+/// `CopyDescriptorsSimple` of `count` descriptors of `kind` between `ends`,
+/// to `dst` (the title's bytes are copied already). True if this took the
+/// whole call: nothing to do (the destination is no shader-visible heap), or
 /// victory-vk's view heap copied slot to slot. False: the caller mirrors each
 /// destination slot, which decodes its record again (samplers, and copies out
-/// of a heap that is not shader-visible). Under D3D12 always false.
-pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
+/// of a heap that is not shader-visible).
+pub(crate) fn copy_views(ends: &CopyEnds<'_>, kind: u32, dst: u64, count_: u32) -> bool {
     if !selected() {
         return false;
     }
     if count_ == 0 {
         return true;
     }
-    let Some((dst_heap, to)) = crate::descriptor::shader_slot(dst) else {
+    let Some((dst_heap, to)) = ends.to else {
         return true;
     };
     if kind != 0 || dst_heap.samplers() {
         return false;
     }
-    let Some((src_heap, from)) = crate::descriptor::shader_slot(src) else {
+    let Some((src_heap, from)) = ends.from else {
         return false;
     };
     let at = dst_heap as *const Heap as usize;

@@ -15,10 +15,6 @@ pub(super) const HAS_TITLE: u8 = 0x40;
 /// the ~95% of changed slots that are not texel buffers).
 pub(super) const HAS_TEXEL: u8 = 0x80;
 
-/// Bit 5 of `Table::kinds[slot]`: the slot's record in the BDA mirror is not
-/// zero (Stage 4A Phase 2: slots that never had one skip the mirror's compare).
-pub(super) const HAS_REC: u8 = 0x20;
-
 /// Bit 4 of `Table::kinds[slot]`: `b.strides` holds a non-zero stride/address
 /// entry for this slot (skips WC `b.strides.clear` writes on BDA-skipped slots).
 pub(super) const HAS_STRIDE: u8 = 0x10;
@@ -40,7 +36,7 @@ pub(super) fn code(k: NullKind) -> u8 {
 
 pub(super) fn kind_from(code: u8) -> Option<NullKind> {
     Some(
-        match code & !(HAS_TEXEL | HAS_TITLE | HAS_REC | HAS_STRIDE | HAS_ACCEL) {
+        match code & !(HAS_TEXEL | HAS_TITLE | HAS_STRIDE | HAS_ACCEL) {
             1 => NullKind::SampledImage,
             2 => NullKind::StorageImage,
             3 => NullKind::UniformTexel,

@@ -2,7 +2,7 @@
 //! `victory_vk::desc::gpu` for the ops, the ordering rules and the program.
 //!
 //! Per page of a sync ([`Page`]): each changed record over a *plain* slot
-//! ([`xlat_plain_before`]: no image, texel, pin, BDA record or acceleration
+//! ([`xlat_plain_before`]: no image, texel, pin or acceleration
 //! structure) that plans to a constant buffer view or a storage buffer view
 //! whose title pages are published in the card's page table, or a non-view
 //! record over a buffer slot, is queued; the CPU path takes every other

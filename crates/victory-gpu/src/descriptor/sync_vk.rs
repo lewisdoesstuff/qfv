@@ -228,11 +228,7 @@ impl OwnSync {
         let Some((r_start, r_end)) = crate::vram_home::vk_ring_bounds() else {
             return Vec::new();
         };
-        let (out, inside): (Vec<SyncPage>, Vec<SyncPage>) = std::mem::take(&mut self.work)
-            .into_iter()
-            .partition(|p| p.to <= r_start || p.from >= r_end);
-        self.work = inside;
-        out
+        take_outside(&mut self.work, r_start, r_end)
     }
 
     /// The ranges a sync could not read (B1), kept since the take.

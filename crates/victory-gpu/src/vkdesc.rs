@@ -60,6 +60,7 @@ use victory_vk::{fmt, tex};
 
 use crate::descriptor::{Heap, View};
 use crate::object::This;
+use crate::sharded::ShardedSet;
 use crate::vk_tex::{TexKey, VkTexture};
 
 /// B4: the sync's card path (`VICTORY_VK_GPU_DESC=1`).
@@ -69,8 +70,7 @@ pub(crate) mod gpu;
 /// (`VICTORY_VK_GPU_DESC_XLAT`, on unless `=0`).
 pub(crate) mod arch_a;
 
-/// XLAT-2 (T2.1): the process-wide translated-record cache
-/// (`VICTORY_VK_XLAT2=1`).
+/// XLAT-2 (T2.1): the process-wide translated-record cache.
 pub(crate) mod xlat2;
 
 /// T3.1 Phase 1: the bindless view table's events

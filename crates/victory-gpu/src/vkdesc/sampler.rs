@@ -213,6 +213,7 @@ pub(super) fn write_sampler(b: &Backend, index: u32, view: Option<View>) {
     match written {
         Ok(()) => {
             count(SAMPLER_WRITES, 1);
+            #[cfg(test)]
             held()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

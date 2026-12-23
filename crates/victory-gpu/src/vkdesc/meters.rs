@@ -26,7 +26,7 @@ pub(super) const P_UNCH: usize = 0;
 pub(super) const P_EMPTY: usize = 1;
 pub(super) const P_CARD: usize = 2;
 pub(super) const P_INLINE_CBV: usize = 3;
-pub(super) const P_XLAT: usize = 4;
+// 4: `xlat`, the per-thread cache XLAT-2 took over from (always 0).
 pub(super) const P_XLAT2: usize = 5;
 pub(super) const P_SLOW_CBV: usize = 6;
 pub(super) const P_NULL: usize = 9;
@@ -404,14 +404,16 @@ static CYC_PATH_N: [[AtomicU64; N_PATHS]; 2] =
     [const { [const { AtomicU64::new(0) }; N_PATHS] }; 2];
 
 std::thread_local! {
-    static SYNC_METERS: std::cell::Cell<(SyncMeters, u64)> =
-        std::cell::Cell::new((SyncMeters::default(), 0));
+    /// This thread's meters not flushed yet, and their records.
+    static SYNC_METERS: std::cell::RefCell<(SyncMeters, u64)> =
+        std::cell::RefCell::new((SyncMeters::default(), 0));
 }
 
 pub(super) fn flush_meters(m: &SyncMeters) {
     let n: u64 = m.paths.iter().sum();
     let _ = SYNC_METERS.try_with(|c| {
-        let (mut acc, mut since) = c.get();
+        // Added to in place: the meters are ~1 KB, and a page ends here.
+        let (acc, since) = &mut *c.borrow_mut();
         for (a, v) in acc.paths.iter_mut().zip(m.paths) {
             *a += v;
         }
@@ -435,8 +437,8 @@ pub(super) fn flush_meters(m: &SyncMeters) {
             }
             acc.cyc_on = true;
         }
-        since += n.max(1);
-        if since >= 1 << 16 {
+        *since += n.max(1);
+        if *since >= 1 << 16 {
             if acc.cyc_on {
                 st_flush();
                 for v in 0..2 {
@@ -469,9 +471,8 @@ pub(super) fn flush_meters(m: &SyncMeters) {
                     g.fetch_add(v, Relaxed);
                 }
             }
-            since = 0;
+            *since = 0;
         }
-        c.set((acc, since));
     });
 }
 

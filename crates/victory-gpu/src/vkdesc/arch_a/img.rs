@@ -129,12 +129,12 @@ pub(super) const I_NAMED: usize = 7;
 pub(super) const I_PLACED: usize = 8;
 pub(super) const I_AGED: usize = 9;
 pub(super) const I_N: usize = 10;
-pub(super) static ICOUNTS: [AtomicU64; I_N] = [const { AtomicU64::new(0) }; I_N];
+pub(super) static ICOUNTS: ShardedSet<I_N> = ShardedSet::new();
 
 #[inline]
 fn icount(i: usize, n: u64) {
     if n != 0 {
-        ICOUNTS[i].fetch_add(n, Relaxed);
+        ICOUNTS.add(i, n);
     }
 }
 
@@ -268,7 +268,7 @@ fn bytes16(d: &victory_vk::desc::DescBytes) -> Option<[u8; 16]> {
 
 /// The next version after `v` (never 0: the table's zeroed state).
 #[inline]
-fn next_ver(v: u32) -> u32 {
+pub(super) fn next_ver(v: u32) -> u32 {
     match v.wrapping_add(1) & IMG_VER_MASK {
         0 => 1,
         n => n,

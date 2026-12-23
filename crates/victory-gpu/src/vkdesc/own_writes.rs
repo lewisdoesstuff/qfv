@@ -68,32 +68,44 @@ pub(crate) fn own_write(at: u64, bytes: &[u8]) -> bool {
     if !own_writes_on() {
         return false;
     }
-    let end = at.saturating_add(bytes.len() as u64);
-    for p in &OWN_WRITES {
+    own_map(at, bytes.len()).is_some_and(|o| write_through(&o, at, bytes))
+}
+
+/// An own-store map: one of the `Arc`s [`heap_made`] leaked, borrowed for
+/// good (never dropped, so its count never moves).
+type OwnMap = std::mem::ManuallyDrop<std::sync::Arc<victory_mem::guard::OwnWrites>>;
+
+/// The own-store map of the heap that `[at, at + len)` lies in whole.
+fn own_map(at: u64, len: usize) -> Option<OwnMap> {
+    let end = at.saturating_add(len as u64);
+    OWN_WRITES.iter().find_map(|p| {
         let o = p.load(std::sync::atomic::Ordering::Acquire);
         if o.is_null() {
-            continue;
+            return None;
         }
         // SAFETY: a leaked `Arc` ([`heap_made`]): never freed.
         let o = std::mem::ManuallyDrop::new(unsafe { std::sync::Arc::from_raw(o.cast_const()) });
         let r = o.range();
-        if at >= r.start && end <= r.end {
-            return active().is_some_and(|b| b.engine.write_own(&o, at, bytes));
-        }
-    }
-    false
+        (at >= r.start && end <= r.end).then_some(o)
+    })
+}
+
+/// [`own_write`] through the map already found.
+fn write_through(o: &OwnMap, at: u64, bytes: &[u8]) -> bool {
+    active().is_some_and(|b| b.engine.write_own(o, at, bytes))
 }
 
 /// Our own `CopyDescriptorsSimple` of `len` bytes from `src` to `dst`
-/// through [`own_write`]: the source is read first (into a buffer of this
+/// as [`own_write`] stores: the source is read first (into a buffer of this
 /// thread's), then stored. `Some(true)`: copied past the watch; `Some(false)`:
-/// copied at the title address from that buffer (a page [`own_write`] left
-/// to it; the source may overlap what it stored); `None`: nothing done, the
-/// caller copies.
+/// copied at the title address from that buffer (a page [`own_write`] leaves
+/// to its caller; the source may overlap what it stored); `None`: nothing
+/// done, the caller copies.
 pub(crate) fn own_copy(dst: u64, src: u64, len: usize) -> Option<bool> {
-    if len == 0 || !own_writes_on() || !own_covers(dst, len) {
+    if len == 0 || !own_writes_on() {
         return None;
     }
+    let map = own_map(dst, len)?;
     std::thread_local! {
         static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -107,7 +119,7 @@ pub(crate) fn own_copy(dst: u64, src: u64, len: usize) -> Option<bool> {
             std::ptr::copy_nonoverlapping(src as *const u8, b.as_mut_ptr(), len);
             b.set_len(len);
         }
-        if own_write(dst, &b) {
+        if write_through(&map, dst, &b) {
             return Some(true);
         }
         // SAFETY: the title's destination slots, `len` bytes (as the plain
@@ -119,28 +131,15 @@ pub(crate) fn own_copy(dst: u64, src: u64, len: usize) -> Option<bool> {
     .flatten()
 }
 
-/// Whether `[at, at + len)` lies in a heap with an own-store map.
-fn own_covers(at: u64, len: usize) -> bool {
-    let end = at.saturating_add(len as u64);
-    OWN_WRITES.iter().any(|p| {
-        let o = p.load(std::sync::atomic::Ordering::Acquire);
-        // SAFETY: a leaked `Arc` ([`heap_made`]): never freed.
-        !o.is_null() && {
-            let r = unsafe { &*o }.range();
-            at >= r.start && end <= r.end
-        }
-    })
-}
-
 /// After an own copy ([`own_copy`]) that [`copy_views`] took: what the page
-/// walk would have done for its `count` destination slots at `dst` (`step`
-/// bytes each), which no fault sends it to now. A slot whose record is the
+/// walk would have done for its `count` destination slots at `dst` (`ends`'
+/// `to`; `step` bytes each), which no fault sends it to now. A slot whose record is the
 /// one it last saw re-stamps its texture's use (residency); one whose record
 /// is not (the copy carried a source's last-seen record, but the title wrote
 /// that source since and no sync has read it yet) is mirrored from its bytes
 /// now ([`sync_record_with_snap`]).
-pub(crate) fn own_copied(dst: u64, count_: u32, step: u64) {
-    let Some((heap, to)) = crate::descriptor::shader_slot(dst) else {
+pub(crate) fn own_copied(ends: &CopyEnds<'_>, dst: u64, count_: u32, step: u64) {
+    let Some((heap, to)) = ends.to else {
         return;
     };
     // Wave H2b: hoist heap claim/table/residency lookups out of the per-slot

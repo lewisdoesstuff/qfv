@@ -163,9 +163,9 @@ pub(super) enum At {
     Locked,
     /// A constant buffer view, from its record words.
     Constant,
-    /// A placed view's shape from [`QUICK`].
+    /// A placed view's shape from the shared table.
     ShapeKept,
-    /// A placed view's shape looked up under the lock.
+    /// A placed view of a shape not in it, looked up under the lock.
     ShapeLocked,
     /// No view: another kind, or an entry gone.
     Other,

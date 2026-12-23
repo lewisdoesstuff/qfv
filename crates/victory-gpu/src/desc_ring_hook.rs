@@ -1,8 +1,8 @@
 //! The title's two dynamic descriptor-table builders hooked, so the
 //! descriptor sync can learn the written pages of the 0x8404 ring's overlap
 //! with the shader-visible view heap without `GetWriteWatch`
-//! (`VICTORY_VK_DESC_RING_HOOK_VERIFY`, `VICTORY_VK_DESC_RING_NO_WW`; both
-//! off; Track 2a part B, 12-15).
+//! (`VICTORY_VK_DESC_RING_NO_WW`, on unless `=0`;
+//! `VICTORY_VK_DESC_RING_HOOK_VERIFY`, off; Track 2a part B, 12-15).
 //!
 //! **Why.** The overlap (27 MiB, ~6,900 pages) is asked about with
 //! `GetWriteWatch` at every descriptor take (the submit thread's own take
@@ -65,11 +65,11 @@
 //!   first 16 missed pages are logged with their first nonzero slot. The
 //!   static prefix of the heap (outside the ring, under the memory engine's
 //!   CPU watch) is compared the same way (`static:`).
-//! - `VICTORY_VK_DESC_RING_NO_WW=1` (A/B-flippable): the ring overlap's
-//!   written pages come from the bitset alone; `GetWriteWatch` is not asked
-//!   about the overlap by the descriptor sync. Refused (as before) unless
-//!   both builders are in, the heap is the one the bitset covers, and the
-//!   descriptor feed (`VICTORY_VK_DESC_FEED*`) is off. Only after a VERIFY
+//! - `VICTORY_VK_DESC_RING_NO_WW` (on unless `=0`; A/B-flippable): the ring
+//!   overlap's written pages come from the bitset alone; `GetWriteWatch` is
+//!   not asked about the overlap by the descriptor sync. Refused (as before)
+//!   unless both builders are in, the heap is the one the bitset covers, and
+//!   the descriptor feed (`VICTORY_VK_DESC_FEED*`) is off. Only after a VERIFY
 //!   run shows `missed_changed=0`.
 //!
 //! **The VRAM copy is not touched.** The ring's write watch is one kernel
@@ -85,6 +85,8 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+
+use crate::sharded::Sharded;
 
 const VERIFY: &str = "VICTORY_VK_DESC_RING_HOOK_VERIFY";
 const NO_WW: &str = "VICTORY_VK_DESC_RING_NO_WW";
@@ -1080,33 +1082,6 @@ pub(crate) fn verify_static(start: usize, end: usize, ranges: &mut Vec<(usize, u
 }
 
 // ---- counters and the line ---------------------------------------------------
-
-/// A counter added to from many threads: one cache line each of 16 slots.
-struct Sharded([Padded; 16]);
-
-#[repr(align(64))]
-struct Padded(AtomicU64);
-
-impl Sharded {
-    const fn new() -> Self {
-        Sharded([const { Padded(AtomicU64::new(0)) }; 16])
-    }
-
-    fn add(&self, n: u64) {
-        std::thread_local! {
-            static SLOT: usize = {
-                static NEXT: AtomicUsize = AtomicUsize::new(0);
-                NEXT.fetch_add(1, Relaxed) & 15
-            };
-        }
-        let i = SLOT.try_with(|s| *s).unwrap_or(0);
-        self.0[i].0.fetch_add(n, Relaxed);
-    }
-
-    fn take(&self) -> u64 {
-        self.0.iter().map(|p| p.0.swap(0, Relaxed)).sum()
-    }
-}
 
 static BUILDS: [Sharded; 2] = [const { Sharded::new() }; 2];
 static API_WRITES: Sharded = Sharded::new();

@@ -69,7 +69,7 @@ fn vk_cpu_arch_a_only_plain_cpu_state_is_handed_to_the_card() {
         assert!(!handable(code(NullKind::SampledImage), 0, texel));
         assert!(!handable(code(NullKind::StorageImage), 0, texel));
         assert!(!handable(code(NullKind::UniformTexel), 0, texel));
-        assert!(!handable(code(NullKind::Storage) | HAS_REC, 0, texel));
+        assert!(!handable(code(NullKind::Storage) | HAS_ACCEL, 0, texel));
         assert!(!handable(
             code(NullKind::SampledImage) | HAS_ACCEL,
             0,
@@ -81,19 +81,18 @@ fn vk_cpu_arch_a_only_plain_cpu_state_is_handed_to_the_card() {
     let typed = code(NullKind::Storage) | HAS_TEXEL | HAS_STRIDE;
     assert!(!handable(typed, 0, false));
     assert!(handable(typed, 0, true));
-    assert!(!handable(typed | HAS_REC, 0, true));
+    assert!(!handable(typed | HAS_ACCEL, 0, true));
 }
 
 #[test]
 fn vk_cpu_arch_a_a_plain_image_slot_is_handed_over_once_let_go_of() {
     // Fix 1b: sampled and storage images (pinned or not) are let go of
-    // and handed over; texel, BDA record and structure state is not.
+    // and handed over; texel and structure state is not.
     assert!(image_plain(code(NullKind::SampledImage)));
     assert!(image_plain(code(NullKind::StorageImage)));
     assert!(image_plain(code(NullKind::SampledImage) | HAS_TITLE));
     assert!(!image_plain(code(NullKind::SampledImage) | HAS_ACCEL));
     assert!(!image_plain(code(NullKind::StorageImage) | HAS_TEXEL));
-    assert!(!image_plain(code(NullKind::SampledImage) | HAS_REC));
     assert!(!image_plain(code(NullKind::Storage)));
     assert!(!image_plain(code(NullKind::UniformTexel)));
     assert!(!image_plain(0));
@@ -110,7 +109,7 @@ fn vk_cpu_arch_a_a_plain_image_slot_is_handed_over_once_let_go_of() {
 
 #[test]
 fn vk_cpu_arch_a_cpu_items_keep_slot_order_and_what_was_decoded() {
-    let mut c = Cpu::default();
+    let mut c = Cpu::new();
     c.push(7, Some(([1, 2, 3], 9)));
     c.push(8, None);
     c.push(130, Some(([4, 5, 6], 11)));
@@ -284,4 +283,61 @@ fn vk_cpu_arch_a_placed_parts_split_as_the_card_does() {
         (payload >> 32) as u32 | 2 << 30,
     ];
     assert_eq!(crate::descriptor::placed_parts(words), (base, 5));
+}
+
+/// The image table's versions run 1 ..= the mask, then 1 again: never 0, the
+/// zeroed table's.
+#[test]
+fn vk_cpu_arch_a_an_image_version_is_never_zero() {
+    let mask = victory_vk::desc::xlat::IMG_VER_MASK;
+    assert_eq!(img::next_ver(0), 1);
+    assert_eq!(img::next_ver(1), 2);
+    assert_eq!(img::next_ver(mask - 1), mask);
+    assert_eq!(img::next_ver(mask), 1);
+    assert_eq!(img::next_ver(u32::MAX), 1);
+}
+
+/// A view the CPU has "for a while" is asked for again once a frame and no
+/// more; one not known yet, always; one the CPU has for good, never.
+#[test]
+fn vk_cpu_arch_a_a_view_is_asked_for_again_once_a_frame() {
+    use super::classify::{D_CARD, D_OTHER};
+    // An entry of the table no other test uses.
+    let i = victory_vk::desc::xlat::DICT_CAP as u32 - 1;
+    let again = D_IMG | u64::from(img::W_AGAIN) << 2;
+    for frame in [1000, 1001, 1002] {
+        assert!(img::asked_again(again, i, frame), "first in {frame}");
+        assert!(!img::asked_again(again, i, frame), "again in {frame}");
+        assert!(!img::asked_again(again, i, frame));
+    }
+    for _ in 0..2 {
+        assert!(img::asked_again(0, i, 1002), "nothing known of it");
+        assert!(!img::asked_again(D_IMG, i, 1003), "an image's for good");
+        assert!(!img::asked_again(D_CARD, i, 1003));
+        assert!(!img::asked_again(D_OTHER, i, 1003));
+    }
+    assert!(img::asked_again(again, i, 1003), "the others left no mark");
+}
+
+/// A staging's list goes back to the thread empty, with its memory, unless a
+/// whole table's copy made it long.
+#[test]
+fn vk_cpu_arch_a_a_page_reuses_the_last_ones_list() {
+    let fill = |n: u32| {
+        let mut c = Cpu::new();
+        assert!(c.items.is_empty());
+        for s in 0..n {
+            c.push(s, None);
+        }
+        (c.items.as_ptr(), c.items.capacity())
+    };
+    let first = fill(100);
+    assert_eq!(fill(100), first, "the same memory");
+    // One made while another is in use has its own.
+    let outer = Cpu::new();
+    assert_ne!(fill(100).0, first.0);
+    drop(outer);
+    assert_eq!(fill(100), first);
+    fill(3 * w31::LIST as u32);
+    assert!(Cpu::new().items.capacity() <= w31::LIST);
 }

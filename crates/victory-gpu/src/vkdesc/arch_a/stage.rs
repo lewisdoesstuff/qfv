@@ -6,11 +6,11 @@
 use super::*;
 
 /// Whether a CPU slot of kind byte `k` holds a plain image (sampled or
-/// storage; no texel, BDA record or structure): a buffer view over it is
+/// storage; no texel or structure): a buffer view over it is
 /// handed to the card once the image is let go of ([`let_image_go`]).
 #[inline]
 pub(super) fn image_plain(k: u8) -> bool {
-    k & (HAS_TEXEL | HAS_REC | HAS_ACCEL) == 0 && matches!(k & 0x07, 1 | 2)
+    k & (HAS_TEXEL | HAS_ACCEL) == 0 && matches!(k & 0x07, 1 | 2)
 }
 
 /// [`stage`]'s pre-pass (`hand`): of slots `first..first + n` (`rec(k)`:
@@ -145,12 +145,38 @@ pub(super) fn words32(r: &[u8; 32]) -> [u32; 3] {
 /// The CPU's slots of a staging, in slot order: each with its words and
 /// fingerprint when the pre-filter decoded them (else zeros: read again;
 /// only past the card's slots, outside [`Listed`]'s decoded range).
-#[derive(Default)]
+///
+/// A page makes one, so its memory goes back to the thread for the next.
 pub(super) struct Cpu {
     pub(super) items: Vec<w31::W31Item>,
 }
 
+/// The longest list whose memory a thread keeps: a run of pages' (only the
+/// copy of a whole table is longer).
+const CPU_KEEP: usize = w31::LIST;
+
+std::thread_local! {
+    static CPU_SPARE: Cell<Vec<w31::W31Item>> = const { Cell::new(Vec::new()) };
+}
+
+impl Drop for Cpu {
+    fn drop(&mut self) {
+        let mut items = std::mem::take(&mut self.items);
+        if items.capacity() <= CPU_KEEP {
+            items.clear();
+            let _ = CPU_SPARE.try_with(|s| s.set(items));
+        }
+    }
+}
+
 impl Cpu {
+    /// An empty list.
+    pub(super) fn new() -> Self {
+        Cpu {
+            items: CPU_SPARE.try_with(Cell::take).unwrap_or_default(),
+        }
+    }
+
     #[inline]
     pub(super) fn push(&mut self, slot: u32, decoded: Option<([u32; 3], u64)>) {
         let (words, fp) = decoded.unwrap_or(([0; 3], 0));

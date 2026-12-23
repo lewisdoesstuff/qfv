@@ -856,7 +856,7 @@ fn put_buffer(b: &Backend, slot: u32, d: &BufferDesc, title: Option<victory_mem:
 }
 
 /// Writes `view` into view-table slot `slot` as the slot path writes a title
-/// slot (`write_view_out`, without BDA records): bindings 0-2 and the
+/// slot (`write_view_out`): bindings 0-2 and the
 /// record's stride and address.
 fn translate(b: &Backend, slot: u32, view: &View, pre: &Pre<'_>) -> Out {
     let texel_array = b.heap.has_texel_array();

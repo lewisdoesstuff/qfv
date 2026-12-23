@@ -158,14 +158,9 @@ impl xlat2::Pack for TexXlat {
     }
 }
 
-/// The process's XLAT-2 texture cache (view table entries only).
-pub(super) static XLAT2_TEX: xlat2::DenseXlat = xlat2::DenseXlat::new();
-
-/// Texture views are in XLAT-2 (always: what was kept is checked against the
+/// The process's XLAT-2 texture cache (what was kept is checked against the
 /// texture at each hit).
-pub(super) fn xlat2_tex_on() -> bool {
-    true
-}
+pub(super) static XLAT2_TEX: xlat2::DenseXlat = xlat2::DenseXlat::new();
 
 /// Wave 11B: `VICTORY_VK_XLAT2_TEXEL` (default on; `0`: off, as before):
 /// typed buffer views written with the texel array (a storage descriptor
@@ -181,12 +176,12 @@ pub(super) fn xlat2_texel_on() -> bool {
 
 /// Whether a slot whose kind byte is `before_raw` can take a [`TexXlat`]
 /// without the slow path: it pins no title range and has no texel
-/// descriptor, BDA record or acceleration structure (an image or a buffer
+/// descriptor or acceleration structure (an image or a buffer
 /// before is fine: the hit moves the view index and the reverse map as the
 /// full path does; a strides entry is cleared by the caller).
 #[inline]
 pub(super) fn tex_xlat_plain_before(before_raw: u8) -> bool {
-    before_raw & (HAS_TITLE | HAS_TEXEL | HAS_REC | HAS_ACCEL) == 0
+    before_raw & (HAS_TITLE | HAS_TEXEL | HAS_ACCEL) == 0
 }
 
 /// Why a kept texture translation was not written.

@@ -1,4 +1,4 @@
-//! XLAT-2 (T2.1, `VICTORY_VK_XLAT2=1`): the translated-record cache, one
+//! XLAT-2 (T2.1): the translated-record cache, one
 //! for the process, read without a lock.
 //!
 //! A view record is `[tag, i, generation]`; what the sync writes for it
@@ -9,8 +9,8 @@
 //! the address table's sequence number it was made in. It holds while the
 //! key matches and no region of its span changed since
 //! (`victory_vk::addr::epoch`), across every thread and every new address
-//! snapshot that leaves the span alone (the per-thread `XLAT` dropped all on
-//! each).
+//! snapshot that leaves the span alone (the per-thread cache before it
+//! dropped all on each).
 //!
 //! Each entry is a seqlock: readers take no lock and retry nothing (a torn
 //! or busy entry is a miss); a writer that finds the entry busy skips it.

@@ -227,7 +227,7 @@ pub(crate) fn is_placed_texture(words: [u32; 3]) -> bool {
 
 /// vk-desc-sync-opt (uProf 1737: `view_at` IPC 0.59): every shape of
 /// [`Views::shapes`], by number, readable without the lock or a thread's
-/// [`QUICK`]: a shape is never changed or removed once numbered, so each
+/// table of its own: a shape is never changed or removed once numbered, so each
 /// cell is set once ([`publish_shape`], under the write lock, before a
 /// record can name it) and read through its `OnceLock`'s `Acquire`. One
 /// table for every thread (the per-thread copies were ~475 KB each); chunks

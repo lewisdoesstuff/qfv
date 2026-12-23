@@ -11,7 +11,7 @@ pub(crate) fn log_10s(b: &Backend) {
     if xl::verify_requested() {
         verify_check(b, heap_start());
     }
-    let c: [u64; N] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let c = COUNTS.take();
     let card = xg.take_stats();
     let core = victory_vk::desc::gpu::take_counts();
     let ar = xg.arena_counts();
@@ -65,7 +65,7 @@ pub(crate) fn log_10s(b: &Backend) {
         c[C_LEAVE_BATCHES],
     );
     // V4: texture views on the card, the pre-filter's split, the book.
-    let ic: [u64; img::I_N] = std::array::from_fn(|i| img::ICOUNTS[i].swap(0, Relaxed));
+    let ic = img::ICOUNTS.take();
     let (live, dead, unordered) = img::sizes();
     let pf_loop = c[C_PREFILTER_NS]
         .saturating_sub(c[C_PF_IMG_NS])

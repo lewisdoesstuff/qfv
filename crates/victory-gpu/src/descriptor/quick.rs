@@ -94,10 +94,10 @@ pub(super) fn set_live(i: u32, generation: u32) {
     unsafe { &(*chunk)[i as usize % LIVE_CHUNK] }.store(generation, Release);
 }
 
-/// Slots of each thread's [`QUICK`]: entries and shapes, by number.
+/// Slots of each thread's [`QUICK`], by the entry's number.
 const QUICK_SLOTS: usize = 1024;
 
-/// Slots of the tagged halves of [`QUICK`] ([`view_tags`]).
+/// Slots of the tagged half of [`QUICK`] ([`view_tags`]).
 const TAG_SLOTS: usize = 4096;
 
 /// Whether a thread's [`QUICK`] keeps what it looked up as tags apart from
@@ -112,19 +112,14 @@ pub(super) fn view_tags() -> bool {
 }
 
 /// What a thread looked up lately: views of entries (entry, generation,
-/// view) and shapes of placed views (number, shape), by number.
+/// view), by number.
 #[derive(Default)]
 pub(super) struct Quick {
     pub(super) entries: Vec<Option<(u32, u32, View)>>,
-    pub(super) shapes: Vec<Option<(u32, Shape)>>,
     /// With [`view_tags`]: per slot, `generation << 32 | entry` (0: none;
     /// generations start at 1), and the view.
     entry_tags: Vec<u64>,
     entry_views: Vec<View>,
-    /// With [`view_tags`]: per slot, the shape's number + 1 (0: none), and
-    /// the shape.
-    shape_tags: Vec<u32>,
-    shape_views: Vec<Shape>,
 }
 
 impl Quick {
@@ -132,8 +127,6 @@ impl Quick {
         if self.entry_tags.is_empty() {
             self.entry_tags = vec![0; TAG_SLOTS];
             self.entry_views = vec![View::Constant(0, 0); TAG_SLOTS];
-            self.shape_tags = vec![0; TAG_SLOTS];
-            self.shape_views = vec![(false, [0; 14], [0; 14]); TAG_SLOTS];
         }
     }
 }
@@ -203,77 +196,14 @@ pub(super) fn entry_tagged(i: u32, generation: u32) -> Option<View> {
     Some(view)
 }
 
-/// [`placed_quick`] with [`view_tags`].
-pub(super) fn placed_tagged(i: u32, generation: u32) -> Option<View> {
-    let n = (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32;
-    let slot = n as usize % TAG_SLOTS;
-    let shape = QUICK
-        .try_with(|q| {
-            let q = q.borrow();
-            (q.shape_tags.get(slot) == Some(&(n + 1))).then(|| q.shape_views[slot])
-        })
-        .ok()
-        .flatten();
-    let shape = match shape {
-        Some(shape) => {
-            count_view_at(At::ShapeKept);
-            shape
-        }
-        None => {
-            count_view_at(At::ShapeLocked);
-            let shape = *views_read().shapes.get(n as usize)?;
-            let _ = QUICK.try_with(|q| {
-                if let Ok(mut q) = q.try_borrow_mut() {
-                    q.tagged();
-                    q.shape_tags[slot] = n + 1;
-                    q.shape_views[slot] = shape;
-                }
-            });
-            shape
-        }
-    };
-    Some(placed_view(&shape, i, generation))
-}
-
-/// [`Views::placed_of`] with [`views_quick`]: the shape from this thread's
-/// [`QUICK`] if it has it (a shape never changes).
+/// [`Views::placed_of`] with [`views_quick`]: the shape from the shared table
+/// (no thread-local, no lock), where every numbered one is before a record
+/// can name it. A number no shape has yet is asked for under the lock.
 pub(super) fn placed_quick(i: u32, generation: u32) -> Option<View> {
-    // The shared shapes first (no thread-local, no lock). Every numbered
-    // shape is there; the paths below stay for one that is not.
     if let Some(shape) = shape_shared(payload(i, generation) >> PLACED_ADDRESS_BITS) {
         count_view_at(At::ShapeKept);
         return Some(placed_view(shape, i, generation));
     }
-    if view_tags() {
-        return placed_tagged(i, generation);
-    }
-    let n = (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32;
-    let slot = n as usize % QUICK_SLOTS;
-    let shape = QUICK
-        .try_with(|q| match q.borrow().shapes.get(slot) {
-            Some(Some((at, shape))) if *at == n => Some(*shape),
-            _ => None,
-        })
-        .ok()
-        .flatten();
-    let shape = match shape {
-        Some(shape) => {
-            count_view_at(At::ShapeKept);
-            shape
-        }
-        None => {
-            count_view_at(At::ShapeLocked);
-            let shape = *views_read().shapes.get(n as usize)?;
-            let _ = QUICK.try_with(|q| {
-                if let Ok(mut q) = q.try_borrow_mut() {
-                    if q.shapes.is_empty() {
-                        q.shapes.resize(QUICK_SLOTS, None);
-                    }
-                    q.shapes[slot] = Some((n, shape));
-                }
-            });
-            shape
-        }
-    };
-    Some(placed_view(&shape, i, generation))
+    count_view_at(At::ShapeLocked);
+    views_read().placed_of(i, generation)
 }

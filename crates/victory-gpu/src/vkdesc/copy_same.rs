@@ -29,7 +29,7 @@ const STEP: u64 = 32;
 
 /// Calls looked at, calls skipped, and the others by the first slot that
 /// differs: its bytes, its last seen record or kind, a slot of the card's.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COUNTS: ShardedSet<5> = ShardedSet::new();
 const ASKED: usize = 0;
 const SKIPPED: usize = 1;
 const BYTES: usize = 2;
@@ -42,7 +42,7 @@ fn on() -> bool {
 
 /// The counts since the last call (the 10 s line).
 pub(crate) fn take_counts() -> [u64; 5] {
-    std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed))
+    COUNTS.take()
 }
 
 /// What a slot pair is.
@@ -77,22 +77,18 @@ fn pair(d: &SlotMeta, s: &SlotMeta, db: [u64; 4], sb: [u64; 4]) -> Pair {
 }
 
 /// Whether the copy of `count_` descriptors of `kind` from `src` to `dst`
-/// changes nothing (its textures' use is stamped then): the caller is done.
-/// `false`: not a copy inside the view heap, or not known to change nothing.
-pub(crate) fn same(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
+/// (at `ends`) changes nothing (its textures' use is stamped then): the
+/// caller is done. `false`: not a copy inside the view heap, or not known to
+/// change nothing.
+pub(crate) fn same(ends: &CopyEnds<'_>, kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     if kind != 0 || count_ == 0 || count_ > MOST || !on() {
         return false;
     }
-    let Some((heap, to)) = crate::descriptor::shader_slot(dst) else {
+    let (Some((heap, to)), Some((other, from))) = (ends.to, ends.from) else {
         return false;
     };
-    if heap.samplers() || !claimed(heap as *const Heap as usize, false) {
-        return false;
-    }
-    let Some((other, from)) = crate::descriptor::shader_slot(src) else {
-        return false;
-    };
-    if !std::ptr::eq(heap, other) {
+    let at = heap as *const Heap as usize;
+    if heap.samplers() || !std::ptr::eq(heap, other) || !claimed(at, false) {
         return false;
     }
     let Some(b) = active() else { return false };
@@ -103,7 +99,7 @@ pub(crate) fn same(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     ) else {
         return false;
     };
-    COUNTS[ASKED].fetch_add(1, Relaxed);
+    COUNTS.add(ASKED, 1);
     let mut due = [0u32; MOST as usize];
     for (i, (d, s)) in ds.iter().zip(ss).enumerate() {
         let at = i as u64 * STEP;
@@ -118,20 +114,20 @@ pub(crate) fn same(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
         match pair(d, s, db, sb) {
             Pair::Same(tex) => due[i] = tex,
             Pair::Bytes => {
-                COUNTS[BYTES].fetch_add(1, Relaxed);
+                COUNTS.add(BYTES, 1);
                 return false;
             }
             Pair::State => {
-                COUNTS[STATE].fetch_add(1, Relaxed);
+                COUNTS.add(STATE, 1);
                 return false;
             }
         }
         if arch_a::gpu_owned(b, to + i as u32) || arch_a::gpu_owned(b, from + i as u32) {
-            COUNTS[CARD].fetch_add(1, Relaxed);
+            COUNTS.add(CARD, 1);
             return false;
         }
     }
-    COUNTS[SKIPPED].fetch_add(1, Relaxed);
+    COUNTS.add(SKIPPED, 1);
     if crate::vk_tex::residency_on() {
         let frame = crate::frame::current() as u32;
         let mut last = 0;

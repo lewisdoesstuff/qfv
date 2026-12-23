@@ -76,7 +76,9 @@ pub(super) fn table(samplers: bool) -> &'static Table {
     })
 }
 
-/// The samplers written, by slot (a sampler heap cannot be read back).
+/// The samplers written, by slot, for the tests (a sampler heap cannot be
+/// read back).
+#[cfg(test)]
 pub(super) fn held() -> &'static Mutex<HashMap<u32, SamplerDesc>> {
     static HELD: OnceLock<Mutex<HashMap<u32, SamplerDesc>>> = OnceLock::new();
     HELD.get_or_init(Mutex::default)
@@ -115,10 +117,12 @@ pub(crate) fn heap_made(
     // A new heap starts with no record seen.
     let t = table(samplers);
     t.slots.iter().for_each(|s| s.seen.store(0, Relaxed));
+    if !samplers {
+        release_slots();
+    }
+    #[cfg(test)]
     if samplers {
         held().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    } else {
-        release_slots();
     }
     let watched = match (tracked, placed, active()) {
         (false, Some(range), Some(b)) => {

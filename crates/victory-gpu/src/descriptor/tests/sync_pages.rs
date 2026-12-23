@@ -1,0 +1,103 @@
+//! How the sync's written ranges become pages, and which are the ring's.
+
+use super::*;
+use crate::vram_home::{DESC_FED, DESC_PAGE, DESC_REST};
+use crate::watch::PAGE;
+
+const START: u64 = 0x5_0000_0100;
+const STEP: u64 = 32;
+const END: u64 = START + 4096 * STEP;
+
+fn pages_of(from: usize, to: usize, kind: u8) -> Vec<SyncPage> {
+    let mut work = Vec::new();
+    push_sync_pages(&mut work, 7, START, END, STEP, from, to, kind);
+    work
+}
+
+/// The pieces of a written range follow one another without a gap from its
+/// start to its end, each in one page, and carry the heap they are of.
+#[test]
+fn a_written_range_is_cut_at_every_page_and_nowhere_else() {
+    let start = START as usize;
+    for (from, to) in [
+        (start, start + 1),
+        (start, start + PAGE),
+        (start + 17, start + 3 * PAGE + 5),
+        (
+            (start & !(PAGE - 1)) + PAGE,
+            (start & !(PAGE - 1)) + 2 * PAGE,
+        ),
+    ] {
+        for kind in [DESC_PAGE, DESC_REST] {
+            let work = pages_of(from, to, kind);
+            let mut at = from;
+            for p in &work {
+                assert_eq!((p.at, p.start, p.step, p.kind), (7, START, STEP, kind));
+                assert_eq!(p.from, at);
+                assert!(p.from < p.to);
+                assert_eq!(p.from / PAGE, (p.to - 1) / PAGE, "one page");
+                at = p.to;
+            }
+            assert_eq!(at, to, "all of it");
+            assert_eq!(work.len(), (to - 1) / PAGE - from / PAGE + 1);
+        }
+    }
+}
+
+/// A range the heap feed announced is grown to whole records first, inside
+/// the heap: each of its ends may be inside one.
+#[test]
+fn a_fed_range_holds_whole_records() {
+    let (start, end) = (START as usize, END as usize);
+    for (from, to, want) in [
+        (start + 40, start + 41, Some((start + 32, start + 64))),
+        (start + 32, start + 64, Some((start + 32, start + 64))),
+        (start - 100, start + 1, Some((start, start + 32))),
+        (end - 1, end + 100, Some((end - 32, end))),
+        (end, end + 64, None),
+        (start - 64, start, None),
+    ] {
+        let work = pages_of(from, to, DESC_FED);
+        let got = work.first().map(|p| (p.from, work[work.len() - 1].to));
+        assert_eq!(got, want, "{:#x}..{:#x}", from - start, to - start);
+    }
+}
+
+/// The pages outside the ring leave the work, those that touch it stay, both
+/// in the order they were in.
+#[test]
+fn the_rings_pages_stay_in_the_work() {
+    let page = |from: usize, to: usize| SyncPage {
+        at: 1,
+        start: 0,
+        step: STEP,
+        from,
+        to,
+        kind: DESC_PAGE,
+    };
+    let (ring, ring_end) = (0x10_0000, 0x20_0000);
+    let mut work = vec![
+        page(ring_end, ring_end + 64),
+        page(ring - 64, ring),
+        page(ring - 64, ring + 1),
+        page(ring, ring + 64),
+        page(ring_end - 1, ring_end + 64),
+        page(0, 64),
+        page(0, ring_end + 64),
+    ];
+    let out = take_outside(&mut work, ring, ring_end);
+    let ranges = |w: &[SyncPage]| w.iter().map(|p| (p.from, p.to)).collect::<Vec<_>>();
+    assert_eq!(
+        ranges(&out),
+        [(ring_end, ring_end + 64), (ring - 64, ring), (0, 64)]
+    );
+    assert_eq!(
+        ranges(&work),
+        [
+            (ring - 64, ring + 1),
+            (ring, ring + 64),
+            (ring_end - 1, ring_end + 64),
+            (0, ring_end + 64),
+        ]
+    );
+}

@@ -71,8 +71,6 @@ pub(super) fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
             let ch = SYNC_PAGE_SPLIT[2].swap(0, Relaxed) as f64 / 1e6;
             let ucc = SYNC_PAGE_SPLIT[3].swap(0, Relaxed);
             let chc = SYNC_PAGE_SPLIT[4].swap(0, Relaxed);
-            let xh = crate::vkdesc::XLAT_COUNTS[0].swap(0, Relaxed);
-            let xf = crate::vkdesc::XLAT_COUNTS[1].swap(0, Relaxed);
             // M5 and M6 (counts only).
             let xo = crate::vkdesc::xlat::OWNER_CHANGES.swap(0, Relaxed);
             let paths = crate::vkdesc::chg_paths_line();
@@ -307,7 +305,9 @@ pub(super) fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                 chg_cpu_ms = %format_args!("{ch:.0}"),
                 unch_slots = ucc,
                 chg_slots = chc,
-                xlat = %format_args!("{xh}/{xf}"),
+                // The per-thread cache XLAT-2 took over from (its field stays
+                // for what reads the line).
+                xlat = "0/0",
                 xlat_owner_changes = xo,
                 chg_paths = %paths,
                 view_split = %format_args!(
@@ -338,7 +338,7 @@ pub(super) fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                 key_big = kb,
                 "vk sync_heaps_vk split (10 s totals)"
             );
-            // XLAT-2's line (`VICTORY_VK_XLAT2=1`; nothing while never on).
+            // XLAT-2's line (nothing while it was never asked).
             if let Some(x2) = crate::vkdesc::xlat2_line() {
                 tracing::info!("xlat2: {x2} (10 s totals)");
             }

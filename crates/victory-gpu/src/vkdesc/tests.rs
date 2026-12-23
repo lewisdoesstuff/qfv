@@ -72,6 +72,7 @@ pub(super) static INJECTED_CPU_WRITES: Mutex<Vec<Range>> = Mutex::new(Vec::new()
 
 // WP-M17: a slot filled before a grow reads the new image after it (a
 // class B texture made with only its tail mapped; `slot_after_grow.rs`).
+mod shard_masks;
 mod slot_after_grow;
 
 mod audit;
@@ -79,6 +80,7 @@ mod gpu_textures;
 mod gpu_views;
 mod harness;
 mod looks;
+mod placed_inline;
 mod plans;
 mod rev_map;
 mod samplers;

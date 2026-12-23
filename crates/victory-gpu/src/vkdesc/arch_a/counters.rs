@@ -73,12 +73,12 @@ pub(super) const C_PF_IMG_NS: usize = 46;
 pub(super) const C_PF_LOCK_NS: usize = 47;
 pub(super) const C_PF_STAGE_NS: usize = 48;
 pub(super) const N: usize = 49;
-pub(super) static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+pub(super) static COUNTS: ShardedSet<N> = ShardedSet::new();
 
 #[inline]
 pub(super) fn add(i: usize, n: u64) {
     if n != 0 {
-        COUNTS[i].fetch_add(n, Relaxed);
+        COUNTS.add(i, n);
     }
 }
 

@@ -250,14 +250,7 @@ pub(super) fn sync_pf_ahead() -> u64 {
 /// prefetched. Hints only: nothing is read into the program but the record
 /// and its `seen`.
 #[inline(always)]
-pub(super) fn prefetch_ahead(
-    t: &Table,
-    page_bytes: &[u8],
-    from: usize,
-    handle: u64,
-    index: u64,
-    tex: bool,
-) {
+pub(super) fn prefetch_ahead(t: &Table, page_bytes: &[u8], from: usize, handle: u64, index: u64) {
     let Some(off) = (handle as usize).checked_sub(from) else {
         return;
     };
@@ -278,7 +271,7 @@ pub(super) fn prefetch_ahead(
             let key = crate::descriptor::record_key(words);
             // An image slot asks the texture cache first; the others the
             // buffer one.
-            if tex && matches!(meta.kind.load(Relaxed) & 0x07, 1 | 2) {
+            if matches!(meta.kind.load(Relaxed) & 0x07, 1 | 2) {
                 XLAT2_TEX.prefetch(at, key);
             } else {
                 XLAT2.prefetch(at, key);
@@ -299,17 +292,17 @@ pub(super) fn prefetch_ahead(
 /// it is known not to be the one seen there, so its meta's `seen` is not
 /// read and its words are not hashed again.
 #[inline(always)]
-pub(super) fn prefetch_listed_words(t: &Table, words: [u32; 3], index: u64, tex: bool) {
+pub(super) fn prefetch_listed_words(t: &Table, words: [u32; 3], index: u64) {
     if words[0] != crate::descriptor::VIEW_TAG {
         return;
     }
     match xlat2_at(words) {
         Some(at @ xlat2::At::Dense(i)) => {
             let key = crate::descriptor::record_key(words);
-            let image = tex
-                && t.slots
-                    .get(index as usize)
-                    .is_some_and(|meta| matches!(meta.kind.load(Relaxed) & 0x07, 1 | 2));
+            let image = t
+                .slots
+                .get(index as usize)
+                .is_some_and(|meta| matches!(meta.kind.load(Relaxed) & 0x07, 1 | 2));
             if image {
                 XLAT2_TEX.prefetch(at, key);
             } else {
@@ -319,7 +312,7 @@ pub(super) fn prefetch_listed_words(t: &Table, words: [u32; 3], index: u64, tex:
         }
         Some(at @ xlat2::At::Hashed) => {
             let key = crate::descriptor::record_key(words);
-            if tex && crate::descriptor::is_placed_texture(words) {
+            if crate::descriptor::is_placed_texture(words) {
                 XLAT2_TEX.prefetch(at, key);
             } else if !ring_placed_in(words, xlat2_ring_now()) {
                 // H18b-A: an upload ring view is never looked up.
@@ -331,19 +324,12 @@ pub(super) fn prefetch_listed_words(t: &Table, words: [u32; 3], index: u64, tex:
 }
 
 #[inline(always)]
-pub(super) fn prefetch_listed(
-    t: &Table,
-    page_bytes: &[u8],
-    from: usize,
-    handle: u64,
-    index: u64,
-    tex: bool,
-) {
+pub(super) fn prefetch_listed(t: &Table, page_bytes: &[u8], from: usize, handle: u64, index: u64) {
     let Some(off) = (handle as usize).checked_sub(from) else {
         return;
     };
     let Some(words) = page_bytes.get(off..off + 12).and_then(words_of) else {
         return;
     };
-    prefetch_listed_words(t, words, index, tex);
+    prefetch_listed_words(t, words, index);
 }

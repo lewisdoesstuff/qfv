@@ -84,29 +84,24 @@ pub(super) fn sync_page_body(
     let timed = view_split_on();
     let step_us = step as usize;
     let (mut unch_n, mut chg_n, mut extra_n, mut refused_n) = (0u64, 0u64, 0u64, 0u64);
-    // The translated-record cache (`Xlat`): view slots of the claimed heap,
-    // without the split's timers.
-    let xlat_ok = !samplers && !timed && is_claimed;
-    let (mut xlat_hits, mut xlat_fills) = (0u64, 0u64);
-    // XLAT-2 replaces the per-thread cache while on (the address epochs
-    // are stamped from the first page it is on).
-    let xlat2 = xlat_ok && xlat2_on();
-    // T2.1b: texture views too (`VICTORY_VK_XLAT2_TEX`, on with XLAT-2).
-    let xlat2_tex = xlat2 && xlat2_tex_on();
+    // The fast paths and the translated-record cache (XLAT-2) are for the
+    // view slots of the claimed heap, without the split's timers.
+    let fast = !samplers && !timed && is_claimed;
     // H18b-A: the upload ring, whose placed buffer views XLAT-2 neither
     // looks up nor keeps (`xlat2::xlat2_opt_on`).
-    let ring = if xlat2 { xlat2_ring_now() } else { None };
+    let ring = if fast { xlat2_ring_now() } else { None };
     // vk-desc-micro-opt: the wide apply (pinned, image and texel slots).
     let xlat_wide = xlat_wide_now();
     // Wave 11B: kept typed views are applied (off: a miss).
-    let texel_keep = xlat_ok && xlat2_texel_on();
-    if xlat2 && !victory_vk::addr::epoch::on() {
+    let texel_keep = fast && xlat2_texel_on();
+    // The address epochs are stamped from the first page on.
+    if fast && !victory_vk::addr::epoch::on() {
         victory_vk::addr::epoch::enable();
     }
     // Wave 35: constant views written where they are decoded, lasting nulls
     // kept by XLAT-2 ([`w35`]); off: as before. Its lasting nulls stay out
     // of the way of XLAT-2's checker.
-    let w35_on = xlat_ok && xlat2 && w35::on();
+    let w35_on = fast && w35::on();
     let w35_nulls = w35_on && xlat2_check_every() == 0;
     let mut w35c = [0u64; w35::N];
     // T3.1: kind-0 records the view table holds are skipped (one flag with
@@ -122,11 +117,7 @@ pub(super) fn sync_page_body(
     };
     // B4: plain buffer slots go to the card as ops, pushed at the page's
     // end (no lock is held across the CPU path's work).
-    let mut card = if !samplers && !timed && is_claimed {
-        gpu::Page::open(b)
-    } else {
-        None
-    };
+    let mut card = if fast { gpu::Page::open(b) } else { None };
     // vk-l3-desc-shrink (uProf 1710: this loop at IPC 0.60, L3/DRAM-miss
     // bound): the page's `SlotMeta`s (16 B, 4 a cache line; `seen` and `tex`
     // are both read on the unchanged path, so they stay together) are
@@ -156,7 +147,7 @@ pub(super) fn sync_page_body(
     // vk-desc-micro-opt: the record `pf_ahead` slots on, if it changed, has
     // its XLAT-2 entry and its entry's `LIVE` word prefetched (both random
     // reads of tables far past L2; the metas above are sequential).
-    let pf_ahead = if xlat2 && ab & AB_PF == 0 {
+    let pf_ahead = if fast && ab & AB_PF == 0 {
         sync_pf_ahead()
     } else {
         0
@@ -170,12 +161,9 @@ pub(super) fn sync_page_body(
     // Views of the CPU path (B4's card path and the split's timers: as
     // before).
     let mut w31_list = [const { std::mem::MaybeUninit::<w31::W31Item>::uninit() }; w31::LIST];
-    let w31_scan = if let Some(l) = listed {
+    let w31_scan = if let Some(l) = &listed {
         // True Architecture A: the pre-filter did the scan's records.
         let n = l.items.len().min(w31::LIST);
-        for (k, it) in l.items[..n].iter().enumerate() {
-            w31_list[k].write(*it);
-        }
         meta_pf = meta_end;
         shadow_pf = true;
         if heap_pf {
@@ -239,36 +227,44 @@ pub(super) fn sync_page_body(
     } else {
         None
     };
-    let w31_n = w31_scan.map(|s| s.n);
-    let rounds = w31_n.unwrap_or((indices.end - indices.start) as usize);
+    // The records the loop below runs over: those of the pre-filter or the
+    // scan (with the slots whose words are decoded), or every one.
+    let list: Option<(&[w31::W31Item], std::ops::Range<u32>)> = w31_scan.map(|s| {
+        let items = match listed {
+            Some(l) => &l.items[..s.n],
+            // SAFETY: the scan wrote the first `s.n` entries, and nothing
+            // writes the list after it.
+            None => unsafe { w31_list[..s.n].assume_init_ref() },
+        };
+        (items, s.scanned_lo..s.scanned_hi)
+    });
+    let rounds = list
+        .as_ref()
+        .map_or((indices.end - indices.start) as usize, |(items, _)| {
+            items.len()
+        });
     'records: for round in 0..rounds {
         let mut pre_decoded: Option<([u32; 3], u64)> = None;
-        let index = match w31_scan {
-            // SAFETY: the scan wrote the first `s.n` entries.
-            Some(s) => {
-                let n = s.n;
-                let k = round + w31::SHADOW_AHEAD;
-                if heap_pf && k < n {
-                    // SAFETY: as above (`k < n`).
-                    let ahead = unsafe { w31_list[k].assume_init() }.slot;
-                    b.heap.prefetch_slot(ahead);
+        let index = match &list {
+            Some((items, decoded)) => {
+                if heap_pf && let Some(ahead) = items.get(round + w31::SHADOW_AHEAD) {
+                    b.heap.prefetch_slot(ahead.slot);
                     if side_pf {
-                        prefetch_side(b, ahead);
+                        prefetch_side(b, ahead.slot);
                     }
                 }
-                if pf_ahead != 0 && round + (pf_ahead as usize) < n {
-                    // SAFETY: as above.
-                    let ahead = unsafe { w31_list[round + pf_ahead as usize].assume_init() };
-                    if ahead.slot >= s.scanned_lo && ahead.slot < s.scanned_hi {
-                        prefetch_listed_words(t, ahead.words, u64::from(ahead.slot), xlat2_tex);
+                if pf_ahead != 0
+                    && let Some(ahead) = items.get(round + pf_ahead as usize)
+                {
+                    let slot = u64::from(ahead.slot);
+                    if decoded.contains(&ahead.slot) {
+                        prefetch_listed_words(t, ahead.words, slot);
                     } else {
-                        let slot = u64::from(ahead.slot);
-                        prefetch_listed(t, page_bytes, from, start + slot * step, slot, xlat2_tex);
+                        prefetch_listed(t, page_bytes, from, start + slot * step, slot);
                     }
                 }
-                // SAFETY: `round < n`.
-                let item = unsafe { w31_list[round].assume_init() };
-                if item.slot >= s.scanned_lo && item.slot < s.scanned_hi {
+                let item = &items[round];
+                if decoded.contains(&item.slot) {
                     pre_decoded = Some((item.words, item.fp));
                 }
                 u64::from(item.slot)
@@ -288,20 +284,19 @@ pub(super) fn sync_page_body(
             }
             meta_pf += META_PER_LINE;
         }
-        if pf_ahead != 0 && w31_n.is_none() && index + pf_ahead < pf_end {
+        if pf_ahead != 0 && list.is_none() && index + pf_ahead < pf_end {
             prefetch_ahead(
                 t,
                 page_bytes,
                 from,
                 start + (index + pf_ahead) * step,
                 index + pf_ahead,
-                xlat2_tex,
             );
         }
         let (words, meta, fp) = if let Some((words, fp)) = pre_decoded {
             // Wave H12a: `w31::scan` already bounds-checked `index < t.slots.len()`,
             // decoded `words`, computed `fp`, and filtered unchanged/empty/lazy slots.
-            // SAFETY: `s.scanned_hi <= t.slots.len()` and `index < s.scanned_hi`.
+            // SAFETY: `decoded.end <= t.slots.len()` and `index < decoded.end`.
             let meta = unsafe { t.slots.get_unchecked(index as usize) };
             (words, meta, fp)
         } else {
@@ -406,9 +401,7 @@ pub(super) fn sync_page_body(
         // CBV path. Handles inline non-Section CBV overwrites, lock-free null
         // CBVs on plain slots (~580k/10s), and pre-resolved Section fallbacks
         // without re-decoding or re-resolving.
-        if !samplers
-            && !timed
-            && is_claimed
+        if fast
             && words[0] == crate::descriptor::VIEW_TAG
             && (words[2] >> 30) == 1
             && let Some((address, size)) = crate::descriptor::constant_addr_size(words)
@@ -522,34 +515,11 @@ pub(super) fn sync_page_body(
             m.hit(P_UNCLAIMED);
             continue;
         }
-        // Wave 35: timed/sampler-exempt fallback when `cbv_slot` was skipped above.
-        if w35_on
-            && (samplers || timed)
-            && (index as u32) < b.heap.slots
-            && let Some((address, size)) = crate::descriptor::constant_addr_size(words)
-        {
-            let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
-            let mut ops = w35::BackendOps::new(b, snap.as_deref_mut());
-            let (after, wrote) = w35::cbv_slot(&mut ops, index as u32, before_raw, address, size);
-            meta.kind.store(after, std::sync::atomic::Ordering::Release);
-            w35c[w35::NEG_HITS] += ops.neg_hits;
-            w35c[w35::CBV_FAST] += 1;
-            if !wrote {
-                w35c[w35::CBV_NULL] += 1;
-            }
-            meta.seen.store(fp, Relaxed);
-            m.hit(P_SLOW_CBV);
-            continue;
-        }
-        let xkey = (xlat_ok && words[0] == crate::descriptor::VIEW_TAG)
+        let xkey = (fast && words[0] == crate::descriptor::VIEW_TAG)
             .then(|| crate::descriptor::record_key(words));
         // XLAT-2: where the record's translation is kept; a hit the checker
         // takes goes on to the full path with what was kept.
-        let x2at = if xlat2 {
-            xkey.and_then(|_| xlat2_at(words))
-        } else {
-            None
-        };
+        let x2at = xkey.and_then(|_| xlat2_at(words));
         // H18b-A: a placed buffer view in the upload ring (its addresses
         // churn every frame): try the inline placed storage fast path FIRST
         // (zero XLAT-2 probe/fill and zero eviction of world buffers). If the
@@ -559,7 +529,7 @@ pub(super) fn sync_page_body(
         let ring_placed = ring.is_some()
             && matches!(x2at, Some(xlat2::At::Hashed))
             && ring_placed_in(words, ring);
-        if ring_placed && !samplers && !timed {
+        if ring_placed {
             let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
             let before_no_stride = before_raw & !HAS_STRIDE;
             if (before_no_stride == code(NullKind::Storage)
@@ -604,7 +574,7 @@ pub(super) fn sync_page_body(
         // `XLAT2_TEX` completely.
         let placed_tex =
             matches!(x2at, Some(xlat2::At::Hashed)) && crate::descriptor::is_placed_texture(words);
-        let tex_at = xlat2_tex && (matches!(x2at, Some(xlat2::At::Dense(_))) || placed_tex);
+        let tex_at = matches!(x2at, Some(xlat2::At::Dense(_))) || placed_tex;
         if let (Some(key), Some(at)) = (xkey, x2at) {
             let t_x2 = if cyc_on { tsc() } else { 0 };
             let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
@@ -774,28 +744,12 @@ pub(super) fn sync_page_body(
             if cyc_on {
                 st(S_X2_MISS_ASK, t_x2);
             }
-        } else if let (Some(key), Some(s), false) = (xkey, snap.as_deref(), xlat2) {
-            let owner = std::sync::Arc::as_ptr(s) as usize;
-            let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
-            if xlat_ok_before(before_raw, xlat_wide)
-                && let Ok(Some(x)) = XLAT.try_with(|c| c.borrow().get(owner, key))
-                && (xlat_wide || x.raw & HAS_TITLE == 0)
-                && (texel_keep || x.texel.is_none())
-                && crate::descriptor::record_still_names(words)
-                && xlat_apply(b, index as u32, &meta.kind, before_raw, &x)
-            {
-                meta.seen.store(fp, Relaxed);
-                xlat_hits += 1;
-                m.hit(P_XLAT);
-                continue;
-            }
         }
         // Wave H4a-v2: inline placed storage buffer fast path AFTER XLAT2 miss
         // (avoids stealing XLAT2 hits on repeated buffers, while skipping the
         // 112-byte Shape copy, `View` decoding, and `write_view_out` on cold
         // misses, and populates XLAT2 for subsequent reuse).
-        if !samplers
-            && !timed
+        if fast
             && checking.is_none()
             && checking_tex.is_none()
             && words[0] == crate::descriptor::VIEW_TAG
@@ -830,9 +784,8 @@ pub(super) fn sync_page_body(
                     if before_raw != want {
                         meta.kind.store(want, std::sync::atomic::Ordering::Release);
                     }
-                    if xlat2
-                        && let (Some(key), Some(at), Some(ver), Some(s)) =
-                            (xkey, x2at, ver, snap.as_deref())
+                    if let (Some(key), Some(at), Some(ver), Some(s)) =
+                        (xkey, x2at, ver, snap.as_deref())
                         && s.seq() == ver
                         && victory_vk::addr::epoch::Epochs::trackable(address, len)
                         && crate::descriptor::record_still_names(words)
@@ -932,7 +885,7 @@ pub(super) fn sync_page_body(
             // Kept for the address table the descriptor was resolved in (a
             // resolve may have taken a newer one), while the record still
             // names its view.
-            if xlat2 && let Some(at) = x2at {
+            if let Some(at) = x2at {
                 if let (Some(x), Some(ver), Some(s)) = (out, ver, snap.as_deref())
                     && s.seq() == ver
                     && victory_vk::addr::epoch::Epochs::trackable(x.title, x.card().1)
@@ -958,17 +911,6 @@ pub(super) fn sync_page_body(
                 } else {
                     m.x2[xlat2::UNKEPT_OTHER] += 1;
                 }
-            } else if !ring_placed
-                && let (Some(x), Some(s)) = (out, snap.as_deref())
-                && crate::descriptor::record_still_names(words)
-            {
-                let owner = std::sync::Arc::as_ptr(s) as usize;
-                let _ = XLAT.try_with(|c| {
-                    let mut c = c.borrow_mut();
-                    c.own(owner, || s.clone());
-                    c.put(owner, key, x);
-                });
-                xlat_fills += 1;
             }
             // Wave 35: the full path's nulls of view records; a lasting one
             // is kept in its entry's XLAT-2 line while the record still
@@ -1020,10 +962,6 @@ pub(super) fn sync_page_body(
         m.page[v][0] = 1;
         m.page[v][1] = now.wrapping_sub(page_t0);
         m.page[v][3] = now.wrapping_sub(settle_t0);
-    }
-    if xlat_hits | xlat_fills != 0 {
-        XLAT_COUNTS[0].fetch_add(xlat_hits, Relaxed);
-        XLAT_COUNTS[1].fetch_add(xlat_fills, Relaxed);
     }
     flush_meters(&m);
     w35::add(&w35c);

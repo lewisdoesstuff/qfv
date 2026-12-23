@@ -1,4 +1,12 @@
+//! Records, views and heaps on the CPU.
+
 use super::*;
+
+#[cfg(windows)]
+mod copy_ends;
+mod generations;
+#[cfg(windows)]
+mod sync_pages;
 
 /// B1 (Neon 12-03): a heap range the vk sync could not read (its dirty
 /// bits already taken) comes back at that heap's next sync, once, and
@@ -441,8 +449,8 @@ fn quick_lookups_by(find: fn(u32, u32) -> Option<View>, base: usize) {
     forget(third);
 }
 
-/// A view of placed memory found without the lock (its shape kept by the
-/// thread) is the one found under it.
+/// A view of placed memory found without the lock (its shape from the shared
+/// table) is the one found under it.
 #[test]
 fn quick_placed_views_are_the_same() {
     let null = std::ptr::null();
@@ -461,10 +469,7 @@ fn quick_placed_views_are_the_same() {
         return; // `VICTORY_VIEW_INLINE=0`: an entry
     }
     let locked = views_read().placed_of(i, generation);
-    for find in [placed_quick as fn(u32, u32) -> Option<View>, placed_tagged] {
-        assert_eq!(find(i, generation), locked);
-        assert_eq!(find(i, generation), locked, "from the thread's shapes");
-    }
+    assert_eq!(placed_quick(i, generation), locked);
     assert_eq!(locked, Some(View::Placed(false, resource, desc)));
 }
 

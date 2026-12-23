@@ -1,6 +1,5 @@
-//! Translated buffer views: what [`write_view`] made of a record, kept per
-//! thread ([`xlat`]) and for the process ([`xlat2`]), and written again without
-//! decoding.
+//! Translated buffer views: what [`write_view`] made of a record, kept for
+//! the process ([`xlat2`]) and written again without decoding.
 //!
 //! Invariant: a kept translation is used only while the address table it was
 //! made against is the current one, and only over a slot whose kind byte says
@@ -152,11 +151,6 @@ impl xlat2::Pack for Xlat {
 /// The process's XLAT-2 cache.
 pub(super) static XLAT2: xlat2::DenseXlat = xlat2::DenseXlat::new();
 
-/// XLAT-2 is always on (Stage 0 cleanup, runs 2072..2089).
-pub(super) fn xlat2_on() -> bool {
-    true
-}
-
 /// `VICTORY_VK_XLAT2_CHECK=n`: every n-th XLAT-2 hit of a thread also takes
 /// the full path and compares (0, the default: never).
 pub(super) fn xlat2_check_every() -> u64 {
@@ -241,23 +235,13 @@ pub(super) fn xlat2_check(words: [u32; 3], kept: &Xlat, full: Option<&Xlat>, m: 
     }
 }
 
-pub(super) type XlatCache = xlat::Cache<Xlat, std::sync::Arc<victory_vk::addr::AddrTable>>;
-
-std::thread_local! {
-    pub(super) static XLAT: std::cell::RefCell<XlatCache> = std::cell::RefCell::new(XlatCache::default());
-}
-
-/// Since the last split line: `[hits, fills]` of the translated-record cache.
-pub(crate) static XLAT_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
 /// Whether a slot whose kind byte is `before_raw` can take an [`Xlat`]
 /// without the slow path: it names no image (no reverse map or image array
-/// to leave), pins no title range, has no texel descriptor, BDA record or
+/// to leave), pins no title range, has no texel descriptor or
 /// acceleration structure. Its strides entry is set or cleared by the apply.
 #[inline]
 pub(super) fn xlat_plain_before(before_raw: u8) -> bool {
-    before_raw & (HAS_TITLE | HAS_TEXEL | HAS_REC | HAS_ACCEL) == 0
-        && !matches!(before_raw & 0x07, 1 | 2)
+    before_raw & (HAS_TITLE | HAS_TEXEL | HAS_ACCEL) == 0 && !matches!(before_raw & 0x07, 1 | 2)
 }
 
 /// vk-desc-micro-opt: `VICTORY_VK_XLAT2_WIDE` (default on; `0`: off, as
@@ -278,15 +262,15 @@ pub(super) fn xlat_wide_now() -> bool {
     xlat2_wide_on() && ab_off() & AB_WIDE == 0
 }
 
-/// [`xlat_plain_before`] for the sync's own caches (XLAT, XLAT-2): with
+/// [`xlat_plain_before`] for the sync's own cache (XLAT-2): with
 /// `wide`, a slot that pins a title range, names an image or holds a texel
-/// descriptor qualifies too ([`xlat_apply`] lets go of them). A BDA record
-/// or an acceleration structure never does. (B4's card path keeps
+/// descriptor qualifies too ([`xlat_apply`] lets go of them). An
+/// acceleration structure never does. (B4's card path keeps
 /// [`xlat_plain_before`]: it writes binding 0 only.)
 #[inline]
 pub(super) fn xlat_ok_before(before_raw: u8, wide: bool) -> bool {
     if wide {
-        before_raw & (HAS_REC | HAS_ACCEL) == 0
+        before_raw & HAS_ACCEL == 0
     } else {
         xlat_plain_before(before_raw)
     }

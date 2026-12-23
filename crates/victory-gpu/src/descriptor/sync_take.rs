@@ -90,6 +90,17 @@ pub(super) fn query_ring_write_watch(
     }
 }
 
+/// Takes the pages of `work` that lie wholly outside `[start, end)` (the
+/// ring) out of it. One across an end is part of the ring's.
+#[cfg(windows)]
+pub(super) fn take_outside(work: &mut Vec<SyncPage>, start: usize, end: usize) -> Vec<SyncPage> {
+    let (out, inside) = std::mem::take(work)
+        .into_iter()
+        .partition(|p| p.to <= start || p.from >= end);
+    *work = inside;
+    out
+}
+
 /// Splits the written range `[pf, pt)` of the heap at `at` (`[start, end)`,
 /// records of `step` bytes) into page-sized pieces for `sync_pages`. A range
 /// the heap feed announced (`DESC_FED`) is first grown to whole records: it

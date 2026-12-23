@@ -39,7 +39,7 @@ pub(in crate::vkdesc) fn page(
         let off = (handle as usize).checked_sub(from)?;
         page_bytes.get(off..off + 32).map(|r| r.try_into().unwrap())
     };
-    let mut cpu = Cpu::default();
+    let mut cpu = Cpu::new();
     let mut tally = Tally::default();
     let verify = xl::verify_requested();
     // V4: the ring's slots (once: the ring does not move).
@@ -133,7 +133,7 @@ pub(in crate::vkdesc) fn copy(
         Some(r)
     };
     let mut snap = b.addr();
-    let mut cpu = Cpu::default();
+    let mut cpu = Cpu::new();
     let mut tally = Tally::default();
     let Some(serial) = stage(
         b, g, xg, x, &snap, to, count_, &rec, None, true, None, &mut cpu, &mut tally,
@@ -183,7 +183,7 @@ pub(in crate::vkdesc) fn single(
     }
     let rec = |_k: u32| Some(bytes);
     let snap = b.addr();
-    let mut cpu = Cpu::default();
+    let mut cpu = Cpu::new();
     let mut tally = Tally::default();
     let Some(serial) = stage(
         b, g, xg, x, &snap, index, 1, &rec, None, false, None, &mut cpu, &mut tally,

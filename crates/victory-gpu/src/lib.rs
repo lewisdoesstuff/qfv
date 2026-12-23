@@ -549,6 +549,9 @@ pub mod fence_wait;
 /// (`VICTORY_RECORD_PRIORITY`; from ka1qux/clancy-larp, GPL-3.0).
 #[cfg(windows)]
 mod record_priority;
+/// A counter many threads add to, a cache line per group of threads.
+#[cfg(windows)]
+mod sharded;
 #[cfg(windows)]
 mod sync_join;
 // `VICTORY_SIGNAL_TIMES`: the title's queue signals, call to fence set.

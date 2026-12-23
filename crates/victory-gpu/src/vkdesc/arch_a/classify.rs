@@ -452,14 +452,14 @@ pub(super) fn classify(
 #[inline]
 pub(super) fn handable(k: u8, tex: u32, texel: bool) -> bool {
     let undo = if texel {
-        HAS_REC | HAS_ACCEL
+        HAS_ACCEL
     } else {
-        HAS_TEXEL | HAS_REC | HAS_ACCEL
+        HAS_TEXEL | HAS_ACCEL
     };
     tex == 0
         && k & undo == 0
         && matches!(
-            k & !(HAS_TITLE | HAS_STRIDE | HAS_TEXEL | HAS_REC | HAS_ACCEL),
+            k & !(HAS_TITLE | HAS_STRIDE | HAS_TEXEL | HAS_ACCEL),
             0 | 5 | 6
         )
 }

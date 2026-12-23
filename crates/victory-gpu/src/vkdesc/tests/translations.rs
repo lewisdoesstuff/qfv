@@ -122,7 +122,7 @@ fn vk_cpu_xlat2_packs_translations_and_checks_them() {
 // vk-desc-micro-opt: a pinned buffer translation (class B: its kind byte
 // says it pins) packs whole with its pin flag; the wide check takes a
 // slot that pins a range, names an image or holds a texel descriptor,
-// never one with a BDA record or an acceleration structure, and the
+// never one with an acceleration structure, and the
 // plain check (B4's card path) is unchanged.
 #[test]
 fn vk_cpu_xlat2_wide_keeps_pinned_and_takes_more_slots() {
@@ -156,15 +156,8 @@ fn vk_cpu_xlat2_wide_keeps_pinned_and_takes_more_slots() {
     ] {
         assert!(xlat_ok_before(before, true), "{before:#x}");
     }
-    for flag in [HAS_REC, HAS_ACCEL] {
-        assert!(
-            !xlat_ok_before(code(NullKind::Storage) | flag, true),
-            "{flag:#x}"
-        );
-        assert!(
-            !xlat_ok_before(code(NullKind::SampledImage) | flag, true),
-            "{flag:#x}"
-        );
+    for before in [code(NullKind::Storage), code(NullKind::SampledImage)] {
+        assert!(!xlat_ok_before(before | HAS_ACCEL, true), "{before:#x}");
     }
     for before in [
         code(NullKind::Storage) | HAS_TITLE,
@@ -179,7 +172,7 @@ fn vk_cpu_xlat2_wide_keeps_pinned_and_takes_more_slots() {
     assert_eq!(why_skip(code(NullKind::Storage) | HAS_TEXEL), 0);
     assert_eq!(why_skip(code(NullKind::Storage) | HAS_TITLE | HAS_TEXEL), 1);
     assert_eq!(why_skip(code(NullKind::StorageImage)), 2);
-    assert_eq!(why_skip(code(NullKind::Storage) | HAS_REC), 3);
+    assert_eq!(why_skip(code(NullKind::Storage) | HAS_ACCEL), 3);
     assert_eq!(why_unkept(0, code(NullKind::Uniform)), 4);
     assert_eq!(why_unkept(1, code(NullKind::Storage) | HAS_TEXEL), 5);
     assert_eq!(why_unkept(1, code(NullKind::Storage) | HAS_TITLE), 6);
@@ -346,13 +339,13 @@ fn vk_cpu_xlat2_texture_check_catches_any_difference() {
     const {
         assert!(xlat2::TEX_CHECK_BAD < xlat2::N_COUNTS);
     }
-    // A slot a texture hit can take: no title range, texel, record or
+    // A slot a texture hit can take: no title range, texel or
     // acceleration structure (an image or a strided buffer before is
     // fine).
     assert!(tex_xlat_plain_before(0));
     assert!(tex_xlat_plain_before(code(NullKind::SampledImage)));
     assert!(tex_xlat_plain_before(code(NullKind::Storage) | HAS_STRIDE));
-    for flag in [HAS_TITLE, HAS_TEXEL, HAS_REC, HAS_ACCEL] {
+    for flag in [HAS_TITLE, HAS_TEXEL, HAS_ACCEL] {
         assert!(!tex_xlat_plain_before(code(NullKind::StorageImage) | flag));
     }
 }
@@ -414,7 +407,7 @@ fn vk_cpu_xlat_cache_keeps_records_per_owner() {
 
 // vk-desc-fast: a cached record is written only over a slot whose kind
 // byte needs nothing let go of: no image (reverse map, image array), no
-// pinned title range, texel descriptor, BDA record or acceleration
+// pinned title range, texel descriptor or acceleration
 // structure. A buffer's strides entry is handled by the write.
 #[test]
 fn vk_cpu_xlat_writes_only_over_plain_slots() {
@@ -427,7 +420,7 @@ fn vk_cpu_xlat_writes_only_over_plain_slots() {
     ] {
         assert!(xlat_plain_before(code(k)), "{k:?}");
         assert!(xlat_plain_before(code(k) | HAS_STRIDE), "{k:?} strided");
-        for flag in [HAS_TITLE, HAS_TEXEL, HAS_REC, HAS_ACCEL] {
+        for flag in [HAS_TITLE, HAS_TEXEL, HAS_ACCEL] {
             assert!(!xlat_plain_before(code(k) | flag), "{k:?} {flag:#x}");
         }
     }

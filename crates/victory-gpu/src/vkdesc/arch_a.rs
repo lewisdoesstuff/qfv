@@ -22,10 +22,10 @@
 //!   sections too: the sparse pool maps them linearly, and their pages are
 //!   pinned at the view's creation (`VICTORY_VK_CREATE_TIME_PIN`, required).
 //!   Over a slot the card owns: nothing at all. Over a CPU slot whose state is
-//!   plain (no image, BDA record, structure, texture id; V3: a texel
+//!   plain (no image, structure, texture id; V3: a texel
 //!   descriptor in binding 1 is fine, seeded so) the slot is handed over
 //!   (seeded with whether it holds a buffer descriptor). A buffer view over a
-//!   CPU slot holding a plain image (no texel, BDA record or structure) is
+//!   CPU slot holding a plain image (no texel or structure) is
 //!   handed over too, its image let go of here first (the reverse map and the
 //!   view index, binding 2's null, its title range; V3: one reverse-map hold
 //!   a page), as the CPU path does before it writes a buffer over an image.
@@ -76,7 +76,7 @@ mod verify;
 pub(crate) use counters::*;
 // `vkdesc` has counters of its own by these names.
 use classify::*;
-use counters::{COUNTS, N};
+use counters::COUNTS;
 pub(in crate::vkdesc) use page::*;
 pub(crate) use report::*;
 use stage::*;
