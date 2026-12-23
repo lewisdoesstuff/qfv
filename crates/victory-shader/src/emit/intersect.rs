@@ -609,17 +609,17 @@ thread_local! {
 
 /// Tests that read nodes (the node tests) lower with the miss switch off
 /// for as long as this lives, on this thread.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) struct MissOff(Option<bool>);
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 impl MissOff {
     pub(crate) fn new() -> MissOff {
         MissOff(TEST_MISS.with(|t| t.replace(Some(false))))
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 impl Drop for MissOff {
     fn drop(&mut self) {
         TEST_MISS.with(|t| t.set(self.0));

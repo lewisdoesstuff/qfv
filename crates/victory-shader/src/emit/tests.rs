@@ -1,6 +1,7 @@
 //! Tests of the emitter as a whole: its switches, early depth, sampler slots, refusals, and whole
 //! programs through the validator and the card.
 
+#[cfg(windows)]
 use super::bitcode::Attr;
 use super::lower::LOOP_LIMIT;
 use super::parse_loop_limit;
@@ -141,6 +142,7 @@ fn every_translation_switch_is_in_the_cache_key() {
     assert!(settings.starts_with("loop-limit="), "{settings}");
 }
 use super::container::SigElement;
+#[cfg(windows)]
 use super::shader::Shader;
 use super::*;
 use crate::native::{ComputeIo, StageIo};
@@ -1118,6 +1120,7 @@ fn gpu_valu_div_f32_sequence_executes_on_gpu() {
         geometry: None,
     })
     .unwrap();
+    #[cfg_attr(not(windows), allow(unused_mut, unused_variables))]
     let mut dxil = l.dxil;
     #[cfg(windows)]
     if let Ok(mut v) =

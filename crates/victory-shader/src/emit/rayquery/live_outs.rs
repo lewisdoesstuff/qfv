@@ -1043,7 +1043,7 @@ fn accumulator_is_min_t(
 
 /// Tests: [`accumulator_is_min_t`] over the whole of `p` (every block in the
 /// loop, every instruction in the callback).
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(in crate::emit) fn test_accumulator_is_min_t(
     p: &Program,
     hp: Value,

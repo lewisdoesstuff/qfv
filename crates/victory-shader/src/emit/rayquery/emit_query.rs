@@ -1108,7 +1108,7 @@ pub(in crate::emit) fn committed_live_outs_unguarded(
 /// Returns the block the query's code goes on in (the join, or `done_blk` if nothing
 /// committed is read) and, per `kinds` entry, its value. (`emit_ray_query` calls
 /// [`committed_live_outs_with_t`]; the tests compare the two.)
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(in crate::emit) fn committed_live_outs(
     s: &mut Shader,
     rq: V,
