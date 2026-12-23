@@ -22,7 +22,7 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
@@ -679,6 +679,32 @@ impl Update {
         }
         S_OK
     }
+
+    /// One log line per save the title submits: its size and time, or why it
+    /// was refused (the title only says that it could not save).
+    fn say(&self, hr: HRESULT, took: Duration) {
+        let written: usize = self
+            .changes
+            .iter()
+            .filter_map(|(_, d)| d.as_ref().map(Vec::len))
+            .sum();
+        let blobs = self.changes.len();
+        if hr >= 0 {
+            tracing::info!(blobs, bytes = written, ?took, "game save: written");
+            return;
+        }
+        let root = self.dir.parent().unwrap_or(&self.dir);
+        tracing::warn!(
+            hr = format_args!("{hr:#010x}"),
+            blobs,
+            bytes = written,
+            used = used_bytes(root),
+            quota = QUOTA,
+            disk_free = storage::disk_free(root),
+            ?took,
+            "game save: refused"
+        );
+    }
 }
 
 /// Deletes a container: renamed away (one step), then removed.
@@ -861,7 +887,21 @@ extern "system" fn quota_async(
     xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
-    xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
+    let hr = xasync::result(block, (&raw const QUOTA_CALL).cast(), out);
+    if hr == S_OK
+        && let Some(last) = building().replace(Instant::now())
+    {
+        tracing::warn!(ago = ?last.elapsed(), "game save: the title gave the last one up");
+    }
+    hr
+}
+
+/// When the title learned the quota left, until it makes an update. In
+/// between it builds a save. If that takes it too long, it says that it could
+/// not save, and the game stands still until the player has answered.
+fn building() -> MutexGuard<'static, Option<Instant>> {
+    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    SINCE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 extern "system" fn delete_async(
@@ -1048,6 +1088,9 @@ extern "system" fn create_update(
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
+    if let Some(since) = building().take() {
+        tracing::info!(took = ?since.elapsed(), "game save: built");
+    }
     put(
         out,
         give(Update {
@@ -1109,7 +1152,10 @@ extern "system" fn submit_async(_: This, update: *const Update, block: *mut Asyn
     };
     let (done, result) = mpsc::channel();
     queue_save(Box::new(move || {
-        let _ = done.send(update.submit());
+        let start = Instant::now();
+        let hr = update.submit();
+        update.say(hr, start.elapsed());
+        let _ = done.send(hr);
     }));
     xasync::pending_with(block, (&raw const SUBMIT).cast(), move || {
         match result.recv() {
