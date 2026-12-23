@@ -170,8 +170,8 @@ pub(in crate::vklist) fn to_rgba8(format: vk::Format, bytes: &[u8]) -> Option<Ve
     })
 }
 
-/// Reads `t` back once `after` has passed and saves it as the D3D12 path
-/// saves a frame (`frame-<frame>.png`).
+/// Reads `t` back once `after` has passed and saves it
+/// (`frame-<frame>.png`).
 pub(super) fn capture(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64, color_space: u32) {
     // Wave B: a PQ (HDR10) frame's raw code values would look washed out
     // in a PNG: decoded to light, tone-mapped and sRGB-encoded instead

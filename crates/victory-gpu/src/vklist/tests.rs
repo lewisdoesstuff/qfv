@@ -20,6 +20,7 @@ mod gpu_compute;
 mod gpu_draws;
 mod graphics;
 mod harness;
+mod phases;
 mod shaders;
 mod stage_args;
 mod twins;

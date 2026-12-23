@@ -29,8 +29,8 @@ pub(crate) struct Desc {
 struct Heap {
     object: Object,
     desc: Desc,
-    /// `VICTORY_BACKEND=vk`: the heap's pool and which queries have ended (P7);
-    /// none when the title's calls go to another backend.
+    /// The heap's pool and which queries have ended (P7); none when there is no
+    /// backend.
     #[cfg(windows)]
     vk: Option<crate::vklist::values::Heap>,
 }

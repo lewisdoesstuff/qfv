@@ -27,7 +27,7 @@ pub(super) fn view_words(view: &View) -> Option<[u32; 10]> {
 /// The resource `view` is of and how `vk_tex` keys it (the resource, as the
 /// recorder will: [`vk_tex::TexKey::Resource`](crate::vk_tex)). A placed view
 /// names its memory and description: the resource made for that memory
-/// (`resource::texture_at`, made on first use as the D3D12 host does).
+/// (`resource::texture_at`, made on first use).
 pub(super) fn texture_source(view: &View) -> Option<Source> {
     let resource = match view {
         View::Shader(r, _) | View::Unordered(r, _, _) if *r != 0 => *r,

@@ -33,8 +33,8 @@ struct Fence {
     /// For [`pace`]: when each wait above was asked for.
     #[cfg(all(windows, feature = "diagnostics"))]
     asked: Mutex<Vec<pace::Asked>>,
-    /// `VICTORY_BACKEND=vk`: the fence's slot in the backend's slab
-    /// (`crate::vkq`). `None` on D3D12.
+    /// The fence's slot in the backend's slab (`crate::vkq`); none when there
+    /// was no backend.
     vk: Option<crate::vkq::FenceVk>,
 }
 

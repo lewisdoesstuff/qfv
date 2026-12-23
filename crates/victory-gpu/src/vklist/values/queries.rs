@@ -238,8 +238,8 @@ impl Side {
         let cb = rec.cb();
         match h {
             Some(h) if !query_runs(kind, all_queries_visible()) => {
-                // All visible: the D3D12 path's value for every query, with
-                // no pool (none ran on the card).
+                // All visible: the same value for every query, with no pool
+                // (none ran on the card).
                 if h.other_family(Family::Occlusion) {
                     bad(C::BadQuery, "ResolveQueryData on a heap of another kind");
                     return;

@@ -1,19 +1,17 @@
-//! The vk side of the title's pipeline states (`VICTORY_BACKEND=vk`, work
-//! package P4; `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md`
-//! §3.6 X01-X03 and X08).
+//! The vk side of the title's pipeline states (work package P4;
+//! `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md` §3.6
+//! X01-X03 and X08).
 //!
-//! `pipeline.rs` calls [`make`] at the end of each create entry point, when
-//! this process runs on vk and the backend was made. A pipeline then holds a
-//! [`VkPso`]:
+//! `pipeline.rs` calls [`make`] at the end of each create entry point, once
+//! the backend was made. A pipeline then holds a [`VkPso`]:
 //!
-//! - **compute**: the shader's translation (`Shader::translated`, the same
-//!   one the D3D12 host uses) is converted from DXIL to SPIR-V with the
-//!   root layout its [`victory_shader::emit::HostShader`] names
-//!   (`RootLayout::for_title`, bounded root views: D3, main 12-02; with
-//!   `VICTORY_VK_W30_BDA_ROOTS` room-checked device addresses instead,
-//!   `RootLayout::bda_rooms`), and the
-//!   backend's compile pool is asked for the pipeline at once; the ticket
-//!   stays on the PSO ([`VkPso::compute_ticket`]).
+//! - **compute**: the shader's translation (`Shader::translated`) is converted
+//!   from DXIL to SPIR-V with the root layout its
+//!   [`victory_shader::emit::HostShader`] names (`RootLayout::for_title`,
+//!   bounded root views: D3, main 12-02; with `VICTORY_VK_W30_BDA_ROOTS`
+//!   room-checked device addresses instead, `RootLayout::bda_rooms`), and the
+//!   backend's compile pool is asked for the pipeline at once; the ticket stays
+//!   on the PSO ([`VkPso::compute_ticket`]).
 //! - **graphics**: every stage is converted at create, each at its own place
 //!   in the push block (`RootLayout::push_base`, the vertex or mesh stage
 //!   first, then pixel, then geometry), and kept with the [`PsoState`] of the
@@ -25,7 +23,7 @@
 //! [`key_of`] is the pure part: the title's [`PsoState`] and the bound
 //! formats to a `GraphicsKey`.
 //!
-//! Not translated (as on the D3D12 host): domain, hull and amplification
+//! Not translated: domain, hull and amplification
 //! stages, a title geometry shader beside rectangle lists, and a plain
 //! graphics description (`create_graphics`), which carries no state. Such a
 //! PSO is [`Kind::Refused`], with the reason, once logged.

@@ -1,10 +1,9 @@
-//! Copies, clears, resolves and barriers of the title's lists under
-//! `VICTORY_BACKEND=vk` (work package P6; `victory-notes/vk/WORK-PACKAGES.md`,
-//! `frontend-surface-2026-12-02.md` §3.2 L06-L14 and §3.7 R11).
+//! Copies, clears, resolves and barriers of the title's lists (work package P6;
+//! `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md` §3.2
+//! L06-L14 and §3.7 R11).
 //!
-//! `list.rs` calls in here at the start of each of these list methods,
-//! before `defer!`, when the list has a vk [`Side`]. Everything goes to the
-//! list's recording:
+//! `list.rs` calls in here from each of these list methods, when the list has a
+//! vk [`Side`]. Everything goes to the list's recording:
 //!
 //! - **Barriers** (L06, L07): the title's transitions, aliasing and unordered
 //!   access barriers become `Recorder::barrier` calls. Images rest in

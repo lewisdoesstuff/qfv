@@ -223,9 +223,9 @@ impl Side {
     /// `OMSetRenderTargets`: each handle's view record names a resource and a
     /// slice of it; the texture is made on first use (P2b), the view by the
     /// view cache, and the recorder is given the set. A target that has no
-    /// record, texture or format is left out and counted, as the D3D12 path
-    /// leaves out one with no record; one the card cannot render to makes the
-    /// draws into the set skip (`Skip::UnrenderableTarget`).
+    /// record, texture or format is left out and counted; one the card cannot
+    /// render to makes the draws into the set skip
+    /// (`Skip::UnrenderableTarget`).
     pub(crate) fn set_targets(&mut self, handles: &[u64], depth: u64) {
         self.res_flush();
         // Wave 17A: a twin's writes go back before its texture may be bound.

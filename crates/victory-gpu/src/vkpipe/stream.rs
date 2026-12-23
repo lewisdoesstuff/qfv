@@ -5,9 +5,7 @@ use super::*;
 
 // --- the state of a stream ---------------------------------------------------------------------
 
-/// The graphics state of a pipeline stream, as victory-decode keeps it (the
-/// D3D12 path reads the same subobjects into its own types:
-/// `GraphicsState::read`).
+/// The graphics state of a pipeline stream, as victory-decode keeps it.
 ///
 /// # Safety
 /// `stream` points at `size` readable bytes of subobjects, each a type then

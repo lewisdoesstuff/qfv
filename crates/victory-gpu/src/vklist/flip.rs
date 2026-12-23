@@ -1,12 +1,9 @@
-//! PresentX under vk (`VICTORY_BACKEND=vk`, work package P8;
-//! `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md` §3.8
-//! P01-P03 and §3.9 B01, B07).
+//! PresentX under vk (work package P8; `victory-notes/vk/WORK-PACKAGES.md`,
+//! `frontend-surface-2026-12-02.md` §3.8 P01-P03 and §3.9 B01, B07).
 //!
-//! `queue.rs`'s `present_now` calls [`present`] on a vk queue instead of the
-//! D3D12 host (no held-work release, no `Host::present`, no shot, renderdoc,
-//! dump or reload). The backend-independent parts of the present keep
-//! running there: `FRAMES`, the power-of-two line, the frame log, `ab`,
-//! `bench` and `samestores`.
+//! `queue.rs`'s `present_now` calls [`present`] on a vk queue; what does not
+//! need a backend stays there (`FRAMES`, the power-of-two line, the frame log,
+//! `ab` and `bench`).
 //!
 //! The flip: plane 0's first resource is the title's back buffer. Its vk
 //! texture (the one the lists drew into: [`crate::vk_tex`]) becomes a
@@ -16,14 +13,13 @@
 //! rests in `GENERAL`, as every image does; the flip's item keeps the
 //! `Arc<VkTexture>` until it has run.
 //!
-//! The window is made at the first flip (`window::window`, once the D3D12 presenter's
-//! own, at the source's size) and handed to `Backend::attach_window` with the
-//! D3D12 presenter's vsync choice (`Present(0, 0)`: off).
+//! The window is made at the first flip (`window::window`, at the source's
+//! size) and handed to `Backend::attach_window` with vsync off.
 //!
 //! The capture (B07): at the frames `crate::capture::wanted` names (the
 //! `capture-now` trigger, `VICTORY_CAPTURE_FRAMES`, and in diagnostics builds
 //! the power-of-two frames), the source is read back once the flip's epoch
-//! has passed, converted to RGBA8 and saved as the D3D12 path saves it
+//! has passed, converted to RGBA8 and saved
 //! (`capture::save`: `frame-<n>.png` in the capture folder, at half size).
 //!
 //! Frame pacing (P03) stays shared; R13's two frames in flight are in

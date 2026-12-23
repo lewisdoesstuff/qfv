@@ -6,15 +6,14 @@
 //! unpacks them itself, in the same workgroups as the lanes, and hands back
 //! the BC blocks (Phase 2b).
 //!
-//! The decoder is made on first use once the vk backend exists (never
-//! making the backend), for the one table set dstorage parses. A batch runs
-//! on the device's background queue (`Queues::background`) and signals the
-//! decoder's own timeline: never through the submitter (`run_item_ex`),
-//! whose items share the title's compute or transfer queue and timeline, so
-//! a batch of ~10-25 ms there held up the title's compute work and the
-//! sparse binds chained behind it, and raced the alias binds on the
-//! transfer queue (run 1603's hang). Without the `vk` feature, under D3D12,
-//! without a fourth queue in the family, or once the card failed a batch,
+//! The decoder is made on first use once the vk backend exists (never making
+//! the backend), for the one table set dstorage parses. A batch runs on the
+//! device's background queue (`Queues::background`) and signals the decoder's
+//! own timeline: never through the submitter (`run_item_ex`), whose items share
+//! the title's compute or transfer queue and timeline, so a batch of ~10-25 ms
+//! there held up the title's compute work and the sparse binds chained behind
+//! it, and raced the alias binds on the transfer queue (run 1603's hang).
+//! Without a fourth queue in the family, or once the card failed a batch,
 //! nothing is taken and dstorage decodes on the CPU.
 //!
 //! # GPU BCPack v2 (T2.5): lanes, no decoder lock

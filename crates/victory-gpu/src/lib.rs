@@ -1,19 +1,37 @@
-//! D3D12.X on host D3D12.
+//! D3D12.X on Vulkan.
 //!
 //! D3D12.X records commands from code inlined into the title, which writes
 //! packets into the command list while its put pointer is below a limit and
 //! calls the list's method otherwise. Our lists keep the limits at zero, so
-//! every command arrives here as a call, to be run on host D3D12. The
-//! title's GPU addresses are CPU addresses (console memory is unified).
+//! every command arrives here as a call. The title's GPU addresses are CPU
+//! addresses (console memory is unified).
 //!
-//! [`device`] is the device object titles create, [`dxgi`] its adapter side,
-//! [`resource`] heaps and resources, [`fence`] fences, [`queue`] command
-//! queues, [`list`] command allocators and lists, [`descriptor`]
-//! descriptor heaps, [`root`] root signatures, [`query`] query heaps,
-//! [`signature`] command signatures, [`pipeline`] pipeline states,
-//! [`frame`] frame pacing, [`object`] what all console graphics objects
-//! share, [`console`] which console model the title sees. Planned:
-//! `present` (swap chain).
+//! The crate has two sides. The **title's side** is the interface it was built
+//! against: objects with its layouts and method tables, its structures, and no
+//! Vulkan. The **Vulkan side** is what those objects hand their calls to; it
+//! builds on `victory-vk` (the device, recorder and submitter) and
+//! `victory-mem` (which title pages the card has). A title object holds its
+//! Vulkan side from the moment it is made, so a call never looks for it.
+//!
+//! | The title's side | hands to | which does |
+//! |---|---|---|
+//! | [`device`], [`dxgi`], [`object`], [`console`] | | make the objects, their tables and what they share |
+//! | [`queue`], [`fence`] | `vkq` | submissions, coalesced and put behind one submit thread; signals and waits |
+//! | [`list`], [`query`], [`signature`] | `vklist` | one recording a list: state, draws, copies, barriers, values; the flip |
+//! | [`descriptor`], [`root`] | `vkdesc` | the title's records mirrored into the card's descriptor heaps |
+//! | [`pipeline`], [`shader_cache`] | `vkpipe` | translations to SPIR-V, pipelines made on a pool |
+//! | [`resource`], `texback` | `vk_tex`, `vk_texback` | textures made of title memory, kept as it changes, read back |
+//! | [`bvh_mem`] | [`vkrt`] | the title's ray-tracing structures built on the card |
+//!
+//! Title memory, below all of them: `vk_arenas` homes what the title reserves
+//! on the card, `vk_heap` is the heap the title allocates from, `vk_alias_own`
+//! says which of the textures sharing memory owns it, `vk_mempath` serves
+//! shaders that read it by address, and `watch` is where the runtime tells of
+//! its own changes to it.
+//!
+//! Around them: [`frame`] paces frames, `frame_line`, [`framelog`] and `stats`
+//! say how they went, [`trace`] and `capture` record a run, and `ab` and
+//! `switches` read the `VICTORY_*` switches.
 
 /// (`ab`) An on/off switch read at its decision point. Off unless its variable is
 /// set and not `0` (`toggled!("VICTORY_X")`), or on unless it is `0`
@@ -206,7 +224,7 @@ pub mod splash;
 mod test_child;
 #[cfg(windows)]
 mod vram_home;
-/// The window the presenters flip into (re-homed out of `host.rs`).
+/// The window the presents go to.
 #[cfg(windows)]
 mod window;
 // Kernel writes into title memory under vk: the engine hears of them (WP-M20e).
@@ -367,7 +385,7 @@ pub use vk_bcpack::{
     bcpack_set_title_writer,
 };
 
-/// xmem, for a placeholder reservation under `VICTORY_BACKEND=vk`: the
+/// xmem, for a placeholder reservation: the
 /// inclusive address window to ask Windows for (`[2^34, 2^37)`, the
 /// placeholder floor to the pool window's end: lowest raised, highest
 /// capped); `None` on D3D12, or when the request lies outside it (a 32-bit
@@ -394,7 +412,7 @@ pub fn vk_placeholder_refused(len: usize) {
 
 /// xmem's `XMemAllocDefault` (the general path, not the 32-bit one) under vk
 /// (WP-M18): `size` bytes aligned to `align` from the title heap, below 2^40
-/// and homed for the card; `None` under D3D12, or when the heap has no room
+/// and homed for the card; `None` with no backend, or when the heap has no room
 /// (then xmem allocates as before and says so: [`vk_heap_fell_back`]).
 #[cfg(windows)]
 pub fn vk_heap_alloc(size: usize, align: usize, attributes: u64) -> Option<usize> {

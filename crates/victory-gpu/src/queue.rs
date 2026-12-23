@@ -236,8 +236,7 @@ fn plane_roles(planes: u32, plane_parameters: *const Plane) -> (u32, Option<u32>
     }
 }
 
-/// The scene plane's first resource, as the D3D12 path decodes it (P8);
-/// `None` when the title lists none.
+/// The scene plane's first resource (P8); `None` when the title lists none.
 #[cfg(windows)]
 fn first_resource(planes: u32, plane_parameters: *const Plane) -> Option<This> {
     let (scene, _) = plane_roles(planes, plane_parameters);

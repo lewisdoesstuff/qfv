@@ -1,6 +1,6 @@
 //! Host-memory line of the Vulkan backend (WP-M21, vk-mem): once a minute,
 //! from `vk_tex::title_entry`, what the process holds and what the vk memory
-//! side holds of it. Run 1133 (`VICTORY_BACKEND=vk`, ~38k class B textures)
+//! side holds of it. Run 1133 (~38k class B textures)
 //! ran the PC out of RAM (537-778 MB free at frame 1153, one frame with
 //! 565k page faults); the audit is `victory-notes/vk/mem-M21-host-ram.md`.
 //!

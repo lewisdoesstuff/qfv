@@ -91,13 +91,12 @@ pub(crate) struct Shader {
 /// What the vk side needs of a translation's host DXIL
 /// (`VICTORY_VK_DXIL_DROP`, on by default; `=0` keeps the bytes).
 ///
-/// The D3D12 host is gone, and nothing compiles the DXIL container the
-/// translation still carries: under vk its bytes only key the SPIR-V
-/// translation cache, give a vertex stage its input registers, and are the
-/// input of the rare rectangle-list geometry stage. A heap profile of a 4K
-/// city drive (12-19) had 655 MB of translations live, a container each. So
-/// the bytes are let go once these are taken from them, and the rectangle
-/// stage reads the translation from the shader cache again
+/// Nothing compiles the DXIL container the translation carries: its bytes only
+/// key the SPIR-V translation cache, give a vertex stage its input registers,
+/// and are the input of the rare rectangle-list geometry stage. A heap profile
+/// of a 4K city drive (12-19) had 655 MB of translations live, a container
+/// each. So the bytes are let go once these are taken from them, and the
+/// rectangle stage reads the translation from the shader cache again
 /// ([`Shader::dxil_bytes`]).
 #[cfg(windows)]
 pub(crate) struct DxilKept {

@@ -2,9 +2,8 @@
 //! `vk/mem-path-design-2026-12-03.md`; the pure part is
 //! `victory_vk::mempath`): the card buffers and heap slots that the translated
 //! shaders of the memory-directory path read (`victory_shader::emit::SLOT_MEMORY`,
-//! `SLOT_FAULTS`, `USER_MEMORY_BASE`). The D3D12 host's `memory.rs` does this
-//! with host copies; under vk the title memory is already on the card, in the
-//! arenas of the address table, so:
+//! `SLOT_FAULTS`, `USER_MEMORY_BASE`). The title memory is already on the
+//! card, in the arenas of the address table, so:
 //!
 //! - the **directory** (16 MiB, host-visible) is filled from the range table
 //!   whenever the backend's `AddrTable` snapshot changes (`Arc::ptr_eq`);
@@ -17,7 +16,7 @@
 //! Writes (phase 1, agreed with vk-mem 12-03): a stage that can store through
 //! the path names as GPU writes the 4 MiB windows around each title address
 //! its root arguments give (root views; root-constant pairs and 256-byte-unit
-//! constants, as the D3D12 host), clipped to the address's home. Phase 2 (the
+//! constants), clipped to the address's home. Phase 2 (the
 //! shader's own list of written pages, claimed after the list ran with
 //! vk-mem's `Engine::claim_written`) replaces it.
 
@@ -33,7 +32,7 @@ use victory_vk::desc::{BufferDesc, NULL_VIEW_SLOT};
 use victory_vk::device::Buf;
 use victory_vk::mempath::{FillStats, MEMORY_FAULTS, MEMORY_PAGES, PAGE, RUN, Windows, fill};
 
-/// The window around a named address (as the D3D12 host's `CELL`).
+/// The window around a named address.
 const CELL: u64 = 4 << 20;
 
 /// What a call binds.
@@ -416,7 +415,7 @@ fn bind_homes(b: &Backend, table: &mut Arc<AddrTable>) {
     }
 }
 
-/// The title addresses a call's root arguments give (the D3D12 host's rule):
+/// The title addresses a call's root arguments give:
 /// root views; a root constant followed by one of 1..=0xFF (bits 32-39) with
 /// the first at least 64 KiB; a root constant at least 2^24 taken in 256-byte
 /// units.

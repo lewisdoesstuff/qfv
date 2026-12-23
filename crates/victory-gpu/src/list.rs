@@ -544,8 +544,7 @@ pub(crate) extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _fl
     }
 }
 
-/// `EndQuery`: [`query_mark`] on the D3D12 path; under vk it ends the query
-/// (an occlusion one) or writes the timestamp (P7).
+/// `EndQuery`: ends the query (an occlusion one) or writes the timestamp (P7).
 pub(crate) extern "system" fn query_end(this: This, heap: This, kind: u32, index: u32) {
     #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
@@ -602,13 +601,11 @@ pub(crate) extern "system" fn set_pipeline(this: This, pipeline: This) {
     }
 }
 
-/// Pipeline syncs, `SyncBottomOfPipeX` / `SyncTopOfPipeX`: waits for
-/// earlier work and cache flushes `(flags, control, address, size)`. The
-/// title orders work with them as well as with barriers (main 12-12: the
-/// exposure histogram's clear and fill have only a `CS_PARTIAL_FLUSH`
-/// between them), so under vk each is a barrier
-/// (`victory_vk::list::Recorder::console_sync`). The D3D12 path still
-/// records nothing for them.
+/// Pipeline syncs, `SyncBottomOfPipeX` / `SyncTopOfPipeX`: waits for earlier
+/// work and cache flushes `(flags, control, address, size)`. The title orders
+/// work with them as well as with barriers (main 12-12: the exposure
+/// histogram's clear and fill have only a `CS_PARTIAL_FLUSH` between them), so
+/// each is a barrier (`victory_vk::list::Recorder::console_sync`).
 extern "system" fn sync(this: This, flags: u32, _control: u32, _address: u64, _size: u64) {
     #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
@@ -1035,11 +1032,6 @@ pub(crate) extern "system" fn execute_indirect(
     }
 }
 
-/// Indirect executions dropped since the last call.
-pub(crate) fn take_indirect() -> u64 {
-    INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
-}
-static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     std::thread_local! {
         static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

@@ -1,14 +1,13 @@
-//! The vk side of the title's fences and queues (`VICTORY_BACKEND=vk`, work
-//! package P1; `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md`
-//! §3.3, §3.4).
+//! The vk side of the title's fences and queues (work package P1;
+//! `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md` §3.3,
+//! §3.4).
 //!
-//! `fence.rs` and `queue.rs` call in here at the start of each entry point,
-//! before any D3D12 line, when the object they were called on is a vk one:
-//! a fence made while the vk backend existed holds a [`FenceVk`] (a slot of
-//! the backend's title-fence slab), a queue a [`QueueVk`] (its
-//! `submit::QueueKind`). Both are made once, at creation, so the calls
-//! after that never look for the backend again (the title spins on
-//! `GetCompletedValue`).
+//! `fence.rs` and `queue.rs` call in here from each entry point, when the
+//! object they were called on has a vk side: a fence made while the vk backend
+//! existed holds a [`FenceVk`] (a slot of the backend's title-fence slab), a
+//! queue a [`QueueVk`] (its `submit::QueueKind`). Both are made once, at
+//! creation, so the calls after that never look for the backend again (the
+//! title spins on `GetCompletedValue`).
 //!
 //! `ExecuteCommandLists` hands the lists' recordings to the submitter
 //! (`crate::vklist`, P5). What is not here: timestamps (P7), page mappings
@@ -411,12 +410,12 @@ pub(crate) fn execute(q: &QueueVk, count: u32, lists: *const This) {
 //   second poll without the value moving). `sig_parked=` / `sig_polls=` in
 //   the 10 s line.
 //
-// T1.5 (always on; `diff_q` was 55-60% of flushes): one batch per queue in the core; another queue's call never
-// flushes. Every `flush` (`Wait` on any queue, `Present`, CPU wait, pages,
-// release) runs all queues' batches, oldest first; polls and the stall
-// breaker each queue past its limit. `perq_parallel_parks=` in the 10 s
-// line. M10: `ecl_tids=` / `flush_tids=` there count the OS threads that
-// made coalesced ECL calls and ran flushes (16 threads, then `other`).
+// T1.5 (always on; `diff_q` was 55-60% of flushes): one batch per queue in the
+// core; another queue's call never flushes. Every `flush` (`Wait` on any queue,
+// `Present`, CPU wait, pages, release) runs all queues' batches, oldest first;
+// polls and the stall breaker each queue past its limit. `perq_parallel_parks=`
+// in the 10 s line. M10: `ecl_tids=` / `flush_tids=` there count the OS threads
+// that made coalesced ECL calls and ran flushes (16 threads, then `other`).
 //
 // Not ASYNC_SUBMIT (1581): nothing runs ahead on another thread and nothing
 // crosses a frame (`Present` flushes). The one extra thread is the stall
@@ -426,9 +425,8 @@ pub(crate) fn execute(q: &QueueVk, count: u32, lists: *const This) {
 // parked list would write (no API call to see) waits at most that long.
 // Its count is `stall=` in the 10 s line; it should stay 0.
 //
-// T2.3 (always on; `coalesce::pipe`): the
-// submit side of a flush runs on `vk-pipe-submit`, one flush in flight at
-// most.
+// T2.3 (always on; `coalesce::pipe`): the submit side of a flush runs on
+// `vk-pipe-submit`, one flush in flight at most.
 //
 // T2.3 v2 (`vk/STRUCTURAL-REWRITES-PLAN-2026-12-08.md` §3; run 1665 hung
 // with v1):

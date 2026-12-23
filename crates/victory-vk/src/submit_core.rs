@@ -564,7 +564,7 @@ enum Res {
     Blocked,
 }
 
-// ---- ECL coalescing (B1, `VICTORY_VK_ECL_COALESCE=1`) -------------------
+// ---- ECL coalescing (B1) --------------------------------------------------
 //
 // The decision half of coalescing the title's `ExecuteCommandLists` calls
 // (research-streaming-split-2026-12-07 §2b, roadmap-30fps B1). The glue
@@ -596,7 +596,7 @@ enum Res {
 // queue), a CPU wait, and a poll of a fence with a parked signal (the glue).
 // A `Signal` with nothing parked goes at once (it never starts a batch).
 //
-// T1.5 (`per_queue`, glue `VICTORY_VK_ECL_COALESCE_PERQ=1`, default off;
+// T1.5 (`per_queue`, which the glue always asks for;
 // 12-08: `diff_q` was 55-60% of flushes): each queue parks its own batch
 // (lists, signals, `since_ns`). Another queue's call never flushes
 // (`DiffQueue` never happens); the cap, writes, a forced reason and a

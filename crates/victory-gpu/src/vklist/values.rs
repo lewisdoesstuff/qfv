@@ -1,11 +1,10 @@
 //! The vk side of value writes and waits, ExecuteIndirect and queries
-//! (`VICTORY_BACKEND=vk`, work package P7; `victory-notes/vk/WORK-PACKAGES.md`,
+//! (work package P7; `victory-notes/vk/WORK-PACKAGES.md`,
 //! `frontend-surface-2026-12-02.md` §3.2 L17, L31-L33, §3.6 X06, X07, §3.3 Q07).
 //!
-//! `list.rs` calls in here at the start of the list methods, before `defer!`
-//! (and so before `defer_write`, which under vk stores at record time), when
-//! the list holds a [`Side`]. Card addresses go through `Backend::resolve` with
-//! the recording's address snapshot.
+//! `list.rs` calls in here from the list methods, when the list holds a
+//! [`Side`]. Card addresses go through `Backend::resolve` with the recording's
+//! address snapshot.
 //!
 //! - **Value writes** (L33): `write32`/`write64` flag 0 are `Recorder::write_value`;
 //!   flag 1 (the GPU timestamp) is `write_timestamp` of raw ticks, and
@@ -28,7 +27,7 @@
 //!   a recording has ended it (else a wait for its availability could never end):
 //!   the rest of the range resolves to zero.
 //!
-//!   **All visible** ([`all_queries_visible`], on): as on the D3D12 path, every
+//!   **All visible** ([`all_queries_visible`], on): every
 //!   occlusion and binary occlusion query resolves visible (`1 << 20`, `1`:
 //!   `victory_decode::misc::resolved`) and none runs on the card (no reset,
 //!   begin or end, no pool). The card query was opened inside a render pass,

@@ -426,9 +426,8 @@ fn lap_bits(lap: u32) -> u32 {
     }
 }
 
-/// A monotonic count of the title's draws, for world detection (B01). On
-/// D3D12 the draws the host executed; under vk (P8, vk-lead 12-02) the draws
-/// recorded (`vklist::counts().draws`: nothing runs on a D3D12 host there).
+/// A monotonic count of the title's draws, for world detection (B01): those
+/// recorded (`vklist::counts().draws`; P8, vk-lead 12-02).
 fn drawn_so_far() -> u64 {
     #[cfg(windows)]
     if crate::backend::on() {

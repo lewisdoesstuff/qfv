@@ -1,5 +1,5 @@
-//! The title's queue calls: parked, flushed, or put behind
-//! the pipe, in the order the title made them.
+//! The title's queue calls: parked, flushed, or put behind the pipe, in the
+//! order the title made them.
 
 use super::*;
 

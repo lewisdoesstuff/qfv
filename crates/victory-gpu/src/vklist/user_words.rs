@@ -97,13 +97,12 @@ impl<const N: usize> PartialEq<[u32; N]> for UserWords {
 }
 
 /// The words of `len` dwords of user data a translated stage reads
-/// (`draw::State::user_value` and `host_word`, without the D3D12 host):
-/// `roots` is the title's root array of the stage's bind point,
-/// `heap_start` gives the start of the bound heap that holds a table's
-/// handle, `buffer_address` the title address of the buffer view at a table
-/// entry's handle. `memory_base`: the memory path's base slot
-/// (`USER_MEMORY_BASE`, `vk_mempath::Ready::base`); `Err` for a shader that
-/// asks for it when there is none.
+/// (`victory_decode::root`'s `user_value` and `host_word`): `roots` is the
+/// title's root array of the stage's bind point, `heap_start` gives the start
+/// of the bound heap that holds a table's handle, `buffer_address` the title
+/// address of the buffer view at a table entry's handle. `memory_base`: the
+/// memory path's base slot (`USER_MEMORY_BASE`, `vk_mempath::Ready::base`);
+/// `Err` for a shader that asks for it when there is none.
 pub(crate) fn user_words(
     user_data: &[UserData],
     len: usize,
@@ -190,7 +189,7 @@ pub(super) fn view_slots(host: &HostShader) -> [(RootViewKind, &[u8]); 3] {
 
 /// Whether the stage reads a host-owned root view this build cannot give:
 /// the memory directory is the unsupported path, the others (records, rows,
-/// verification) are options of the D3D12 host that are off. The strides
+/// verification) are the translator's options that are off. The strides
 /// table (`SLOT_STRIDES`) is ours to give, and with the bindless view table
 /// (`VICTORY_VK_BINDLESS_VIEWS=1`, T3.1) the records (`t251`) and the verify
 /// counters (`u249`).

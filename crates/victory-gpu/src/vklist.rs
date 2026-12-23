@@ -1,19 +1,18 @@
-//! The vk side of the title's command lists (`VICTORY_BACKEND=vk`, work
-//! package P5; `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md`
-//! §3.2 L01-L05, L15, L16, L18-L30).
+//! The vk side of the title's command lists (work package P5;
+//! `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md` §3.2
+//! L01-L05, L15, L16, L18-L30).
 //!
-//! `list.rs` calls in here at the start of each list method, before
-//! `defer!`, when the list was made while the vk backend existed: it then
-//! holds a [`Side`], a `victory_vk::list::Recorder` per recording. The
-//! recording is begun at `CreateCommandList[X]` and at `Reset[X]`, finished
+//! `list.rs` calls in here from each list method. A list made while the vk
+//! backend existed holds a [`Side`], a `victory_vk::list::Recorder` per
+//! recording. The recording is begun at `CreateCommandList[X]` and at `Reset[X]`, finished
 //! at `Close` into a `Recorded` kept on the list, and handed to the
 //! submitter by `ExecuteCommandLists` ([`execute`]).
 //!
-//! What the title sets is kept as it is on D3D12 (`draw::State`): a root
+//! What the title sets is kept until a draw or dispatch needs it: a root
 //! array per bind point (tables hold the handle, constants the values, views
 //! the address), the bound pipeline and heaps. At each dispatch or draw the
-//! stage's user-data words are computed as `draw::State::bind` computes them
-//! (`victory_decode::root`; a table's word is its byte offset in its heap,
+//! stage's user-data words are computed (`user_words`, by the rules of
+//! `victory_decode::root`; a table's word is its byte offset in its heap,
 //! which is the vk heap slot times 32: the vk heap's slots are the title
 //! heap's indices, P3), then given to the recorder once per stage together
 //! with the stage's root views.

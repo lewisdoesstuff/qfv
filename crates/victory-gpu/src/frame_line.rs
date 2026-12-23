@@ -19,17 +19,8 @@ use windows::core::PCWSTR;
 mod slow;
 
 /// Time spent in submissions since the last frame-rate line, in
-/// microseconds: preparing them on the CPU (title memory copies, texture
-/// detiling), then waiting for the GPU.
+/// microseconds: preparing them on the CPU, then waiting for the GPU.
 pub(crate) static SUBMISSION_US: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-
-/// Of the preparing: title memory copies (microseconds, bytes) and texture
-/// refreshes (microseconds, bytes hashed), since the last frame-rate line.
-pub(crate) static PREPARING: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-/// Shader-written ranges compared and copied back into title memory
-/// (microseconds, bytes that differed), since the last frame-rate line.
-pub(crate) static COPY_BACK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued; how much of
@@ -132,6 +123,23 @@ fn card_clock_line(frames: f64, ms: f64) {
     );
 }
 
+/// The frame-rate line: frames a second, then ms a frame, ms of it preparing
+/// submissions, ms on the GPU, and draws; draws dropped for want of a pipeline
+/// and pipelines being made.
+///
+/// Tools outside the repository read the line by its words (`framestats.py`,
+/// `measure.py`), so what only the D3D12 host did (title memory copied up,
+/// textures refreshed, bytes copied back, indirect calls dropped) stays in it,
+/// as the zeros it is.
+fn rate_line([fps, ms, cpu, gpu, draws]: [f64; 5], dropped: u64, making: usize) -> String {
+    format!(
+        "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies 0.0 ms 0.0 MB, \
+         textures 0.0 ms 0.0 MB; {gpu:.1} on the GPU; 0.0 copying back 0.0 MB), \
+         {draws:.0} draws/frame, dropped {dropped} without a host pipeline \
+         ({making} being made) and 0 indirect"
+    )
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -203,13 +211,6 @@ impl Meter {
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] =
             [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-        let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
-            let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
-        });
-        let [back_ms, back_mb] =
-            [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
-        let indirect = crate::list::take_indirect() as f64 / frames;
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
@@ -249,9 +250,8 @@ impl Meter {
                     0,
                 );
             }
-            // The tools read this line (`framestats.py`, `measure.py`): its
-            // text stays as it was, with real counts for draws skipped while
-            // their pipeline was compiling and pipelines currently in flight.
+            // Draws skipped while their pipeline was compiling, and
+            // pipelines being made now.
             #[cfg(windows)]
             let (dropped, making) = {
                 let now = crate::vklist::not_ready_skips();
@@ -265,11 +265,8 @@ impl Meter {
             let (dropped, making) = (0u64, 0usize);
             tracing::info!(
                 target: "victory_gpu::host::frame_lines",
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
-                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-                 GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                 dropped {dropped} without a host pipeline ({making} being made) and \
-                 {indirect:.0} indirect"
+                "{}",
+                rate_line([fps, ms, cpu, gpu, draws], dropped, making)
             );
             // Once, in every build: whether mimalloc got large pages.
             #[cfg(feature = "mimalloc")]
@@ -333,4 +330,18 @@ pub(crate) fn vk_presented(hwnd: isize) {
     meter
         .get_or_insert_with(Meter::new)
         .frame(HWND(hwnd as *mut _));
+}
+
+#[cfg(test)]
+mod tests {
+    /// The line's words are what tools outside the repository look for.
+    #[test]
+    fn the_rate_line_reads_as_it_always_did() {
+        assert_eq!(
+            super::rate_line([59.94, 16.68, 2.25, 11.04, 3120.4], 3, 2),
+            "59.9 fps, 16.7 ms/frame (2.2 preparing: copies 0.0 ms 0.0 MB, textures 0.0 ms \
+             0.0 MB; 11.0 on the GPU; 0.0 copying back 0.0 MB), 3120 draws/frame, dropped 3 \
+             without a host pipeline (2 being made) and 0 indirect"
+        );
+    }
 }

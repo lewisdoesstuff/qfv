@@ -1,6 +1,6 @@
-//! The vk side of the title's descriptors (`VICTORY_BACKEND=vk`, work package
-//! P3; `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md`
-//! §3.5, H01-H09).
+//! The vk side of the title's descriptors (work package P3;
+//! `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md` §3.5,
+//! H01-H09).
 //!
 //! The title writes records into descriptor memory of its own (`descriptor.rs`
 //! gives them their own format: a tag and two words naming a view). Under vk,
@@ -8,8 +8,7 @@
 //! (H02-H06) and the copies (H07) through `descriptor::mirror`, and the raw
 //! writes of records into a placed heap (H08) through
 //! `descriptor::sync_heaps` and [`sync_record`]. The record is decoded
-//! (`victory_decode::view`, P0) and written to victory-vk's heaps; nothing
-//! D3D12 runs.
+//! (`victory_decode::view`, P0) and written to victory-vk's heaps.
 //!
 //! **Slots.** The title makes one shader-visible view heap (1,245,184 slots)
 //! and one 128-slot sampler heap (runs 1109/1111). Title slot = vk slot: the
