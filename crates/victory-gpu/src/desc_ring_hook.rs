@@ -1,8 +1,8 @@
 //! The title's two dynamic descriptor-table builders hooked, so the
 //! descriptor sync can learn the written pages of the 0x8404 ring's overlap
 //! with the shader-visible view heap without `GetWriteWatch`
-//! (`VICTORY_VK_DESC_RING_HOOK_VERIFY`, `VICTORY_VK_DESC_RING_NO_WW`; both
-//! off; Track 2a part B, 12-15).
+//! (`VICTORY_VK_DESC_RING_HOOK_VERIFY`, off, `VICTORY_VK_DESC_RING_NO_WW`,
+//! on; Track 2a part B, 12-15).
 //!
 //! **Why.** The overlap (27 MiB, ~6,900 pages) is asked about with
 //! `GetWriteWatch` at every descriptor take (the submit thread's own take

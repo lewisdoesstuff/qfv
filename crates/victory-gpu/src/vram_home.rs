@@ -6,7 +6,10 @@
 //! (`RingDirtyHub`). The arenas themselves are `crate::vk_arenas`'s.
 
 #[cfg(windows)]
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Release},
+};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Whether the title's bits ask for class C: write-combined, 2 MiB pages
@@ -179,6 +182,7 @@ struct RingDirtyHub {
     /// Upper bound `[base, desc_drained_end)` most recently drained by
     /// `query_vk_ring_desc_dirty`, and when it was drained, so an immediately
     /// following `take_vk_ring_vram_dirty_spans` can skip re-scanning `[0..27 MiB)`.
+    /// Set by [`RingDirtyHub::arm`] and [`RingDirtyHub::disarm`] only.
     desc_drained_end: usize,
     desc_drained_at: Option<std::time::Instant>,
     /// The hooks' feed (`VICTORY_VK_HEAP_FEED` / `VICTORY_VK_HEAP_CHECK`;
@@ -205,6 +209,13 @@ struct RingDirtyHub {
 static VK_RING_DIRTY_HUB: victory_vk::lockrank::Ranked<Option<RingDirtyHub>> =
     victory_vk::lockrank::Ranked::new(victory_vk::lockrank::Rank::Hub, None);
 
+/// Whether the hub's `desc_drained_*` hold a drain. Written under the hub's
+/// lock only; [`clear_vk_ring_ww_cache`] reads it without: a sync that came
+/// before the clear let go of the lock after it wrote `true`, so the clear
+/// sees that, and `false` means there is nothing to clear.
+#[cfg(windows)]
+static DESC_DRAIN_ARMED: AtomicBool = AtomicBool::new(false);
+
 #[cfg(windows)]
 const RING_OS_PAGE: usize = 4096;
 
@@ -227,10 +238,26 @@ fn init_vk_ring_dirty_hub(at: usize, size: usize) {
         desc_rest: Vec::new(),
         prefetched_seq: 0,
     });
+    DESC_DRAIN_ARMED.store(false, Release);
 }
 
 #[cfg(windows)]
 impl RingDirtyHub {
+    /// The descriptor sync just drained `[base, end)`: the next take may
+    /// leave that part out.
+    fn arm(&mut self, end: usize) {
+        self.desc_drained_end = end;
+        self.desc_drained_at = Some(std::time::Instant::now());
+        DESC_DRAIN_ARMED.store(true, Release);
+    }
+
+    /// The next take asks the kernel about the whole ring.
+    fn disarm(&mut self) {
+        self.desc_drained_end = 0;
+        self.desc_drained_at = None;
+        DESC_DRAIN_ARMED.store(false, Release);
+    }
+
     fn drain_os_range(&mut self, from: usize, to: usize) {
         let f = (from & !(RING_OS_PAGE - 1)).max(self.base);
         let t = to
@@ -423,15 +450,13 @@ fn collect_vk_ring_desc_dirty(
     let t_ww = std::time::Instant::now();
     if drain_full && ring_single_ww() {
         hub.drain_os();
-        hub.desc_drained_end = ring_end;
-        hub.desc_drained_at = Some(std::time::Instant::now());
+        hub.arm(ring_end);
         RING_WW[RW_DESC_FULL].fetch_add(1, Relaxed);
         RING_WW_NS[RW_DESC_FULL].fetch_add(t_ww.elapsed().as_nanos() as u64, Relaxed);
     } else {
         hub.drain_os_range(o_from, o_to);
         if o_from <= hub.base && o_to > hub.base {
-            hub.desc_drained_end = o_to.min(ring_end) & !(RING_OS_PAGE - 1);
-            hub.desc_drained_at = Some(std::time::Instant::now());
+            hub.arm(o_to.min(ring_end) & !(RING_OS_PAGE - 1));
         }
         RING_WW[RW_DESC_RANGE].fetch_add(1, Relaxed);
         RING_WW_NS[RW_DESC_RANGE].fetch_add(t_ww.elapsed().as_nanos() as u64, Relaxed);
@@ -835,13 +860,17 @@ pub(crate) const DESC_MISS: u8 = 3;
 /// Clears any cached `RING_SINGLE_WW` drain at the end of an ECL so a held-back
 /// graphics ECL can never leave `desc_drained_end` armed for a subsequent ECL
 /// on another queue (which would skip `GetWriteWatch` and read stale dynamic
-/// ring buffers).
+/// ring buffers). Every ECL's end comes here, and a release may hold the hub
+/// over a `GetWriteWatch` of the ring: no lock when nothing is armed, as with
+/// `VICTORY_VK_DESC_RING_NO_WW` (on), where the sync drains nothing.
 #[cfg(windows)]
 pub(crate) fn clear_vk_ring_ww_cache() {
+    if !DESC_DRAIN_ARMED.load(Acquire) {
+        return;
+    }
     let mut g = VK_RING_DIRTY_HUB.lock();
     if let Some(hub) = g.as_mut() {
-        hub.desc_drained_end = 0;
-        hub.desc_drained_at = None;
+        hub.disarm();
     }
 }
 
@@ -872,8 +901,7 @@ fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<(u64, u64)> {
         // H24 Cut 1 / H26: the helper drained the whole ring after every
         // list of this pump was stamped (`ring_ww_async`): every page they
         // need is in `vram_dirty` already (or was taken before).
-        hub.desc_drained_end = 0;
-        hub.desc_drained_at = None;
+        hub.disarm();
         PREFETCH_DIAG[3].fetch_add(1, Relaxed);
         RW_VRAM_CACHED
     } else if ring_single_ww()
@@ -884,8 +912,7 @@ fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<(u64, u64)> {
     {
         // Already drained the entire `[0..174 MiB)` ring on this ECL entry in
         // `query_vk_ring_desc_dirty`; consume `vram_dirty` with zero syscall!
-        hub.desc_drained_end = 0;
-        hub.desc_drained_at = None;
+        hub.disarm();
         RW_VRAM_CACHED
     } else if skip_desc_ww
         && hub.desc_drained_end > hub.base
@@ -895,13 +922,11 @@ fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<(u64, u64)> {
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(10))
     {
         let start = hub.desc_drained_end;
-        hub.desc_drained_end = 0;
-        hub.desc_drained_at = None;
+        hub.disarm();
         hub.drain_os_range(start, end);
         RW_VRAM_REST
     } else {
-        hub.desc_drained_end = 0;
-        hub.desc_drained_at = None;
+        hub.disarm();
         hub.drain_os();
         RW_VRAM_FULL
     };
@@ -1020,16 +1045,174 @@ pub fn ring_inside(at: usize, len: usize) -> bool {
     false
 }
 
-thread_local! {
-    static BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[cfg(windows)]
     static SERIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A `MEM_WRITE_WATCH` allocation that is the hub's ring while it lives
+    /// (hold [`SERIAL_LOCK`]), taken once so that it starts clean.
+    #[cfg(windows)]
+    struct WatchedRing {
+        base: usize,
+    }
+
+    #[cfg(windows)]
+    impl WatchedRing {
+        fn new(len: usize) -> WatchedRing {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            };
+            const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+            // SAFETY: a fresh private allocation, freed when this drops.
+            let base = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    len,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            } as usize;
+            assert_ne!(base, 0);
+            init_vk_ring_dirty_hub(base, len);
+            let _ = take_vk_ring_vram_dirty_spans();
+            WatchedRing { base }
+        }
+
+        /// A store to page `p`.
+        fn write(&self, p: usize) {
+            // SAFETY: the tests name pages inside the allocation only.
+            unsafe {
+                std::ptr::write_volatile((self.base + p * RING_OS_PAGE + 8) as *mut u64, p as u64)
+            };
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for WatchedRing {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            *VK_RING_DIRTY_HUB.lock() = None;
+            // SAFETY: the allocation `new` made; the hub no longer names it.
+            unsafe { VirtualFree(self.base as *mut core::ffi::c_void, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// The copy's take against a model of what it owes, over random writes,
+    /// syncs (the overlap, a part of it, or the whole ring), clears and
+    /// takes. A take skips what the last sync drained, so it may miss a page
+    /// of that part written since; but not once
+    /// [`clear_vk_ring_ww_cache`] ran: then it has every page written since
+    /// the last take. The sync's own pages are exact
+    /// throughout. The clears come from another thread half the time, as the
+    /// coalescing worker's do. Process-global hub: `serial_`.
+    #[cfg(windows)]
+    #[test]
+    fn serial_a_ring_take_after_a_clear_has_every_page_written() {
+        let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::collections::BTreeSet;
+        const PAGES: usize = 512;
+        const OVERLAP: usize = 96;
+        let ring = WatchedRing::new(PAGES * RING_OS_PAGE);
+        let at = |p: usize| ring.base + p * RING_OS_PAGE;
+        let mut seed = 0x51ab_7e11_c0de_0b57u64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        // Written since the last take, and since the last sync of the page.
+        let mut take_owes: BTreeSet<usize> = BTreeSet::new();
+        let mut sync_owes: BTreeSet<usize> = BTreeSet::new();
+        // The pages below this may be missed by the next take if written
+        // since the sync (they are in `late`).
+        let mut drained = 0;
+        let mut late: BTreeSet<usize> = BTreeSet::new();
+        // Written both before and after a sync whose drain the last take
+        // relied on: taken then, and the kernel still has the later write.
+        let mut again: BTreeSet<usize> = BTreeSet::new();
+        let (mut missed, mut exact) = (0, 0);
+        for step in 0..4000 {
+            match rnd(8) {
+                0..4 => {
+                    for _ in 0..1 + rnd(12) {
+                        let below = if rnd(2) == 0 { OVERLAP } else { PAGES };
+                        let p = rnd(below);
+                        ring.write(p);
+                        take_owes.insert(p);
+                        sync_owes.insert(p);
+                        late.insert(p);
+                    }
+                }
+                4 => {
+                    let full = rnd(2) == 0;
+                    let from = if rnd(4) == 0 { rnd(OVERLAP) } else { 0 };
+                    let mut got = BTreeSet::new();
+                    query_vk_ring_desc_dirty(at(from), at(OVERLAP), full, |f, t, kind| {
+                        assert_eq!(kind, DESC_PAGE);
+                        got.extend((f - ring.base) / RING_OS_PAGE..(t - ring.base) / RING_OS_PAGE);
+                    });
+                    let want: BTreeSet<usize> = sync_owes.range(from..OVERLAP).copied().collect();
+                    assert_eq!(got, want, "step {step}: the sync's pages");
+                    sync_owes.retain(|p| !want.contains(p));
+                    // A part that does not begin at the ring's start leaves
+                    // the drain before it in force.
+                    if full || from == 0 {
+                        drained = if full { PAGES } else { OVERLAP };
+                        late.clear();
+                    }
+                }
+                5 => {
+                    if rnd(2) == 0 {
+                        std::thread::scope(|s| {
+                            s.spawn(clear_vk_ring_ww_cache);
+                        });
+                    } else {
+                        clear_vk_ring_ww_cache();
+                    }
+                    drained = 0;
+                    assert!(
+                        VK_RING_DIRTY_HUB
+                            .lock()
+                            .as_ref()
+                            .unwrap()
+                            .desc_drained_at
+                            .is_none()
+                    );
+                }
+                _ => {
+                    let mut got = BTreeSet::new();
+                    for (off, len) in take_vk_ring_vram_dirty_spans() {
+                        let p = off as usize / RING_OS_PAGE;
+                        got.extend(p..p + len as usize / RING_OS_PAGE);
+                    }
+                    for p in &got {
+                        assert!(
+                            take_owes.contains(p) || again.contains(p),
+                            "step {step}: page {p} was not written"
+                        );
+                    }
+                    let left: BTreeSet<usize> = take_owes.difference(&got).copied().collect();
+                    for p in &left {
+                        assert!(
+                            *p < drained && late.contains(p),
+                            "step {step}: page {p} not taken (drained below {drained})"
+                        );
+                    }
+                    missed += left.len();
+                    exact += usize::from(drained == 0 && !got.is_empty());
+                    take_owes = left;
+                    again = late.range(..drained).copied().collect();
+                    drained = 0;
+                }
+            }
+        }
+        // Both kinds of take were seen.
+        assert!(missed > 0 && exact > 0, "{missed} missed, {exact} exact");
+    }
 
     /// vk-take-pin-batch: the descriptor sync's range drain (the take
     /// narrowed to the heap's overlap) over a real `MEM_WRITE_WATCH` ring,
@@ -1045,26 +1228,11 @@ mod tests {
     fn serial_vk_ring_desc_range_drain_misses_no_page() {
         let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::collections::BTreeSet;
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-        };
-        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
         const LEN: usize = 8 << 20;
         const OVERLAP: usize = 1 << 20;
         const P: usize = RING_OS_PAGE;
-        // SAFETY: a fresh private allocation, freed at the end.
-        let base = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                LEN,
-                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-                PAGE_READWRITE,
-            )
-        } as usize;
-        assert_ne!(base, 0);
-        init_vk_ring_dirty_hub(base, LEN);
-        // Start clean: the commit's own writes, whatever they are, drained.
-        let _ = take_vk_ring_vram_dirty_spans();
+        let ring = WatchedRing::new(LEN);
+        let base = ring.base;
         let mut desc_seen_total = 0usize;
         let mut seed = 0x1234_5678_9abc_def1u64;
         let mut rnd = |n: u64| {
@@ -1168,9 +1336,6 @@ mod tests {
             }
         }
         assert!(copy_owes.is_subset(&copied));
-        *VK_RING_DIRTY_HUB.lock() = None;
-        // SAFETY: the allocation made above; the hub no longer names it.
-        unsafe { VirtualFree(base as *mut core::ffi::c_void, 0, MEM_RELEASE) };
     }
 
     /// H24 Cut 1 / H26 Part 2 over a real `MEM_WRITE_WATCH` ring: each
@@ -1189,30 +1354,16 @@ mod tests {
     fn serial_vk_ring_ww_prefetch_misses_no_page() {
         let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::collections::BTreeSet;
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-        };
-        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
         const LEN: usize = 16 << 20;
         const P: usize = RING_OS_PAGE;
         if !ring_ww_async() {
             eprintln!("VICTORY_VK_RING_WW_ASYNC is off: nothing to test");
             return;
         }
-        // SAFETY: a fresh private allocation, freed at the end.
-        let base = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                LEN,
-                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-                PAGE_READWRITE,
-            )
-        } as usize;
-        assert_ne!(base, 0);
-        init_vk_ring_dirty_hub(base, LEN);
+        let ring = WatchedRing::new(LEN);
+        let base = ring.base;
         VK_RING[0].store(base, Relaxed);
         VK_RING[1].store(LEN, Relaxed);
-        let _ = take_vk_ring_vram_dirty_spans();
         let pages = LEN / P;
         let mut seed = 0x0bad_5eed_1234_5678u64;
         let mut rnd = |n: u64| {
@@ -1312,9 +1463,6 @@ mod tests {
         );
         VK_RING[0].store(0, Relaxed);
         VK_RING[1].store(0, Relaxed);
-        *VK_RING_DIRTY_HUB.lock() = None;
-        // SAFETY: the allocation made above; the hub no longer names it.
-        unsafe { VirtualFree(base as *mut core::ffi::c_void, 0, MEM_RELEASE) };
     }
 
     #[test]
