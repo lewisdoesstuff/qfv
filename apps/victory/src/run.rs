@@ -200,6 +200,10 @@ pub fn run(
         }
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::frame_rate::apply_asked(image.base(), size) };
+        // The frames that the title waits for a save's memory
+        // (VICTORY_PATCH_SAVE_WAIT, on; `=0` off).
+        // SAFETY: as above.
+        unsafe { victory_loader::save_wait::install_asked(image.base(), size) };
         // Verified live RAGE9 graphics settings for the in-game menu (all 12
         // BLAKE3 anchors checked; automatically disabled on other builds).
         // SAFETY: image stays mapped and no title code has run yet.

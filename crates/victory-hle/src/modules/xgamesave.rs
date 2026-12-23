@@ -897,8 +897,9 @@ extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) 
 }
 
 /// When the title learned the quota left, until it makes an update. In
-/// between it builds a save. If that takes it too long, it says that it could
-/// not save, and the game stands still until the player has answered.
+/// between it builds a save. If the memory for that comes too late for it
+/// (`victory_loader::save_wait`), it says that it could not save, and the
+/// game stands still until the player has answered.
 fn building() -> MutexGuard<'static, Option<Instant>> {
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
     SINCE.lock().unwrap_or_else(|e| e.into_inner())

@@ -38,6 +38,8 @@ pub mod mips_tex_hooks;
 pub mod prepare;
 pub mod resolution;
 pub mod resolve;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod save_wait;
 /// Wave D: the title's lock and job-queue pop spin politely (tequila 6995186).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod spin_fixes;
