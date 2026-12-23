@@ -8,7 +8,9 @@
 //! **Memory** is made up: what a word holds is a hash of where it is, so every address can be
 //! read. An invocation sees its own writes; words others may write change (for everyone alike)
 //! at each barrier and each turn of a loop, so a read moved across either gives another value.
-//! Images, atomics and ray queries answer with hashes of all they were asked.
+//! Images, atomics and ray queries answer with hashes of all they were asked. With
+//! [`Setup::buffers`] the storage buffers are real instead, and hold what the program puts there:
+//! that is what a card is compared with.
 //!
 //! **What is compared** is each invocation's list of [`Event`]s: writes, atomics, barriers,
 //! demotion and the stage outputs at its end, with their addresses and values. An undefined value
@@ -39,6 +41,8 @@ pub struct Setup {
     pub lanes: Vec<u32>,
     /// Instructions to run at most (over all lanes).
     pub steps: u64,
+    /// The words of the storage buffers of the one binding there is, if they are to be real.
+    pub buffers: Vec<Vec<u32>>,
 }
 
 impl Setup {
@@ -49,6 +53,7 @@ impl Setup {
             size: size.unwrap_or(32),
             lanes: vec![0, 1, 2, 3, 6, 9],
             steps: 400_000,
+            buffers: Vec::new(),
         }
     }
 }
@@ -59,6 +64,8 @@ pub struct Outcome {
     /// Whether every lane came to its end.
     pub done: bool,
     pub steps: u64,
+    /// [`Setup::buffers`] as they were left.
+    pub buffers: Vec<Vec<u32>>,
 }
 
 fn mix(mut h: u64, x: u64) -> u64 {
@@ -121,6 +128,8 @@ struct Run<'m> {
     offsets: HashMap<(TypeId, u32), u64>,
     /// What names a variable, whatever its place in the module, and whether it is only read.
     named: HashMap<Value, (u64, bool)>,
+    /// Which of the real buffers a memory is.
+    real: HashMap<u64, usize>,
 }
 
 /// Runs `m`.
@@ -156,6 +165,7 @@ pub fn run(m: &Module, setup: &Setup) -> Outcome {
         stride: HashMap::new(),
         offsets: HashMap::new(),
         named: HashMap::new(),
+        real: HashMap::new(),
     };
     r.layout();
     for d in &m.decls {
@@ -184,6 +194,7 @@ pub fn run(m: &Module, setup: &Setup) -> Outcome {
         done: r.lanes.iter().all(|l| !l.alive),
         events: r.lanes.into_iter().map(|l| l.events).collect(),
         steps: r.steps,
+        buffers: r.setup.buffers,
     }
 }
 
@@ -277,6 +288,11 @@ impl Run<'_> {
             None if Module::is_private_class(c) => mix(2000, u64::from(v.0)),
             None => mix(3000, kind),
         };
+        if c == class::STORAGE_BUFFER {
+            for k in 0..self.setup.buffers.len() {
+                self.real.insert(mix(space, k as u64), k);
+            }
+        }
         self.values[v.at()] = vec![(space, true), (0, true)].repeat(self.lanes.len());
         if let Some(&init) = i.args.first() {
             let ty = self.m.type_of(init);
@@ -341,6 +357,15 @@ impl Run<'_> {
         self.scalars(ty, at, &mut parts);
         let l = &self.lanes[lane];
         let seed = self.setup.seed;
+        if let Some(&k) = self.real.get(&space) {
+            let words = &self.setup.buffers[k];
+            let word = |(t, at): (TypeId, u64)| {
+                assert_eq!(self.bytes[t.at()], 4, "real buffers are read by the word");
+                let w = words.get((at / 4) as usize).copied();
+                (u64::from(w.unwrap_or(0)), w.is_some())
+            };
+            return parts.into_iter().map(word).collect();
+        }
         parts
             .into_iter()
             .map(|(t, at)| {
@@ -381,6 +406,13 @@ impl Run<'_> {
         self.scalars(ty, at, &mut parts);
         for ((t, at), x) in parts.into_iter().zip(x) {
             let size = self.bytes[t.at()].max(1);
+            if let Some(&k) = self.real.get(&space) {
+                assert_eq!(size, 4, "real buffers are written by the word");
+                if let Some(w) = self.setup.buffers[k].get_mut((at / 4) as usize) {
+                    *w = x.0 as u32;
+                }
+                continue;
+            }
             let l = &mut self.lanes[lane];
             let own = if Module::is_private_class(c) || c == class::TASK_PAYLOAD {
                 &mut l.own
@@ -679,8 +711,18 @@ impl Run<'_> {
             op if op.is_atomic() => {
                 let (mut asked, h, d) = self.asked(v, lane);
                 let n = self.lanes[lane].events.len() as u64;
+                let real = self.real.get(&asked[0].0).copied();
                 let made = if op == Op::AtomicStore {
                     asked[4].0
+                } else if let Some(k) = real {
+                    let at = (asked[1].0 / 4) as usize;
+                    let old = self.setup.buffers[k].get(at).copied().unwrap_or(0);
+                    self.set(v, lane, &[(u64::from(old), d)]);
+                    let by = asked.get(4).map_or(0, |x| x.0 as u32);
+                    u64::from(match op {
+                        Op::AtomicIAdd => old.wrapping_add(by),
+                        op => unimplemented!("{op:?} on a real buffer"),
+                    })
                 } else {
                     let x = self.answer(i.ty, mix(mix(h, n), u64::from(self.lanes[lane].id)), d);
                     self.set(v, lane, &x);

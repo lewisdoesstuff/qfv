@@ -21,6 +21,10 @@
 //! it, word for word; `-name,-name` turns single passes off ([`passes::Pass`]). Part of the SPIR-V
 //! cache's key ([`settings_key`]).
 
+#[cfg(test)]
+mod build;
+#[cfg(test)]
+mod card;
 pub mod cfg;
 pub mod eval;
 #[cfg(test)]
@@ -30,6 +34,8 @@ pub mod module;
 pub mod op;
 pub mod passes;
 pub mod print;
+#[cfg(test)]
+mod random;
 pub mod read;
 pub mod small;
 pub mod verify;

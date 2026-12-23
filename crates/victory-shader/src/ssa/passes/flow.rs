@@ -139,6 +139,10 @@ fn unreached(m: &mut Module) -> bool {
             && block.merge == Merge::None
             && block.term == term;
         if stub && (merges[b.at()] || nexts[b.at()].is_some()) {
+            // (what it brings to its loop's joins may stand in a block that goes now)
+            if let Term::Branch(h) = term {
+                changed |= bring_nothing(m, b, h);
+            }
             continue;
         }
         changed = true;
@@ -164,15 +168,7 @@ fn unreached(m: &mut Module) -> bool {
                     m.inst_mut(phi).args.push(u);
                 }
             } else {
-                // What it brought to the loop's joins is gone.
-                let at = m.block(h).preds.iter().position(|&p| p == b);
-                let at = at.expect("a predecessor");
-                for k in 0..m.block(h).phis.len() {
-                    let phi = m.block(h).phis[k];
-                    let ty = m.type_of(phi);
-                    let u = m.undef(ty);
-                    m.inst_mut(phi).args[at] = u;
-                }
+                bring_nothing(m, b, h);
             }
         }
     }
@@ -184,6 +180,20 @@ fn unreached(m: &mut Module) -> bool {
         m.order
             .iter()
             .for_each(|&b| debug_assert!(cfg.at[b.at()] != NO));
+    }
+    changed
+}
+
+/// Leaves what the joins of `to` have from `from`, which nothing leads to, undefined; whether any
+/// had something.
+fn bring_nothing(m: &mut Module, from: BlockId, to: BlockId) -> bool {
+    let at = m.block(to).preds.iter().position(|&p| p == from);
+    let at = at.expect("a predecessor");
+    let mut changed = false;
+    for k in 0..m.block(to).phis.len() {
+        let phi = m.block(to).phis[k];
+        let u = m.undef(m.type_of(phi));
+        changed |= std::mem::replace(&mut m.inst_mut(phi).args[at], u) != u;
     }
     changed
 }
