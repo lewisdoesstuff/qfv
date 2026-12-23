@@ -179,8 +179,6 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         #[cfg(feature = "diagnostics")]
-        crate::write_sites::frame();
-        #[cfg(feature = "diagnostics")]
         crate::readback_probe::frame();
         #[cfg(feature = "diagnostics")]
         crate::budget::presented();

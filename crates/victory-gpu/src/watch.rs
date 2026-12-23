@@ -937,8 +937,6 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     ) {
         victory_vk::produced::invalidate((block * BLOCK) as u64, BLOCK as u64);
     }
-    #[cfg(all(windows, feature = "diagnostics"))]
-    crate::poolcensus::opened(block * BLOCK, why);
     // The light refresh: not known by its bit from now on ([`PUBLISHED`];
     // nothing to do where no bit was ever set). Before the caller gives
     // write access back.
@@ -1068,15 +1066,6 @@ type GuardsHeld = std::sync::MutexGuard<'static, Guards>;
 type GuardsHeld = lockmeter::Metered<std::sync::MutexGuard<'static, Guards>>;
 
 #[cfg_attr(feature = "diagnostics", track_caller)]
-/// Runs `f` with the guards' lock held: the read probe
-/// (`crate::readback_probe`) changes title pages' protection by the guard
-/// bit, and must not do so between a guard's query and its change here.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn guards_held<R>(f: impl FnOnce() -> R) -> R {
-    let _g = guards();
-    f()
-}
-
 fn guards() -> GuardsHeld {
     #[cfg(feature = "diagnostics")]
     let before = WAITED.with(|w| w.get()[0]);
@@ -1412,27 +1401,6 @@ impl Shown {
     }
 }
 
-/// The addresses (64 KiB pages) of every title view that shows the page of
-/// `at`, that page among them, for a write through a view of our own
-/// (`crate::inplace::write_own`). `None`: the views are not looked at
-/// (`VICTORY_GUARD_ALIASES=0`), `at` is in no view the guards know, or the
-/// page is shown in more than [`MANY_VIEWS`] places.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn views_of_page(at: usize) -> Option<Vec<usize>> {
-    if !aliases_on() {
-        return None;
-    }
-    let block = at / BLOCK;
-    let s = shown();
-    s.section_block(block)?;
-    let mut all = s.aliases(block);
-    if all.len() >= MANY_VIEWS {
-        return None;
-    }
-    all.push(block);
-    Some(all.into_iter().map(|b| b * BLOCK).collect())
-}
-
 /// The runtime mapped `[at, at + len)` as a view of `section` from `offset`
 /// on (after [`title_memory_remapped`] of the range). Where the view shows
 /// pages that are guarded at another address, it is guarded too: a write
@@ -1730,11 +1698,6 @@ unsafe fn vp(at: *const std::ffi::c_void, len: usize, protect: u32, old: *mut u3
     {
         titlemeter::vp(began);
         lockmeter::kernel(0, began);
-        // A protection set again takes the read probe's guard bit off: it
-        // puts it back on its samples there.
-        if done != 0 {
-            crate::readback_probe::reprotected(at as usize, len);
-        }
     }
     done
 }
@@ -1907,14 +1870,6 @@ pub(crate) mod titlemeter {
             q[1] as f64 / frames
         );
     }
-}
-
-/// Whether the block `page` is read-only by our hand and unwritten since a
-/// copy took it (diagnostics of `VICTORY_BACK_OWN_CHECK`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn clean(page: usize) -> bool {
-    lock_site!(LOOKUPS);
-    guards().clean.contains(&page)
 }
 
 /// `VICTORY_LIGHT_REFRESH`: 0 off, 1 on, 2 in turn ([`light`]).
@@ -3379,15 +3334,13 @@ pub fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
     let blocks = (at / BLOCK, end.div_ceil(BLOCK));
-    let _opened = {
+    {
         let mut g = guards();
         if len > 0 {
             g.busy.push((blocks.0, blocks.1, std::time::Instant::now()));
         }
-        open(&mut g, at, end, opened::KERNEL)
-    };
-    #[cfg(feature = "diagnostics")]
-    crate::write_sites::kernel_writing(at, len, _opened * BLOCK);
+        open(&mut g, at, end, opened::KERNEL);
+    }
     #[cfg(feature = "diagnostics")]
     crate::readback_probe::kernel_writing(at, len);
     Writing {
@@ -3986,8 +3939,6 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     notwatched::changed(at, len);
     cold::changed(at, len);
     #[cfg(feature = "diagnostics")]
-    crate::write_sites::remapped(at, len);
-    #[cfg(feature = "diagnostics")]
     crate::readback_probe::remapped(at, len);
     // Texture read-backs into it (`VICTORY_TEXTURE_BACK`) no longer land there.
     crate::texback::remapped(at, len);
@@ -4074,12 +4025,6 @@ pub(crate) unsafe extern "system" fn on_write(
     if cold::on_fault(at) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    // A write-site sample's read-only page (diagnostics).
-    #[cfg(feature = "diagnostics")]
-    // SAFETY: the exception being dispatched.
-    if unsafe { crate::write_sites::sampled_fault(info, at) } {
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
     #[cfg(feature = "diagnostics")]
     let fault_began = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
@@ -4092,8 +4037,6 @@ pub(crate) unsafe extern "system" fn on_write(
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
-                    // SAFETY: the exception being dispatched.
-                    unsafe { crate::write_sites::guard_fault(info, at, BLOCK) };
                     fault_waits::fast(_waited);
                     fault_waits::handled(fault_began.elapsed().as_nanos() as u64);
                 }
@@ -4121,8 +4064,6 @@ pub(crate) unsafe extern "system" fn on_write(
         #[cfg(feature = "diagnostics")]
         {
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
-            // SAFETY: the exception being dispatched.
-            unsafe { crate::write_sites::guard_fault(info, at, BLOCK) };
         }
         crate::framelog::add(crate::framelog::T::GuardFaults, 1);
         #[cfg(feature = "diagnostics")]
@@ -4145,13 +4086,6 @@ unsafe extern "system" fn on_write_timed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_EXECUTION;
-    // The census's count of every write to mixed pages (diagnostics): its
-    // single steps and its own read-only pages, ahead of the guards.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    // SAFETY: the exception being dispatched.
-    if let Some(r) = unsafe { crate::poolcensus::rearm::before(info) } {
-        return r;
-    }
     let began = std::time::Instant::now();
     // SAFETY: the caller's.
     let r = unsafe { on_write(info) };
@@ -4163,18 +4097,6 @@ unsafe extern "system" fn on_write_timed(
                 rec.ExceptionInformation[1],
                 began.elapsed().as_nanos() as u64,
             );
-            // SAFETY: the exception being dispatched.
-            #[cfg(all(windows, feature = "diagnostics"))]
-            crate::poolcensus::fault(rec.ExceptionInformation[1], unsafe {
-                &*(*info).ContextRecord
-            });
-            #[cfg(all(windows, feature = "diagnostics"))]
-            if rec.ExceptionInformation[0] == 1 {
-                // SAFETY: the exception being dispatched.
-                crate::poolcensus::rearm::after(rec.ExceptionInformation[1], unsafe {
-                    &mut *(*info).ContextRecord
-                });
-            }
         }
     }
     r
@@ -4190,8 +4112,6 @@ pub(crate) fn install() {
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
-    #[cfg(feature = "diagnostics")]
-    crate::write_sites::init();
     // The switch is read here, not first in the handler (`unclean` clears
     // bits whatever it says, but `open`'s callers may ask it): reading the
     // environment allocates.

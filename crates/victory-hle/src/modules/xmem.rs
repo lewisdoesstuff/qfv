@@ -1168,7 +1168,6 @@ impl Drop for Section {
 /// stays written; the caller writes the whole range again its own way).
 /// Under the physical-page lock, so no view changes meanwhile.
 fn write_alias(at: usize, data: &[u8]) -> bool {
-    victory_gpu::pool_census_ours(0, at, data.len());
     let physical = physical();
     let _held = Held(std::time::Instant::now(), data.len());
     let mut done = 0;
