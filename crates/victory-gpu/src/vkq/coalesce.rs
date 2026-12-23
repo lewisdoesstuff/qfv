@@ -148,7 +148,7 @@ fn kind_of(qi: usize) -> QueueKind {
 }
 
 #[cfg(test)]
-mod w39_tests;
+mod tests;
 
 /// T2.3: the submit side of each coalesced flush runs on one
 /// `vk-pipe-submit` thread, at most one flush in flight

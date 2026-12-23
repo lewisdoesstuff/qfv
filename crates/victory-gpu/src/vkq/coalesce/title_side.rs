@@ -31,38 +31,86 @@ pub(super) fn title_entry(how: Push) {
         return;
     };
     crate::vk_tex::title_entry_light();
-    let idle = p.heavy_out() == 0 && !pipe::present_in_flight(p);
-    let bake = crate::vk_tex::bake_pending();
-    if idle && (bake || !entry_always_on_pipe()) {
-        ENTRY_SKIPS.store(0, Ordering::Relaxed);
-        crate::vk_tex::title_entry_mutate();
-        return;
+    let skips = ENTRY_SKIPS.load(Ordering::Relaxed);
+    let step = Mutators {
+        idle: p.heavy_out() == 0 && !pipe::present_in_flight(p),
+        bake: crate::vk_tex::bake_pending(),
+        on_pipe: entry_on_pipe(),
+        always: entry_always_on_pipe(),
+        blocks: how == Push::Block,
     }
-    let bound = ENTRY_SKIPS.load(Ordering::Relaxed) + 1 >= ENTRY_DEFER_MOST;
-    if !bake && entry_on_pipe() && (bound || idle) {
-        ENTRY_SKIPS.store(0, Ordering::Relaxed);
-        // Cleared by the job as it starts, so an entry while one runs
-        // queues the next (it sees this entry's state).
-        if ENTRY_JOB_QUEUED.swap(true, Ordering::AcqRel) {
-            ENTRY_COALESCED.fetch_add(1, Ordering::Relaxed);
-            return;
+    .step(skips);
+    // (Written under `CO` alone.)
+    let skips = if step == Step::Defer { skips + 1 } else { 0 };
+    ENTRY_SKIPS.store(skips, Ordering::Relaxed);
+    match step {
+        Step::Here => crate::vk_tex::title_entry_mutate(),
+        Step::Job => {
+            // Cleared by the job as it starts, so an entry while one runs
+            // queues the next (it sees this entry's state).
+            if ENTRY_JOB_QUEUED.swap(true, Ordering::AcqRel) {
+                ENTRY_COALESCED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            ENTRY_PIPED.fetch_add(1, Ordering::Relaxed);
+            pipe::push(p, JobKind::Light, how, || {
+                ENTRY_JOB_QUEUED.store(false, Ordering::Release);
+                crate::vk_tex::title_entry_mutate_on_pipe();
+            });
         }
-        ENTRY_PIPED.fetch_add(1, Ordering::Relaxed);
-        pipe::push(p, JobKind::Light, how, || {
-            ENTRY_JOB_QUEUED.store(false, Ordering::Release);
-            crate::vk_tex::title_entry_mutate_on_pipe();
-        });
-        return;
+        Step::Drain => {
+            pipe::drain(pipe::DrainWhy::Entry);
+            ENTRY_DRAINS.fetch_add(1, Ordering::Relaxed);
+            crate::vk_tex::title_entry_mutate();
+        }
+        Step::Defer => {
+            ENTRY_DEFERRED.fetch_add(1, Ordering::Relaxed);
+        }
     }
-    if how == Push::Block && bound {
-        pipe::drain(pipe::DrainWhy::Entry);
-        ENTRY_DRAINS.fetch_add(1, Ordering::Relaxed);
-        ENTRY_SKIPS.store(0, Ordering::Relaxed);
-        crate::vk_tex::title_entry_mutate();
-        return;
+}
+
+/// What decides where an entry's mutating steps run ([`title_entry`]).
+#[derive(Clone, Copy, Debug)]
+struct Mutators {
+    /// No flush job is queued or running and no present is in flight.
+    idle: bool,
+    /// A decoration bake is pending: its flush never runs on the pipe.
+    bake: bool,
+    /// `VICTORY_VK_ENTRY_ON_PIPE`, and with the pipe idle too (`_ALWAYS`).
+    on_pipe: bool,
+    always: bool,
+    /// The caller may wait for the pipe.
+    blocks: bool,
+}
+
+/// Where an entry's mutating steps run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// On this thread, now.
+    Here,
+    /// As a job of the pipe.
+    Job,
+    /// On this thread, once the pipe is empty.
+    Drain,
+    /// Not at this entry.
+    Defer,
+}
+
+impl Mutators {
+    /// The step of an entry after `skips` deferred ones in a row.
+    fn step(self, skips: u32) -> Step {
+        if self.idle && (self.bake || !self.always) {
+            return Step::Here;
+        }
+        let bound = skips + 1 >= ENTRY_DEFER_MOST;
+        if !self.bake && self.on_pipe && (bound || self.idle) {
+            Step::Job
+        } else if self.blocks && bound {
+            Step::Drain
+        } else {
+            Step::Defer
+        }
     }
-    ENTRY_SKIPS.fetch_add(1, Ordering::Relaxed);
-    ENTRY_DEFERRED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Title entries whose mutating steps waited, in a row at most.
@@ -88,4 +136,83 @@ fn entry_on_pipe() -> bool {
 /// with the pipe idle too.
 fn entry_always_on_pipe() -> bool {
     entry_on_pipe() && crate::toggled!("VICTORY_VK_ENTRY_ON_PIPE_ALWAYS")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every state an entry can meet (`always` only with `on_pipe`).
+    fn states() -> impl Iterator<Item = Mutators> {
+        (0..32u32)
+            .map(|n| Mutators {
+                idle: n & 1 != 0,
+                bake: n & 2 != 0,
+                on_pipe: n & 4 != 0,
+                always: n & 8 != 0,
+                blocks: n & 16 != 0,
+            })
+            .filter(|m| m.on_pipe || !m.always)
+    }
+
+    /// I1: with a flush or a present on the pipe the steps never run on this
+    /// thread without the pipe drained first.
+    #[test]
+    fn the_mutators_never_run_beside_a_flush() {
+        for m in states().filter(|m| !m.idle) {
+            for skips in 0..20 {
+                assert_ne!(m.step(skips), Step::Here, "{m:?} after {skips}");
+            }
+        }
+    }
+
+    /// A bake's flush may wait for textures to grow: never on the pipe.
+    #[test]
+    fn a_pending_bake_is_never_a_job_of_the_pipe() {
+        for m in states().filter(|m| m.bake) {
+            for skips in 0..20 {
+                assert_ne!(m.step(skips), Step::Job, "{m:?} after {skips}");
+            }
+        }
+    }
+
+    /// Only a caller that may wait drains, and only at the bound.
+    #[test]
+    fn only_a_blocking_caller_drains_and_only_at_the_bound() {
+        for m in states() {
+            for skips in 0..20 {
+                if m.step(skips) == Step::Drain {
+                    assert!(m.blocks && !m.idle && skips + 1 >= ENTRY_DEFER_MOST);
+                }
+            }
+        }
+    }
+
+    /// However busy the pipe is, the steps run at least once in
+    /// [`ENTRY_DEFER_MOST`] entries, unless the caller may not wait and
+    /// nothing may go to the pipe.
+    #[test]
+    fn the_mutators_are_not_put_off_for_ever() {
+        for m in states() {
+            let most = (0..).find(|&skips| skips > 64 || m.step(skips) != Step::Defer);
+            let starves = !m.idle && !m.blocks && (m.bake || !m.on_pipe);
+            match most {
+                Some(n) if n <= 64 => assert!(!starves && n < ENTRY_DEFER_MOST, "{m:?}: {n}"),
+                _ => assert!(starves, "{m:?}"),
+            }
+        }
+    }
+
+    /// With the pipe idle the steps run at once: here, or as a job if asked.
+    #[test]
+    fn an_idle_pipe_defers_nothing() {
+        for m in states().filter(|m| m.idle) {
+            let want = if m.always && !m.bake {
+                Step::Job
+            } else {
+                Step::Here
+            };
+            assert_eq!(m.step(0), want, "{m:?}");
+        }
+    }
 }
