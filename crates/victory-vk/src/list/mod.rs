@@ -1797,6 +1797,8 @@ impl Resets {
     /// The reset thread: resets `dirty` arenas into `free` until stopped.
     fn run(&self) {
         loop {
+            // It holds the driver's locks (and `free`'s) that recordings want.
+            crate::feed_prio::apply_shared(crate::feed_prio::NORMAL);
             let mut a = {
                 let mut dirty = lock(&self.dirty);
                 loop {

@@ -614,6 +614,9 @@ pub(crate) extern "system" fn copy_page_mappings(
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
+    // The title's streaming thread, below its job threads, changes mappings
+    // the frame's threads wait for: once for the call, not a range at a time.
+    let _up = victory_mem::ceiling::raise();
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }

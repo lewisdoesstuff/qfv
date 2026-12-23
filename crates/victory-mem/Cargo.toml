@@ -21,8 +21,11 @@ publish.workspace = true
 loom = "0.7"
 
 [target.'cfg(windows)'.dependencies]
-# platform.rs (WP-M4): VirtualQuery, GetWriteWatch.
-windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
+# platform.rs (WP-M4): VirtualQuery, GetWriteWatch. ceiling.rs: thread priorities.
+windows-sys = { workspace = true, features = [
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true

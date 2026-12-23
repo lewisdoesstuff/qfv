@@ -173,6 +173,7 @@ impl Drop for Drainer {
 /// The thread's loop.
 fn run(shared: Arc<Shared>, table: Weak<Textures>) {
     loop {
+        victory_mem::ceiling::helper(0);
         let drops = {
             let mut st = lock(&shared.state);
             while !st.wake && !st.stop && st.drops.is_empty() {

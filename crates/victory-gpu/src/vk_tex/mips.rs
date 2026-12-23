@@ -1447,11 +1447,19 @@ const SPOTS: usize = SPOT_NAMES.len();
 /// Per spot: calls, ns, the longest call's ns (since the last line).
 static SPOT_TIME: [[AtomicU64; 3]; SPOTS] = [const { [const { AtomicU64::new(0) }; 3] }; SPOTS];
 
-/// Times the call it lives through.
-pub(crate) struct Timed(Spot, Instant);
+/// Times the call it lives through, with the calling thread at the locks'
+/// ceiling: the title calls the hooks on its streaming thread, below its job
+/// threads, and they take locks the recording threads want (the records',
+/// the textures', the view caches').
+pub(crate) struct Timed(
+    Spot,
+    Instant,
+    #[allow(dead_code)] victory_mem::ceiling::Ceiling,
+);
 
 pub(crate) fn timed(spot: Spot) -> Timed {
-    Timed(spot, Instant::now())
+    let up = victory_mem::ceiling::raise();
+    Timed(spot, Instant::now(), up)
 }
 
 impl Drop for Timed {
@@ -2846,6 +2854,7 @@ struct Job {
 fn run_worker() {
     let mut last_line = Instant::now();
     loop {
+        victory_mem::ceiling::helper(0);
         // Until work was queued (the flag: set after the queue, under the
         // records' lock, so none is missed), or the line is due.
         {

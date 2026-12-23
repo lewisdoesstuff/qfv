@@ -70,6 +70,8 @@ fn run(h: &'static Helper) {
     // does not hold the release's protect up.
     crate::set_current_thread_priority(2);
     loop {
+        // The release waits for the protect, which holds the views' stripes.
+        crate::feed_prio::apply_shared(2);
         let job = {
             let mut s = lock(h);
             loop {

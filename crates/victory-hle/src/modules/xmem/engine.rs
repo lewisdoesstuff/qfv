@@ -72,6 +72,7 @@ use std::sync::{
     Weak,
 };
 
+use victory_mem::ceiling;
 use victory_mem::engine::{PageBytes, Protector, Touch};
 use victory_mem::guard::{GuardOp, Protect, UNIT};
 use victory_mem::{Engine, PhysPage, PhysRange, Producer, Range, SectionId};
@@ -1291,6 +1292,7 @@ pub(super) fn will_write(first: &Slice, within: usize, len: usize) {
             }
         })
         .collect();
+    let _up = ceiling::raise();
     // `VICTORY_VK_DS_ACQUIRE`: no copy-back may land on these bytes once
     // they are written (`Engine::acquire_for_overwrite`).
     if victory_mem::engine::ds_acquire_on() {
@@ -1321,6 +1323,7 @@ pub(super) fn will_write_slices(ranges: &[(Slice, usize, usize)]) {
         });
     }
     if !runs.is_empty() {
+        let _up = ceiling::raise();
         // As `will_write`.
         if victory_mem::engine::ds_acquire_on() {
             s.engine.acquire_for_overwrite(&runs);
@@ -1439,6 +1442,9 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     // The resolver is let go: `on_touch` may wait on a fetch, and its
     // protections come back through it. A unit it opens opens at this view
     // only (`shadow::fault_view`).
+    // The faulting thread (often the title's streaming thread, below its job
+    // threads) takes locks the submitter wants.
+    let _up = ceiling::raise();
     let touch = {
         let _at = shadow::fault_page(addr - offset as usize, page);
         s.engine.on_touch(page, offset, write)
