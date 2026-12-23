@@ -1695,7 +1695,7 @@ fn allowed(addr: usize, write: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::*;
     use super::*;
     use std::sync::Mutex;
@@ -1749,14 +1749,14 @@ mod tests {
     /// attached earlier in the test binary would block `attach`.
     static SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
-    struct SerialGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    pub(in super::super) struct SerialGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
     impl Drop for SerialGuard {
         fn drop(&mut self) {
             detach();
         }
     }
 
-    fn serial_guard() -> SerialGuard {
+    pub(in super::super) fn serial_guard() -> SerialGuard {
         let g = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         victory_gpu::disable_vk_for_tests();
         victory_mem::guard::set_watch_whole_page_for_tests(false);

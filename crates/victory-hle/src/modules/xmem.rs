@@ -1354,6 +1354,9 @@ static REMAP_SAME: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 /// [`REMAP_SAME`]'s line, every ~10 s, on whichever thread counts.
 fn remap_same_line() {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if cfg!(test) {
+        return; // the line takes the counts, which a test compares
+    }
     let secs = {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let Some(t) = *last else {
@@ -3677,6 +3680,7 @@ mod tests {
     /// as before.
     #[test]
     fn serial_mapping_works_with_an_engine_attached() {
+        let _serial = engine::tests::serial_guard();
         let engine = Arc::new(victory_mem::Engine::new(victory_mem::Range::new(
             1 << 44,
             PAGE as u64,
@@ -3687,7 +3691,6 @@ mod tests {
         pages_say_where_they_are_mapped();
         cut_calls_map_and_unmap_as_the_full_ones();
         split_sections_map_and_write_across_their_seams();
-        engine::detach();
     }
 
     #[test]
@@ -3777,6 +3780,7 @@ mod tests {
     #[test]
     fn serial_remap_opt_changes_nothing_the_title_can_see() {
         use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        let _serial = engine::tests::serial_guard();
         const N: usize = 6;
         let script = |on: bool| {
             REMAP_OPT.store(if on { 2 } else { 1 }, Ordering::Relaxed);
@@ -3900,6 +3904,7 @@ mod tests {
     /// Times real system calls: `serial_`.
     #[test]
     fn serial_remap_opt_microbench_1000_remaps() {
+        let _serial = engine::tests::serial_guard();
         const VIEWS: usize = 64;
         const CALLS: usize = 1000;
         let mut pages = [0usize; VIEWS + 2];
