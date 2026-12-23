@@ -659,9 +659,10 @@ fn stretches_give_what_the_consoles_wave_gives() {
 /// Larger ones on the card.
 #[test]
 fn gpu_stretches_give_what_the_consoles_wave_gives() {
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let least = paired_as(&native(&body(&[]), 64, 0), Form::Both).expect("lower");
+    if run(&least, 4 * 64).is_none() {
+        return;
+    }
     let (mut ran, mut stretches) = (0, 0);
     for seed in CARD {
         let list = large(seed);
@@ -670,52 +671,13 @@ fn gpu_stretches_give_what_the_consoles_wave_gives() {
                 let native = native(&body(list), 64, 0);
                 all_stretches(|| paired_as(&native, form)).expect("lower")
             };
-            if run(&lower(&list), 4 * 64).is_none() {
-                return;
-            }
-            stretches += LAST.get().1;
             check(&list, &format!("program {seed}, {form:?}"), |list| {
                 run(&lower(list), 4 * 64).expect("the device")
             });
-            ran += 1;
-        }
-    }
-    eprintln!("ran on the device: {ran} programs, {stretches} stretches, as the console");
-}
-
-/// The same through the direct SPIR-V emitter, the form the Vulkan backend runs.
-#[test]
-fn gpu_stretches_give_what_the_consoles_wave_gives_on_the_direct_path() {
-    use super::compute_pair_tests::paired_spirv;
-    use victory_vk::testkit::{Kit, TestView};
-    let Some(kit) = Kit::for_test() else {
-        eprintln!("no Vulkan device (set VICTORY_GPU_LOCK=1); skipped");
-        return;
-    };
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (mut ran, mut stretches) = (0, 0);
-    for seed in CARD {
-        let list = large(seed);
-        for form in Form::ALL {
-            check(&list, &format!("program {seed}, {form:?}"), |list| {
-                let native = native(&body(list), 64, 0);
-                let (host, words, wave) = all_stretches(|| paired_spirv(&native, form));
-                let prog = kit
-                    .compute_waved(&words, &super::test_host::root_layout(&host), wave)
-                    .unwrap_or_else(|e| panic!("program {seed}, {form:?}: {e}"));
-                let ud = vec![0u32; host.user_data_dwords().max(1) as usize];
-                let out = kit
-                    .dispatch(&prog, &[TestView::RawUav(4 * 64)], &[], &ud, [1, 1, 1])
-                    .unwrap_or_else(|e| panic!("dispatch: {e}"));
-                out.into_iter().next().expect("the UAV")
-            });
             stretches += LAST.get().1;
             ran += 1;
         }
     }
-    kit.vvl_check().expect("Vulkan validation error");
     eprintln!("ran on the device: {ran} programs, {stretches} stretches, as the console");
 }
 

@@ -41,7 +41,7 @@ thread_local! {
 
 /// Tests: `item` set to `on` (or the environment's, `None`) on this thread until the guard
 /// drops.
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(in crate::emit) fn test_set(item: Item, on: Option<bool>) -> TestGuard {
     let was = TEST.get();
     let mut now = was;
@@ -50,10 +50,10 @@ pub(in crate::emit) fn test_set(item: Item, on: Option<bool>) -> TestGuard {
     TestGuard(was)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(in crate::emit) struct TestGuard([Option<bool>; ITEMS]);
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 impl Drop for TestGuard {
     fn drop(&mut self) {
         TEST.set(self.0);

@@ -119,13 +119,7 @@ fn a_vertex_output_takes_the_consoles_mode() {
     let modes = console_modes(c.part(FourCC::PSV0).unwrap().data).unwrap();
     let flat = &outputs()[0];
     assert_eq!(console_mode(&modes[1], flat), Some(1));
-    #[cfg(windows)]
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone()).unwrap();
-        // Without the console's modes the row mixes two.
-        let e = v.validate(&mut vertex(false).dxil.clone()).unwrap_err();
-        assert!(e.contains("interpolation mode"), "{e}");
-    }
+    test_host::check_spirv(&shader);
 }
 
 /// Elements sharing a register follow in element order in `OSG1`

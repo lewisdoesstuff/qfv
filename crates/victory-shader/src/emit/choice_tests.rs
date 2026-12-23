@@ -1,9 +1,8 @@
 //! A sampler the code picks from immediate ones by control flow (the
 //! title's `PS_TexturedLit` and deferred programs: clamp or wrap
-//! addressing on a uniform branch), lowered to DXIL and validated by
-//! `dxil.dll` when present.
+//! addressing on a uniform branch).
 
-use super::{lower, validator};
+use super::lower;
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -104,14 +103,7 @@ fn a_sampler_chosen_by_control_flow_samples_through_each() {
         geometry: None,
     })
     .expect("lower");
-    // Each choice is a static sampler of its own (D3D12 takes no range of
-    // them), the wrap one met first on the join's arms.
+    // Each choice is a static sampler of its own, the wrap one met first on the join's arms.
     assert_eq!(lowered.samplers, vec![WRAP, CLAMP]);
     assert_eq!(lowered.nonuniform_handles, 0);
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut lowered.dxil.clone())
-            .expect("DXIL validation failed");
-    } else {
-        eprintln!("no dxil.dll; validation skipped");
-    }
 }

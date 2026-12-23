@@ -1,5 +1,8 @@
 //! DXIL emission (decision 0003, step 3): a console vertex, pixel, compute
-//! or mesh shader as a PC DXIL container (SM 6.6) that host D3D12 accepts.
+//! or mesh shader as a PC DXIL container (SM 6.6). The Vulkan host runs the
+//! same module as [`crate::emit_spirv`] writes it; to it the container is the
+//! program's name in caches and its signatures ([`set_spirv_host`]), and the
+//! bindings below are what `emit_spirv` maps to its descriptor sets.
 //! Compute shaders keep the console's thread-group size; one that depends
 //! on the lane layout (cross-lane operations) declares the console's wave
 //! size (`WaveSize`), so the host device must support it.
@@ -16,9 +19,7 @@
 //!   and not listed.
 //! * **Descriptors** through SM 6.6 `ResourceDescriptorHeap[]` and
 //!   `SamplerDescriptorHeap[]`, at the index the console address gives, so
-//!   the host heaps keep the title's descriptor order. The root signature
-//!   needs `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` and
-//!   `SAMPLER_HEAP_DIRECTLY_INDEXED`.
+//!   the host heaps keep the title's descriptor order.
 //! * **Immediate samplers** as static samplers `s<n>, space 0`, `n` the
 //!   position in [`HostShader::samplers`] (the console sampler words) and
 //!   [`HostShader::static_samplers`] (the same decoded into a D3D12 static
@@ -95,12 +96,12 @@
 //!   shader and a rectangle-list topology gets no host pipeline.
 
 pub(crate) mod bitcode;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod choice_tests;
 #[cfg(test)]
 mod compute_pair_tests;
 pub(crate) mod container;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod cube_level_tests;
 #[cfg(test)]
 mod cuts_tests;
@@ -108,23 +109,23 @@ mod cuts_tests;
 mod diff_tests;
 #[cfg(windows)]
 pub mod dxc;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod geometry_tests;
 #[cfg(test)]
 mod group_all_tests;
 pub mod group_base;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod group_base_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod intersect_tests;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod lod_tests;
 #[cfg(test)]
 mod loop_latch_tests;
 mod lower;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod mesh_count_tests;
 #[cfg(test)]
 mod nan_scrub_tests;
@@ -135,53 +136,37 @@ pub(crate) mod kept;
 pub(crate) mod overrides;
 mod own_bits;
 mod quad_helpers;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod quad_tests;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod raw_cbv_tests;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod rayquery_tests;
 mod readers;
 mod record_map;
 mod record_shims;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod record_views_tests;
 mod rect;
 mod review;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod review_tests;
 mod sampler;
 mod sel_skips;
 #[cfg(test)]
 mod sel_skips_tests;
 pub(crate) mod shader;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+mod test_host;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
-/// No dxil.dll off Windows: the suites' optional DXIL validation is skipped.
-#[cfg(all(test, not(windows)))]
-pub mod validator {
-    pub struct Validator;
-    impl Validator {
-        pub fn default_path() -> Option<std::path::PathBuf> {
-            None
-        }
-        pub fn load(_path: Option<&std::path::Path>) -> Result<Self, String> {
-            Err("no DXIL validator on this platform".into())
-        }
-        pub fn validate(&mut self, _container: &mut [u8]) -> Result<(), String> {
-            Ok(())
-        }
-    }
-}
-#[cfg(test)]
-mod test_host;
 #[cfg(test)]
 mod valu_tests;
 mod water_tile_slots;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod waterfall_tests;
 mod wave;
 #[cfg(test)]
@@ -220,7 +205,7 @@ use program::emit_program;
 use program::{TEST_PAIRS, pairs_form, turns_form};
 use ray_tracing::{LAST_RAY_QUERIES, ray_query_book};
 pub use ray_tracing::{RayQueries, hw_rt, hw_rt_lift, hw_rt_min_t, ray_queries, rq_miss_guard};
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(crate) use ray_tracing::{TEST_HW_RT, TEST_HW_RT_LIFT, TEST_HW_RT_MIN_T, TEST_RQ_MISS_GUARD};
 use signatures::{console_mode, console_modes, signature};
 #[cfg(test)]
@@ -247,9 +232,9 @@ pub(crate) fn bare_max_min() -> bool {
 }
 pub use record_map::{
     RECORD_DYNAMIC_BASE, RECORD_MAP_BUCKET, RECORD_MAP_BUFFER_BYTES, RECORD_MAP_BYTES,
-    RECORD_MAP_GROUP_HLSL, RECORD_MAP_GROUPS, RECORD_MAP_GROUPS_LOG2, RECORD_MAP_KEYS_AT,
-    RECORD_MAP_TOMB, RECORD_MAP_WAYS, RECORD_VERIFY_DWORDS, RECORD_VIEW_TAG, SLOT_RECORD_MAP,
-    SLOT_RECORD_VERIFY, record_map_group, record_map_group_in, record_map_word,
+    RECORD_MAP_GROUPS, RECORD_MAP_GROUPS_LOG2, RECORD_MAP_KEYS_AT, RECORD_MAP_TOMB,
+    RECORD_MAP_WAYS, RECORD_VERIFY_DWORDS, RECORD_VIEW_TAG, SLOT_RECORD_MAP, SLOT_RECORD_VERIFY,
+    record_map_group, record_map_group_in, record_map_word,
 };
 pub use record_shims::{
     ROOT_CBV0, ROOT_SRV0, record_buffer_check, record_buffers_on, record_index_on, record_roots_on,
@@ -285,7 +270,7 @@ pub struct HostShader {
     /// Immediate samplers: the four sampler words of `s<n>`.
     pub samplers: Vec<[u32; 4]>,
     /// The same samplers decoded, `s<n>` at position n: the static sampler
-    /// descriptions the host's root signature declares.
+    /// descriptions the host makes them from.
     pub static_samplers: Vec<StaticSampler>,
     /// Root CBVs the shader reads: root parameter indices, each bound as
     /// `b<index>` in [`ROOT_CBV_SPACE`].
@@ -315,7 +300,7 @@ pub struct HostShader {
 }
 
 /// Root SRVs that are the host's own (not a title view): root descriptors in
-/// the host's root signature, 2 dwords each, whatever `VICTORY_ROOT_SRV_DIRECT`.
+/// their own right, 2 dwords each in [`HostShader::root_dwords`].
 pub fn host_owned_srv(slot: u8) -> bool {
     [
         SLOT_STRIDES,
@@ -334,12 +319,11 @@ pub fn host_owned_uav(slot: u8) -> bool {
 }
 
 impl HostShader {
-    /// The root dwords the host's root signature gives this stage
-    /// (`victory_gpu::pipeline::host`, which checks this against the
-    /// parameters it makes): the user data as root constants, each root CBV
-    /// and each of the host's own root SRVs and UAVs a root descriptor of 2,
-    /// and each of the title's a one-view table of 1 (`bounded`, the host's
-    /// default) or a root descriptor of 2.
+    /// The dwords of a D3D12 root signature this stage would take, a measure
+    /// of what it binds (`victory dxilq`): the user data as root constants,
+    /// each root CBV and each of the host's own root SRVs and UAVs a root
+    /// descriptor of 2, and each of the title's a one-view table of 1
+    /// (`bounded`) or a root descriptor of 2.
     pub fn root_dwords(&self, bounded: bool) -> u32 {
         let title = if bounded { 1 } else { 2 };
         let srvs: u32 = self

@@ -1,5 +1,5 @@
-//! A container translated: the root signature's budget, the console program read, `dxc`'s clean-up
-//! passes where they are asked for, and bitcode taken out of a container and put back.
+//! A container translated: the console program read, `dxc`'s clean-up passes where they are
+//! asked for, and bitcode taken out of a container and put back.
 
 use super::*;
 
@@ -203,8 +203,9 @@ pub static OPT_COUNTS: [std::sync::atomic::AtomicU64; 2] = [
 pub(super) fn optimized(mut shader: HostShader) -> HostShader {
     use std::cell::RefCell;
     let _span = crate::phase::enter(crate::phase::Phase::DxilOpt);
-    // (a program lowered for its SPIR-V has no DXIL to optimise)
-    if spirv_host() || shader.dxil.is_empty() {
+    // (a program lowered for its SPIR-V has no DXIL to optimise; tests find a program's module
+    // by the DXIL written from it, `test_host`)
+    if cfg!(test) || spirv_host() || shader.dxil.is_empty() {
         return shader;
     }
     let Some((passes, all)) = opt_passes() else {

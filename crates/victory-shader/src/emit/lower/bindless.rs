@@ -124,7 +124,7 @@ fn load(s: &mut Shader, c: usize, h: V, byte: V, n: u32) -> Vec<V> {
 }
 
 /// The null slot index decisions use: the host's ([`view_heap_limit`]), or,
-/// where none is set (tests, the D3D12 host), the strides tables' last slot.
+/// where none is set (tests), the strides tables' last slot.
 fn null_slot() -> u32 {
     match view_heap_limit() {
         0 => SLOT_STRIDES_COUNT - 1,

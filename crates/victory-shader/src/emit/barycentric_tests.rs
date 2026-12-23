@@ -1,6 +1,7 @@
 //! Barycentrics read as values, and interpolation written out over the vertices.
 
 use super::container::SigElement;
+use super::test_host::check_spirv;
 use super::*;
 use crate::native::{PsInput, StageIo, Usage};
 
@@ -89,14 +90,6 @@ fn parts(shader: &HostShader) -> (u64, Vec<SigElement>) {
     )
 }
 
-fn validate(shader: &HostShader) {
-    #[cfg(windows)]
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone()).unwrap();
-    }
-    let _ = shader;
-}
-
 /// Custom interpolation reads I and J (v0, v1 with PERSP_CENTER) as
 /// plain floats: they are channels y and z of `SV_Barycentrics`, the
 /// weights of vertices 1 and 2.
@@ -117,7 +110,7 @@ fn barycentrics_read_as_values_are_sv_barycentrics() {
     let isg1 = isg1.part(FourCC::ISG1).unwrap().data;
     let rw: Vec<u8> = (0..2).map(|k| isg1[8 + 32 * k + 25]).collect();
     assert!(rw.contains(&0b110), "{rw:?}");
-    validate(&shader);
+    check_spirv(&shader);
 }
 
 /// Two kinds of barycentrics read directly: one element per mode.
@@ -135,7 +128,7 @@ fn two_barycentric_modes_get_two_elements() {
         .collect();
     indices.sort();
     assert_eq!(indices, [0, 1], "{inputs:?}");
-    validate(&shader);
+    check_spirv(&shader);
 }
 
 /// I and J only fed to `v_interp_*` stay host interpolation: no
@@ -154,7 +147,7 @@ fn interpolation_alone_declares_no_barycentrics() {
     let (features, inputs) = parts(&shader);
     assert_eq!(features & 0x2_0000, 0);
     assert!(inputs.iter().all(|e| e.kind != 28), "{inputs:?}");
-    validate(&shader);
+    check_spirv(&shader);
 }
 
 /// Both: the attribute is interpolated and J is used as a value.
@@ -173,7 +166,7 @@ fn interpolation_and_a_barycentric_value_together() {
     let (features, inputs) = parts(&shader);
     assert_ne!(features & 0x2_0000, 0);
     assert_eq!(inputs.iter().filter(|e| e.kind == 28).count(), 1);
-    validate(&shader);
+    check_spirv(&shader);
 }
 /// The `PSV0` interpolation mode of TEXCOORD0 (row 0, x-w, float).
 fn texcoord_mode(shader: &HostShader) -> u8 {
@@ -205,7 +198,7 @@ fn computed_barycentrics_read_the_vertices() {
     assert_ne!(features & 0x2_0000, 0, "no Barycentrics feature");
     assert_eq!(inputs.iter().filter(|e| e.kind == 28).count(), 1);
     assert_eq!(texcoord_mode(&shader), 1);
-    validate(&shader);
+    check_spirv(&shader);
 }
 
 /// Weights from constants alone: the vertices, no `SV_Barycentrics`.
@@ -225,7 +218,7 @@ fn constant_weights_need_no_barycentrics() {
     assert_ne!(features & 0x2_0000, 0, "no Barycentrics feature");
     assert!(inputs.iter().all(|e| e.kind != 28), "{inputs:?}");
     assert_eq!(texcoord_mode(&shader), 1);
-    validate(&shader);
+    check_spirv(&shader);
 }
 
 /// The same attribute interpolated with the loaded i and j and with a
@@ -249,7 +242,7 @@ fn computed_and_loaded_barycentrics_on_one_attribute() {
     let (_, inputs) = parts(&shader);
     assert_eq!(inputs.iter().filter(|e| e.kind == 28).count(), 1);
     assert_eq!(texcoord_mode(&shader), 1);
-    validate(&shader);
+    check_spirv(&shader);
 }
 
 /// A 16-bit interpolation's first half (`v_interp_p1ll_f16`) leaves its
@@ -273,7 +266,7 @@ fn half_write_over_a_first_half_of_an_interpolation() {
         S_ENDPGM,
     ];
     let shader = pixel_inputs(&words, PERSP_CENTER, true).unwrap();
-    validate(&shader);
+    check_spirv(&shader);
     // A first half read whole: since the fork's a803c87 merge
     // (`VICTORY_FIRST_HALF`, on unless `=0`) it is read as data, and the
     // program translates.
@@ -288,7 +281,7 @@ fn half_write_over_a_first_half_of_an_interpolation() {
         S_ENDPGM,
     ];
     if std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
-        validate(&pixel_inputs(&words, PERSP_CENTER, true).unwrap());
+        check_spirv(&pixel_inputs(&words, PERSP_CENTER, true).unwrap());
     } else {
         assert!(pixel_inputs(&words, PERSP_CENTER, true).is_err());
     }
@@ -315,8 +308,8 @@ fn interp_p2_f16_op_sel_writes_the_high_half() {
     };
     let low = pixel_inputs(&program(false), PERSP_CENTER, true).unwrap();
     let high = pixel_inputs(&program(true), PERSP_CENTER, true).unwrap();
-    validate(&low);
-    validate(&high);
+    check_spirv(&low);
+    check_spirv(&high);
     assert_ne!(
         low.dxil, high.dxil,
         "op_sel[3] must change where the result goes"
@@ -338,7 +331,7 @@ fn p10_of_an_interpolated_attribute() {
     ];
     let shader = pixel(&words, PERSP_CENTER).unwrap();
     assert_eq!(texcoord_mode(&shader), 1);
-    validate(&shader);
+    check_spirv(&shader);
     // Alone, what the hardware holds is not known.
     let [e0, e1] = exp_mrt0(4);
     let words = [0xC812_0000, e0, e1, S_ENDPGM];

@@ -2,14 +2,13 @@
 //! wide `rawBufferStore`, as one store per dword, and regrouped across the wave write the same
 //! memory: for lanes that store and lanes that don't, whole and partial waves, elements in a
 //! row (where the regrouped stores run) and apart, offsets that are and aren't 16-byte aligned,
-//! and stores that end past the view (the dwords in bounds written, the rest dropped). Run on
-//! WARP and on the hardware adapter when there is one.
+//! and stores that end past the view (the dwords in bounds written, the rest dropped).
 //!
 //! The programs are ours, hand-assembled.
 
-use super::host::{Dispatch, Host, Root, View};
 use super::lower::split::{Split, TEST_SPLIT};
-use super::{HostShader, lower, validator};
+use super::test_host::{Host, View, calls, check_spirv, constants};
+use super::{HostShader, lower};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -112,7 +111,7 @@ fn program(c: Case) -> NativeProgram {
     }
 }
 
-/// `native` lowered with wide stores in the form `split`, validated by `dxil.dll` when present.
+/// `native` lowered with wide stores in the form `split`.
 fn lowered(native: &NativeProgram, split: Split) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
@@ -147,29 +146,14 @@ fn lowered(native: &NativeProgram, split: Split) -> HostShader {
         record_srvs: Vec::new(),
         half_views: Vec::new(),
     };
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+    check_spirv(&shader);
     shader
 }
 
-/// The masks of the program's `rawBufferStore`s (in order) and its count of `waveReadLaneAt`s, from DXC's
-/// disassembly (none without DXC).
-fn stores(shader: &HostShader) -> Option<(Vec<u32>, usize)> {
-    let mut dxc = super::dxc::Dxc::load(super::dxc::Dxc::default_path().as_deref()).ok()?;
-    let text = dxc.disassemble(&shader.dxil).ok()?;
-    let mut masks: Vec<u32> = text
-        .lines()
-        .filter(|l| l.contains("call void @dx.op.rawBufferStore"))
-        .filter_map(|l| l.split(", i8 ").nth(1)?.split(',').next()?.parse().ok())
-        .collect();
-    masks.sort_unstable();
-    let reads = text
-        .lines()
-        .filter(|l| l.contains("call i32 @dx.op.waveReadLaneAt"))
-        .count();
-    Some((masks, reads))
+/// The masks of the program's `rawBufferStore`s, sorted, and its count of `waveReadLaneAt`s.
+fn stores(shader: &HostShader) -> (Vec<u32>, usize) {
+    let masks = constants(shader, "rawBufferStore", 8);
+    (masks, calls(shader, "waveReadLaneAt").len())
 }
 
 /// What the console leaves in a buffer of `buffer` dwords under a view of `view`: each
@@ -190,34 +174,6 @@ fn expected(c: Case, buffer: u32, view: u32) -> Vec<u32> {
     out
 }
 
-/// Runs `shader`'s pipeline once on `host` over a raw buffer of `buffer` dwords viewed as its
-/// first `view`: the whole buffer after.
-fn run(
-    host: &Host,
-    shader: &HostShader,
-    pipeline: &(
-        windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
-        windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
-    ),
-    buffer: u32,
-    view: u32,
-) -> Vec<u32> {
-    let ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
-    let out = host
-        .dispatch(
-            &pipeline.0,
-            &pipeline.1,
-            &Dispatch {
-                roots: vec![(0, Root::Constants(ud))],
-                views: &[View::RawUavPart(buffer, view)],
-                samplers: &[],
-                groups: [1, 1, 1],
-            },
-        )
-        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-    out.into_iter().next().expect("the UAV")
-}
-
 #[test]
 fn split_stores_are_dword_stores() {
     for dwords in 1..=4 {
@@ -228,14 +184,8 @@ fn split_stores_are_dword_stores() {
             offset: 4,
             some: true,
         });
-        let (Some(wide), Some(each), Some(wave)) = (
-            stores(&lowered(&native, Split::Wide)),
-            stores(&lowered(&native, Split::Dwords)),
-            stores(&lowered(&native, Split::Wave)),
-        ) else {
-            eprintln!("no dxcompiler.dll; the stores not counted");
-            return;
-        };
+        let [wide, each, wave] =
+            [Split::Wide, Split::Dwords, Split::Wave].map(|s| stores(&lowered(&native, s)));
         let n = dwords as usize;
         let all = (1 << dwords) - 1;
         assert_eq!(wide, (vec![all], 0), "{dwords} dwords, wide");
@@ -253,67 +203,42 @@ fn split_stores_are_dword_stores() {
 
 #[test]
 fn gpu_split_and_wide_stores_write_the_same_memory() {
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut ran = Vec::new();
-    for (label, warp) in [("warp", true), ("hardware", false)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        let mut cases = 0;
-        for threads in [64, 40] {
-            for dwords in 2..=4 {
-                let strides: &[u32] = if dwords == 4 {
-                    &[16]
-                } else {
-                    &[4 * dwords, 16]
-                };
-                for &stride in strides {
-                    for offset in [0, 4, 8] {
-                        for some in [false, true] {
-                            let c = Case {
-                                threads,
-                                dwords,
-                                stride,
-                                offset,
-                                some,
-                            };
-                            let native = program(c);
-                            let forms = [Split::Wide, Split::Dwords, Split::Wave].map(|s| {
-                                let shader = lowered(&native, s);
-                                let pipeline = host
-                                    .compute_pipeline(&shader)
-                                    .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
-                                (s, shader, pipeline)
-                            });
-                            let buffer = 4 * threads + 8;
-                            // The whole buffer viewed; the view ending inside a late thread's
-                            // element, past its first dword or two; and on a dword no store
-                            // starts at.
-                            let late = (stride * (threads - 4) + offset) / 4;
-                            for view in [buffer, late + 1, late + 2, late + 7] {
-                                let want = expected(c, buffer, view);
-                                for (form, shader, pipeline) in &forms {
-                                    let got = run(&host, shader, pipeline, buffer, view);
-                                    assert_eq!(
-                                        got, want,
-                                        "{label}: {c:?}, view of {view} dwords, {form:?}"
-                                    );
-                                    cases += 1;
-                                }
+    let Some(host) = Host::new() else { return };
+    for threads in [64, 40] {
+        for dwords in 2..=4 {
+            let strides: &[u32] = if dwords == 4 {
+                &[16]
+            } else {
+                &[4 * dwords, 16]
+            };
+            for &stride in strides {
+                for offset in [0, 4, 8] {
+                    for some in [false, true] {
+                        let c = Case {
+                            threads,
+                            dwords,
+                            stride,
+                            offset,
+                            some,
+                        };
+                        let native = program(c);
+                        let forms = [Split::Wide, Split::Dwords, Split::Wave]
+                            .map(|s| (s, host.compute_pipeline(&lowered(&native, s))));
+                        let buffer = 4 * threads + 8;
+                        // The whole buffer viewed; the view ending inside a late thread's
+                        // element, past its first dword or two; and on a dword no store
+                        // starts at.
+                        let late = (stride * (threads - 4) + offset) / 4;
+                        for view in [buffer, late + 1, late + 2, late + 7] {
+                            let want = expected(c, buffer, view);
+                            for (form, program) in &forms {
+                                let out = host.run(program, &[], &[View::RawUavPart(buffer, view)]);
+                                assert_eq!(out[0], want, "{c:?}, view of {view} dwords, {form:?}");
                             }
                         }
                     }
                 }
             }
         }
-        ran.push(format!("{label} {cases} runs"));
     }
-    assert!(!ran.is_empty(), "no SM 6.6 device");
-    eprintln!(
-        "wide, dword and regrouped stores the same: {}",
-        ran.join(", ")
-    );
 }

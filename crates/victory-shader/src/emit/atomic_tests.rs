@@ -71,11 +71,6 @@ fn heap_texture_atomic_widths() {
         );
         let required = 0x1040_8000; // heap atomics, typed atomics, Int64Ops
         assert_eq!(features & required, if wide { required } else { 0 });
-        #[cfg(windows)]
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            v.validate(&mut shader.dxil.clone()).unwrap();
-        }
+        test_host::check_spirv(&shader);
     }
 }

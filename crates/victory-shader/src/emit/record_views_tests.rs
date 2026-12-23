@@ -1,10 +1,9 @@
-//! `VICTORY_RECORD_VIEWS=1` (`lower/record_views.rs`), run on WARP and on the hardware
-//! adapter: a table at title slots reads the view its record's key names in the record map; a
+//! `VICTORY_RECORD_VIEWS=1` (`lower/record_views.rs`), run on the card: a table at title slots reads the view its record's key names in the record map; a
 //! record the map does not hold, or not of ours, reads SLOT_VIEW's table; a table in dynamic
 //! slots reads its host slots as they are.
 
-use super::host::{Dispatch, Host, Root, View};
 use super::raw_cbv_tests::{LOADS, lowered, program};
+use super::test_host::{Dispatch, Host, View};
 use super::{
     RECORD_DYNAMIC_BASE, RECORD_MAP_GROUPS_LOG2, RECORD_VIEW_TAG, SLOT_RECORD_MAP, SLOT_RECORDS,
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT, record_map_group,
@@ -55,9 +54,6 @@ fn the_switch_reads_the_records_the_map_and_the_slot_table() {
 /// dynamic table's copy of the UAV and B (3, 4).
 #[test]
 fn gpu_a_table_reads_the_view_its_record_names_or_falls_back() {
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let shader = with(true, false);
     let a: Vec<u32> = (0..64u32).map(|i| 0xa000_0000 | i).collect();
     let b: Vec<u32> = (0..64u32).map(|i| 0xb000_0000 | i).collect();
@@ -135,63 +131,25 @@ fn gpu_a_table_reads_the_view_its_record_names_or_falls_back() {
             want(&b),
         ),
     ];
-    let mut ran = Vec::new();
-    for (label, warp) in [("warp", true), ("hardware", false)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        let (root, pso) = host
-            .compute_pipeline(&shader)
-            .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
-        for (case, table, map, records, out, want) in &cases {
-            let ud = vec![*table; shader.user_data_dwords().max(4) as usize];
-            // Root views follow the user data by slot: 250, 251, 255.
-            let roots = vec![
-                (0, Root::Constants(ud)),
-                (
-                    1,
-                    Root::View {
-                        srv: true,
-                        data: map.clone(),
-                    },
-                ),
-                (
-                    2,
-                    Root::View {
-                        srv: true,
-                        data: records.clone(),
-                    },
-                ),
-                (
-                    3,
-                    Root::View {
-                        srv: true,
-                        data: strides.clone(),
-                    },
-                ),
-            ];
-            let got = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
-                        roots,
-                        views: &[
-                            View::RawUav(n),
-                            View::Cbv(&a),
-                            View::Cbv(&b),
-                            View::RawUav(n),
-                            View::Cbv(&b),
-                        ],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-            assert_eq!(&got[*out], want, "{label}: {case}");
-        }
-        ran.push(label);
+    let Some(host) = Host::new() else { return };
+    let compute = host.compute_pipeline(&shader);
+    for (case, table, map, records, out, want) in &cases {
+        let got = host.dispatch(
+            &compute,
+            &Dispatch {
+                user_data: &vec![*table; shader.user_data_dwords() as usize],
+                // (by slot: 250, 251, 255)
+                root_views: &[map.clone(), records.clone(), strides.clone()],
+                views: &[
+                    View::RawUav(n),
+                    View::Cbv(&a),
+                    View::Cbv(&b),
+                    View::RawUav(n),
+                    View::Cbv(&b),
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(&got[*out], want, "{case}");
     }
-    assert!(!ran.is_empty(), "no SM 6.6 device");
 }

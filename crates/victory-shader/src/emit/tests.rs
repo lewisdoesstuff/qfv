@@ -1,8 +1,6 @@
 //! Tests of the emitter as a whole: its switches, early depth, sampler slots, refusals, and whole
-//! programs through the validator and the card.
+//! programs on the card.
 
-#[cfg(windows)]
-use super::bitcode::Attr;
 use super::lower::LOOP_LIMIT;
 use super::parse_loop_limit;
 
@@ -79,8 +77,6 @@ fn every_translation_switch_is_in_the_cache_key() {
         "VICTORY_WARP",
         // Set by `tools/runq/gpu-test.sh`; the test build's host gate (`host.rs`) reads it.
         "VICTORY_GPU_LOCK",
-        // The card suites' host (`test_host.rs`): D3D12 or Vulkan; tests only.
-        "VICTORY_SHADER_TEST_BACKEND",
         "VICTORY_D3D12_DEBUG",
         "VICTORY_DXIL",
         "VICTORY_TRANSLATOR_FINGERPRINT",
@@ -88,8 +84,6 @@ fn every_translation_switch_is_in_the_cache_key() {
         "VICTORY_PC_DXC",
         "VICTORY_DIFF_ONLY",
         "VICTORY_EMIT_DUMP",
-        "VICTORY_REF_VS",
-        "VICTORY_REF_PS",
         // Read by tests only (`pair_turns_tests.rs`).
         "VICTORY_TURNS_DIFF_LIST",
         "VICTORY_TURNS_DIFF_SEEDS",
@@ -140,8 +134,7 @@ fn every_translation_switch_is_in_the_cache_key() {
     assert!(settings.starts_with("loop-limit="), "{settings}");
 }
 use super::container::SigElement;
-#[cfg(windows)]
-use super::shader::Shader;
+use super::test_host::{Host, Stride, View, check_spirv};
 use super::*;
 use crate::native::{ComputeIo, StageIo};
 
@@ -315,8 +308,7 @@ fn the_early_depth_rule_is_keyed_only_when_on() {
 /// nor where the console tests after it; with the guards on, not for a
 /// program that may discard and writes no unordered views nor for a
 /// coverage export (whose translation is then the one the switch off
-/// gives); dxil.dll, where there is one, takes the declaration. Ported
-/// from 96a082ae1, plus the direct SPIR-V route.
+/// gives). Ported from 96a082ae1, plus the direct SPIR-V route.
 #[test]
 fn the_consoles_early_depth_test_is_declared_with_the_switch() {
     // (spirv: through `emit_spirv`'s capture, as `translate_spirv` lowers)
@@ -485,20 +477,12 @@ fn the_consoles_early_depth_test_is_declared_with_the_switch() {
         assert_eq!(early_fragment_tests(&words), 0, "{control:#x} {on}: late");
     }
     EARLY_DEPTH_GUARDS_FOR_TESTS.with(|c| c.set(None));
-    #[cfg(windows)]
-    if let Some(path) = super::validator::Validator::default_path() {
-        let mut v = super::validator::Validator::load(Some(&path)).unwrap();
-        v.validate(&mut dxil.clone()).unwrap();
-        v.validate(&mut mask_dxil.clone()).unwrap();
-    }
-    let _ = (dxil, mask_dxil);
 }
 
 /// A pixel shader writing SV_StencilRef (channel y of `exp mrtz`).
 /// DXC sets ShaderFlags.StencilRef (bit 11) for a pixel shader whose
 /// output signature has SV_StencilRef, and the feature bit
-/// D3D_SHADER_FEATURE_STENCIL_REF (0x200) in SFI0; the validator checks
-/// both against the module.
+/// D3D_SHADER_FEATURE_STENCIL_REF (0x200) in SFI0.
 #[test]
 fn a_stencil_export_declares_the_stencil_ref_feature() {
     let words = [
@@ -542,13 +526,7 @@ fn a_stencil_export_declares_the_stencil_ref_feature() {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
     let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
-    // dxil.dll, where there is one, checks the flags against the module.
-    #[cfg(windows)]
-    if let Ok(mut v) =
-        super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
-    {
-        v.validate(&mut out.dxil.clone()).unwrap();
-    }
+    check_spirv(&out);
     let host = Container::parse(&out.dxil).unwrap();
     let sfi0 = host.part(FourCC::SFI0).unwrap().data;
     let features = u64::from_le_bytes(sfi0.try_into().unwrap());
@@ -640,11 +618,6 @@ fn immediate_sampler_slots_distinguish_comparison_uses() {
     };
     assert_eq!(out.samplers, [[0; 4]; 2]);
     assert_eq!(out.static_samplers, [sampler, comparison]);
-    #[cfg(windows)]
-    if let Some(path) = super::validator::Validator::default_path() {
-        let mut v = super::validator::Validator::load(Some(&path)).unwrap();
-        v.validate(&mut out.dxil.clone()).unwrap();
-    }
 }
 
 /// A wave64 compute program that writes only EXEC's high dword
@@ -785,109 +758,6 @@ fn a_carry_in_from_a_divergent_join_is_refused() {
     assert!(e.contains("a carry-in from an untracked mask"), "{e}");
 }
 
-/// A pixel shader writing a constant colour.
-#[cfg(windows)]
-fn constant_color() -> Vec<u8> {
-    let mut s = Shader::new(true);
-    s.outputs.push(SigElement {
-        name: "SV_Target".into(),
-        index: 0,
-        kind: 16,
-        comp: 9,
-        interp: 0,
-        row: Some(0),
-        col: 0,
-        cols: 4,
-        usage: 15,
-        half: false,
-    });
-    let b = s.entry;
-    for (c, v) in [1.0f32, 0.5, 0.25, 1.0].into_iter().enumerate() {
-        let args = [
-            s.m.i32(0),
-            s.m.i32(0),
-            s.m.i8(c as u8),
-            s.m.f32(v.to_bits()),
-        ];
-        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
-    }
-    s.m.terminate(b, super::bitcode::Term::Ret);
-    s.finish()
-}
-
-#[test]
-#[cfg(windows)]
-fn gpu_stub_pipeline_is_created() {
-    let Ok(host) = super::host::Host::new(false) else {
-        eprintln!("no SM 6.6 device; skipped");
-        return;
-    };
-    let ps = super::HostShader {
-        stage: crate::HwStage::Ps,
-        dxil: constant_color(),
-        user_data: Vec::new(),
-        samplers: Vec::new(),
-        static_samplers: Vec::new(),
-        root_cbvs: Vec::new(),
-        root_srvs: Vec::new(),
-        root_uavs: Vec::new(),
-        root_indexed_views: Vec::new(),
-        record_srvs: Vec::new(),
-        half_views: Vec::new(),
-    };
-    let file = |var: &str, stage| {
-        std::env::var(var).ok().map(|p| super::HostShader {
-            stage,
-            dxil: std::fs::read(p).unwrap(),
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            record_srvs: Vec::new(),
-            half_views: Vec::new(),
-        })
-    };
-    let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
-    let vs = file("VICTORY_REF_VS", crate::HwStage::Vs)
-        .unwrap_or_else(|| super::host::stub_vs(&ps).unwrap());
-    if let Ok(mut v) =
-        super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
-    {
-        v.validate(&mut vs.dxil.clone()).unwrap();
-    }
-    host.pipeline(&vs, &ps).unwrap();
-    // The runtime checks the container hash: no hash or a wrong one is
-    // refused. (Recent runtimes also take sixteen 0x01 bytes, a bypass
-    // value; ours works with older ones too.)
-    let mut wrong = ps.dxil[4..20].to_vec();
-    wrong[0] ^= 1;
-    for digest in [&[0u8; 16][..], &wrong] {
-        let mut other = ps.clone();
-        other.dxil[4..20].copy_from_slice(digest);
-        assert!(
-            host.pipeline(&vs, &other).is_err(),
-            "digest {digest:02x?} accepted"
-        );
-    }
-}
-
-#[test]
-#[cfg(windows)]
-fn constant_color_validates() {
-    let mut c = constant_color();
-    let path = super::validator::Validator::default_path();
-    let Ok(mut v) = super::validator::Validator::load(path.as_deref()) else {
-        eprintln!("no dxil.dll; skipped");
-        return;
-    };
-    let ours = c[4..20].to_vec();
-    v.validate(&mut c).unwrap();
-    assert_eq!(c[4..20], ours[..], "our hash differs from the validator's");
-}
-
 /// A pixel shader interpolating at sample positions (PERSP_SAMPLE
 /// barycentrics, `SPI_PS_INPUT_ADDR` bit 0) runs at sample frequency:
 /// DXC's PSV0 says so in PSInfo.SampleFrequency (runtime info byte 1)
@@ -947,13 +817,7 @@ fn sample_interpolated_inputs_set_psv_sample_frequency() {
         let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
         let out = super::emit(&c, &native, &p, &st, &io, &res).unwrap();
-        // dxil.dll, where there is one, checks PSV0 against the module.
-        #[cfg(windows)]
-        if let Ok(mut v) = super::validator::Validator::load(
-            super::validator::Validator::default_path().as_deref(),
-        ) {
-            v.validate(&mut out.dxil.clone()).unwrap();
-        }
+        check_spirv(&out);
         let host = super::Container::parse(&out.dxil).unwrap();
         host.part(super::FourCC::PSV0).unwrap().data.to_vec()
     };
@@ -1118,76 +982,55 @@ fn gpu_valu_div_f32_sequence_executes_on_gpu() {
         geometry: None,
     })
     .unwrap();
-    #[cfg_attr(not(windows), allow(unused_mut, unused_variables))]
-    let mut dxil = l.dxil;
-    #[cfg(windows)]
-    if let Ok(mut v) =
-        super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
-    {
-        v.validate(&mut dxil).unwrap();
-    }
-    #[cfg(windows)]
-    if let Ok(host) = super::host::Host::new(false) {
-        let cs = super::HostShader {
-            stage: super::HwStage::Cs,
-            dxil,
-            user_data: l.user_data,
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: l.root_cbvs,
-            root_srvs: l.root_srvs,
-            root_uavs: l.root_uavs,
-            root_indexed_views: Vec::new(),
-            record_srvs: Vec::new(),
-            half_views: Vec::new(),
-        };
-        let (root, pso) = host.compute_pipeline(&cs).unwrap();
-        let inputs: Vec<u32> = [
-            7.0f32, 3.0, -1.0, 1e-40, 1.0, 1e35, 1e-35, 1e-36, 0.0, 0.0, -1.0, 0.0, -1e35, 1e35,
-        ]
-        .into_iter()
-        .map(f32::to_bits)
-        .collect();
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &super::host::Dispatch {
-                    roots: vec![(0, super::host::Root::Constants(vec![0, 0, 0, 0, 0]))],
-                    views: &[
-                        super::host::View::Buffer {
-                            data: &inputs,
-                            stride: super::host::Stride::Raw,
-                        },
-                        super::host::View::RawUav(64),
-                    ],
-                    samplers: &[],
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap();
-        let got: Vec<f32> = out[0][..7].iter().copied().map(f32::from_bits).collect();
-        assert!((got[0] - (7.0f32 / 3.0)).abs() < 1e-6, "got {:?}", got);
-        assert_eq!(out[0][1], (-1.0f32 / 1e-40).to_bits());
-        assert!(
-            (got[2] - 1e-35).abs() <= 1e-40,
-            "lane 2 got {:?} ({:#x})",
-            got[2],
-            out[0][2]
-        );
-        assert!(
-            (got[3] - 10.0).abs() < 1e-5,
-            "lane 3 got {:?} ({:#x})",
-            got[3],
-            out[0][3]
-        );
-        assert_eq!(out[0][4], 0xFFC0_0000);
-        assert_eq!(out[0][5], (-1.0f32 / 0.0).to_bits());
-        assert!(
-            (got[6] - (-1.0)).abs() < 1e-6,
-            "lane 6 got {:?} ({:#x})",
-            got[6],
-            out[0][6]
-        );
-    }
+    let cs = super::HostShader {
+        stage: super::HwStage::Cs,
+        dxil: l.dxil,
+        user_data: l.user_data,
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: l.root_cbvs,
+        root_srvs: l.root_srvs,
+        root_uavs: l.root_uavs,
+        root_indexed_views: Vec::new(),
+        record_srvs: Vec::new(),
+        half_views: Vec::new(),
+    };
+    let Some(host) = Host::new() else { return };
+    let inputs: Vec<u32> = [
+        7.0f32, 3.0, -1.0, 1e-40, 1.0, 1e35, 1e-35, 1e-36, 0.0, 0.0, -1.0, 0.0, -1e35, 1e35,
+    ]
+    .into_iter()
+    .map(f32::to_bits)
+    .collect();
+    let views = [
+        View::Buffer {
+            data: &inputs,
+            stride: Stride::Raw,
+        },
+        View::RawUav(64),
+    ];
+    let out = host.run(&host.compute_pipeline(&cs), &[], &views);
+    let got: Vec<f32> = out[0][..7].iter().copied().map(f32::from_bits).collect();
+    assert!((got[0] - (7.0f32 / 3.0)).abs() < 1e-6, "got {:?}", got);
+    assert_eq!(out[0][1], (-1.0f32 / 1e-40).to_bits());
+    assert!(
+        (got[2] - 1e-35).abs() <= 1e-40,
+        "lane 2 got {:?} ({:#x})",
+        got[2],
+        out[0][2]
+    );
+    assert!(
+        (got[3] - 10.0).abs() < 1e-5,
+        "lane 3 got {:?} ({:#x})",
+        got[3],
+        out[0][3]
+    );
+    assert_eq!(out[0][4], 0xFFC0_0000);
+    assert_eq!(out[0][5], (-1.0f32 / 0.0).to_bits());
+    assert!(
+        (got[6] - (-1.0)).abs() < 1e-6,
+        "lane 6 got {:?} ({:#x})",
+        got[6],
+        out[0][6]
+    );
 }

@@ -95,35 +95,27 @@ fn gpu_ds_min_max_f32_order_floats_and_return_the_old_value() {
         returns_new.extend(ds(plain, 0, 5, 2));
         returns_new.extend(ds(DS_READ_B32, 0, 5, 0));
         for (body, old_result) in [(returns_old, true), (returns_new, false)] {
-            // One thread with LDS declares WaveSize(32), which WARP's
-            // pipeline creation refuses: hardware only (the 64-thread test
-            // below runs on WARP too).
             let shader = build_cs(&body, 1, 512);
-            run_cases_on(
-                &shader,
-                &cases,
-                &[("hardware", false)],
-                |backend, _, inp, got| {
-                    let (old, data) = (f32::from_bits(inp[0]), f32::from_bits(inp[1]));
-                    let want = if old_result {
-                        inp[0]
+            run_cases(&shader, &cases, |_, inp, got| {
+                let (old, data) = (f32::from_bits(inp[0]), f32::from_bits(inp[1]));
+                let want = if old_result {
+                    inp[0]
+                } else {
+                    lds_min_max_ref(inp[0], inp[1], max)
+                };
+                assert_eq!(
+                    got,
+                    want,
+                    "{what}_f32 on {old:e} [{:#010x}] with {data:e} [{:#010x}] gave {got:#010x}, want {want:#010x} ({})",
+                    inp[0],
+                    inp[1],
+                    if old_result {
+                        "old value"
                     } else {
-                        lds_min_max_ref(inp[0], inp[1], max)
-                    };
-                    assert_eq!(
-                        got,
-                        want,
-                        "{backend}: {what}_f32 on {old:e} [{:#010x}] with {data:e} [{:#010x}] gave {got:#010x}, want {want:#010x} ({})",
-                        inp[0],
-                        inp[1],
-                        if old_result {
-                            "old value"
-                        } else {
-                            "dword after"
-                        },
-                    );
-                },
-            );
+                        "dword after"
+                    },
+                );
+            });
         }
     }
 }
@@ -147,17 +139,13 @@ fn gpu_ds_min_max_f32_are_atomic_across_waves() {
         body.push(S_BARRIER);
         body.extend(ds(DS_READ_B32, 0, 5, 0));
         let shader = build_cs(&body, 64, 512);
-        run_cases(
-            &shader,
-            &[[init.to_bits(), 0, 32, 0]],
-            |backend, _, _, got| {
-                assert_eq!(
-                    f32::from_bits(got),
-                    want,
-                    "{backend}: {} from {init} over 64 threads",
-                    if max { "max" } else { "min" },
-                );
-            },
-        );
+        run_cases(&shader, &[[init.to_bits(), 0, 32, 0]], |_, _, got| {
+            assert_eq!(
+                f32::from_bits(got),
+                want,
+                "{} from {init} over 64 threads",
+                if max { "max" } else { "min" },
+            );
+        });
     }
 }

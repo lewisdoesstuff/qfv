@@ -2,13 +2,13 @@
 //!
 //! - `VICTORY_WIDE_SCALAR_LOADS`: `s_buffer_load_dword{,x2,x4,x8,x16}` from a raw view read
 //!   four dwords at a time give the dwords one load each gives, also where the view ends inside
-//!   a load (those past the end read 0, one by one), on WARP and on the hardware adapter.
+//!   a load (those past the end read 0, one by one).
 //! - The two low bits of an `s_buffer_load`'s immediate offset and of its `soffset` are dropped
 //!   each on its own before they are added (from upstream PR #2438), wide or not.
 
-use super::host::{Dispatch, Host, Root, Stride, View};
 use super::review::{Item, test_set};
-use super::{HostShader, lower, validator};
+use super::test_host::{Host, Stride, View, check_spirv, constants};
+use super::{HostShader, lower};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -121,8 +121,7 @@ fn program_of(loads: &[u32], stored: &[(u32, u32)]) -> NativeProgram {
     }
 }
 
-/// `native` lowered with the review item `item` on or off, validated by `dxil.dll` when
-/// present.
+/// `native` lowered with the review item `item` on or off.
 fn lowered(native: &NativeProgram, item: Item, on: bool) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
@@ -156,37 +155,20 @@ fn lowered(native: &NativeProgram, item: Item, on: bool) -> HostShader {
         record_srvs: Vec::new(),
         half_views: Vec::new(),
     };
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+    check_spirv(&shader);
     shader
 }
 
-/// The masks of the program's `rawBufferLoad`s, sorted, from DXC's disassembly (none without
-/// DXC).
-fn load_masks(shader: &HostShader) -> Option<Vec<u32>> {
-    let mut dxc = super::dxc::Dxc::load(super::dxc::Dxc::default_path().as_deref()).ok()?;
-    let text = dxc.disassemble(&shader.dxil).ok()?;
-    let mut masks: Vec<u32> = text
-        .lines()
-        .filter(|l| l.contains("@dx.op.rawBufferLoad"))
-        .filter_map(|l| l.split(", i8 ").nth(1)?.split(',').next()?.parse().ok())
-        .collect();
-    masks.sort_unstable();
-    Some(masks)
+/// The masks of the program's `rawBufferLoad`s, sorted.
+fn load_masks(shader: &HostShader) -> Vec<u32> {
+    constants(shader, "rawBufferLoad", 4)
 }
 
 #[test]
 fn wide_scalar_loads_are_four_dwords_a_load() {
     let native = program();
-    let (Some(each), Some(wide)) = (
-        load_masks(&lowered(&native, Item::WideScalarLoads, false)),
-        load_masks(&lowered(&native, Item::WideScalarLoads, true)),
-    ) else {
-        eprintln!("no dxcompiler.dll; the loads not counted");
-        return;
-    };
+    let each = load_masks(&lowered(&native, Item::WideScalarLoads, false));
+    let wide = load_masks(&lowered(&native, Item::WideScalarLoads, true));
     assert_eq!(each, vec![1; 31]);
     // 16 + 8 + 4 dwords in 7 loads of four, then 2 and 1.
     let mut want = vec![15; 7];
@@ -197,114 +179,63 @@ fn wide_scalar_loads_are_four_dwords_a_load() {
 
 #[test]
 fn gpu_wide_and_dword_scalar_loads_read_the_same() {
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let native = program();
     let forms = [false, true].map(|on| (on, lowered(&native, Item::WideScalarLoads, on)));
-    let mut ran = Vec::new();
-    for (label, warp) in [("warp", true), ("hardware", false)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        let mut runs = 0;
-        // The whole view, and views ending inside each load (and inside one of the four-dword
-        // parts of the long ones) and on a dword boundary.
-        for len in [40u32, 37, 36, 35, 34, 30, 22, 21, 19, 18, 12, 9, 2, 1] {
-            let data: Vec<u32> = (0..len).map(|i| 0x1000 + i).collect();
-            let mut want = Vec::new();
-            for (dwords, _, offset) in LOADS {
-                for k in 0..dwords {
-                    let at = offset / 4 + k;
-                    want.push(if at < len { 0x1000 + at } else { 0 });
-                }
-            }
-            for (on, shader) in &forms {
-                let (root, pso) = host
-                    .compute_pipeline(shader)
-                    .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
-                let ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
-                let out = host
-                    .dispatch(
-                        &root,
-                        &pso,
-                        &Dispatch {
-                            roots: vec![(0, Root::Constants(ud))],
-                            views: &[
-                                View::RawUav(want.len() as u32),
-                                View::Buffer {
-                                    data: &data,
-                                    stride: Stride::Raw,
-                                },
-                            ],
-                            samplers: &[],
-                            groups: [1, 1, 1],
-                        },
-                    )
-                    .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-                assert_eq!(out[0], want, "{label}: view of {len} dwords, wide {on}");
-                runs += 1;
+    let Some(host) = Host::new() else { return };
+    // The whole view, and views ending inside each load (and inside one of the four-dword
+    // parts of the long ones) and on a dword boundary.
+    for len in [40u32, 37, 36, 35, 34, 30, 22, 21, 19, 18, 12, 9, 2, 1] {
+        let data: Vec<u32> = (0..len).map(|i| 0x1000 + i).collect();
+        let mut want = Vec::new();
+        for (dwords, _, offset) in LOADS {
+            for k in 0..dwords {
+                let at = offset / 4 + k;
+                want.push(if at < len { 0x1000 + at } else { 0 });
             }
         }
-        ran.push(format!("{label} {runs} runs"));
+        let views = [
+            View::RawUav(want.len() as u32),
+            View::Buffer {
+                data: &data,
+                stride: Stride::Raw,
+            },
+        ];
+        for (on, shader) in &forms {
+            let out = host.run(&host.compute_pipeline(shader), &[], &views);
+            assert_eq!(out[0], want, "view of {len} dwords, wide {on}");
+        }
     }
-    assert!(!ran.is_empty(), "no SM 6.6 device");
-    eprintln!("wide and dword scalar loads the same: {}", ran.join(", "));
 }
 
 #[test]
 fn gpu_scalar_load_offsets_drop_their_low_bits_each_on_its_own() {
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     // s_buffer_load_dword s16, s[12:15], s0 offset:3; s17 at offset:7; s[20:23] at offset:7.
     let loads = [0xF420_0406, 3, 0xF420_0446, 7, 0xF428_0506, 7];
     let native = program_of(&loads, &[(16, 1), (17, 1), (20, 4)]);
     let data: Vec<u32> = (0..8).map(|i| 0x1000 + i).collect();
-    let mut ran = Vec::new();
-    for (label, warp) in [("warp", true), ("hardware", false)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        for on in [false, true] {
-            let shader = lowered(&native, Item::WideScalarLoads, on);
-            let (root, pso) = host
-                .compute_pipeline(&shader)
-                .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
-            // soffset 3: bytes 0, 4 and 4.. (not 4, 8: 3 + 3, 3 + 7); soffset 7: 4, 8, 8..
-            for (soffset, first) in [(3u32, [0, 1, 1]), (7, [1, 2, 2])] {
-                let mut ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
-                for u in &shader.user_data {
-                    if u.root == RootType::Constants && u.dword == 0 {
-                        ud[u.index as usize] = soffset;
-                    }
+    let Some(host) = Host::new() else { return };
+    let views = [
+        View::RawUav(6),
+        View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        },
+    ];
+    for on in [false, true] {
+        let shader = lowered(&native, Item::WideScalarLoads, on);
+        let program = host.compute_pipeline(&shader);
+        // soffset 3: bytes 0, 4 and 4.. (not 4, 8: 3 + 3, 3 + 7); soffset 7: 4, 8, 8..
+        for (soffset, first) in [(3u32, [0, 1, 1]), (7, [1, 2, 2])] {
+            let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+            for u in &shader.user_data {
+                if u.root == RootType::Constants && u.dword == 0 {
+                    ud[u.index as usize] = soffset;
                 }
-                let out = host
-                    .dispatch(
-                        &root,
-                        &pso,
-                        &Dispatch {
-                            roots: vec![(0, Root::Constants(ud))],
-                            views: &[
-                                View::RawUav(6),
-                                View::Buffer {
-                                    data: &data,
-                                    stride: Stride::Raw,
-                                },
-                            ],
-                            samplers: &[],
-                            groups: [1, 1, 1],
-                        },
-                    )
-                    .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-                let mut want = vec![0x1000 + first[0], 0x1000 + first[1]];
-                want.extend((0..4).map(|k| 0x1000 + first[2] + k));
-                assert_eq!(out[0], want, "{label}: soffset {soffset}, wide {on}");
             }
+            let out = host.run(&program, &ud, &views);
+            let mut want = vec![0x1000 + first[0], 0x1000 + first[1]];
+            want.extend((0..4).map(|k| 0x1000 + first[2] + k));
+            assert_eq!(out[0], want, "soffset {soffset}, wide {on}");
         }
-        ran.push(label);
     }
-    assert!(!ran.is_empty(), "no SM 6.6 device");
 }

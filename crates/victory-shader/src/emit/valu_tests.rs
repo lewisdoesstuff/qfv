@@ -1,13 +1,12 @@
-//! End-to-end tests of synthetic GFX10 VALU shaders lowered to DXIL, validated
-//! by `dxil.dll` when present, and executed on the host GPU and WARP.
+//! End-to-end tests of synthetic GFX10 VALU shaders, lowered and run on the card.
 //!
-//! Covers RDNA2 hardware semantics that differ from naive DXIL lowering:
+//! Covers RDNA2 hardware semantics that differ from a naive lowering:
 //! `v_med3_f32`/`v_med3_f16` with NaN operands, `v_fract_f32`/`v_fract_f16`
 //! near `1.0`, turn-range reduction for `v_sin_*`/`v_cos_*`, and the LDS
 //! float atomics `ds_min_f32`/`ds_max_f32`.
 
-use super::test_host::{Dispatch, Root, TestHost as Host, View};
-use super::{HostShader, lower, validator};
+use super::test_host::{Host, View, check_spirv};
+use super::{HostShader, lower};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -104,41 +103,7 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
-    lower_cs(&cs_native(body, threads, lds_bytes), true)
-}
-
-/// [`build_valu_cs`]'s program as the direct SPIR-V emitter (`emit_spirv`, the vk game's
-/// only path) writes it, for [`root_layout`]'s bindings: the
-/// host shader (its user data), the words and the wave size the program asks for.
-///
-/// [`root_layout`]: super::test_host::root_layout
-fn build_valu_spirv(body: &[u32]) -> (HostShader, Vec<u32>, u32) {
-    use crate::emit_spirv::{SpirvLayout, SpirvRootViewKind};
-    use victory_vk::shader::layout::RootViewKind;
-    let native = cs_native(body, 1, 0);
-    let host = lower_cs(&native, false);
-    let root = super::test_host::root_layout(&host);
-    let layout = SpirvLayout {
-        user_data_words: root.user_data_words,
-        root_views: root
-            .root_views
-            .iter()
-            .map(|&(r, k)| {
-                let k = match k {
-                    RootViewKind::Cbv => SpirvRootViewKind::Cbv,
-                    RootViewKind::Srv => SpirvRootViewKind::Srv,
-                    RootViewKind::Uav => SpirvRootViewKind::Uav,
-                };
-                (r, k)
-            })
-            .collect(),
-        push_base: root.push_base,
-        bounded: root.bounded,
-        ..SpirvLayout::default()
-    };
-    let (_, out) = crate::emit_spirv::capture_for_test(&layout, || lower_cs(&native, false));
-    let (words, wave) = out.unwrap_or_else(|e| panic!("direct SPIR-V: {e}"));
-    (host, words, wave.unwrap_or(0))
+    lower_cs(&cs_native(body, threads, lds_bytes))
 }
 
 /// [`build_cs`]'s console program.
@@ -197,9 +162,8 @@ fn cs_native(body: &[u32], threads: u32, lds_bytes: u32) -> NativeProgram {
     }
 }
 
-/// Lowers [`cs_native`]'s program; `validate`: checks the DXIL with the validator where
-/// there is one (not under SPIR-V capture, which writes none).
-fn lower_cs(native: &NativeProgram, validate: bool) -> HostShader {
+/// Lowers [`cs_native`]'s program.
+fn lower_cs(native: &NativeProgram) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res =
@@ -233,83 +197,32 @@ fn lower_cs(native: &NativeProgram, validate: bool) -> HostShader {
         half_views: lowered.half_views,
     };
 
-    if validate
-        && let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-    {
-        let mut copy = shader.dxil.clone();
-        let ours = copy[4..20].to_vec();
-        v.validate(&mut copy).expect("DXIL validation failed");
-        assert_eq!(copy[4..20], ours[..], "container hash mismatch");
-    }
-
+    check_spirv(&shader);
     shader
 }
 
-/// One GPU test at a time. With these tests on the hardware adapter and WARP
-/// from several test threads at once, now and then none of their dispatches
-/// ever completes and the test binary hangs; and two GPU tests at once on
-/// WARP can end the test process with an access violation. Other GPU test
-/// modules take this lock too.
-pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Runs `shader` on every available SM 6.6 host (hardware GPU and WARP) for
-/// each 4-dword input set and invokes `check(backend, case_index, inputs, result_dword)`.
-fn run_cases(
-    shader: &HostShader,
-    cases: &[[u32; 4]],
-    check: impl FnMut(&str, usize, [u32; 4], u32),
-) {
-    run_cases_on(shader, cases, &[("hardware", false), ("warp", true)], check);
+/// The user data of a program of [`build_cs`]: `inputs` in s0..s3, the table at the heap's start.
+fn user_data(shader: &HostShader, inputs: [u32; 4]) -> Vec<u32> {
+    let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+    for u in &shader.user_data {
+        ud[u.index as usize] = match (u.root, u.slot) {
+            (RootType::Constants, 0) => inputs[u.dword as usize],
+            (RootType::Table, 1) => 0,
+            other => panic!("unexpected user data {other:?}"),
+        };
+    }
+    ud
 }
 
-fn run_cases_on(
-    shader: &HostShader,
-    cases: &[[u32; 4]],
-    devices: &[(&str, bool)],
-    mut check: impl FnMut(&str, usize, [u32; 4], u32),
-) {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let mut ran = 0;
-    for &(label, warp) in devices {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        let (root, pso) = host
-            .compute_pipeline(shader)
-            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
-        for (i, &inputs) in cases.iter().enumerate() {
-            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-            for u in &shader.user_data {
-                ud[u.index as usize] = match (u.root, u.slot) {
-                    (RootType::Constants, 0) => inputs[u.dword as usize],
-                    (RootType::Table, 1) => 0,
-                    other => panic!("unexpected user data {other:?}"),
-                };
-            }
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
-                        roots: vec![(0, Root::Constants(ud))],
-                        views: &[View::RawUav(1)],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-            check(label, i, inputs, out[0][0]);
-        }
-        ran += 1;
+/// Runs `shader` on the card for each 4-dword input set and invokes
+/// `check(case_index, inputs, result_dword)`; nothing without the GPU lock.
+fn run_cases(shader: &HostShader, cases: &[[u32; 4]], mut check: impl FnMut(usize, [u32; 4], u32)) {
+    let Some(host) = Host::new() else { return };
+    let program = host.compute_pipeline(shader);
+    for (i, &inputs) in cases.iter().enumerate() {
+        let out = host.run(&program, &user_data(shader, inputs), &[View::RawUav(1)]);
+        check(i, inputs, out[0][0]);
     }
-    if ran == 0 && devices.iter().all(|&(_, warp)| !warp) {
-        // A case for the hardware adapter alone, on a machine without one.
-        eprintln!("no SM 6.6 hardware device; a hardware-only case not run");
-        return;
-    }
-    assert!(ran > 0, "no SM 6.6 device available ({devices:?})");
 }
 
 fn is_f16_nan(bits: u16) -> bool {
@@ -355,8 +268,8 @@ fn gpu_packed_add_selects_halves_of_inline_constants() {
     ];
     for (words, expected) in cases {
         let shader = build_valu_cs(&words);
-        run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
-            assert_eq!(got, expected, "{backend}: {words:08x?}");
+        run_cases(&shader, &[[0; 4]], |_, _, got| {
+            assert_eq!(got, expected, "{words:08x?}");
         });
     }
 }
@@ -409,20 +322,17 @@ fn v_cvt_f32_f64_rounds_to_nearest_even() {
             [b as u32, (b >> 32) as u32, 0, 0]
         })
         .collect();
-    run_cases(&shader, &inputs, |backend, i, _, got| {
+    run_cases(&shader, &inputs, |i, _, got| {
         let x = values[i];
         if x.is_nan() {
             assert!(
                 f32::from_bits(got).is_nan(),
-                "{backend}: cvt({x}) = {got:#010x}, want NaN"
+                "cvt({x}) = {got:#010x}, want NaN"
             );
             return;
         }
         let want = cvt_f32_f64_reference(x);
-        assert_eq!(
-            got, want,
-            "{backend}: cvt({x:e}) = {got:#010x}, want {want:#010x}"
-        );
+        assert_eq!(got, want, "cvt({x:e}) = {got:#010x}, want {want:#010x}");
     });
 }
 
@@ -457,21 +367,14 @@ fn gpu_v_permlane16_and_x16_read_the_lanes_their_selectors_pick() {
             body.push(vop1(0x001, 0, sgpr(12))); // v_mov_b32 v0, s12
             let shader = build_cs(&body, 32, 0);
             let inputs: Vec<[u32; 4]> = selectors.iter().map(|&(a, b)| [a, b, 0, 0]).collect();
-            // Cross-lane code declares WaveSize(32), which WARP's pipeline
-            // creation refuses: hardware only.
-            run_cases_on(
-                &shader,
-                &inputs,
-                &[("hardware", false)],
-                |backend, i, inp, got| {
-                    let want = permlane_source(u32::from(read), inp[0], inp[1], cross);
-                    assert_eq!(
-                        got, want,
-                        "{backend}: op {op:#x} selectors {:08x?}, lane {read}",
-                        selectors[i]
-                    );
-                },
-            );
+            run_cases(&shader, &inputs, |i, inp, got| {
+                let want = permlane_source(u32::from(read), inp[0], inp[1], cross);
+                assert_eq!(
+                    got, want,
+                    "op {op:#x} selectors {:08x?}, lane {read}",
+                    selectors[i]
+                );
+            });
         }
     }
 }
@@ -504,21 +407,21 @@ fn gpu_v_med3_f32_matches_rdna2_with_nan() {
     ];
 
     let inputs: Vec<[u32; 4]> = cases.iter().map(|c| c.0).collect();
-    run_cases(&shader, &inputs, |backend, i, inp, got| {
+    run_cases(&shader, &inputs, |i, inp, got| {
         let expect = cases[i].1;
         let got_f = f32::from_bits(got);
         match expect {
             Some(want) => assert_eq!(
                 got_f,
                 want,
-                "{backend}: v_med3_f32({:?}, {:?}, {:?}) = {got_f} ({got:#010x}), want {want}",
+                "v_med3_f32({:?}, {:?}, {:?}) = {got_f} ({got:#010x}), want {want}",
                 f32::from_bits(inp[0]),
                 f32::from_bits(inp[1]),
                 f32::from_bits(inp[2]),
             ),
             None => assert!(
                 got_f.is_nan(),
-                "{backend}: v_med3_f32(NaN, NaN, NaN) = {got_f} ({got:#010x}), want NaN",
+                "v_med3_f32(NaN, NaN, NaN) = {got_f} ({got:#010x}), want NaN",
             ),
         }
     });
@@ -544,8 +447,8 @@ fn gpu_max_and_min_order_negative_zero_below_positive_zero() {
     ];
     for (name, op, want) in ops {
         let shader = build_valu_cs(&vop3(op, 0, vgpr(1), vgpr(2), vgpr(3)));
-        run_cases(&shader, &cases, |backend, _, inp, got| {
-            assert_eq!(got, want, "{backend}: {name} {inp:x?}");
+        run_cases(&shader, &cases, |_, inp, got| {
+            assert_eq!(got, want, "{name} {inp:x?}");
         });
     }
 }
@@ -574,18 +477,18 @@ fn gpu_v_med3_f16_matches_rdna2_with_nan() {
     ];
 
     let inputs: Vec<[u32; 4]> = cases.iter().map(|c| c.0).collect();
-    run_cases(&shader, &inputs, |backend, i, inp, got| {
+    run_cases(&shader, &inputs, |i, inp, got| {
         let expect = cases[i].1;
         let got_h = got as u16;
         match expect {
             Some(want) => assert_eq!(
                 got_h, want,
-                "{backend}: v_med3_f16({:#06x}, {:#06x}, {:#06x}) = {got_h:#06x}, want {want:#06x}",
+                "v_med3_f16({:#06x}, {:#06x}, {:#06x}) = {got_h:#06x}, want {want:#06x}",
                 inp[0], inp[1], inp[2],
             ),
             None => assert!(
                 is_f16_nan(got_h),
-                "{backend}: v_med3_f16(NaN, NaN, NaN) = {got_h:#06x}, want NaN",
+                "v_med3_f16(NaN, NaN, NaN) = {got_h:#06x}, want NaN",
             ),
         }
     });
@@ -632,11 +535,11 @@ fn gpu_v_cmp_lg_is_false_for_nan() {
         body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20)));
         let shader = build_valu_cs(&body);
         let inputs: Vec<[u32; 4]> = cases.iter().map(|c| c.0).collect();
-        run_cases(&shader, &inputs, |backend, i, inp, got| {
+        run_cases(&shader, &inputs, |i, inp, got| {
             let want = cases[i].1;
             assert_eq!(
                 got, want,
-                "{backend}: {what}({:#010x}, {:#010x}) = {got}, want {want}",
+                "{what}({:#010x}, {:#010x}) = {got}, want {want}",
                 inp[0], inp[1],
             );
         });
@@ -672,20 +575,20 @@ fn gpu_v_fract_f32_never_returns_one() {
     ];
 
     let inputs: Vec<[u32; 4]> = cases.iter().map(|&(x, _)| [x, 0, 0, 0]).collect();
-    run_cases(&shader, &inputs, |backend, i, inp, got| {
+    run_cases(&shader, &inputs, |i, inp, got| {
         let expect = cases[i].1;
         match expect {
             Some(want) => assert_eq!(
                 got,
                 want,
-                "{backend}: v_fract_f32({:?} / {:#010x}) = {got:#010x} ({:?}), want {want:#010x}",
+                "v_fract_f32({:?} / {:#010x}) = {got:#010x} ({:?}), want {want:#010x}",
                 f32::from_bits(inp[0]),
                 inp[0],
                 f32::from_bits(got),
             ),
             None => assert!(
                 f32::from_bits(got).is_nan(),
-                "{backend}: v_fract_f32({:?}) = {got:#010x}, want NaN",
+                "v_fract_f32({:?}) = {got:#010x}, want NaN",
                 f32::from_bits(inp[0]),
             ),
         }
@@ -725,18 +628,18 @@ fn gpu_v_fract_f16_never_returns_one() {
         .iter()
         .map(|&(x, _)| [u32::from(x), 0, 0, 0])
         .collect();
-    run_cases(&shader, &inputs, |backend, i, inp, got| {
+    run_cases(&shader, &inputs, |i, inp, got| {
         let expect = cases[i].1;
         let got_h = got as u16;
         match expect {
             Some(want) => assert_eq!(
                 got_h, want,
-                "{backend}: v_fract_f16({:#06x}) = {got_h:#06x}, want {want:#06x}",
+                "v_fract_f16({:#06x}) = {got_h:#06x}, want {want:#06x}",
                 inp[0],
             ),
             None => assert!(
                 is_f16_nan(got_h),
-                "{backend}: v_fract_f16({:#06x}) = {got_h:#06x}, want NaN",
+                "v_fract_f16({:#06x}) = {got_h:#06x}, want NaN",
                 inp[0],
             ),
         }
@@ -777,12 +680,12 @@ fn gpu_v_cvt_norm_i16_and_u16_f16_round_the_exact_product() {
         // v_cvt_norm_*16_f16 v0, v1 (VOP1); v0's high half starts at 0.
         let shader = build_valu_cs(&[vop1(0x001, 0, 128), vop1(op, 0, vgpr(1))]);
         let inputs: Vec<[u32; 4]> = bits.iter().map(|&b| [u32::from(b), 0, 0, 0]).collect();
-        run_cases(&shader, &inputs, |backend, i, _, got| {
+        run_cases(&shader, &inputs, |i, _, got| {
             let want = cvt_norm16_reference(bits[i], signed);
             assert_eq!(
                 got,
                 u32::from(want),
-                "{backend}: {what}({:#06x}) = {got:#010x}, want {want:#06x}",
+                "{what}({:#06x}) = {got:#010x}, want {want:#06x}",
                 bits[i],
             );
         });
@@ -809,19 +712,19 @@ fn gpu_v_sin_and_v_cos_f32_reduce_large_turns() {
         (f32::NEG_INFINITY, None),
     ];
     let sin_inputs: Vec<[u32; 4]> = sin_cases.iter().map(|&(x, _)| [f(x), 0, 0, 0]).collect();
-    run_cases(&sin_shader, &sin_inputs, |backend, i, inp, got| {
+    run_cases(&sin_shader, &sin_inputs, |i, inp, got| {
         let expect = sin_cases[i].1;
         let got_f = f32::from_bits(got);
         match expect {
             Some(want) => assert!(
                 (got_f - want).abs() < 1e-5,
-                "{backend}: v_sin_f32({}) = {got_f}, want {want} (err = {})",
+                "v_sin_f32({}) = {got_f}, want {want} (err = {})",
                 f32::from_bits(inp[0]),
                 (got_f - want).abs(),
             ),
             None => assert!(
                 got_f.is_nan(),
-                "{backend}: v_sin_f32({}) = {got_f}, want NaN",
+                "v_sin_f32({}) = {got_f}, want NaN",
                 f32::from_bits(inp[0]),
             ),
         }
@@ -840,19 +743,19 @@ fn gpu_v_sin_and_v_cos_f32_reduce_large_turns() {
         (f32::NEG_INFINITY, None),
     ];
     let cos_inputs: Vec<[u32; 4]> = cos_cases.iter().map(|&(x, _)| [f(x), 0, 0, 0]).collect();
-    run_cases(&cos_shader, &cos_inputs, |backend, i, inp, got| {
+    run_cases(&cos_shader, &cos_inputs, |i, inp, got| {
         let expect = cos_cases[i].1;
         let got_f = f32::from_bits(got);
         match expect {
             Some(want) => assert!(
                 (got_f - want).abs() < 1e-5,
-                "{backend}: v_cos_f32({}) = {got_f}, want {want} (err = {})",
+                "v_cos_f32({}) = {got_f}, want {want} (err = {})",
                 f32::from_bits(inp[0]),
                 (got_f - want).abs(),
             ),
             None => assert!(
                 got_f.is_nan(),
-                "{backend}: v_cos_f32({}) = {got_f}, want NaN",
+                "v_cos_f32({}) = {got_f}, want NaN",
                 f32::from_bits(inp[0]),
             ),
         }
@@ -866,11 +769,11 @@ fn gpu_v_sin_and_v_cos_f32_reduce_large_turns() {
         (f(255.5), 0),              // sin(255.5) = +0.0
     ];
     let exact_sin_in: Vec<[u32; 4]> = exact_sin.iter().map(|&(x, _)| [x, 0, 0, 0]).collect();
-    run_cases(&sin_shader, &exact_sin_in, |backend, i, inp, got| {
+    run_cases(&sin_shader, &exact_sin_in, |i, inp, got| {
         let want = exact_sin[i].1;
         assert_eq!(
             got, want,
-            "{backend}: v_sin_f32({:#010x}) = {got:#010x}, want {want:#010x}",
+            "v_sin_f32({:#010x}) = {got:#010x}, want {want:#010x}",
             inp[0],
         );
     });
@@ -879,13 +782,57 @@ fn gpu_v_sin_and_v_cos_f32_reduce_large_turns() {
         (f(255.25), 0), // cos(255.25) = +0.0
     ];
     let exact_cos_in: Vec<[u32; 4]> = exact_cos.iter().map(|&(x, _)| [x, 0, 0, 0]).collect();
-    run_cases(&cos_shader, &exact_cos_in, |backend, i, inp, got| {
+    run_cases(&cos_shader, &exact_cos_in, |i, inp, got| {
         let want = exact_cos[i].1;
         assert_eq!(
             got, want,
-            "{backend}: v_cos_f32({:#010x}) = {got:#010x}, want {want:#010x}",
+            "v_cos_f32({:#010x}) = {got:#010x}, want {want:#010x}",
             inp[0],
         );
+    });
+}
+
+/// Out of range `v_cvt_i32_f32` and `v_cvt_u32_f32` saturate, and a NaN gives 0.
+#[test]
+fn gpu_v_cvt_i32_and_u32_f32_saturate() {
+    let cases = [
+        (1e30f32, i32::MAX, u32::MAX),
+        (-1e30, i32::MIN, 0),
+        (f32::NAN, 0, 0),
+        (f32::INFINITY, i32::MAX, u32::MAX),
+        (f32::NEG_INFINITY, i32::MIN, 0),
+        (3.5, 3, 3),
+        (-3.5, -3, 0),
+        (-0.0, 0, 0),
+    ];
+    let inputs = cases.map(|(x, ..)| [x.to_bits(), 0, 0, 0]);
+    let signed = build_valu_cs(&[vop1(0x008, 0, vgpr(1))]);
+    run_cases(&signed, &inputs, |i, _, got| {
+        let (x, want, _) = cases[i];
+        assert_eq!(got as i32, want, "v_cvt_i32_f32({x})");
+    });
+    let unsigned = build_valu_cs(&[vop1(0x007, 0, vgpr(1))]);
+    run_cases(&unsigned, &inputs, |i, _, got| {
+        let (x, _, want) = cases[i];
+        assert_eq!(got, want, "v_cvt_u32_f32({x})");
+    });
+}
+
+/// `v_mul_legacy_f32` gives 0 for 0 times anything.
+#[test]
+fn gpu_v_mul_legacy_f32_of_a_zero_is_zero() {
+    let shader = build_valu_cs(&vop3(0x107, 0, vgpr(1), vgpr(2), 0));
+    let cases = [
+        (f32::NAN, 0.0f32, 0.0f32),
+        (0.0, f32::INFINITY, 0.0),
+        (f32::NEG_INFINITY, 0.0, 0.0),
+        (1e30, 0.0, 0.0),
+        (3.0, -2.5, -7.5),
+    ];
+    let inputs = cases.map(|(a, b, _)| [a.to_bits(), b.to_bits(), 0, 0]);
+    run_cases(&shader, &inputs, |i, _, got| {
+        let (a, b, want) = cases[i];
+        assert_eq!(got, want.to_bits(), "v_mul_legacy_f32({a}, {b})");
     });
 }
 
@@ -917,12 +864,12 @@ fn gpu_v_cvt_u16_and_i16_f16_saturate() {
     ] {
         let shader = build_valu_cs(&[vop1(0x001, 0, 128), vop1(op, 0, vgpr(1))]);
         let inputs: Vec<[u32; 4]> = cases.iter().map(|c| [u32::from(c.0), 0, 0, 0]).collect();
-        run_cases(&shader, &inputs, |backend, i, _, got| {
+        run_cases(&shader, &inputs, |i, _, got| {
             let want = if pick == 0 { cases[i].1 } else { cases[i].2 };
             assert_eq!(
                 got,
                 u32::from(want),
-                "{backend}: {what}({:#06x}) = {got:#010x}, want {want:#06x}",
+                "{what}({:#06x}) = {got:#010x}, want {want:#06x}",
                 cases[i].0,
             );
         });
@@ -954,7 +901,7 @@ fn gpu_v_sin_and_v_cos_f16_reduce_large_turns() {
         .iter()
         .map(|&(x, _)| [u32::from(x), 0, 0, 0])
         .collect();
-    run_cases(&sin_shader, &sin_inputs, |backend, i, inp, got| {
+    run_cases(&sin_shader, &sin_inputs, |i, inp, got| {
         let expect = sin_cases[i].1;
         let got_h = got as u16;
         match expect {
@@ -962,14 +909,14 @@ fn gpu_v_sin_and_v_cos_f16_reduce_large_turns() {
                 let got_f = f16_to_f32(got_h);
                 assert!(
                     (got_f - want).abs() < 1e-3,
-                    "{backend}: v_sin_f16({:#06x} = {}) = {got_f} ({got_h:#06x}), want {want}",
+                    "v_sin_f16({:#06x} = {}) = {got_f} ({got_h:#06x}), want {want}",
                     inp[0],
                     f16_to_f32(inp[0] as u16),
                 );
             }
             None => assert!(
                 is_f16_nan(got_h),
-                "{backend}: v_sin_f16({:#06x}) = {got_h:#06x}, want NaN",
+                "v_sin_f16({:#06x}) = {got_h:#06x}, want NaN",
                 inp[0],
             ),
         }
@@ -988,7 +935,7 @@ fn gpu_v_sin_and_v_cos_f16_reduce_large_turns() {
         .iter()
         .map(|&(x, _)| [u32::from(x), 0, 0, 0])
         .collect();
-    run_cases(&cos_shader, &cos_inputs, |backend, i, inp, got| {
+    run_cases(&cos_shader, &cos_inputs, |i, inp, got| {
         let expect = cos_cases[i].1;
         let got_h = got as u16;
         match expect {
@@ -996,14 +943,14 @@ fn gpu_v_sin_and_v_cos_f16_reduce_large_turns() {
                 let got_f = f16_to_f32(got_h);
                 assert!(
                     (got_f - want).abs() < 1e-3,
-                    "{backend}: v_cos_f16({:#06x} = {}) = {got_f} ({got_h:#06x}), want {want}",
+                    "v_cos_f16({:#06x} = {}) = {got_f} ({got_h:#06x}), want {want}",
                     inp[0],
                     f16_to_f32(inp[0] as u16),
                 );
             }
             None => assert!(
                 is_f16_nan(got_h),
-                "{backend}: v_cos_f16({:#06x}) = {got_h:#06x}, want NaN",
+                "v_cos_f16({:#06x}) = {got_h:#06x}, want NaN",
                 inp[0],
             ),
         }
@@ -1033,22 +980,18 @@ fn gpu_bfe_signed_and_unsigned_match_rdna2() {
         ([0x8000_0000, 4, 31, 0], 0xf800_0000),
     ];
     let v_in: Vec<[u32; 4]> = signed_cases.iter().map(|c| c.0).collect();
-    run_cases(&v_signed, &v_in, |backend, i, inp, got| {
+    run_cases(&v_signed, &v_in, |i, inp, got| {
         let want = signed_cases[i].1;
         assert_eq!(
             got, want,
-            "{backend}: v_bfe_i32({:#010x}, {}, {}) = {got:#010x}, want {want:#010x}",
+            "v_bfe_i32({:#010x}, {}, {}) = {got:#010x}, want {want:#010x}",
             inp[0], inp[1], inp[2],
         );
     });
     // v_bfe_i32 width is 5-bit (src2[4:0]), so width=32 wraps to 0.
-    run_cases(
-        &v_signed,
-        &[[0x8000_0000, 4, 32, 0]],
-        |backend, _, _, got| {
-            assert_eq!(got, 0, "{backend}: v_bfe_i32 width 32 should mask to 0");
-        },
-    );
+    run_cases(&v_signed, &[[0x8000_0000, 4, 32, 0]], |_, _, got| {
+        assert_eq!(got, 0, "v_bfe_i32 width 32 should mask to 0");
+    });
 
     // s_bfe_i32 width is 7-bit (src1[22:16]), so width=32 keeps all 32 bits.
     let mut s_cases = signed_cases.to_vec();
@@ -1057,11 +1000,11 @@ fn gpu_bfe_signed_and_unsigned_match_rdna2() {
         .iter()
         .map(|&(inp, _)| [inp[0], (inp[1] & 31) | ((inp[2] & 0x7F) << 16), 0, 0])
         .collect();
-    run_cases(&s_signed, &s_in, |backend, i, inp, got| {
+    run_cases(&s_signed, &s_in, |i, inp, got| {
         let want = s_cases[i].1;
         assert_eq!(
             got, want,
-            "{backend}: s_bfe_i32({:#010x}, {:#010x}) = {got:#010x}, want {want:#010x}",
+            "s_bfe_i32({:#010x}, {:#010x}) = {got:#010x}, want {want:#010x}",
             inp[0], inp[1],
         );
     });
@@ -1073,11 +1016,11 @@ fn gpu_bfe_signed_and_unsigned_match_rdna2() {
         ([0x8000_0000, 4, 31, 0], 0x0800_0000),
     ];
     let u_in: Vec<[u32; 4]> = unsigned_cases.iter().map(|c| c.0).collect();
-    run_cases(&v_unsigned, &u_in, |backend, i, inp, got| {
+    run_cases(&v_unsigned, &u_in, |i, inp, got| {
         let want = unsigned_cases[i].1;
         assert_eq!(
             got, want,
-            "{backend}: v_bfe_u32({:#010x}, {}, {}) = {got:#010x}, want {want:#010x}",
+            "v_bfe_u32({:#010x}, {}, {}) = {got:#010x}, want {want:#010x}",
             inp[0], inp[1], inp[2],
         );
     });
@@ -1095,22 +1038,22 @@ fn gpu_f16_omod_applies_before_clamp() {
     run_cases(
         &mul2,
         &[[0x3400, 0x3800, 0, 0]], // (0.25 + 0.5) * 2 = 1.5 (0x3E00)
-        |backend, _, _, got| {
-            assert_eq!(got as u16, 0x3E00, "{backend}: v_add_f16 mul:2");
+        |_, _, got| {
+            assert_eq!(got as u16, 0x3E00, "v_add_f16 mul:2");
         },
     );
     run_cases(
         &mul4,
         &[[0x3400, 0x3400, 0, 0]], // (0.25 + 0.25) * 4 = 2.0 (0x4000)
-        |backend, _, _, got| {
-            assert_eq!(got as u16, 0x4000, "{backend}: v_add_f16 mul:4");
+        |_, _, got| {
+            assert_eq!(got as u16, 0x4000, "v_add_f16 mul:4");
         },
     );
     run_cases(
         &div2,
         &[[0x3E00, 0x3E00, 0, 0]], // (1.5 + 1.5) / 2 = 1.5 (0x3E00)
-        |backend, _, _, got| {
-            assert_eq!(got as u16, 0x3E00, "{backend}: v_add_f16 div:2");
+        |_, _, got| {
+            assert_eq!(got as u16, 0x3E00, "v_add_f16 div:2");
         },
     );
     // Ordering check: (0.75 + 0.75) = 1.5; div:2 before clamp gives 0.75 (0x3A00),
@@ -1124,11 +1067,11 @@ fn gpu_f16_omod_applies_before_clamp() {
         .iter()
         .map(|&(a, b, _)| [u32::from(a), u32::from(b), 0, 0])
         .collect();
-    run_cases(&div2_clamp, &inputs, |backend, i, _, got| {
+    run_cases(&div2_clamp, &inputs, |i, _, got| {
         let want = clamp_cases[i].2;
         assert_eq!(
             got as u16, want,
-            "{backend}: v_add_f16 div:2 clamp case {i}: got {:#06x}, want {want:#06x}",
+            "v_add_f16 div:2 clamp case {i}: got {:#06x}, want {want:#06x}",
             got as u16,
         );
     });
@@ -1155,19 +1098,19 @@ fn gpu_cvt_16bit_int_from_f16_saturates_and_honors_modifiers() {
         .iter()
         .map(|&(x, _)| [u32::from(x), 0, 0, 0])
         .collect();
-    run_cases(&cvt_u16, &u16_in, |backend, i, inp, got| {
+    run_cases(&cvt_u16, &u16_in, |i, inp, got| {
         let want = u16_cases[i].1;
         assert_eq!(
             got as u16, want,
-            "{backend}: v_cvt_u16_f16({:#06x}) = {:#06x}, want {want:#06x}",
+            "v_cvt_u16_f16({:#06x}) = {:#06x}, want {want:#06x}",
             inp[0], got as u16,
         );
     });
     run_cases(
         &cvt_u16_abs,
         &[[0xD7BC, 0, 0, 0]], // |-123.75| -> 123
-        |backend, _, _, got| {
-            assert_eq!(got as u16, 123, "{backend}: v_cvt_u16_f16 |src0|");
+        |_, _, got| {
+            assert_eq!(got as u16, 123, "v_cvt_u16_f16 |src0|");
         },
     );
 
@@ -1184,20 +1127,20 @@ fn gpu_cvt_16bit_int_from_f16_saturates_and_honors_modifiers() {
         .iter()
         .map(|&(x, _)| [u32::from(x), 0, 0, 0])
         .collect();
-    run_cases(&cvt_i16, &i16_in, |backend, i, inp, got| {
+    run_cases(&cvt_i16, &i16_in, |i, inp, got| {
         let want = i16_cases[i].1;
         assert_eq!(
             got as u16, want,
-            "{backend}: v_cvt_i16_f16({:#06x}) = {:#06x}, want {want:#06x}",
+            "v_cvt_i16_f16({:#06x}) = {:#06x}, want {want:#06x}",
             inp[0], got as u16,
         );
     });
     run_cases(
         &cvt_i16_neg,
         &[[0x57BC, 0, 0, 0], [0x78E2, 0, 0, 0]], // -(123.75) -> -123; -(40000.0) -> -32768
-        |backend, i, _, got| {
+        |i, _, got| {
             let want = [(-123i16) as u16, 0x8000][i];
-            assert_eq!(got as u16, want, "{backend}: v_cvt_i16_f16 -src0 case {i}");
+            assert_eq!(got as u16, want, "v_cvt_i16_f16 -src0 case {i}");
         },
     );
 }
@@ -1251,11 +1194,11 @@ fn gpu_v_cmp_class_f16_matches_rdna2() {
         cases.push(([bits, 0x3FF & !(1u32 << cls), 0, 0], 0u32));
     }
     let inputs: Vec<[u32; 4]> = cases.iter().map(|c| c.0).collect();
-    run_cases(&cmp_lo, &inputs, |backend, i, inp, got| {
+    run_cases(&cmp_lo, &inputs, |i, inp, got| {
         let want = cases[i].1;
         assert_eq!(
             got, want,
-            "{backend}: v_cmp_class_f16({:#06x}, {:#05x}) = {got}, want {want}",
+            "v_cmp_class_f16({:#06x}, {:#05x}) = {got}, want {want}",
             inp[0], inp[1],
         );
     });
@@ -1269,11 +1212,11 @@ fn gpu_v_cmp_class_f16_matches_rdna2() {
         ([0x7C01_FFFF, 1 << 1, 0, 0], 0),
     ];
     let hi_in: Vec<[u32; 4]> = hi_cases.iter().map(|c| c.0).collect();
-    run_cases(&cmp_hi_neg, &hi_in, |backend, i, inp, got| {
+    run_cases(&cmp_hi_neg, &hi_in, |i, inp, got| {
         let want = hi_cases[i].1;
         assert_eq!(
             got, want,
-            "{backend}: v_cmp_class_f16(-hi({:#010x}), {:#05x}) = {got}, want {want}",
+            "v_cmp_class_f16(-hi({:#010x}), {:#05x}) = {got}, want {want}",
             inp[0], inp[1],
         );
     });
@@ -1331,20 +1274,20 @@ fn gpu_v_cvt_f32_f64_matches_ieee754() {
             [b as u32, (b >> 32) as u32, 0, 0]
         })
         .collect();
-    run_cases(&plain, &inputs, |backend, i, _, got| {
+    run_cases(&plain, &inputs, |i, _, got| {
         let x = values[i];
         let want = (x as f32).to_bits();
         if x.is_nan() {
             assert!(
                 f32::from_bits(got).is_nan() && (got & 0x0040_0000) != 0,
-                "{backend}: v_cvt_f32_f64({:#018x}) = {got:#010x}, expected qNaN",
+                "v_cvt_f32_f64({:#018x}) = {got:#010x}, expected qNaN",
                 x.to_bits(),
             );
         } else {
             assert_eq!(
                 got,
                 want,
-                "{backend}: v_cvt_f32_f64({x} / {:#018x}) = {got:#010x}, want {want:#010x}",
+                "v_cvt_f32_f64({x} / {:#018x}) = {got:#010x}, want {want:#010x}",
                 x.to_bits(),
             );
         }
@@ -1359,12 +1302,12 @@ fn gpu_v_cvt_f32_f64_matches_ieee754() {
             [b as u32, (b >> 32) as u32, 0, 0]
         })
         .collect();
-    run_cases(&neg_abs, &mod_in, |backend, i, _, got| {
+    run_cases(&neg_abs, &mod_in, |i, _, got| {
         let x = mod_values[i];
         let want = (-(x.abs()) as f32).to_bits();
         assert_eq!(
             got, want,
-            "{backend}: v_cvt_f32_f64(-|{x}|) = {got:#010x}, want {want:#010x}",
+            "v_cvt_f32_f64(-|{x}|) = {got:#010x}, want {want:#010x}",
         );
     });
 }
@@ -1484,57 +1427,17 @@ fn gpu_whole_wave_f64_sum_and_cvt_f32_f64() {
         record_srvs: Vec::new(),
         half_views: lowered.half_views,
     };
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
-
-    let cases: &[(f64, f32)] = &[(1.25, 5.0), (-0.75, -3.0)];
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    for (label, warp) in [("hardware", false), ("warp", true)] {
-        let Ok(host) = Host::new(warp) else {
-            continue;
-        };
-        let (root, pso) = match host.compute_pipeline(&shader) {
-            Ok(p) => p,
-            // WARP does not support fixed WaveSize(32) on SM 6.6.
-            Err(e) if warp => {
-                eprintln!("{label}: compute_pipeline skipped ({e})");
-                continue;
-            }
-            Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
-        };
-        for &(x, want) in cases {
-            let b = x.to_bits();
-            let inputs = [b as u32, (b >> 32) as u32, 0, 0];
-            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-            for u in &shader.user_data {
-                ud[u.index as usize] = match (u.root, u.slot) {
-                    (RootType::Constants, 0) => inputs[u.dword as usize],
-                    (RootType::Table, 1) => 0,
-                    other => panic!("unexpected user data {other:?}"),
-                };
-            }
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
-                        roots: vec![(0, Root::Constants(ud))],
-                        views: &[View::RawUav(1)],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+    for (x, want) in [(1.25f64, 5.0f32), (-0.75, -3.0)] {
+        let b = x.to_bits();
+        let inputs = [b as u32, (b >> 32) as u32, 0, 0];
+        run_cases(&shader, &[inputs], |_, _, got| {
             assert_eq!(
-                out[0][0],
+                got,
                 want.to_bits(),
-                "{label}: wave f64 sum({x}) = {:#010x}, want {:#010x}",
-                out[0][0],
+                "wave f64 sum({x}) = {got:#010x}, want {:#010x}",
                 want.to_bits(),
             );
-        }
+        });
     }
 }
 
@@ -1558,15 +1461,9 @@ fn gpu_dpp_on_a_reverse_shift_shuffles_the_value() {
     body.extend_from_slice(&vop3(0x360, 14, vgpr(5), 0x80, 0)); // v_readlane_b32 s14, v5, 0
     body.push(vop1(0x001, 0, sgpr(14)));
     let shader = build_cs(&body, 32, 0);
-    // The hardware adapter only: WARP refuses this pipeline (wave32 DPP8).
-    run_cases_on(
-        &shader,
-        &[[0; 4]],
-        &[("hardware", false)],
-        |backend, _, _, got| {
-            assert_eq!(got, 32, "{backend}: lane 0 got {got}, want 2 << 4");
-        },
-    );
+    run_cases(&shader, &[[0; 4]], |_, _, got| {
+        assert_eq!(got, 32, "lane 0 got {got}, want 2 << 4");
+    });
 }
 
 /// The VOP3 forms of VOP1 and VOP2 16-bit operations ignore `op_sel`: they
@@ -1615,7 +1512,7 @@ fn gpu_vop3_forms_of_vop1_and_vop2_16bit_ops_ignore_op_sel() {
             let was = lower::TEST_F16_NEAREST.replace(Some(true));
             let shader = build_valu_cs(&[vop1(0x001, 0, vgpr(4)), w0 | opsel << 11, w1]);
             lower::TEST_F16_NEAREST.set(was);
-            run_cases(&shader, &inputs, |backend, i, input, got| {
+            run_cases(&shader, &inputs, |i, input, got| {
                 // The host's f16 reciprocal and square root may be one ulp
                 // from the console's (not an op_sel matter): the high half
                 // exact, the low half within one.
@@ -1624,7 +1521,7 @@ fn gpu_vop3_forms_of_vop1_and_vop2_16bit_ops_ignore_op_sel() {
                     && (got & 0xffff).abs_diff(want[i] & 0xffff) <= 1;
                 assert!(
                     got == want[i] || near,
-                    "{backend}: {name} op_sel {opsel:#06b} of {input:#010x?}: got {got:#010x}, want {:#010x}",
+                    "{name} op_sel {opsel:#06b} of {input:#010x?}: got {got:#010x}, want {:#010x}",
                     want[i]
                 );
             });

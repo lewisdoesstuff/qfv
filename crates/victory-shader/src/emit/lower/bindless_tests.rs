@@ -693,7 +693,8 @@ mod programs {
     use super::super::super::{Lowered, Parts, lower};
     use super::Switches;
     use crate::emit::shader::{SLOT_RECORDS, SLOT_STRIDES};
-    use crate::emit::{SLOT_RECORD_VERIFY, lower::record_views::LOOKUPS};
+    use crate::emit::test_host::valid_spirv;
+    use crate::emit::{HostShader, SLOT_RECORD_VERIFY, lower::record_views::LOOKUPS};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -792,20 +793,25 @@ mod programs {
         }
     }
 
-    /// The DXIL is valid with each switch (D3D12 still reads it). Skipped without `dxil.dll`.
-    #[cfg(windows)]
     #[test]
-    fn the_lowerings_validate() {
-        use crate::emit::validator::Validator;
-        let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) else {
-            eprintln!("no dxil.dll: not validated");
-            return;
-        };
+    fn the_lowerings_have_valid_spirv() {
         for root in [RootType::ResourceHeap, RootType::Table] {
             for (views, verify) in [(false, false), (true, false), (true, true)] {
-                let mut dxil = lowered(root, views, verify).dxil;
-                v.validate(&mut dxil)
-                    .unwrap_or_else(|e| panic!("{root:?} views {views} verify {verify}: {e}"));
+                let l = lowered(root, views, verify);
+                valid_spirv(&HostShader {
+                    stage: HwStage::Cs,
+                    dxil: l.dxil,
+                    user_data: l.user_data,
+                    samplers: l.samplers,
+                    static_samplers: Vec::new(),
+                    root_cbvs: l.root_cbvs,
+                    root_srvs: l.root_srvs,
+                    root_uavs: l.root_uavs,
+                    root_indexed_views: Vec::new(),
+                    record_srvs: Vec::new(),
+                    half_views: l.half_views,
+                })
+                .unwrap_or_else(|e| panic!("{root:?} views {views} verify {verify}: {e}"));
             }
         }
     }

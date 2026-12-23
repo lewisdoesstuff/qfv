@@ -13,7 +13,8 @@ use super::*;
 /// moves no halves names nothing.
 #[test]
 fn gpu_halves_go_through_a_table_as_they_are_and_name_their_views() {
-    use crate::emit::test_host::{Format, Stride};
+    use crate::emit::test_host::Stride;
+    use victory_vk::Format;
     /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
     const fn mubuf_idxen(op: u32, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
         [
@@ -105,10 +106,7 @@ fn gpu_halves_go_through_a_table_as_they_are_and_name_their_views() {
         record_srvs: Vec::new(),
         half_views: lowered.half_views,
     };
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut dxil = shader.dxil.clone();
-        v.validate(&mut dxil).expect("DXIL validation failed");
-    }
+    check_spirv(&shader);
     // A raw store through the same table: no halves, nothing named.
     assert!(build_valu_cs(&[]).half_views.is_empty());
 
@@ -129,48 +127,17 @@ fn gpu_halves_go_through_a_table_as_they_are_and_name_their_views() {
         .chunks(2)
         .map(|pair| u32::from(pair[0]) | u32::from(pair[1]) << 16)
         .collect();
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let mut ran = 0;
-    for (label, warp) in [("hardware", false), ("warp", true)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        let (root, pso) = host
-            .compute_pipeline(&shader)
-            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
-        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-        for u in &shader.user_data {
-            ud[u.index as usize] = match (u.root, u.slot) {
-                (RootType::Table, 1) => 0,
-                other => panic!("unexpected user data {other:?}"),
-            };
-        }
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
-                    views: &[
-                        View::Buffer {
-                            data: &data,
-                            stride: Stride::Format(Format::R16G16B16A16_UINT, 8),
-                        },
-                        View::HalfUintUav(THREADS),
-                    ],
-                    samplers: &[],
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-        assert_eq!(
-            out[0], data,
-            "{label}: the halves stored are the halves loaded"
-        );
-        ran += 1;
-    }
-    assert!(ran > 0, "no SM 6.6 device available");
+    let Some(host) = Host::new() else { return };
+    let views = [
+        View::Buffer {
+            data: &data,
+            stride: Stride::Format(Format::R16G16B16A16_UINT, 8),
+        },
+        View::HalfUintUav(THREADS),
+    ];
+    let program = host.compute_pipeline(&shader);
+    let out = host.run(&program, &user_data(&shader, [0; 4]), &views);
+    assert_eq!(out[0], data, "the halves stored are the halves loaded");
 }
 
 /// The places a program that moves halves names are the descriptors it
@@ -294,7 +261,8 @@ fn half_places_are_the_descriptors_the_program_loads() {
 /// out of, as hundreds of the title's pixel programs do).
 #[test]
 fn gpu_a_format_load_read_as_halves_loads_the_integer() {
-    use crate::emit::test_host::{Format, Stride};
+    use crate::emit::test_host::Stride;
+    use victory_vk::Format;
     /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
     const fn mubuf_idxen(op: u32, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
         [
@@ -436,57 +404,26 @@ fn gpu_a_format_load_read_as_halves_loads_the_integer() {
     d16_beside.push(half);
     d16_beside.push(vop2(V_ADD_F32, 2, vgpr(3), 2));
     assert!(lowered(&d16_beside).half_views.is_empty());
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        for shader in [&as_halves, &branched, &d16_alone] {
-            let mut dxil = shader.dxil.clone();
-            v.validate(&mut dxil).expect("DXIL validation failed");
-        }
+    for shader in [&as_halves, &branched, &d16_alone] {
+        check_spirv(shader);
     }
     // Element 0 of an R16_UINT buffer holds the half 1.0 (0x3c00).
     let data = [0x0000_3c00u32, 0];
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let mut ran = 0;
-    for (label, warp) in [("hardware", false), ("warp", true)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        for (name, shader) in [("straight", &as_halves), ("branched", &branched)] {
-            let (root, pso) = host
-                .compute_pipeline(shader)
-                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
-            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-            for u in &shader.user_data {
-                ud[u.index as usize] = match (u.root, u.slot) {
-                    (RootType::Table, 1) => 0,
-                    other => panic!("unexpected user data {other:?}"),
-                };
-            }
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
-                        roots: vec![(0, Root::Constants(ud))],
-                        views: &[
-                            View::Buffer {
-                                data: &data,
-                                stride: Stride::Format(Format::R16_UINT, 2),
-                            },
-                            View::RawUav(1),
-                        ],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-            assert_eq!(
-                out[0][0],
-                1.0f32.to_bits(),
-                "{label}, {name}: the half read as an integer's bits"
-            );
-        }
-        ran += 1;
+    let Some(host) = Host::new() else { return };
+    for (name, shader) in [("straight", &as_halves), ("branched", &branched)] {
+        let views = [
+            View::Buffer {
+                data: &data,
+                stride: Stride::Format(Format::R16_UINT, 2),
+            },
+            View::RawUav(1),
+        ];
+        let program = host.compute_pipeline(shader);
+        let out = host.run(&program, &user_data(shader, [0; 4]), &views);
+        assert_eq!(
+            out[0][0],
+            1.0f32.to_bits(),
+            "{name}: the half read as an integer's bits"
+        );
     }
-    assert!(ran > 0, "no SM 6.6 device available");
 }

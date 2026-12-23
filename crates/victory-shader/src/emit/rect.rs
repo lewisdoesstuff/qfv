@@ -331,7 +331,10 @@ fn not(s: &mut Shader, a: V) -> V {
 
 #[cfg(test)]
 mod tests {
+    use super::super::HostShader;
+    use super::super::test_host::{Draw, Host, bare};
     use super::*;
+    use crate::native::HwStage;
 
     fn element(name: &str, index: u32, kind: u8, comp: u8, row: u32, cols: u8) -> SigElement {
         SigElement {
@@ -359,8 +362,7 @@ mod tests {
 
     /// The stage is a geometry shader of triangles in and six strip
     /// vertices out, with the vertex shader's outputs on both sides and
-    /// the primitive id the pixel shader declares; the validator, where
-    /// there is one, accepts it.
+    /// the primitive id the pixel shader declares.
     #[test]
     fn the_rectangle_stage_is_a_geometry_shader() {
         let wanted = [element("SV_PrimitiveID", 0, 10, 5, 3, 1)];
@@ -382,14 +384,6 @@ mod tests {
             assert_eq!((i.col, i.cols, i.comp), (o.col, o.cols, o.comp));
         }
         assert_eq!((outs[3].kind, outs[3].row), (10, Some(3)));
-        #[cfg(windows)]
-        if let Ok(mut v) = super::super::validator::Validator::load(
-            super::super::validator::Validator::default_path().as_deref(),
-        ) {
-            v.validate(&mut gs.clone()).unwrap();
-            let plain = build(outputs(), &[]).unwrap();
-            v.validate(&mut plain.clone()).unwrap();
-        }
     }
 
     /// The Vulkan route (stage 1 of the dxil-spirv removal): the same stage as
@@ -443,7 +437,6 @@ mod tests {
 
     /// A vertex shader that passes a position and a float4 through, and a
     /// pixel shader that writes the float4.
-    #[cfg(windows)]
     fn pass_through() -> (super::super::HostShader, super::super::HostShader) {
         let position = SigElement {
             interp: 4,
@@ -492,23 +485,7 @@ mod tests {
             }
             s.m.terminate(b, Term::Ret);
         }
-        let host = |stage, s: Shader| super::super::HostShader {
-            stage,
-            dxil: s.finish(),
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            record_srvs: Vec::new(),
-            half_views: Vec::new(),
-        };
-        (
-            host(crate::native::HwStage::Vs, vs),
-            host(crate::native::HwStage::Ps, ps),
-        )
+        (bare(HwStage::Vs, vs), bare(HwStage::Ps, ps))
     }
 
     /// Three corners of the whole target, the corner between the other two
@@ -517,22 +494,14 @@ mod tests {
     /// is drawn and the interpolant continues into the fourth corner's
     /// half; without it part of the target is not drawn.
     #[test]
-    #[cfg(windows)]
     fn gpu_rectangles_are_drawn_whole() {
-        use super::super::host::{Draw, Host};
-        let Ok(host) = Host::new(false) else {
-            eprintln!("no SM 6.6 device; skipped");
-            return;
-        };
+        let Some(host) = Host::new() else { return };
         let (vs, ps) = pass_through();
-        if let Ok(mut v) = super::super::validator::Validator::load(
-            super::super::validator::Validator::default_path().as_deref(),
-        ) {
-            v.validate(&mut vs.dxil.clone()).unwrap();
-            v.validate(&mut ps.dxil.clone()).unwrap();
-        }
-        let gs = rect_list_gs(&vs.dxil, Some(&ps.dxil[..])).unwrap();
-        let root = host.root_signature(&vs, &ps).unwrap();
+        let gs = HostShader {
+            stage: HwStage::Gs,
+            dxil: rect_list_gs(&vs.dxil, Some(&ps.dxil[..])).unwrap(),
+            ..vs.clone()
+        };
         // Position (z 0.5, w 1) and an interpolant that is the position.
         let vertex = |(x, y): (f32, f32)| [x, y, 0.5, 1.0, x, y, 0.0, 1.0];
         for (name, corners) in [
@@ -541,22 +510,8 @@ mod tests {
             ("corner third", [(-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]),
         ] {
             let vertices = corners.map(vertex).concat();
-            let draw = |gs: Option<&[u8]>| {
-                let pso = host
-                    .pipeline_with_gs(&root, &vs.dxil, gs, &ps.dxil)
-                    .unwrap();
-                let d = Draw {
-                    roots: Vec::new(),
-                    textures: &[],
-                    samplers: &[],
-                    vertices: &vertices,
-                    stride: 32,
-                    size: (8, 8),
-                    mesh_groups: 0,
-                };
-                host.draw(&root, &pso, &d).unwrap()
-            };
-            let whole = draw(Some(&gs[..]));
+            let triangle = Draw::Triangle(&vertices);
+            let whole = host.draw(&[&vs, &gs, &ps], &triangle, (8, 8));
             for (i, texel) in whole.iter().enumerate() {
                 let (x, y) = ((i % 8) as f32, (i / 8) as f32);
                 let want = [(x + 0.5) / 4.0 - 1.0, 1.0 - (y + 0.5) / 4.0, 0.0, 1.0];
@@ -565,7 +520,7 @@ mod tests {
                     "{name}: texel {i} is {texel:?}, not {want:?}"
                 );
             }
-            let half = draw(None);
+            let half = host.draw(&[&vs, &ps], &triangle, (8, 8));
             let missing = half.iter().zip(&whole).filter(|(a, b)| a != b).count();
             assert!(
                 missing >= 24,
@@ -578,19 +533,7 @@ mod tests {
         // `v0 + v2 - v1` = (1, 0). Every texel inside the diamond is drawn,
         // the right half (the fourth corner's) included.
         let vertices = [(0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)].map(vertex).concat();
-        let pso = host
-            .pipeline_with_gs(&root, &vs.dxil, Some(&gs[..]), &ps.dxil)
-            .unwrap();
-        let d = Draw {
-            roots: Vec::new(),
-            textures: &[],
-            samplers: &[],
-            vertices: &vertices,
-            stride: 32,
-            size: (8, 8),
-            mesh_groups: 0,
-        };
-        let turned = host.draw(&root, &pso, &d).unwrap();
+        let turned = host.draw(&[&vs, &gs, &ps], &Draw::Triangle(&vertices), (8, 8));
         let mut right = 0;
         for (i, texel) in turned.iter().enumerate() {
             let (x, y) = ((i % 8) as f32, (i / 8) as f32);

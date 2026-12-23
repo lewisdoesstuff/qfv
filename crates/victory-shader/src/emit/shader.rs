@@ -457,8 +457,7 @@ pub fn view_heap_limit() -> u32 {
 /// vk's memory path (vk-lead 12-03): the views of title memory by address
 /// ([`SLOT_MEMORY`]'s copies) lie in a run of host slots *past* the null slot
 /// title view indices are clamped to, so their handles are clamped to the
-/// run's last slot instead (0: the view limit, as before; the D3D12 host
-/// keeps its run inside the heap).
+/// run's last slot instead (0: the view limit).
 static MEMORY_VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// See [`MEMORY_VIEW_LIMIT`]: the last slot of the run of memory views.
@@ -1176,7 +1175,16 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        #[cfg(test)]
+        let module = self.clone();
+        let dxil = self.write();
+        #[cfg(test)]
+        super::test_host::remember(module, &dxil);
+        dxil
+    }
+
+    fn write(mut self) -> Vec<u8> {
         let _span = crate::phase::enter(crate::phase::Phase::Dxil);
         if self.pixel {
             container::settle_row_modes(&mut self.inputs);

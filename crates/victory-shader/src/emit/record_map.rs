@@ -73,12 +73,6 @@ pub const fn record_map_group(i: u32, g: u32) -> u32 {
     record_map_group_in(i, g, RECORD_MAP_GROUPS_LOG2)
 }
 
-/// [`record_map_group_in`] as HLSL, for tests that read the map on the card
-/// (`uint record_map_group(uint i, uint g, uint log2)`).
-pub const RECORD_MAP_GROUP_HLSL: &str = "uint record_map_group(uint i, uint g, uint log2) {\n\
-    return ((i ^ (g * 0x9E3779B1u)) * 0x85EBCA6Bu) >> (32u - log2);\n\
-}\n";
-
 #[cfg(test)]
 mod tests {
     use super::*;

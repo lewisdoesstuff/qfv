@@ -15,7 +15,7 @@
 //! Otherwise the wave takes the store as it was. Each dword lands at the byte its own lane
 //! would have written it to, so bounds come out the same: a raw view drops the dwords past its
 //! end one by one (`store_raw`: "any part that is in bounds is written correctly"), as a wide
-//! store does on WARP and on the card (`split_tests`).
+//! store does on the card (`split_tests`).
 //!
 //! The plain split (`dwords`) is kept for measuring; it changes nothing that was measured.
 

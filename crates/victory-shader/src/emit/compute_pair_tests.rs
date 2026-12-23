@@ -1,13 +1,13 @@
 //! Console wave64 compute programs on a host of 32-lane waves, two console lanes per host
 //! thread ([`lower::with_pairs`]): hand-assembled programs in groups of one to eight console
-//! waves, lowered, validated by `dxil.dll` when present, and run on the host GPU when it
-//! takes waves of 32, thread by thread against what the console gives.
+//! waves, lowered and run on the card when it takes waves of 32, thread by thread against
+//! what the console gives.
 //!
 //! The programs are ours (the shapes the console compiler emits for HLSL wave operations and
 //! a group prefix scan); none is a title's.
 
-use super::test_host::{Dispatch, Root, TestHost as Host, View};
-use super::{HostShader, lower, validator};
+use super::test_host::{Host, View, check_spirv};
+use super::{HostShader, lower};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -143,80 +143,24 @@ pub(super) fn lower_paired(native: &NativeProgram, form: Form) -> Result<HostSha
     })
 }
 
-/// [`lower_paired`], validated.
+/// [`lower_paired`], its SPIR-V valid.
 pub(super) fn paired_as(native: &NativeProgram, form: Form) -> Result<HostShader, ShaderError> {
     let shader = lower_paired(native, form)?;
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+    check_spirv(&shader);
     Ok(shader)
-}
-
-/// [`lower_paired`] with the SPIR-V the direct emitter writes, and its wave size.
-pub(super) fn paired_spirv(native: &NativeProgram, form: Form) -> (HostShader, Vec<u32>, u32) {
-    use crate::emit_spirv::{SpirvLayout, SpirvRootViewKind};
-    use victory_vk::shader::layout::RootViewKind;
-    let host = lower_paired(native, form).expect("lower");
-    let root = super::test_host::root_layout(&host);
-    let layout = SpirvLayout {
-        user_data_words: root.user_data_words,
-        root_views: root
-            .root_views
-            .iter()
-            .map(|&(r, k)| {
-                let k = match k {
-                    RootViewKind::Cbv => SpirvRootViewKind::Cbv,
-                    RootViewKind::Srv => SpirvRootViewKind::Srv,
-                    RootViewKind::Uav => SpirvRootViewKind::Uav,
-                };
-                (r, k)
-            })
-            .collect(),
-        push_base: root.push_base,
-        bounded: root.bounded,
-        ..SpirvLayout::default()
-    };
-    let (_, out) = crate::emit_spirv::capture_for_test(&layout, || lower_paired(native, form));
-    let (words, wave) = out.unwrap_or_else(|e| panic!("direct SPIR-V: {e}"));
-    (host, words, wave.unwrap_or(0))
 }
 
 fn paired(native: &NativeProgram) -> Result<HostShader, ShaderError> {
     paired_as(native, Form::Both)
 }
 
-/// Runs `shader` as one group and returns its UAV of `dwords`, or none without a hardware
-/// device of 32-lane waves.
+/// Runs `shader` as one group and returns its UAV of `dwords`, or none without the GPU lock or
+/// on a card without waves of 32 lanes.
 pub(super) fn run(shader: &HostShader, dwords: u32) -> Option<Vec<u32>> {
-    // (WARP refuses `WaveSize(32)`: hardware only)
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
-        return None;
-    };
-    let (root, pso) = match host.compute_pipeline(shader) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!(
-                "the hardware device does not take this program (waves of 32?): {e}; not run"
-            );
-            return None;
-        }
-    };
-    let ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
-    let out = host
-        .dispatch(
-            &root,
-            &pso,
-            &Dispatch {
-                roots: vec![(0, Root::Constants(ud))],
-                views: &[View::RawUav(dwords)],
-                samplers: &[],
-                groups: [1, 1, 1],
-            },
-        )
-        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-    Some(out.into_iter().next().expect("the UAV"))
+    let host = Host::new()?;
+    let program = host.waved_pipeline(shader)?;
+    let out = host.run(&program, &[], &[View::RawUav(dwords)]);
+    out.into_iter().next()
 }
 
 /// Ballots, lane numbers and lane reads across the console wave: thread t stores
@@ -242,9 +186,6 @@ fn gpu_ballots_lane_numbers_and_lane_reads_are_the_consoles() {
     for (k, v) in [2, 3, 4, 5].into_iter().enumerate() {
         body.extend_from_slice(&store(v, 4 * k as u32));
     }
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     for (threads, form) in [64, 256, 512]
         .into_iter()
         .flat_map(|n| Form::ALL.map(|f| (n, f)))
@@ -279,9 +220,6 @@ fn gpu_the_first_lane_of_exec_may_be_in_the_upper_half() {
         ROW,
     ];
     body.extend_from_slice(&store(2, 0));
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     for (threads, form) in [64, 256]
         .into_iter()
         .flat_map(|n| Form::ALL.map(|f| (n, f)))
@@ -325,9 +263,6 @@ fn gpu_a_mask_set_by_halves_tests_its_high_dword_in_lanes_32_to_63() {
         0x7E02_02C1, // v_mov_b32 v1, -1
         0xBEFE_040E, // s_mov_b64 exec, s[14:15]
     ];
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     for (what, set) in [("written apart", apart), ("high dword written over", over)] {
         for (by, use_) in [("a select", &select[..]), ("EXEC", &exec[..])] {
             let mut body = set.to_vec();
@@ -482,9 +417,6 @@ fn scan_program() -> Vec<u32> {
 #[test]
 fn gpu_a_group_prefix_scan_over_several_console_waves_is_exact() {
     let body = scan_program();
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     for (threads, form) in [64, 256, 512]
         .into_iter()
         .flat_map(|n| Form::ALL.map(|f| (n, f)))

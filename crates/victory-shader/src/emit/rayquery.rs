@@ -50,12 +50,12 @@ mod tri_hit;
 use analysis::SurvivingMeta;
 pub(super) use analysis::analyze;
 use attr_loads::{find_attr_loads, find_merged_attr_loads, strip_const_byte_offset};
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(in crate::emit) use emit_query::{
     clamp_min_t, committed_branch, committed_join, committed_live_outs,
     committed_live_outs_unguarded, committed_live_outs_with_t, committed_so_far,
 };
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(in crate::emit) use live_outs::test_accumulator_is_min_t;
 use live_outs::{classify_live_outs, is_explicit_read};
 use nodes::{

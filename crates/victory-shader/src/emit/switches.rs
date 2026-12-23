@@ -254,8 +254,7 @@ pub fn translation_settings() -> String {
         0 => String::new(),
         bits => format!(" w19c-opt={bits}"),
     } + &match shader::memory_view_limit() {
-        // vk's memory path (vk-lead 12-03): only when set, so the D3D12
-        // host's keys are unchanged.
+        // vk's memory path (vk-lead 12-03): only when set.
         0 => String::new(),
         m => format!(" memory-limit={m}"),
     } + &match early_depth_rule() {
