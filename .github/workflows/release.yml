@@ -90,6 +90,41 @@ jobs:
       - name: Build launcher (release)
         working-directory: apps/victory-launcher
         run: cargo build --release --locked
+      - name: Fetch shader presets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.PGO_PROFDATA_TOKEN }}
+        run: |
+          $isTag = $env:GITHUB_REF -like "refs/tags/v*"
+          if (-not $env:GH_TOKEN) {
+            if ($isTag) {
+              Write-Error "PGO_PROFDATA_TOKEN secret is required to fetch shader presets for tagged releases."
+              exit 1
+            }
+            Write-Host "PGO_PROFDATA_TOKEN not configured; packaging without shipped shader presets."
+            exit 0
+          }
+          $presetsDir = Join-Path $env:RUNNER_TEMP "shader-presets"
+          New-Item -ItemType Directory -Force -Path $presetsDir | Out-Null
+          $assets = @(
+            "prologue-early-openworld-vk.txt.gz",
+            "pso-book-vk.txt.gz"
+          )
+          foreach ($asset in $assets) {
+            $dst = Join-Path $presetsDir $asset
+            gh release download pgo-latest -R lewisdoesstuff/qfv-pgo -p $asset -O $dst --clobber
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to download $asset from lewisdoesstuff/qfv-pgo."
+              exit 1
+            }
+            $size = (Get-Item $dst).Length
+            if ($size -lt 1024) {
+              Write-Error "Downloaded $asset looks unexpectedly small ($size bytes)."
+              exit 1
+            }
+            Write-Host "Fetched $asset ($size bytes)."
+          }
+          "SHADER_PRESETS_DIR=$presetsDir" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Package archives and SHA256SUMS
         shell: pwsh
         env:
@@ -105,6 +140,11 @@ jobs:
           Copy-Item target/release-thin/victory.exe $relDir/
           Copy-Item apps/victory-launcher/target/release/victory-launcher.exe $relDir/
           Copy-Item bindings.ini, README.md, CREDITS.md, LICENSE $relDir/
+          if ($env:SHADER_PRESETS_DIR -and (Test-Path $env:SHADER_PRESETS_DIR)) {
+            $dstPresets = Join-Path $relDir "presets/shaders"
+            New-Item -ItemType Directory -Force -Path $dstPresets | Out-Null
+            Copy-Item (Join-Path $env:SHADER_PRESETS_DIR "*.txt.gz") $dstPresets/
+          }
 
           Copy-Item target/diag/victory.exe $diagDir/victory-diag.exe
           Copy-Item README.md, CREDITS.md, LICENSE $diagDir/
@@ -119,6 +159,10 @@ jobs:
             "$h  $(Split-Path $_ -Leaf)"
           }
           $sums | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+      - name: Remove temporary shader presets
+        if: always() && env.SHADER_PRESETS_DIR != ''
+        shell: pwsh
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $env:SHADER_PRESETS_DIR
       - name: Upload release archives
         uses: actions/upload-artifact@v4
         with:

@@ -17,6 +17,9 @@ pub const PROLOGUE_OPEN_WORLD: &str = "prologue-early-openworld-vk.txt.gz";
 /// The older recommended preset ("Intro & Canal"), used when it is the only
 /// one beside the launcher.
 pub const INTRO_CANAL: &str = "intro-canal-vk.txt.gz";
+/// The shipped graphics PSO book in `presets/shaders/` beside the launcher /
+/// runtime, used when the cache does not have a recorded `vk-created.txt` yet.
+pub const PSO_BOOK: &str = "pso-book-vk.txt.gz";
 /// The runs' own record, in `<cache>/pipelines/vk/`.
 pub const RECORD_FILE: &str = "vk-warm.txt";
 /// Every graphics PSO the game has created (the PSO book), in `<cache>/pipelines/vk/`.
@@ -37,14 +40,24 @@ pub fn has_shipped_preset(launcher_dir: &Path) -> bool {
         .any(|p| p.is_file())
 }
 
-/// Whether the game has recorded its graphics PSO book (`vk-created.txt`)
-/// in `cache`.
-pub fn has_pso_book(cache: Option<&Path>) -> bool {
-    let Some(cache) = cache else {
-        return false;
-    };
-    let book = cache.join("pipelines").join("vk").join(CREATED_FILE);
-    std::fs::metadata(book).is_ok_and(|m| m.is_file() && m.len() > 0)
+/// Whether a shipped graphics PSO book (`PSO_BOOK`, packed or unpacked)
+/// exists and is non-empty beside `dir`.
+pub fn has_shipped_pso_book(dir: &Path) -> bool {
+    let dir = presets_dir(dir);
+    [PSO_BOOK, PSO_BOOK.trim_end_matches(".gz")]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .any(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+}
+
+/// Whether a graphics PSO book is available: either the game's recorded
+/// `vk-created.txt` in `cache`, or the shipped book beside `exe_dir`.
+pub fn has_pso_book(exe_dir: &Path, cache: Option<&Path>) -> bool {
+    let recorded = cache.is_some_and(|c| {
+        let book = c.join("pipelines").join("vk").join(CREATED_FILE);
+        std::fs::metadata(book).is_ok_and(|m| m.is_file() && m.len() > 0)
+    });
+    recorded || has_shipped_pso_book(exe_dir)
 }
 
 /// Presets shown in the Shader list menu: omits `Prologue + Early Open World`
@@ -517,6 +530,28 @@ mod tests {
             list_path(&s, dir.path(), None),
             Some(presets.join(PROLOGUE_OPEN_WORLD))
         );
+    }
+
+    #[test]
+    fn has_pso_book_recognizes_cache_and_shipped_book() {
+        let exe = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        assert!(!has_pso_book(exe.path(), Some(cache.path())));
+
+        let presets = presets_dir(exe.path());
+        std::fs::create_dir_all(&presets).unwrap();
+        let shipped = presets.join(PSO_BOOK);
+        std::fs::write(&shipped, b"").unwrap();
+        assert!(!has_pso_book(exe.path(), Some(cache.path())));
+        std::fs::write(&shipped, b"p\tvertex:0123456789abcdef\n").unwrap();
+        assert!(has_pso_book(exe.path(), Some(cache.path())));
+        assert!(has_pso_book(exe.path(), None));
+
+        std::fs::remove_file(&shipped).unwrap();
+        let vk = cache.path().join("pipelines").join("vk");
+        std::fs::create_dir_all(&vk).unwrap();
+        std::fs::write(vk.join(CREATED_FILE), b"p\tvertex:0123456789abcdef\n").unwrap();
+        assert!(has_pso_book(exe.path(), Some(cache.path())));
     }
 
     #[test]

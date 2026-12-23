@@ -385,7 +385,7 @@ impl App {
         let exe_dir = self.exe_dir();
         let cache = self.cache_dir();
         let has_shipped_preset = preset::has_shipped_preset(&self.launcher_dir);
-        let has_pso_book = preset::has_pso_book(cache.as_deref());
+        let has_pso_book = preset::has_pso_book(&exe_dir, cache.as_deref());
         let mut effective = self.s.clone();
         effective.preset = preset::effective_preset(effective.preset, has_shipped_preset);
         let list = preset::list_path(&effective, &self.launcher_dir, cache.as_deref());

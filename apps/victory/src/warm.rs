@@ -172,11 +172,34 @@ pub fn run(o: Options) -> Result<()> {
     run_vk(&o, &cfg, &dir)
 }
 
+/// The shipped graphics PSO book in `presets/shaders/` beside the exe:
+/// used by `--all-graphics` (and library priming) when the cache does not
+/// have its own recorded `vk-created.txt` yet.
+pub const SHIPPED_BOOK: &str = "pso-book-vk.txt.gz";
+
+/// The shipped graphics PSO book beside `exe_dir` (`presets/shaders/`,
+/// packed or unpacked), when present and non-empty.
+pub fn shipped_book(exe_dir: &Path) -> Option<PathBuf> {
+    let dir = exe_dir.join("presets").join("shaders");
+    [SHIPPED_BOOK, SHIPPED_BOOK.trim_end_matches(".gz")]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+}
+
 /// The lists to read: the `--list`s, else the runs' record. With
 /// `--all-compute` the record and the list of what the game dispatched too,
 /// where there are such (it needs neither). Then, with `--all-graphics`, the
-/// PSO book when there is one.
+/// PSO book (the cache's recorded `vk-created.txt`, or the shipped book beside
+/// the exe) when there is one.
 fn list_files(o: &Options, dir: &Path) -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    list_files_in(o, dir, exe_dir.as_deref())
+}
+
+fn list_files_in(o: &Options, dir: &Path, exe_dir: Option<&Path>) -> Vec<PathBuf> {
     use victory_gpu::pipeline::vk_list;
     let ours = |name: &str| dir.join("vk").join(name);
     let mut files = o.lists.clone();
@@ -190,7 +213,7 @@ fn list_files(o: &Options, dir: &Path) -> Vec<PathBuf> {
         add(ours(vk_list::USED_FILE));
     }
     if o.all_graphics {
-        add(book_path(dir));
+        add(book_for(dir, exe_dir));
     }
     if o.lists.is_empty() && !o.all_compute {
         // Named even where it is missing: the warm says so.
@@ -203,6 +226,16 @@ fn list_files(o: &Options, dir: &Path) -> Vec<PathBuf> {
 fn book_path(dir: &Path) -> PathBuf {
     dir.join("vk")
         .join(victory_gpu::pipeline::vk_list::CREATED_FILE)
+}
+
+/// The PSO book to read: the cache's own non-empty `vk-created.txt` first,
+/// else the shipped book beside `exe_dir`, else the cache path.
+fn book_for(dir: &Path, exe_dir: Option<&Path>) -> PathBuf {
+    let recorded = book_path(dir);
+    if std::fs::metadata(&recorded).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return recorded;
+    }
+    exe_dir.and_then(shipped_book).unwrap_or(recorded)
 }
 
 fn file_name(p: &Path) -> String {
@@ -221,10 +254,14 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     let containers = dir.join(vk_list::CONTAINERS);
     std::fs::create_dir_all(&containers)
         .with_context(|| format!("creating {}", containers.display()))?;
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let book = book_for(dir, exe_dir.as_deref());
     let mut stock = vk_list::Stock::new(&containers);
     let mut lists = Vec::new();
     let mut wanted = std::collections::BTreeSet::new();
-    for file in list_files(o, dir) {
+    for file in list_files_in(o, dir, exe_dir.as_deref()) {
         let text = vk_list::read(&file).with_context(|| format!("reading {}", file.display()))?;
         let records: Vec<String> = vk_list::records(&text).map(str::to_owned).collect();
         let hashes = vk_list::hashes(vk_list::records(&text));
@@ -242,7 +279,8 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
         // (whose records are all in the core as they are) has a core.
         let used = vk_list::proves_use(&text);
         let named = |name: &str| same_dir(&file, &dir.join("vk").join(name));
-        let core = if named(vk_list::CREATED_FILE) || named(vk_list::USED_FILE) {
+        let is_book = same_dir(&file, &book) || named(vk_list::CREATED_FILE);
+        let core = if is_book || named(vk_list::USED_FILE) {
             0
         } else {
             core_records(None, vk_list::core_marker(&text), records.len())
@@ -305,7 +343,6 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     }
     // A child's list is a queue already.
     if !o.journal && std::env::var("VICTORY_VK_WARM_PRIME").map_or(true, |v| v.trim() != "0") {
-        let book = book_path(dir);
         q.plan_libraries(&|| vk_list::read(&book).ok(), &bad);
     }
     if q.bad > 0 {
@@ -860,6 +897,42 @@ mod tests {
             std::slice::from_ref(&preset)
         );
         assert_eq!(files(false, true, &[]), [record, book]);
+    }
+
+    #[test]
+    fn all_graphics_falls_back_to_shipped_pso_book() {
+        let cache = test_dir("book-cache");
+        let exe = test_dir("book-exe");
+        let vk = cache.path().join("vk");
+        let presets = exe.path().join("presets").join("shaders");
+        std::fs::create_dir_all(&vk).unwrap();
+        std::fs::create_dir_all(&presets).unwrap();
+
+        assert_eq!(shipped_book(exe.path()), None);
+        assert!(
+            list_files_in(&options(true, true, &[]), cache.path(), Some(exe.path())).is_empty()
+        );
+
+        let shipped = presets.join(SHIPPED_BOOK);
+        std::fs::write(&shipped, b"p\tvertex:0123456789abcdef\n").unwrap();
+        assert_eq!(shipped_book(exe.path()), Some(shipped.clone()));
+        assert_eq!(
+            list_files_in(&options(true, true, &[]), cache.path(), Some(exe.path())),
+            vec![shipped.clone()]
+        );
+
+        // Once the cache records its own non-empty vk-created.txt, it wins.
+        let recorded = vk.join("vk-created.txt");
+        std::fs::write(&recorded, b"").unwrap();
+        assert_eq!(
+            list_files_in(&options(true, true, &[]), cache.path(), Some(exe.path())),
+            vec![shipped]
+        );
+        std::fs::write(&recorded, b"p\tvertex:fedcba9876543210\n").unwrap();
+        assert_eq!(
+            list_files_in(&options(true, true, &[]), cache.path(), Some(exe.path())),
+            vec![recorded]
+        );
     }
 
     #[test]

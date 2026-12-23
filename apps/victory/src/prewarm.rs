@@ -360,10 +360,11 @@ pub fn gate() {
     };
     let record = dir.join("vk").join("vk-warm.txt");
     let book = dir.join("vk").join("vk-created.txt");
+    let has_book = std::fs::metadata(&book).is_ok_and(|m| m.is_file() && m.len() > 0)
+        || crate::warm::shipped_book(&exe_dir).is_some();
     let has_saved_graphics = preset.is_some()
         || (matches!(mode, Mode::Full | Mode::All) && record.is_file())
-        || (mode == Mode::All
-            && std::fs::metadata(&book).is_ok_and(|m| m.is_file() && m.len() > 0));
+        || (mode == Mode::All && has_book);
     let stop = dir
         .join("vk")
         .join(format!("prewarm-{}.stop", std::process::id()));
