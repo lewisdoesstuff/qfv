@@ -1120,7 +1120,7 @@ pub struct CmdArena {
     clamp_global: Option<Arc<clamp_pool::ClampPool>>,
     clamp_chunks: Vec<u32>,
     clamp_cur: clamp_pool::Cursor,
-    table_chunk: Option<u32>,
+    table_chunk: Option<clamp_pool::TableChunk>,
     /// The host-visible table of the list's hoisted clamp rows (written at
     /// `finish`; replaced by a bigger one when it is too small), and the rows
     /// the current recording wrote into it.
@@ -1318,8 +1318,8 @@ impl CmdArena {
             g.ring_alloc.free(&self.clamp_chunks);
             self.clamp_chunks.clear();
         }
-        if let Some(id) = self.table_chunk.take() {
-            g.table_alloc.free(&[id]);
+        if let Some(c) = self.table_chunk.take() {
+            g.free_table(c);
         }
         self.clamp_cur = clamp_pool::Cursor::default();
     }
@@ -1501,23 +1501,23 @@ impl CmdArena {
         let need = rows.len() as u64 * size_of::<indirect::ClampRow>() as u64;
         // Wave D: a chunk of the pool's table buffer when the rows fit one.
         if let Some(g) = &self.clamp_global {
-            if need <= clamp_pool::TABLE_CHUNK {
-                let id = match self.table_chunk {
-                    Some(id) => Some(id),
-                    None => g.table_alloc.alloc(),
-                };
-                if let Some(id) = id {
-                    self.table_chunk = Some(id);
-                    let (words, address) = g.table_chunk(id);
-                    for (i, row) in rows.iter().enumerate() {
-                        for (j, c) in row.bytes().chunks_exact(4).enumerate() {
-                            words[i * 10 + j] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                        }
+            if let Some(c) = self.table_chunk
+                && !clamp_pool::ClampPool::holds(c, need)
+            {
+                g.free_table(c);
+                self.table_chunk = None;
+            }
+            self.table_chunk = self.table_chunk.or_else(|| g.alloc_table(need));
+            if let Some(chunk) = self.table_chunk {
+                let (words, address) = g.table_chunk(chunk);
+                for (i, row) in rows.iter().enumerate() {
+                    for (j, c) in row.bytes().chunks_exact(4).enumerate() {
+                        words[i * 10 + j] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                     }
-                    self.table_rows = rows.len() as u32;
-                    clamp_pool::TABLES.fetch_add(1, Ordering::Relaxed);
-                    return Ok(address);
                 }
+                self.table_rows = rows.len() as u32;
+                clamp_pool::TABLES.fetch_add(1, Ordering::Relaxed);
+                return Ok(address);
             }
             clamp_pool::OVERFLOW_TABLES.fetch_add(1, Ordering::Relaxed);
         }
@@ -2192,6 +2192,13 @@ impl CmdArenaPool {
                     a.rv_return_chunks();
                     a.rv_global = self.rv_global(dev);
                     a.clamp_global = self.clamp_pool(dev);
+                    // Likewise its own (overflow) clamp table: kept, it is
+                    // an allocation for the arena's life (`clamp_pool`).
+                    if a.clamp_global.is_some()
+                        && let Some(t) = a.table.take()
+                    {
+                        dev.free(&t);
+                    }
                     if a.rv_global.is_some() {
                         for r in a.rv_rings.drain(..) {
                             if let RvMem::Own(b) = &r.mem {
