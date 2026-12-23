@@ -607,6 +607,8 @@ pub struct Device {
     addr_messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pool: vk::CommandPool,
     pub dbuf: Option<ash::ext::descriptor_buffer::Device>,
+    /// The reads its stages can make (`list::indirect_vis`).
+    pub read_feats: crate::list::indirect_vis::Feats,
     pub so: Option<ash::ext::shader_object::Device>,
     pub accel: Option<ash::khr::acceleration_structure::Device>,
     pub host_mem: Option<ash::ext::external_memory_host::Device>,
@@ -1485,6 +1487,11 @@ impl Device {
                 )
             }),
         });
+        let read_feats = crate::list::indirect_vis::Feats {
+            descriptor_buffer: dbuf.is_some(),
+            accel: feats.accel.acceleration_structure != 0,
+            ray_query: feats.ray_query.ray_query != 0,
+        };
         Ok(Device {
             entry,
             instance,
@@ -1506,6 +1513,7 @@ impl Device {
             messenger,
             addr_messenger,
             pool,
+            read_feats,
             dbuf,
             so,
             accel,
