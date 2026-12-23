@@ -12,15 +12,25 @@
 //! buffer took 30 to 81 frames, up to 2.1 s, and one of eight had not come
 //! after 100, so that autosave failed.
 //!
-//! With this patch the title waits up to [`FRAMES`] frames. A buffer that
-//! comes sooner is used at once, as before. The four places that ask with this
-//! limit (title 1.0.2.1) are changed together, or none of them if one has
-//! other bytes (another build).
+//! With this patch the title waits for 15 s at the frame rate that was asked
+//! for ([`frames`]). Of 64 saves in such drives 15 needed more than 100
+//! frames, up to 391, and the slowest since took 11.7 s in all (run 2558). A
+//! buffer that comes sooner is used at once, as before. The four places that
+//! ask with this limit (title 1.0.2.1) are changed together, or none of them
+//! if one has other bytes (another build).
 
 use crate::resolution::{Patched, Site};
 
-/// The new limit: 15 s at 60 fps.
-pub const FRAMES: u32 = 900;
+/// The new limit: 15 s, in frames of the highest rate that the title may
+/// reach. `rate` is [`crate::frame_rate::asked_rate`]'s: `None` for the
+/// title's own, 0 for unlimited. Never less than at 60 fps.
+fn frames(rate: Option<u32>) -> u32 {
+    15 * match rate {
+        None => 60,
+        Some(0) => 240,
+        Some(rate) => rate.clamp(60, 240),
+    }
+}
 
 /// `mov r9w, 29h ; mov dword ptr [rsp+20h], 100`: the last two arguments of
 /// the request, the limit being the fifth.
@@ -92,12 +102,10 @@ pub unsafe fn install_asked(base: usize, size: usize) {
         tracing::info!("saves: the title's limit on the wait for memory (100 frames) stays");
         return;
     }
+    let frames = frames(crate::frame_rate::asked_rate());
     // SAFETY: the caller's promise.
-    match unsafe { install(base, size, &SITES, FRAMES) } {
-        Ok(()) => tracing::info!(
-            frames = FRAMES,
-            "saves: the title waits longer for their memory"
-        ),
+    match unsafe { install(base, size, &SITES, frames) } {
+        Ok(()) => tracing::info!(frames, "saves: the title waits longer for their memory"),
         Err(why) => tracing::warn!(%why, "saves: the wait for their memory was not changed"),
     }
 }
@@ -117,11 +125,11 @@ mod tests {
         // A place with other bytes, or outside the image: nothing is written.
         for sites in [[0x10, 0x81], [0x80, 0xf8]] {
             // SAFETY: `image` is mapped, and nothing runs it.
-            assert!(unsafe { install(base, size, &sites, FRAMES) }.is_err());
+            assert!(unsafe { install(base, size, &sites, 900) }.is_err());
             assert_eq!(image, before);
         }
         // SAFETY: as above.
-        unsafe { install(base, size, &[0x10, 0x80], FRAMES) }.unwrap();
+        unsafe { install(base, size, &[0x10, 0x80], 900) }.unwrap();
         for (i, (&now, &then)) in image.iter().zip(&before).enumerate() {
             let limit = [0x10, 0x80]
                 .iter()
@@ -130,7 +138,15 @@ mod tests {
         }
         for at in [0x10, 0x80] {
             let limit = &image[at + LIMIT_AT..at + ASK.len()];
-            assert_eq!(limit, FRAMES.to_le_bytes());
+            assert_eq!(limit, 900u32.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn the_limit_is_15_s_at_the_rate_asked_for() {
+        assert_eq!([None, Some(30), Some(60)].map(frames), [900; 3]);
+        assert_eq!(frames(Some(120)), 1800);
+        // Unlimited, and a rate that no scene of the title reaches.
+        assert_eq!([Some(0), Some(1000)].map(frames), [3600; 2]);
     }
 }
