@@ -41,15 +41,6 @@ pub(super) fn remap_cache_on() -> bool {
     crate::toggled!("VICTORY_VK_RT_REMAP_CACHE", on)
 }
 
-/// Always on (runs 2072..2089): a full BLAS rebuild at an
-/// address that holds a BLAS of the same shape (and is no copy's) writes
-/// that structure in place (as the console does) instead of making a new
-/// one and retiring the old: no create/destroy, no grace queue, the
-/// address and the TLAS remap table stay.
-pub(super) fn inplace_on() -> bool {
-    true
-}
-
 /// `VICTORY_VK_RT_REFIT` (default on, runs 2072..2089): the title's
 /// `ALLOW_UPDATE` BLASes are built updatable and its `PERFORM_UPDATE`
 /// requests are refits (`UPDATE` mode) of their source, in place when the

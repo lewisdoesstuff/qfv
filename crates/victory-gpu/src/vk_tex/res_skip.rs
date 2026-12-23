@@ -49,8 +49,7 @@ pub(super) static RETIRED_HELD_SMALL: AtomicU64 = AtomicU64::new(0);
 /// audit pass saw: superseded, no slot, covered whole; the retire's own
 /// re-checks decide).
 pub(super) fn retirable(t: &VkTexture) -> bool {
-    retire::on()
-        && t.sampled_only
+    t.sampled_only
         && matches!(t.key(), TexKey::Resource(_))
         && t.superseded_unslotted.load(Relaxed)
         && (t.covered_whole.load(Relaxed) || retire::partial_on())

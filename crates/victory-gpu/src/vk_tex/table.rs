@@ -122,12 +122,8 @@ pub(crate) struct Textures {
     /// [`budget_verbose`] at `new`, always in unit tests (they read those
     /// figures); else the lean pass ([`audit::analyse_lean`]).
     pub(super) audit_full: AtomicBool,
-    /// Opt-in retirement of dead superseded textures (`vk_tex/retire.rs`).
+    /// The retirement of dead superseded textures (`vk_tex/retire.rs`).
     pub(super) retire: retire::Retire,
-    /// Unit tests call `retire_pass` directly so `audit()` does not unlink
-    /// fixtures out from under them before their assertions run.
-    #[cfg(test)]
-    pub(super) retire_in_audit: AtomicBool,
     /// Sampled class C textures re-uploaded from the card once a frame while
     /// in use (`vk_tex/class_c_refresh.rs`: the UI glyph cache).
     pub(super) class_c_refresh: class_c_refresh::Refresh,

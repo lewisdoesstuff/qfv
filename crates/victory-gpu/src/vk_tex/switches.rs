@@ -31,14 +31,8 @@ pub(crate) fn budget_verbose() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_BUDGET_VERBOSE").is_ok_and(|v| v == "1"))
 }
 
-/// Superseded, sampled-only textures no heap slot names are shrunk to their
-/// coarsest level (main 12-03; always on since the Stage 0 cleanup, runs
-/// 2072..2089).
-pub(crate) fn super_shrink_on() -> bool {
-    true
-}
-
-/// Frames since a superseded texture was last named before it is shrunk
+/// Frames since a superseded, sampled-only texture that no heap slot names was
+/// last named before it is shrunk to its coarsest level
 /// (`VICTORY_VK_TEX_SHRINK_FRAMES`, default 60).
 pub(super) fn super_shrink_frames() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();

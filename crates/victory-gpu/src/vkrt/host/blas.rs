@@ -14,7 +14,6 @@ impl VkRtManager {
         rebuilt: bool,
     ) -> usize {
         let refit = refit_on();
-        let inplace = inplace_on();
         let skip_same = skip_same_on();
         // Wave 16A: this batch's readability checks ask once a region.
         let _memo = super::super::decode::MemoScope::begin(w16a_opt());
@@ -191,14 +190,12 @@ impl VkRtManager {
                         .filter(|e| e.kind == AsKind::Blas && e.updatable && e.shape == shape)
                         .map(|e| e.accel.clone());
                     // In place: the structure at the destination, of the
-                    // same shape, no other address's, once per batch.
+                    // same shape, no other address's, once per batch. A
+                    // full rebuild too, as the console does: no
+                    // create/destroy, no grace queue, and the address and
+                    // the TLAS remap table stay.
                     let into = dest
-                        .filter(|e| {
-                            (inplace || from.is_some())
-                                && e.shape == shape
-                                && !e.aliased
-                                && !taken.contains(&b.dest_va)
-                        })
+                        .filter(|e| e.shape == shape && !e.aliased && !taken.contains(&b.dest_va))
                         .map(|e| e.accel.clone());
                     if into.is_some() {
                         taken.push(b.dest_va);

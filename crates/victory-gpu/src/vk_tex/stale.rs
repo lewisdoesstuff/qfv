@@ -267,7 +267,7 @@ impl Textures {
     /// `table` not held.
     pub(super) fn named(&self, t: &VkTexture) {
         let tid = t.texture_id();
-        if super_shrink_on() && t.held_small.swap(false, Relaxed) {
+        if t.held_small.swap(false, Relaxed) {
             self.counts.super_named.fetch_add(1, Relaxed);
             lock(&self.resid).recompute.insert(tid);
         }

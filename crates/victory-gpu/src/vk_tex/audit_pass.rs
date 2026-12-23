@@ -186,49 +186,45 @@ impl Textures {
                 );
             }
             report.sup = audit::tally(&items, now);
-            if super_shrink_on() {
-                let min_age = super_shrink_frames();
-                // vk-tex-super-and-res-opt (`res_skip`): what the retire
-                // takes at this pass or the next is not shrunk first.
-                let skip_retirable = res_skip::on() && retire::on();
-                let mut skipped = 0u64;
-                let ids: Vec<TextureId> = live
-                    .iter()
-                    .zip(&items)
-                    .filter(|(a, it)| {
-                        it.superseded
-                            && it.eligible
-                            && it.slots == Some(0)
-                            && !a.held_small.load(Relaxed)
-                            // A copy source is read by lists with no slot (run 1214).
-                            && !a.copy_src.load(Relaxed)
-                            && it.last_use.is_none_or(|l| {
-                                let age = now.wrapping_sub(l);
-                                age >= min_age && age <= i32::MAX as u32
-                            })
-                    })
-                    .filter(|(a, it)| {
-                        let retirable = skip_retirable
-                            && (it.covered || retire::partial_on())
-                            && a.sampled_only
-                            && matches!(a.key(), TexKey::Resource(_));
-                        skipped += u64::from(retirable);
-                        !retirable
-                    })
-                    .map(|(a, _)| a.texture_id())
-                    .collect();
-                res_skip::SUPER_SKIPPED.fetch_add(skipped, Relaxed);
-                if !ids.is_empty() {
-                    let mut r = lock(&self.resid);
-                    r.super_shrink = ids;
-                }
+            let min_age = super_shrink_frames();
+            // vk-tex-super-and-res-opt (`res_skip`): what the retire
+            // takes at this pass or the next is not shrunk first.
+            let skip_retirable = res_skip::on();
+            let mut skipped = 0u64;
+            let ids: Vec<TextureId> = live
+                .iter()
+                .zip(&items)
+                .filter(|(a, it)| {
+                    it.superseded
+                        && it.eligible
+                        && it.slots == Some(0)
+                        && !a.held_small.load(Relaxed)
+                        // A copy source is read by lists with no slot (run 1214).
+                        && !a.copy_src.load(Relaxed)
+                        && it.last_use.is_none_or(|l| {
+                            let age = now.wrapping_sub(l);
+                            age >= min_age && age <= i32::MAX as u32
+                        })
+                })
+                .filter(|(a, it)| {
+                    let retirable = skip_retirable
+                        && (it.covered || retire::partial_on())
+                        && a.sampled_only
+                        && matches!(a.key(), TexKey::Resource(_));
+                    skipped += u64::from(retirable);
+                    !retirable
+                })
+                .map(|(a, _)| a.texture_id())
+                .collect();
+            res_skip::SUPER_SKIPPED.fetch_add(skipped, Relaxed);
+            if !ids.is_empty() {
+                let mut r = lock(&self.resid);
+                r.super_shrink = ids;
             }
             t5 = std::time::Instant::now();
-            #[cfg(test)]
-            let run_retire = retire::on() && self.retire_in_audit.load(Relaxed);
-            #[cfg(not(test))]
-            let run_retire = retire::on();
-            if run_retire {
+            // Unit tests call `retire_pass` themselves, so that an `audit()`
+            // does not unlink their fixtures before their assertions run.
+            if !cfg!(test) {
                 let cands = retire::candidates(&live, &items, now);
                 let _normal = audit_prio::Normal::raise();
                 self.retire_pass(card, cands);
@@ -358,9 +354,7 @@ pub(super) fn log_audit(t: &Textures, reason: &str) {
             " (lean: no overlap clusters or unmapped levels; VICTORY_VK_TEX_BUDGET_VERBOSE=1 for them)"
         }
     );
-    if retire::on() {
-        t.log_retire(reason);
-    }
+    t.log_retire(reason);
     // Main 12-03: the residency step's own books (nothing logged them).
     tracing::info!(
         reason,
@@ -594,11 +588,11 @@ fn audit_log_ms() -> u64 {
 }
 
 /// The audit thread's wait between passes, at whose end it runs the retire's
-/// limbo check: half the limbo time, 50..250 ms (an hour while the retire or
-/// its limbo check is off).
+/// limbo check: half the limbo time, 50..250 ms (an hour while the limbo
+/// check is off).
 fn limbo_tick() -> std::time::Duration {
     let ms = retire::limbo_ms();
-    if !retire::on() || ms == 0 {
+    if ms == 0 {
         return std::time::Duration::from_secs(3600);
     }
     std::time::Duration::from_millis((ms / 2).clamp(50, 250))
@@ -615,9 +609,6 @@ fn quiet_audit(t: &Textures) {
 impl Textures {
     /// The audit thread between passes: the retire's limbo check.
     fn retire_tick(&self) {
-        if !retire::on() {
-            return;
-        }
         let Some(card) = self.card.get() else {
             return;
         };

@@ -349,11 +349,9 @@ pub fn attach(backend: &'static victory_vk::backend::Backend) {
             "vk_tex: eager stale decisions on vk-eager-stale (VICTORY_VK_TEX_EAGER_SUPER)"
         );
     }
-    if residency_on() {
-        t.set_presence(true);
-        if let Some(n) = presence::shrink_frames_from_env() {
-            t.set_shrink_frames(n);
-        }
+    t.set_presence(true);
+    if let Some(n) = presence::shrink_frames_from_env() {
+        t.set_shrink_frames(n);
     }
     // WP-M21: the first device loss logs the host-memory and texture-source
     // lines (victory-vk's `sync::set_loss_hook`).

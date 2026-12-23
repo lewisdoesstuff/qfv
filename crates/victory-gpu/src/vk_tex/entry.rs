@@ -92,9 +92,9 @@ fn entry_steps(light: bool, mutate: bool, bake: bool) {
         static LAST_LOG: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         register();
         let t0 = std::time::Instant::now();
-        // Retired superseded textures (opt-in): a few dropped per entry, so
-        // their retires (by the drain just below) never come in one burst.
-        if mutate && retire::on() {
+        // Retired superseded textures: a few dropped per entry, so their
+        // retires (by the drain just below) never come in one burst.
+        if mutate {
             global().retire_drops(retire::drops_per_entry());
         }
         if light {
@@ -115,7 +115,7 @@ fn entry_steps(light: bool, mutate: bool, bake: bool) {
             global().adopt_step();
         }
         let t1 = std::time::Instant::now();
-        if mutate && residency_on() {
+        if mutate {
             if bake && BAKE_SEEN.swap(false, Relaxed) {
                 bake_flush(global());
             }

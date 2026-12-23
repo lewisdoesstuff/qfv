@@ -87,12 +87,6 @@ struct State {
     gates: HashMap<TextureId, GpuEpoch>,
 }
 
-/// Superseded textures are retired (always on since the Stage 0 cleanup, runs
-/// 2072..2089).
-pub(super) fn on() -> bool {
-    true
-}
-
 /// `VICTORY_VK_TEX_RETIRE_PARTIAL` (vk-tex-super-and-res-opt; on, `=0`
 /// off, flippable in an in-run A/B; run 1985's A/B by lap with
 /// `VICTORY_VK_RES_SKIP_RETIRABLE`: house-fast-l -2.9 ms mean, -12.7 p99,
