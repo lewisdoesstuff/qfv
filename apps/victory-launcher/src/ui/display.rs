@@ -139,13 +139,10 @@ fn output(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
             |s, f| s.s.fps_limit = f,
         ),
     ));
-    rows.push(toggle_row("vsync", "VSync", "", st.vsync, |s| {
-        s.s.vsync = !s.s.vsync
-    }));
     rows.push(setting(
         "present-row",
         "Present mode",
-        "",
+        st.present.note(),
         enum_segments(
             "present",
             "Present mode",
