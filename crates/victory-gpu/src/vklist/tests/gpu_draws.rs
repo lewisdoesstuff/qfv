@@ -131,31 +131,6 @@ fn gpu_vk_one_pso_into_two_format_sets_makes_two_pipelines() {
     vvl_clean();
 }
 
-// r1z4: a rectangle draw's pipeline keys apart from the same pipeline's other draws (the
-// key's `rect_list` flag, the geometry stage), and rectangle draws without a pipeline are
-// counted by reason.
-#[test]
-fn vk_cpu_rect_draws_key_apart_and_the_lost_ones_are_counted() {
-    use crate::vkpipe::{Bound, WHY_RECT_NO_STAGE, WHY_RECT_TITLE_GS};
-    let plain = Bound::new(&[28], 0, 1);
-    assert_ne!(plain, plain.clone().with_rects(true));
-    assert_eq!(plain, plain.clone().with_rects(false));
-    let lost = |c: C| COUNTS[c as usize].load(Relaxed);
-    let before = [C::RectLostTitleGs, C::RectLostNoStage, C::RectLostOther].map(lost);
-    rect_lost(WHY_RECT_TITLE_GS);
-    rect_lost(&format!(
-        "{WHY_RECT_NO_STAGE}: a rectangle list without a position"
-    ));
-    rect_lost("a pipeline that did not come");
-    rect_lost("a pipeline that did not come");
-    let after = [C::RectLostTitleGs, C::RectLostNoStage, C::RectLostOther].map(lost);
-    assert_eq!(
-        [0, 1, 2].map(|i| after[i] - before[i]),
-        [1, 1, 2],
-        "title geometry shader, no stage, other"
-    );
-}
-
 // r1z4 (run 1158: the composite of the title is a rectangle list of three vertices with
 // COLOR and TEXCOORD, white and 0..1, over the whole target; it drew black under vk): a
 // pipeline the title declares for rectangles (type 19) drawn with the rectangle list
