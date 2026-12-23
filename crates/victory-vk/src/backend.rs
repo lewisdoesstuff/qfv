@@ -87,7 +87,9 @@ pub struct Backend {
     /// Wave B: [`Config::hdr`] (HDR10 output wanted, the display's levels).
     pub hdr: Option<crate::hdr::HdrLevels>,
     /// Live VSync override (0 = keep attach_window's choice, 1 = off, 2 = on).
-    vsync_override: std::sync::atomic::AtomicU8,
+    /// The present mode the in-game menu chose: its place in [`Mode::ALL`]
+    /// plus one, 0 for none.
+    mode_override: std::sync::atomic::AtomicU8,
     /// Fast check for whether the in-game menu overlay is currently active.
     menu_active: std::sync::atomic::AtomicBool,
     /// Active alpha-blended in-game menu plane (composited on every flip,
@@ -144,6 +146,7 @@ impl Flip {
 }
 
 pub use crate::device::composite::FlipPlane;
+pub use crate::device::present::Mode;
 
 /// The title's back buffer for a flip: an image in `GENERAL` (its first
 /// mip and layer is shown), and what keeps it alive until the flip has run.
@@ -604,7 +607,7 @@ impl Backend {
             submit,
             flip: std::sync::Mutex::new(None),
             hdr: cfg.hdr,
-            vsync_override: std::sync::atomic::AtomicU8::new(0),
+            mode_override: std::sync::atomic::AtomicU8::new(0),
             menu_active: std::sync::atomic::AtomicBool::new(false),
             menu: std::sync::Mutex::new(None),
             _sim_ballast: sim_ballast,
@@ -737,7 +740,7 @@ impl Backend {
         &self,
         window: crate::platform::Window,
         extent: vk::Extent2D,
-        vsync: bool,
+        mode: Mode,
     ) -> Result<()> {
         let mut g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(old) = g.take() {
@@ -746,7 +749,7 @@ impl Backend {
                 .handle()
                 .with_idle(|| old.sc.destroy_idle(dev))?;
         }
-        let mut sc = crate::device::present::Swapchain::new(&self.dev, window, extent, vsync)?;
+        let mut sc = crate::device::present::Swapchain::new(&self.dev, window, extent, mode)?;
         // Wave B: the display's levels for an HDR10 swapchain's metadata
         // (the first swapchain is SDR; a PQ scene re-makes it).
         sc.levels = self.hdr;
@@ -875,6 +878,7 @@ impl Backend {
         opts: FlipOpts,
     ) -> Result<Presented> {
         use crate::device::present::{Acquired, OverlayCopy, PresentOp};
+        let flip_ns = crate::pace::clock_ns();
         let mut g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
         let Some(f) = g.as_mut() else {
             return Ok(Presented::Skipped("no window"));
@@ -923,12 +927,17 @@ impl Backend {
         // DLSS Frame Generation: `M + 1` flips of one title frame in a row,
         // so the run-ahead is the swapchain's spare images, uncapped, and no
         // flip is skipped (the generated ones are paced on the thread).
+        //
+        // A flip held for its turn (`present_pace`) needs the run-ahead too,
+        // or the hold would hold the title.
         let fg = opts.pace.is_some();
+        let paced =
+            !fg && self.dev.queues.present.is_some() && crate::present_pace::wanted(f.sc.synced);
         let skip = crate::submit::present_skip() && !fg;
         let limit = if skip { PRESENT_SKIP_NS } else { FLIP_WAIT_NS };
         let ahead = if fg {
             f.sc.present_ahead_fg()
-        } else if crate::submit::present_wait_before_khr() {
+        } else if paced || crate::submit::present_wait_before_khr() {
             f.sc.present_ahead()
         } else {
             0
@@ -950,20 +959,16 @@ impl Backend {
         if self.submit.take_stale() {
             f.stale = true;
         }
-        // Live VSync toggle from the in-game menu.
-        let vsync_ov = self
-            .vsync_override
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if vsync_ov != 0 {
-            let want = vsync_ov == 2;
-            if f.sc.want_vsync(want) {
-                tracing::info!(
-                    frame,
-                    vsync = want,
-                    "vk: live VSync change: remaking swapchain"
-                );
-                f.stale = true;
-            }
+        // The in-game menu's present mode.
+        if let Some(want) = self.mode_override()
+            && f.sc.want_mode(want)
+        {
+            tracing::info!(
+                frame,
+                mode = want.name(),
+                "vk: live present mode change: remaking swapchain"
+            );
+            f.stale = true;
         }
         // Wave B: the swapchain follows the scene plane, HDR10 while it is
         // PQ (and the surface has HDR10), SDR otherwise: a change re-makes
@@ -1284,6 +1289,8 @@ impl Backend {
             value: 0,
             color_space: src.color_space,
             pace: opts.pace,
+            flip_ns,
+            paced,
             ui: ui.as_ref().map(|(draw, _, _)| *draw),
             menu_upload,
             menu: menu_draw,
@@ -1453,11 +1460,19 @@ impl Backend {
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Requests a live VSync change (`true` = FIFO, `false` = immediate/mailbox);
-    /// takes effect on the next flip via a clean swapchain remake.
-    pub fn set_vsync(&self, on: bool) {
-        self.vsync_override
-            .store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    /// Asks for a present mode live; the next flip re-makes the swapchain
+    /// for it.
+    pub fn set_present_mode(&self, mode: Mode) {
+        let at = Mode::ALL.iter().position(|m| *m == mode).unwrap_or(0);
+        self.mode_override
+            .store(at as u8 + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn mode_override(&self) -> Option<Mode> {
+        let v = self
+            .mode_override
+            .load(std::sync::atomic::Ordering::Relaxed);
+        Mode::ALL.get(usize::from(v).checked_sub(1)?).copied()
     }
 
     /// Forces a swapchain remake on the next flip (used when live Frame
@@ -1468,21 +1483,15 @@ impl Backend {
         }
     }
 
-    /// Whether VSync is currently active on the swapchain (or requested live).
-    pub fn vsync(&self) -> bool {
-        match self
-            .vsync_override
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            1 => false,
-            2 => true,
-            _ => self
-                .flip
+    /// The present mode in use (or asked for live).
+    pub fn present_mode(&self) -> Mode {
+        self.mode_override().unwrap_or_else(|| {
+            self.flip
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                .is_some_and(|f| f.sc.is_vsync()),
-        }
+                .map_or_else(Mode::from_env, |f| f.sc.mode())
+        })
     }
 
     /// Whether the swapchain is currently presenting in HDR10 (PQ).

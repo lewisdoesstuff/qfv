@@ -218,7 +218,7 @@ pub fn on_toggle(f: fn()) {
 }
 
 #[cfg(windows)]
-pub use os::{handle, initial_rect, toggle};
+pub use os::{handle, initial_rect, refresh_hz, toggle};
 
 #[cfg(windows)]
 mod os {
@@ -226,7 +226,8 @@ mod os {
 
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW,
         MonitorFromPoint, MonitorFromWindow,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
@@ -266,6 +267,29 @@ mod os {
         info.cbSize = size_of::<MONITORINFO>() as u32;
         // SAFETY: `info` is ours and sized.
         (unsafe { GetMonitorInfoW(hmonitor, &mut info) } != 0).then_some(info)
+    }
+
+    /// The refresh rate, Hz, of the monitor `hwnd` is mostly on.
+    pub fn refresh_hz(hwnd: isize) -> Option<u32> {
+        // SAFETY: plain queries into zeroed (valid), sized structures of ours;
+        // a window that is gone gives a null monitor.
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST);
+            if monitor.is_null() {
+                return None;
+            }
+            let mut info: MONITORINFOEXW = std::mem::zeroed();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(monitor, (&raw mut info).cast()) == 0 {
+                return None;
+            }
+            let mut mode: DEVMODEW = std::mem::zeroed();
+            mode.dmSize = size_of::<DEVMODEW>() as u16;
+            let got =
+                EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode);
+            // 0 and 1 mean "the hardware's default".
+            (got != 0 && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+        }
     }
 
     /// # Safety

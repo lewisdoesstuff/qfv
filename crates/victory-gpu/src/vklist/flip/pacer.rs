@@ -1,5 +1,7 @@
-//! The flip's frame-rate cap (`VICTORY_FPS_LIMIT`, alias `VICTORY_MAX_FPS`)
-//! and the `VICTORY_VSYNC` switch's parser.
+//! The title's side of the frame-rate cap (`VICTORY_FPS_LIMIT`, alias
+//! `VICTORY_MAX_FPS`): its frames **start** evenly. That they are **shown**
+//! evenly is `victory_vk::present_pace`'s work, which gets the cap from here:
+//! the card takes a different time over each.
 //!
 //! The cap is off unless asked for, and then costs one atomic load per
 //! present ([`pace`]). It paces on the thread that presents, right after
@@ -14,7 +16,8 @@
 //! if the cap is on), then a spin on the clock for the rest, so the frame
 //! ends within a few microseconds of its slot instead of a timer tick.
 //!
-//! `VICTORY_BENCH` always wins: a benchmark is never capped.
+//! `VICTORY_BENCH` wins: a benchmark is not capped, unless it is one of the
+//! cap (`VICTORY_BENCH_CAP=1`).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -26,18 +29,6 @@ const SPIN: Duration = Duration::from_micros(1500);
 /// a typo.
 const MIN_FPS: f64 = 1.0;
 const MAX_FPS: f64 = 1000.0;
-
-/// `VICTORY_VSYNC` (read once by the caller): `1`, `true`, `on` or `yes`
-/// wait for the display's vertical blank; anything else, and unset, do not
-/// (the default as it always was).
-pub(super) fn vsync_from(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        let v = v.trim();
-        ["1", "true", "on", "yes"]
-            .iter()
-            .any(|on| v.eq_ignore_ascii_case(on))
-    })
-}
 
 /// A cap in frames per second from an environment value: `None` for unset,
 /// `0`, a number out of range, or text.
@@ -161,7 +152,9 @@ static LIVE_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 fn ensure_init() {
     PACER_INIT.call_once(|| {
         let var = |k: &str| std::env::var(k).ok();
-        let bench = std::env::var_os("VICTORY_BENCH").is_some();
+        // `VICTORY_BENCH_CAP=1`: a bench of the cap itself.
+        let bench = std::env::var_os("VICTORY_BENCH").is_some()
+            && !var("VICTORY_BENCH_CAP").is_some_and(|v| v.trim() == "1");
         match choose(
             var("VICTORY_FPS_LIMIT").as_deref(),
             var("VICTORY_MAX_FPS").as_deref(),
@@ -185,6 +178,7 @@ fn ensure_init() {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 *PACER.lock().unwrap_or_else(|e| e.into_inner()) = Some(FramePacer::new(fps));
+                victory_vk::present_pace::set_cap(Some(fps));
             }
         }
     });
@@ -202,6 +196,7 @@ pub(crate) fn set_fps_limit(fps: u32) {
     if fps == 0 {
         LIVE_FPS.store(0, std::sync::atomic::Ordering::Relaxed);
         *PACER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        victory_vk::present_pace::set_cap(None);
         tracing::info!("vk: live frame rate cap disabled (unlimited)");
     } else {
         let clamped = fps.clamp(1, 1000);
@@ -209,6 +204,7 @@ pub(crate) fn set_fps_limit(fps: u32) {
         LIVE_FPS.store(clamped, std::sync::atomic::Ordering::Relaxed);
         *PACER.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(FramePacer::new(f64::from(clamped)));
+        victory_vk::present_pace::set_cap(Some(f64::from(clamped)));
         tracing::info!(fps = clamped, "vk: live frame rate cap set");
     }
 }
@@ -233,17 +229,6 @@ pub(super) fn pace() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn vsync_is_off_unless_asked_for() {
-        assert!(!vsync_from(None));
-        for off in ["", "0", "false", "off", "no", "garbage", " 0 "] {
-            assert!(!vsync_from(Some(off)), "{off:?}");
-        }
-        for on in ["1", "true", "TRUE", "on", "On", " 1 ", "yes"] {
-            assert!(vsync_from(Some(on)), "{on:?}");
-        }
-    }
 
     #[test]
     fn caps_parse_and_bad_ones_are_off() {

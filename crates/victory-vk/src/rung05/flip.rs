@@ -59,7 +59,7 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
         width: 640,
         height: 480,
     };
-    b.attach_window(window, screen, false)
+    b.attach_window(window, screen, crate::device::present::Mode::Immediate)
         .expect("attach_window");
 
     // The source: a cleared colour image in GENERAL, as the title's back

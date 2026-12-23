@@ -42,14 +42,6 @@ use crate::vk_tex::{TexKey, VkTexture};
 
 mod pacer;
 
-/// `VICTORY_VSYNC`: wait for the display's vertical blank. Off unless
-/// `1`/`true`/`on` (the D3D12 presenter's `Present(0, 0)`, not
-/// synchronised, as it always was). Read once.
-fn vsync_enabled() -> bool {
-    static VSYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VSYNC.get_or_init(|| pacer::vsync_from(std::env::var("VICTORY_VSYNC").ok().as_deref()))
-}
-
 /// Frames between two tries to attach the window after a failure.
 const RETRY_FRAMES: u64 = 300;
 
@@ -258,15 +250,15 @@ fn ensure_window(b: &Backend, frame: u64, extent: vk::Extent2D) -> bool {
             }
         },
     };
-    let vsync = vsync_enabled();
-    match b.attach_window(Window { hwnd, hinstance }, extent, vsync) {
+    let mode = victory_vk::backend::Mode::from_env();
+    match b.attach_window(Window { hwnd, hinstance }, extent, mode) {
         Ok(()) => {
             w.attached = true;
             tracing::info!(
                 width = extent.width,
                 height = extent.height,
                 frame,
-                vsync,
+                mode = mode.name(),
                 "vk: presenting to a window"
             );
             true
@@ -1011,10 +1003,18 @@ fn meter_present() {
         crate::toggled!("VICTORY_VK_PRESENT_WAIT_BEFORE_KHR")
             || victory_vk::submit::present_wait_before_khr_env(),
     );
+    // Finished flips are held for an even turn (on; `=0` off).
+    victory_vk::present_pace::set_on(crate::toggled!("VICTORY_VK_PRESENT_PACE", on));
     victory_vk::mem::cardbase::set_stock(crate::toggled!("VICTORY_VK_CARD_BASE_STOCK", on));
     let Some(hwnd) = attached_window() else {
         return;
     };
+    // The cadence line says whether the display follows the frames (VRR) or
+    // keeps its rate: it needs the rate, of whichever monitor this is.
+    static PRESENTS: AtomicU64 = AtomicU64::new(0);
+    if PRESENTS.fetch_add(1, Relaxed).is_multiple_of(256) {
+        victory_vk::cadence::set_display_hz(crate::window_mode::refresh_hz(hwnd).unwrap_or(0));
+    }
     crate::draw::add_drawn(draws_since(&DRAWS_SEEN, crate::vklist::counts().draws));
     crate::frame_line::vk_presented(hwnd);
 }

@@ -32,7 +32,7 @@ QFV replaces the older Direct3D 12 backend with a native Vulkan 1.4 renderer. It
 | **Direct SPIR-V Translation** | Translates console GFX10 shaders straight to SPIR-V and caches them on disk. Automatic shader warming precompiles pipelines ahead of time to avoid stutter during play. |
 | **Hardware Ray Tracing** | Uses native Vulkan ray queries and acceleration structures for indirect lighting and shadows on supported GPUs. |
 | **Upscaling & Frame Gen** | Includes built-in TAAU for every GPU. On NVIDIA RTX GPUs, you can enable DLSS Super Resolution (including DLAA), Ray Reconstruction, and Frame Generation through Streamline ([setup guide](docs/dlss.md)). |
-| **Live In-Game Menu (`F1`)** | Change DLSS, Frame Generation, VSync, FPS limits, HDR paper white, overlays, input options, and live graphics settings without restarting. |
+| **Live In-Game Menu (`F1`)** | Change DLSS, Frame Generation, present mode (VSync, Mailbox, Immediate), FPS limits, HDR paper white, overlays, input options, and live graphics settings without restarting. |
 | **Console Modes & Ultrawide** | Switch between Series X and Series S modes in the launcher, with support for `21:9` and `32:9` ultrawide displays ([ultrawide guide](docs/ultrawide.md)). |
 | **Input & Audio** | Supports saves, audio, XInput, PlayStation DualShock 4, DualSense, and DualSense Edge (over USB or Bluetooth, with rumble), Stadia, Switch Pro, generic HID pads, and mouse + keyboard. |
 
@@ -65,7 +65,7 @@ You can handle setup and day-to-day play in the launcher without opening a comma
 Press **`F1`** at any time during play to open the overlay and change settings on the fly:
 
 - NVIDIA DLSS Super Resolution, Ray Reconstruction, and Frame Generation
-- VSync, frame-rate limiter, and HDR paper white
+- Present mode (VSync, Mailbox, Immediate), frame-rate limiter, and HDR paper white
 - Performance overlay, input options, and live graphics settings
 
 ### Controllers
