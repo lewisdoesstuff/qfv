@@ -2739,16 +2739,13 @@ impl Heap {
         if slot >= self.slots || stride > 16 {
             return None;
         }
-        let mut b = [0u8; 16];
-        // SAFETY: inside the mapped buffer (`store_texel_heap`'s bounds);
-        // volatile: the card writes it.
-        unsafe {
-            let p = self.buf.mapped.add(base + slot as usize * stride as usize);
-            for (k, x) in b.iter_mut().take(stride as usize).enumerate() {
-                *x = std::ptr::read_volatile(p.add(k));
-            }
-        }
-        Some(b)
+        // SAFETY: inside the mapped buffer (`store_texel_heap`'s bounds).
+        Some(unsafe {
+            read_mapped(
+                self.buf.mapped.add(base + slot as usize * stride as usize),
+                stride as usize,
+            )
+        })
     }
 
     /// V4: the image null as binding 2 holds it (its first stride bytes
@@ -2974,16 +2971,13 @@ impl Heap {
         if slot >= self.slots || stride > 16 {
             return None;
         }
-        let mut b = [0u8; 16];
-        // SAFETY: inside the mapped buffer (`store_texel_heap`'s bounds);
-        // volatile: the card writes it.
-        unsafe {
-            let p = self.buf.mapped.add(base + slot as usize * stride as usize);
-            for (k, x) in b.iter_mut().take(stride as usize).enumerate() {
-                *x = std::ptr::read_volatile(p.add(k));
-            }
-        }
-        Some(b)
+        // SAFETY: inside the mapped buffer (`store_texel_heap`'s bounds).
+        Some(unsafe {
+            read_mapped(
+                self.buf.mapped.add(base + slot as usize * stride as usize),
+                stride as usize,
+            )
+        })
     }
 
     /// The texel array's bytes at `slot` (tests, the fault note); `None`
@@ -3899,17 +3893,40 @@ impl Heap {
     /// Binding 0's 16 bytes at `slot < slots`, read from the mapping (a
     /// write-combined read: diagnostics only).
     fn mapped_bytes(&self, slot: u32) -> [u8; 16] {
-        let mut out = [0u8; 16];
         let at = self.base + slot as usize * self.stride as usize;
-        let n = (self.stride as usize).min(16);
         // SAFETY: inside binding 0 of the mapping (`slot < slots`, callers).
+        unsafe { read_mapped(self.buf.mapped.add(at), self.stride as usize) }
+    }
+}
+
+/// The first `n` (at most 16) bytes at `p` in the mapped heap, zeros past
+/// them, in the largest loads they allow: the card's memory is uncached here,
+/// so every load is a trip over PCIe of about a microsecond, and a descriptor
+/// read byte by byte took sixteen. Volatile: the card writes it.
+///
+/// # Safety
+/// `n` bytes readable at `p`.
+unsafe fn read_mapped(p: *const u8, n: usize) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let n = n.min(16);
+    let mut at = 0;
+    while at < n {
+        // SAFETY: inside the caller's `n` bytes, aligned for each load.
         unsafe {
-            for (k, b) in out.iter_mut().take(n).enumerate() {
-                *b = std::ptr::read_volatile(self.buf.mapped.add(at + k));
+            let q = p.add(at);
+            if n - at >= 8 && (q as usize).is_multiple_of(8) {
+                out[at..at + 8].copy_from_slice(&q.cast::<u64>().read_volatile().to_ne_bytes());
+                at += 8;
+            } else if n - at >= 4 && (q as usize).is_multiple_of(4) {
+                out[at..at + 4].copy_from_slice(&q.cast::<u32>().read_volatile().to_ne_bytes());
+                at += 4;
+            } else {
+                out[at] = q.read_volatile();
+                at += 1;
             }
         }
-        out
     }
+    out
 }
 
 /// Whether a new view heap's slots start as the image null (r1s; on unless
@@ -4691,6 +4708,23 @@ mod xlat_e2e;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every length at every alignment: the bytes there, zeros past them.
+    #[test]
+    fn vk_cpu_mapped_descriptors_are_read_whole() {
+        #[repr(align(16))]
+        struct Mapped([u8; 48]);
+        let m = Mapped(std::array::from_fn(|i| i as u8 + 1));
+        for at in 0..16 {
+            for n in 0..=16 {
+                // SAFETY: at most 32 bytes into the array.
+                let got = unsafe { read_mapped(m.0.as_ptr().add(at), n) };
+                let mut want = [0u8; 16];
+                want[..n].copy_from_slice(&m.0[at..at + n]);
+                assert_eq!(got, want, "{n} bytes at {at}");
+            }
+        }
+    }
     use crate::desc::TITLE_SLOTS;
     use crate::desc::test_shaders::{HEAP_READ, HEAP_STORE};
     use crate::error::Error;

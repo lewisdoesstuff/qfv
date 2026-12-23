@@ -47,7 +47,8 @@
 //! alone. Slots the card deferred (unbound arenas) are synced by the CPU at
 //! the next page ([`take_deferred`]).
 //!
-//! `VICTORY_VK_GPU_DESC_XLAT_VERIFY=1`: every card slot's expected binding 0
+//! `VICTORY_VK_GPU_DESC_XLAT_VERIFY=<n>`: one card slot in `n` a batch (`1`:
+//! every one, seconds a frame): its expected binding 0
 //! and strides entry is made by the CPU path's own resolve and packing (the
 //! sync's address table snapshot) and compared with what the card wrote once
 //! its batch is done (`verify_mismatches`, the first ones in full). A slot
@@ -1693,7 +1694,7 @@ fn verify_note(
         if let Some(c) = touch.get(slot as usize) {
             c.fetch_max(serial, Relaxed);
         }
-        if !x.gpu.get(slot) {
+        if !x.gpu.get(slot) || !xl::verify_picks(slot, serial, xl::verify_every()) {
             continue;
         }
         let Some(r) = rec(k) else { continue };

@@ -344,13 +344,31 @@ pub fn switch_on(v: Option<&str>) -> bool {
     })
 }
 
-/// `VICTORY_VK_GPU_DESC_XLAT_VERIFY=1` (default off): the shadow oracle
-/// (victory-gpu `vkdesc_arch_a`).
+/// `VICTORY_VK_GPU_DESC_XLAT_VERIFY=<n>` (default off): the shadow oracle
+/// (victory-gpu `vkdesc_arch_a`), for one slot in `n`. `1` checks them all, at
+/// a frame every few seconds (the heap's memory is uncached); a few hundred
+/// keep the game's own timing.
 pub fn verify_requested() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_VK_GPU_DESC_XLAT_VERIFY").is_ok_and(|v| v.trim() == "1")
+    verify_every() != 0
+}
+
+/// The `n` of [`verify_requested`]; 0: off.
+pub fn verify_every() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_GPU_DESC_XLAT_VERIFY")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
     })
+}
+
+/// Whether the oracle checks `slot` in batch `serial`: one in `every`, other
+/// ones each batch.
+#[inline]
+pub fn verify_picks(slot: u32, serial: u64, every: u32) -> bool {
+    let h = (u64::from(slot) ^ serial.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+    every <= 1 || (h * u64::from(every)) >> 32 == 0
 }
 
 // ---- bit sets ----------------------------------------------------------------
@@ -2211,6 +2229,24 @@ impl XlatGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The oracle's sample: about one slot in `n`, others in each batch, and
+    /// every slot at 1.
+    #[test]
+    fn vk_cpu_verify_picks_one_slot_in_n() {
+        assert!((0..4_096).all(|s| verify_picks(s, 7, 1)));
+        let picked = |serial| -> Vec<u32> {
+            (0..100_000)
+                .filter(|&s| verify_picks(s, serial, 256))
+                .collect()
+        };
+        let (a, b) = (picked(1), picked(2));
+        for v in [&a, &b] {
+            assert!((300..=500).contains(&v.len()), "{} slots", v.len());
+        }
+        let same = a.iter().filter(|s| b.contains(s)).count();
+        assert!(same < 40, "{same} slots in both batches");
+    }
 
     struct Mem(Vec<u128>);
 
