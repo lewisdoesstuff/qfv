@@ -1,0 +1,18 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+// The packing bench (`draws::split::packed`): a long program in groups of 64 threads or of many times that. The `fma`
+// below becomes a run of them (`grow`); `reads` dependent reads come before it.
+layout(local_size_x_id = 1) in;
+layout(buffer_reference, std430) buffer Out { float v[]; };
+layout(buffer_reference, std430) readonly buffer Rows { uvec4 v[]; };
+layout(push_constant) uniform P { Out o; Rows r; uint mask; uint reads; uint seed; float y; } p;
+void main() {
+    // By title group: 64 threads read rows side by side, however the groups are packed.
+    uint i = gl_GlobalInvocationID.x;
+    uint x = (i >> 6) * 2654435761u + p.seed;
+    for (uint k = 0u; k < p.reads; k++)
+        x = x * 1664525u + 1013904223u + p.r.v[((x >> 5) & p.mask & ~63u) + (i & 63u)].x;
+    float f = float(x & 255u);
+    f = fma(f, p.y, 1.2345);
+    if (f == 42.0) p.o.v[0] = f;
+}

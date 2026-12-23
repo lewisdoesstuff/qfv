@@ -204,6 +204,30 @@ fn gpu_scaling_ahead() {
     check("scaling_ahead", r);
 }
 
+/// Gate G3: a mesh draw against the same with its reads made ahead.
+#[test]
+fn gpu_scaling_mesh_split() {
+    let c = ctx(false);
+    let r = draws::split::mesh_split(&c);
+    check("scaling_mesh_split", r);
+}
+
+/// Gate G3's C7 arm: small groups of long programs packed into large ones.
+#[test]
+fn gpu_scaling_packed() {
+    let c = ctx(false);
+    let r = draws::split::packed(&c);
+    check("scaling_packed", r);
+}
+
+/// Gate G4b: whether a draw overlaps an earlier dispatch.
+#[test]
+fn gpu_scaling_overlap() {
+    let c = ctx(false);
+    let r = draws::split::overlap(&c);
+    check("scaling_overlap", r);
+}
+
 /// What 64 KiB pages cost mesh programs.
 #[test]
 fn gpu_scaling_mesh_pages() {

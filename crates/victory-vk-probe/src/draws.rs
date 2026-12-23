@@ -18,9 +18,14 @@
 //!   over or as a long one a few times: what the instruction caches hold.
 //! - [`cold`]: many programs run once each, found in the instruction caches,
 //!   in the L2 or only in memory.
+//! - [`split`]: a title-sized mesh draw against the same with its dependent
+//!   reads, or all of its vertices, made by a compute program first; small
+//!   groups packed into large ones; whether dispatches and draws overlap.
 //!
 //! Timed as [`crate::scaling`] times its passes: medians of rounds in which
 //! the subjects take turns.
+
+pub mod split;
 
 use ash::vk;
 
@@ -165,10 +170,15 @@ struct Rig {
 
 impl Rig {
     fn new(c: &Ctx) -> Result<Rig, String> {
+        Rig::sized(c, size_of::<Push>())
+    }
+
+    /// With push constants of `push` bytes.
+    fn sized(c: &Ctx, push: usize) -> Result<Rig, String> {
         let d = &c.device;
         let push = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::ALL)
-            .size(size_of::<Push>() as u32)];
+            .size(push as u32)];
         // SAFETY: valid create info.
         let layout = unsafe {
             d.create_pipeline_layout(
@@ -337,38 +347,41 @@ impl Rig {
         name: String,
         f: impl FnOnce(vk::CommandBuffer),
     ) -> Result<f64, String> {
-        let d = &c.device;
         self.meter.name(name);
-        self.meter.ms(c, |cb| {
-            let att = [vk::RenderingAttachmentInfo::default()
-                .image_view(self.view)
-                .image_layout(vk::ImageLayout::GENERAL)
-                .load_op(vk::AttachmentLoadOp::LOAD)
-                .store_op(vk::AttachmentStoreOp::STORE)];
-            let area = vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent: SIZE,
-            };
-            let ri = vk::RenderingInfo::default()
-                .render_area(area)
-                .layer_count(1)
-                .color_attachments(&att);
-            let port = vk::Viewport {
-                width: SIZE.width as f32,
-                height: SIZE.height as f32,
-                max_depth: 1.0,
-                ..Default::default()
-            };
-            // SAFETY: recording; the image is in GENERAL.
-            unsafe {
-                d.cmd_begin_rendering(cb, &ri);
-                d.cmd_set_viewport(cb, 0, &[port]);
-                d.cmd_set_scissor(cb, 0, &[area]);
-            }
-            f(cb);
-            // SAFETY: as above.
-            unsafe { d.cmd_end_rendering(cb) };
-        })
+        self.meter.ms(c, |cb| self.render(c, cb, f))
+    }
+
+    /// Records a pass over the image in which `f` draws.
+    fn render(&self, c: &Ctx, cb: vk::CommandBuffer, f: impl FnOnce(vk::CommandBuffer)) {
+        let d = &c.device;
+        let att = [vk::RenderingAttachmentInfo::default()
+            .image_view(self.view)
+            .image_layout(vk::ImageLayout::GENERAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: SIZE,
+        };
+        let ri = vk::RenderingInfo::default()
+            .render_area(area)
+            .layer_count(1)
+            .color_attachments(&att);
+        let port = vk::Viewport {
+            width: SIZE.width as f32,
+            height: SIZE.height as f32,
+            max_depth: 1.0,
+            ..Default::default()
+        };
+        // SAFETY: recording; the image is in GENERAL.
+        unsafe {
+            d.cmd_begin_rendering(cb, &ri);
+            d.cmd_set_viewport(cb, 0, &[port]);
+            d.cmd_set_scissor(cb, 0, &[area]);
+        }
+        f(cb);
+        // SAFETY: as above.
+        unsafe { d.cmd_end_rendering(cb) };
     }
 
     fn push(&self, c: &Ctx, cb: vk::CommandBuffer, p: &Push) {

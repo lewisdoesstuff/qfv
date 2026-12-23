@@ -24,6 +24,13 @@ pub(crate) mod draws {
     include!("spv_draws.rs");
 }
 
+/// The mesh split bench's ([`crate::draws::split`]).
+#[allow(clippy::unreadable_literal)]
+#[rustfmt::skip]
+pub(crate) mod split {
+    include!("spv_split.rs");
+}
+
 fn bytes(w: &'static [u32]) -> &'static [u8] {
     // SAFETY: u32 words viewed as bytes (little-endian host), same lifetime.
     unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 4) }
