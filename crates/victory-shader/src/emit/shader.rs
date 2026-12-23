@@ -1520,13 +1520,6 @@ impl Shader {
         } else {
             self.m.named_md("dx.valver", vec![version]);
         }
-        // A salt for timing driver compiles (`super::set_salt`): the module's bytes differ, so a
-        // driver's shader cache cannot answer for them. `llvm.ident` is what DXC itself writes.
-        if let Some(salt) = super::salt() {
-            let ident = self.m.md_str(&format!("victory salt {salt:08x}"));
-            let node = self.m.md_node(vec![Some(ident)]);
-            self.m.named_md("llvm.ident", vec![node]);
-        }
         // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
         let (name, kind) = match (self.threads, self.pixel) {
             _ if self.mesh.is_some() => ("ms", 13u32),

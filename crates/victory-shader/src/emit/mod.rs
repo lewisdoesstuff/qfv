@@ -74,7 +74,7 @@
 //!   count as `DispatchMesh(x, 1, 1)`. Per-primitive outputs (`PSG1`) are
 //!   the console's, without `SV_PrimitiveID` and `SV_CullPrimitive` (the
 //!   console never exports them).
-//! * **Rectangle lists** ([`rect_list_gs`], `gs_6_6`): the console draws a
+//! * **Rectangle lists** ([`rect_list_gs_spirv`]): the console draws a
 //!   rectangle from three vertices; the host has no such topology. A
 //!   pipeline the title makes for rectangles (topology type 19) gets a
 //!   geometry shader of ours between the translated vertex and pixel
@@ -105,10 +105,6 @@ pub(crate) mod container;
 mod cube_level_tests;
 #[cfg(test)]
 mod cuts_tests;
-#[cfg(all(test, windows))]
-mod diff_tests;
-#[cfg(windows)]
-pub mod dxc;
 #[cfg(test)]
 mod geometry_tests;
 #[cfg(test)]
@@ -116,8 +112,6 @@ mod group_all_tests;
 pub mod group_base;
 #[cfg(test)]
 mod group_base_tests;
-#[cfg(all(windows, any(test, feature = "host")))]
-pub mod host;
 #[cfg(test)]
 mod intersect_tests;
 #[cfg(test)]
@@ -144,7 +138,6 @@ mod raw_cbv_tests;
 mod rayquery_tests;
 mod readers;
 mod record_map;
-mod record_shims;
 #[cfg(test)]
 mod record_views_tests;
 mod rect;
@@ -161,8 +154,6 @@ mod split_tests;
 #[cfg(test)]
 mod test_host;
 mod threading;
-#[cfg(windows)]
-pub mod validator;
 #[cfg(test)]
 mod valu_tests;
 mod water_tile_slots;
@@ -218,11 +209,7 @@ pub use switches::{
 };
 #[cfg(test)]
 use switches::{TRANSLATION_SWITCHES, parse_loop_limit, parse_shader_opt};
-pub use translation::{
-    DEFAULT_PASSES, OPT_COUNTS, bitcode, host_form, opt_key, set_salt, set_spirv_host, spirv_host,
-    translate, translated_first, with_bitcode,
-};
-use translation::{optimized, salt};
+pub use translation::{host_form, set_spirv_host, spirv_host, translate, translated_first};
 
 /// Whether this thread's lowering writes `host_float`'s bare FMax/FMin forms (`lower/settings.rs`,
 /// `MAX_MIN` or `MED3`): the direct SPIR-V emitter then declares float controls
@@ -236,11 +223,7 @@ pub use record_map::{
     RECORD_MAP_WAYS, RECORD_VERIFY_DWORDS, RECORD_VIEW_TAG, SLOT_RECORD_MAP, SLOT_RECORD_VERIFY,
     record_map_group, record_map_group_in, record_map_word,
 };
-pub use record_shims::{
-    ROOT_CBV0, ROOT_SRV0, record_buffer_check, record_buffers_on, record_index_on, record_roots_on,
-    translate_without_record_buffers,
-};
-pub use rect::{rect_list_gs, rect_list_gs_spirv};
+pub use rect::rect_list_gs_spirv;
 pub use sampler::StaticSampler;
 pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 // T3.1's view table ABI (`lower/bindless.rs`; `victory-vk` `desc/view_table.rs` mirrors it).
@@ -283,8 +266,7 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
-    /// Always empty: what the D3D12 host's `VICTORY_RECORD_BUFFERS` filled. It goes with
-    /// [`record_shims`] (victory-gpu still names it).
+    /// Always empty: buffers once read by their record, in the format of `victory-shader-abi`.
     pub record_srvs: Vec<u8>,
     /// Table descriptors (root parameter, dword offset in the table) whose
     /// buffer the shader moves sixteen bits a channel as unsigned integers
@@ -299,46 +281,7 @@ pub struct HostShader {
     pub half_views: Vec<(u8, u32)>,
 }
 
-/// Root SRVs that are the host's own (not a title view): root descriptors in
-/// their own right, 2 dwords each in [`HostShader::root_dwords`].
-pub fn host_owned_srv(slot: u8) -> bool {
-    [
-        SLOT_STRIDES,
-        SLOT_RECORD_MAP,
-        SLOT_MEMORY,
-        SLOT_CBV_ROWS,
-        SLOT_RECORDS,
-    ]
-    .contains(&slot)
-        || (SLOT_TLAS_BASE..=SLOT_TLAS_MAX).contains(&slot)
-}
-
-/// Root UAVs that are the host's own (see [`host_owned_srv`]).
-pub fn host_owned_uav(slot: u8) -> bool {
-    slot == SLOT_FAULTS || slot == SLOT_RECORD_VERIFY
-}
-
 impl HostShader {
-    /// The dwords of a D3D12 root signature this stage would take, a measure
-    /// of what it binds (`victory dxilq`): the user data as root constants,
-    /// each root CBV and each of the host's own root SRVs and UAVs a root
-    /// descriptor of 2, and each of the title's a one-view table of 1
-    /// (`bounded`) or a root descriptor of 2.
-    pub fn root_dwords(&self, bounded: bool) -> u32 {
-        let title = if bounded { 1 } else { 2 };
-        let srvs: u32 = self
-            .root_srvs
-            .iter()
-            .map(|&s| if host_owned_srv(s) { 2 } else { title })
-            .sum();
-        let uavs: u32 = self
-            .root_uavs
-            .iter()
-            .map(|&s| if host_owned_uav(s) { 2 } else { title })
-            .sum();
-        self.user_data_dwords() + 2 * self.root_cbvs.len() as u32 + srvs + uavs
-    }
-
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {

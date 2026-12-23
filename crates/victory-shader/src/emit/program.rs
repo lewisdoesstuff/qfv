@@ -3,19 +3,6 @@
 
 use super::*;
 
-/// Emits a program whose earlier stages already ran; with
-/// [`optimized`] passes, the module after them.
-pub fn emit(
-    c: &Container,
-    native: &NativeProgram,
-    p: &ir::Program,
-    st: &structure::Structured,
-    io: &io::Io,
-    res: &resource::Resources,
-) -> Result<HostShader, ShaderError> {
-    emit_plain(c, native, p, st, io, res).map(optimized)
-}
-
 /// A geometry program's state: its primitives from `PSV0`, its limits from
 /// the stage data. Without `PSV0`, triangles in and triangle strips out.
 fn geometry_state(
@@ -58,8 +45,8 @@ thread_local! {
     pub(super) static TEST_PAIRS: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
-/// [`emit`] without the optimiser.
-fn emit_plain(
+/// Emits a program whose earlier stages already ran.
+pub fn emit(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,

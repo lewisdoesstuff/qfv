@@ -871,8 +871,6 @@ dependencies = [
  "blake3",
  "thiserror",
  "victory-vk",
- "windows",
- "windows-sys",
  "zlib-rs",
 ]
 

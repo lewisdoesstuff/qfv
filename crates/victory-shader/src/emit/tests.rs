@@ -36,7 +36,6 @@ fn every_translation_switch_is_in_the_cache_key() {
     const BY_VALUE: &[&str] = &[
         "VICTORY_SHADER_LOOP_LIMIT",
         "VICTORY_GROUP_SYNC",
-        "VICTORY_DXIL_OPT",
         "VICTORY_SHADER_OPT",
         // Hardware ray tracing (`hw_rt`, `hw_rt_lift`): ` hw-rt=1` and
         // ` hw-rt-lift=0` when on (the backend only as part of the gate).
@@ -74,16 +73,7 @@ fn every_translation_switch_is_in_the_cache_key() {
         "VICTORY_HW_RT_WHY",
         "VICTORY_CFG_DUMP_DIR",
         "VICTORY_SHADER_CENSUS",
-        "VICTORY_WARP",
-        // Set by `tools/runq/gpu-test.sh`; the test build's host gate (`host.rs`) reads it.
-        "VICTORY_GPU_LOCK",
-        "VICTORY_D3D12_DEBUG",
-        "VICTORY_DXIL",
         "VICTORY_TRANSLATOR_FINGERPRINT",
-        "VICTORY_CONSOLE_DXC",
-        "VICTORY_PC_DXC",
-        "VICTORY_DIFF_ONLY",
-        "VICTORY_EMIT_DUMP",
         // Read by tests only (`pair_turns_tests.rs`).
         "VICTORY_TURNS_DIFF_LIST",
         "VICTORY_TURNS_DIFF_SEEDS",

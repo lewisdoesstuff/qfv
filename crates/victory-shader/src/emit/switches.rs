@@ -92,7 +92,6 @@ pub(super) const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_STRICT_JOINS",
     // Also keyed by value through `shader_opt()` in the settings below.
     "VICTORY_SHADER_OPT",
-    "VICTORY_DXCOMPILER",
     "VICTORY_WATERFALL_VALUES",
     "VICTORY_MUL_LEGACY",
     // From the fork's a803c87 merge (other forks' branches).
@@ -247,7 +246,7 @@ pub fn translation_settings() -> String {
         u8::from(lower::host_nvidia()),
         shader::view_heap_limit(),
         shader_opt(),
-        opt_key()
+        if spirv_host() { "spirv" } else { "off" }
     ) + &match w19c::opt() {
         // Wave 19C: on by default, so unset keys apart from before too; `=0` adds
         // nothing here (only its `TRANSLATION_SWITCHES` entry).

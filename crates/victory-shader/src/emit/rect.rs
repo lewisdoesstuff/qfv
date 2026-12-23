@@ -41,23 +41,15 @@ const VERTICES: u32 = 6;
 /// output components).
 const MAX_SCALARS: u32 = 1024;
 
-/// The geometry shader (a DXIL container) for rectangle lists drawn with
-/// the translated vertex shader `vs` and, if the pipeline has one, the
-/// translated pixel shader `ps` (both as [`super::HostShader::dxil`]). Its
-/// inputs and outputs are the vertex shader's outputs, register for
-/// register, so it links with both. A pixel shader that declares a
-/// primitive id gets the rectangle's number, which the host leaves to the
-/// geometry stage when there is one.
-pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
-    let (outputs, wanted) = signatures(vs, ps)?;
-    build(outputs, &wanted)
-}
-
-/// [`rect_list_gs`] as SPIR-V 1.6 words for the Vulkan backend (and the
-/// stage's required wave size, none for a geometry shader): the same
-/// program, handed to the direct emitter ([`crate::emit_spirv`]) as it is
-/// built, with no DXIL container in between. `layout` is the stage's
-/// binding model (it has no resources, only its place in the push block).
+/// The geometry shader for rectangle lists drawn with the translated vertex
+/// shader `vs` and, if the pipeline has one, the translated pixel shader `ps`
+/// (both as [`super::HostShader::dxil`]), as SPIR-V 1.6 words, and the
+/// stage's required wave size (none for a geometry shader). Its inputs and
+/// outputs are the vertex shader's outputs, register for register, so it
+/// links with both. A pixel shader that declares a primitive id gets the
+/// rectangle's number, which the host leaves to the geometry stage when there
+/// is one. `layout` is the stage's binding model (it has no resources, only
+/// its place in the push block).
 pub fn rect_list_gs_spirv(
     vs: &[u8],
     ps: Option<&[u8]>,
@@ -88,14 +80,8 @@ fn signatures(
     Ok((outputs, wanted))
 }
 
-/// [`rect_list_gs`] from the vertex shader's outputs and the pixel
-/// shader's inputs.
-fn build(outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
-    build_shader(outputs, ps_inputs).map(Shader::finish)
-}
-
-/// [`build`] to SPIR-V, as `lower` hands a cleaned-up program to the direct
-/// emitter.
+/// [`rect_list_gs_spirv`] from the vertex shader's outputs and the pixel shader's
+/// inputs, as `lower` hands a cleaned-up program to the direct emitter.
 fn spirv(
     outputs: Vec<SigElement>,
     ps_inputs: &[SigElement],
@@ -331,7 +317,6 @@ fn not(s: &mut Shader, a: V) -> V {
 
 #[cfg(test)]
 mod tests {
-    use super::super::HostShader;
     use super::super::test_host::{Draw, Host, bare};
     use super::*;
     use crate::native::HwStage;
@@ -366,7 +351,7 @@ mod tests {
     #[test]
     fn the_rectangle_stage_is_a_geometry_shader() {
         let wanted = [element("SV_PrimitiveID", 0, 10, 5, 3, 1)];
-        let gs = build(outputs(), &wanted).unwrap();
+        let gs = build_shader(outputs(), &wanted).unwrap().finish();
         let c = Container::parse(&gs).unwrap();
         // Program version: geometry (2), shader model 6.6.
         assert_eq!(c.part(FourCC::DXIL).unwrap().data[..4], [0x66, 0, 2, 0]);
@@ -427,12 +412,12 @@ mod tests {
     /// vertex output has, more components than six vertices may carry.
     #[test]
     fn rectangle_stages_that_cannot_be_made_are_refused() {
-        assert!(build(outputs()[1..].to_vec(), &[]).is_err());
+        assert!(build_shader(outputs()[1..].to_vec(), &[]).is_err());
         let taken = [element("SV_PrimitiveID", 0, 10, 5, 1, 1)];
-        assert!(build(outputs(), &taken).is_err());
+        assert!(build_shader(outputs(), &taken).is_err());
         let mut many = vec![element("SV_Position", 0, 3, 9, 0, 4)];
         many.extend((1..=43).map(|row| element("TEXCOORD", row - 1, 0, 9, row, 4)));
-        assert!(build(many, &[]).is_err());
+        assert!(build_shader(many, &[]).is_err());
     }
 
     /// A vertex shader that passes a position and a float4 through, and a
@@ -497,11 +482,8 @@ mod tests {
     fn gpu_rectangles_are_drawn_whole() {
         let Some(host) = Host::new() else { return };
         let (vs, ps) = pass_through();
-        let gs = HostShader {
-            stage: HwStage::Gs,
-            dxil: rect_list_gs(&vs.dxil, Some(&ps.dxil[..])).unwrap(),
-            ..vs.clone()
-        };
+        let (outputs, wanted) = signatures(&vs.dxil, Some(&ps.dxil[..])).unwrap();
+        let gs = bare(HwStage::Gs, build_shader(outputs, &wanted).unwrap());
         // Position (z 0.5, w 1) and an interpolant that is the position.
         let vertex = |(x, y): (f32, f32)| [x, y, 0.5, 1.0, x, y, 0.0, 1.0];
         for (name, corners) in [
