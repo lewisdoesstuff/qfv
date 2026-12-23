@@ -176,9 +176,9 @@ pub(crate) struct Owed(bool);
 
 impl Owed {
     /// A new command buffer: the ones before it may have ended owing, unless
-    /// the switch has been off all along.
+    /// the switch has been off for a while ([`WHOLE_OFF`]).
     pub(crate) fn start() -> Owed {
-        Owed(on() || SET.load(Ordering::Relaxed) != 0)
+        Owed(on() || WHOLE_OFF.load(Ordering::Relaxed) < OFF_FOR)
     }
 
     #[inline]
@@ -212,8 +212,13 @@ impl Owed {
             return (ss, sa, ds, da);
         }
         if !on || !shows || named {
-            // (One that names the read is there for a call after it. It may
-            // pay older debts as well; they are left owed.)
+            // It chains after the older barriers: it pays for them too.
+            if shows && reaches(ss) {
+                self.0 = false;
+                if !on {
+                    WHOLE_OFF.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             return b;
         }
         let Some(reads) = reads_for(ds, f) else {
@@ -310,8 +315,17 @@ static SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Sets the switch for the in-run A/B (read per barrier; what is owed when it
 /// goes off is still paid).
 pub fn set_on(on: bool) {
-    SET.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    let was = SET.swap(if on { 2 } else { 1 }, Ordering::Relaxed);
+    if was != 1 {
+        WHOLE_OFF.store(0, Ordering::Relaxed);
+    }
 }
+
+/// Whole barriers recorded with the switch off since it was last on. Each
+/// pays for everything before it on its queue, so after [`OFF_FOR`] of them
+/// (several frames) no command buffer still to run follows one that owes.
+static WHOLE_OFF: AtomicU64 = AtomicU64::new(OFF_FOR);
+const OFF_FOR: u64 = 10_000;
 
 /// `VICTORY_VK_EXACT_INDIRECT` (on unless `=0`).
 #[inline]
@@ -399,8 +413,26 @@ mod tests {
         let mut o = Owed(false);
         o.barrier(true, BLOCK, false, ALL);
         // The switch goes off between the barrier and the call.
-        assert_eq!(o.barrier(false, BLOCK, false, ALL), BLOCK);
+        let copied = (
+            S::COPY,
+            A::TRANSFER_WRITE,
+            S::COMPUTE_SHADER,
+            A::SHADER_READ,
+        );
+        assert_eq!(o.barrier(false, copied, false, ALL), copied);
         assert_eq!(o.pay(), Some(PAYMENT));
+        assert_eq!(o.pay(), None);
+        // A whole barrier in between pays, if it comes after the first.
+        o.barrier(true, BLOCK, false, ALL);
+        let clamped = (
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            S::DRAW_INDIRECT,
+            A::INDIRECT_COMMAND_READ,
+        );
+        assert_eq!(o.barrier(false, clamped, false, ALL), clamped);
+        assert!(o.any());
+        assert_eq!(o.barrier(false, BLOCK, false, ALL), BLOCK);
         assert_eq!(o.pay(), None);
     }
 
