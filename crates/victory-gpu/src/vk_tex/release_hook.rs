@@ -443,6 +443,8 @@ impl Textures {
         }
         budget.end();
         let mut skipped = 0;
+        // Visited, then unlinked or released before their rest was put back.
+        let mut missed = Vec::new();
         {
             let mut table = h31::lock_timed(&self.table);
             if budget_stop {
@@ -469,6 +471,8 @@ impl Textures {
                 // (the entry goes with the texture).
                 if table.by_id.contains_key(&id) {
                     table.pending.entry(id).or_default().extend(subs);
+                } else {
+                    missed.push(id);
                 }
             }
             if !held.is_empty() {
@@ -478,9 +482,14 @@ impl Textures {
                 for (id, subs) in held {
                     if table.by_id.contains_key(&id) {
                         table.held.entry(id).or_default().extend(subs);
+                    } else {
+                        missed.push(id);
                     }
                 }
             }
+        }
+        for id in missed {
+            self.missed(&**card, id);
         }
         if stopped && skipped > 0 {
             self.counts.walk_stopped.fetch_add(1, Relaxed);
@@ -510,6 +519,7 @@ impl Textures {
     ) -> bool {
         let Some(t) = self.by_id(id) else {
             self.counts.hook_skips.fetch_add(1, Relaxed);
+            self.missed(card, id);
             return false;
         };
         // WP-M28: a superseded texture no slot names goes stale instead: no
@@ -568,6 +578,7 @@ impl Textures {
             return;
         }
         let Some(t) = self.by_id(id) else {
+            self.missed(card, id);
             return;
         };
         if !subs.is_empty() {

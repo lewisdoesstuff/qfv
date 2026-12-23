@@ -43,6 +43,10 @@ pub(super) struct Table {
     /// simply not found. Direct-indexed by id (vk-l3-desc-shrink: ids are
     /// dense and never reused; no hashing).
     pub(super) by_id: id_map::IdMap<VkTexture>,
+    /// The textures `retire.rs` took out of the lookups above and has not
+    /// put back or let go: what the release hook finds a mark's texture by
+    /// when `by_id` has none ([`Textures::missed`]).
+    pub(super) limbo: HashMap<TextureId, std::sync::Weak<VkTexture>>,
     /// Subresources `record_upload` did not do (card-owned or unmapped pages,
     /// a full ring): the hook adds them to its next call's work. An entry
     /// goes when its texture is released. Ordered by id (WP-M23b): the hook

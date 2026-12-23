@@ -227,6 +227,41 @@ impl Textures {
         true
     }
 
+    /// The release hook has work for `id` (a mark, or what an upload left
+    /// undone) and `by_id` does not. Released: there is nothing to do. In
+    /// limbo (`retire.rs`) it goes stale, as a superseded texture no slot
+    /// names does at a mark ([`Self::go_stale`]; the unlink asked the same of
+    /// it): the work is dropped and its source is left unguarded, and a relink
+    /// makes it live again with all of it queued ([`Self::named`]). Dropped
+    /// with nothing kept, a texture put back would show its old bytes with
+    /// its pages open, so for good.
+    ///
+    /// Locks: none of ours held; as [`Self::go_stale`], stale → card.
+    pub(super) fn missed(&self, card: &dyn TexCard, id: TextureId) {
+        if !self.stale_on.load(Relaxed) {
+            return;
+        }
+        let found = lock(&self.table).limbo.get(&id).cloned();
+        let Some(t) = found.and_then(|w| w.upgrade()) else {
+            return;
+        };
+        {
+            let mut stale = lock(&t.stale);
+            if *stale || t.last.get().is_some() {
+                return;
+            }
+            *stale = true;
+            self.counts.went_stale.fetch_add(1, Relaxed);
+            self.counts.stale_now.fetch_add(1, Relaxed);
+            card.pause_source(id);
+        }
+        // Put back since it was looked up: that naming may have come before
+        // the line above, and found nothing to make live.
+        if self.by_id(id).is_some() {
+            self.named(&t);
+        }
+    }
+
     /// vk-tex-sup-reup-opt: a dirty mark of `t` that [`Self::go_stale`]
     /// would drop on its fast path (stale already: no re-arm, nothing
     /// uploaded, what the turn popped dropped with it), so the walk need not

@@ -89,6 +89,7 @@ impl Textures {
             if item.dirty {
                 self.counts.hook_skips.fetch_add(1, Relaxed);
             }
+            self.missed(card, item.id);
             return Begun::Skip;
         };
         TEX_HOOK_STATS.visits.fetch_add(1, Relaxed);

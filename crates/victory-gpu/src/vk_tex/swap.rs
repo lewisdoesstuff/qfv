@@ -598,11 +598,19 @@ impl Textures {
             resident.push((id, Some(to)));
         }
         if !outstanding_all.is_empty() {
-            let mut table = lock(&self.table);
-            for (id, outstanding) in outstanding_all {
-                if table.by_id.contains_key(&id) {
-                    table.pending.entry(id).or_default().extend(outstanding);
+            let mut missed = Vec::new();
+            {
+                let mut table = lock(&self.table);
+                for (id, outstanding) in outstanding_all {
+                    if table.by_id.contains_key(&id) {
+                        table.pending.entry(id).or_default().extend(outstanding);
+                    } else {
+                        missed.push(id);
+                    }
                 }
+            }
+            for id in missed {
+                self.missed(card, id);
             }
         }
         card.policy().set_resident_many(&resident);

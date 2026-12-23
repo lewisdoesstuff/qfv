@@ -84,6 +84,8 @@ struct Model {
     cands: Vec<Arc<VkTexture>>,
     /// How much of the card's logs is taken into account already.
     seen: (usize, usize),
+    /// How often a mark reached a texture in limbo that was not stale.
+    stale_in_limbo: u64,
 }
 
 impl Model {
@@ -105,6 +107,7 @@ impl Model {
             namings: Vec::new(),
             cands: Vec::new(),
             seen: (0, 0),
+            stale_in_limbo: 0,
         }
     }
 
@@ -180,16 +183,6 @@ impl Model {
     /// The title writes a subresource of place `n`: each guarded texture
     /// over it is marked, and its page opened.
     fn store(&mut self, n: u64, s: usize) {
-        // A store to a texture in limbo that is not stale is left out: its
-        // mark finds no texture and is lost, and the relink does not make up
-        // for it.
-        let lost = |id: &TextureId| {
-            let x = &self.texs[&id.0];
-            x.n == n && !x.a.is_stale()
-        };
-        if self.limbo.iter().any(lost) {
-            return;
-        }
         self.title.get_mut(&n).unwrap()[s] += 1;
         for x in self.texs.values_mut().filter(|x| x.n == n && x.armed[s]) {
             x.armed[s] = false;
@@ -204,7 +197,13 @@ impl Model {
             .into_iter()
             .filter_map(|(id, s)| Some((id, sub_range(&self.texs.get(&id.0)?.a, s))))
             .collect();
+        let live_in_limbo = |m: &Model| {
+            let stale = |id: &&TextureId| m.texs[&id.0].a.is_stale();
+            m.limbo.iter().filter(|id| !stale(id)).count() as u64
+        };
+        let before = live_in_limbo(self);
         self.t.on_release_with(&rec(), &dirty, &mut Vec::new());
+        self.stale_in_limbo += before - live_in_limbo(self);
     }
 
     fn sync_slots(&mut self) {
@@ -246,16 +245,13 @@ impl Model {
                 assert!(self.t.lookup(&a.key()).is_some(), "or it came back");
                 self.limbo.push(id);
             } else {
-                assert!(!a.is_stale(), "it left the gauge");
                 self.texs.remove(&id.0);
                 self.gated.remove(&id);
             }
         }
         assert_eq!(self.t.retire_counts()[5], self.limbo.len() as u64);
-        // They go now, not at a later title entry: one that waits there and
-        // is overlapped by a new texture is asked about once more
-        // (`eager_decide_step`), and one made stale then stays in the gauge
-        // when it goes.
+        // They go now, not at a later title entry: the model has let go of
+        // them.
         self.t.retire_drops(usize::MAX);
         self.t.drain_dead();
     }
@@ -263,9 +259,6 @@ impl Model {
     /// An audit pass's retire: limbo is checked, then what the audit chose
     /// (a slot may name some of it by now) is unlinked.
     fn retire_pass(&mut self) {
-        // The marks of a texture that is not stale would be lost in limbo.
-        self.release_list();
-        self.take_card();
         // Twice: the pass checks too, and leaves nothing waiting then.
         self.check_limbo();
         let cands = std::mem::take(&mut self.cands);
@@ -415,8 +408,9 @@ impl Model {
 /// stale textures counts them.
 #[test]
 fn a_texture_a_slot_names_is_never_left_with_old_bytes() {
-    // (went stale, named when stale, relinked, re-pointed, dropped)
-    let mut met = [0u64; 5];
+    // (went stale, named when stale, relinked, re-pointed, dropped, went
+    // stale in limbo)
+    let mut met = [0u64; 6];
     for seed in 1..=6u64 {
         let mut m = Model::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         for step in 0..2500 {
@@ -428,10 +422,14 @@ fn a_texture_a_slot_names_is_never_left_with_old_bytes() {
             }
         }
         let (c, r) = (m.t.counters(), m.t.retire_counts());
-        for (sum, v) in met
-            .iter_mut()
-            .zip([c.went_stale, c.named_stale, r[1], r[2], r[3]])
-        {
+        for (sum, v) in met.iter_mut().zip([
+            c.went_stale,
+            c.named_stale,
+            r[1],
+            r[2],
+            r[3],
+            m.stale_in_limbo,
+        ]) {
             *sum += v;
         }
     }

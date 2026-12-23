@@ -31,7 +31,9 @@
 //!      (`relinked`), and the naming it missed there is made up for
 //!      ([`Textures::named`]: a stale one is live again, queued whole; one
 //!      held small may grow). `on_named` looks a texture up by id, so it
-//!      found nothing in limbo, and a slot that stays names it only once;
+//!      found nothing in limbo, and a slot that stays names it only once. A
+//!      texture the title wrote to in limbo is a stale one by then
+//!      ([`Textures::missed`]);
 //!    - no slot: it goes.
 //!
 //! **vk-vram-fast-retire-and-reback** (run 1957, house-pan: ~19.6k dead
@@ -287,7 +289,8 @@ impl Textures {
             };
             match now {
                 Some(Some(f)) if Arc::ptr_eq(&f, &a) => {
-                    // Back in the table already (not by us): nothing to do.
+                    // Back in the table already (not by us).
+                    lock(&self.table).limbo.remove(&a.texture_id());
                 }
                 Some(Some(f)) => {
                     if named {
@@ -354,12 +357,10 @@ impl Textures {
                 None => ready.push(a),
             }
         }
-        // Their gauge entries go with them (as at a Release).
-        if self.stale_on.load(Relaxed) {
+        if !ready.is_empty() {
+            let mut table = lock(&self.table);
             for a in &ready {
-                if std::mem::take(&mut *lock(&a.stale)) {
-                    self.counts.stale_now.fetch_sub(1, Relaxed);
-                }
+                table.limbo.remove(&a.texture_id());
             }
         }
         if !gate_now.is_empty() {
@@ -395,6 +396,7 @@ impl Textures {
             }
             table.slots.insert(key, Slot::Ready(a.clone()));
             table.by_id.insert(id, Arc::downgrade(a));
+            table.limbo.remove(&id);
             if let Some(b) = backlog {
                 table.pending.entry(id).or_default().extend(b);
             }
@@ -441,6 +443,7 @@ impl Textures {
                 let id = a.texture_id();
                 table.slots.remove(&key);
                 table.by_id.remove(&id);
+                table.limbo.insert(id, Arc::downgrade(a));
                 let mut backlog = table.pending.remove(&id);
                 // vk-tex-sup-reup-opt: what the frame coalescing holds is
                 // backlog too (a relink puts it back into `pending`).
@@ -487,6 +490,13 @@ impl Textures {
             s.ready.split_off(at)
         };
         self.retire.dropped.fetch_add(gone.len() as u64, Relaxed);
+        // Their gauge entries go with them (as at a Release). Not before: one
+        // that waits here may still go stale (`eager_decide_step`).
+        for a in &gone {
+            if std::mem::take(&mut *lock(&a.stale)) {
+                self.counts.stale_now.fetch_sub(1, Relaxed);
+            }
+        }
         super::res_skip::RETIRED_HELD_SMALL.fetch_add(
             gone.iter().filter(|t| t.held_small.load(Relaxed)).count() as u64,
             Relaxed,
