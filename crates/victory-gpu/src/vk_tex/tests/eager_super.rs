@@ -327,3 +327,101 @@ fn prefilter_a_mark_of_a_stale_texture_takes_no_turn() {
     t.on_release_with(&rec(), &[], &mut Vec::new());
     assert_eq!(uploaded(&card, id), vec![vec![0]]);
 }
+
+/// The page index against a plain list: a texture added finds the older live
+/// ones its range overlaps, once each, oldest first; `newer_over` the newer
+/// ones; and a pruned index holds the pages of the live ones.
+#[test]
+fn the_overlap_index_finds_what_a_walk_of_all_textures_finds() {
+    use crate::vk_tex::eager_super::Index;
+    /// One that was added: its range and shape, and the texture while it
+    /// lives (the index is given the ids; the textures are only told apart).
+    struct Added {
+        id: u32,
+        range: (u64, u64),
+        shape: u64,
+        t: Option<Arc<VkTexture>>,
+    }
+    let page = 1u64 << 16;
+    let mut rng = Rng(0x1dea_1dea_1dea);
+    // Nothing but the returned Arc keeps such a texture alive.
+    let lone = || {
+        let (t, _card) = setup();
+        make(&t, 1)
+    };
+    let index = Index::default();
+    let mut all: Vec<Added> = Vec::new();
+    let ptrs = |v: &[Arc<VkTexture>]| v.iter().map(Arc::as_ptr).collect::<Vec<_>>();
+    let (mut found_older, mut found_newer) = (0, 0);
+    for step in 0..400u32 {
+        // Pages 0..100, so that some share a shard; ends on a page's edge,
+        // or a little to either side.
+        let edge = |rng: &mut Rng| (1 + rng.below(100)) * page - 1 + rng.below(3);
+        let (from, to) = (edge(&mut rng), edge(&mut rng));
+        let range = (from.min(to), from.max(to).min(from.min(to) + 9 * page));
+        let live = |a: &&Added| a.t.is_some();
+        let meets = |a: &&Added, r: (u64, u64)| a.range.0 < r.1 && r.0 < a.range.1;
+        if range.0 < range.1 {
+            // Two threads that made textures may add them the other way
+            // round: an id may be below one added before.
+            let id = 10 * step + 1 + 23 * rng.below(2) as u32;
+            let (shape, t) = (rng.below(2), lone());
+            let got = index.add(&t, id, range.0, range.1, shape);
+            let mut want: Vec<&Added> = all
+                .iter()
+                .filter(live)
+                .filter(|a| a.id < id && meets(a, range))
+                .collect();
+            want.sort_by_key(|a| a.id);
+            let got_t: Vec<_> = got.iter().filter_map(|(w, _)| w.upgrade()).collect();
+            let want_t: Vec<_> = want.iter().filter_map(|a| a.t.clone()).collect();
+            assert_eq!(ptrs(&got_t), ptrs(&want_t), "step {step}");
+            let same: Vec<bool> = want
+                .iter()
+                .map(|a| a.range == range && a.shape == shape)
+                .collect();
+            assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), same);
+            found_older += got.len();
+            all.push(Added {
+                id,
+                range,
+                shape,
+                t: Some(t),
+            });
+        }
+        // Another range of the same kind, and at times an empty one.
+        let (from, to) = (edge(&mut rng), edge(&mut rng));
+        let older = 10 * rng.below(u64::from(step) + 1) as u32;
+        let mut got = index.newer_over(older, from, to);
+        let mut want: Vec<Arc<VkTexture>> = all
+            .iter()
+            .filter(live)
+            .filter(|a| from < to && a.id > older && meets(a, (from, to)))
+            .filter_map(|a| a.t.clone())
+            .collect();
+        got.sort_by_key(Arc::as_ptr);
+        want.sort_by_key(Arc::as_ptr);
+        assert_eq!(ptrs(&got), ptrs(&want), "step {step}: {from:#x}..{to:#x}");
+        found_newer += got.len();
+        drop((got, want));
+        if rng.below(3) != 0 {
+            let n = rng.below(all.len().max(1) as u64) as usize;
+            if let Some(a) = all.get_mut(n) {
+                a.t = None;
+            }
+        }
+        if step % 50 == 49 {
+            index.prune();
+            let pages: u64 = all
+                .iter()
+                .filter(live)
+                .map(|a| ((a.range.1 - 1) >> 16) - (a.range.0 >> 16) + 1)
+                .sum();
+            assert_eq!(index.entries.load(Relaxed), pages, "step {step}");
+        }
+    }
+    assert!(
+        found_older > 200 && found_newer > 200,
+        "{found_older} older, {found_newer} newer"
+    );
+}

@@ -1051,6 +1051,31 @@ pub fn ring_inside(at: usize, len: usize) -> bool {
 mod tests {
     use super::*;
 
+    /// Any part of a range in the ring's arena counts, up to its last byte
+    /// and no further; a length of 0 ends it. (`xmem`'s tests use the same
+    /// stand-in, in their own process.) No allocation has such an address.
+    #[test]
+    fn serial_ring_inside_is_any_overlap_with_the_arena() {
+        let (at, len) = (0x00f0_0000_0000_0000usize, 0x10_0000usize);
+        ring_home_pretend(at, len);
+        for (from, bytes, inside) in [
+            (at, len, true),
+            (at + 0x100, 1, true),
+            (at + len - 1, 1, true),
+            (at + len, 0x1000, false),
+            (at - 0x1000, 0x1000, false),
+            (at - 0x1000, 0x1001, true),
+            (at - 0x1000, len + 0x2000, true),
+            // To the end of the address space: no wrap to its start.
+            (at - 1, usize::MAX, true),
+            (at + len, usize::MAX, false),
+        ] {
+            assert_eq!(ring_inside(from, bytes), inside, "{from:#x} + {bytes:#x}");
+        }
+        ring_home_pretend(0, 0);
+        assert!(!ring_inside(at, len));
+    }
+
     #[cfg(windows)]
     static SERIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

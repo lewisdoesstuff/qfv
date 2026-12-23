@@ -48,6 +48,7 @@ mod high_band;
 mod homes;
 mod imports;
 mod reuse;
+mod ring;
 
 use harness::*;
 // The tests' own, not the glue's of the same name.

@@ -52,6 +52,8 @@ pub(super) struct FakeCard {
     pub(super) fail_import: AtomicBool,
     pub(super) fail_bar: AtomicBool,
     pub(super) no_target: AtomicBool,
+    /// `import_ring_vram` makes the ring's VRAM copy (else: refused).
+    pub(super) ring_vram: AtomicBool,
     next_handle: AtomicU64,
     /// `remove_arena` calls for an arena with no object (the real one errs).
     pub(super) remove_errors: AtomicU64,
@@ -94,6 +96,7 @@ impl FakeCard {
             fail_import: AtomicBool::new(false),
             fail_bar: AtomicBool::new(false),
             no_target: AtomicBool::new(false),
+            ring_vram: AtomicBool::new(false),
             next_handle: AtomicU64::new(1),
             remove_errors: AtomicU64::new(0),
             hooked: AtomicBool::new(false),
@@ -251,6 +254,17 @@ impl Card for FakeCard {
             return Err("fake: no ReBAR".into());
         }
         Ok(self.made(len))
+    }
+    fn import_ring_vram(
+        &self,
+        _arena: ArenaId,
+        _at: u64,
+        len: u64,
+    ) -> Result<(Made, ash::vk::Buffer, ash::vk::Buffer), String> {
+        if !self.ring_vram.load(Relaxed) {
+            return Err("fake: no VRAM copy of the ring".into());
+        }
+        Ok((self.made(len), Default::default(), Default::default()))
     }
     fn add_arena(&self, arena: ArenaId, vk: ArenaVk) {
         self.push(Op::AddArena(arena));
