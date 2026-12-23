@@ -658,9 +658,9 @@ fn shader_sources(o: &Options, cfg: &victory_core::Config) -> Vec<PathBuf> {
     out
 }
 
-/// Threads that save an archive's containers. More are no faster: they wait
-/// for the file system.
-const SAVERS: usize = 8;
+/// Threads that save an archive's containers. More are slower: the file
+/// system makes and renames the files of one folder one after another.
+const SAVERS: usize = 4;
 
 /// Writes `bytes` to `path` through a temporary file beside it, so a
 /// cancelled warm never leaves half a container.

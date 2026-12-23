@@ -295,6 +295,11 @@ pub fn scan_sources(
 ) -> anyhow::Result<Scanned> {
     use anyhow::Context as _;
     let mut out = Scanned::default();
+    // Read once: a look at each of ~19,000 files would wait for the folder's
+    // lock behind the threads that write into it.
+    let there: HashSet<std::ffi::OsString> = std::fs::read_dir(containers)
+        .map(|entries| entries.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
     for file in files {
         if !all_compute && wanted.iter().all(|h| out.found.contains(h)) {
             break;
@@ -311,9 +316,9 @@ pub fn scan_sources(
                     return;
                 }
                 // Each hash gets here once, so no two threads have one file.
-                let path = containers.join(format!("{hash}.cdxil"));
-                if !path.is_file() {
-                    queue(path, bytes);
+                let name = format!("{hash}.cdxil");
+                if !there.contains(std::ffi::OsStr::new(&name)) {
+                    queue(containers.join(name), bytes);
                 }
                 if want {
                     found_here += 1;
@@ -339,9 +344,8 @@ pub fn scan_sources(
 
 /// Runs `scan` with a function that hands a file to `threads` threads, which
 /// write them with `save`, and waits until all are written (counted in
-/// `saved`). Making a small file is nearly all waiting for the file system.
-/// Holds a few files a thread at most. After a failed write nothing more is
-/// written: the first error is the inner result.
+/// `saved`). Holds a few files a thread at most. After a failed write nothing
+/// more is written: the first error is the inner result.
 fn saving(
     threads: usize,
     save: &(dyn Fn(&Path, &[u8]) -> std::io::Result<()> + Sync),
