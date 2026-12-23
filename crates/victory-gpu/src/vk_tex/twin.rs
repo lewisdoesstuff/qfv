@@ -44,10 +44,6 @@ pub(crate) fn twins_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_DEPTH_TWINS").map_or(true, |v| v != "0"))
 }
 
-/// Twins made, copies recorded into twins, copies recorded into depth
-/// textures, UAV views of a depth texture that had no twin for their format.
-pub(crate) static TWIN_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
 /// Wave 16A audit: the recorder's image/buffer copies by site, per 10 s
 /// ([`log_copy_sites`], swapped to 0): the twins' copies (into, back, of
 /// them done with one barrier group, bytes through the buffer), the depth
@@ -535,7 +531,6 @@ impl Twin {
         let sides = if maint8_twin_on() {
             let left = self.record_direct(dev, rec, depth, into_twin, &sides, &subs);
             if left.is_empty() {
-                TWIN_COUNTS[if into_twin { 1 } else { 2 }].fetch_add(1, Relaxed);
                 return;
             }
             left
@@ -619,7 +614,6 @@ impl Twin {
                 rec.copy_buffer_to_image(depth.image, buffer, &depth_regions);
             }
             rec.full_barrier();
-            TWIN_COUNTS[if into_twin { 1 } else { 2 }].fetch_add(1, Relaxed);
             COPY10[if into_twin { C_TWIN_INTO } else { C_TWIN_BACK }].fetch_add(1, Relaxed);
             return;
         }
@@ -680,7 +674,6 @@ impl Twin {
             COPY10[C_TWIN_BYTES].fetch_add(offset, Relaxed);
             rec.full_barrier();
         }
-        TWIN_COUNTS[if into_twin { 1 } else { 2 }].fetch_add(1, Relaxed);
         COPY10[if into_twin { C_TWIN_INTO } else { C_TWIN_BACK }].fetch_add(1, Relaxed);
     }
 
@@ -917,7 +910,6 @@ pub(super) fn make(
         all,
         through: Mutex::new(None),
     };
-    TWIN_COUNTS[0].fetch_add(1, Relaxed);
     // The first of each shape (the shadow maps are made again and again).
     static SHAPES: Mutex<Vec<(u32, u32, u32, u32)>> = Mutex::new(Vec::new());
     let shape = (td.dxgi, td.extent.width, td.extent.height, td.layers);

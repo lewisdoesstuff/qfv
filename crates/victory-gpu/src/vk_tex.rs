@@ -196,8 +196,7 @@
 //! recorder or the descriptor code (P3, P5):
 //! `global().get_or_create(TexKey::Resource(this as usize), &desc.plain(),
 //! data)`. R04's `PLACED_TEXTURES` already maps `(address, normalised desc)`
-//! to one resource, so a placed texture is keyed by that resource too
-//! ([`placed_key`] and `TexKey::Placed` stay for a caller with no resource).
+//! to one resource, so a placed texture is keyed by that resource too.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -350,11 +349,9 @@ pub fn attach(backend: &'static victory_vk::backend::Backend) {
             "vk_tex: eager stale decisions on vk-eager-stale (VICTORY_VK_TEX_EAGER_SUPER)"
         );
     }
-    if residency_on() {
-        t.set_presence(true);
-        if let Some(n) = presence::shrink_frames_from_env() {
-            t.set_shrink_frames(n);
-        }
+    t.set_presence(true);
+    if let Some(n) = presence::shrink_frames_from_env() {
+        t.set_shrink_frames(n);
     }
     // WP-M21: the first device loss logs the host-memory and texture-source
     // lines (victory-vk's `sync::set_loss_hook`).

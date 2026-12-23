@@ -26,7 +26,7 @@ fn the_audit_counts_live_textures_overlaps_the_backlog_and_unmapped_levels() {
         .or_default()
         .extend([0u32, 1]);
     let (r, pending_textures, pending_subs) = t.audit();
-    assert_eq!((r.live, r.resource, r.placed, r.no_source), (3, 3, 0, 0));
+    assert_eq!((r.live, r.no_source), (3, 0));
     assert_eq!((r.same_shape.clusters, r.same_shape.textures), (1, 2));
     assert_eq!(r.format_dup.clusters + r.other.clusters, 0);
     assert_eq!(r.unmapped_textures, 1, "{r:?}");

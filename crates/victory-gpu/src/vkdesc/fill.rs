@@ -85,11 +85,8 @@ pub(super) fn fill_young(
     // twin (`vk_tex::twin`).
     if unordered && let Some(tw) = t.twin() {
         let format = view_words(view).map_or(0, |w| victory_decode::format::pc_format(w[0]));
-        match tw.for_view(format) {
-            Some((img, _)) => texture = img.clone(),
-            None => {
-                crate::vk_tex::twin::TWIN_COUNTS[3].fetch_add(1, Relaxed);
-            }
+        if let Some((img, _)) = tw.for_view(format) {
+            texture = img.clone();
         }
     }
     say_plane(slot, t, &texture);
@@ -226,11 +223,8 @@ pub(super) fn texture_view_fast(
         if unordered && let Some(tw) = t.twin() {
             twinned = true;
             let format = view_words(view).map_or(0, |w| victory_decode::format::pc_format(w[0]));
-            match tw.for_view(format) {
-                Some((img, _)) => tex = img.clone(),
-                None => {
-                    crate::vk_tex::twin::TWIN_COUNTS[3].fetch_add(1, Relaxed);
-                }
+            if let Some((img, _)) = tw.for_view(format) {
+                tex = img.clone();
             }
         }
         say_plane(slot, t, &tex);
@@ -512,7 +506,6 @@ pub(super) fn texture_view_fast(
             if let Some((resource, is_handle)) = match s.key {
                 TexKey::Resource(r) => Some((r, false)),
                 TexKey::Handle(a) => Some((a as usize, true)),
-                _ => None,
             } {
                 *out = Some(TexXlat {
                     resource,

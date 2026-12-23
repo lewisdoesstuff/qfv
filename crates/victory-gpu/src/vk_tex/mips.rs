@@ -210,5 +210,14 @@ pub(crate) fn start() {
     worker();
 }
 
+/// Held by every test that counts into the promotion line's figures
+/// ([`latency`], [`fast`], [`prio`]: statics of the process) or reads them,
+/// which starts them again.
+#[cfg(test)]
+fn figures() -> std::sync::MutexGuard<'static, ()> {
+    static FIGURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    FIGURES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests;

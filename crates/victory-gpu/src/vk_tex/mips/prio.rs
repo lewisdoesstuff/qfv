@@ -539,6 +539,7 @@ mod tests {
     /// `serial_`: `take_round`'s tests count into the same figures.
     #[test]
     fn serial_the_line_counts_and_starts_again() {
+        let _figures = super::super::figures();
         let _ = line();
         note_pruned(3);
         let o = |jumped, tiers, taken| Order {

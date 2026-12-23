@@ -77,6 +77,7 @@ mod gpu;
 mod harness;
 mod hook;
 mod lifetime;
+mod random_ops;
 mod sources;
 mod stale;
 mod texback;

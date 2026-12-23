@@ -28,7 +28,10 @@
 //!    - a fresh texture of the key exists: every slot of the key is
 //!      re-pointed at it, the old one goes;
 //!    - no fresh one and a slot names it: it goes back into the tables
-//!      (`relinked`), unchanged;
+//!      (`relinked`), and the naming it missed there is made up for
+//!      ([`Textures::named`]: a stale one is live again, queued whole; one
+//!      held small may grow). `on_named` looks a texture up by id, so it
+//!      found nothing in limbo, and a slot that stays names it only once;
 //!    - no slot: it goes.
 //!
 //! **vk-vram-fast-retire-and-reback** (run 1957, house-pan: ~19.6k dead
@@ -82,12 +85,6 @@ struct State {
     /// views for those slots were made (`TexCard::prepare_views`); the
     /// re-point waits for it.
     gates: HashMap<TextureId, GpuEpoch>,
-}
-
-/// Superseded textures are retired (always on since the Stage 0 cleanup, runs
-/// 2072..2089).
-pub(super) fn on() -> bool {
-    true
 }
 
 /// `VICTORY_VK_TEX_RETIRE_PARTIAL` (vk-tex-super-and-res-opt; on, `=0`
@@ -386,8 +383,8 @@ impl Textures {
         true
     }
 
-    /// Puts `a` back into the tables if its key is free. False: the key is
-    /// taken (the caller keeps it for the next pass).
+    /// Puts `a`, which a slot names, back into the tables if its key is free.
+    /// False: the key is taken (the caller keeps it for the next pass).
     fn retire_relink(&self, a: &Arc<VkTexture>, backlog: Option<BTreeSet<u32>>) -> bool {
         let key = a.key();
         let id = a.texture_id();
@@ -409,6 +406,9 @@ impl Textures {
         if self.presence_on.load(Relaxed) {
             lock(&self.resid).recompute.insert(id);
         }
+        // `on_named` found nothing while it was in limbo. After `table` is
+        // let go: the stale lock comes before it.
+        self.named(a);
         true
     }
 
@@ -454,7 +454,7 @@ impl Textures {
                 out.push((a.clone(), backlog, at));
             }
         }
-        // Their presence work goes (`forget_presence` for each, under one
+        // Their presence work goes (`Resid::forget_presence` for each, under one
         // `resid` lock and one pass over the presence grows).
         if !out.is_empty() {
             let gone: HashSet<TextureId> = out.iter().map(|(a, ..)| a.texture_id()).collect();

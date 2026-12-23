@@ -9,7 +9,7 @@ impl Textures {
     /// `ExecuteCommandLists`, `Create*`, the residency step) call it, 20-40
     /// times a frame, so a burst of thousands of drops is spread over a few
     /// calls instead of one multi-ms stall (run 1749: `drain_dead_ms` up to
-    /// 2.1 s / 10 s in bursts). [`Self::drain_dead_all`] empties the queue.
+    /// 2.1 s / 10 s in bursts).
     ///
     /// vk-wave4: with `vk-dead-drain` running ([`Self::start_dead_drain`],
     /// `VICTORY_VK_DEAD_ASYNC`, default on) this only wakes it when the
@@ -25,8 +25,8 @@ impl Textures {
         self.drain_dead_up_to(dead_batch())
     }
 
-    /// Retires every dead texture (shutdown, tests).
-    #[allow(dead_code)]
+    /// Retires every dead texture.
+    #[cfg(test)]
     pub(crate) fn drain_dead_all(&self) -> usize {
         self.drain_dead_up_to(usize::MAX)
     }
@@ -165,12 +165,11 @@ impl Textures {
         // WP-20b: a swap in flight is dropped here; its new image (if phase 1
         // has returned it) retires at `last` below. A phase 1 still running
         // finds its entry gone and retires the image itself.
-        let pending_swap = held
-            .as_ref()
-            .and_then(|a| self.take_pending(a.texture_id()));
-        if let Some(a) = &held {
-            self.forget_presence(a.texture_id());
-        }
+        let pending_swap = held.as_ref().and_then(|a| {
+            let mut r = lock(&self.resid);
+            r.forget_presence(a.texture_id());
+            r.take_pending(a.texture_id())
+        });
         // 1b, 2. The engine and the policy stop watching it now (the title
         // memory may be reused before the deferred retire); then `last`.
         // `submitted()` takes the submitter's lock: nothing of ours is held.

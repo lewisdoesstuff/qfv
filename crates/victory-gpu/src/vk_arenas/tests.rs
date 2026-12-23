@@ -36,7 +36,7 @@ use super::*;
 //
 // (Phase 1 ran them against a stub, `#[ignore]`d and failing; the body is in.)
 
-use crate::vk_heap::{self, Heap, Later, Path, Purpose, Route, SourceClass, Space};
+use crate::vk_heap::{self, Heap, Later, Purpose, Route, SourceClass, Space};
 
 mod below_4gib;
 mod class_a;
@@ -48,6 +48,7 @@ mod high_band;
 mod homes;
 mod imports;
 mod reuse;
+mod ring;
 
 use harness::*;
 // The tests' own, not the glue's of the same name.

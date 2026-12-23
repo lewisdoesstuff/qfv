@@ -421,13 +421,8 @@ pub fn vk_heap_alloc(size: usize, align: usize, attributes: u64) -> Option<usize
     if vk_arenas::active() {
         // Only graphics memory (or a caller that said what it is for) takes
         // the title heap; the title's CPU heap stays where it was.
-        let vk_heap::Route::Region(purpose) = vk_heap::route(
-            vk_heap::Path::XMemAllocDefault {
-                attributes,
-                purpose: vk_heap::purpose_now(),
-            },
-            true,
-        ) else {
+        let vk_heap::Route::Region(purpose) = vk_heap::route(attributes, vk_heap::purpose_now())
+        else {
             return None;
         };
         let b = vk_heap::alloc(size as u64, align as u64, purpose)?;
@@ -451,13 +446,7 @@ pub fn vk_heap_alloc(size: usize, align: usize, attributes: u64) -> Option<usize
 pub fn vk_heap_fell_back(size: usize, at: usize, attributes: u64) {
     if vk_arenas::active() {
         let refused = matches!(
-            vk_heap::route(
-                vk_heap::Path::XMemAllocDefault {
-                    attributes,
-                    purpose: vk_heap::purpose_now(),
-                },
-                true,
-            ),
+            vk_heap::route(attributes, vk_heap::purpose_now()),
             vk_heap::Route::Region(_)
         );
         vk_heap::note(

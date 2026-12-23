@@ -205,16 +205,6 @@ pub fn accel_tag(console_va: u64) -> u32 {
     ((console_va >> 8) as u32).max(1)
 }
 
-/// Image provenance: the console TLAS `heap_slot` is refreshed with, if any.
-pub fn refresh_va_of(heap_slot: u32) -> Option<u64> {
-    #[cfg(windows)]
-    if let Some(m) = host::manager_if_made() {
-        return m.refresh_va_of(heap_slot);
-    }
-    let _ = heap_slot;
-    None
-}
-
 /// Mirrors a descriptor range copy `[from, from + count) -> [to, to + count)`
 /// in the TLAS slot-refresh table so future GPU-timeline `refresh_slots`
 /// updates reach copied slots too.

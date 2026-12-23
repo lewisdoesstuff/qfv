@@ -41,15 +41,6 @@ pub(super) fn remap_cache_on() -> bool {
     crate::toggled!("VICTORY_VK_RT_REMAP_CACHE", on)
 }
 
-/// Always on (runs 2072..2089): a full BLAS rebuild at an
-/// address that holds a BLAS of the same shape (and is no copy's) writes
-/// that structure in place (as the console does) instead of making a new
-/// one and retiring the old: no create/destroy, no grace queue, the
-/// address and the TLAS remap table stay.
-pub(super) fn inplace_on() -> bool {
-    true
-}
-
 /// `VICTORY_VK_RT_REFIT` (default on, runs 2072..2089): the title's
 /// `ALLOW_UPDATE` BLASes are built updatable and its `PERFORM_UPDATE`
 /// requests are refits (`UPDATE` mode) of their source, in place when the
@@ -71,18 +62,6 @@ pub(super) fn refit_on() -> bool {
 /// geometry inactive rather than at the BLAS origin (sandbar 18f73068e).
 pub(super) fn transform_on() -> bool {
     crate::toggled!("VICTORY_VK_RT_TRANSFORM", on)
-}
-
-/// Always on:
-/// consecutive TLAS builds of one title call ([`tlas_run`]) are recorded
-/// together: one remap table upload, one pre-barrier, every remap
-/// dispatch, one remap barrier, one `vkCmdBuildAccelerationStructuresKHR`
-/// over all of them (the card overlaps the builds), one build barrier and
-/// one descriptor-slot barrier, instead of that chain once per TLAS with
-/// an `ALL_COMMANDS` drain between them (run 1786: ~2 TLAS per call, 5 a
-/// frame). The same structures, slots and postbuild sizes, in title order.
-pub(super) fn tlas_batch_on() -> bool {
-    true
 }
 
 /// `VICTORY_VK_W36_OPT` (Wave 36; on unless `0`, lap-flippable with

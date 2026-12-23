@@ -21,15 +21,12 @@ fn note_use_lockfree() -> bool {
 /// `Held::new` for each texture it holds. **Lock-free**: one relaxed load of
 /// the texture's own word in the policy's dense stamp table when it was
 /// already stamped this epoch (the ~30k+ unchanged slots a frame), a store
-/// once an epoch. Safe on any title thread. Nothing under D3D12, with
-/// residency off, or before the backend exists.
+/// once an epoch. Safe on any title thread. Nothing before the backend
+/// exists.
 #[inline]
 pub fn note_use(id: TextureId, frame: u32) {
     // `VICTORY_TRACE_OUT`: a texture the frame uses (its source's pages).
     crate::trace::content::note_texture(id.0);
-    if !residency_on() {
-        return;
-    }
     // vk-note-use-lockfree (uProf 1737: this was #6 of the process, IPC
     // 0.38, 35 misaligned loads PTI): the per-thread 2048-slot cache below
     // (32 KiB, all of L1D) thrashed against ~53k live textures and fell

@@ -26,19 +26,6 @@ pub(super) fn dead_batch() -> usize {
     })
 }
 
-/// Lightweight `Create*` entry point (Wave 121): retires dead textures only,
-/// without running `residency_step()` on high-frequency streaming-thread
-/// `CreatePlacedResource` / `CreateCommittedResource` calls (~42 calls/frame
-/// in `canal-fast`). Full `title_entry()` (including `residency_step()`) still
-/// runs on every `ExecuteCommandLists` (~20×/frame).
-#[allow(dead_code)]
-pub fn drain_dead_entry() {
-    if active() {
-        register();
-        global().drain_dead();
-    }
-}
-
 /// Wave 126: 10 s sub-phase ns totals inside `residency_step`:
 /// `[finish, recompute, pgrow, grow, pshrink, sshrink, evict, drain]`.
 pub(super) static RESID_SUB_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
@@ -61,8 +48,8 @@ pub fn title_entry() {
 
 /// T2.3 v2 (`VICTORY_VK_PIPE_SUBMIT=1`; `STRUCTURAL-REWRITES-PLAN-2026-12-08`
 /// §3.2 A5): the steps of [`title_entry`] that may overlap a release running
-/// on `vk-pipe-submit`: `drain_dead` (already concurrent with `Create*`,
-/// [`drain_dead_entry`]), `source_tick`, `kernel_writes::reap_done` and
+/// on `vk-pipe-submit`: `drain_dead` (its queue has a leaf lock, and the card
+/// is called with nothing held), `source_tick`, `kernel_writes::reap_done` and
 /// `vk_hostmem::tick`.
 pub fn title_entry_light() {
     entry_steps(true, false, false);
@@ -105,9 +92,9 @@ fn entry_steps(light: bool, mutate: bool, bake: bool) {
         static LAST_LOG: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         register();
         let t0 = std::time::Instant::now();
-        // Retired superseded textures (opt-in): a few dropped per entry, so
-        // their retires (by the drain just below) never come in one burst.
-        if mutate && retire::on() {
+        // Retired superseded textures: a few dropped per entry, so their
+        // retires (by the drain just below) never come in one burst.
+        if mutate {
             global().retire_drops(retire::drops_per_entry());
         }
         if light {
@@ -128,7 +115,7 @@ fn entry_steps(light: bool, mutate: bool, bake: bool) {
             global().adopt_step();
         }
         let t1 = std::time::Instant::now();
-        if mutate && residency_on() {
+        if mutate {
             if bake && BAKE_SEEN.swap(false, Relaxed) {
                 bake_flush(global());
             }

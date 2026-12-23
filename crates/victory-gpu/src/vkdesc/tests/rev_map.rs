@@ -33,10 +33,7 @@ fn vk_cpu_w27a_split_rev_matches_whole_entries() {
     const SLOTS: u32 = 300;
     let keys: Vec<TexKey> = (0..10usize)
         .map(TexKey::Resource)
-        .chain((0..4u64).map(|a| TexKey::Placed {
-            address: 0x1000 * (a + 1),
-            desc: [a as u32; 14],
-        }))
+        .chain((0..4u64).map(|a| TexKey::Handle(0x1000 * (a + 1))))
         .collect();
     let mut x = 0x0bad_5eed_1234_5678u64;
     let mut next = |n: u64| {

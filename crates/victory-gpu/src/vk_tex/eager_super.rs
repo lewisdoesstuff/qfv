@@ -88,8 +88,6 @@ pub(super) struct Index {
     pub(super) staled_retry: AtomicU64,
     /// Textures newly flagged superseded at a creation (not by the audit).
     pub(super) marked: AtomicU64,
-    /// Overlaps found at creations (flagged now or already flagged).
-    pub(super) overlaps: AtomicU64,
     /// Of `marked`, the newer texture had the same source range and shape.
     pub(super) same_shape: AtomicU64,
     /// Stale decisions asked, made stale, found named by a slot (asked
@@ -116,7 +114,6 @@ impl Default for Index {
             worker: AtomicBool::new(false),
             staled_retry: AtomicU64::new(0),
             marked: AtomicU64::new(0),
-            overlaps: AtomicU64::new(0),
             same_shape: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             staled: AtomicU64::new(0),
@@ -307,7 +304,6 @@ impl Textures {
         let mark_gen = AUDIT_GEN.load(Acquire).wrapping_add(1).max(1);
         for (w, same) in older {
             let Some(old) = w.upgrade() else { continue };
-            self.eager.overlaps.fetch_add(1, Relaxed);
             if old.last().is_some() {
                 continue;
             }

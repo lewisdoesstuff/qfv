@@ -663,8 +663,6 @@ impl Textures {
 
     /// Removes and returns the swap in flight of `id`, if any.
     pub(super) fn take_pending(&self, id: TextureId) -> Option<Pending> {
-        let mut r = lock(&self.resid);
-        let at = r.pending.iter().position(|p| p.id == id)?;
-        Some(r.pending.remove(at))
+        lock(&self.resid).take_pending(id)
     }
 }

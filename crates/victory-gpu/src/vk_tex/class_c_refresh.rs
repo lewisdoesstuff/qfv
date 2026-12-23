@@ -124,7 +124,6 @@ pub(crate) struct Refresh {
     pub(crate) marks: AtomicU64,
     pub(crate) bytes: AtomicU64,
     pub(crate) excluded: AtomicU64,
-    pub(crate) registered: AtomicU64,
 }
 
 /// The hull of a source's non-empty subresources, as a title range.
@@ -141,13 +140,10 @@ impl Refresh {
     pub(crate) fn register(&self, id: TextureId, hull: Range, card: bool) {
         let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
         match g.insert(id, (hull, 0, card)) {
-            None => {
-                self.registered.fetch_add(1, Relaxed);
-            }
             Some(old) if old.2 => {
                 self.card.fetch_sub(1, Relaxed);
             }
-            Some(_) => {}
+            _ => {}
         }
         if card {
             self.card.fetch_add(1, Relaxed);

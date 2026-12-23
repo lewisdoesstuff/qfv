@@ -158,12 +158,10 @@ impl VkRtManager {
                 if stock_on() { "" } else { " off" }
             ),
             switches = %format_args!(
-                "inplace={} refit={} remap_cache={} tlas_batch={} tlas_inplace={} \
+                "inplace=1 refit={} remap_cache={} tlas_batch=1 tlas_inplace={} \
                  decode_cache={} skip_same={} sizes_cache={}",
-                u8::from(inplace_on()),
                 u8::from(refit_on()),
                 u8::from(remap_cache_on()),
-                u8::from(tlas_batch_on()),
                 u8::from(tlas_inplace_on()),
                 u8::from(super::super::decode::cache_on()),
                 u8::from(skip_same_on()),

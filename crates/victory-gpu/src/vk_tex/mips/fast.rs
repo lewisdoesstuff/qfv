@@ -194,6 +194,7 @@ mod tests {
 
     #[test]
     fn items_run_in_the_order_they_were_sent() {
+        let _figures = super::super::figures();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = seen.clone();
         let p = Pipe::spawn("test-order", 1, move |n: u32| s.lock().unwrap().push(n)).unwrap();
@@ -211,6 +212,7 @@ mod tests {
     /// still waits on the one before (the card's epoch).
     #[test]
     fn serial_the_next_item_begins_while_the_last_one_waits() {
+        let _figures = super::super::figures();
         const WAIT: Duration = Duration::from_millis(30);
         const BEGIN: Duration = Duration::from_millis(30);
         const ROUNDS: u32 = 10;
@@ -232,6 +234,7 @@ mod tests {
 
     #[test]
     fn serial_at_most_depth_items_wait_beside_the_one_running() {
+        let _figures = super::super::figures();
         let gate = Arc::new(AtomicBool::new(false));
         let g = gate.clone();
         let p = Pipe::spawn("test-bound", 1, move |_: u32| {
@@ -262,6 +265,7 @@ mod tests {
 
     #[test]
     fn a_gone_thread_gives_the_item_back() {
+        let _figures = super::super::figures();
         // The thread ends through a panic in `work`.
         let q = Pipe::spawn("test-panic", 1, |_: u32| panic!("ended")).unwrap();
         assert!(q.send(1).is_none());
@@ -276,6 +280,7 @@ mod tests {
 
     #[test]
     fn serial_the_line_counts_overlap_and_starts_again() {
+        let _figures = super::super::figures();
         let _ = line();
         let gate = Arc::new(AtomicBool::new(false));
         let g = gate.clone();

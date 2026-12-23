@@ -290,6 +290,7 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     /// flight reads a slot a re-point wrote, and a view made after the list
     /// was submitted is not one it can read (NVIDIA: the index's previous
     /// texture header, which may name a freed image; runs 1846-1850).
+    /// `desc.source` may be left out: no view depends on it.
     fn prepare_views(
         &self,
         key: TexKey,

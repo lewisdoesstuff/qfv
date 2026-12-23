@@ -1105,6 +1105,18 @@ pub(super) fn key(n: u64) -> TexKey {
     TexKey::Resource(n as usize)
 }
 
+/// xorshift64*: the random tests' numbers, the same in every run.
+pub(super) struct Rng(pub(super) u64);
+
+impl Rng {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) % n
+    }
+}
+
 /// Title bytes of subresource `i` of `t`.
 pub(super) fn sub_range(t: &VkTexture, i: usize) -> Range {
     let cur = t.texture();

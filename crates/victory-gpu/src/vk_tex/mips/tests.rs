@@ -1093,6 +1093,7 @@ fn shaped_record(texinfo: usize, target: u32) -> Record {
 
 #[test]
 fn a_round_drops_the_superseded_before_taking_them_only_with_prio() {
+    let _figures = super::figures();
     for prio_on in [true, false] {
         let mut m = Mips::default();
         let old = insert(&mut m, shaped_record(9, 2));
@@ -1118,6 +1119,7 @@ fn a_round_drops_the_superseded_before_taking_them_only_with_prio() {
 /// two left are the FIFO's last without ranks, the two coldest with.
 #[test]
 fn an_over_full_round_leaves_the_coldest_queued_when_ranked() {
+    let _figures = super::figures();
     let fill = |m: &mut Mips| -> Vec<u64> {
         (0..ROUND_CAP + 2)
             .map(|i| {
@@ -1171,6 +1173,7 @@ fn an_over_full_round_leaves_the_coldest_queued_when_ranked() {
 
 #[test]
 fn a_handle_queued_twice_gives_a_round_one_job() {
+    let _figures = super::figures();
     for prio_on in [true, false] {
         let mut m = Mips::default();
         let h = insert(&mut m, shaped_record(0x300, 1));
@@ -1229,4 +1232,169 @@ fn clamped_first_drops_finest_mips_for_large_sampled_2d_only() {
     let mut rgba = mk(2048, 2048, 2, sampled);
     rgba.dxgi = 28;
     assert_eq!(clamped_first(&rgba, 0, 1024), 0);
+}
+
+/// xorshift64*: the random tests' numbers, the same in every run.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) % n
+    }
+}
+
+/// A loaded handle with its texture in the table, as [`hand_out_loaded`]
+/// leaves it when there is a card to make the image.
+fn loaded_handle(texinfo: usize) -> u64 {
+    let image = fake_image(0);
+    let loading = Loading {
+        field: false,
+        told: false,
+        objects: 0,
+        memory: 0,
+        size: 0,
+        row_prefix: None,
+    };
+    let rec = Record {
+        loaded: Some(Box::new(loading)),
+        ..local_record(texinfo, 0)
+    };
+    with_mips(|m| {
+        let h = insert(m, rec);
+        let vk = handle_texture(TexKey::Handle(h), image);
+        super::super::global().handle_insert(TexKey::Handle(h), &vk);
+        let Ok(r) = record(m, h) else {
+            panic!("the handle lives")
+        };
+        r.vk = Some(vk);
+        h
+    })
+}
+
+/// A loaded handle lives while the title's memory field or a resource object
+/// names it, and at least until the title said once what the field names;
+/// then it goes, with its texture, at the call that took the last name away.
+/// Gone handles (their index may serve again) and mip handles name no object.
+#[test]
+fn a_loaded_handle_goes_with_its_last_name() {
+    #[derive(Clone, Copy, Debug)]
+    struct Names {
+        field: bool,
+        told: bool,
+        objects: u32,
+        live: bool,
+    }
+    let mut rng = Rng(0x10ad_10ad_10ad_10ad);
+    let mip = hand_out(&mip_range(0x10ad_0000, 0, 0));
+    let mut all: Vec<(u64, Names)> = Vec::new();
+    let (mut by_object, mut by_field) = (0, 0);
+    for step in 0..1500 {
+        if all.iter().filter(|h| h.1.live).count() < 4 {
+            let fresh = Names {
+                field: false,
+                told: false,
+                objects: 0,
+                live: true,
+            };
+            all.push((loaded_handle(0x10ad_0001 + step), fresh));
+        }
+        // Any that lives, or one of the last few that went.
+        let gone = all.iter().filter(|h| !h.1.live).count();
+        if gone > 3 {
+            let oldest = all.iter().position(|h| !h.1.live).unwrap();
+            all.remove(oldest);
+        }
+        let at = rng.below(all.len() as u64) as usize;
+        let (h, n) = &mut all[at];
+        let h = *h;
+        match rng.below(8) {
+            0 | 1 => {
+                let loaded = matches!(object_asked(h, &[0; 14]), AtHandle::Loaded);
+                assert_eq!(loaded, n.live, "step {step}");
+                n.objects += u32::from(n.live);
+            }
+            2..=4 => {
+                // Also one too many: the count stays at 0.
+                object_gone(h);
+                n.objects = n.objects.saturating_sub(1);
+                if n.live && n.told && !n.field && n.objects == 0 {
+                    n.live = false;
+                    by_object += 1;
+                }
+            }
+            5 => {
+                field_names(h, true);
+                (n.field, n.told) = (true, true);
+            }
+            _ => {
+                field_names(h, false);
+                (n.field, n.told) = (false, true);
+                if n.live && n.objects == 0 {
+                    n.live = false;
+                    by_field += 1;
+                }
+            }
+        }
+        assert!(matches!(object_asked(mip, &[0; 14]), AtHandle::Mip));
+        object_gone(mip);
+        for &(h, n) in &all {
+            assert_eq!(is_loaded(h), n.live, "step {step}: {n:?}");
+            let listed = super::super::global().lookup(&TexKey::Handle(h)).is_some();
+            assert_eq!(listed, n.live, "step {step}: {n:?}, its texture");
+        }
+    }
+    assert!(by_object > 20 && by_field > 20, "{by_object}, {by_field}");
+    assert!(
+        with_mips_ref(|m| record_ref(m, mip).is_ok()),
+        "an object gone releases no mip handle"
+    );
+    release(mip);
+    for (h, n) in all.iter().filter(|h| h.1.live) {
+        field_names(*h, false);
+        for _ in 0..n.objects {
+            object_gone(*h);
+        }
+        assert!(!is_loaded(*h));
+    }
+}
+
+/// A handle's texture is in the table, the fast mirror and the id lookup, or
+/// in none of them, and what waited for it goes with it.
+#[test]
+fn a_handles_texture_is_in_every_lookup_or_in_none() {
+    let t = super::super::Textures::new();
+    let mut rng = Rng(0x4a4d_1e5a);
+    let mut model: BTreeMap<u64, Arc<VkTexture>> = BTreeMap::new();
+    let key = |n: u64| TexKey::Handle(handle_of(n as u32, 1));
+    for step in 0..2000 {
+        let n = rng.below(24);
+        if let Some(vk) = model.remove(&n) {
+            let gone = t.handle_remove(key(n)).expect("its texture");
+            assert!(Arc::ptr_eq(&gone, &vk));
+            assert!(t.by_id(vk.texture_id()).is_none(), "step {step}");
+            assert!(t.handle_remove(key(n)).is_none(), "once");
+        } else {
+            let vk = handle_texture(key(n), fake_image(0));
+            t.handle_insert(key(n), &vk);
+            let mut table = super::super::lock(&t.table);
+            table.pending.entry(vk.texture_id()).or_default().insert(0);
+            drop(table);
+            model.insert(n, vk);
+        }
+        for n in 0..24 {
+            let found = t.lookup(&key(n));
+            assert_eq!(found.is_some(), model.contains_key(&n), "step {step}");
+            if let Some(vk) = model.get(&n) {
+                assert!(Arc::ptr_eq(&found.unwrap(), vk));
+                assert!(Arc::ptr_eq(&t.by_id(vk.texture_id()).unwrap(), vk));
+            }
+        }
+        let table = super::super::lock(&t.table);
+        let (slots, ids) = (table.slots.len(), table.by_id.iter().count());
+        let n = model.len();
+        assert_eq!((slots, ids, table.pending.len()), (n, n, n), "step {step}");
+    }
 }

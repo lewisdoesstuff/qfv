@@ -75,7 +75,7 @@ impl VkRtManager {
                 // both before its builds (`build_tlas_batch`).
                 let dev = &self.b.dev;
                 card_stamp(dev, cb, "begin", [builds.len() as u32, 0, 0, 0]);
-                let mut bars = rt::OpBarriers::new(w36_on() && tlas_batch_on());
+                let mut bars = rt::OpBarriers::new(w36_on());
                 // Evicted BLASes an instance named since (`recipes`):
                 // built again from their recipes first, so this op's
                 // TLASes name them again.
@@ -88,30 +88,23 @@ impl VkRtManager {
                         if let Some(b) = bars.tlas_run_begins() {
                             b.record(dev, cb);
                         }
-                        if tlas_batch_on() {
-                            let run = tlas_run(&builds[i..]);
-                            self.build_tlas_batch(
-                                snap,
-                                cb,
-                                scratch,
-                                keep,
-                                &builds[i..i + run],
-                                &mut done,
-                                &mut bars,
-                            );
-                            // W36: a run that recorded no TLAS build left
-                            // the BLAS barrier to come: now, before what
-                            // follows (as at the run's start without W36).
-                            if let Some(b) = bars.tlas_run_ends() {
-                                b.record(dev, cb);
-                            }
-                            i += run;
-                            continue;
+                        let run = tlas_run(&builds[i..]);
+                        self.build_tlas_batch(
+                            snap,
+                            cb,
+                            scratch,
+                            keep,
+                            &builds[i..i + run],
+                            &mut done,
+                            &mut bars,
+                        );
+                        // W36: a run that recorded no TLAS build left
+                        // the BLAS barrier to come: now, before what
+                        // follows (as at the run's start without W36).
+                        if let Some(b) = bars.tlas_run_ends() {
+                            b.record(dev, cb);
                         }
-                        if !self.build_tlas(snap, cb, scratch, keep, &builds[i], &mut done) {
-                            count(S_SKIPPED, "a structure build was skipped");
-                        }
-                        i += 1;
+                        i += run;
                     } else {
                         let start = i;
                         while i < builds.len() && !builds[i].is_tlas {

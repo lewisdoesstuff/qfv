@@ -122,12 +122,8 @@ pub(crate) struct Textures {
     /// [`budget_verbose`] at `new`, always in unit tests (they read those
     /// figures); else the lean pass ([`audit::analyse_lean`]).
     pub(super) audit_full: AtomicBool,
-    /// Opt-in retirement of dead superseded textures (`vk_tex/retire.rs`).
+    /// The retirement of dead superseded textures (`vk_tex/retire.rs`).
     pub(super) retire: retire::Retire,
-    /// Unit tests call `retire_pass` directly so `audit()` does not unlink
-    /// fixtures out from under them before their assertions run.
-    #[cfg(test)]
-    pub(super) retire_in_audit: AtomicBool,
     /// Sampled class C textures re-uploaded from the card once a frame while
     /// in use (`vk_tex/class_c_refresh.rs`: the UI glyph cache).
     pub(super) class_c_refresh: class_c_refresh::Refresh,
@@ -251,9 +247,9 @@ impl Textures {
             // drains the mark finds it instead of skipping it; and the
             // upload's read comes after both.
             if let (Ok(a), true, true) = (&made, ours, initial_marks_on()) {
-                let src = a.texture().desc.source.clone();
-                if let Some(src) = src {
-                    let bytes = card.mark_source(a.texture_id(), &src);
+                let cur = a.texture();
+                if let Some(src) = &cur.desc.source {
+                    let bytes = card.mark_source(a.texture_id(), src);
                     if bytes > 0 {
                         self.counts.initial_marks.fetch_add(1, Relaxed);
                         self.counts.initial_mark_bytes.fetch_add(bytes, Relaxed);
@@ -292,6 +288,7 @@ impl Textures {
         })?;
         let id = self.next_id.fetch_add(1, Relaxed) + 1;
         let engine_id = u32::try_from(id).map_err(|_| CreateError::IdsExhausted)?;
+        let footprint = victory_decode::texture::footprint(desc).map_or(0, |a| a.size);
         // WP-M17: made at the levels the title has mapped, not all of them.
         let present = if self.presence_on.load(Relaxed) {
             card.presence(&td)
@@ -334,7 +331,7 @@ impl Textures {
                 && td.layers == 1
                 && td.samples == vk::SampleCountFlags::TYPE_1;
             let fp = if target_like && shape_ok && address != 0 && address % (64 << 10) == 0 {
-                victory_decode::texture::footprint(desc).map_or(0, |a| a.size)
+                footprint
             } else {
                 0
             };
@@ -399,7 +396,6 @@ impl Textures {
         }
         // WP-M18b: over the title heap's unwatched Buffer region, the CPU's
         // texel writes are never seen: counted and logged.
-        let footprint = victory_decode::texture::footprint(desc).map_or(0, |a| a.size);
         crate::vk_heap::note_texture(address, footprint, desc.format);
         // WP-M20a: where the source bytes are (and, for the write-watched
         // kinds, the range joins the CPU-write harvest).
