@@ -81,7 +81,8 @@ fn store_output(s: &mut Shader, block: usize, sig_id: u32, col: u8, value: V) {
 
 /// Emits `s` and checks the result is structurally valid SPIR-V.
 pub(crate) fn compile(s: &mut Shader, layout: &SpirvLayout) -> Vec<u32> {
-    let words = emit_shader(s, layout).unwrap_or_else(|e| panic!("emit_shader failed: {e}"));
+    let words = crate::ssa::before_passes(|| emit_shader(s, layout))
+        .unwrap_or_else(|e| panic!("emit_shader failed: {e}"));
     validate_spirv_structure(&words).unwrap_or_else(|e| panic!("invalid SPIR-V: {e}"));
     words
 }

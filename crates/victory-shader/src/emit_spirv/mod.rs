@@ -654,7 +654,8 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         ctx.w.source_extension(options::NARROW_MARKER);
     }
 
-    Ok(ctx.w.finish())
+    let wave_size = ctx.shader.wave_size;
+    Ok(crate::ssa::optimize(ctx.w.finish(), wave_size))
 }
 
 /// Emits `OpPhi`, deferring unresolved `V::Inst` operands (e.g. loop back-edges

@@ -97,6 +97,8 @@ pub fn options_key() -> String {
     if module_float_controls() != 0 {
         k.push_str(&format!(" fctrl={}", module_float_controls()));
     }
+    // The passes over the finished program (`crate::ssa`): on by default; `=0` keeps every key.
+    k.push_str(&crate::ssa::settings_key());
     k
 }
 

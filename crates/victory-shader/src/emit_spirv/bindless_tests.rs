@@ -132,7 +132,8 @@ fn program(views: bool, verify: bool, limit: u32) -> Vec<u32> {
         view_heap_limit: limit,
         ..SpirvLayout::default()
     };
-    let words = emit_shader(&mut s, &layout).unwrap_or_else(|e| panic!("emit_shader: {e}"));
+    let words = crate::ssa::before_passes(|| emit_shader(&mut s, &layout))
+        .unwrap_or_else(|e| panic!("emit_shader: {e}"));
     validate_spirv_structure(&words).unwrap_or_else(|e| panic!("invalid SPIR-V: {e}"));
     words
 }
