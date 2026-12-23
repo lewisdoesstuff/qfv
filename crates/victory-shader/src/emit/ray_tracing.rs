@@ -73,7 +73,7 @@ thread_local! {
 /// getter with nothing committed undefined: on Blackwell it returned NaNs (white
 /// speckles and a spreading black cloud in the temporal GI, a green blotch, strobing
 /// light in `prologue`'s dark hallway). `=0` emits the program as before, byte for
-/// byte. Part of the translation: in [`TRANSLATION_SWITCHES`], and with [`hw_rt`]
+/// byte. Part of the translation: in [`super::switches::TRANSLATION_SWITCHES`], and with [`hw_rt`]
 /// lifting, [`translation_settings`] names it when on (so a cache made before keeps
 /// none of the unguarded programs).
 pub fn rq_miss_guard() -> bool {
@@ -99,7 +99,7 @@ thread_local! {
 /// with is read only on a hit. Ported from local 03cdd3b1c (Darner 33ceb0a, Darner
 /// #214: interior flicker with hardware RT). Part of the translation: with [`hw_rt`]
 /// lifting, [`translation_settings`] names it only when on (`hw-rt-min-t=1`), so the
-/// key is unchanged unset or `=0` (not in [`TRANSLATION_SWITCHES`], which would key
+/// key is unchanged unset or `=0` (not in [`super::switches::TRANSLATION_SWITCHES`], which would key
 /// `=0` too).
 pub fn hw_rt_min_t() -> bool {
     #[cfg(test)]

@@ -1,4 +1,5 @@
-//! Ignored reports over local containers (`VICTORY_KNOWN_SHADERS`, `VICTORY_HOT_CONTAINERS`).
+//! Ignored checks and reports over local containers (`VICTORY_HOT_CONTAINERS` names those of the
+//! hot shader report).
 
 use super::*;
 

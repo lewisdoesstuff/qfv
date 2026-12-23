@@ -165,7 +165,7 @@ pub(super) struct Accumulator {
     /// that resolve to this accumulator outside `L`.
     pub out_vals: Vec<Value>,
     /// A running minimum of candidate distances (`acc = min(acc, t)`, or
-    /// `acc = t` under `t < acc`): see [`accumulator_is_min_t`]. With
+    /// `acc = t` under `t < acc`): see `live_outs::accumulator_is_min_t`. With
     /// `emit::hw_rt_min_t`, after `Proceed()` such a value is kept only if it is
     /// below the committed `T` (the ray's `TMax` on a miss).
     pub min_t: bool,

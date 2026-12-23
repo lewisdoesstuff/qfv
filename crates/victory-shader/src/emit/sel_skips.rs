@@ -9,7 +9,7 @@
 //! when no lane wants them (`CS_ShadowRenderTiledCascades`: 161 skips down to 34 branches,
 //! all 137 fetches run by every wave). Here the lowering names the blocks where the two host
 //! waves must meet (`lower::take_needs`), the skips whose regions hold them are left out (an
-//! outer one with an inner one), and so on until it translates, as [`super::widen`] does
+//! outer one with an inner one), and so on until it translates, as `super::program::widen` does
 //! with wave-wide branches. The other skips stay. If that does not translate, the caller
 //! takes the deep form as before.
 
