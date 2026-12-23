@@ -49,11 +49,7 @@ pub(crate) fn phase(phase: Phase, time: Duration) {
         Phase::InflateBuffer | Phase::InflatePlain | Phase::InflatePages => C::InflateNs,
         Phase::BcpackBuffer | Phase::BcpackPlain | Phase::BcpackPages => C::BcpackNs,
         Phase::Copy => C::CopyNs,
-        Phase::PlainOpen
-        | Phase::PlainDone
-        | Phase::PageViewNotify
-        | Phase::PageNotify
-        | Phase::BatchNotify => C::NotifyNs,
+        Phase::PlainOpen | Phase::PlainDone | Phase::PageNotify | Phase::BatchNotify => C::NotifyNs,
         _ => return,
     };
     add(c, time.as_nanos() as u64);

@@ -1013,7 +1013,6 @@ fn run<'a>(
     drop(lanes);
     let started = std::time::Instant::now();
     let cpu = prof::thread_cpu();
-    let waits = victory_gpu::lock_waits();
     if batch_notify() {
         GATHER.set(Some(super::xmem::Written::default()));
     }
@@ -1050,17 +1049,6 @@ fn run<'a>(
         Ok(None) => Ok(()),
         Err(hr) => Err(hr),
     };
-    let waited = victory_gpu::lock_waits();
-    prof::add(
-        Phase::GuardsLock,
-        std::time::Duration::from_nanos(waited[0] - waits[0]),
-        0,
-    );
-    prof::add(
-        Phase::ShownLock,
-        std::time::Duration::from_nanos(waited[1] - waits[1]),
-        0,
-    );
     prof::add_cpu(cpu, prof::thread_cpu());
     walls_request(&job.request, &result, started);
     let mut lanes = scheduler.complete(&job, result, written, started);
