@@ -618,7 +618,7 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
         return;
     }
     if result < 0 {
-        tracing::info!(
+        tracing::debug!(
             hr = format_args!("{result:#010x}"),
             identity = format_args!("{:#x}", call.identity),
             "an async call failed"
