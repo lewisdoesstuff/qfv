@@ -396,7 +396,8 @@ mod tests {
         // SAFETY: `LEN` committed writable bytes at `ptr`.
         unsafe { std::ptr::write_bytes(ptr as *mut u8, 1, LEN) };
         let after = Snapshot::take();
-        assert!(!before.allocs.contains_key(&base));
+        // (The walk's own buffers may have lain there, freed since.)
+        assert!(before.allocs.get(&base).is_none_or(|a| a.commit < LEN));
         assert!(
             after.allocs.get(&base).is_some_and(|a| a.commit >= LEN),
             "walk missed new 64 MiB commit at {base:#x}"
