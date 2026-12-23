@@ -1,4 +1,5 @@
-use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+use super::smem::{Numeric, buffer_format, half_shift};
+use super::{Lowered, Parts, lower};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -9,7 +10,7 @@ const S_ENDPGM: u32 = 0xBF81_0000;
 #[test]
 fn packed_pixel_inputs_find_their_second_row() {
     use super::super::container::SigElement;
-    use super::half_input_partners;
+    use super::inputs::half_input_partners;
     use crate::native::{PsInput, Usage};
     let entry = |row, row2, pack2| PsInput {
         usage: Usage::Generic,

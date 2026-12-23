@@ -199,7 +199,7 @@ pub use lower::{
     host_khr_derivatives, host_nvidia, set_host_khr_derivatives, set_host_max_wave, set_host_nvidia,
 };
 
-/// Whether this thread's lowering writes `host_float`'s bare FMax/FMin forms (`lower.rs`,
+/// Whether this thread's lowering writes `host_float`'s bare FMax/FMin forms (`lower/settings.rs`,
 /// `MAX_MIN` or `MED3`): the direct SPIR-V emitter then declares float controls
 /// (`emit_spirv::options::module_float_controls`, Wave 21A).
 pub(crate) fn bare_max_min() -> bool {
@@ -765,7 +765,7 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     // The water light's tile lists, a slot a lane (`water_tile_slots.rs`; on unless `=0`).
     // It was read without being in the key (found 11-30).
     "VICTORY_WATER_TILE_SLOTS",
-    // Shorter float forms (`lower.rs` `host_float`).
+    // Shorter float forms (`lower/settings.rs` `host_float`).
     "VICTORY_HOST_FLOAT",
     // fxceless 58de9bf4 (#927, upstream #3124; `halves.rs`).
     "VICTORY_HALVES_AS_BITS",
