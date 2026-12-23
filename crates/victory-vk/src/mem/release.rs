@@ -585,6 +585,7 @@ fn reclaim_cold(
             rv_ring = %crate::list::rv_ring::report(frame),
             clamp_pool = %crate::list::clamp_pool::report(),
             grow_priority = %super::grow_reserve::report(),
+            spill = %format_args!("[{}]", super::wddm::report()),
             class_c_tex = %t32_class_c(engine),
             sub_phases = %take_rel_sub_report(),
             h29 = %format_args!(

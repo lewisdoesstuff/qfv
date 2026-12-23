@@ -34,6 +34,10 @@ pub mod release;
 pub mod residency;
 pub mod sparse;
 pub mod staging;
+/// What WDDM demoted to the PC's memory, and getting it back.
+pub mod wddm;
+#[cfg(test)]
+mod wddm_probe;
 
 pub use coalesce::{BindRun, coalesce};
 
@@ -280,14 +284,21 @@ fn apply_sim_ballast(mut out: victory_mem::Budget, ballast: u64) -> victory_mem:
     out
 }
 
-/// The budget now (`VK_EXT_memory_budget`, plus the WDDM figure on Windows).
-///
-/// Device = the DEVICE_LOCAL heaps, host = the others. On Windows the card's
-/// budget is the smaller of the Vulkan figure and the WDDM local-segment
-/// budget when both are there; usage always comes from Vulkan. Zero means
-/// no figure (`Budget::reclaim` then does nothing).
-pub fn budget(dev: &Device) -> victory_mem::Budget {
-    // VK_EXT_memory_budget: left at zero if the extension was not enabled.
+/// The card's LUID (`None`: the driver names none).
+pub(crate) fn device_luid(dev: &Device) -> Option<[u8; 8]> {
+    let mut id = vk::PhysicalDeviceIDProperties::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+    // SAFETY: a plain query on our physical device; `id` outlives the call.
+    unsafe {
+        dev.instance
+            .get_physical_device_properties2(dev.pdev, &mut p2)
+    };
+    (id.device_luid_valid == vk::TRUE).then_some(id.device_luid)
+}
+
+/// `VK_EXT_memory_budget`'s figures alone: device = the DEVICE_LOCAL heaps,
+/// host = the others. Zeros if the extension was not enabled.
+pub(crate) fn usage(dev: &Device) -> victory_mem::Budget {
     let mut mb = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut mb);
     // SAFETY: a plain query on our physical device; `mb` outlives the call.
@@ -296,6 +307,7 @@ pub fn budget(dev: &Device) -> victory_mem::Budget {
             .get_physical_device_memory_properties2(dev.pdev, &mut p2)
     };
     let mut out = victory_mem::Budget::default();
+    #[allow(clippy::needless_range_loop)]
     for i in 0..dev.mem.memory_heap_count as usize {
         let local = dev.mem.memory_heaps[i]
             .flags
@@ -308,16 +320,21 @@ pub fn budget(dev: &Device) -> victory_mem::Budget {
             out.host_usage += mb.heap_usage[i];
         }
     }
+    out
+}
+
+/// The budget now (`VK_EXT_memory_budget`, plus the WDDM figures on Windows).
+///
+/// Device = the DEVICE_LOCAL heaps, host = the others. On Windows the card's
+/// budget is the smallest of the Vulkan figure, the WDDM local-segment
+/// budget and what the card really holds ([`wddm::capacity`]); usage always
+/// comes from Vulkan. Zero means no figure (`Budget::reclaim` then does
+/// nothing).
+pub fn budget(dev: &Device) -> victory_mem::Budget {
+    let mut out = usage(dev);
     // The WDDM figure, for the card's own LUID (None off Windows).
-    let mut id = vk::PhysicalDeviceIDProperties::default();
-    let mut p2id = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
-    // SAFETY: a plain query on our physical device; `id` outlives the call.
-    unsafe {
-        dev.instance
-            .get_physical_device_properties2(dev.pdev, &mut p2id)
-    };
-    if id.device_luid_valid == vk::TRUE
-        && let Some(os) = crate::platform::os_budget(id.device_luid)
+    if let Some(luid) = device_luid(dev)
+        && let Some(os) = crate::platform::os_budget(luid)
         && os.budget > 0
     {
         out.device_budget = if out.device_budget == 0 {
@@ -328,11 +345,21 @@ pub fn budget(dev: &Device) -> victory_mem::Budget {
         OS_BUDGET.store(os.budget, std::sync::atomic::Ordering::Relaxed);
     }
     let out = apply_sim_ballast(
-        out,
+        cap_budget(out, wddm::capacity()),
         SIM_BALLAST_BYTES.load(std::sync::atomic::Ordering::Relaxed),
     );
     note_fill(&out);
     out
+}
+
+/// `b` with the device budget no larger than `capacity`, the usage at which
+/// the card is full ([`wddm::capacity`]; `None`: no figure).
+fn cap_budget(mut b: victory_mem::Budget, capacity: Option<u64>) -> victory_mem::Budget {
+    if let Some(c) = capacity.filter(|_| b.device_budget > 0) {
+        // Never 0, which means "no figure".
+        b.device_budget = b.device_budget.min(c.max(1));
+    }
+    b
 }
 
 /// 12-17: the card's fill at the last [`budget`] or [`budget_fast`] read
@@ -349,7 +376,7 @@ fn note_fill(b: &victory_mem::Budget) {
     if b.device_budget == 0 {
         return;
     }
-    let permille = (u128::from(b.device_usage) * 1000 / u128::from(b.device_budget)) as u64;
+    let permille = fill_permille(b);
     LAST_FILL[0].store(permille, std::sync::atomic::Ordering::Relaxed);
     LAST_FILL[1].store(
         crate::pace::now_ns() / 1_000_000 + 1,
@@ -390,6 +417,24 @@ pub fn last_device_fill_permille() -> Option<u64> {
     let now = crate::pace::now_ns() / 1_000_000 + 1;
     (at != 0 && now.saturating_sub(at) <= FILL_STALE_MS)
         .then(|| LAST_FILL[0].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The card's fill for the measures kept for "at the budget" (the texture
+/// burst, the kept mips' peak trim, the quarantine's early release): usage
+/// per mille of the budget, and at least 1000 while the card is as good as
+/// full ([`wddm::short`]). A card is full a little before usage says so,
+/// and a cutscene's textures take the last of it in a second.
+pub fn fill_permille(b: &victory_mem::Budget) -> u64 {
+    let pm = b
+        .device_usage
+        .saturating_mul(1000)
+        .checked_div(b.device_budget)
+        .unwrap_or(0);
+    if pm > 0 && wddm::short() {
+        pm.max(1000)
+    } else {
+        pm
+    }
 }
 
 /// The pressure at the last budget read ([`VramPressure`]); `Normal` with
@@ -440,7 +485,7 @@ pub fn budget_fast(dev: &Device) -> victory_mem::Budget {
         };
     }
     let out = apply_sim_ballast(
-        out,
+        cap_budget(out, wddm::capacity()),
         SIM_BALLAST_BYTES.load(std::sync::atomic::Ordering::Relaxed),
     );
     note_fill(&out);
@@ -450,6 +495,24 @@ pub fn budget_fast(dev: &Device) -> victory_mem::Budget {
 #[cfg(test)]
 mod sim_vram_tests {
     use super::*;
+
+    #[test]
+    fn vk_cpu_spill_the_budget_is_never_over_what_the_card_holds() {
+        let b = victory_mem::Budget {
+            device_usage: 14_904 << 20,
+            device_budget: 14_983 << 20,
+            ..Default::default()
+        };
+        assert_eq!(cap_budget(b, None), b);
+        assert_eq!(cap_budget(b, Some(15_300 << 20)), b, "the smaller one");
+        let c = cap_budget(b, Some(14_500 << 20));
+        assert_eq!(c.device_budget, 14_500 << 20);
+        assert_eq!(c.device_usage, b.device_usage);
+        assert!(c.device_fill() > 1.0, "over by what is demoted");
+        // No budget figure stays none; a figure never becomes none.
+        assert_eq!(cap_budget(Default::default(), Some(5)).device_budget, 0);
+        assert_eq!(cap_budget(b, Some(0)).device_budget, 1);
+    }
 
     #[test]
     fn apply_sim_ballast_subtracts_usage_and_budget() {
