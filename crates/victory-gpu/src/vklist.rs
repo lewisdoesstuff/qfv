@@ -38,7 +38,7 @@ use victory_vk::backend::Backend;
 use victory_vk::desc::ViewDesc;
 use victory_vk::list::{Bind, ColorTarget, DepthTarget, Recorder};
 use victory_vk::shader::layout::{RootLayout, RootViewKind, Stage};
-use victory_vk::shader::pipeline::{Pipeline, Ticket};
+use victory_vk::shader::pipeline::Pipeline;
 use victory_vk::submit::Executable;
 use victory_vk::submit::QueueKind;
 use windows::Win32::Foundation::RECT;
@@ -47,6 +47,7 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 use crate::object::This;
 use crate::pipeline::Shader;
 use crate::vk_tex::{TexImage, TexKey, VkTexture};
+use pipe_wait::{Wait, wait_ticket};
 
 /// A texture a recording names, with the image it recorded against (WP-20b).
 /// A swap (grow or shrink) can replace the texture's image while the list is
@@ -98,6 +99,8 @@ pub(crate) mod held_clear;
 pub(crate) mod mesh_audit;
 /// Black mirrors: the mirror TAA's root table 1 entry 6 CBV checked for a zero address.
 pub(crate) mod mirror_cbv;
+/// A recording's wait for a pipeline of the compile pool.
+mod pipe_wait;
 /// DLSS Ray Reconstruction (Wave C): the G-buffer and hit-distance captures
 /// and the evaluation.
 pub(crate) mod rr;
@@ -1289,7 +1292,7 @@ pub(crate) struct Side {
     values: values::State,
     /// Wave 19G: 1-entry cache of the last resolved graphics `Pipeline` for
     /// `(pipeline_ptr, color_formats[..n], n, depth_format, samples, ia_rects)`,
-    /// avoiding `vkpipe::graphics` + `wait_ticket_kind` locks on consecutive draws.
+    /// avoiding `vkpipe::graphics` + `wait_ticket` locks on consecutive draws.
     last_gfx_pipe: Option<(usize, [u32; 8], u8, u32, u32, bool, Pipeline)>,
     /// Wave 44: per-list mutation generations + 1-entry memo caches to skip
     /// redundant `bind_stage`, `claim_table_uavs`, and VB/IB resolution across
@@ -2746,32 +2749,36 @@ impl Side {
         };
         let pipe = match cached {
             Some(p) => p,
-            None => match wait_ticket(b, ticket) {
-                Ok(p) => {
-                    if opt {
-                        cmp_pipes.put(pipe_slot(*pipeline), *pipeline, p);
+            None => {
+                // Before the wait: a pipeline that does not come is needed most.
+                vk.note_dispatch(shader);
+                match wait_ticket(&b.compile, ticket, false) {
+                    Ok(p) => {
+                        if opt {
+                            cmp_pipes.put(pipe_slot(*pipeline), *pipeline, p);
+                        }
+                        p
                     }
-                    p
-                }
-                Err(Wait::Failed(why)) => {
-                    skip(Skip::Refused, &why);
-                    return;
-                }
-                Err(Wait::Busy) => {
-                    skip(Skip::NotReady, "its pipeline is still being made");
-                    return;
-                }
-                Err(Wait::TimedOut(why)) => {
-                    if timeout_fails() {
-                        tracing::error!(%why, "vk: a recording fails");
-                        *failed = Some(why);
-                        skip(Skip::Failed, "a pipeline did not come");
-                    } else {
-                        timed_out(&why);
+                    Err(Wait::Failed(why)) => {
+                        skip(Skip::Refused, &why);
+                        return;
                     }
-                    return;
+                    Err(Wait::Busy) => {
+                        skip(Skip::NotReady, "its pipeline is still being made");
+                        return;
+                    }
+                    Err(Wait::TimedOut(why)) => {
+                        if timeout_fails() {
+                            tracing::error!(%why, "vk: a recording fails");
+                            *failed = Some(why);
+                            skip(Skip::Failed, "a pipeline did not come");
+                        } else {
+                            timed_out(&why);
+                        }
+                        return;
+                    }
                 }
-            },
+            }
         };
         // Main 12-04: depth textures written through UAVs go through their
         // colour twins (`vk_tex::twin`); the copies (and the D24 conversion
@@ -3501,7 +3508,7 @@ impl Side {
                         return;
                     }
                 };
-                let p = match wait_ticket_kind(b, ticket, true) {
+                let p = match wait_ticket(&b.compile, ticket, true) {
                     Ok(p) => p,
                     Err(Wait::Failed(why)) => {
                         if rect {
@@ -7059,29 +7066,12 @@ fn timed_out(why: &str) {
     );
 }
 
-/// Why a ticket gave no pipeline.
-enum Wait {
-    /// Not made within the thread's wait budget: the draw is skipped, the
-    /// recording goes on.
-    Busy,
-    /// The pool made none: the pipeline is refused.
-    Failed(String),
-    /// It did not come in time: the recording fails.
-    TimedOut(String),
-}
-
-/// The pipeline of `ticket`, waited for up to [`TICKET_LIMIT`] and within
-/// the thread's [`WaitBudget`].
-fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
-    wait_ticket_kind(b, ticket, false)
-}
-
 /// Whether draws and dispatches wait until their pipeline finishes compiling
 /// instead of skipping (`Skip::NotReady`).
 ///
 /// Default: **off** (`false`), so normal play uses async pipeline compilation
-/// with `VICTORY_VK_GFX_WAIT_MS` (50 ms default) / `VICTORY_VK_WAIT_BUDGET_S`
-/// and loading screens do not freeze. Explicit wait switches
+/// with `VICTORY_VK_GFX_WAIT_MS` (50 ms default, once a pipeline) /
+/// `VICTORY_VK_WAIT_BUDGET_S` and loading screens do not freeze. Explicit wait switches
 /// (`WAIT_PIPELINES`, `LARP_WAIT_PIPELINES`, `VICTORY_WAIT_PIPELINES`) take
 /// precedence when set (`0` opts into skipping, any other non-empty value
 /// waits); otherwise `VICTORY_ASYNC_PIPELINES=0` enables unbounded waits (what
@@ -7112,118 +7102,6 @@ fn wait_pipelines_from(get: impl Fn(&str) -> Option<String>) -> bool {
 fn wait_pipelines_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| wait_pipelines_from(|k| std::env::var(k).ok()))
-}
-
-/// `VICTORY_VK_GFX_WAIT_MS=n` (main 12-03, run 1182): when async pipelines are
-/// active (`wait_pipelines_on() == false`), a graphics draw waits at most `n`
-/// ms for its pipeline before skipping; unset defaults to 50 ms (the
-/// production profile's value), and a non-number disables the per-draw cap.
-fn gfx_wait_limit() -> Option<Duration> {
-    static L: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
-    *L.get_or_init(|| {
-        std::env::var("VICTORY_VK_GFX_WAIT_MS")
-            .map_or(Some(50), |v| v.trim().parse::<u64>().ok())
-            .map(Duration::from_millis)
-    })
-}
-
-fn wait_ticket_kind(b: &Backend, ticket: Ticket, graphics: bool) -> Result<Pipeline, Wait> {
-    // H23: a pipeline already made is taken as the wait's first look takes
-    // it, without the wait's clock reads and the thread's budget (a wait of
-    // no time spends none of it; a window the clock would have rolled is
-    // rolled by the next real wait just the same).
-    if crate::vkpipe::rec_opt_on()
-        && let Some(Ok(p)) = b.compile.get(ticket)
-    {
-        return Ok(p);
-    }
-    let start = Instant::now();
-    if wait_pipelines_on() {
-        return wait_ticket_for(b, ticket, start, None);
-    }
-    let mut budget = BUDGET.get().unwrap_or_else(|| WaitBudget::new(start));
-    let mut limit = budget.allowed(start);
-    if graphics && let Some(g) = gfx_wait_limit() {
-        limit = limit.min(g);
-    }
-    let r = wait_ticket_for(b, ticket, start, Some(limit));
-    budget.spend(start.elapsed());
-    BUDGET.set(Some(budget));
-    r
-}
-
-fn wait_ticket_for(
-    b: &Backend,
-    ticket: Ticket,
-    start: Instant,
-    limit: Option<Duration>,
-) -> Result<Pipeline, Wait> {
-    let mut waited = false;
-    // Where the hurried ticket stood in the queue (main 12-02: a wait over
-    // 1 s is logged with it, to judge hurrying against deferring the draw).
-    let mut place = None;
-    let mut said = false;
-    loop {
-        match b.compile.get(ticket) {
-            Some(Ok(p)) => {
-                if waited {
-                    let us = start.elapsed().as_micros() as u64;
-                    count(C::Waits, 1);
-                    count_longest(us);
-                    if said {
-                        tracing::warn!(
-                            ticket = ticket.0,
-                            queued_at = ?place,
-                            ms = us / 1000,
-                            "vk: a recording's pipeline came after a long wait"
-                        );
-                    }
-                }
-                return Ok(p);
-            }
-            Some(Err(e)) => return Err(Wait::Failed(e.to_string())),
-            None => {
-                if !waited {
-                    // Ahead of the title's boot-time pipelines (run 1114).
-                    place = b.compile.hurry(ticket);
-                }
-                waited = true;
-                if !said && start.elapsed() >= Duration::from_secs(1) {
-                    said = true;
-                    tracing::warn!(
-                        ticket = ticket.0,
-                        queued_at = ?place,
-                        "vk: a recording has waited 1 s for a pipeline (a title thread)"
-                    );
-                }
-                if let Some(limit) = limit {
-                    if limit < ticket_limit() && start.elapsed() >= limit {
-                        // The thread's budget, not the ticket's limit: the draw
-                        // goes, the recording stays (the job stays hurried).
-                        return Err(Wait::Busy);
-                    }
-                    if start.elapsed() >= ticket_limit() {
-                        count(C::Waits, 1);
-                        count_longest(start.elapsed().as_micros() as u64);
-                        return Err(Wait::TimedOut(format!(
-                            "no pipeline for ticket {} after {:?}",
-                            ticket.0,
-                            ticket_limit()
-                        )));
-                    }
-                }
-                // W39-2: woken by any publish (`VICTORY_VK_PIPE_HURRY_ALL`);
-                // `=0`, a plain sleep. The recording sees only this draw's
-                // pipeline: the list's later ones were queued when they
-                // were made, and each is hurried when its draw comes.
-                if victory_vk::shader::pipeline::hurry_all_on() {
-                    b.compile.park(Duration::from_micros(200));
-                } else {
-                    std::thread::sleep(Duration::from_micros(200));
-                }
-            }
-        }
-    }
 }
 
 // ---- Execute ----------------------------------------------------------

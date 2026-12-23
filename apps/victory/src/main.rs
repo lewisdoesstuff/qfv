@@ -256,12 +256,20 @@ enum Command {
         /// How many records at the queue's start are its core: when they are
         /// made the warm says so (`vk core ... ready`) and saves the blob.
         /// Default: the first list's `# core <n>` header (else half that
-        /// list), and with --all-compute every compute pipeline.
+        /// list), and with --all-compute the compute the game uses.
         #[arg(long, value_name = "N")]
         core: Option<usize>,
+        /// Where the further parts of the queue end, each started after the
+        /// one before (a child warm: its parent orders the queue).
+        #[arg(long, value_name = "N,N", value_delimiter = ',', hide = true)]
+        parts: Vec<usize>,
         /// Also every compute shader of the game's archive (shaders.rpf and
         /// the game folder's .exe and .dll files), no list needed: the
-        /// compute pipelines are the ones a cold start cannot wait for.
+        /// compute pipelines are the ones a cold start cannot wait for. The
+        /// runs' record (vk/vk-warm.txt) is a list too when it exists. The
+        /// compute the game has dispatched (vk/vk-used.txt; else the lists')
+        /// comes first and is the core; the rest comes after the recorded
+        /// graphics.
         /// With --dry-run, only counts them (saving any the cache lacks).
         #[arg(long)]
         all_compute: bool,
@@ -533,6 +541,7 @@ fn main() -> Result<()> {
             list,
             stop_file,
             core,
+            parts,
             all_compute,
             all_graphics,
             batch,
@@ -555,6 +564,7 @@ fn main() -> Result<()> {
                 lists: list,
                 stop_file,
                 core,
+                parts,
                 all_compute,
                 all_graphics,
                 batch,

@@ -31,6 +31,13 @@ pub const RECORD_FILE: &str = "vk-warm.txt";
 /// The PSO book vk runs write beside it: every graphics PSO the title
 /// creates (`p` records).
 pub const CREATED_FILE: &str = "vk-created.txt";
+/// The compute pipelines the title has dispatched, one `c` record each. The
+/// record names every compute shader there is: the title creates them all at
+/// its start and dispatches those its settings and place need.
+pub const USED_FILE: &str = "vk-used.txt";
+/// The line that says a [`USED_FILE`] list has seen the game played, not only
+/// its menus ([`proves_use`]).
+pub const PLAYED: &str = "# played";
 /// The containers' folder, in the library's folder.
 pub const CONTAINERS: &str = "containers";
 
@@ -237,6 +244,13 @@ pub fn core_marker(text: &str) -> Option<usize> {
                 .parse()
                 .ok()
         })
+}
+
+/// Whether the compute records of list `text` are those the game needs to
+/// play: it dispatched them, and was played in the world ([`PLAYED`]). A list
+/// of a run that ended in the menus knows too few.
+pub fn proves_use(text: &str) -> bool {
+    text.lines().any(|l| l.trim_end() == PLAYED)
 }
 
 /// Every container hash the readable ones of `records` name.

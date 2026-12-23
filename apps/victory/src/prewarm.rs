@@ -10,12 +10,14 @@
 //! asks for hundreds at once at the world load, the big ones take 2-3.5 s
 //! each in the driver, and past the wait budget dispatches are skipped
 //! (main 12-03, runs 1236-1239). Warming them first is the whole fix for a
-//! first start.
+//! first start. Once a run has said which of them the game dispatches
+//! (`vk/vk-used.txt`), those alone are the core (`warm::queue::build`).
 //!
 //! `VICTORY_PREWARM`:
-//! - `compute` (default): every compute pipeline, and the preset's core when
-//!   a preset is beside the exe (`presets/shaders/`); the game starts when
-//!   that core is made.
+//! - `compute` (default): the compute pipelines the game uses (every one until
+//!   a run has said which), and the core of the preset beside the exe
+//!   (`presets/shaders/`) or of the runs' record; the game starts when that
+//!   core is made.
 //! - `full`: the preset whole and the runs' own record too; the game starts
 //!   when all of it is made (or on Enter).
 //! - `all`: `full`, and every graphics PSO the game has created (the PSO

@@ -172,6 +172,13 @@ struct Batch {
     alone: bool,
 }
 
+impl Batch {
+    /// How many of its records are of the queue's first `end`.
+    fn before(&self, end: usize) -> usize {
+        self.records.iter().filter(|&&r| r < end).count()
+    }
+}
+
 /// What a child said it did, by place in its batch.
 #[derive(Debug, PartialEq, Eq)]
 struct Ran {
@@ -292,8 +299,10 @@ pub fn run(p: &Plan, hears: &Hears) -> Result<Ended> {
             .flat_map(|r| [p.queue.records[r].as_str(), "\n"])
             .collect();
         std::fs::write(&list, text).with_context(|| format!("writing {}", list.display()))?;
-        let core = records().take_while(|&r| r < p.queue.core).count();
-        run_child(p, &exe, &list, batch, core, jobs, tell)
+        // The queue's core and parts, as this child's records have them.
+        let core = batch.before(p.queue.core);
+        let parts: Vec<usize> = p.queue.parts.iter().map(|&end| batch.before(end)).collect();
+        run_child(p, &exe, &list, batch, (core, &parts), jobs, tell)
     });
     let _ = std::fs::remove_file(&list);
     ended
@@ -497,13 +506,14 @@ impl Watch {
 }
 
 /// One child warm of `list` (`batch`'s records, the first `core` of them the
-/// queue's core) on `jobs` threads. Ended when it hangs.
+/// queue's core, and where its further `parts` end) on `jobs` threads. Ended
+/// when it hangs.
 fn run_child(
     p: &Plan,
     exe: &Path,
     list: &Path,
     batch: &Batch,
-    core: usize,
+    (core, parts): (usize, &[usize]),
     jobs: usize,
     tell: &mut dyn FnMut(Told),
 ) -> Result<Ran> {
@@ -522,6 +532,11 @@ fn run_child(
         "--list".into(),
         list.into(),
     ];
+    if !parts.is_empty() {
+        let ends: Vec<String> = parts.iter().map(usize::to_string).collect();
+        args.push("--parts".into());
+        args.push(ends.join(",").into());
+    }
     if let Some(f) = p.stop_file {
         args.push("--stop-file".into());
         args.push(f.into());
@@ -653,6 +668,17 @@ mod tests {
         Hang,
         /// Only beside another.
         CrashInCompany,
+    }
+
+    #[test]
+    fn a_resumed_child_has_the_queues_parts() {
+        let batch = Batch {
+            records: vec![1, 4, 5, 8, 20],
+            alone: false,
+        };
+        // Core 0..5, then parts to 8, to 9 and the rest.
+        assert_eq!([5, 8, 9].map(|end| batch.before(end)), [2, 3, 4]);
+        assert_eq!((batch.before(0), batch.before(99)), (0, 5));
     }
 
     /// A child of the fake driver: `jobs` threads that start and end their

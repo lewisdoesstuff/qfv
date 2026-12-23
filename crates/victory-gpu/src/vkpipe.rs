@@ -802,6 +802,8 @@ pub(crate) struct GraphicsPso {
 pub(crate) struct VkPso {
     b: &'static Backend,
     pub(crate) kind: Kind,
+    /// A dispatch with it was noted ([`VkPso::note_dispatch`]).
+    dispatched: std::sync::atomic::AtomicBool,
 }
 
 impl VkPso {
@@ -824,6 +826,16 @@ impl VkPso {
         match self.kind {
             Kind::Compute(t, _) => Some(t),
             _ => None,
+        }
+    }
+
+    /// A dispatch with this compute PSO is recorded: its shader `cs` goes on
+    /// the list of those the title uses, once.
+    pub(crate) fn note_dispatch(&self, cs: &Shader) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.dispatched.load(Relaxed) && !self.dispatched.swap(true, Relaxed) {
+            #[cfg(windows)]
+            crate::pipeline::vk_warm::note_dispatched(cs);
         }
     }
 
@@ -1514,7 +1526,11 @@ pub(crate) fn make(shaders: &[Arc<Shader>], state: Option<PsoState>) -> Option<V
             Err(why) => refuse(why, shaders),
         },
     };
-    Some(VkPso { b, kind })
+    Some(VkPso {
+        b,
+        kind,
+        dispatched: Default::default(),
+    })
 }
 
 fn graphics_stages(

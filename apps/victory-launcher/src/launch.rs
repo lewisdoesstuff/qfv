@@ -268,10 +268,11 @@ pub fn prewarm_mode(mode: ShaderMode) -> Option<&'static str> {
 /// pipeline of the game's archive and the `lists` (the chosen list, then
 /// the runs' own record), in child batches that a driver crash cannot end
 /// and that resume where a stopped one got to (`--all-compute` batches by
-/// default). The first list's core and the compute are the core: "Launch
-/// Now" is offered when they are made. "Precompile everything"
-/// ([`ShaderMode::Full`]) adds `--all-graphics`: every graphics PSO the game
-/// has created (the PSO book) too.
+/// default). The first list's core and the compute the game is known to use
+/// (`victory warm` keeps count: `vk-used.txt`) are the core: "Launch Now" is
+/// offered when they are made, and the other compute comes last. "Precompile
+/// everything" ([`ShaderMode::Full`]) adds `--all-graphics`: every graphics
+/// PSO the game has created (the PSO book) too.
 pub fn prepare_args(
     s: &Settings,
     lists: &[PathBuf],

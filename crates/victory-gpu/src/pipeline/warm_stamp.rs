@@ -351,6 +351,9 @@ pub struct Done {
     /// Every compute pipeline of the shader archive (`warm --all-compute`)
     /// is made.
     pub compute: bool,
+    /// Those of them the game is known to use are (`warm --all-compute`'s
+    /// core): a start waits for no other.
+    pub used: bool,
     /// The core of a list (the records worth playing on) is made.
     pub core: bool,
     /// Every record of the lists is made.
@@ -366,6 +369,7 @@ impl Done {
     pub fn and(&self, o: &Done) -> Done {
         Done {
             compute: self.compute || o.compute,
+            used: self.used || o.used,
             core: self.core || o.core,
             lists: self.lists || o.lists,
             graphics: self.graphics.max(o.graphics),
@@ -396,6 +400,7 @@ impl Stamp {
         out.push_str(&format!("fingerprint {}\n", self.identity.fingerprint()));
         let yes = |b: bool| if b { "yes" } else { "no" };
         out.push_str(&format!("compute {}\n", yes(self.done.compute)));
+        out.push_str(&format!("compute-used {}\n", yes(self.done.used)));
         out.push_str(&format!("core {}\n", yes(self.done.core)));
         out.push_str(&format!("lists-done {}\n", yes(self.done.lists)));
         out.push_str(&format!(
@@ -438,6 +443,7 @@ impl Stamp {
             identity,
             done: Done {
                 compute: yes("compute"),
+                used: yes("compute-used"),
                 core: yes("core"),
                 lists: yes("lists-done"),
                 graphics: fields.get("graphics").and_then(|g| g.trim().parse().ok()),
@@ -465,7 +471,7 @@ impl Stamp {
 pub enum Require {
     /// Only that the stamp is for this exe, translation and card.
     Any,
-    /// And every compute pipeline of the archive made.
+    /// And the compute pipelines the game uses made (or every one).
     Compute,
     /// And a list's core made too.
     Full,
@@ -514,9 +520,11 @@ pub fn status(stamp: Option<&Stamp>, now: &Identity, require: Require) -> Status
         };
     };
     let mut reasons = now.changes_since(&stamp.identity);
-    if require != Require::Any && !stamp.done.compute {
-        reasons
-            .push("not every compute pipeline is warmed yet (victory warm --all-compute)".into());
+    if require != Require::Any && !stamp.done.compute && !stamp.done.used {
+        reasons.push(
+            "the compute pipelines the game uses are not all warmed yet (victory warm --all-compute)"
+                .into(),
+        );
     }
     if require == Require::Full && !stamp.done.core && !stamp.done.lists {
         reasons.push("no list's core is warmed yet (victory warm --list)".into());
@@ -604,6 +612,7 @@ mod tests {
             identity: id("rtx driver 1"),
             done: Done {
                 compute: true,
+                used: true,
                 core: false,
                 lists: false,
                 graphics: None,
@@ -614,6 +623,9 @@ mod tests {
         let text = s.render();
         assert!(text.contains("\nversion 2\n"), "{text}");
         assert!(text.contains("\ngraphics no\n"), "{text}");
+        // A stamp from before `compute-used` still reads.
+        let old = Stamp::parse(&text.replace("compute-used yes\n", "")).unwrap();
+        assert!(old.done.compute && !old.done.used);
         assert_eq!(Stamp::parse(&text), Some(s.clone()));
         // CRLF (a stamp copied around by hand) reads the same.
         assert_eq!(Stamp::parse(&text.replace('\n', "\r\n")), Some(s.clone()));
@@ -703,9 +715,7 @@ mod tests {
             identity: id("driver 1"),
             done: Done {
                 compute: true,
-                core: false,
-                lists: false,
-                graphics: None,
+                ..Done::default()
             },
             ..Stamp::default()
         };
@@ -759,6 +769,18 @@ mod tests {
         };
         let s = status(Some(&bare), &now, Require::Compute);
         assert!(!s.fresh && s.reasons[0].contains("compute"));
+        // A warm stopped at its core: the compute the game uses is enough.
+        let core = Stamp {
+            done: Done {
+                used: true,
+                core: true,
+                ..Done::default()
+            },
+            ..warmed.clone()
+        };
+        assert!(status(Some(&core), &now, Require::Compute).fresh);
+        assert!(status(Some(&core), &now, Require::Full).fresh);
+        assert!(!status(Some(&core), &now, Require::All).fresh);
         // The stamp is there, the pipelines are not.
         let dir = std::env::temp_dir().join(format!("victory-stamp-gone-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("vk")).unwrap();
@@ -810,8 +832,7 @@ mod tests {
             Done {
                 compute: true,
                 core: true,
-                lists: false,
-                graphics: None,
+                ..Done::default()
             }
         );
         // A later warm without --all-graphics keeps an earlier one's count.

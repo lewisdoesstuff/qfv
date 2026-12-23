@@ -48,7 +48,10 @@ use crate::error::{Error, Result};
 /// The largest push block (Vulkan's guaranteed `maxPushConstantsSize`).
 const MAX_PUSH: u32 = 256;
 
+mod age;
 mod warm;
+pub use age::{EVICT_S_DEFAULT, EVICT_UNUSED_S_DEFAULT, WaitOnce};
+use age::{EvictAge, FrameClock, evict_times, frames_alone};
 use warm::PrimeSeen;
 pub use warm::{PrimeReport, Primed, Warmed};
 
@@ -1058,6 +1061,8 @@ struct Slot {
     /// Set once `fast` was moved into `Shared::retire_fast`, so `teardown`
     /// never destroys it a second time.
     fast_retired: AtomicBool,
+    /// The draws' one wait for this pipeline ([`CompilePool::wait_left`]).
+    waited: WaitOnce,
 }
 
 /// A library made once and shared by every pipeline whose key it fits.
@@ -1413,6 +1418,8 @@ struct Shared {
     /// Superseded `slot.fast` pipelines awaiting deferred `vkDestroyPipeline`:
     /// `(published_at_frame, handle)`.
     retire_fast: Mutex<Vec<(u64, vk::Pipeline)>>,
+    /// When the frames were, for the eviction's ages.
+    clock: Mutex<FrameClock>,
     /// Running totals for logging (`fast_destroyed`, `libs_destroyed`, `evicted`, `mono_hits`).
     trimmed_fast: AtomicU64,
     trimmed_libs: AtomicU64,
@@ -1525,6 +1532,7 @@ impl Shared {
     fn publish(&self, id: u64, r: Result<Pipeline>) {
         if let Some(slot) = self.slot(id) {
             let _ = slot.fast.set(r);
+            slot.waited.clear();
         }
         self.wake();
     }
@@ -1541,6 +1549,7 @@ impl Shared {
             let prev = slot.live_opt.swap(p.pipeline.as_raw(), Ordering::AcqRel);
             slot.evicted.store(false, Ordering::Release);
             slot.recreating.store(false, Ordering::Release);
+            slot.waited.clear();
             if prev != 0 {
                 lock(&self.retire_fast).push((f, vk::Pipeline::from_raw(prev)));
             }
@@ -1844,6 +1853,7 @@ impl CompilePool {
             queues: Mutex::new(Queues::default()),
             frame: AtomicU64::new(0),
             retire_fast: Mutex::new(Vec::new()),
+            clock: Mutex::default(),
             trimmed_fast: AtomicU64::new(0),
             trimmed_libs: AtomicU64::new(0),
             evicted_total: AtomicU64::new(0),
@@ -2002,6 +2012,17 @@ impl CompilePool {
             return None;
         }
         slot.fast.get().cloned()
+    }
+
+    /// What is left of the one wait of `limit` a recording gives `t`'s
+    /// pipeline, on whatever thread and in whatever frame; it begins with the
+    /// first call and starts over when the pipeline is made or evicted.
+    /// `None`: it is over (the draw is skipped at once).
+    pub fn wait_left(&self, t: Ticket, limit: Duration) -> Option<Duration> {
+        let Some(slot) = self.shared.slot(t.0) else {
+            return Some(limit);
+        };
+        slot.waited.left(crate::pace::now_ns(), limit)
     }
 
     /// Moves `t`'s first-pipeline job ahead of every other queued job: a
@@ -2165,7 +2186,9 @@ impl CompilePool {
         // [`EVICT_FRAMES_DEFAULT`] since W39-2, was 1200 in runs 2072..2089; 0
         // disables). Evicted handles go into `retire_fast` and are destroyed
         // `retire_frames` later; if needed again, `get()` recreates them from
-        // `VkPipelineCache`.
+        // `VkPipelineCache`. A pipeline must also have gone unused for
+        // [`EVICT_S_DEFAULT`] seconds (`VICTORY_VK_PIPE_EVICT_S`): menus run
+        // at 1,000 fps. Only a card out of memory goes by frames alone.
         static EVICT_FRAMES_ENV: OnceLock<Option<String>> = OnceLock::new();
         let evict_frames = evict_frames_with_default(
             EVICT_FRAMES_ENV
@@ -2196,6 +2219,20 @@ impl CompilePool {
         }
         let mut newly_evicted = 0u64;
         if evict_frames > 0 && frame > 0 && frame % 60 == 0 {
+            static EVICT_S: OnceLock<(Duration, Duration)> = OnceLock::new();
+            let &(used_time, unused_time) = EVICT_S.get_or_init(|| {
+                evict_times(std::env::var("VICTORY_VK_PIPE_EVICT_S").ok().as_deref())
+            });
+            let now = Instant::now();
+            let mut clock = lock(&sh.clock);
+            clock.mark(frame, now, used_time);
+            let short = frames_alone(crate::mem::tight_vram(), crate::mem::vram_pressure());
+            let age = |frames, time| EvictAge {
+                frames,
+                time: if short { Duration::ZERO } else { time },
+            };
+            let used_age = age(evict_frames, used_time);
+            let unused_age = age(evict_unused_frames, unused_time);
             let count = sh.next.load(Ordering::Relaxed) as usize;
             let mut to_retire = Vec::new();
             for chunk_idx in 0..count.div_ceil(CHUNK) {
@@ -2212,13 +2249,14 @@ impl CompilePool {
                     }
                     let last = slot.last_used.load(Ordering::Relaxed);
                     let age = if slot.asked.load(Ordering::Relaxed) {
-                        evict_frames
+                        used_age
                     } else {
-                        evict_unused_frames
+                        unused_age
                     };
-                    if frame >= last.saturating_add(age) {
+                    if clock.old(last, frame, now, age) {
                         let old_raw = slot.live_opt.swap(0, Ordering::AcqRel);
                         if old_raw != 0 {
+                            slot.waited.clear();
                             slot.evicted.store(true, Ordering::Release);
                             to_retire.push((frame, vk::Pipeline::from_raw(old_raw)));
                         }

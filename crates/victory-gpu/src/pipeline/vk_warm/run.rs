@@ -133,6 +133,9 @@ pub struct Control<'a> {
     /// The first `core` records of the list (its order is the priority) are
     /// the ones worth playing on; 0: none named.
     pub core: usize,
+    /// Where each further part of the list ends (ascending, from `core` up): a
+    /// part is started after the one before it. Empty: the core, then the rest.
+    pub parts: &'a [usize],
     /// About every two seconds, and once more when the core is made.
     pub made: &'a dyn Fn(Made),
     /// Every start and end of a record, as it happens (a child warm's
@@ -146,6 +149,7 @@ impl Control<'_> {
         Control {
             stop: &|| false,
             core: 0,
+            parts: &[],
             made: &|_| {},
             journal: None,
         }
@@ -158,7 +162,8 @@ impl Control<'_> {
 struct Item {
     /// By their place in the list.
     records: Vec<usize>,
-    core: bool,
+    /// The part of the list it is in: 0 is the core.
+    part: usize,
     /// The size of its containers, in bytes.
     cost: u64,
 }
@@ -181,17 +186,19 @@ fn pso_of(line: &str) -> &str {
 }
 
 /// The items of `lines`, in the list's order (an item stands where its
-/// first record does). `size`: a container's bytes, by its hash.
-fn items(lines: &[&str], core: usize, size: &dyn Fn(&str) -> u64) -> Vec<Item> {
+/// first record does). `ends`: where the core and each further part of the
+/// list end. `size`: a container's bytes, by its hash.
+fn items(lines: &[&str], ends: &[usize], size: &dyn Fn(&str) -> u64) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
-    let mut of: HashMap<(bool, &str), usize> = HashMap::new();
+    let mut of: HashMap<(usize, &str), usize> = HashMap::new();
     for (at, line) in lines.iter().enumerate() {
-        let (stages, core) = (stages_of(line), at < core);
-        if let Some(&i) = of.get(&(core, stages)) {
+        let stages = stages_of(line);
+        let part = ends.iter().filter(|&&end| end <= at).count();
+        if let Some(&i) = of.get(&(part, stages)) {
             out[i].records.push(at);
             continue;
         }
-        of.insert((core, stages), out.len());
+        of.insert((part, stages), out.len());
         let cost = stages
             .split(',')
             .filter_map(|s| s.split_once(':'))
@@ -199,25 +206,24 @@ fn items(lines: &[&str], core: usize, size: &dyn Fn(&str) -> u64) -> Vec<Item> {
             .sum();
         out.push(Item {
             records: vec![at],
-            core,
+            part,
             cost,
         });
     }
     out
 }
 
-/// The order `items` are started in: the core first; within the core, and
-/// within the rest, the costliest 3 in 10 are dealt out evenly over the first
+/// The order `items` are started in: part by part, the core first; within
+/// a part, the costliest 3 in 10 are dealt out evenly over the first
 /// 6 in 10 (the costliest of them first) and the others keep the list's
 /// order. So nothing long starts near the end, the long ones do not all run
 /// at once (a big compile takes hundreds of MB), and the count of records
 /// made grows evenly.
 fn order(items: &[Item]) -> Vec<usize> {
     let mut out = Vec::with_capacity(items.len());
-    for core in [true, false] {
-        let part: Vec<usize> = (0..items.len())
-            .filter(|&i| items[i].core == core)
-            .collect();
+    let parts = items.iter().map(|i| i.part + 1).max().unwrap_or(0);
+    for p in 0..parts {
+        let part: Vec<usize> = (0..items.len()).filter(|&i| items[i].part == p).collect();
         let mut big = part.clone();
         big.sort_by_key(|&i| (std::cmp::Reverse(items[i].cost), i));
         big.truncate(part.len() * 3 / 10);
@@ -511,7 +517,7 @@ fn ram() -> Option<(u64, u64)> {
 /// a preset) into the driver's cache and sees it saved. The containers come
 /// from the library's `containers/` folder (the caller fills in any the list
 /// names that it lacks). The list's core records are started before the
-/// rest ([`order`]). `progress` is called about every two seconds with
+/// rest, and that part by part ([`order`]). `progress` is called about every two seconds with
 /// (ended, total, being made); `ctl` can stop the warm early and hears of the
 /// core records ([`Control`]). Needs `VICTORY_BACKEND=vk` and the library
 /// folder set.
@@ -536,7 +542,10 @@ pub fn run(
             .entry(hash.to_owned())
             .or_insert_with(|| vk_list::container_bytes(&dir, hash))
     };
-    let items = items(&lines, core, &size);
+    let ends: Vec<usize> = std::iter::once(core)
+        .chain(ctl.parts.iter().copied())
+        .collect();
+    let items = items(&lines, &ends, &size);
     let order = order(&items);
     // `VICTORY_VK_COMPILE_THREADS` (`victory warm --jobs` sets it), else one
     // a logical processor, 4 to 24 (`victory_mem::cpu`); never more than the
@@ -682,20 +691,15 @@ mod tests {
             "p\tvertex:0000000000000001,pixel:0000000000000002\tBB",
             "g\tvertex:0000000000000001\tAA\t28\t0\t1\t0",
         ];
-        let got = items(&lines, 0, &cost);
+        let got = items(&lines, &[0], &cost);
         let what: Vec<_> = got.iter().map(|i| (i.records.clone(), i.cost)).collect();
         assert_eq!(what, [(vec![0, 2], 3), (vec![1], 3), (vec![3], 1)]);
         // Not across the core's end: the core waits for nothing else.
-        let got = items(&lines, 2, &cost);
-        let what: Vec<_> = got.iter().map(|i| (i.records.clone(), i.core)).collect();
+        let got = items(&lines, &[2], &cost);
+        let what: Vec<_> = got.iter().map(|i| (i.records.clone(), i.part)).collect();
         assert_eq!(
             what,
-            [
-                (vec![0], true),
-                (vec![1], true),
-                (vec![2], false),
-                (vec![3], false)
-            ]
+            [(vec![0], 0), (vec![1], 0), (vec![2], 1), (vec![3], 1)]
         );
     }
 
@@ -706,7 +710,7 @@ mod tests {
             .collect();
         let lines = computes(&costs);
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let items = items(&lines, 0, &cost);
+        let items = items(&lines, &[0], &cost);
         let o = order(&items);
         // Each once.
         let mut sorted = o.clone();
@@ -722,9 +726,15 @@ mod tests {
                 .all(|w| w.iter().any(|&i| items[i].cost < 1000))
         );
         // The core is started before the rest, whatever it costs.
-        let items = super::items(&lines, 30, &cost);
+        let items = super::items(&lines, &[30], &cost);
         let o = order(&items);
-        assert!(o[..30].iter().all(|&i| items[i].core));
+        assert!(o[..30].iter().all(|&i| items[i].part == 0));
+        // And so is each further part, before the next.
+        let items = super::items(&lines, &[30, 50, 70], &cost);
+        let parts: Vec<usize> = order(&items).iter().map(|&i| items[i].part).collect();
+        assert!(parts.is_sorted());
+        let of = |p| parts.iter().filter(|&&x| x == p).count();
+        assert_eq!([of(0), of(1), of(2), of(3)], [30, 20, 20, 30]);
         assert!(order(&[]).is_empty());
     }
 

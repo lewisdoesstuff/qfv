@@ -24,6 +24,12 @@
 //! translation, root layouts and keys) into the driver's cache, and saves its
 //! blob, which the next run loads.
 //!
+//! A compute pipeline is asked for when the title creates it, and it creates
+//! all 2,734 at its start: the record does not tell which ones it needs. So
+//! the first dispatch of each is noted too ([`note_dispatched`],
+//! `vk/vk-used.txt`), and that the game was played ([`note_world_frame`]):
+//! `victory warm --all-compute` makes those first.
+//!
 //! The PSO book (full precompile, 12-13): a run also records every graphics
 //! PSO the title creates, drawn or not ([`note_created`]: `p` lines in
 //! `vk/vk-created.txt`, [`vk_list::CREATED_FILE`]; the title creates ~50-84k
@@ -44,7 +50,7 @@ use victory_decode::pso::PsoState;
 
 use super::Shader;
 
-use super::vk_list::{CONTAINERS, CREATED_FILE, RECORD_FILE};
+use super::vk_list::{CONTAINERS, CREATED_FILE, PLAYED, RECORD_FILE, USED_FILE};
 
 mod run;
 pub use run::{Control, Journal, Made, Report, run};
@@ -57,6 +63,40 @@ enum Body {
     /// A PSO the title created: its `p` line for the book, made and
     /// deduplicated on the writer's thread.
     Created(PsoState),
+    /// A compute pipeline's first dispatch: its line for the used list,
+    /// deduplicated by the writer.
+    Used(String),
+    /// The game has been played for a while.
+    Played,
+}
+
+/// The used list ([`USED_FILE`]) as the writer has it.
+struct Used {
+    path: PathBuf,
+    /// Its lines, read at the first note.
+    seen: Option<HashSet<String>>,
+    out: Option<std::fs::File>,
+}
+
+impl Used {
+    fn new(path: PathBuf) -> Used {
+        Used {
+            path,
+            seen: None,
+            out: None,
+        }
+    }
+
+    /// Adds `line` if the list lacks it.
+    fn add(&mut self, line: &str) {
+        let seen = self.seen.get_or_insert_with(|| {
+            let text = std::fs::read_to_string(&self.path).unwrap_or_default();
+            text.lines().map(str::to_owned).collect()
+        });
+        if !seen.contains(line) && append(&mut self.out, &self.path, line).is_ok() {
+            seen.insert(line.to_owned());
+        }
+    }
 }
 
 /// A record to write and the containers it names.
@@ -128,6 +168,7 @@ fn recorder() -> Option<&'static Mutex<Recorder>> {
             let (vk_dir, containers) = dirs()?;
             let file = vk_dir.join(RECORD_FILE);
             let book = vk_dir.join(CREATED_FILE);
+            let mut used = Used::new(vk_dir.join(USED_FILE));
             let seen: HashSet<String> = std::fs::read_to_string(&file)
                 .unwrap_or_default()
                 .lines()
@@ -148,6 +189,14 @@ fn recorder() -> Option<&'static Mutex<Recorder>> {
                     while let Ok(note) = rx.recv() {
                         let (line, created) = match note.body {
                             Body::Line(line) => (line, false),
+                            Body::Used(line) => {
+                                used.add(&line);
+                                continue;
+                            }
+                            Body::Played => {
+                                used.add(PLAYED);
+                                continue;
+                            }
                             Body::Created(state) => {
                                 let line = format!(
                                     "p\t{}\t{}",
@@ -248,6 +297,36 @@ pub(crate) fn note_compute(shaders: &[Arc<Shader>]) {
     send(format!("c\t{}", stages(shaders)), shaders);
 }
 
+/// Compute shader `cs` is dispatched for the first time (the caller asks once
+/// a pipeline).
+pub(crate) fn note_dispatched(cs: &Shader) {
+    let Some(r) = recorder() else { return };
+    let r = r.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = r.tx.send(Note {
+        body: Body::Used(format!("c\t{}:{}", cs.stage, cs.hash)),
+        shaders: Vec::new(),
+    });
+}
+
+/// World frames after which a run's dispatches say what playing needs: some
+/// ten seconds or more, so not a run that ended as the world came up.
+const PLAYED_FRAMES: u64 = 600;
+
+/// A frame of the world (500 draws or more) was presented.
+pub(crate) fn note_world_frame() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    if FRAMES.load(Relaxed) >= PLAYED_FRAMES || FRAMES.fetch_add(1, Relaxed) + 1 != PLAYED_FRAMES {
+        return;
+    }
+    let Some(r) = recorder() else { return };
+    let r = r.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = r.tx.send(Note {
+        body: Body::Played,
+        shaders: Vec::new(),
+    });
+}
+
 /// A graphics pipeline asked of the pool at a draw, with the formats bound.
 pub(crate) fn note_graphics(
     shaders: &[Arc<Shader>],
@@ -334,6 +413,27 @@ mod tests {
             }
             _ => panic!("no book record"),
         }
+    }
+
+    #[test]
+    fn the_used_list_has_each_dispatch_once_and_says_when_it_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USED_FILE);
+        let read = || std::fs::read_to_string(&path).unwrap();
+        let mut run = Used::new(path.clone());
+        run.add("c\tcompute:01");
+        run.add("c\tcompute:01");
+        // Only the menus so far.
+        assert!(!vk_list::proves_use(&read()));
+        drop(run);
+        // The next run goes on with the same list.
+        let mut run = Used::new(path.clone());
+        for line in ["c\tcompute:01", PLAYED, "c\tcompute:02", PLAYED] {
+            run.add(line);
+        }
+        assert_eq!(read(), "c\tcompute:01\n# played\nc\tcompute:02\n");
+        assert!(vk_list::proves_use(&read()));
+        assert_eq!(vk_list::records(&read()).count(), 2);
     }
 
     #[test]

@@ -1,10 +1,11 @@
 //! `victory warm`: compiles the Vulkan pipelines the last runs recorded
 //! (`vk/vk-warm.txt`, or `--list`s), and with `--all-compute` every compute
-//! shader of the game's archive, into the driver's pipeline cache, with the
-//! title not running (`victory_gpu::pipeline::warm_vk`); in a child process
-//! ([`batch`]), so a driver crash or hang cannot end it. When it
-//! is done (or its core is) it writes the stamp `vk/warm-stamp.txt`, which
-//! `--status` compares with now (`warm_stamp`).
+//! shader of the game's archive too (those the game uses first), into the
+//! driver's pipeline cache, with the title not running
+//! (`victory_gpu::pipeline::warm_vk`); in a child process ([`batch`]), so a
+//! driver crash or hang cannot end it. When it is done (or its core is) it
+//! writes the stamp `vk/warm-stamp.txt`, which `--status` compares with now
+//! (`warm_stamp`).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,17 +28,20 @@ pub struct Options {
     /// Skip the running-game refusal (the caller checked).
     pub force: bool,
     /// The pipeline lists to compile (presets, `.txt` or `.txt.gz`, or a
-    /// run's record), in order; none: the runs' record, unless
-    /// `all_compute`.
+    /// run's record), in order; none: the runs' record. With `all_compute` the
+    /// record is read too where there is one.
     pub lists: Vec<PathBuf>,
     /// A file whose appearance asks the warm to stop where it is: what is
     /// made is saved, and the command ends normally (`victory-launcher`'s
     /// "Stop Warm & Play Now").
     pub stop_file: Option<PathBuf>,
     /// The number of records at the queue's start that are its core
-    /// (default: the first list's core, and every compute pipeline the
-    /// archive adds).
+    /// (default: the first list's core, and with `all_compute` the compute the
+    /// game uses: `queue::build`).
     pub core: Option<usize>,
+    /// Where the queue's parts after the core end (a child warm: its parent
+    /// ordered the queue).
+    pub parts: Vec<usize>,
     /// Every compute shader of the archive too (`--all-compute`).
     pub all_compute: bool,
     /// Every graphics PSO of the PSO book too (`--all-graphics`,
@@ -97,7 +101,7 @@ pub fn status(o: &Options) -> Result<bool> {
             say!(
                 "stamp        {} (written {age} s ago; compute {}, core {}, lists {}, graphics {})",
                 warm_stamp::path(&dir).display(),
-                yes(s.done.compute),
+                compute_said(&s.done),
                 yes(s.done.core),
                 yes(s.done.lists),
                 graphics(s.done.graphics)
@@ -120,6 +124,15 @@ pub fn status(o: &Options) -> Result<bool> {
 
 fn yes(b: bool) -> &'static str {
     if b { "yes" } else { "no" }
+}
+
+/// The stamp's compute as said: all of it, what the game uses, or not.
+fn compute_said(d: &Done) -> &'static str {
+    match (d.compute, d.used) {
+        (true, _) => "yes",
+        (_, true) => "what is used",
+        _ => "no",
+    }
 }
 
 /// The stamp's `graphics` as said: `no`, or the book records primed.
@@ -159,19 +172,29 @@ pub fn run(o: Options) -> Result<()> {
     run_vk(&o, &cfg, &dir)
 }
 
-/// The lists to read: `--list`s, else the runs' record unless
-/// `--all-compute` (which needs none); then, with `--all-graphics`, the PSO
-/// book when there is one.
+/// The lists to read: the `--list`s, else the runs' record. With
+/// `--all-compute` the record and the list of what the game dispatched too,
+/// where there are such (it needs neither). Then, with `--all-graphics`, the
+/// PSO book when there is one.
 fn list_files(o: &Options, dir: &Path) -> Vec<PathBuf> {
     use victory_gpu::pipeline::vk_list;
-    let mut files = if !o.lists.is_empty() || o.all_compute {
-        o.lists.clone()
-    } else {
-        vec![dir.join("vk").join(vk_list::RECORD_FILE)]
+    let ours = |name: &str| dir.join("vk").join(name);
+    let mut files = o.lists.clone();
+    let mut add = |file: PathBuf| {
+        if file.is_file() && !files.iter().any(|f| same_dir(f, &file)) {
+            files.push(file);
+        }
     };
-    let book = book_path(dir);
-    if o.all_graphics && book.is_file() && !files.iter().any(|f| same_dir(f, &book)) {
-        files.push(book);
+    if o.all_compute {
+        add(ours(vk_list::RECORD_FILE));
+        add(ours(vk_list::USED_FILE));
+    }
+    if o.all_graphics {
+        add(book_path(dir));
+    }
+    if o.lists.is_empty() && !o.all_compute {
+        // Named even where it is missing: the warm says so.
+        files.insert(0, ours(vk_list::RECORD_FILE));
     }
     files
 }
@@ -215,8 +238,11 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
             containers.display()
         );
         wanted.extend(missing);
-        // The book is never a core: it is the rest of the game's PSOs.
-        let core = if same_dir(&file, &book_path(dir)) {
+        // Neither the book (the rest of the game's PSOs) nor the used list
+        // (whose records are all in the core as they are) has a core.
+        let used = vk_list::proves_use(&text);
+        let named = |name: &str| same_dir(&file, &dir.join("vk").join(name));
+        let core = if named(vk_list::CREATED_FILE) || named(vk_list::USED_FILE) {
             0
         } else {
             core_records(None, vk_list::core_marker(&text), records.len())
@@ -225,6 +251,7 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
             name: file_name(&file),
             records,
             core,
+            used,
         });
     }
     let jobs = o.jobs.unwrap_or_else(cores);
@@ -248,6 +275,7 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
                 o.all_compute,
                 &wanted,
                 &containers,
+                jobs.min(SAVERS),
                 &mut scan,
                 &|p, b| save_atomically(p, b),
                 &|l| say!("{l}"),
@@ -270,7 +298,11 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
         }
     }
     let bad = queue::read_bad(dir);
-    let mut q = queue::build(&lists, &compute, o.all_compute, &bad, o.core);
+    let size = |hash: &str| vk_list::container_bytes(&containers, hash);
+    let mut q = queue::build(&lists, &compute, o.all_compute, &bad, o.core, &size);
+    if o.journal {
+        q.parts = o.parts.clone();
+    }
     // A child's list is a queue already.
     if !o.journal && std::env::var("VICTORY_VK_WARM_PRIME").map_or(true, |v| v.trim() != "0") {
         let book = book_path(dir);
@@ -291,6 +323,18 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
             vk_list::hashes(records.clone()).len(),
             q.extra_compute,
             q.repeats
+        );
+    }
+    if o.all_compute {
+        let all = q.records.iter().filter(|r| r.starts_with("c\t")).count();
+        say!(
+            "vk compute   {} of {all} come first: {}",
+            q.used_compute,
+            if q.seen_used {
+                "the game has dispatched them"
+            } else {
+                "no run has said yet which ones the game dispatches"
+            }
         );
     }
     let check = vk_list::check(records, &mut stock);
@@ -334,7 +378,7 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
                 Ok(_) => say!(
                     "vk stamp     {} (compute {}, core {}, lists {}, graphics {})",
                     warm_stamp::path(dir).display(),
-                    yes(done.compute),
+                    compute_said(&done),
                     yes(done.core),
                     yes(done.lists),
                     graphics(done.graphics)
@@ -347,6 +391,7 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     // What the stamp may say once the core, or all, is made.
     let at_core = Done {
         compute: o.all_compute && q.compute_in_core,
+        used: o.all_compute && q.used_in_core,
         core: has_lists,
         lists: false,
         graphics: None,
@@ -357,6 +402,7 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     let book_records = created + q.covered;
     let at_end = Done {
         compute: o.all_compute,
+        used: o.all_compute,
         core: has_lists,
         lists: has_lists,
         graphics: o
@@ -409,6 +455,7 @@ fn run_here(o: &Options, q: &queue::Queue, stamp: &dyn Fn(Done), at_core: &Done)
         journal: o.journal.then_some(&tell),
         stop: &stop,
         core,
+        parts: &q.parts,
         made: &|m| {
             say!("{}", made_line(&m));
             if m.core_ready && m.saved_blob.is_some() {
@@ -611,9 +658,13 @@ fn shader_sources(o: &Options, cfg: &victory_core::Config) -> Vec<PathBuf> {
     out
 }
 
+/// Threads that save an archive's containers. More are no faster: they wait
+/// for the file system.
+const SAVERS: usize = 8;
+
 /// Writes `bytes` to `path` through a temporary file beside it, so a
 /// cancelled warm never leaves half a container.
-fn save_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn save_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
@@ -758,6 +809,57 @@ mod tests {
         assert_eq!(core_records(Some(500), None, 100), 100);
         assert_eq!(core_records(None, Some(500), 100), 100);
         assert_eq!(core_records(None, None, 0), 0);
+    }
+
+    fn options(all_compute: bool, all_graphics: bool, lists: &[&Path]) -> Options {
+        Options {
+            out: None,
+            rpf: None,
+            no_rpf: false,
+            jobs: None,
+            dry_run: false,
+            force: false,
+            lists: lists.iter().map(|l| l.to_path_buf()).collect(),
+            stop_file: None,
+            core: None,
+            parts: Vec::new(),
+            all_compute,
+            all_graphics,
+            batch: None,
+            hang: Duration::from_secs(180),
+            no_stamp: false,
+            journal: false,
+            status: false,
+            require: Require::Compute,
+        }
+    }
+
+    #[test]
+    fn all_compute_reads_the_runs_lists_where_there_are_any() {
+        let dir = test_dir("lists");
+        let vk = dir.path().join("vk");
+        std::fs::create_dir_all(&vk).unwrap();
+        let [record, used, book, preset] =
+            ["vk-warm.txt", "vk-used.txt", "vk-created.txt", "p.txt"].map(|n| vk.join(n));
+        let files = |c, g, lists: &[&Path]| list_files(&options(c, g, lists), dir.path());
+        // Nothing recorded yet: compute needs no list, a plain warm its record.
+        assert!(files(true, true, &[]).is_empty());
+        assert_eq!(files(false, false, &[]), std::slice::from_ref(&record));
+        for f in [&record, &used, &book, &preset] {
+            std::fs::write(f, "").unwrap();
+        }
+        let all = [record.clone(), used.clone()];
+        assert_eq!(files(true, false, &[]), all);
+        // After the lists asked for, and each once.
+        let want = [preset.clone(), record.clone(), used.clone(), book.clone()];
+        assert_eq!(files(true, true, &[&preset, &record]), want);
+        assert_eq!(files(true, true, &[&preset]), want);
+        // Without --all-compute only what is asked for.
+        assert_eq!(
+            files(false, false, &[&preset]),
+            std::slice::from_ref(&preset)
+        );
+        assert_eq!(files(false, true, &[]), [record, book]);
     }
 
     #[test]
