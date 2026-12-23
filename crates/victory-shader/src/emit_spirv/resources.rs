@@ -468,7 +468,8 @@ fn ensure_heap_ssbo_wide_var(ctx: &mut EmitCtx<'_>) -> u32 {
 /// one set and binding take the descriptor's type each; the heap's `u64[]` view does too).
 /// Not `Aliased`: a constant buffer does not change while a program reads it (D3D12), and
 /// nothing is written through this view, so its loads may be cached and reordered (the
-/// microbench's mode 5, `victory_vk::bench_cbv`).
+/// microbench's mode 5, `victory_vk::bench_cbv`). [`without_read_only_heap`] takes `NonWritable` back
+/// where it does harm.
 fn ensure_heap_ssbo_v4_var(ctx: &mut EmitCtx<'_>) -> u32 {
     if let Some(&v) = ctx.bounded_vars.get(&HEAP_V4_VAR) {
         return v;
@@ -484,6 +485,50 @@ fn ensure_heap_ssbo_v4_var(ctx: &mut EmitCtx<'_>) -> u32 {
     ctx.w.decorate(var, spv::DEC_NON_WRITABLE, &[]);
     ctx.bounded_vars.insert(HEAP_V4_VAR, var);
     var
+}
+
+/// Whether the program both writes buffers of the heap and reads such through the `u32[]` view,
+/// with constant buffer rows read through the `uvec4[]` one: [`without_read_only_heap`]'s case.
+pub(crate) fn heap_rows_beside_writes(ctx: &EmitCtx<'_>) -> bool {
+    ctx.heap_read && ctx.heap_written && ctx.bounded_vars.contains_key(&HEAP_V4_VAR)
+}
+
+/// Takes `NonWritable` from the heap's `uvec4[]` view in a finished module, where the program
+/// both writes buffers of the heap and reads such through the other views. NVIDIA's compiler
+/// (595.99) takes the word for the whole binding: a read through the `u32[]` view may then give
+/// what the buffer held before a write of the same invocation (`ssa::card`'s made-up programs
+/// show it, in 5 of 150). Done last, for the passes may know that constant buffers stay as they
+/// are.
+pub(crate) fn without_read_only_heap(mut words: Vec<u32>) -> Vec<u32> {
+    // (decoration, target, and its literal: every one stands before the first function)
+    let mut marks = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let (op, len) = (words[at] as u16, (words[at] >> 16) as usize);
+        if op == spv::OP_FUNCTION || len == 0 {
+            break;
+        }
+        if op == spv::OP_DECORATE {
+            let literal = (len > 3).then(|| words[at + 3]);
+            marks.push((at, words[at + 1], words[at + 2], literal));
+        }
+        at += len;
+    }
+    let has = |var, kind, literal| {
+        marks
+            .iter()
+            .any(|m| (m.1, m.2, m.3) == (var, kind, literal))
+    };
+    let last_first = marks.iter().rev();
+    for &(at, var, kind, _) in last_first {
+        if kind == spv::DEC_NON_WRITABLE
+            && has(var, spv::DEC_DESCRIPTOR_SET, Some(HEAP_SET))
+            && has(var, spv::DEC_BINDING, Some(0))
+        {
+            words.drain(at..at + 3);
+        }
+    }
+    words
 }
 
 /// Set 0 binding 0 as `Block { uvec4[4096] }[]` uniform buffers (CBVs).
@@ -948,6 +993,19 @@ enum Access {
     },
 }
 
+impl Access {
+    /// Whether it is to a buffer of the view heap (set 0 binding 0).
+    fn of_heap(&self) -> bool {
+        matches!(
+            self,
+            Access::Ssbo {
+                heap_idx: Some(_),
+                ..
+            }
+        )
+    }
+}
+
 /// Byte offset of an access: `index * stride + elementOffset` (stride 1 for raw views).
 fn byte_offset(
     ctx: &mut EmitCtx<'_>,
@@ -1310,6 +1368,7 @@ fn buffer_load(
     let byte = byte_offset(ctx, &handle, args[2], args[3])?;
     let wpe = elem.words();
     let access = begin_access(ctx, &handle, byte, false, fname)?;
+    ctx.heap_read |= access.of_heap();
     for c in 0..4u32 {
         if mask >> c & 1 == 0 {
             continue;
@@ -1363,6 +1422,7 @@ fn buffer_store(ctx: &mut EmitCtx<'_>, fname: &str, args: &[V]) -> Result<(), St
     let byte = byte_offset(ctx, &handle, args[2], args[3])?;
     let wpe = elem.words();
     let access = begin_access(ctx, &handle, byte, false, fname)?;
+    ctx.heap_written |= access.of_heap();
     for c in 0..4u32 {
         if mask >> c & 1 == 0 {
             continue;
@@ -1431,6 +1491,7 @@ fn buffer_atomic(
     };
     let byte = byte_offset(ctx, &handle, c0, c1)?;
     let access = begin_access(ctx, &handle, byte, wide, fname)?;
+    ctx.heap_written |= access.of_heap();
     // (P3: an atomic on a bounded view keeps its stage robust)
     if matches!(access, Access::Ssbo { bounded: true, .. }) {
         ctx.narrow_unclamped = true;
