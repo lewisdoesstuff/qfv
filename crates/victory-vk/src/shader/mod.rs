@@ -3,6 +3,8 @@
 //! translation cache ([`cache`]), pipelines and the compile pool
 //! ([`pipeline`]).
 
+// The clock evictions go by (`VICTORY_VK_PIPE_AGE_CLOCK`).
+mod age;
 pub mod cache;
 // SPIR-V held only while in use (`VICTORY_VK_SPIRV_DROP`).
 pub mod keep;
