@@ -54,7 +54,23 @@ impl SlotTrack {
             }
         }
     }
+
+    /// `to..to + count` name what `from..from + count` named before the
+    /// copy, also where the two overlap.
+    fn copy_range(&mut self, to: u32, from: u32, count: u32) {
+        let src_vas: Vec<Option<u64>> = (0..count)
+            .map(|i| self.by_slot.get(&(from + i)).copied())
+            .collect();
+        for (i, va) in src_vas.into_iter().enumerate() {
+            let dst = to + i as u32;
+            match va {
+                Some(v) => self.set(dst, v),
+                None => self.remove_slot(dst),
+            }
+        }
+    }
 }
+
 impl VkRtManager {
     // ---- lookups -----------------------------------------------------
 
@@ -87,16 +103,7 @@ impl VkRtManager {
 
     pub(in crate::vkrt) fn copy_slots(&self, to: u32, from: u32, count: u32) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let src_vas: Vec<Option<u64>> = (0..count)
-            .map(|i| slots.by_slot.get(&(from + i)).copied())
-            .collect();
-        for (i, va) in src_vas.into_iter().enumerate() {
-            let dst = to + i as u32;
-            match va {
-                Some(v) => slots.set(dst, v),
-                None => slots.remove_slot(dst),
-            }
-        }
+        slots.copy_range(to, from, count);
     }
 
     /// The heap slots naming `console_va` are written on `cb` (GPU timeline,
@@ -232,5 +239,81 @@ fn refresh_barrier(b: &Backend, cb: vk::CommandBuffer) {
         b.dev
             .device
             .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The slots of each address and the address of each slot stay exact
+    /// inverses through random writes, removals, copies and evictions, and
+    /// say what a plain map of slot to address says.
+    #[test]
+    fn the_slots_of_a_tlas_are_the_inverse_of_what_the_slots_name() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let mut t = SlotTrack::default();
+        let mut model: HashMap<u32, u64> = HashMap::new();
+        // Few slots and few addresses, so each is used again and again.
+        let va = |n: u64| n * 0x100;
+        for step in 0..20_000 {
+            match rnd(10) {
+                0..=5 => {
+                    // Address 0 is a slot that names no structure.
+                    let (slot, va) = (rnd(24) as u32, va(rnd(9)));
+                    t.set(slot, va);
+                    if va == 0 {
+                        model.remove(&slot);
+                    } else {
+                        model.insert(slot, va);
+                    }
+                }
+                6 => {
+                    let slot = rnd(24) as u32;
+                    t.remove_slot(slot);
+                    model.remove(&slot);
+                }
+                7 | 8 => {
+                    let (to, from, count) = (rnd(16) as u32, rnd(16) as u32, rnd(9) as u32);
+                    t.copy_range(to, from, count);
+                    let before = model.clone();
+                    for i in 0..count {
+                        match before.get(&(from + i)) {
+                            Some(&v) => model.insert(to + i, v),
+                            None => model.remove(&(to + i)),
+                        };
+                    }
+                }
+                _ => {
+                    // The end is not part of the range.
+                    let start = va(rnd(9)) + rnd(2);
+                    let end = start + rnd(0x300);
+                    t.evict_range(start, end);
+                    model.retain(|_, v| !(start..end).contains(v));
+                }
+            }
+            assert_eq!(t.by_slot, model, "step {step}");
+            let mut inverse: HashMap<u64, Vec<u32>> = HashMap::new();
+            for (&slot, &va) in &model {
+                inverse.entry(va).or_default().push(slot);
+            }
+            // Equal as sets, so no slot twice and no empty list either.
+            let sorted = |m: &HashMap<u64, Vec<u32>>| -> BTreeMap<u64, Vec<u32>> {
+                m.iter()
+                    .map(|(&va, s)| {
+                        let mut s = s.clone();
+                        s.sort_unstable();
+                        (va, s)
+                    })
+                    .collect()
+            };
+            assert_eq!(sorted(&t.by_va), sorted(&inverse), "step {step}");
+        }
     }
 }

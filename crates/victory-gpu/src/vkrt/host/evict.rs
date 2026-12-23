@@ -192,3 +192,25 @@ impl VkRtManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_blas_cap_goes_down_under_pressure_and_never_up() {
+        let cap = VkRtManager::effective_cap_mb;
+        for pressed in [false, true] {
+            for pressure in [0, 1, 192, 5000] {
+                // 0 switches idle eviction off; pressure does not bring it back.
+                assert_eq!(cap(0, pressure, pressed), 0);
+            }
+            // A pressure cap of 0: the normal cap always.
+            assert_eq!(cap(1536, 0, pressed), 1536);
+        }
+        assert_eq!(cap(1536, 192, false), 1536);
+        assert_eq!(cap(1536, 192, true), 192);
+        // A normal cap set lower than the pressure cap stays.
+        assert_eq!(cap(100, 192, true), 100);
+    }
+}
