@@ -1969,8 +1969,10 @@ fn shape_table() -> bool {
 }
 
 /// Slots of [`SHAPE_FIND`] (8 bytes each; untouched pages are never
-/// committed), and how far a find or an insert probes.
-const SHAPE_FIND_SLOTS: usize = 1 << 17;
+/// committed), and how far a find or an insert probes. The house has 14,000
+/// shapes, five minutes of driving 80,000: a buffer's length is in its shape,
+/// and each model has buffers of its own lengths.
+const SHAPE_FIND_SLOTS: usize = 1 << 19;
 const SHAPE_FIND_PROBES: usize = 32;
 
 /// Open addressing by [`crate::front_cache::shape_hash`]: per slot, the

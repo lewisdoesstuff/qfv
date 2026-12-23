@@ -70,8 +70,9 @@ pub const ARENA_CAP: usize = 1 << 16;
 /// Arena table versions (a version is rewritten only after the last batch
 /// that read it is done).
 pub const ARENA_VERSIONS: usize = 3;
-/// Placed-buffer shapes the card's table holds.
-pub const SHAPE_CAP: usize = 1 << 16;
+/// Placed-buffer shapes the card's table holds (16 bytes each). Five minutes
+/// of driving made 80,000; the views of any past the table are the CPU's.
+pub const SHAPE_CAP: usize = 1 << 18;
 /// View-dictionary entries (two ways each, by generation parity).
 pub const DICT_CAP: usize = 1 << 18;
 /// Bytes of one dictionary way ([`DictEntry`]: three `uvec4`s).
