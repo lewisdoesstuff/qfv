@@ -322,12 +322,12 @@ fn extent(src: &victory_vk::tex::Source) -> (u64, u64) {
     (lo, hi)
 }
 
-/// The resource object a texture's key names (0: a placed key with none;
+/// The resource object a texture's key names (0: a handle's, with none;
 /// only a replace or remap of its memory ends its tickets then).
 fn owner(tex: &VkTexture) -> usize {
     match tex.key() {
         TexKey::Resource(at) => at,
-        TexKey::Placed { .. } | TexKey::Handle(_) => 0,
+        TexKey::Handle(_) => 0,
     }
 }
 

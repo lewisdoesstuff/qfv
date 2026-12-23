@@ -512,7 +512,6 @@ pub(super) fn texture_view_fast(
             if let Some((resource, is_handle)) = match s.key {
                 TexKey::Resource(r) => Some((r, false)),
                 TexKey::Handle(a) => Some((a as usize, true)),
-                _ => None,
             } {
                 *out = Some(TexXlat {
                     resource,

@@ -196,8 +196,7 @@
 //! recorder or the descriptor code (P3, P5):
 //! `global().get_or_create(TexKey::Resource(this as usize), &desc.plain(),
 //! data)`. R04's `PLACED_TEXTURES` already maps `(address, normalised desc)`
-//! to one resource, so a placed texture is keyed by that resource too
-//! ([`placed_key`] and `TexKey::Placed` stay for a caller with no resource).
+//! to one resource, so a placed texture is keyed by that resource too.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

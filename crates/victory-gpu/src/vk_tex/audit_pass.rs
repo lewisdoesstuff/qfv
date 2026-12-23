@@ -40,7 +40,6 @@ fn audit_item(card: Option<&dyn TexCard>, a: &VkTexture, full: bool) -> audit::I
         .max(1);
     let mut it = audit::Item {
         id: a.texture_id().0,
-        placed: matches!(a.key(), TexKey::Placed { .. }),
         shape,
         image_bytes: image.place.size,
         eligible: tex::residency_eligible(d.usage),

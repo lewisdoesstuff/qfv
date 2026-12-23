@@ -343,47 +343,20 @@ fn a_buffer_makes_no_texture_and_is_counted() {
 
 // ---- R04: the placed key ----
 
+/// The hash of a key is its discriminant, then its number: `Resource` 0 and
+/// `Handle` 2, whatever else the type does.
 #[test]
-fn the_r04_key_normalises_the_filler_words() {
-    let words: [u32; 14] = [3, 0xdead, 0, 256, 256, 1, 1, 28, 1, 0, 0, 0, 0, 0xbeef];
-    let mut other = words;
-    other[1] = 0x1111;
-    other[13] = 0x2222;
-    // Words 1 and 13 are zeroed: two views of one texture that differ only
-    // there are one key (and one texture).
-    let k = placed_key(A, &words, false);
-    assert_eq!(k, placed_key(A, &other, false));
-    let mut blank = words;
-    blank[1] = 0;
-    blank[13] = 0;
-    assert_eq!(
-        k,
-        TexKey::Placed {
-            address: A,
-            desc: blank
-        }
-    );
-    // Any other word, or the address, is part of the key.
-    for i in (0..14).filter(|&i| i != 1 && i != 13) {
-        let mut d = words;
-        d[i] ^= 1;
-        assert_ne!(placed_key(A, &d, false), k, "word {i}");
+fn a_key_hashes_as_its_kind_and_its_number() {
+    use std::hash::{Hash, Hasher};
+    fn hash(k: impl Hash) -> u64 {
+        let mut h = victory_mem::fxhash::FxHasher::default();
+        k.hash(&mut h);
+        h.finish()
     }
-    assert_ne!(placed_key(A + 0x10000, &words, false), k);
-    // `VICTORY_PLACED_FILLER=1` keeps them.
-    assert_ne!(placed_key(A, &words, true), placed_key(A, &other, true));
-    assert_ne!(placed_key(A, &words, true), k);
-    // One texture for both spellings.
-    let (t, card) = setup();
-    let d = plain(256, 256, RGBA8, 1);
-    let a = t
-        .get_or_create(placed_key(A, &words, false), &d, A)
-        .unwrap();
-    let b = t
-        .get_or_create(placed_key(A, &other, false), &d, A)
-        .unwrap();
-    assert!(Arc::ptr_eq(&a, &b));
-    assert_eq!(card.creates.load(Relaxed), 1);
+    for n in [0usize, 0x1_4000_8000, usize::MAX] {
+        assert_eq!(hash(TexKey::Resource(n)), hash((0isize, n)));
+        assert_eq!(hash(TexKey::Handle(n as u64)), hash((2isize, n as u64)));
+    }
 }
 
 #[test]
