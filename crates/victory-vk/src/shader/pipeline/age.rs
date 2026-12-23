@@ -1,5 +1,5 @@
 //! Times the pool keeps by ticket or by frame: how long a pipeline has not
-//! been used ([`FrameClock`], [`EvictAge`]), and whether a recording has
+//! been used in the world ([`FrameClock`], [`EvictAge`]), and whether a recording has
 //! waited for it already ([`WaitOnce`]).
 
 use std::collections::VecDeque;
@@ -44,43 +44,92 @@ pub(super) fn frames_alone(tight: bool, pressure: VramPressure) -> bool {
     pressure == VramPressure::Over || (tight && pressure == VramPressure::High)
 }
 
-/// When frames were presented, about one a second: what turns a slot's last
-/// frame into a time without a clock read at every use.
+/// Different pipelines the recordings asked for since the last sweep (60
+/// frames) that make those frames the world's. A menu or a loading screen
+/// draws 3 to 13 times a frame, the world with several hundred pipelines.
+pub(super) const WORLD_PIPES: u64 = 64;
+
+/// The time and the frames spent in the world, which is what a pipeline's
+/// age counts: a menu says nothing about which of the world's pipelines are
+/// cold (after three minutes in one, all that the warm-up had made was
+/// evicted, and the world's first frame waited for it).
+///
+/// A slot keeps the number of the frame it was last used in, which moves
+/// with every frame, in menus too. So the ask that tells the world from a
+/// menu never depends on what this clock says: a clock that counted only
+/// what looked used by its own count never started once the warm-up had
+/// stamped every slot (`13694a29b`), and nothing was evicted any more.
 #[derive(Default)]
-pub(super) struct FrameClock(VecDeque<(u64, Instant)>);
+pub(super) struct FrameClock {
+    /// The last sweep: its frame and when.
+    last: Option<(u64, Instant)>,
+    now: Mark,
+    /// Oldest first, about one a second of play.
+    marks: VecDeque<Mark>,
+}
+
+/// At `frame`, so much had been played.
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    frame: u64,
+    played: Duration,
+    frames: u64,
+}
+
+impl Mark {
+    /// Whether `age` was played from here to `now`.
+    fn past(&self, now: &Mark, age: EvictAge) -> bool {
+        now.played - self.played >= age.time && now.frames - self.frames >= age.frames
+    }
+}
 
 impl FrameClock {
-    /// Frame `frame` is presented at `now`; marks older than `longest` are no
-    /// longer needed (but the newest of them).
-    pub fn mark(&mut self, frame: u64, now: Instant, longest: Duration) {
-        let every = Duration::from_secs(1);
-        if self
-            .0
-            .back()
-            .is_some_and(|m| now.duration_since(m.1) < every)
-        {
-            return;
+    /// The sweep at `frame`, `now`: the frames since the last one asked for
+    /// `used` different pipelines. Marks older than `longest` are no longer
+    /// needed (but the newest of them). Whether the frames were the world's.
+    pub fn sweep(&mut self, frame: u64, now: Instant, used: u64, longest: EvictAge) -> bool {
+        let world = used >= WORLD_PIPES;
+        let (last, at) = self.last.replace((frame, now)).unwrap_or((frame, now));
+        self.now.frame = frame;
+        if world {
+            self.now.played += now.saturating_duration_since(at);
+            self.now.frames += frame.saturating_sub(last);
         }
-        self.0.push_back((frame, now));
+        match self.marks.back_mut() {
+            // Nothing played since: what was used until now is as old.
+            Some(m) if m.frames == self.now.frames => m.frame = frame,
+            Some(m) if self.now.played - m.played < Duration::from_secs(1) => {}
+            _ => self.marks.push_back(self.now),
+        }
         while self
-            .0
+            .marks
             .get(1)
-            .is_some_and(|m| now.duration_since(m.1) >= longest)
+            .is_some_and(|m| m.past(&self.now, longest))
         {
-            self.0.pop_front();
+            self.marks.pop_front();
         }
+        world
     }
 
-    /// Whether a slot last used in frame `last` is `age` old at frame `frame`.
-    pub fn old(&self, last: u64, frame: u64, now: Instant, age: EvictAge) -> bool {
-        frame >= last.saturating_add(age.frames)
-            && (age.time.is_zero() || self.before(now, age.time).is_some_and(|f| last < f))
+    /// Slots last used before this frame are `age` old at the last sweep
+    /// (`None`: none is). An `age` with no time goes by the frames
+    /// presented, wherever they were: the card is short of memory.
+    pub fn cutoff(&self, age: EvictAge) -> Option<u64> {
+        if age.time.is_zero() {
+            return (self.now.frame + 1).checked_sub(age.frames);
+        }
+        let old = |m: &&Mark| m.past(&self.now, age);
+        self.marks.iter().rev().find(old).map(|m| m.frame)
     }
 
-    /// A frame presented at least `time` ago, as new as the marks tell.
-    fn before(&self, now: Instant, time: Duration) -> Option<u64> {
-        let old = |m: &&(u64, Instant)| now.duration_since(m.1) >= time;
-        self.0.iter().rev().find(old).map(|m| m.0)
+    /// The frame of the last sweep (0: none yet).
+    pub fn last_frame(&self) -> u64 {
+        self.last.map_or(0, |l| l.0)
+    }
+
+    /// The time spent in the world so far.
+    pub fn played(&self) -> Duration {
+        self.now.played
     }
 }
 
@@ -116,57 +165,136 @@ mod tests {
 
     const S: Duration = Duration::from_secs(1);
 
-    /// How many of `slots` (their last frame, and whether they were asked
-    /// for) the sweeps of `secs` seconds at `fps` evict, and when the first.
-    fn evicted(slots: &[(u64, bool)], fps: u64, secs: u64, alone: bool) -> (usize, Option<u64>) {
-        let start = Instant::now();
-        let (used_time, unused_time) = evict_times(None);
-        let age = |asked: bool| EvictAge {
-            frames: if asked { 18_000 } else { 3_600 },
-            time: match (alone, asked) {
-                (true, _) => Duration::ZERO,
-                (false, true) => used_time,
-                (false, false) => unused_time,
-            },
-        };
-        let mut clock = FrameClock::default();
-        let (mut gone, mut first) = (vec![false; slots.len()], None);
-        for frame in (60..=fps * secs).step_by(60) {
-            let now = start + S * u32::try_from(frame).unwrap() / u32::try_from(fps).unwrap();
-            clock.mark(frame, now, used_time);
-            for (gone, &(last, asked)) in gone.iter_mut().zip(slots) {
-                if !*gone && clock.old(last, frame, now, age(asked)) {
-                    *gone = true;
-                    first.get_or_insert(frame / fps);
-                }
+    /// The pool's slots and its sweep every 60 frames, as `on_frame` does it.
+    struct Pool {
+        clock: FrameClock,
+        now: Instant,
+        frame: u64,
+        /// Last frame used, asked for, live.
+        slots: Vec<(u64, bool, bool)>,
+        short: bool,
+    }
+
+    impl Pool {
+        /// `n` pipelines made by the warm-up, stamped with frame 0.
+        fn warmed(n: usize) -> Pool {
+            Pool {
+                clock: FrameClock::default(),
+                now: Instant::now(),
+                frame: 0,
+                slots: vec![(0, false, true); n],
+                short: false,
             }
         }
-        (gone.iter().filter(|g| **g).count(), first)
+
+        fn ages(&self) -> (EvictAge, EvictAge) {
+            let (used, unused) = evict_times(None);
+            let age = |frames, time| EvictAge {
+                frames,
+                time: if self.short { Duration::ZERO } else { time },
+            };
+            (age(18_000, used), age(3_600, unused))
+        }
+
+        /// `secs` seconds at `fps`, each frame asking for the slots `asked`;
+        /// an evicted one is made again. How many were evicted.
+        fn run(&mut self, secs: u64, fps: u64, asked: std::ops::Range<usize>) -> usize {
+            let (longest, mut gone) = (self.ages().0, 0);
+            for _ in 0..secs * fps / 60 {
+                let since = self.clock.last_frame();
+                self.frame += 60;
+                self.now += S * 60 / u32::try_from(fps).unwrap();
+                for s in &mut self.slots[asked.clone()] {
+                    *s = (self.frame, true, true);
+                }
+                let (used_age, unused_age) = self.ages();
+                let cut = [self.clock.cutoff(unused_age), self.clock.cutoff(used_age)];
+                let mut used = 0;
+                for s in self.slots.iter_mut().filter(|s| s.2) {
+                    used += u64::from(s.1 && s.0 > since);
+                    if cut[usize::from(s.1)].is_some_and(|c| s.0 < c) {
+                        s.2 = false;
+                        gone += 1;
+                    }
+                }
+                self.clock.sweep(self.frame, self.now, used, longest);
+            }
+            gone
+        }
+
+        fn live(&self) -> usize {
+            self.slots.iter().filter(|s| s.2).count()
+        }
     }
 
     #[test]
-    fn vk_cpu_a_menu_at_high_fps_evicts_no_warmed_pipeline() {
-        let warmed: Vec<_> = (0..2_561).map(|i| (0, i % 4 == 0)).collect();
-        // 29 s: 29,000 frames at 1,000 fps. By frames alone all were gone.
-        assert_eq!(evicted(&warmed, 1_000, 29, false), (0, None));
-        assert_eq!(evicted(&warmed, 650, 29, false), (0, None));
-        assert_eq!(evicted(&warmed, 1_000, 29, true), (2_561, Some(3)));
+    fn vk_cpu_a_menu_evicts_no_warmed_pipeline_however_long() {
+        // 12 and 30 minutes, at a menu's and at a paced frame rate, with up
+        // to one pipeline less than a scene has.
+        for (secs, fps, asked) in [(720, 1_000, 13), (1_800, 60, 13), (720, 650, 63)] {
+            let mut p = Pool::warmed(2_561);
+            assert_eq!(p.run(secs, fps, 0..asked), 0, "{secs} s at {fps} fps");
+            // The world then asks for 744 of them, and finds them all.
+            assert_eq!(p.run(30, 60, 0..744), 0);
+            assert_eq!(p.live(), 2_561);
+        }
     }
 
+    /// `13694a29b`: every slot is stamped before the first frame, and the
+    /// world stands still (the same pipelines in every frame).
     #[test]
-    fn vk_cpu_an_idle_pipeline_is_still_evicted() {
-        // Never asked for: after 3 minutes, whatever the frame rate.
-        let (n, at) = evicted(&[(0, false)], 1_000, 200, false);
-        assert_eq!((n, at), (1, Some(180)));
-        assert_eq!(evicted(&[(0, false)], 30, 200, false).0, 1);
+    fn vk_cpu_play_evicts_what_the_warm_up_made_for_nothing() {
+        for fps in [30, 60, 240] {
+            let mut p = Pool::warmed(2_561);
+            assert_eq!(p.run(178, fps, 0..400), 0, "{fps} fps");
+            assert_eq!(p.run(10, fps, 0..400), 2_161, "{fps} fps");
+            assert_eq!(p.live(), 400);
+        }
         // Slow frames: the age in frames still counts (3,600 at 10 fps).
-        assert_eq!(evicted(&[(0, false)], 10, 359, false).0, 0);
-        assert_eq!(evicted(&[(0, false)], 10, 361, false).0, 1);
-        // Asked for once: after 5 minutes and 18,000 frames, by its last use.
-        assert_eq!(evicted(&[(0, true)], 1_000, 299, false).0, 0);
-        assert_eq!(evicted(&[(0, true)], 1_000, 302, false).0, 1);
-        assert_eq!(evicted(&[(100_000, true)], 1_000, 399, false).0, 0);
-        assert_eq!(evicted(&[(100_000, true)], 1_000, 403, false).0, 1);
+        let mut p = Pool::warmed(500);
+        assert_eq!(p.run(354, 10, 0..400), 0);
+        assert_eq!(p.run(24, 10, 0..400), 100);
+    }
+
+    #[test]
+    fn vk_cpu_menus_between_scenes_stop_the_clock_and_no_more() {
+        let mut p = Pool::warmed(1_000);
+        // Two minutes of play in all, around an hour of menus.
+        assert_eq!(p.run(60, 60, 0..400), 0);
+        assert_eq!(p.run(1_800, 1_000, 0..13), 0);
+        assert_eq!(p.run(60, 60, 0..400), 0);
+        assert_eq!(p.run(1_800, 1_000, 0..13), 0);
+        // The third minute: what was never asked for goes.
+        assert_eq!(p.run(70, 60, 0..400), 600);
+        // Asked for once, then no more: after five minutes and 18,000
+        // frames of play since its last use.
+        assert_eq!(p.run(290, 60, 0..300), 0);
+        assert_eq!(p.run(1_800, 1_000, 0..13), 0);
+        assert_eq!(p.run(20, 60, 0..300), 100);
+        assert_eq!(p.live(), 300);
+    }
+
+    /// Used in a menu (its own pipelines, or one the warm-up makes there):
+    /// the age begins with the play after it.
+    #[test]
+    fn vk_cpu_a_pipeline_last_used_in_a_menu_ages_from_its_end() {
+        let mut p = Pool::warmed(1_000);
+        assert_eq!(p.run(200, 60, 0..400), 600);
+        assert_eq!(p.run(900, 1_000, 900..913), 0);
+        assert_eq!(p.live(), 413);
+        assert_eq!(p.run(296, 60, 0..400), 0);
+        assert_eq!(p.run(10, 60, 0..400), 13);
+    }
+
+    #[test]
+    fn vk_cpu_a_card_out_of_memory_evicts_in_a_menu_too() {
+        let mut p = Pool::warmed(2_561);
+        p.short = true;
+        assert_eq!(p.run(3, 1_000, 0..13), 0);
+        assert_eq!(p.run(1, 1_000, 0..13), 2_548);
+        // And once it has room again, no more.
+        p.short = false;
+        assert_eq!(p.run(720, 1_000, 13..20), 0);
     }
 
     #[test]
@@ -183,11 +311,13 @@ mod tests {
 
     #[test]
     fn vk_cpu_the_frame_clock_keeps_what_it_needs() {
-        let (start, mut c) = (Instant::now(), FrameClock::default());
-        for i in 0..10_000u32 {
-            c.mark(u64::from(i), start + S * i / 10, S * 300);
-        }
-        assert!((300..=302).contains(&c.0.len()), "{}", c.0.len());
+        let mut p = Pool::warmed(400);
+        p.run(1_000, 240, 0..400);
+        assert!(p.clock.marks.len() <= 302, "{}", p.clock.marks.len());
+        assert!((998..=1_000).contains(&p.clock.played().as_secs()));
+        let n = p.clock.marks.len();
+        p.run(1_000, 1_000, 0..13);
+        assert_eq!(p.clock.marks.len(), n);
     }
 
     #[test]
