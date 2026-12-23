@@ -348,7 +348,6 @@ extern "system" fn push_hook(slot: u64) -> u64 {
     }
     PUSHES.fetch_add(1, Relaxed);
     // The slot's handles hold no Class B pin from now (late).
-    #[cfg(feature = "vk")]
     crate::create_pin::slot_freed(slot, stride);
     cur
 }

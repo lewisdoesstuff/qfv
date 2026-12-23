@@ -14,7 +14,6 @@
 //! one frame in many is noise, not a fault.
 
 // (Only the vk lists and the flip feed it; a build without vk reads zeros.)
-#![cfg_attr(not(feature = "vk"), allow(dead_code))]
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 

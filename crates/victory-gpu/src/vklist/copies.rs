@@ -2890,7 +2890,7 @@ mod tests {
     /// Runs the test in a child with the vk backend (latched once per process). `true` in the
     /// child, where the test does its work. Run through `gpu-test.sh`.
     fn in_vk(name: &str) -> bool {
-        if crate::backend::selected() == crate::backend::Backend::Vk {
+        if crate::backend::on() {
             return true;
         }
         crate::test_child::run_in_child(
@@ -2904,9 +2904,7 @@ mod tests {
 
     /// As [`in_vk`], with synchronization validation on (a child of its own).
     fn in_vk_sync(name: &str) -> bool {
-        if crate::backend::selected() == crate::backend::Backend::Vk
-            && std::env::var("VICTORY_VK_VVL_SYNC").is_ok_and(|v| v == "1")
-        {
+        if crate::backend::on() && std::env::var("VICTORY_VK_VVL_SYNC").is_ok_and(|v| v == "1") {
             return true;
         }
         crate::test_child::run_in_child(
@@ -4015,7 +4013,7 @@ mod tests {
     #[test]
     fn gpu_vk_buffer_to_texture_copy_from_heap_memory() {
         const NAME: &str = "vklist::copies::tests::gpu_vk_buffer_to_texture_copy_from_heap_memory";
-        if crate::backend::selected() != crate::backend::Backend::Vk {
+        if !crate::backend::on() {
             crate::test_child::run_in_child(
                 "vkcopies-heap",
                 &[NAME, "--exact"],

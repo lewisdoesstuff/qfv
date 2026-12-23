@@ -143,7 +143,6 @@ pub(crate) fn vk_frame_drew(frame: u64, drawn: u64) {
         return;
     }
     BIG.store(true, Relaxed);
-    #[cfg(feature = "vk")]
     crate::pipeline::vk_warm::note_world_frame();
     if world_on()
         && WORLD

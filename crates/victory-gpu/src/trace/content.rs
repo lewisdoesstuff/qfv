@@ -485,7 +485,6 @@ fn read_and_send(
 /// card owns is no-access; `read_for_wait` copies it back as a title touch
 /// would, then reads it). Returns the blocks now read.
 fn fetch_page(pg: u64, buf: &mut [u8], ok: u32) -> u32 {
-    #[cfg(feature = "vk")]
     if let Some(b) = crate::backend::vk() {
         let mut page = vec![0u8; buf.len()];
         if b.engine.read_for_wait(pg, &mut page) {

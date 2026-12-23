@@ -1723,7 +1723,7 @@ pub(crate) fn global() -> &'static Arc<Arenas> {
 
 /// Whether this process runs the Vulkan backend (the call sites' `if vk`).
 pub(crate) fn active() -> bool {
-    crate::backend::selected() == crate::backend::Backend::Vk
+    crate::backend::on()
 }
 
 /// For xmem under vk: the window a placeholder may be reserved in:

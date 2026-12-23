@@ -15,12 +15,12 @@ mod buffer_view;
 #[cfg(windows)]
 pub(crate) use buffer_view::buffer_range;
 /// Views at texture handles go with the handle.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod handle_views;
 // vk-sync-page-fast: the submit thread's sync as one pipeline.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod sync_pipe;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) use handle_views::{handle_gone, handles_waited};
 
 pub(crate) const HEAP_IIDS: [Iid; 4] = [
@@ -236,12 +236,9 @@ pub(crate) fn mirror(handle: u64) {
         return;
     };
     // The record is decoded and written to victory-vk's heaps.
-    #[cfg(feature = "vk")]
     if crate::vkdesc::selected() {
         crate::vkdesc::mirror(heap, index, handle);
     }
-    #[cfg(not(feature = "vk"))]
-    let _ = (heap, index, handle);
 }
 
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
@@ -261,7 +258,6 @@ pub(crate) fn sync_heaps() {
         return;
     }
     // The changed pages go to vkdesc, on this thread.
-    #[cfg(feature = "vk")]
     if crate::vkdesc::selected() {
         sync_heaps_vk();
     }
@@ -280,7 +276,7 @@ pub(crate) fn sync_heaps() {
 /// When `ExecuteCommandLists` arrives, it immediately joins any remaining work in
 /// the active batch across `vk-par` threads, waits for `active == 0`, then runs a
 /// tiny catch-up pass.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn vk_sync_bg_threads() -> usize {
     #[cfg(test)]
     {
@@ -293,7 +289,7 @@ fn vk_sync_bg_threads() -> usize {
     }
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 struct BgBatch {
     pages: Vec<SyncPage>,
     cursor: std::sync::atomic::AtomicUsize,
@@ -302,14 +298,14 @@ struct BgBatch {
     call: Option<u8>,
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 struct BgState {
     batch: Option<std::sync::Arc<BgBatch>>,
     submit_waiting: bool,
     taking: bool,
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 struct BgSync {
     state: std::sync::Mutex<BgState>,
     wake_bg: std::sync::Condvar,
@@ -317,7 +313,7 @@ struct BgSync {
     bg_pages: std::sync::atomic::AtomicU64,
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static BG_SYNC: std::sync::LazyLock<BgSync> = std::sync::LazyLock::new(|| BgSync {
     state: std::sync::Mutex::new(BgState {
         batch: None,
@@ -329,7 +325,7 @@ static BG_SYNC: std::sync::LazyLock<BgSync> = std::sync::LazyLock::new(|| BgSync
     bg_pages: std::sync::atomic::AtomicU64::new(0),
 });
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn drain_bg_batch(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
     // vk-sync-contention-opt: the heap list's read lock before the batch
     // counts this thread as active. The submit thread may hold a read lock
@@ -345,7 +341,7 @@ fn drain_bg_batch(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
 /// [`drain_bg_batch`] for a caller whose heaps are kept alive already (a
 /// read lock of [`SHADER_HEAPS`] held by it or, inside `run_parallel`, by
 /// the submit thread that called it).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn drain_bg_batch_held(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
     use std::sync::atomic::Ordering;
     batch.active.fetch_add(1, Ordering::AcqRel);
@@ -393,7 +389,7 @@ fn drain_bg_batch_held(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
     }
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn take_ring_write_watch_pages() -> Vec<SyncPage> {
     let Some((r_start, r_end)) = crate::vram_home::vk_ring_bounds() else {
         return Vec::new();
@@ -434,7 +430,7 @@ fn take_ring_write_watch_pages() -> Vec<SyncPage> {
 /// (`ww_ms` 300-480). The ring's other pages keep their write-watch bits for
 /// the copy's own drain; the overlap's go to both bitmaps here, as before.
 /// The 10 s line's `ring_ww` shows which drain the copy took.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn take_narrow_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -448,7 +444,7 @@ fn take_narrow_on() -> bool {
 /// marks instead (`VICTORY_VK_DESC_RING_NO_WW`) or beside it, compared
 /// (`VICTORY_VK_DESC_RING_HOOK_VERIFY`). Without `GetWriteWatch` here the
 /// ring's VRAM copy drains the whole ring itself (no page of it is lost).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn query_ring_write_watch(
     o_from: usize,
     o_to: usize,
@@ -484,7 +480,7 @@ fn query_ring_write_watch(
 /// records of `step` bytes) into page-sized pieces for `sync_pages`. A range
 /// the heap feed announced (`DESC_FED`) is first grown to whole records: it
 /// may begin or end inside one.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn push_sync_pages(
     work: &mut Vec<SyncPage>,
@@ -524,7 +520,7 @@ fn push_sync_pages(
     }
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn ensure_vk_sync_thread() {
     let n = vk_sync_bg_threads();
     if n == 0 {
@@ -635,13 +631,13 @@ fn ensure_vk_sync_thread() {
     });
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static BG_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// vk-sync-contention-opt: `bg_wait`'s parts on the submit thread (10 s
 /// line, ns): `[waiting for the bg take, helping drain the bg batch,
 /// waiting for its last pages, syncs whose own take overlapped the batch]`.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static BG_SPLIT: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -649,31 +645,31 @@ static BG_SPLIT: [std::sync::atomic::AtomicU64; 4] =
 /// summed over threads): `[own take's pages, bg workers' ns, their pages,
 /// the submit thread's helpers' ns, their pages]`. Against `pages_ms` and
 /// `bg_split`'s drain (wall), how well the threads share the pages.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static PAR_SPLIT: [std::sync::atomic::AtomicU64; 8] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 /// `PAR_SPLIT[PS_CYC + k]`: the executed cycles (`QueryThreadCycleTime`)
 /// of own / bg / help (k = 0, 1, 2) in the same spans.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const PS_CYC: usize = 5;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const PS_OWN: usize = 0;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const PS_BG: usize = 1;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const PS_HELP: usize = 3;
 
 /// vk-sync-page-fast: the own take's parts (10 s line, ns): `[waiting for
 /// SYNCING and the heap list, the CPU watch's take, the ring's write-watch
 /// query, the kernel write watch of other heaps, takes]`.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static TAKE_SPLIT: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// `VICTORY_VK_SYNC_EARLY` (default on; in-run A/B-able): with a bg batch in
 /// flight, the own take's pages outside the ring are synced beside the
 /// batch's help (`sync_heaps_vk`), not after the batch is done.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn early_pages_on() -> bool {
     crate::toggled!("VICTORY_VK_SYNC_EARLY", on)
 }
@@ -681,7 +677,7 @@ fn early_pages_on() -> bool {
 /// vk-sync-page-fast: the own take's pages by source (10 s line): `[from
 /// the CPU watch (or a kernel watch), from the ring's write watch, synced
 /// early beside a bg batch]`.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static OWN_SRC: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -690,7 +686,7 @@ static OWN_SRC: [std::sync::atomic::AtomicU64; 3] =
 /// pages (the write watch's drain, ~2.4 ms a frame in run 1762's `take_ms`)
 /// while the bg workers go on draining the batch, and only then helps them;
 /// before, it drained the batch first and took after.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn bg_overlap_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -698,7 +694,7 @@ fn bg_overlap_on() -> bool {
     })
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn sync_heaps_vk() {
     use std::sync::atomic::Ordering::Relaxed;
     // Arch A Step 2: create-time pins let go of late (one load when none
@@ -833,14 +829,13 @@ fn sync_heaps_vk() {
             sync_heaps_vk_with(threads);
         }
     }
-    {
-        let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.submit_waiting = false;
-        BG_SYNC.wake_bg.notify_all();
-    }
+
+    let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.submit_waiting = false;
+    BG_SYNC.wake_bg.notify_all();
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn sync_heaps_vk_with(threads: usize) {
     let o = OwnSync::take(true);
     let take_ns = o.started.elapsed().as_nanos() as u64;
@@ -850,7 +845,7 @@ fn sync_heaps_vk_with(threads: usize) {
 /// The submit thread's own sync: the pages taken under [`SYNCING`] and the
 /// heap list's read lock, both held until the pages are done (a heap is not
 /// dropped meanwhile).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 struct OwnSync {
     started: std::time::Instant,
     _one: std::sync::MutexGuard<'static, ()>,
@@ -858,7 +853,7 @@ struct OwnSync {
     work: Vec<SyncPage>,
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 impl OwnSync {
     /// The written pages of every claimed heap (`retries`: and the ranges
     /// kept for a retry; else [`Self::add_retries`] later).
@@ -909,7 +904,7 @@ impl OwnSync {
 }
 
 /// B1 (Neon 12-03): the ranges a sync could not read come back, as pages.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn push_retries(heaps: &[(u64, u64, usize)], work: &mut Vec<SyncPage>) {
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live while the list is read-locked.
@@ -936,7 +931,7 @@ fn push_retries(heaps: &[(u64, u64, usize)], work: &mut Vec<SyncPage>) {
 }
 
 /// The written ranges of every claimed heap in `heaps`, as pages.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn take_own_pages(heaps: &[(u64, u64, usize)]) -> Vec<SyncPage> {
     take_own_pages_parts(heaps, true, true)
 }
@@ -944,7 +939,7 @@ fn take_own_pages(heaps: &[(u64, u64, usize)]) -> Vec<SyncPage> {
 /// [`take_own_pages`]'s parts (vk-sync-page-fast's pipeline takes them
 /// apart): `cpu`, the memory engine's CPU watches; `ring`, the ring's write
 /// watch and the kernel write watches of the other heaps.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn take_own_pages_parts(heaps: &[(u64, u64, usize)], cpu: bool, ring: bool) -> Vec<SyncPage> {
     let mut work: Vec<SyncPage> = Vec::new();
     let mut cpu_writes: Vec<victory_mem::Range> = Vec::new();
@@ -1058,7 +1053,7 @@ fn take_own_pages_parts(heaps: &[(u64, u64, usize)], cpu: bool, ring: bool) -> V
 
 /// The own take's pages (the caller keeps the heaps read-locked until they
 /// are done: a heap is not dropped meanwhile), and the 10 s line.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
     // Main 12-04 (ECL meter, runs 1323/1324): the title changes ~96k records
     // a frame (one table per draw), 60-70 ms a frame on the submit thread.
@@ -1118,323 +1113,319 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
 
 /// The sync's 10 s lines: a sync's take and pages (wall ns) and its page
 /// count go into them.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
-    {
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        static TAKE: AtomicU64 = AtomicU64::new(0);
-        static PAGES: AtomicU64 = AtomicU64::new(0);
-        static NPAGES: AtomicU64 = AtomicU64::new(0);
-        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-        static SEEN: AtomicU64 = AtomicU64::new(0);
-        TAKE.fetch_add(take_ns, Relaxed);
-        PAGES.fetch_add(pages_ns, Relaxed);
-        NPAGES.fetch_add(npages as u64, Relaxed);
-        if let Ok(mut g) = LAST.try_lock() {
-            let now = std::time::Instant::now();
-            if g.is_none_or(|t| now.duration_since(t).as_secs() >= 10)
-                || victory_vk::stats_due(&SEEN)
-            {
-                *g = Some(now);
-                let tk = TAKE.swap(0, Relaxed) as f64 / 1e6;
-                let pg = PAGES.swap(0, Relaxed) as f64 / 1e6;
-                let bgw = BG_WAIT_NS.swap(0, Relaxed) as f64 / 1e6;
-                let np = NPAGES.swap(0, Relaxed);
-                let bgp = BG_SYNC.bg_pages.swap(0, Relaxed);
-                let rd = SYNC_PAGE_SPLIT[0].swap(0, Relaxed) as f64 / 1e6;
-                let uc = SYNC_PAGE_SPLIT[1].swap(0, Relaxed) as f64 / 1e6;
-                let ch = SYNC_PAGE_SPLIT[2].swap(0, Relaxed) as f64 / 1e6;
-                let ucc = SYNC_PAGE_SPLIT[3].swap(0, Relaxed);
-                let chc = SYNC_PAGE_SPLIT[4].swap(0, Relaxed);
-                let xh = crate::vkdesc::XLAT_COUNTS[0].swap(0, Relaxed);
-                let xf = crate::vkdesc::XLAT_COUNTS[1].swap(0, Relaxed);
-                // M5 and M6 (counts only).
-                let xo = crate::vkdesc::xlat::OWNER_CHANGES.swap(0, Relaxed);
-                let paths = crate::vkdesc::chg_paths_line();
-                let vs: [u64; 9] =
-                    std::array::from_fn(|i| crate::vkdesc::VIEW_SPLIT[i].swap(0, Relaxed));
-                let r_rst = crate::vklist::REC_CPU_NS[0].swap(0, Relaxed) as f64 / 1e6;
-                let r_cls = crate::vklist::REC_CPU_NS[1].swap(0, Relaxed) as f64 / 1e6;
-                let r_drw = crate::vklist::REC_CPU_NS[2].swap(0, Relaxed) as f64 / 1e6;
-                let fs = victory_mem::Engine::take_fault_split();
-                let flt_w = fs[0] as f64 / 1e6;
-                let flt_f = fs[1] as f64 / 1e6;
-                let bs: [u64; 4] = std::array::from_fn(|i| BG_SPLIT[i].swap(0, Relaxed));
-                // vk-desc-fast-wave8: the pages' write-combined batches.
-                let wc = victory_vk::desc::heap::wc_batch_counts();
-                // AMD Blocker 1 (`VICTORY_VK_FORCE_WIDE_DESC`): the wide
-                // heap's sealed-tail checks; `bad` must stay 0.
-                let wide = victory_vk::desc::wide_check_counts();
-                if wide[0] != 0 {
-                    tracing::info!(
-                        checked = wide[0],
-                        bad = wide[1],
-                        "vk wide heap slots (VICTORY_VK_FORCE_WIDE_DESC): heap stores checked (10 s)"
-                    );
-                    if wide[1] != 0 {
-                        eprintln!(
-                            "victory-gpu: VICTORY_VK_FORCE_WIDE_DESC: {} of {} wide heap stores had a tail that was not their head's seal (10 s)",
-                            wide[1], wide[0]
-                        );
-                    }
-                }
-                // vk-take-pin-batch: the ring's drains and key sets made `Big`.
-                let ring_ww = crate::vram_home::ring_ww_line();
-                let kb = crate::vkdesc::KEY_SETS_BIG.swap(0, Relaxed);
-                // vk-sync-page-fast: the take's parts, the pages' thread
-                // time, and the join pool's jobs.
-                let ts: [u64; 5] = std::array::from_fn(|i| TAKE_SPLIT[i].swap(0, Relaxed));
-                let ps: [u64; 8] = std::array::from_fn(|i| PAR_SPLIT[i].swap(0, Relaxed));
-                let jn = crate::sync_join::counts();
-                let pp = sync_pipe::counts();
-                let cw = victory_mem::Engine::take_cpu_split();
-                // vk-eliminate-11mb-cpu-watch: own stores past the watch.
-                let ow = victory_mem::guard::take_own_counts();
-                let same = crate::vkdesc::copy_same::take_counts();
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static TAKE: AtomicU64 = AtomicU64::new(0);
+    static PAGES: AtomicU64 = AtomicU64::new(0);
+    static NPAGES: AtomicU64 = AtomicU64::new(0);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    TAKE.fetch_add(take_ns, Relaxed);
+    PAGES.fetch_add(pages_ns, Relaxed);
+    NPAGES.fetch_add(npages as u64, Relaxed);
+    if let Ok(mut g) = LAST.try_lock() {
+        let now = std::time::Instant::now();
+        if g.is_none_or(|t| now.duration_since(t).as_secs() >= 10) || victory_vk::stats_due(&SEEN) {
+            *g = Some(now);
+            let tk = TAKE.swap(0, Relaxed) as f64 / 1e6;
+            let pg = PAGES.swap(0, Relaxed) as f64 / 1e6;
+            let bgw = BG_WAIT_NS.swap(0, Relaxed) as f64 / 1e6;
+            let np = NPAGES.swap(0, Relaxed);
+            let bgp = BG_SYNC.bg_pages.swap(0, Relaxed);
+            let rd = SYNC_PAGE_SPLIT[0].swap(0, Relaxed) as f64 / 1e6;
+            let uc = SYNC_PAGE_SPLIT[1].swap(0, Relaxed) as f64 / 1e6;
+            let ch = SYNC_PAGE_SPLIT[2].swap(0, Relaxed) as f64 / 1e6;
+            let ucc = SYNC_PAGE_SPLIT[3].swap(0, Relaxed);
+            let chc = SYNC_PAGE_SPLIT[4].swap(0, Relaxed);
+            let xh = crate::vkdesc::XLAT_COUNTS[0].swap(0, Relaxed);
+            let xf = crate::vkdesc::XLAT_COUNTS[1].swap(0, Relaxed);
+            // M5 and M6 (counts only).
+            let xo = crate::vkdesc::xlat::OWNER_CHANGES.swap(0, Relaxed);
+            let paths = crate::vkdesc::chg_paths_line();
+            let vs: [u64; 9] =
+                std::array::from_fn(|i| crate::vkdesc::VIEW_SPLIT[i].swap(0, Relaxed));
+            let r_rst = crate::vklist::REC_CPU_NS[0].swap(0, Relaxed) as f64 / 1e6;
+            let r_cls = crate::vklist::REC_CPU_NS[1].swap(0, Relaxed) as f64 / 1e6;
+            let r_drw = crate::vklist::REC_CPU_NS[2].swap(0, Relaxed) as f64 / 1e6;
+            let fs = victory_mem::Engine::take_fault_split();
+            let flt_w = fs[0] as f64 / 1e6;
+            let flt_f = fs[1] as f64 / 1e6;
+            let bs: [u64; 4] = std::array::from_fn(|i| BG_SPLIT[i].swap(0, Relaxed));
+            // vk-desc-fast-wave8: the pages' write-combined batches.
+            let wc = victory_vk::desc::heap::wc_batch_counts();
+            // AMD Blocker 1 (`VICTORY_VK_FORCE_WIDE_DESC`): the wide
+            // heap's sealed-tail checks; `bad` must stay 0.
+            let wide = victory_vk::desc::wide_check_counts();
+            if wide[0] != 0 {
                 tracing::info!(
-                    take_split = %format_args!(
-                        "locks={:.0}ms cpu_watch={:.0}ms ring={:.0}ms written={:.0}ms takes={}",
-                        ts[0] as f64 / 1e6,
-                        ts[1] as f64 / 1e6,
-                        ts[2] as f64 / 1e6,
-                        ts[3] as f64 / 1e6,
-                        ts[4]
-                    ),
-                    own_writes = %format_args!(
-                        "on={} alias={}/{}KB title={} looks={}/{} resets={}/{} copy_chg={} copy_same={}/{} (bytes={} state={} card={})",
-                        u8::from(crate::vkdesc::own_writes_on()),
-                        ow[0],
-                        ow[1] >> 10,
-                        ow[2],
-                        ow[3],
-                        ow[4],
-                        ow[5],
-                        ow[6],
-                        crate::vkdesc::OWN_COPY_CHANGED.swap(0, Relaxed),
-                        same[1],
-                        same[0],
-                        same[2],
-                        same[3],
-                        same[4]
-                    ),
-                    cpu_watch_split = %format_args!(
-                        "hash={:.0}ms begin={:.0}ms rearm={:.0}ms (lock={:.0}ms vp={:.0}ms all_shards={}) finish={:.0}ms protects={} hot_units={}",
-                        cw[0] as f64 / 1e6,
-                        cw[1] as f64 / 1e6,
-                        cw[2] as f64 / 1e6,
-                        cw[6] as f64 / 1e6,
-                        cw[7] as f64 / 1e6,
-                        cw[8],
-                        cw[3] as f64 / 1e6,
-                        cw[4],
-                        cw[5]
-                    ),
-                    par_split = %format_args!(
-                        "own={:.0}ms/{:.0}Mcyc bg={:.0}ms/{}/{:.0}Mcyc help={:.0}ms/{}/{:.0}Mcyc join={}/{}/{:.0}ms own_pages=cpu:{}/ring:{}/early:{} pipe={}/{:.0}ms/cpu_take={:.0}ms/idle={:.0}ms",
-                        ps[PS_OWN] as f64 / 1e6,
-                        ps[PS_CYC] as f64 / 1e6,
-                        ps[PS_BG] as f64 / 1e6,
-                        ps[PS_BG + 1],
-                        ps[PS_CYC + 1] as f64 / 1e6,
-                        ps[PS_HELP] as f64 / 1e6,
-                        ps[PS_HELP + 1],
-                        ps[PS_CYC + 2] as f64 / 1e6,
-                        jn[0],
-                        jn[1],
-                        jn[2] as f64 / 1e6,
-                        OWN_SRC[0].swap(0, Relaxed),
-                        OWN_SRC[1].swap(0, Relaxed),
-                        OWN_SRC[2].swap(0, Relaxed),
-                        pp[0],
-                        pp[1] as f64 / 1e6,
-                        pp[2] as f64 / 1e6,
-                        pp[3] as f64 / 1e6
-                    ),
-                    "vk sync_heaps_vk take/threads (10 s totals)"
+                    checked = wide[0],
+                    bad = wide[1],
+                    "vk wide heap slots (VICTORY_VK_FORCE_WIDE_DESC): heap stores checked (10 s)"
                 );
-                // Wave 27A: pin counter RMWs (nodes with the tiling, pages
-                // without) and the reverse map's entry traffic.
-                let pin = victory_mem::pin_tree::take_pin_stats();
-                let (rs, held) = crate::vkdesc::take_w27a_rev_stats();
-                tracing::info!(
-                    pin_tree = u8::from(victory_mem::pin_tree::pin_tree_switch()),
-                    hot_rev = u8::from(crate::vkdesc::hot_rev_enabled()),
-                    pins = %format_args!(
-                        "pins={} unpins={} pin_pages={} unpin_pages={} rmws={} rmws_per_call={:.1} pages_per_call={:.1}",
-                        pin[0],
-                        pin[1],
-                        pin[2],
-                        pin[3],
-                        pin[4],
-                        pin[4] as f64 / (pin[0] + pin[1]).max(1) as f64,
-                        (pin[2] + pin[3]) as f64 / (pin[0] + pin[1]).max(1) as f64
-                    ),
-                    rev = %format_args!(
-                        "{}={} {}={} {}={} {}={} held={}",
-                        crate::vkdesc::W27A_REV_STAT_NAMES[0],
-                        rs[0],
-                        crate::vkdesc::W27A_REV_STAT_NAMES[1],
-                        rs[1],
-                        crate::vkdesc::W27A_REV_STAT_NAMES[2],
-                        rs[2],
-                        crate::vkdesc::W27A_REV_STAT_NAMES[3],
-                        rs[3],
-                        held
-                    ),
-                    sync_mcyc = %format_args!(
-                        "{:.0}",
-                        (ps[PS_CYC] + ps[PS_CYC + 1] + ps[PS_CYC + 2]) as f64 / 1e6
-                    ),
-                    "vk w27a sync (10 s)"
-                );
-                // vk-record-wave3: `copy_views`' reverse-map shard takes
-                // (`VICTORY_VK_REV_RW`: source-only shards read).
-                {
-                    let cl = crate::vkdesc::take_copy_locks();
-                    tracing::info!(
-                        rev_rw = u8::from(crate::vkdesc::rev_rw_on()),
-                        copies = cl[0],
-                        shards_w = cl[1],
-                        shards_r = cl[2],
-                        waited_w = cl[3],
-                        waited_r = cl[4],
-                        waited_src = cl[6],
-                        waited_dst = cl[7],
-                        wait_ms = %format_args!("{:.2}", cl[5] as f64 / 1e6),
-                        "vk copy_views rev locks (10 s)"
+                if wide[1] != 0 {
+                    eprintln!(
+                        "victory-gpu: VICTORY_VK_FORCE_WIDE_DESC: {} of {} wide heap stores had a tail that was not their head's seal (10 s)",
+                        wide[1], wide[0]
                     );
                 }
-                // Wave 31: the page sync's scan, its cost a page by the
-                // switch's state, and the heap's untag filter.
-                if let Some(line) = crate::vkdesc::w31::line() {
-                    tracing::info!("vk w31 desc (10 s) {line}");
-                }
-                // Wave 35: constant views and lasting nulls off the full
-                // path, and the recorders' push blocks left out.
-                if let Some(line) = crate::vkdesc::w35::line() {
-                    tracing::info!("vk w35 (10 s) {line}");
-                }
-                // Fix 2's survey: the title's root CBV binds by alignment
-                // and size (`binds=0`: none bound).
-                tracing::info!(
-                    "vk root_cbv alignment (10 s): {}",
-                    crate::vk_root_cbv_stats::take_line()
-                );
-                // Wave 36: the structure builds' barriers, TLAS sizes and drops.
-                {
-                    let c = victory_vk::w36::take_counts();
-                    tracing::info!("vk w36 (10 s) {}", victory_vk::w36::line(&c));
-                }
-                // Wave 28A: the recorders' set-2 records (summed at each
-                // recording's end) and the stage binds that took the plan.
-                {
-                    use victory_vk::list as vl;
-                    let w = vl::take_w28a_counts();
-                    let plan = crate::vklist::W28A_PLAN_BINDS.swap(0, Relaxed);
-                    tracing::info!(
-                        on = u8::from(crate::vklist::w28a_rec_opt()),
-                        rv_fast_verified = u8::from(victory_vk::desc::root_view_fast_verified()),
-                        rv_fast_broken = u8::from(vl::RV_FAST_BROKEN.load(Relaxed)),
-                        counts = %format_args!(
-                            "{}={} {}={} {}={} {}={} {}={} {}={} {}={} stage_binds_fast={plan}",
-                            vl::W28A_NAMES[0], w[0],
-                            vl::W28A_NAMES[1], w[1],
-                            vl::W28A_NAMES[2], w[2],
-                            vl::W28A_NAMES[3], w[3],
-                            vl::W28A_NAMES[4], w[4],
-                            vl::W28A_NAMES[5], w[5],
-                            vl::W28A_NAMES[6], w[6],
-                        ),
-                        "vk w28a rec (10 s)"
-                    );
-                }
-                // Wave 30: room-checked root views (`VICTORY_VK_W30_BDA_ROOTS`)
-                // and the recorders' Vulkan calls (summed at each recording's
-                // end); stages so translated / kept bounded since the start.
-                {
-                    use victory_vk::list as vl;
-                    let w = vl::take_w30_counts();
-                    tracing::info!(
-                        mode = victory_vk::shader::layout::w30_bda_roots(),
-                        stages = crate::vkpipe::W30_STAGES.load(Relaxed),
-                        fallbacks = crate::vkpipe::W30_FALLBACKS.load(Relaxed),
-                        counts = %format_args!(
-                            "{}={} {}={} {}={} {}={} {}={} {}={} {}={}",
-                            vl::W30_NAMES[0], w[0],
-                            vl::W30_NAMES[1], w[1],
-                            vl::W30_NAMES[2], w[2],
-                            vl::W30_NAMES[3], w[3],
-                            vl::W30_NAMES[4], w[4],
-                            vl::W30_NAMES[5], w[5],
-                            vl::W30_NAMES[6], w[6],
-                        ),
-                        "vk w30 rec (10 s)"
-                    );
-                }
-                tracing::info!(
-                    bg_wait_ms = %format_args!("{bgw:.0}"),
-                    take_ms = %format_args!("{tk:.0}"),
-                    pages_ms = %format_args!("{pg:.0}"),
-                    pages = np,
-                    bg_pages = bgp,
-                    read_cpu_ms = %format_args!("{rd:.0}"),
-                    unch_cpu_ms = %format_args!("{uc:.0}"),
-                    chg_cpu_ms = %format_args!("{ch:.0}"),
-                    unch_slots = ucc,
-                    chg_slots = chc,
-                    xlat = %format_args!("{xh}/{xf}"),
-                    xlat_owner_changes = xo,
-                    chg_paths = %paths,
-                    view_split = %format_args!(
-                        "look={:.0}ms cbv={:.0}ms/{} buf={:.0}ms/{} tex={:.0}ms/{} null={:.0}ms/{}",
-                        vs[0] as f64 / 1e6,
-                        vs[1] as f64 / 1e6, vs[5],
-                        vs[2] as f64 / 1e6, vs[6],
-                        vs[3] as f64 / 1e6, vs[7],
-                        vs[4] as f64 / 1e6, vs[8],
-                    ),
-                    outside_ecl_cpu = %format_args!(
-                        "rec_reset={r_rst:.0}ms rec_close={r_cls:.0}ms rec_draw={r_drw:.0}ms flt_w={flt_w:.0}ms/{} flt_f={flt_f:.0}ms/{}",
-                        fs[2], fs[3]
-                    ),
-                    // vk-sync-contention-opt: bg_wait's parts and the syncs
-                    // whose own take overlapped a bg batch.
-                    bg_split = %format_args!(
-                        "taking={:.0}ms drain={:.0}ms tail={:.0}ms overlapped={}",
-                        bs[0] as f64 / 1e6,
-                        bs[1] as f64 / 1e6,
-                        bs[2] as f64 / 1e6,
-                        bs[3]
-                    ),
-                    // Settles, slots stored at them, and stored again by a
-                    // recheck (another thread's write; 0 with the batch off).
-                    wc_batch = %format_args!("{}/{}/{}", wc[0], wc[1], wc[2]),
-                    ring_ww = %ring_ww,
-                    key_big = kb,
-                    "vk sync_heaps_vk split (10 s totals)"
-                );
-                // XLAT-2's line (`VICTORY_VK_XLAT2=1`; nothing while never on).
-                if let Some(x2) = crate::vkdesc::xlat2_line() {
-                    tracing::info!("xlat2: {x2} (10 s totals)");
-                }
-                // vk-desc-micro-opt's path meter (`VICTORY_VK_SYNC_PATH_CYC=1`).
-                if let Some(c) = crate::vkdesc::sync_cyc_line() {
-                    tracing::info!("vk sync_cyc (TSC cycles, 10 s): {c}");
-                }
-                if let Some(w) = crate::vkdesc::sync_why_line() {
-                    tracing::info!("vk sync_why (slow-path records, 10 s): {w}");
-                }
-                // B4's line (`VICTORY_VK_GPU_DESC=1`; nothing with it off).
-                crate::vkdesc::gpu_log_10s();
-                // A6's line (`VICTORY_VK_HW_RT=1`; nothing with it off).
-                crate::vkrt::log_10s();
             }
+            // vk-take-pin-batch: the ring's drains and key sets made `Big`.
+            let ring_ww = crate::vram_home::ring_ww_line();
+            let kb = crate::vkdesc::KEY_SETS_BIG.swap(0, Relaxed);
+            // vk-sync-page-fast: the take's parts, the pages' thread
+            // time, and the join pool's jobs.
+            let ts: [u64; 5] = std::array::from_fn(|i| TAKE_SPLIT[i].swap(0, Relaxed));
+            let ps: [u64; 8] = std::array::from_fn(|i| PAR_SPLIT[i].swap(0, Relaxed));
+            let jn = crate::sync_join::counts();
+            let pp = sync_pipe::counts();
+            let cw = victory_mem::Engine::take_cpu_split();
+            // vk-eliminate-11mb-cpu-watch: own stores past the watch.
+            let ow = victory_mem::guard::take_own_counts();
+            let same = crate::vkdesc::copy_same::take_counts();
+            tracing::info!(
+                take_split = %format_args!(
+                    "locks={:.0}ms cpu_watch={:.0}ms ring={:.0}ms written={:.0}ms takes={}",
+                    ts[0] as f64 / 1e6,
+                    ts[1] as f64 / 1e6,
+                    ts[2] as f64 / 1e6,
+                    ts[3] as f64 / 1e6,
+                    ts[4]
+                ),
+                own_writes = %format_args!(
+                    "on={} alias={}/{}KB title={} looks={}/{} resets={}/{} copy_chg={} copy_same={}/{} (bytes={} state={} card={})",
+                    u8::from(crate::vkdesc::own_writes_on()),
+                    ow[0],
+                    ow[1] >> 10,
+                    ow[2],
+                    ow[3],
+                    ow[4],
+                    ow[5],
+                    ow[6],
+                    crate::vkdesc::OWN_COPY_CHANGED.swap(0, Relaxed),
+                    same[1],
+                    same[0],
+                    same[2],
+                    same[3],
+                    same[4]
+                ),
+                cpu_watch_split = %format_args!(
+                    "hash={:.0}ms begin={:.0}ms rearm={:.0}ms (lock={:.0}ms vp={:.0}ms all_shards={}) finish={:.0}ms protects={} hot_units={}",
+                    cw[0] as f64 / 1e6,
+                    cw[1] as f64 / 1e6,
+                    cw[2] as f64 / 1e6,
+                    cw[6] as f64 / 1e6,
+                    cw[7] as f64 / 1e6,
+                    cw[8],
+                    cw[3] as f64 / 1e6,
+                    cw[4],
+                    cw[5]
+                ),
+                par_split = %format_args!(
+                    "own={:.0}ms/{:.0}Mcyc bg={:.0}ms/{}/{:.0}Mcyc help={:.0}ms/{}/{:.0}Mcyc join={}/{}/{:.0}ms own_pages=cpu:{}/ring:{}/early:{} pipe={}/{:.0}ms/cpu_take={:.0}ms/idle={:.0}ms",
+                    ps[PS_OWN] as f64 / 1e6,
+                    ps[PS_CYC] as f64 / 1e6,
+                    ps[PS_BG] as f64 / 1e6,
+                    ps[PS_BG + 1],
+                    ps[PS_CYC + 1] as f64 / 1e6,
+                    ps[PS_HELP] as f64 / 1e6,
+                    ps[PS_HELP + 1],
+                    ps[PS_CYC + 2] as f64 / 1e6,
+                    jn[0],
+                    jn[1],
+                    jn[2] as f64 / 1e6,
+                    OWN_SRC[0].swap(0, Relaxed),
+                    OWN_SRC[1].swap(0, Relaxed),
+                    OWN_SRC[2].swap(0, Relaxed),
+                    pp[0],
+                    pp[1] as f64 / 1e6,
+                    pp[2] as f64 / 1e6,
+                    pp[3] as f64 / 1e6
+                ),
+                "vk sync_heaps_vk take/threads (10 s totals)"
+            );
+            // Wave 27A: pin counter RMWs (nodes with the tiling, pages
+            // without) and the reverse map's entry traffic.
+            let pin = victory_mem::pin_tree::take_pin_stats();
+            let (rs, held) = crate::vkdesc::take_w27a_rev_stats();
+            tracing::info!(
+                pin_tree = u8::from(victory_mem::pin_tree::pin_tree_switch()),
+                hot_rev = u8::from(crate::vkdesc::hot_rev_enabled()),
+                pins = %format_args!(
+                    "pins={} unpins={} pin_pages={} unpin_pages={} rmws={} rmws_per_call={:.1} pages_per_call={:.1}",
+                    pin[0],
+                    pin[1],
+                    pin[2],
+                    pin[3],
+                    pin[4],
+                    pin[4] as f64 / (pin[0] + pin[1]).max(1) as f64,
+                    (pin[2] + pin[3]) as f64 / (pin[0] + pin[1]).max(1) as f64
+                ),
+                rev = %format_args!(
+                    "{}={} {}={} {}={} {}={} held={}",
+                    crate::vkdesc::W27A_REV_STAT_NAMES[0],
+                    rs[0],
+                    crate::vkdesc::W27A_REV_STAT_NAMES[1],
+                    rs[1],
+                    crate::vkdesc::W27A_REV_STAT_NAMES[2],
+                    rs[2],
+                    crate::vkdesc::W27A_REV_STAT_NAMES[3],
+                    rs[3],
+                    held
+                ),
+                sync_mcyc = %format_args!(
+                    "{:.0}",
+                    (ps[PS_CYC] + ps[PS_CYC + 1] + ps[PS_CYC + 2]) as f64 / 1e6
+                ),
+                "vk w27a sync (10 s)"
+            );
+            // vk-record-wave3: `copy_views`' reverse-map shard takes
+            // (`VICTORY_VK_REV_RW`: source-only shards read).
+            {
+                let cl = crate::vkdesc::take_copy_locks();
+                tracing::info!(
+                    rev_rw = u8::from(crate::vkdesc::rev_rw_on()),
+                    copies = cl[0],
+                    shards_w = cl[1],
+                    shards_r = cl[2],
+                    waited_w = cl[3],
+                    waited_r = cl[4],
+                    waited_src = cl[6],
+                    waited_dst = cl[7],
+                    wait_ms = %format_args!("{:.2}", cl[5] as f64 / 1e6),
+                    "vk copy_views rev locks (10 s)"
+                );
+            }
+            // Wave 31: the page sync's scan, its cost a page by the
+            // switch's state, and the heap's untag filter.
+            if let Some(line) = crate::vkdesc::w31::line() {
+                tracing::info!("vk w31 desc (10 s) {line}");
+            }
+            // Wave 35: constant views and lasting nulls off the full
+            // path, and the recorders' push blocks left out.
+            if let Some(line) = crate::vkdesc::w35::line() {
+                tracing::info!("vk w35 (10 s) {line}");
+            }
+            // Fix 2's survey: the title's root CBV binds by alignment
+            // and size (`binds=0`: none bound).
+            tracing::info!(
+                "vk root_cbv alignment (10 s): {}",
+                crate::vk_root_cbv_stats::take_line()
+            );
+            // Wave 36: the structure builds' barriers, TLAS sizes and drops.
+            {
+                let c = victory_vk::w36::take_counts();
+                tracing::info!("vk w36 (10 s) {}", victory_vk::w36::line(&c));
+            }
+            // Wave 28A: the recorders' set-2 records (summed at each
+            // recording's end) and the stage binds that took the plan.
+            {
+                use victory_vk::list as vl;
+                let w = vl::take_w28a_counts();
+                let plan = crate::vklist::W28A_PLAN_BINDS.swap(0, Relaxed);
+                tracing::info!(
+                    on = u8::from(crate::vklist::w28a_rec_opt()),
+                    rv_fast_verified = u8::from(victory_vk::desc::root_view_fast_verified()),
+                    rv_fast_broken = u8::from(vl::RV_FAST_BROKEN.load(Relaxed)),
+                    counts = %format_args!(
+                        "{}={} {}={} {}={} {}={} {}={} {}={} {}={} stage_binds_fast={plan}",
+                        vl::W28A_NAMES[0], w[0],
+                        vl::W28A_NAMES[1], w[1],
+                        vl::W28A_NAMES[2], w[2],
+                        vl::W28A_NAMES[3], w[3],
+                        vl::W28A_NAMES[4], w[4],
+                        vl::W28A_NAMES[5], w[5],
+                        vl::W28A_NAMES[6], w[6],
+                    ),
+                    "vk w28a rec (10 s)"
+                );
+            }
+            // Wave 30: room-checked root views (`VICTORY_VK_W30_BDA_ROOTS`)
+            // and the recorders' Vulkan calls (summed at each recording's
+            // end); stages so translated / kept bounded since the start.
+            {
+                use victory_vk::list as vl;
+                let w = vl::take_w30_counts();
+                tracing::info!(
+                    mode = victory_vk::shader::layout::w30_bda_roots(),
+                    stages = crate::vkpipe::W30_STAGES.load(Relaxed),
+                    fallbacks = crate::vkpipe::W30_FALLBACKS.load(Relaxed),
+                    counts = %format_args!(
+                        "{}={} {}={} {}={} {}={} {}={} {}={} {}={}",
+                        vl::W30_NAMES[0], w[0],
+                        vl::W30_NAMES[1], w[1],
+                        vl::W30_NAMES[2], w[2],
+                        vl::W30_NAMES[3], w[3],
+                        vl::W30_NAMES[4], w[4],
+                        vl::W30_NAMES[5], w[5],
+                        vl::W30_NAMES[6], w[6],
+                    ),
+                    "vk w30 rec (10 s)"
+                );
+            }
+            tracing::info!(
+                bg_wait_ms = %format_args!("{bgw:.0}"),
+                take_ms = %format_args!("{tk:.0}"),
+                pages_ms = %format_args!("{pg:.0}"),
+                pages = np,
+                bg_pages = bgp,
+                read_cpu_ms = %format_args!("{rd:.0}"),
+                unch_cpu_ms = %format_args!("{uc:.0}"),
+                chg_cpu_ms = %format_args!("{ch:.0}"),
+                unch_slots = ucc,
+                chg_slots = chc,
+                xlat = %format_args!("{xh}/{xf}"),
+                xlat_owner_changes = xo,
+                chg_paths = %paths,
+                view_split = %format_args!(
+                    "look={:.0}ms cbv={:.0}ms/{} buf={:.0}ms/{} tex={:.0}ms/{} null={:.0}ms/{}",
+                    vs[0] as f64 / 1e6,
+                    vs[1] as f64 / 1e6, vs[5],
+                    vs[2] as f64 / 1e6, vs[6],
+                    vs[3] as f64 / 1e6, vs[7],
+                    vs[4] as f64 / 1e6, vs[8],
+                ),
+                outside_ecl_cpu = %format_args!(
+                    "rec_reset={r_rst:.0}ms rec_close={r_cls:.0}ms rec_draw={r_drw:.0}ms flt_w={flt_w:.0}ms/{} flt_f={flt_f:.0}ms/{}",
+                    fs[2], fs[3]
+                ),
+                // vk-sync-contention-opt: bg_wait's parts and the syncs
+                // whose own take overlapped a bg batch.
+                bg_split = %format_args!(
+                    "taking={:.0}ms drain={:.0}ms tail={:.0}ms overlapped={}",
+                    bs[0] as f64 / 1e6,
+                    bs[1] as f64 / 1e6,
+                    bs[2] as f64 / 1e6,
+                    bs[3]
+                ),
+                // Settles, slots stored at them, and stored again by a
+                // recheck (another thread's write; 0 with the batch off).
+                wc_batch = %format_args!("{}/{}/{}", wc[0], wc[1], wc[2]),
+                ring_ww = %ring_ww,
+                key_big = kb,
+                "vk sync_heaps_vk split (10 s totals)"
+            );
+            // XLAT-2's line (`VICTORY_VK_XLAT2=1`; nothing while never on).
+            if let Some(x2) = crate::vkdesc::xlat2_line() {
+                tracing::info!("xlat2: {x2} (10 s totals)");
+            }
+            // vk-desc-micro-opt's path meter (`VICTORY_VK_SYNC_PATH_CYC=1`).
+            if let Some(c) = crate::vkdesc::sync_cyc_line() {
+                tracing::info!("vk sync_cyc (TSC cycles, 10 s): {c}");
+            }
+            if let Some(w) = crate::vkdesc::sync_why_line() {
+                tracing::info!("vk sync_why (slow-path records, 10 s): {w}");
+            }
+            // B4's line (`VICTORY_VK_GPU_DESC=1`; nothing with it off).
+            crate::vkdesc::gpu_log_10s();
+            // A6's line (`VICTORY_VK_HW_RT=1`; nothing with it off).
+            crate::vkrt::log_10s();
         }
     }
 }
 
 /// One page (or part) of a claimed heap to sync.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 struct SyncPage {
     at: usize,
     start: u64,
@@ -1447,12 +1438,12 @@ struct SyncPage {
 }
 
 /// Fewest pages a sync splits over threads.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const SYNC_SPLIT_MIN: usize = 12;
 
 /// `VICTORY_VK_SYNC_THREADS` (default from the host's topology, 6 on a
 /// 12-thread CPU: `victory_mem::cpu`; 1: on the submit thread only).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn sync_threads() -> usize {
     crate::cores::threads(victory_mem::cpu::Pool::Sync)
 }
@@ -1460,24 +1451,24 @@ pub(crate) fn sync_threads() -> usize {
 /// Pages a sync's threads take from; one more thread past 6 for every
 /// [`SYNC_GRAIN`] pages (`victory_mem::cpu::par_threads`; up to 6: the
 /// pages' own count).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn sync_split_threads(pages: usize, threads: usize) -> usize {
     victory_mem::cpu::par_threads(pages, SYNC_GRAIN, threads)
 }
 
 /// Pages a sync gives one more thread past 6.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const SYNC_GRAIN: usize = 8;
 
 /// Wave 7B: per-thread CPU-time split inside `sync_pages` (summed across
 /// worker threads, 10 s totals): `[read_ns, unchanged_ns, changed_ns,
 /// unchanged_slots, changed_slots]`.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static SYNC_PAGE_SPLIT: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// The records of `pages` handed to [`crate::vkdesc::sync_record`].
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn sync_pages(pages: &[SyncPage]) {
     // vk-desc-micro-opt: one write-combined batch over the run's pages
     // (`VICTORY_VK_DESC_WC_RUN`), settled when this returns.
@@ -1643,7 +1634,7 @@ fn sync_pages(pages: &[SyncPage]) {
     }
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 std::thread_local! {
     /// Wave 31: this thread's [`sync_pages`] page buffer between runs.
     static SYNC_BUF: std::cell::Cell<Option<Box<[u8; crate::watch::PAGE]>>> =
@@ -1652,19 +1643,19 @@ std::thread_local! {
 
 /// B1 (Neon 12-03): a heap range a sync could not read, kept for the next
 /// sync (heap object, from, to). At most [`RETRY_KEPT`].
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static RETRY: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const RETRY_KEPT: usize = 4096;
 
 /// `[first reads failed, read through the engine instead, kept for a retry,
 /// retries dropped because the list was full]` (the per-600 line).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static HEAP_READS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// B1's counters: `[failed, through the engine, kept, dropped]`.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn heap_read_counts() -> [u64; 4] {
     std::array::from_fn(|i| HEAP_READS[i].load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -1672,7 +1663,7 @@ pub(crate) fn heap_read_counts() -> [u64; 4] {
 /// The title's heap bytes at `from`: as the title sees them (a fault on a
 /// card-claimed page fetches it back), else through the memory engine, which
 /// reads class B through its page bytes and never faults.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn read_heap_bytes(from: usize, out: &mut [u8]) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if crate::title_mem::read_into(from as *const u8, out) {
@@ -1691,7 +1682,7 @@ pub(crate) fn read_heap_bytes(from: usize, out: &mut [u8]) -> bool {
     engine_read
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn keep_for_retry(heap: usize, from: usize, to: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let mut r = RETRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -1704,7 +1695,7 @@ fn keep_for_retry(heap: usize, from: usize, to: usize) {
 }
 
 /// The kept ranges of heap `heap`, taken.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn heap_retries(heap: usize) -> Vec<(usize, usize)> {
     let mut r = RETRY.lock().unwrap_or_else(|e| e.into_inner());
     if r.is_empty() {
@@ -1746,7 +1737,6 @@ impl Drop for Heap {
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
         crate::front_cache::HEAPS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
-        #[cfg(feature = "vk")]
         if crate::vkdesc::selected() {
             crate::vkdesc::heap_gone(at);
         }
@@ -1781,7 +1771,6 @@ impl RtvRecord {
     /// P5 (vk): the description words the title gave the view, with the
     /// format as the title wrote it (no stand-in); `None` when it gave none
     /// (a null description: the view is of the whole resource).
-    #[cfg(feature = "vk")]
     pub(crate) fn words(&self) -> Option<[u32; 6]> {
         (self.described != 0).then_some(self.desc)
     }
@@ -2267,7 +2256,7 @@ impl Views {
 /// objects it names, or the texture handle a placed view is at.
 fn owners(view: &View) -> [usize; 2] {
     match view {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         View::Placed(_, _, desc) => [handle_views::handle_of(desc), 0],
         _ => view.resources(),
     }
@@ -2349,7 +2338,7 @@ fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
 
 /// The view table's size: its entries in use, those it has room for (its
 /// highest index), and the shapes of placed views.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn view_table_sizes() -> (usize, usize, usize) {
     let views = views_read();
     (views.index.len(), views.list.len(), views.shapes.len())
@@ -2408,7 +2397,7 @@ fn live(i: u32) -> Option<u32> {
 
 /// vk-desc-micro-opt: a hint that entry `i`'s [`LIVE`] word is read soon
 /// (the sync's look-ahead): its line is prefetched. Never faults.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 #[inline(always)]
 pub(crate) fn prefetch_live(i: u32) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2641,7 +2630,6 @@ const SHAPE_CHUNK: usize = 1024;
 /// per shape) beside [`SHAPES_SHARED`] so `sync_page_fast` handles plain placed
 /// storage buffers inline without copying 112-byte [`Shape`]s, re-decoding
 /// `D3D12_*_VIEW_DESC`, or polluting `XLAT2` with one-shot ring addresses.
-#[cfg(feature = "vk")]
 #[derive(Clone, Copy)]
 enum PlacedFast {
     Storage {
@@ -2654,13 +2642,11 @@ enum PlacedFast {
     Other,
 }
 
-#[cfg(feature = "vk")]
 static PLACED_FAST_SHARED: [std::sync::atomic::AtomicPtr<
     [std::sync::OnceLock<PlacedFast>; SHAPE_CHUNK],
 >; SHAPES / SHAPE_CHUNK] =
     [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; SHAPES / SHAPE_CHUNK];
 
-#[cfg(feature = "vk")]
 fn placed_fast_of(shape: &Shape) -> PlacedFast {
     const BUFFER: u32 = 1;
     let &(unordered, resource, rest) = shape;
@@ -2698,7 +2684,6 @@ fn placed_fast_of(shape: &Shape) -> PlacedFast {
 /// directly from a placed descriptor record's 3 words (lock-free, zero 112-byte
 /// `Shape` copy). Returns `None` for textures, typed/texel buffers, null/empty
 /// views, or shapes not yet published.
-#[cfg(feature = "vk")]
 #[inline]
 pub(crate) fn placed_storage_inline(words: [u32; 3]) -> Option<(u64, u64, u32, bool)> {
     use std::sync::atomic::Ordering::Acquire;
@@ -2733,7 +2718,6 @@ pub(crate) fn placed_storage_inline(words: [u32; 3]) -> Option<(u64, u64, u32, b
 /// `None` while the number has no shape yet; `Some(None)` for a shape that
 /// is no raw or structured buffer view (a texture, a typed buffer, an empty
 /// view); `Some(Some((offset, len, stride)))` otherwise.
-#[cfg(feature = "vk")]
 pub(crate) fn placed_shape_fast(n: usize) -> Option<Option<(u64, u64, u32)>> {
     use std::sync::atomic::Ordering::Acquire;
     let chunk = PLACED_FAST_SHARED.get(n / SHAPE_CHUNK)?.load(Acquire);
@@ -2754,7 +2738,6 @@ pub(crate) fn placed_shape_fast(n: usize) -> Option<Option<(u64, u64, u32)>> {
 
 /// True Architecture A: a placed record's payload split as the card splits
 /// it: (base address, shape number).
-#[cfg(feature = "vk")]
 #[inline(always)]
 pub(crate) fn placed_parts(words: [u32; 3]) -> (u64, u64) {
     let p = payload(words[1], words[2]);
@@ -2767,7 +2750,6 @@ pub(crate) fn placed_parts(words: [u32; 3]) -> (u64, u64) {
 /// H18b-A: the placed resource's address a placed **buffer** view's record
 /// words name (from the words alone: no shape is read); `None` for any
 /// other record (a placed texture, a table entry, a constant view).
-#[cfg(feature = "vk")]
 #[inline(always)]
 pub(crate) fn placed_buffer_address(words: [u32; 3]) -> Option<u64> {
     if words[0] != VIEW_TAG || (words[2] >> KIND_SHIFT) != PLACED {
@@ -2780,7 +2762,6 @@ pub(crate) fn placed_buffer_address(words: [u32; 3]) -> Option<u64> {
 /// Wave H8c: 1-instruction check of whether a placed descriptor record names a
 /// texture (`PLACED_TEX` in top 2 kind bits), letting `vkdesc` route placed
 /// textures straight to `XLAT2_TEX` with zero `PLACED_FAST_SHARED` memory loads.
-#[cfg(feature = "vk")]
 #[inline(always)]
 pub(crate) fn is_placed_texture(words: [u32; 3]) -> bool {
     words[0] == VIEW_TAG && (words[2] >> KIND_SHIFT) == PLACED_TEX
@@ -2830,7 +2811,6 @@ fn publish_shape(at: u32, shape: Shape) {
         chunk = Box::into_raw(cells);
         cell.store(chunk, Release);
     }
-    #[cfg(feature = "vk")]
     if let Some(fcell) = PLACED_FAST_SHARED.get(at / SHAPE_CHUNK) {
         let mut fchunk = fcell.load(Acquire);
         if fchunk.is_null() {
@@ -2872,7 +2852,7 @@ fn placed_view(shape: &Shape, i: u32, generation: u32) -> View {
 /// # Safety
 /// `handle` is a descriptor slot of at least `4 * N` bytes.
 unsafe fn store_record<const N: usize>(handle: u64, words: [u32; N]) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         let mut bytes = [0u8; 32];
         if N <= 8 {
@@ -3090,7 +3070,7 @@ pub(crate) fn view_at_line(frames: f64) {
 /// T3.1's hooks into the view table (`crate::vkdesc::bindless`): nothing in
 /// a build without vk, nothing with `VICTORY_VK_BINDLESS_VIEWS` off.
 mod bindless {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     const _: () = assert!(
         super::GENERATIONS == victory_vk::desc::view_table::abi::GEN_MASK,
         "the view table's generation bits are the records'"
@@ -3098,11 +3078,11 @@ mod bindless {
 
     #[inline]
     pub(super) fn on() -> bool {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         {
             crate::vkdesc::bindless::on()
         }
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         {
             false
         }
@@ -3111,27 +3091,27 @@ mod bindless {
     /// `Views::entry` made entry `i` (under the view lock: noted only).
     #[inline]
     pub(super) fn made(i: u32, generation: u32) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         crate::vkdesc::bindless::made(i, generation);
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         let _ = (i, generation);
     }
 
     /// `forget` let entry `i` at `generation` go (under the view lock).
     #[inline]
     pub(super) fn forgot(i: u32, generation: u32) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         crate::vkdesc::bindless::forgot(i, generation);
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         let _ = (i, generation);
     }
 
     /// `record` wrote a record naming entry `i` (no lock held).
     #[inline]
     pub(super) fn recorded(i: u32, generation: u32, view: &super::View) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         crate::vkdesc::bindless::recorded(i, generation, view);
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         let _ = (i, generation, view);
     }
 }
@@ -3139,21 +3119,21 @@ mod bindless {
 /// Entry `i`'s generation while it holds a view, from [`LIVE`] without
 /// the lock (0: free or not kept). The view table's publish check, which
 /// may run under a lock `forget` takes, so it must take none.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn entry_live(i: u32) -> u32 {
     live(i).unwrap_or(0)
 }
 
 /// Entry `i`'s view if `generation` is still its own (the view table's
 /// rewrites; takes the view lock to read).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn entry_view(i: u32, generation: u32) -> Option<View> {
     view_at_locked(i, generation)
 }
 
 /// Every entry below `cap` that holds a view now, with its generation (the
 /// view table's first sweep).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn live_entries(cap: u32) -> Vec<(u32, u32)> {
     let views = views_read();
     views
@@ -3187,7 +3167,6 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// The view the record words `words` name, if they name a live one (what
 /// [`view`] finds at a slot holding them; P3's sync reads its records from
 /// page copies).
-#[cfg(feature = "vk")]
 pub(crate) fn view_of_words(words: [u32; 3]) -> Option<View> {
     let [tag, i, generation] = words;
     (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten()
@@ -3230,7 +3209,7 @@ pub(crate) fn constant_in(words: [u32; 3]) -> Option<View> {
 
 /// What kind of view record words `words` hold (only for words whose tag
 /// is [`VIEW_TAG`]): a table entry, a constant buffer view or a placed view.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecordKind {
     Entry,
@@ -3239,7 +3218,7 @@ pub(crate) enum RecordKind {
     Other,
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn record_kind(words: [u32; 3]) -> RecordKind {
     match words[2] >> KIND_SHIFT {
         0 => RecordKind::Entry,
@@ -3284,11 +3263,11 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// one) before its record is stored. One relaxed load when off.
 #[inline(always)]
 fn create_pinned(handle: u64, view: &View) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if crate::create_pin::on() {
         crate::create_pin::created(handle, view);
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let _ = (handle, view);
 }
 
@@ -3406,7 +3385,7 @@ fn record_placed(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32
         return;
     }
     // Arch A Step 2: as `create_pinned` (one relaxed load when off).
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if crate::create_pin::on() {
         crate::create_pin::created_placed(handle, unordered, resource, desc);
     }
@@ -3501,7 +3480,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
         // Over slots that hold these records already: nothing to do.
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if crate::vkdesc::copy_same::same(kind, dst, src, count) {
             return;
         }
@@ -3510,16 +3489,16 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the destination handles, before the bytes land. Copies into a
         // shader-visible heap take none (the source handle holds its pin).
         // One relaxed load when off.
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if kind == 0 && crate::create_pin::on() && snap_find(dst).is_none() {
             crate::create_pin::copied(dst, src, count, step);
         }
         // vk-eliminate-11mb-cpu-watch: into a CPU-watched heap, our copy goes
         // past the watch (no fault, no walk of the page); what the walk would
         // have done for these slots is done below.
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         let copied = crate::vkdesc::own_copy(dst, src, len as usize);
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         let copied: Option<bool> = None;
         #[cfg(windows)]
         crate::desc_ring_hook::api_will_write(dst, len);
@@ -3531,21 +3510,19 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // after the bytes.
         #[cfg(windows)]
         crate::desc_ring_hook::api_wrote(dst, len);
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         let own = copied == Some(true);
         // P3, vk-lead 12-02 (H07): under vk, copies inside the view heap are
         // slot copies of victory-vk's heap; the rest are decoded slot by slot
         // by `mirror`'s vk branch (samplers have no slot copy).
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         let handled = crate::vkdesc::copy_views(kind, dst, src, count);
         // A slot copy carries the source's last-seen record: checked against
         // the bytes copied (the walk's check), as no fault sends it there.
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if own && handled {
             crate::vkdesc::own_copied(dst, count, step);
         }
-        #[cfg(all(windows, not(feature = "vk")))]
-        let handled = false;
         #[cfg(windows)]
         if !handled {
             for i in 0..u64::from(count) {
@@ -3677,7 +3654,6 @@ pub(crate) extern "system" fn create_heap(
         drop(heaps);
         // P3, vk-lead 12-02 (H01): the first shader-visible view heap and the
         // first sampler heap are victory-vk's heaps (title slot = vk slot).
-        #[cfg(feature = "vk")]
         if crate::vkdesc::selected() {
             crate::vkdesc::heap_made(
                 at,
@@ -3705,7 +3681,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // Arch A Step 2 (`crate::create_pin`): a view heap that goes lets go of
     // its handles' Class B ranges (late). One relaxed load when off.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if crate::create_pin::on() && heap(this).desc.kind == 0 {
         let (start, len) = heap_range(this);
         let left = object::release_boxed::<Heap>(this);
@@ -3770,7 +3746,7 @@ mod tests {
     /// B1 (Neon 12-03): a heap range the vk sync could not read (its dirty
     /// bits already taken) comes back at that heap's next sync, once, and
     /// not at another heap's. The old code dropped it.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     #[test]
     fn vk_cpu_a_heap_range_a_sync_could_not_read_comes_back_next_time() {
         let (a, b) = (0xA11C_0000_usize, 0xB11C_0000_usize);
@@ -3786,7 +3762,6 @@ mod tests {
     /// H18b-A: a placed buffer view's words name its resource's address
     /// (any shape number); a placed texture, a constant view, an entry or
     /// words not ours name none.
-    #[cfg(feature = "vk")]
     #[test]
     fn vk_cpu_h18b_placed_buffer_address_is_read_from_the_words() {
         for (shape, address) in [

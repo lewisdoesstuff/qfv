@@ -42,8 +42,6 @@
 //! and preset choice, the constants, the signature check and the CUDA
 //! preload; the device hand-over and the recording are Vulkan's own.
 
-#![cfg_attr(not(feature = "vk"), allow(dead_code, unused_imports))]
-
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -53,33 +51,18 @@ pub mod abi;
 pub mod check;
 /// DLSS Frame Generation through NGX directly (`VICTORY_DLSS_G`, default
 /// off): the generated frames are ours to pace and present.
-#[cfg(feature = "vk")]
 pub mod fg;
 /// The driver's NGX core, called directly (frame generation).
-#[cfg(feature = "vk")]
 pub(crate) mod ngx;
 /// NGX's ABI, written by hand.
 pub mod ngx_abi;
 pub mod plan;
-#[cfg(feature = "vk")]
 pub(crate) mod record;
 /// DLSS Ray Reconstruction's CPU side (`VICTORY_DLSS_RR=1`, Wave C).
 pub mod rr;
 /// Ray Reconstruction's and the bias mask's images and state buffer.
-#[cfg(feature = "vk")]
 pub(crate) mod rr_images;
 pub mod window;
-
-/// Without the Vulkan backend nothing is recorded (DLSS never starts).
-#[cfg(not(feature = "vk"))]
-pub(crate) mod record {
-    pub fn on_list(_: &super::Upscale) -> Result<(), &'static str> {
-        Err("this build has no Vulkan backend")
-    }
-    pub fn blit_on_list(_: &super::Upscale) -> bool {
-        false
-    }
-}
 
 pub use plan::Mode;
 
@@ -268,23 +251,8 @@ struct Plan {
 }
 
 /// victory-vk's `device::extra::Extra` (only with `vk`; empty otherwise).
-#[cfg(feature = "vk")]
 mod victory_vk_extra {
     pub use victory_vk::device::extra::Extra;
-}
-#[cfg(not(feature = "vk"))]
-mod victory_vk_extra {
-    /// As victory-vk's (never filled: DLSS does not start without vk).
-    #[derive(Clone, Debug, Default)]
-    pub struct Extra {
-        pub instance_exts: Vec<String>,
-        pub device_exts: Vec<String>,
-        pub features12: Vec<String>,
-        pub features13: Vec<String>,
-        pub graphics_queues: u32,
-        pub compute_queues: u32,
-        pub optional_device_exts: Vec<String>,
-    }
 }
 
 static SL: OnceLock<Sl> = OnceLock::new();
@@ -438,14 +406,8 @@ pub fn init(asked: &Asked) -> bool {
     }
 }
 
-#[cfg(not(feature = "vk"))]
-fn load_and_init(_: &Asked) -> Result<Plan, String> {
-    Err("this build has no Vulkan backend".into())
-}
-
 /// Loads, checks and starts Streamline for Vulkan and reads what DLSS needs
 /// of the device.
-#[cfg(feature = "vk")]
 fn load_and_init(asked: &Asked) -> Result<Plan, String> {
     let dir = find_dir(asked.dir.as_deref()).ok_or_else(|| {
         format!(
@@ -629,7 +591,6 @@ fn nvidia_adapter() -> Option<(String, [u8; 8])> {
 
 /// What `slGetFeatureRequirements(DLSS)` asks of the Vulkan instance and
 /// device.
-#[cfg(feature = "vk")]
 fn requirements(sl: &Sl) -> Result<victory_vk::device::extra::Extra, String> {
     let mut r = abi::FeatureRequirements::empty();
     // SAFETY: a structure to fill.
@@ -949,7 +910,6 @@ fn preload_cuda() {
 
 /// What the Vulkan device must have beyond the fixed set: what DLSS asked
 /// for, or nothing without it (the device is then made as before).
-#[cfg(feature = "vk")]
 pub fn device_extra() -> victory_vk::device::extra::Extra {
     match PLAN.get() {
         Some(p) if !GIVEN_UP.load(Relaxed) => {
@@ -987,7 +947,6 @@ pub fn renderer_refused(why: &str) {
 /// The backend made its device (with [`device_extra`]): Streamline is given
 /// it (`slSetVulkanInfo`) and DLSS's functions are fetched. The title's
 /// window is held meanwhile if CUDA was not started before.
-#[cfg(feature = "vk")]
 pub(crate) fn device_made(dev: &victory_vk::device::Device) {
     use ash::vk::Handle;
     let (Some(_plan), Some(sl)) = (PLAN.get(), SL.get()) else {
@@ -1042,7 +1001,6 @@ pub(crate) fn device_made(dev: &victory_vk::device::Device) {
 /// the guides' programs possible (push descriptors, `maxPushDescriptors`,
 /// the extended storage formats). Anything else leaves RR off (said once),
 /// SR unaffected.
-#[cfg(feature = "vk")]
 fn rr_device_made(sl: &Sl, dev: &victory_vk::device::Device, ai: &abi::AdapterInfo) {
     if !RR_LOADED.load(Relaxed) {
         return;
@@ -1121,7 +1079,6 @@ fn rr_device_made(sl: &Sl, dev: &victory_vk::device::Device, ai: &abi::AdapterIn
 
 /// `slSetVulkanInfo` with the device's instance, device, physical device
 /// and the queues made for Streamline (shared with `upscaler-check`).
-#[cfg(feature = "vk")]
 fn hand_over(sl: &Sl, dev: &victory_vk::device::Device) -> Result<(), String> {
     use ash::vk::Handle;
     let free_before = window::title_free();
@@ -1345,7 +1302,6 @@ pub fn upscaler_destroyed(context: usize) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     let mut calls = calls();
-    #[cfg(feature = "vk")]
     if let Some(b) = crate::backend::vk() {
         // Nothing that names DLSS's resources may still run.
         let e = b.submit.handle().submitted();
@@ -1750,15 +1706,12 @@ fn early_sr_release() -> bool {
 
 // The executable holds a reference through its final submission. Prepared
 // serializes acquiring one against the RR strong-count check.
-#[cfg(feature = "vk")]
 static SR_LISTS: OnceLock<std::sync::Arc<()>> = OnceLock::new();
 
-#[cfg(feature = "vk")]
 pub(crate) fn sr_list(_p: &Prepared) -> std::sync::Arc<()> {
     SR_LISTS.get_or_init(Default::default).clone()
 }
 
-#[cfg(feature = "vk")]
 pub(crate) fn rr_evaluated(p: &mut Prepared) {
     let calls = &mut p._calls;
     if p.feature != abi::FEATURE_DLSS_RR

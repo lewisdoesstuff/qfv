@@ -463,11 +463,9 @@ struct Here {
 /// The queue warmed in this process (`--batch 0`).
 fn run_here(o: &Options, q: &queue::Queue, stamp: &dyn Fn(Done), at_core: &Done) -> Result<Here> {
     let text = q.text();
-    // SAFETY: set before any thread of ours reads the environment (the
-    // backend is chosen on its first use, below).
-    unsafe { std::env::set_var("VICTORY_BACKEND", "vk") };
     if let Some(j) = o.jobs {
-        // SAFETY: as above.
+        // SAFETY: set before any thread of ours reads the environment (the
+        // backend is made on its first use, below).
         unsafe { std::env::set_var("VICTORY_VK_COMPILE_THREADS", j.to_string()) };
     } else if std::env::var_os("VICTORY_VK_COMPILE_THREADS").is_none() {
         // SAFETY: as above.

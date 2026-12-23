@@ -40,13 +40,10 @@ pub const BLOB_FILE: &str = "pipeline.blob";
 /// The bytes the made pipelines take in pipeline folder `dir`: the blob, or
 /// what the driver keeps itself. `None`: there are none.
 pub fn on_disk(dir: &Path) -> Option<u64> {
+    use victory_vk::shader::driver_cache;
     let vk = dir.join("vk");
-    #[cfg(feature = "vk")]
-    {
-        use victory_vk::shader::driver_cache;
-        if let Some((bytes, _)) = driver_cache::kept_in(&driver_cache::folder(&vk)) {
-            return Some(bytes);
-        }
+    if let Some((bytes, _)) = driver_cache::kept_in(&driver_cache::folder(&vk)) {
+        return Some(bytes);
     }
     std::fs::metadata(vk.join(BLOB_FILE)).ok().map(|m| m.len())
 }
@@ -61,7 +58,6 @@ pub fn clear_of_another_driver(dir: &Path, now: &Identity) {
         && was != now
     {
         // (ours, not a folder the user has set)
-        #[cfg(feature = "vk")]
         let _ = std::fs::remove_dir_all(
             dir.join("vk")
                 .join(victory_vk::shader::driver_cache::FOLDER),
@@ -220,13 +216,11 @@ pub fn effective_switches(
     parts.push(format!("backend={backend}"));
     // `VICTORY_SHADER_MESH_HOIST` (on by default) re-keys mesh stages: only
     // its off value is stamped, so a default stamp stays as it was.
-    #[cfg(feature = "vk")]
     if !victory_vk::shader::mesh_hoist::switch_on(get("VICTORY_SHADER_MESH_HOIST").as_deref()) {
         parts.push("mesh-hoist=0".into());
     }
     // `VICTORY_SHADER_GUARD_SIMPLIFY` (on by default) re-keys the stages it
     // rewrites: stamped the same way, only when off.
-    #[cfg(feature = "vk")]
     if !victory_vk::shader::guard_simplify::switch_on(
         get("VICTORY_SHADER_GUARD_SIMPLIFY").as_deref(),
     ) {
@@ -247,30 +241,22 @@ pub fn force_af(v: Option<&str>) -> u32 {
         .map_or(0, |v| v.min(16))
 }
 
-/// The backend a run takes (`VICTORY_BACKEND`, `vk_env`'s default `vk`).
-fn backend(v: Option<&str>) -> String {
-    match v.map(str::trim) {
-        Some(b) if !b.is_empty() => b.to_ascii_lowercase(),
-        _ => "vk".into(),
-    }
-}
+/// The backend, as the stamps name it (part of their identity).
+const BACKEND: &str = "vk";
 
 /// This process's [`effective_switches`].
 fn switches_now() -> String {
     let get = |n: &str| std::env::var(n).ok();
-    #[cfg(feature = "vk")]
     let (w30, w33) = (
         victory_vk::shader::layout::w30_bda_roots(),
         victory_vk::shader::pipeline::one_layout(),
     );
-    #[cfg(not(feature = "vk"))]
-    let (w30, w33) = (0, false);
     effective_switches(
         &victory_shader::emit::translation_settings(),
         w30,
         w33,
         force_af(get("VICTORY_VK_FORCE_AF").as_deref()),
-        &backend(get("VICTORY_BACKEND").as_deref()),
+        BACKEND,
         &get,
     )
 }
@@ -321,27 +307,13 @@ pub fn identity(exe: &Path) -> Identity {
 }
 
 fn revision() -> String {
-    #[cfg(feature = "vk")]
-    {
-        crate::vkpipe::revision_base()
-    }
-    #[cfg(not(feature = "vk"))]
-    {
-        "no vk backend in this build".into()
-    }
+    crate::vkpipe::revision_base()
 }
 
 fn card() -> String {
-    #[cfg(feature = "vk")]
-    {
-        match victory_vk::identity::card() {
-            Ok(c) => c.line(),
-            Err(e) => format!("unknown ({e})"),
-        }
-    }
-    #[cfg(not(feature = "vk"))]
-    {
-        "unknown (no vk backend in this build)".into()
+    match victory_vk::identity::card() {
+        Ok(c) => c.line(),
+        Err(e) => format!("unknown ({e})"),
     }
 }
 
@@ -684,17 +656,14 @@ mod tests {
         assert_ne!(effective_switches(bare, 0, true, 0, "vk", &none), a);
         assert_ne!(effective_switches(bare, 1, false, 0, "vk", &none), a);
         assert_ne!(effective_switches(bare, 1, true, 16, "vk", &none), a);
-        assert_ne!(effective_switches(bare, 1, true, 0, "d3d12", &none), a);
+        assert_ne!(effective_switches(bare, 1, true, 0, "other", &none), a);
         let wave = |n: &str| (n == "VICTORY_HOST_WAVE").then(|| "32".to_owned());
         assert_ne!(effective_switches(bare, 1, true, 0, "vk", &wave), a);
-        // The anisotropy and backend as their readers take them.
+        // The anisotropy as its reader takes it.
         assert_eq!(force_af(None), 0);
         assert_eq!(force_af(Some("1")), 0);
         assert_eq!(force_af(Some(" 8 ")), 8);
         assert_eq!(force_af(Some("64")), 16);
-        assert_eq!(backend(None), "vk");
-        assert_eq!(backend(Some(" VK ")), "vk");
-        assert_eq!(backend(Some("d3d12")), "d3d12");
     }
 
     #[test]
@@ -805,7 +774,7 @@ mod tests {
         clear_of_another_driver(&dir, &id("unknown (no Vulkan loader)"));
         assert!(kept.is_dir());
         clear_of_another_driver(&dir, &of(2));
-        assert_eq!(kept.is_dir(), !cfg!(feature = "vk"));
+        assert!(!kept.is_dir());
         assert!(path(&dir).is_file());
         let _ = std::fs::remove_dir_all(dir);
     }

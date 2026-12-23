@@ -185,7 +185,7 @@ const HOST_SLOTS: u8 = 224;
 
 /// The vk backend, when this process runs on it and it was made.
 fn active() -> Option<&'static Backend> {
-    if crate::backend::selected() != crate::backend::Backend::Vk {
+    if !crate::backend::on() {
         return None;
     }
     if cfg!(test) {
@@ -8001,7 +8001,7 @@ mod tests {
     /// through `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child
     /// inherits).
     fn in_vk(name: &str) -> bool {
-        if crate::backend::selected() == crate::backend::Backend::Vk {
+        if crate::backend::on() {
             return true;
         }
         crate::test_child::run_in_child(

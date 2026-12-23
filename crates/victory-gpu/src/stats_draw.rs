@@ -1868,7 +1868,6 @@ mod tests {
 
     /// The copy regions the vk presenter makes of these insets leave out
     /// exactly the pixels the card's frame treats as outside.
-    #[cfg(feature = "vk")]
     #[test]
     fn the_presenters_bands_leave_out_what_the_border_runs_round() {
         for level in 1..=3u8 {
@@ -2913,7 +2912,6 @@ mod tests {
 
     /// A frame of 1920 by 1080 with a backdrop that is hard on an overlay: a
     /// bright sky over a checkerboard at the top, a dark one under it.
-    #[cfg(feature = "vk")]
     fn backdrop(w: u32, h: u32) -> Vec<[u8; 3]> {
         (0..w * h)
             .map(|i| {
@@ -2939,7 +2937,6 @@ mod tests {
     }
 
     /// The card on `back` as the presenter copies it: the bands only.
-    #[cfg(feature = "vk")]
     fn composite(back: &mut [[u8; 3]], frame_w: u32, p: &Placed, data: &[u8]) {
         let (bands, n) = victory_vk::device::present::overlay_bands(p.width, p.height, &p.inset);
         for b in &bands[..n] {
@@ -2956,7 +2953,6 @@ mod tests {
     /// the overlay as it looks on a bright and a dark picture: the full card,
     /// the medium one and the pill, as PNGs (a crop of a 1080p frame each, and
     /// at twice the size).
-    #[cfg(feature = "vk")]
     #[test]
     #[ignore = "writes PNGs to VICTORY_OSD_PREVIEW_DIR; run by hand"]
     fn render_the_previews() {

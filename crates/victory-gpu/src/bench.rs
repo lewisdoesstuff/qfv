@@ -430,8 +430,8 @@ fn lap_bits(lap: u32) -> u32 {
 /// D3D12 the draws the host executed; under vk (P8, vk-lead 12-02) the draws
 /// recorded (`vklist::counts().draws`: nothing runs on a D3D12 host there).
 fn drawn_so_far() -> u64 {
-    #[cfg(all(windows, feature = "vk"))]
-    if crate::backend::selected() == crate::backend::Backend::Vk {
+    #[cfg(windows)]
+    if crate::backend::on() {
         return crate::vklist::counts().draws;
     }
     crate::draw::drawn()
@@ -840,7 +840,6 @@ fn open(b: &Bench, at: route::At, now: Instant, start: Instant, presents: u64) -
     // `VICTORY_VK_CARD_TIMELINE_SEG=<segment name>` (frame pacing, 12-09):
     // the card time's 3 s timeline (`VICTORY_VK_CARD_TIME`) starts as the
     // first segment of that name opens, plus 2 s.
-    #[cfg(feature = "vk")]
     {
         static WANT: OnceLock<Option<String>> = OnceLock::new();
         static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

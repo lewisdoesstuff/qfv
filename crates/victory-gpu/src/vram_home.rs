@@ -5,7 +5,7 @@
 //! shares between the descriptor heap's sync and the VRAM shadow's
 //! (`RingDirtyHub`). The arenas themselves are `crate::vk_arenas`'s.
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -32,7 +32,6 @@ pub fn ring_on() -> bool {
 /// lets us place in `[lowest, highest]`: the address of an arena placed
 /// for it, or `None` (then reserved as before).
 pub fn reserve(size: usize, lowest: usize, highest: usize) -> Option<usize> {
-    #[cfg(feature = "vk")]
     if crate::vk_arenas::active() {
         return crate::vk_arenas::place_class_c(size, lowest, highest);
     }
@@ -48,8 +47,7 @@ pub fn ring_place(at: usize, size: usize) -> bool {
     if !ring_on() || size == 0 || at % (64 << 10) != 0 || size % (64 << 10) != 0 {
         return false;
     }
-    #[cfg(feature = "vk")]
-    if crate::backend::selected() == crate::backend::Backend::Vk {
+    if crate::backend::on() {
         static VK_RING_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*VK_RING_ON.get_or_init(|| std::env::var("VICTORY_VK_RING_HOME").as_deref() != Ok("0"))
         {
@@ -107,7 +105,6 @@ static VK_RING_CACHED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 /// Opt-in (`VICTORY_VK_RING_CACHED=1`) because the GPU reads `0x2004` heavily enough
 /// that PCIe reads stall `pres_khr_ms` (run 1394).
 pub fn ring_place_cached(at: usize, size: usize) -> bool {
-    #[cfg(feature = "vk")]
     if crate::vk_arenas::active() && std::env::var("VICTORY_VK_RING_CACHED").as_deref() == Ok("1") {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
@@ -143,7 +140,6 @@ pub fn ring_place_cached(at: usize, size: usize) -> bool {
 /// Wave 41: place the `0x8404` ring tail `[at, at + size)` as a Class C `BarArena`
 /// (GDDR7 ReBAR VRAM) under Vulkan.
 pub fn ring_place_bar(at: usize, size: usize) -> bool {
-    #[cfg(feature = "vk")]
     if crate::vk_arenas::active()
         && crate::vk_arenas::class_c_on()
         && std::env::var("VICTORY_VK_RING_BAR").as_deref() != Ok("0")
@@ -172,7 +168,7 @@ pub(crate) fn vk_ring_bounds() -> Option<(usize, usize)> {
 /// Both `descriptor.rs` (descriptor-heap overlap sync) and `vk_arenas::sync_ring_vram`
 /// (contiguous VRAM shadow DMA sync) drain OS dirty bits through this hub so neither
 /// consumer ever steals `WRITE_WATCH_FLAG_RESET` dirty bits from the other.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 struct RingDirtyHub {
     base: usize,
     len: usize,
@@ -205,14 +201,14 @@ struct RingDirtyHub {
 /// Ranked `Hub` (T2.3 v2, `victory_vk::lockrank`): its holder's thread id is
 /// in the pipe's hang dump. Taken under the submitter's `st` (the release's
 /// ring sync); nothing that takes a lower rank is called under it.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static VK_RING_DIRTY_HUB: victory_vk::lockrank::Ranked<Option<RingDirtyHub>> =
     victory_vk::lockrank::Ranked::new(victory_vk::lockrank::Rank::Hub, None);
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const RING_OS_PAGE: usize = 4096;
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn init_vk_ring_dirty_hub(at: usize, size: usize) {
     let pages = size.div_ceil(RING_OS_PAGE);
     let words = pages.div_ceil(64);
@@ -233,7 +229,7 @@ fn init_vk_ring_dirty_hub(at: usize, size: usize) {
     });
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 impl RingDirtyHub {
     fn drain_os_range(&mut self, from: usize, to: usize) {
         let f = (from & !(RING_OS_PAGE - 1)).max(self.base);
@@ -361,7 +357,7 @@ impl RingDirtyHub {
 /// per ECL (populating both `desc_dirty` and `vram_dirty`), so the immediately
 /// following `take_vk_ring_vram_dirty_spans` in the same ECL skips its second
 /// kernel `GetWriteWatch` syscall completely.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn ring_single_ww() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_RING_SINGLE_WW").map_or(true, |v| v.trim() != "0"))
@@ -373,7 +369,7 @@ fn ring_single_ww() -> bool {
 /// command list) and `VICTORY_VK_RING_SINGLE_WW` is enabled, drains the entire
 /// ring in one `GetWriteWatch` syscall so `take_vk_ring_vram_dirty_spans` needs
 /// no second syscall in the same ECL.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 /// The written ranges of `[o_from, o_to)` for the descriptor sync, each
 /// with its kind ([`DESC_PAGE`], [`DESC_FED`], [`DESC_REST`]).
 ///
@@ -409,7 +405,7 @@ pub(crate) fn query_vk_ring_desc_dirty(
 
 /// [`query_vk_ring_desc_dirty`]'s part under the hub lock: the ranges, in
 /// the order the callback was called before v2.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn collect_vk_ring_desc_dirty(
     o_from: usize,
     o_to: usize,
@@ -501,32 +497,32 @@ fn collect_vk_ring_desc_dirty(
 /// whole-ring drain (`VICTORY_VK_RING_SINGLE_WW` with the take's narrowing
 /// off) or range drain, and the VRAM copy's use of the descriptor drain
 /// (no syscall), drain of the rest after it, or whole drain.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const RW_DESC_FULL: usize = 0;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const RW_DESC_RANGE: usize = 1;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const RW_VRAM_CACHED: usize = 2;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const RW_VRAM_REST: usize = 3;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const RW_VRAM_FULL: usize = 4;
 /// H24 Cut 1: the VRAM copy used the `vk-ring-ww` helper's drain (no
 /// syscall on `vk-pipe-submit`); counted with the helper's own drain time.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const RW_VRAM_PREFETCH: usize = 5;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static RING_WW: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static RING_WW_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// vk-sync-page-fast: ns the descriptor sync's queries waited for the hub
 /// lock (a VRAM copy's whole-ring drain holds it), since the last line.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static RING_HUB_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The ring drains since the last call, for the descriptor sync's 10 s line:
 /// `desc=full/range vram=cached/rest/full`, each `count:ms`.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn ring_ww_line() -> String {
     let c: [u64; 6] = std::array::from_fn(|i| RING_WW[i].swap(0, Relaxed));
     let ms: [f64; 6] = std::array::from_fn(|i| RING_WW_NS[i].swap(0, Relaxed) as f64 / 1e6);
@@ -591,7 +587,7 @@ pub(crate) fn ring_ww_line() -> String {
 /// state (holding the submitter's `st`, which no hub holder waits for). An
 /// early kick (a title thread, maybe under the pipe's lock) takes only the
 /// prefetch state's mutex.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn ring_ww_async() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -607,7 +603,7 @@ pub(crate) fn ring_ww_async() -> bool {
 /// The longest a take waits for its prefetch before draining itself:
 /// `VICTORY_VK_RING_WW_WAIT_US`, default 2,000 (was 100 ms: a helper not
 /// yet scheduled on a busy CPU held `vk-pipe-submit` 10-25 ms, run 2420).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn prefetch_wait() -> std::time::Duration {
     static W: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *W.get_or_init(|| {
@@ -624,7 +620,7 @@ fn prefetch_wait() -> std::time::Duration {
 /// the ring write-watch sequence when the last drain was asked for (that
 /// drain covers every stamp up to it) and the one the last finished drain
 /// read before its `GetWriteWatch`.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 struct Prefetch {
     req: u64,
     done: u64,
@@ -632,33 +628,33 @@ struct Prefetch {
     done_seq: u64,
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static PREFETCH: std::sync::Mutex<Prefetch> = std::sync::Mutex::new(Prefetch {
     req: 0,
     done: 0,
     req_seq: 0,
     done_seq: 0,
 });
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static PREFETCH_CV: std::sync::Condvar = std::sync::Condvar::new();
 /// The ring write-watch sequence the current release's take needs a drain
 /// of (0: none; [`RingPrefetch::Release`]'s `need`). Set and taken on the
 /// releasing thread, under `st`.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static PREFETCH_NEED: AtomicU64 = AtomicU64::new(0);
 /// `[release kicks, helper drains, ns in them, takes that used a prefetch,
 /// ns takes waited for one, takes whose wait ran out, early kicks (H26),
 /// takes whose drain was done already (H26)]` since the last line.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 static PREFETCH_DIAG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn prefetch_lock() -> std::sync::MutexGuard<'static, Prefetch> {
     PREFETCH.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// The prefetch's part of the ring line (and zeroes it).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn prefetch_report() -> String {
     let d: [u64; 8] = std::array::from_fn(|i| PREFETCH_DIAG[i].swap(0, Relaxed));
     format!(
@@ -677,7 +673,7 @@ fn prefetch_report() -> String {
 }
 
 /// The `vk-ring-ww` helper, started once; `false` if it could not start.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn prefetch_helper() -> bool {
     static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *STARTED.get_or_init(|| {
@@ -691,7 +687,7 @@ fn prefetch_helper() -> bool {
     })
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn prefetch_loop() {
     // `vk-pipe-submit` waits on this thread: at the gating chain's priority
     // (`VICTORY_VK_SUBMIT_PRIO`, default HIGHEST), not NORMAL under the
@@ -734,14 +730,14 @@ fn prefetch_loop() {
 }
 
 /// Whether drains go to the helper (on, a ring, the helper running).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn prefetch_active() -> bool {
     ring_ww_async() && VK_RING[1].load(Relaxed) != 0 && prefetch_helper()
 }
 
 /// Asks the helper for a drain that covers every stamp up to the sequence
 /// now, unless one asked for since covers `need`. Whether it asked.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn prefetch_request(need: u64) -> bool {
     let mut g = prefetch_lock();
     if g.req_seq >= need {
@@ -761,7 +757,7 @@ fn prefetch_request(need: u64) -> bool {
 /// memory half (`want` when it syncs the ring; a drain that covers `need`
 /// is asked for unless one already is, and noted for the release's take,
 /// or none is). Never blocks; takes only the prefetch state's mutex.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn ring_prefetch_kick(k: RingPrefetch) {
     match k {
         RingPrefetch::Early { stamp } => {
@@ -782,14 +778,14 @@ pub(crate) fn ring_prefetch_kick(k: RingPrefetch) {
     }
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 use victory_vk::submit::RingPrefetch;
 
 /// [`take_vk_ring_vram_dirty_spans`] for the release hook: waits (at most
 /// [`prefetch_wait`]) for a drain that covers this release's `need`, then
 /// takes the spans with no syscall of its own; with none asked (or the wait
 /// run out), as before. Also returns the ns it waited.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn take_vk_ring_vram_dirty_spans_prefetched() -> (Vec<(u64, u64)>, u64) {
     let need = PREFETCH_NEED.swap(0, Relaxed);
     if need == 0 {
@@ -840,7 +836,7 @@ pub(crate) const DESC_MISS: u8 = 3;
 /// graphics ECL can never leave `desc_drained_end` armed for a subsequent ECL
 /// on another queue (which would skip `GetWriteWatch` and read stale dynamic
 /// ring buffers).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn clear_vk_ring_ww_cache() {
     let mut g = VK_RING_DIRTY_HUB.lock();
     if let Some(hub) = g.as_mut() {
@@ -851,7 +847,7 @@ pub(crate) fn clear_vk_ring_ww_cache() {
 
 /// Drains OS write-watch bits and returns coalesced `(offset_from_ring_base, byte_len)`
 /// dirty spans for the contiguous VRAM ring shadow, clearing `vram_dirty` (leaving `desc_dirty` intact).
-#[cfg(all(windows, feature = "vk", test))]
+#[cfg(all(windows, test))]
 pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
     take_vk_ring_vram_dirty_spans_for(0)
 }
@@ -860,7 +856,7 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
 /// write-watch sequence a whole-ring drain of the `vk-ring-ww` helper must
 /// have read for this take (H24 Cut 1 / H26, [`ring_ww_async`]): when the
 /// hub's latest one did, the kernel is not asked again.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<(u64, u64)> {
     let mut g = VK_RING_DIRTY_HUB.lock();
     let Some(hub) = g.as_mut() else {
@@ -1032,7 +1028,7 @@ thread_local! {
 mod tests {
     use super::*;
 
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     static SERIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// vk-take-pin-batch: the descriptor sync's range drain (the take
@@ -1044,7 +1040,7 @@ mod tests {
     /// before the sync's drain, and any page it skipped (written to the
     /// overlap after that drain) at its next take. Process-global hub:
     /// `serial_`.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     #[test]
     fn serial_vk_ring_desc_range_drain_misses_no_page() {
         let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1188,7 +1184,7 @@ mod tests {
     /// that failed before its hook) loses nothing: the next take has its
     /// pages. A release that does not sync the ring (`want` false) takes as
     /// before. `serial_`: the hub and the ring bounds are process-global.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     #[test]
     fn serial_vk_ring_ww_prefetch_misses_no_page() {
         let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());

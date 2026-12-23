@@ -16,7 +16,6 @@ use windows::Win32::UI::WindowsAndMessaging::{InternalGetWindowText, SetWindowTe
 use windows::core::PCWSTR;
 
 /// H35a: a line for every frame past `VICTORY_VK_SLOW_FRAME_MS` (40).
-#[cfg(feature = "vk")]
 mod slow;
 
 /// Time spent in submissions since the last frame-rate line, in
@@ -70,7 +69,6 @@ pub(crate) fn card_clock_us(i: usize, us: u64) {
 /// submissions (`ExecuteCommandLists` on the vk path), 1 microseconds the
 /// presenting thread stood waiting for the card (also the card's clock's
 /// "stood waiting"). Atomic adds only.
-#[cfg(feature = "vk")]
 pub(crate) fn vk_submission_us(i: usize, us: u64) {
     submission_us(i, us);
     if i == 1 {
@@ -82,7 +80,6 @@ pub(crate) fn vk_submission_us(i: usize, us: u64) {
 /// [`CARD_CLOCK_US`] and the frame log (`CardIdleUs`: the stats overlay's
 /// `GPU % BUSY`, the frame line's card clock, qtop's "GPU q"). Called by
 /// the stats sampler and the frame line; whoever comes first books it.
-#[cfg(feature = "vk")]
 pub(crate) fn vk_card_idle_sync() {
     static BOOKED_US: AtomicU64 = AtomicU64::new(0);
     let now = victory_vk::submit::card_idle_ns() / 1000;
@@ -108,7 +105,6 @@ fn card_clock_line(frames: f64, ms: f64) {
     // waiting on semaphores and other lanes included). The executing share
     // comes from GPU timestamps (`victory_vk::submit_busy`). The text up to
     // "stood waiting for the card N ms" stays as the tools read it.
-    #[cfg(feature = "vk")]
     let exec = victory_vk::submit_busy::active().then(|| {
         static LAST_NS: AtomicU64 = AtomicU64::new(0);
         let now = victory_vk::submit_busy::card_exec_ns();
@@ -119,8 +115,6 @@ fn card_clock_line(frames: f64, ms: f64) {
         };
         now.saturating_sub(before) as f64 / 1e6 / frames
     });
-    #[cfg(not(feature = "vk"))]
-    let exec: Option<f64> = None;
     let exec = match exec {
         Some(e) => format!(
             "; executing work of ours {e:.1} ms (the card {:.0}% busy by GPU timestamps), queued but not executing {:.1} ms",
@@ -163,11 +157,11 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             dropped: {
-                #[cfg(all(windows, feature = "vk"))]
+                #[cfg(windows)]
                 {
                     crate::vklist::not_ready_skips()
                 }
-                #[cfg(not(all(windows, feature = "vk")))]
+                #[cfg(not(windows))]
                 {
                     0
                 }
@@ -229,7 +223,6 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::watch::lockmeter::line(frames);
         crate::memory_second::line();
-        #[cfg(feature = "vk")]
         vk_card_idle_sync();
         card_clock_line(frames, ms);
         crate::plaincopy::line(frames);
@@ -265,7 +258,7 @@ impl Meter {
             // The tools read this line (`framestats.py`, `measure.py`): its
             // text stays as it was, with real counts for draws skipped while
             // their pipeline was compiling and pipelines currently in flight.
-            #[cfg(all(windows, feature = "vk"))]
+            #[cfg(windows)]
             let (dropped, making) = {
                 let now = crate::vklist::not_ready_skips();
                 let delta = now.saturating_sub(self.dropped);
@@ -274,7 +267,7 @@ impl Meter {
                 self.last_busy = busy;
                 (delta, busy)
             };
-            #[cfg(not(all(windows, feature = "vk")))]
+            #[cfg(not(windows))]
             let (dropped, making) = (0u64, 0usize);
             tracing::info!(
                 target: "victory_gpu::host::frame_lines",
@@ -341,7 +334,6 @@ static VK_METER: Mutex<Option<Meter>> = Mutex::new(None);
 /// Counts a frame the vk backend presented into the window `hwnd` (its
 /// handle as an integer); the frame line and the caption follow once a second.
 pub(crate) fn vk_presented(hwnd: isize) {
-    #[cfg(feature = "vk")]
     slow::presented();
     let mut meter = VK_METER.lock().unwrap_or_else(|e| e.into_inner());
     meter

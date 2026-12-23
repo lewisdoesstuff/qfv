@@ -5057,25 +5057,24 @@ impl Textures {
     fn private_finish(card: &dyn TexCard, id: u32, vk: &Arc<VkTexture>, new: tex::Texture) {
         use crate::vk_alias_own as own;
         let bytes = new.place.size;
-        {
-            let old = vk.swap_image(new);
-            card.repoint(vk.key(), vk);
-            // After the re-point: a list submitted before it read the old image.
-            let last = card.submitted();
-            old.replace_at(last);
-            let n = own::PRIVATE_NOW[own::PRIV_MOVED].fetch_add(1, Relaxed) + 1;
-            if n <= 64 {
-                tracing::info!(
-                    texture = id,
-                    format = old.desc.dxgi,
-                    width = old.desc.extent.width,
-                    height = old.desc.extent.height,
-                    mb = format_args!("{:.1}", bytes as f64 / f64::from(1u32 << 20)),
-                    "vk alias readers: a target read after another took its tiles goes off the pool"
-                );
-            }
-            drop(old);
+
+        let old = vk.swap_image(new);
+        card.repoint(vk.key(), vk);
+        // After the re-point: a list submitted before it read the old image.
+        let last = card.submitted();
+        old.replace_at(last);
+        let n = own::PRIVATE_NOW[own::PRIV_MOVED].fetch_add(1, Relaxed) + 1;
+        if n <= 64 {
+            tracing::info!(
+                texture = id,
+                format = old.desc.dxgi,
+                width = old.desc.extent.width,
+                height = old.desc.extent.height,
+                mb = format_args!("{:.1}", bytes as f64 / f64::from(1u32 << 20)),
+                "vk alias readers: a target read after another took its tiles goes off the pool"
+            );
         }
+        drop(old);
     }
 
     /// vk-fix-slot-audit: the adopts [`queue_adopt`] queued get their views
@@ -8416,8 +8415,7 @@ pub(crate) fn global() -> &'static Arc<Textures> {
 
 /// Whether this process runs the Vulkan backend (the call sites' `if vk`).
 pub(crate) fn active() -> bool {
-    crate::backend::selected() == crate::backend::Backend::Vk
-        && (!cfg!(test) || crate::backend::vk_if_made().is_some())
+    crate::backend::on() && (!cfg!(test) || crate::backend::vk_if_made().is_some())
 }
 
 /// Call site (`create_heap`), under vk only.

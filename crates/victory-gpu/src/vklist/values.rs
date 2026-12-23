@@ -2237,7 +2237,7 @@ mod tests {
     /// occlusion queries (`VICTORY_VK_ALL_QUERIES_VISIBLE=0`); the `gpu_vkvis_` ones, in a
     /// child of their own, the default (all visible).
     fn in_vk(test: &str) -> bool {
-        if crate::backend::selected() == crate::backend::Backend::Vk {
+        if crate::backend::on() {
             return true;
         }
         let (group, filter, visible) = if test.starts_with("gpu_vkvis_") {

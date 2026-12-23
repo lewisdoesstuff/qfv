@@ -26,7 +26,7 @@ pub fn run(
     // The window now, with a status screen until the first flip takes it,
     // and the shaders warmed first when the cache is not warm for this exe
     // (`prewarm`): a cold start never sits silent on a black screen.
-    if execute && std::env::var("VICTORY_BACKEND").is_ok_and(|b| b.trim() == "vk") {
+    if execute {
         victory_gpu::splash::open("Starting...");
         crate::prewarm::gate();
         victory_gpu::splash::set("Starting the game...", "", None);

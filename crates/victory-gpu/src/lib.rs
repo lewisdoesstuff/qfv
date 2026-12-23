@@ -78,7 +78,6 @@ macro_rules! toggled {
 
 #[cfg(windows)]
 mod ab;
-/// The host backend seam (`VICTORY_BACKEND=d3d12|vk`).
 #[cfg(windows)]
 mod backend;
 /// S6 (WP-M7): victory-hle receives the vk memory engine through this
@@ -218,7 +217,7 @@ mod cores;
 mod cpu_groups;
 /// Wave D: the NVIDIA driver's mapped shader caches out of the working set
 /// (tequila 1faec8b).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod driver_cache;
 #[cfg(feature = "mimalloc")]
 mod heap;
@@ -242,17 +241,17 @@ mod window;
 #[cfg(windows)]
 mod kernel_writes;
 // The arena glue of the Vulkan backend (WP-M10, vk-mem).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_arenas;
 // Title memory the card can name, allocated below 2^40 under vk (WP-M18,
 // vk-mem).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_heap;
 // The host-memory line of the vk memory side, once a minute (WP-M21,
 // vk-mem).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_hostmem;
 /// The vk host-memory and texture-source lines, once, at a clean process end
@@ -260,11 +259,8 @@ mod vk_hostmem;
 /// without the vk feature or the vk backend.
 #[cfg(windows)]
 pub fn log_vk_memory_at_exit() {
-    #[cfg(feature = "vk")]
-    {
-        vk_hostmem::log_at_exit();
-        vk_mempath::log_line("exit");
-    }
+    vk_hostmem::log_at_exit();
+    vk_mempath::log_line("exit");
 }
 
 /// The title crashed (the unhandled-exception filter): the vk memory path's
@@ -272,14 +268,13 @@ pub fn log_vk_memory_at_exit() {
 /// without the vk feature or the vk backend.
 #[cfg(windows)]
 pub fn log_vk_at_crash() {
-    #[cfg(feature = "vk")]
     vk_mempath::log_at_crash();
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     vklist::flip::log_validation();
 }
 // Textures of the Vulkan backend: conversion, table, retire, release hook
 // (P2b, vk-mem).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_tex;
 
@@ -312,11 +307,11 @@ pub mod mips_hooks {
     /// Whether the hooks are wanted for the image of this hash (under vk,
     /// the table's build, the switches not `0`).
     pub fn wanted(blake3_hex: &str) -> bool {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         {
             crate::vk_tex::mips::wanted(blake3_hex)
         }
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         {
             let _ = blake3_hex;
             false
@@ -325,7 +320,7 @@ pub mod mips_hooks {
 
     /// The sites to patch for the build of this hash.
     pub fn sites(blake3_hex: &str) -> Option<(Vec<Replace>, Vec<Call>)> {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         {
             let (r, c) = crate::vk_tex::mips::front::sites(blake3_hex)?;
             Some((
@@ -347,7 +342,7 @@ pub mod mips_hooks {
                     .collect(),
             ))
         }
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         {
             let _ = blake3_hex;
             None
@@ -358,9 +353,9 @@ pub mod mips_hooks {
     /// `tls_index` is the slot of the thread's TLS array that holds the
     /// title's static block (`victory_loader::title_tls_index`).
     pub fn installed(blake3_hex: &str, base: usize, tls_index: u32) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         crate::vk_tex::mips::front::installed(blake3_hex, base, tls_index);
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         let _ = (blake3_hex, base, tls_index);
     }
 
@@ -374,21 +369,19 @@ pub mod mips_hooks {
     /// while no region of the layer waits for bytes.
     #[inline]
     pub fn landed(at: usize, len: usize, ok: bool) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if crate::vk_tex::mips::regions_live() {
             crate::vk_tex::mips::landed(at, len, ok);
         }
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         let _ = (at, len, ok);
     }
 }
 // Main 12-07: per-tile ownership of the vk alias pool and the takeover
 // discard (`VICTORY_VK_ALIAS_TAKEOVER`).
-#[cfg(feature = "vk")]
-#[cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod vk_alias_own;
 // Page-mapping call counters under vk (P2c, Q09's held-work trigger).
-#[cfg(feature = "vk")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_pages;
 // DirectStorage's BCPack lane stage on the card (B2 Phase 2a); with or
@@ -410,7 +403,6 @@ pub use vk_bcpack::{
 /// `[0, 2^37)` and homed there; one above 2^37 is reported and counted).
 #[cfg(windows)]
 pub fn vk_placeholder_window(lowest: usize, highest: usize) -> Option<(usize, usize)> {
-    #[cfg(feature = "vk")]
     if vk_arenas::active() {
         return vk_arenas::placeholder_window(lowest, highest);
     }
@@ -422,7 +414,6 @@ pub fn vk_placeholder_window(lowest: usize, highest: usize) -> Option<(usize, us
 /// window is full; counted and logged).
 #[cfg(windows)]
 pub fn vk_placeholder_refused(len: usize) {
-    #[cfg(feature = "vk")]
     if vk_arenas::active() {
         vk_arenas::placeholder_refused(len);
     }
@@ -435,7 +426,6 @@ pub fn vk_placeholder_refused(len: usize) {
 /// (then xmem allocates as before and says so: [`vk_heap_fell_back`]).
 #[cfg(windows)]
 pub fn vk_heap_alloc(size: usize, align: usize, attributes: u64) -> Option<usize> {
-    #[cfg(feature = "vk")]
     if vk_arenas::active() {
         // Only graphics memory (or a caller that said what it is for) takes
         // the title heap; the title's CPU heap stays where it was.
@@ -467,7 +457,6 @@ pub fn vk_heap_alloc(size: usize, align: usize, attributes: u64) -> Option<usize
 /// for the probe, apart.
 #[cfg(windows)]
 pub fn vk_heap_fell_back(size: usize, at: usize, attributes: u64) {
-    #[cfg(feature = "vk")]
     if vk_arenas::active() {
         let refused = matches!(
             vk_heap::route(
@@ -498,7 +487,6 @@ pub fn vk_heap_fell_back(size: usize, at: usize, attributes: u64) {
 /// (freed here); `false`: free it as before.
 #[cfg(windows)]
 pub fn vk_heap_free(at: usize) -> bool {
-    #[cfg(feature = "vk")]
     if vk_arenas::active() {
         return vk_heap::free(at as u64);
     }
@@ -561,7 +549,7 @@ pub mod fence_wait;
 /// (`VICTORY_RECORD_PRIORITY`; from ka1qux/clancy-larp, GPL-3.0).
 #[cfg(windows)]
 mod record_priority;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod sync_join;
 // `VICTORY_SIGNAL_TIMES`: the title's queue signals, call to fence set.
 #[cfg(windows)]
@@ -627,33 +615,31 @@ mod switches;
 /// `VICTORY_MEM_SNAPSHOT`: address-space walks and their differences (Wave 5).
 #[cfg(windows)]
 mod va_snapshot;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod vk_mempath;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod vkdesc;
 // Arch A Step 2 (12-15): Class B views pinned once at their `Create*`
 // (`VICTORY_VK_CREATE_TIME_PIN`, on unless `=0`/`off`), not per slot write.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod create_pin;
 // P5: the vk side of the title's command lists (a recording per list,
 // Execute's hand-over to the submitter).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod vklist;
 // Fix 2's survey: root CBV binds by alignment and size (a 10 s line).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod vk_root_cbv_stats;
 // Texture readback under vk: shader-written textures of `VICTORY_TEXTURE_BACK`'s
 // kinds (the ocean's height and displacement maps) copied back into title
 // memory after their list has run (`crate::texback`'s vk side).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod vk_texback;
-#[cfg(feature = "vk")]
 mod vkq;
 // P4: the vk side of pipeline states. `vkpipe::graphics` and the PSO's
 // accessors are the seam the P5 recorder calls; until it does, only tests do.
 #[cfg(windows)]
 mod texback;
-#[cfg(feature = "vk")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vkpipe;
 pub mod vkrt;

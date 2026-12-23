@@ -84,7 +84,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The vk backend, when this process runs on it and it was made.
 fn active() -> Option<&'static Backend> {
-    if crate::backend::selected() != crate::backend::Backend::Vk {
+    if !crate::backend::on() {
         return None;
     }
     if cfg!(test) {
@@ -110,7 +110,7 @@ pub(crate) fn compile_load(last_busy: usize) -> (usize, u64) {
 
 /// Whether this process runs on vk (the stream's state is only read then).
 pub(crate) fn wanted() -> bool {
-    crate::backend::selected() == crate::backend::Backend::Vk
+    crate::backend::on()
 }
 
 // --- the state of a stream ---------------------------------------------------------------------
@@ -2723,7 +2723,7 @@ mod tests {
     /// process). `true` in the child, where the test does its work. Run
     /// through `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child inherits).
     fn in_vk(name: &str) -> bool {
-        if crate::backend::selected() == crate::backend::Backend::Vk {
+        if crate::backend::on() {
             return true;
         }
         crate::test_child::run_in_child(

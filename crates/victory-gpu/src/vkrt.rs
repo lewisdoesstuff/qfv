@@ -46,7 +46,7 @@
 // The `XboxBvhBuilder` entry points take the title's pointers as the DLL's do
 // (`victory-hle`'s `xboxbvh` calls them from its exports).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
-#![cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -82,23 +82,15 @@ pub(crate) fn tlas_capacity(count: u32) -> u32 {
 /// `victory` exports the defaults into the environment at start-up
 /// (`apps/victory`, `vk_env`).
 pub fn requested() -> bool {
-    #[cfg(feature = "vk")]
-    {
-        use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            let rt_var = std::env::var("VICTORY_VK_HW_RT")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| std::env::var("VICTORY_HW_RT").ok());
-            crate::backend::selected() == crate::backend::Backend::Vk
-                && rt_var.is_none_or(|v| v.trim() != "0")
-        })
-    }
-    #[cfg(not(feature = "vk"))]
-    {
-        false
-    }
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let rt_var = std::env::var("VICTORY_VK_HW_RT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("VICTORY_HW_RT").ok());
+        crate::backend::on() && rt_var.is_none_or(|v| v.trim() != "0")
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -400,7 +392,6 @@ pub(crate) const TITLE_MESHLET_IFMT: u32 = 53;
 pub(crate) const TITLE_QUANT24_VFMT: u32 = 16;
 
 /// A vertex format the acceleration structure builder takes.
-#[cfg(feature = "vk")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VertexFormat {
     pub format: ash::vk::Format,
@@ -415,7 +406,6 @@ pub(crate) struct VertexFormat {
 /// number), or `None` when the builder cannot take it (DXR forbids the
 /// 4-component float32 and typeless ones as well; the console's XYZ(W) layouts
 /// read as `R32G32B32_SFLOAT` with the original stride, XY as `R32G32_SFLOAT`).
-#[cfg(feature = "vk")]
 pub(crate) fn vertex_format(console_fmt: u32) -> Option<VertexFormat> {
     use ash::vk::Format as F;
     let (format, bytes, align) = match victory_decode::format::pc_format(console_fmt) {
@@ -445,7 +435,6 @@ pub(crate) fn vertex_format(console_fmt: u32) -> Option<VertexFormat> {
 
 /// The Vulkan index type and the bytes of one index for a console
 /// `IndexFormat`, or `None` (the title's meshlet format, an unknown one).
-#[cfg(feature = "vk")]
 pub(crate) fn index_type(console_fmt: u32) -> Option<(ash::vk::IndexType, u64)> {
     use ash::vk::IndexType as T;
     match victory_decode::format::pc_format(console_fmt) {
@@ -506,9 +495,9 @@ pub fn prebuild_info(
     } else {
         Vec::new()
     };
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     host::prebuild(&inp, &geometries, out);
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let _ = (geometries, out);
 }
 
@@ -632,12 +621,12 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
 /// Puts `op` into title list `list` at its place ([`record_rt_op`]).
 pub(crate) fn record_op(list: This, op: VkRtOp) {
     // `VICTORY_TRACE_OUT`: a list call of its own, and the memory it reads.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if crate::trace::on() {
         crate::trace::methods::rt_op(list, &op);
         crate::trace::content::note_rt(&op);
     }
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = crate::list::vk_side(list) {
         side.record_rt_op(op);
         return;
@@ -650,7 +639,7 @@ pub(crate) fn record_op(list: This, op: VkRtOp) {
 /// (every ray misses); 0 when hardware RT is not active. The slot is
 /// remembered and written again when the structure is (re)built.
 pub fn tlas_for_slot(console_va: u64, heap_slot: u32) -> u64 {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(m) = host::manager() {
         return m.tlas_for_slot(console_va, heap_slot);
     }
@@ -661,7 +650,7 @@ pub fn tlas_for_slot(console_va: u64, heap_slot: u32) -> u64 {
 /// Removes `heap_slot` from the TLAS slot-refresh table when `vkdesc`
 /// overwrites that slot with a non-acceleration-structure descriptor.
 pub fn forget_slot(heap_slot: u32) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(m) = host::manager_if_made() {
         m.forget_slot(heap_slot);
     }
@@ -678,7 +667,7 @@ pub fn accel_tag(console_va: u64) -> u32 {
 
 /// Image provenance: the console TLAS `heap_slot` is refreshed with, if any.
 pub fn refresh_va_of(heap_slot: u32) -> Option<u64> {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(m) = host::manager_if_made() {
         return m.refresh_va_of(heap_slot);
     }
@@ -690,7 +679,7 @@ pub fn refresh_va_of(heap_slot: u32) -> Option<u64> {
 /// in the TLAS slot-refresh table so future GPU-timeline `refresh_slots`
 /// updates reach copied slots too.
 pub fn copy_slots(to: u32, from: u32, count: u32) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(m) = host::manager_if_made() {
         m.copy_slots(to, from, count);
     }
@@ -701,7 +690,7 @@ pub fn copy_slots(to: u32, from: u32, count: u32) {
 /// if built, else the empty one (every ray misses); 0 when hardware RT is
 /// not active.
 pub fn tlas_address(console_va: u64) -> u64 {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(m) = host::manager() {
         return m.tlas_address(console_va);
     }
@@ -715,7 +704,7 @@ pub fn title_memory_freed(start: u64, len: u64) {
     if len == 0 || !requested() {
         return;
     }
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(m) = host::manager_if_made() {
         m.title_memory_freed(start, len);
     }
@@ -730,7 +719,7 @@ pub fn title_bvh_freed(start: u64, len: u64) {
     if len == 0 || !requested() {
         return;
     }
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(m) = host::manager_if_made() {
         m.title_bvh_freed(start, len);
     }
@@ -908,7 +897,7 @@ static DEFRAG_SWAPPED: AtomicU64 = AtomicU64::new(0);
 
 /// [`R_VB_CLASS`]'s slot of a vertex buffer's home class (`None`: it did
 /// not resolve).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn vb_class_slot(class: Option<victory_mem::Class>) -> usize {
     match class {
         Some(victory_mem::Class::InPlace) => 0,
@@ -1001,13 +990,13 @@ pub(crate) fn rt10(i: usize, n: u64) {
 /// The builder's 10 s line (`vk RT: 10 s`), with hardware RT active only:
 /// from `descriptor`'s 10 s split, beside it.
 pub fn log_10s() {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(m) = host::manager_if_made() {
         m.log_10s();
     }
     // Wave 16A audit (any vk run): the recorder's copies by site.
-    #[cfg(all(windows, feature = "vk"))]
-    if crate::backend::selected() == crate::backend::Backend::Vk {
+    #[cfg(windows)]
+    if crate::backend::on() {
         crate::vk_tex::twin::log_copy_sites();
     }
 }
@@ -1043,15 +1032,15 @@ fn count(i: usize, what: &str) {
 // The manager (the card's side)
 // ---------------------------------------------------------------------------
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) use host::RtKeep;
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod decode;
 
 mod recipes;
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod host {
     use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -4736,7 +4725,7 @@ mod host {
     }
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) use host::record;
 
 #[cfg(test)]
@@ -4962,7 +4951,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "vk")]
     #[test]
     fn console_formats_map_to_builder_formats_and_the_titles_own_are_refused() {
         use ash::vk::{Format, IndexType};
@@ -4982,7 +4970,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     #[test]
     fn a_geometry_resolves_with_its_strides_and_stays_inactive_when_it_cannot() {
         use ash::vk::{Format, IndexType};
@@ -5037,7 +5025,7 @@ mod tests {
     /// addresses (they move every build) but not the counts, formats, index
     /// use, opacity or whether it is updatable; the census's descriptor key
     /// ignores `PERFORM_UPDATE` but not the geometry or the other flags.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     #[test]
     fn a_blas_shape_ignores_addresses_and_the_descriptor_key_ignores_perform_update() {
         use ash::vk::{Format, IndexType};
@@ -5146,7 +5134,7 @@ mod tests {
     /// `VICTORY_VK_RT_TLAS_BATCH`: a batch is the consecutive TLAS builds
     /// at the head, up to a BLAS build or a destination already in it (the
     /// later build of one address must land after the earlier one).
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     #[test]
     fn a_tlas_batch_stops_at_a_blas_or_a_repeated_destination() {
         let b = |is_tlas: bool, dest_va: u64| OwnedBuild {
@@ -5185,7 +5173,7 @@ mod tests {
 
     /// A build's content is known only when every geometry's is; it follows
     /// each token and their order, and is never 0 (unknown).
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     #[test]
     fn a_build_content_needs_every_geometry_known_and_follows_each() {
         let k = host::content_key;
@@ -5202,7 +5190,7 @@ mod tests {
 
     /// Geometries the card reads from title memory as it is have no content
     /// token; those inactive by their descriptor alone have one.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     #[test]
     fn only_host_known_geometry_has_a_content_token() {
         let float_tri = OwnedGeometry::Triangles {
@@ -5261,7 +5249,7 @@ mod tests {
     /// them); one that cannot be had leaves the geometry inactive, not
     /// untransformed. A geometry with one has no content token (the matrix
     /// may change with the same vertices).
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     #[test]
     fn a_transform3x4_is_read_where_it_is_or_leaves_the_geometry_inactive() {
         if std::env::var_os("VICTORY_VK_RT_TRANSFORM").is_some_and(|v| v == "0") {
@@ -5301,7 +5289,7 @@ mod tests {
 
     /// The staged copy's source: 48 readable bytes, every value finite and
     /// at most 1e10 in magnitude.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     #[test]
     fn a_transform3x4_copy_needs_finite_readable_values() {
         let mut m: Box<[f32; 13]> = Box::new([

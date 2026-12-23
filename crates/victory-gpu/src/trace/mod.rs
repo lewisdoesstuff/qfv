@@ -34,17 +34,17 @@
 
 pub mod format;
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) mod args;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) mod capture;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) mod content;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) mod desc;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) mod methods;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub mod replay;
 
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -77,7 +77,7 @@ pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var_os("VICTORY_TRACE_OUT").is_some_and(|v| !v.is_empty());
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if asked && STATE.load(Ordering::Relaxed) == OFF {
             STATE.store(HISTORY, Ordering::Relaxed);
             tracing::info!(
@@ -85,7 +85,7 @@ pub fn on() -> bool {
                 "trace: capture asked for (VICTORY_TRACE_OUT): objects and list histories are kept from now on"
             );
         }
-        asked && cfg!(all(windows, feature = "vk"))
+        asked && cfg!(windows)
     })
 }
 
@@ -146,11 +146,11 @@ pub struct Summary {
 /// Runs a trace (`victory replay`): see [`replay`]. Without the vk backend
 /// built in, an error.
 pub fn run_replay(path: &std::path::Path, opts: Options, hooks: Hooks) -> anyhow::Result<Summary> {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         replay::run(path, opts, hooks)
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         let _ = (path, opts, hooks);
         anyhow::bail!("this build has no vk backend (victory-gpu's `vk` feature): it cannot replay")
@@ -160,11 +160,11 @@ pub fn run_replay(path: &std::path::Path, opts: Options, hooks: Hooks) -> anyhow
 /// victory-hle's xmem tells each of its events (encoded by it); kept as
 /// history before the window and recorded as calls within it.
 pub fn xmem_event(payload: &[u8]) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if on() {
         capture::xmem_event(payload);
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let _ = payload;
 }
 
@@ -176,11 +176,11 @@ pub fn in_window() -> bool {
 /// xmem reserved `[at, at + len)` at an address of its choosing (the
 /// replay keeps these ranges free from its start).
 pub fn reserved(at: u64, len: u64) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if on() {
         capture::reserved(at, len);
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let _ = (at, len);
 }
 
@@ -202,10 +202,10 @@ pub(crate) fn views_writer() -> Option<ViewsWriter> {
 /// The device was created (its place in the xmem history: the replay makes
 /// the device at the same point).
 pub(crate) fn device_created(iid: &crate::object::Iid) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if on() {
         capture::device_created(iid);
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let _ = iid;
 }

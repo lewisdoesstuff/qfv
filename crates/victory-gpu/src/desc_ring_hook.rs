@@ -981,10 +981,7 @@ fn verify_part(part: Part, from: usize, to: usize, ranges: &mut Vec<(usize, usiz
 #[allow(dead_code)]
 fn sample(part: Part, r: &Region, va: usize) {
     let mut page = [0u8; PAGE];
-    #[cfg(feature = "vk")]
     let read = crate::descriptor::read_heap_bytes(va, &mut page);
-    #[cfg(not(feature = "vk"))]
-    let read = false;
     let part = match part {
         Part::Ring => "ring",
         Part::Static => "static",

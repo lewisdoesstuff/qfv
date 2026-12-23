@@ -16,7 +16,6 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Keeps the pipeline caches in `dir` from now on, the driver's own with
 /// them (so this comes before anything that loads the driver).
 pub fn use_pipeline_cache(dir: PathBuf) {
-    #[cfg(feature = "vk")]
     victory_vk::shader::driver_cache::settle(&dir.join("vk"));
     let _ = DIR.set(dir);
 }

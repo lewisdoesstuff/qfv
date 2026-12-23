@@ -531,7 +531,7 @@ fn virtual_alloc(
     // write-combined placeholders only).
     let (asked_kind, asked_protect) = (kind, protect);
     let (mut lowest, mut highest) = address_range(flags);
-    // Under `VICTORY_BACKEND=vk` a placeholder is reserved in the sparse
+    // A placeholder is reserved in the sparse
     // pool's window (`[2^34, 2^37)`): its class B home is its offset there.
     let mut in_window = false;
     if kind & PAGES_64K == PAGES_64K
@@ -924,7 +924,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
-    // Under `VICTORY_BACKEND=vk` the block comes from the title heap (WP-M18):
+    // The block comes from the title heap (WP-M18):
     // below 2^40 and homed for the card. The host heap's addresses lie above
     // 2^40, unlike the console's, and nothing homes them.
     // shortcut (D3D12 and a refused vk request): the host heap's addresses

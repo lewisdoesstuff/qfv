@@ -35,7 +35,7 @@ const WAIT_SAYS: Duration = Duration::from_secs(2);
 /// (like COM interface queries on a fence) never open the card; `gpu_vk_*`
 /// tests initialize the backend explicitly first.
 fn active() -> Option<&'static Backend> {
-    if crate::backend::selected() != crate::backend::Backend::Vk {
+    if !crate::backend::on() {
         return None;
     }
     if cfg!(test) {
@@ -2278,7 +2278,7 @@ mod tests {
     /// through `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child
     /// inherits).
     fn in_vk(name: &str) -> bool {
-        if crate::backend::selected() == crate::backend::Backend::Vk {
+        if crate::backend::on() {
             return true;
         }
         crate::test_child::run_in_child(

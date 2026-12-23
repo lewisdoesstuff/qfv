@@ -83,7 +83,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 /// write watch alone, and memory it does not watch is not tracked. D3D12:
 /// unchanged (always true).
 fn guards_allowed() -> bool {
-    cfg!(test) || crate::backend::selected() != crate::backend::Backend::Vk
+    cfg!(test) || !crate::backend::on()
 }
 
 /// Names the code holding the watch's locks from here to the end of the
@@ -931,7 +931,6 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     // ([`writing`]: `KERNEL`, its queued end `KERNEL_DONE`;
     // [`title_memory_written`]: `OURS`): those may be drained after
     // dstorage offered its slot for the very write they report.
-    #[cfg(feature = "vk")]
     if !matches!(
         why & !opened::ALIAS,
         opened::OURS | opened::KERNEL | opened::KERNEL_DONE
@@ -3023,10 +3022,10 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
         guardmeter::aliases_begin();
     }
     let _ = walk;
-    {
-        budget!(GuardAliases);
-        guard_aliases(&mut g, &taken);
-    }
+
+    budget!(GuardAliases);
+    guard_aliases(&mut g, &taken);
+
     #[cfg(feature = "diagnostics")]
     meter.aliased();
     let whole = if tracker_bytes() {
@@ -3371,7 +3370,6 @@ fn open(g: &mut Guards, start: usize, end: usize, why: u8) -> usize {
 pub fn writing(at: usize, len: usize) -> Writing {
     lock_site!(TITLE);
     // As in [`title_memory_written`]: a write is coming there.
-    #[cfg(feature = "vk")]
     victory_vk::produced::invalidate(at as u64, len as u64);
     #[cfg(feature = "diagnostics")]
     let _site = titlemeter::enter(titlemeter::WRITING);
@@ -3555,7 +3553,6 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
     }
     // WP-M10 (body phase): under vk, `vk_arenas::on_reserved(at, len, protect, kind)` goes here.
     // (Done: the branch below. The marker stays: the gate compares watch.rs's tail with its base.)
-    #[cfg(feature = "vk")]
     if crate::vk_arenas::active() {
         crate::vk_arenas::on_reserved(at, len, protect, kind);
     }
@@ -3711,7 +3708,6 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     // The card's copy of a BCPack destination (`VICTORY_VK_GPU_BCPACK_
     // DIRECT`) no longer matches: dstorage offers its slot only after this
     // call for its own write.
-    #[cfg(feature = "vk")]
     victory_vk::produced::invalidate(at as u64, len as u64);
     #[cfg(feature = "diagnostics")]
     let _site = titlemeter::enter(titlemeter::WRITTEN);
@@ -3953,7 +3949,6 @@ pub fn title_memory_reading() -> Reading {
 pub fn title_memory_committed(at: usize, len: usize) {
     // WP-M10 (body phase): under vk, `vk_arenas::on_committed(at, len)` goes here.
     // (Done: the branch below. The marker stays: the gate compares watch.rs's tail with its base.)
-    #[cfg(feature = "vk")]
     if crate::vk_arenas::active() {
         crate::vk_arenas::on_committed(at, len);
     }
@@ -4191,7 +4186,7 @@ pub(crate) fn install() {
     use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
     // VICTORY_BACKEND=vk: xmem's handler routes faults to the vk memory
     // engine (S6, WP-M7); two handlers must not both see them. D3D12: unchanged.
-    if !cfg!(test) && crate::backend::selected() == crate::backend::Backend::Vk {
+    if !cfg!(test) && crate::backend::on() {
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();

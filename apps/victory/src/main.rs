@@ -314,7 +314,7 @@ enum Command {
     Config,
     /// Run a capture's frames again in a loop on the vk backend, without
     /// the game (`VICTORY_TRACE_OUT` makes one in a game run). Set
-    /// `VICTORY_BACKEND=vk`, the run's `VICTORY_CACHE_DIR` and any
+    /// the run's `VICTORY_CACHE_DIR` and any
     /// `VICTORY_VK_*` switch to compare.
     Replay {
         /// The `.vtrace` file.
@@ -366,7 +366,7 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     // The commands that run the title (and `warm`, which warms what a run
-    // asks for) take the Vulkan backend by default, see `vk_env`.
+    // asks for) start from the exported defaults, see `vk_env`.
     if matches!(
         cli.command,
         Command::Run { .. } | Command::Replay { .. } | Command::Warm { .. }

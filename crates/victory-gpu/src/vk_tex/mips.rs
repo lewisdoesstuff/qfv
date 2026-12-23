@@ -72,7 +72,7 @@ pub(crate) const BUILD: &str = "b99f876b74d4a77f";
 /// `VICTORY_VK_TEX_EVENTS=0`.
 pub(crate) fn wanted(blake3_hex: &str) -> bool {
     let off = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "0");
-    crate::backend::selected() == crate::backend::Backend::Vk
+    crate::backend::on()
         && blake3_hex.starts_with(BUILD)
         && table::mips(blake3_hex).is_some()
         && !off("VICTORY_VK_MIPS_HOOKS")

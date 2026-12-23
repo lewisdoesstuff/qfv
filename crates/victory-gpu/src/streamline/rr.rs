@@ -17,8 +17,6 @@
 //! vodka (`skuza-oss/vodka`, GPL-3.0; `779af6e`, `08aa0a4`, `8c65543`: the
 //! same lineage). Both drive NGX directly; the Streamline plumbing is ours.
 
-#![cfg_attr(not(feature = "vk"), allow(dead_code))]
-
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 

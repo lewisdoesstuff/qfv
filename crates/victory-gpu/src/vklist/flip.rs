@@ -2312,7 +2312,7 @@ mod tests {
     /// `env` besides. `true` in the child, where the test does its work. Run through
     /// `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child inherits).
     fn in_vk(extra: &[(&str, &str)], name: &str) -> bool {
-        if crate::backend::selected() == crate::backend::Backend::Vk {
+        if crate::backend::on() {
             return true;
         }
         let mut env = vec![("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")];

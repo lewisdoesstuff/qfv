@@ -115,7 +115,7 @@ const SAMPLER_SLOTS: usize = 4096;
 
 /// Whether this process runs the Vulkan backend.
 pub(crate) fn selected() -> bool {
-    crate::backend::selected() == crate::backend::Backend::Vk
+    crate::backend::on()
 }
 
 /// The vk backend, when this process runs on it and it was made.
@@ -7487,25 +7487,24 @@ pub(crate) fn w20a_log(reason: &str) {
         w24a_grave_on = victory_vk::desc::grave::on(),
         "vk w20a young views (VICTORY_VK_W20A_TIC_SAFE): never written over a live slot lists in flight read"
     );
-    {
-        use victory_vk::desc::tic_hold as h;
-        tracing::info!(
-            reason,
-            on = h::on(),
-            held_now = h::HELD_NOW.load(Relaxed),
-            held_mb = h::HELD_MB_NOW.load(Relaxed),
-            held_mb_high = h::HELD_MB_HIGH.load(Relaxed),
-            freed_reused = h::RELEASED_REUSED.load(Relaxed),
-            freed_aged = h::RELEASED_AGED.load(Relaxed),
-            freed_forced = h::RELEASED_FORCED.load(Relaxed),
-            tic_reuses = h::REUSES.load(Relaxed),
-            tics_tracked = h::TICS_NOW.load(Relaxed),
-            w35 = %h::w35_report(),
-            w35_idle_ticks = victory_vk::mem::image_arena::IDLE_TICKS.load(Relaxed),
-            w35_idle_busy = victory_vk::mem::image_arena::IDLE_BUSY.load(Relaxed),
-            "vk w24a texture-header hold (VICTORY_VK_W24A_TIC_HOLD): image memory kept until its views' headers are reused"
-        );
-    }
+
+    use victory_vk::desc::tic_hold as h;
+    tracing::info!(
+        reason,
+        on = h::on(),
+        held_now = h::HELD_NOW.load(Relaxed),
+        held_mb = h::HELD_MB_NOW.load(Relaxed),
+        held_mb_high = h::HELD_MB_HIGH.load(Relaxed),
+        freed_reused = h::RELEASED_REUSED.load(Relaxed),
+        freed_aged = h::RELEASED_AGED.load(Relaxed),
+        freed_forced = h::RELEASED_FORCED.load(Relaxed),
+        tic_reuses = h::REUSES.load(Relaxed),
+        tics_tracked = h::TICS_NOW.load(Relaxed),
+        w35 = %h::w35_report(),
+        w35_idle_ticks = victory_vk::mem::image_arena::IDLE_TICKS.load(Relaxed),
+        w35_idle_busy = victory_vk::mem::image_arena::IDLE_BUSY.load(Relaxed),
+        "vk w24a texture-header hold (VICTORY_VK_W24A_TIC_HOLD): image memory kept until its views' headers are reused"
+    );
 }
 
 /// vk-w20a: what `fill` does with a young view.
@@ -11058,7 +11057,7 @@ mod tests {
     /// through `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child
     /// inherits).
     fn in_vk(name: &str) -> bool {
-        if crate::backend::selected() == crate::backend::Backend::Vk {
+        if crate::backend::on() {
             return true;
         }
         crate::test_child::run_in_child(

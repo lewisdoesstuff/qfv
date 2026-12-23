@@ -1,67 +1,42 @@
-//! The GPU backend seam. Vulkan (victory-vk) is the only backend; the
-//! D3D12 host this layer once ran the title's lists on is gone. [`selected`]
-//! says which one runs: [`Backend::Vk`] in a build with the `vk` feature (the
-//! default build), none without it (the title's lists then do not execute,
-//! as on a PC with no GPU backend).
+//! The Vulkan backend's life in this process: made once, on first use
+//! ([`vk`]), and handed to whoever asks. Vulkan (victory-vk) is the only host
+//! there is; the title's D3D12.X objects are run on it directly.
 //!
-//! `VICTORY_BACKEND` is no longer a choice: `vk` (the launcher still sets
-//! it) and unset are the same, and `d3d12` only gets a warning.
+//! `VICTORY_BACKEND` is not a choice: `apps/victory` exports `vk` (the shader
+//! translator keys its cache on it) and any other value only gets a warning.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-/// Which backend this process runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Backend {
-    Vk,
-    /// Built without the `vk` feature, or disabled by CPU-only tests.
-    None,
-}
-
-static TEST_NO_VK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A CPU-only test process wants no card ([`disable_vk_for_tests`]).
+static TEST_NO_VK: AtomicBool = AtomicBool::new(false);
 
 /// Disables the Vulkan backend for the rest of the process (used by CPU-only
 /// unit tests in downstream crates so they never touch the card or attach the
 /// real memory engine).
 #[doc(hidden)]
 pub fn disable_vk_for_tests() {
-    TEST_NO_VK.store(true, std::sync::atomic::Ordering::Relaxed);
+    TEST_NO_VK.store(true, Relaxed);
 }
 
-/// The backend this build runs.
-pub(crate) fn selected() -> Backend {
-    if TEST_NO_VK.load(std::sync::atomic::Ordering::Relaxed) {
-        return Backend::None;
-    }
-    // The D3D12 host was removed: say so once if a run asked for it.
-    static ASKED: OnceLock<()> = OnceLock::new();
-    ASKED.get_or_init(|| {
-        if std::env::var("VICTORY_BACKEND").as_deref() == Ok("d3d12") {
-            tracing::warn!(
-                "VICTORY_BACKEND=d3d12: the D3D12 host was removed; the Vulkan backend runs"
-            );
-        }
-    });
-    #[cfg(feature = "vk")]
-    return Backend::Vk;
-    #[cfg(not(feature = "vk"))]
-    return Backend::None;
+/// Whether the backend may run in this process: always, but in a test
+/// process that turned it off. One relaxed load, for the hot paths that ask.
+#[inline]
+pub(crate) fn on() -> bool {
+    !TEST_NO_VK.load(Relaxed)
 }
 
-#[cfg(feature = "vk")]
 static VK: OnceLock<Option<victory_vk::backend::Backend>> = OnceLock::new();
 
 /// The vk backend if it already exists: never makes it (a kernel write into
 /// title memory is announced to its engine only once there is one; WP-M20e).
-#[cfg(feature = "vk")]
 pub(crate) fn vk_if_made() -> Option<&'static victory_vk::backend::Backend> {
     VK.get().and_then(|b| b.as_ref())
 }
 
 /// Functions given the vk backend's memory engine once it exists (S6:
 /// victory-hle's xmem registers at init, WP-M7). One registered after the
-/// backend exists is called at once; each is called once. Built with or
-/// without the `vk` feature, so victory-hle needs no feature of its own;
-/// without it the hooks are never called.
+/// backend exists is called at once; each is called once.
 pub type EngineHook = fn(std::sync::Arc<victory_mem::Engine>);
 static ENGINE_HOOKS: std::sync::Mutex<Vec<EngineHook>> = std::sync::Mutex::new(Vec::new());
 /// Wave 26: fast-path flag so `backend::vk()` (called millions of times/sec
@@ -73,7 +48,6 @@ static ENGINE_HOOKS_PENDING: std::sync::atomic::AtomicBool =
 /// Registers `f` to receive the vk memory engine (see [`ENGINE_HOOKS`]).
 pub fn on_vk_engine(f: EngineHook) {
     let mut hooks = ENGINE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(feature = "vk")]
     if let Some(Some(b)) = VK.get() {
         drop(hooks);
         f(b.engine.clone());
@@ -89,12 +63,10 @@ pub fn on_vk_engine(f: EngineHook) {
 pub(crate) static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
-/// The translator's host wave under vk: the card's widest subgroup, as the
-/// D3D12 host gives `WaveLaneCountMax` when it makes its device (which never
-/// happens under vk). Without it the translator's host wave is 0 and console
+/// The translator's host wave: the card's widest subgroup (D3D12's
+/// `WaveLaneCountMax`). Without it the translator's host wave is 0 and console
 /// wave64 compute programs never get their 32-lane forms (rung 1, run 1114:
 /// compute 926c46bab3b86bd6 translated on D3D12, refused under vk).
-#[cfg(feature = "vk")]
 fn set_host_wave(b: &victory_vk::backend::Backend) {
     use ash::vk;
     let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
@@ -126,7 +98,7 @@ fn set_host_wave(b: &victory_vk::backend::Backend) {
         );
     }
     // Wave 19C (`VICTORY_SHADER_W19C_OPT` bit HOST, opt-in, `w19c::HOST`): the
-    // card's vendor, as the D3D12 host says it (`host.rs`). On NVIDIA the
+    // card's vendor. On NVIDIA the
     // translator's `host_float` default forms then apply under vk too (bare
     // FMax/FMin, which NVIDIA orders -0 below +0 as the console does). Unset
     // or without the bit: never said, as before (the spelled-out forms).
@@ -163,12 +135,17 @@ fn set_host_wave(b: &victory_vk::backend::Backend) {
     );
 }
 
-/// victory-vk's backend (made on first call when `vk` is selected).
-#[cfg(feature = "vk")]
+/// victory-vk's backend, made on the first call; `None` if this PC cannot
+/// make it (said once in the log; the title's lists then do not run).
 pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
     let b = VK.get_or_init(|| {
-        if selected() != Backend::Vk {
+        if !on() {
             return None;
+        }
+        if let Ok(asked) = std::env::var("VICTORY_BACKEND")
+            && !matches!(asked.trim(), "" | "vk")
+        {
+            tracing::warn!(asked, "VICTORY_BACKEND is no longer a choice: Vulkan runs");
         }
         crate::gate::card("backend::vk()");
         // The host's topology first: every thread pool is sized from it
@@ -189,7 +166,7 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
             // background's processors less 2, 4 to 16;
             // `victory_mem::cpu`).
             compile_threads: crate::cores::threads(victory_mem::cpu::Pool::Compile),
-            // Beside the D3D12 pipeline library, never in %TEMP%.
+            // The runtime's pipeline folder, never in %TEMP%.
             cache_dir: crate::pipeline::cache_dir::dir()
                 .map(|d| d.join("vk"))
                 .unwrap_or_else(|| std::path::PathBuf::from("victory-vk-cache")),
@@ -226,11 +203,11 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
                 Some(b)
             }
             Ok(Err(e)) => {
-                tracing::error!(error = %e, "VICTORY_BACKEND=vk: no Vulkan backend; command lists will not run");
+                tracing::error!(error = %e, "no Vulkan backend; command lists will not run");
                 None
             }
             Err(_) => {
-                tracing::error!("VICTORY_BACKEND=vk: the Vulkan backend is a skeleton (not built yet); command lists will not run");
+                tracing::error!("making the Vulkan backend panicked; command lists will not run");
                 None
             }
         }
@@ -254,13 +231,9 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
 
 #[cfg(test)]
 mod tests {
-    /// Vulkan is the backend of a build with the `vk` feature (on by
-    /// default), whatever `VICTORY_BACKEND` says.
+    /// Vulkan is the backend, whatever `VICTORY_BACKEND` says.
     #[test]
-    fn vulkan_is_the_backend_of_the_default_build() {
-        #[cfg(feature = "vk")]
-        assert_eq!(super::selected(), super::Backend::Vk);
-        #[cfg(not(feature = "vk"))]
-        assert_eq!(super::selected(), super::Backend::None);
+    fn vulkan_is_the_backend() {
+        assert!(super::on());
     }
 }

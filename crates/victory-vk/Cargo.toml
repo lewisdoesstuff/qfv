@@ -1,6 +1,6 @@
 [package]
 name = "victory-vk"
-description = "The Vulkan host backend (VICTORY_BACKEND=vk): device, memory, descriptors, shaders, recording, submission, textures, ray tracing."
+description = "The Vulkan host backend: device, memory, descriptors, shaders, recording, submission, textures, ray tracing."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

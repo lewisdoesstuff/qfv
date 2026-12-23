@@ -11,7 +11,7 @@
 //! backend, `HostImport` and `BarArena`.
 //!
 //! Build: `rbuild.sh <wt> F:/victory-target/<x> tests --features victory-gpu/vk`
-//! (the module is `cfg(feature = "vk")`). CPU set: the exe with
+//! (the module is `cfg(windows)`). CPU set: the exe with
 //! `--skip ::gpu_ --skip ::warp_ --skip ::serial_`, after wait-quiet.
 
 use std::collections::HashMap;
@@ -2934,7 +2934,7 @@ fn high_band_a_real_write_watched_slab_reports_what_the_cpu_wrote() {
 /// `VICTORY_BACKEND=vk` (the backend is chosen once per process).
 #[test]
 fn high_band_the_xmem_entry_points_take_the_title_heap_under_vk() {
-    if crate::backend::selected() != crate::backend::Backend::Vk {
+    if !crate::backend::on() {
         crate::test_child::run_self_in_child(
             &[("VICTORY_BACKEND", "vk")],
             "the backend is chosen once per process",
