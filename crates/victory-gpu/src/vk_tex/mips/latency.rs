@@ -197,9 +197,10 @@ mod tests {
     }
 
     /// `serial_`: H34's `take_round` tests count rounds into the same
-    /// statics.
+    /// statics ([`super::super::figures`]).
     #[test]
     fn serial_a_round_at_the_cap_is_counted_and_the_line_resets() {
+        let _figures = super::super::figures();
         round(10, 128, 0);
         round(128, 128, 40);
         round(30, 128, 5);

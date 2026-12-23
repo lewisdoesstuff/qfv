@@ -1093,6 +1093,7 @@ fn shaped_record(texinfo: usize, target: u32) -> Record {
 
 #[test]
 fn a_round_drops_the_superseded_before_taking_them_only_with_prio() {
+    let _figures = super::figures();
     for prio_on in [true, false] {
         let mut m = Mips::default();
         let old = insert(&mut m, shaped_record(9, 2));
@@ -1118,6 +1119,7 @@ fn a_round_drops_the_superseded_before_taking_them_only_with_prio() {
 /// two left are the FIFO's last without ranks, the two coldest with.
 #[test]
 fn an_over_full_round_leaves_the_coldest_queued_when_ranked() {
+    let _figures = super::figures();
     let fill = |m: &mut Mips| -> Vec<u64> {
         (0..ROUND_CAP + 2)
             .map(|i| {
@@ -1171,6 +1173,7 @@ fn an_over_full_round_leaves_the_coldest_queued_when_ranked() {
 
 #[test]
 fn a_handle_queued_twice_gives_a_round_one_job() {
+    let _figures = super::figures();
     for prio_on in [true, false] {
         let mut m = Mips::default();
         let h = insert(&mut m, shaped_record(0x300, 1));
