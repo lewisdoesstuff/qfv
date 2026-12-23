@@ -33,6 +33,7 @@ use crate::{HleModule, hle_export};
 
 mod batch;
 mod io;
+mod late;
 mod latency;
 pub(crate) mod prof;
 mod w27b;
@@ -725,6 +726,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::info!(workers = started, "dstorage: workers");
+        // Some more for reads that have waited too long.
+        late::start(scheduler);
         // Logs the inflate engine once, at start.
         inflate_fast();
         WORKERS.store(started, Ordering::Relaxed);
@@ -994,63 +997,75 @@ fn work(scheduler: &'static Scheduler) {
                 .unwrap_or_else(|e| e.into_inner());
             continue;
         };
-        lanes.active += 1;
-        drop(lanes);
-        let started = std::time::Instant::now();
-        let cpu = prof::thread_cpu();
-        let waits = victory_gpu::lock_waits();
-        if batch_notify() {
-            GATHER.set(Some(super::xmem::Written::default()));
-        }
-        // Its read may have been issued ahead (`batch`): taken where the
-        // request reads its source; dropped after if it was not.
-        if job.request.options & MEMORY_SOURCE == 0 {
-            batch::claim(job.seq, job.request.offset, job.request.source as usize);
-        }
-        RUNNING_READS.fetch_add(1, Ordering::Relaxed);
-        let result = execute(&job.request);
-        RUNNING_READS.fetch_sub(1, Ordering::Relaxed);
-        batch::unclaim();
-        let written = GATHER.take().unwrap_or_default();
-        // `VICTORY_VK_GPU_BCPACK`: read (and inflated), its lane stage
-        // handed to the card's next batch; the request stays running.
-        let result = match result {
-            Ok(Some(deferred)) => match gpu_batcher() {
-                Some(batcher) => {
-                    prof::add_cpu(cpu, prof::thread_cpu());
-                    batcher.push(GpuDecode {
-                        job,
-                        started,
-                        deferred,
-                        card: Card::Nothing,
-                        early: false,
-                    });
-                    lanes = scheduler.lock();
-                    lanes.active -= 1;
-                    continue;
-                }
-                // No batcher thread: decoded here after all.
-                None => deferred.decode_on_cpu(&job.request),
-            },
-            Ok(None) => Ok(()),
-            Err(hr) => Err(hr),
-        };
-        let waited = victory_gpu::lock_waits();
-        prof::add(
-            Phase::GuardsLock,
-            std::time::Duration::from_nanos(waited[0] - waits[0]),
-            0,
-        );
-        prof::add(
-            Phase::ShownLock,
-            std::time::Duration::from_nanos(waited[1] - waits[1]),
-            0,
-        );
-        prof::add_cpu(cpu, prof::thread_cpu());
-        walls_request(&job.request, &result, started);
-        lanes = scheduler.complete(&job, result, written, started);
-        lanes.active -= 1;
+        lanes = run(scheduler, lanes, job);
     }
+}
+
+/// Runs a started read on this worker, to its end or until the card's batcher
+/// has it: outside the lanes' lock, counted in `active`. Takes and returns the
+/// lock.
+fn run<'a>(
+    scheduler: &'a Scheduler,
+    mut lanes: MutexGuard<'a, Lanes>,
+    job: Job,
+) -> MutexGuard<'a, Lanes> {
+    lanes.active += 1;
+    drop(lanes);
+    let started = std::time::Instant::now();
+    let cpu = prof::thread_cpu();
+    let waits = victory_gpu::lock_waits();
+    if batch_notify() {
+        GATHER.set(Some(super::xmem::Written::default()));
+    }
+    // Its read may have been issued ahead (`batch`): taken where the
+    // request reads its source; dropped after if it was not.
+    if job.request.options & MEMORY_SOURCE == 0 {
+        batch::claim(job.seq, job.request.offset, job.request.source as usize);
+    }
+    RUNNING_READS.fetch_add(1, Ordering::Relaxed);
+    let result = execute(&job.request);
+    RUNNING_READS.fetch_sub(1, Ordering::Relaxed);
+    batch::unclaim();
+    let written = GATHER.take().unwrap_or_default();
+    // `VICTORY_VK_GPU_BCPACK`: read (and inflated), its lane stage
+    // handed to the card's next batch; the request stays running.
+    let result = match result {
+        Ok(Some(deferred)) => match gpu_batcher() {
+            Some(batcher) => {
+                prof::add_cpu(cpu, prof::thread_cpu());
+                batcher.push(GpuDecode {
+                    job,
+                    started,
+                    deferred,
+                    card: Card::Nothing,
+                    early: false,
+                });
+                let mut lanes = scheduler.lock();
+                lanes.active -= 1;
+                return lanes;
+            }
+            // No batcher thread: decoded here after all.
+            None => deferred.decode_on_cpu(&job.request),
+        },
+        Ok(None) => Ok(()),
+        Err(hr) => Err(hr),
+    };
+    let waited = victory_gpu::lock_waits();
+    prof::add(
+        Phase::GuardsLock,
+        std::time::Duration::from_nanos(waited[0] - waits[0]),
+        0,
+    );
+    prof::add(
+        Phase::ShownLock,
+        std::time::Duration::from_nanos(waited[1] - waits[1]),
+        0,
+    );
+    prof::add_cpu(cpu, prof::thread_cpu());
+    walls_request(&job.request, &result, started);
+    let mut lanes = scheduler.complete(&job, result, written, started);
+    lanes.active -= 1;
+    lanes
 }
 
 /// `VICTORY_VK_DS_BATCH_NOTIFY=1` (default 0): a request's writes through
@@ -1997,13 +2012,14 @@ impl Lanes {
             // Wave 18B: the bound now (0: none) and the starts it left to
             // the running workers.
             let bound = format!(
-                " active_max={} capped={} wake_trim={} wakes_saved={} io_unbound={} io_waits={}",
+                " active_max={} capped={} wake_trim={} wakes_saved={} io_unbound={} io_waits={} late={}",
                 active_max().unwrap_or(0),
                 std::mem::take(&mut self.capped),
                 u8::from(wake_trim()),
                 std::mem::take(&mut self.wakes_saved),
                 u8::from(io_unbound()),
-                IO_WAITS.swap(0, Ordering::Relaxed)
+                IO_WAITS.swap(0, Ordering::Relaxed),
+                late::taken()
             );
             tracing::info!(
                 "dstorage: last {:.1} s reqs={} mb={:.0} {}{}{}{}{}",
@@ -3498,7 +3514,8 @@ mod tests {
             let lanes = s.lock();
             assert!(lanes.active <= lanes.workers);
             if let Some(max) = active_max() {
-                assert!(lanes.active <= max);
+                // As many again for late reads (`late`).
+                assert!(lanes.active <= 2 * max);
             }
         }
         void(queue, 0x40);

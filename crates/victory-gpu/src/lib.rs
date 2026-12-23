@@ -160,6 +160,13 @@ pub fn w18b_opt() -> bool {
     toggled!("VICTORY_VK_W18B_OPT", on)
 }
 
+/// `VICTORY_DSTORAGE_LATE` (on; `=0`: off; flips by bench lap): victory-hle
+/// has DirectStorage workers at the level of the title's job threads for
+/// reads that have waited too long (`modules::dstorage::late`).
+pub fn dstorage_late() -> bool {
+    toggled!("VICTORY_DSTORAGE_LATE", on)
+}
+
 /// Wave 20B (`VICTORY_W20B_BGCPU_OPT`, on; `=0`: 55c2d2507's behaviour;
 /// flips by bench lap with `VICTORY_BENCH_AB=VICTORY_W20B_BGCPU_OPT`):
 /// victory-hle's background CPU cuts. Decoded Opus (XApu) and XMA frames
