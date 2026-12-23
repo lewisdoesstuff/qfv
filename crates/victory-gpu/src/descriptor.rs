@@ -14,10 +14,10 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 mod buffer_view;
 #[cfg(windows)]
 pub(crate) use buffer_view::buffer_range;
-// vk-sync-page-fast: the submit thread's sync as one pipeline.
 /// Views at texture handles go with the handle.
 #[cfg(all(windows, feature = "vk"))]
 mod handle_views;
+// vk-sync-page-fast: the submit thread's sync as one pipeline.
 #[cfg(all(windows, feature = "vk"))]
 mod sync_pipe;
 #[cfg(all(windows, feature = "vk"))]

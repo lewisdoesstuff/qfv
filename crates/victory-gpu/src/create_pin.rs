@@ -441,6 +441,9 @@ pub(crate) fn slot_freed(va: u64, len: u64) {
     if !on() || len == 0 {
         return;
     }
+    // The title frees a texture's slots on its streaming thread, below the job
+    // threads, whose view creations take the same locks.
+    let _up = victory_mem::ceiling::raise();
     let n = drop_range(va, va.saturating_add(len));
     FREED.fetch_add(n as u64, Relaxed);
 }

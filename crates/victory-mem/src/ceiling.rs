@@ -25,6 +25,12 @@
 //! else is raised for good instead ([`helper`]; the submit path's threads:
 //! `victory_vk::feed_prio`).
 //!
+//! **What it costs a low thread.** Windows boosts a thread for a moment when
+//! it wakes from a wait, which can bring one below normal level with the job
+//! threads. Putting a priority back ends the boost (12-23: 141 of 141 were
+//! gone). So a low thread that passes a guard right after a wait has to wait
+//! for a free processor again, as if it had not been boosted.
+//!
 //! The title sets its threads' priorities itself: a low thread's own is read
 //! at every outermost guard, a high one's at every [`LOOK_EVERY`]th, and one
 //! set while a guard is held stays.
