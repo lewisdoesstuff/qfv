@@ -192,11 +192,9 @@ pub fn shipped_book(exe_dir: &Path) -> Option<PathBuf> {
 /// where there are such (it needs neither). Then, with `--all-graphics`, the
 /// PSO book (the cache's recorded `vk-created.txt`, or the shipped book beside
 /// the exe) when there is one.
+#[cfg(test)]
 fn list_files(o: &Options, dir: &Path) -> Vec<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    list_files_in(o, dir, exe_dir.as_deref())
+    list_files_in(o, dir, None)
 }
 
 fn list_files_in(o: &Options, dir: &Path, exe_dir: Option<&Path>) -> Vec<PathBuf> {
