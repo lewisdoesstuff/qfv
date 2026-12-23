@@ -683,7 +683,7 @@ fn create_handle_from_heap(ctx: &mut EmitCtx<'_>, inst_v: V, args: &[V]) -> Resu
 }
 
 /// Whether `index` is a view of title memory by address (`emit/lower/memory.rs`), which the
-/// lowering has clamped to the last slot of their run (`set_memory_view_limit`). The run lies
+/// lowering has clamped to the last slot of their run (`memory_view_limit`). The run lies
 /// past the null slot every other index is clamped to (`view_heap_limit`): clamped to that as
 /// well, each of them read null and wrote nothing.
 fn in_memory_run(ctx: &EmitCtx<'_>, index: V) -> bool {

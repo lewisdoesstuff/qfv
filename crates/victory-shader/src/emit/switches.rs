@@ -252,7 +252,7 @@ pub fn translation_settings() -> String {
         // nothing here (only its `TRANSLATION_SWITCHES` entry).
         0 => String::new(),
         bits => format!(" w19c-opt={bits}"),
-    } + &match shader::memory_view_limit() {
+    } + &match shader::memory_view_limit_said() {
         // vk's memory path (vk-lead 12-03): only when set.
         0 => String::new(),
         m => format!(" memory-limit={m}"),

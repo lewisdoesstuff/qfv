@@ -13,7 +13,7 @@ use crate::native::{ComputeIo, NativeProgram, RootParam, StageIo};
 use crate::{Container, HwStage, RootType, emit, io, ir, resource, structure};
 
 /// The last slot of the run of copy views: `NULL_VIEW_SLOT + mempath::RUN - 1`.
-const LAST: u32 = NULL + 4095;
+const LAST: u32 = victory_vk::desc::HOST_VIEW_SLOTS - 1;
 
 /// Reads the title dword at the 40-bit address in `s[0:1]`, adds 1, stores it 4 bytes on, and
 /// adds 1 atomically 8 bytes on.
@@ -53,7 +53,7 @@ fn program() -> NativeProgram {
 }
 
 /// The SPIR-V of [`program`] before and after the SSA passes, on a host whose null slot is
-/// [`NULL`] and whose run of memory views ends at `last` (0: it says nothing of one).
+/// [`NULL`] and that says its run of memory views ends at `last` (0: it says nothing).
 fn emitted(last: u32) -> [Vec<u32>; 2] {
     struct Reset;
     impl Drop for Reset {
@@ -113,11 +113,14 @@ fn what_the_program_does_is_told_by_console_instruction() {
     assert!(listing.contains(" @0x14"), "{listing}");
 }
 
+/// The runtime says nothing of the run (since the D3D12 host went): it is where the host has it.
 #[test]
 fn memory_views_keep_their_run_past_the_null_slot() {
-    for words in emitted(LAST) {
-        assert!(umins_to(&words, LAST) > 0, "the lowering's clamp");
-        assert_eq!(umins_to(&words, NULL), 0, "a clamp to the null slot");
+    for said in [0, LAST] {
+        for words in emitted(said) {
+            assert!(umins_to(&words, LAST) > 0, "the lowering's clamp");
+            assert_eq!(umins_to(&words, NULL), 0, "a clamp to the null slot");
+        }
     }
 }
 
@@ -128,13 +131,5 @@ fn memory_views_keep_their_run_with_bindless_views_on() {
     for words in emitted(LAST) {
         assert!(umins_to(&words, LAST) > 0);
         assert_eq!(umins_to(&words, NULL), 0);
-    }
-}
-
-/// A host that says nothing of a run past its heap: the view limit, as for any view.
-#[test]
-fn without_a_run_memory_views_are_clamped_to_the_null_slot() {
-    for words in emitted(0) {
-        assert!(umins_to(&words, NULL) > 0);
     }
 }

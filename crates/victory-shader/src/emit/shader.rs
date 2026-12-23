@@ -457,7 +457,9 @@ pub fn view_heap_limit() -> u32 {
 /// vk's memory path (vk-lead 12-03): the views of title memory by address
 /// ([`SLOT_MEMORY`]'s copies) lie in a run of host slots *past* the null slot
 /// title view indices are clamped to, so their handles are clamped to the
-/// run's last slot instead (0: the view limit).
+/// run's last slot instead. Where the host says nothing (0) that is the slot
+/// before the view table's descriptors, [`VT_DESC_BASE`]: a host that keeps
+/// the run elsewhere says so.
 static MEMORY_VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// See [`MEMORY_VIEW_LIMIT`]: the last slot of the run of memory views.
@@ -465,8 +467,16 @@ pub fn set_memory_view_limit(last_slot: u32) {
     MEMORY_VIEW_LIMIT.store(last_slot, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// See [`MEMORY_VIEW_LIMIT`] (0: none set).
+/// See [`MEMORY_VIEW_LIMIT`]: the last slot of the run of memory views.
 pub fn memory_view_limit() -> u32 {
+    match memory_view_limit_said() {
+        0 => VT_DESC_BASE - 1,
+        last_slot => last_slot,
+    }
+}
+
+/// What the host said of [`memory_view_limit`] (0: nothing).
+pub(crate) fn memory_view_limit_said() -> u32 {
     #[cfg(test)]
     if let Some((_, last_slot)) = VIEW_LIMITS_HERE.get() {
         return last_slot;
