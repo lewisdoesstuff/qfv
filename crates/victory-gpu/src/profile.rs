@@ -5,12 +5,12 @@
 //!
 //! The log's own counters say how long the phases of a frame take, not
 //! what a thread does inside them: in the graphics driver, in a kernel
-//! call, waiting for a lock. A thread of ours ([`run`]) looks, a thousand
+//! call, waiting for a lock. A thread of ours ([`run()`]) looks, a thousand
 //! times a second (`VICTORY_PROFILE_HZ`), at the threads that matter:
 //!
 //! * the submitting thread and the recording threads, which name
-//!   themselves by what they call ([`seen`]: [`crate::host::Host`]'s
-//!   submissions, the list calls);
+//!   themselves by what they call ([`seen`]: `ExecuteCommandLists`, a
+//!   list's methods);
 //! * our workers, by the names we start them with (`victory-pipelines-N`,
 //!   `victory-wide-N`, `victory-late-wait`) and the title's main thread;
 //! * the busiest of the other threads (the title's own).
@@ -137,9 +137,9 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// What a thread was seen doing.
 #[derive(Clone, Copy)]
 pub(crate) enum Seen {
-    /// It called a submission ([`crate::host::Host`]).
+    /// It called `ExecuteCommandLists` ([`crate::vkq::execute`]).
     Submit = 0,
-    /// It made a list call.
+    /// It called a list's method ([`crate::list::vk_side`]).
     Record = 1,
 }
 
@@ -191,6 +191,45 @@ fn decide() -> bool {
         STATE.store(state, Relaxed);
     });
     STATE.load(Relaxed) == ON
+}
+
+/// The calling thread was seen doing `what`: it is followed once it has
+/// done so often enough. Costs a load when the profiler is off.
+#[inline]
+pub(crate) fn seen(what: Seen) {
+    if !on() {
+        return;
+    }
+    let known = match MINE.with(Cell::get) {
+        0 => match claim() {
+            Some(known) => known,
+            None => return,
+        },
+        255 => return,
+        at => &KNOWN_THREADS[usize::from(at) - 1],
+    };
+    known.seen[what as usize].fetch_add(1, Relaxed);
+}
+
+/// A place in [`KNOWN_THREADS`] for the calling thread.
+#[cold]
+fn claim() -> Option<&'static Known> {
+    // SAFETY: a plain query.
+    let id = unsafe { GetCurrentThreadId() };
+    for (at, known) in KNOWN_THREADS.iter().enumerate() {
+        if known
+            .thread
+            .compare_exchange(0, id, Relaxed, Relaxed)
+            .is_ok()
+        {
+            known.seen[0].store(0, Relaxed);
+            known.seen[1].store(0, Relaxed);
+            MINE.with(|m| m.set(at as u8 + 1));
+            return Some(known);
+        }
+    }
+    MINE.with(|m| m.set(255));
+    None
 }
 
 /// A frame was presented.

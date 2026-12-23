@@ -126,6 +126,8 @@ pub(crate) fn vk_side<'a>(this: This) -> Option<std::sync::MutexGuard<'a, crate:
     if this.is_null() {
         return None;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::profile::seen(crate::profile::Seen::Record);
     // SAFETY: the title passes one of our lists, alive for the call.
     let list = unsafe { &*this.cast::<List>() };
     list.vk
@@ -552,7 +554,7 @@ pub(crate) extern "system" fn query_end(this: This, heap: This, kind: u32, index
     }
 }
 
-/// `BeginQuery`: as [`query_mark`], counted by type (diagnostics).
+/// `BeginQuery`: [`query_end`] ends it.
 pub(crate) extern "system" fn query_begin(this: This, heap: This, kind: u32, index: u32) {
     #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {

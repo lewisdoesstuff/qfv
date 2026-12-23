@@ -377,6 +377,8 @@ pub(crate) fn execute(q: &QueueVk, count: u32, lists: *const This) {
     }
     // SAFETY: the title passes `count` lists.
     let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::profile::seen(crate::profile::Seen::Submit);
     #[cfg(windows)]
     coalesce::execute(q.b, q.kind, lists);
     #[cfg(not(windows))]
