@@ -38,13 +38,19 @@ use std::time::{Duration, Instant};
 use ash::vk::{self, Handle};
 
 use super::cache::Cache;
+use super::driver_cache::DriverCache;
 use super::keep::Kept;
 use super::layout::{RootLayout, Spirv, Stage};
+use super::times::{self, Work};
 use crate::device::Device;
 use crate::error::{Error, Result};
 
 /// The largest push block (Vulkan's guaranteed `maxPushConstantsSize`).
 const MAX_PUSH: u32 = 256;
+
+mod warm;
+use warm::PrimeSeen;
+pub use warm::{PrimeReport, Primed, Warmed};
 
 /// A lock that a panicked holder does not poison (every guarded structure
 /// here is consistent between its statements).
@@ -1125,15 +1131,6 @@ struct Libs {
     out: LibMap<OutLib>,
 }
 
-/// The shader libraries [`CompilePool::prime_graphics_libs`] has made (or
-/// taken on) in this process: each is compiled once, whatever number of
-/// PSOs share it.
-#[derive(Default)]
-struct PrimeSeen {
-    pre: std::collections::HashSet<PreLib>,
-    frag: std::collections::HashSet<FragLib>,
-}
-
 /// The two shader libraries of a graphics job ([`shader_lib_keys`]): their
 /// keys and the programs they are made of.
 struct ShaderLibs<'a> {
@@ -1306,25 +1303,6 @@ impl std::fmt::Display for Phases {
     }
 }
 
-/// What [`CompilePool::prime_graphics_libs`] did with one shader library.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Primed {
-    /// Already made or taken on in this process (by another PSO).
-    Seen,
-    /// Made into the driver's cache (and let go): its time, and whether the
-    /// driver found it in the cache already (`hit`).
-    Made { ms: f64, hit: bool },
-    /// The driver or the key refused it.
-    Failed(String),
-}
-
-/// [`CompilePool::prime_graphics_libs`]'s two libraries.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PrimeReport {
-    pub pre: Primed,
-    pub frag: Primed,
-}
-
 /// The requests the pool has seen, for "one pipeline per key".
 #[derive(Default)]
 struct Seen {
@@ -1410,7 +1388,11 @@ struct Shared {
     pdev: vk::PhysicalDevice,
     layouts: Arc<Layouts>,
     cache: Arc<Cache>,
+    /// Read and filled where the driver has no cache of its own
+    /// ([`Shared::made_through`]).
     vk_cache: vk::PipelineCache,
+    /// The driver's own cache, where it has one.
+    own: DriverCache,
     /// The card's smallest and largest subgroup sizes, and whether a
     /// compute pipeline may ask for one.
     subgroups: (u32, u32),
@@ -1423,7 +1405,7 @@ struct Shared {
     chunks: Box<[OnceLock<Box<[Slot]>>]>,
     seen: Mutex<Seen>,
     libs: Libs,
-    /// The shader libraries primed so far ([`CompilePool::prime_graphics_libs`]).
+    /// What a warm has made so far ([`warm`]).
     primed: Mutex<PrimeSeen>,
     queues: Mutex<Queues>,
     /// Latest presented frame number, updated by `CompilePool::on_frame`.
@@ -1448,6 +1430,80 @@ struct Shared {
 }
 
 impl Shared {
+    /// The `VkPipelineCache` a pipeline is made through: none where the
+    /// driver keeps them itself (`shader::driver_cache`).
+    fn made_through(&self) -> vk::PipelineCache {
+        if self.own.keeps() {
+            vk::PipelineCache::null()
+        } else {
+            self.vk_cache
+        }
+    }
+
+    /// Saves the driver's blob, unless the driver keeps the pipelines itself:
+    /// then the blob of an earlier version is only in the way (it can be
+    /// gigabytes), and goes. What the pipelines take on disk.
+    fn save_blob(&self) -> Result<usize> {
+        if self.own.keeps() {
+            self.cache.drop_pipeline_blob();
+            return Ok(self.own.bytes() as usize);
+        }
+        let t = times::Began::now();
+        // SAFETY: the cache is internally synchronised (no EXTERNALLY_SYNCHRONIZED flag).
+        let blob = unsafe { self.device.get_pipeline_cache_data(self.vk_cache) }
+            .map_err(|e| Error::vk("vkGetPipelineCacheData", e))?;
+        times::note(Work::Blob, t, &"taken", blob.len(), String::new);
+        if !blob.is_empty() {
+            let t = times::Began::now();
+            self.cache.save_pipeline_blob(&blob)?;
+            times::note(Work::Blob, t, &"written", blob.len(), String::new);
+        }
+        Ok(blob.len())
+    }
+
+    /// What makes a compute pipeline another one: its program, the wave size
+    /// it asks for and its root layout.
+    fn compute_key(&self, spirv: &Spirv, root: &RootLayout) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(&spirv.wave_size.to_le_bytes());
+        h.update(&(spirv.words.len() as u64).to_le_bytes());
+        hash_words(&mut h, &spirv.words);
+        h.update(&root.key_bytes());
+        // T3.4: a pipeline made with CAPTURE_STATISTICS_KHR is another pipeline
+        // (graphics keys carry the program hashes the choice follows from).
+        if self.pipe_exec.is_some() && stats::wanted(spirv).is_some() {
+            h.update(b"capture-statistics");
+        }
+        // T3.4 P3: a stage made without robustness is another pipeline.
+        if narrowed(spirv) {
+            h.update(b"robust-narrow");
+        }
+        *h.finalize().as_bytes()
+    }
+
+    /// Whether the card can run a compute program that asks for `wave` lanes
+    /// (0: any).
+    fn wave_fits(&self, wave: u32) -> Result<()> {
+        let (lo, hi) = self.subgroups;
+        if wave != 0 && (!self.can_pick_subgroup || !(lo..=hi).contains(&wave)) {
+            return Err(Error::Unsupported(
+                "a compute program's wave size is outside the card's subgroup sizes",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Each stage's part of the push block, the block's size and the pipeline
+    /// layout of a pipeline of `roots`.
+    fn plan(
+        &self,
+        roots: &[(Stage, &RootLayout)],
+    ) -> Result<([StagePush; 6], u32, vk::PipelineLayout)> {
+        let (push, total) = Layouts::plan(roots)?;
+        let layout = self.layouts.for_push_bytes(&self.device, total)?;
+        Ok((push, round_push(total), layout))
+    }
+
     fn slot(&self, id: u64) -> Option<&Slot> {
         let id = usize::try_from(id).ok()?;
         self.chunks.get(id / CHUNK)?.get()?.get(id % CHUNK)
@@ -1743,14 +1799,30 @@ impl CompilePool {
                 .required_subgroup_size_stages
                 .contains(vk::ShaderStageFlags::COMPUTE);
         let enabled = |name: &str| dev.enabled.iter().any(|e| e == name);
+        let own = DriverCache::new(dev.props.vendor_id);
         // The driver's blob from the last run; a stale one is the driver's to refuse.
-        let blob = cache.pipeline_blob().unwrap_or_default();
+        let t = times::Began::now();
+        let blob = if own.keeps() {
+            Vec::new()
+        } else {
+            cache.pipeline_blob().unwrap_or_default()
+        };
+        times::note(Work::Blob, t, &"read", blob.len(), String::new);
         LOADED_BLOB_BYTES.store(blob.len() as u64, Ordering::Relaxed);
-        tracing::info!(bytes = blob.len(), "vk pipeline cache blob loaded");
+        if own.keeps() {
+            tracing::info!(
+                bytes = own.bytes(),
+                "vk pipelines are in the driver's own cache"
+            );
+        } else {
+            tracing::info!(bytes = blob.len(), "vk pipeline cache blob loaded");
+        }
         let ci = vk::PipelineCacheCreateInfo::default().initial_data(&blob);
         // SAFETY: a valid create info; destroyed by `destroy`.
+        let t = times::Began::now();
         let vk_cache = unsafe { dev.device.create_pipeline_cache(&ci, None) }
             .map_err(|e| Error::vk("vkCreatePipelineCache", e))?;
+        times::note(Work::Blob, t, &"given", blob.len(), String::new);
         let shared = Arc::new(Shared {
             device: dev.device.clone(),
             instance: dev.instance.clone(),
@@ -1758,6 +1830,7 @@ impl CompilePool {
             layouts,
             cache,
             vk_cache,
+            own,
             subgroups,
             can_pick_subgroup,
             gpl: dev.feats.gpl.graphics_pipeline_library == vk::TRUE,
@@ -1824,21 +1897,7 @@ impl CompilePool {
     /// `Unsupported` through `get` if the card can't run it).
     pub fn compute(&self, spirv: Arc<Spirv>, root: RootLayout) -> Ticket {
         let sh = &self.shared;
-        let mut h = blake3::Hasher::new();
-        h.update(&spirv.wave_size.to_le_bytes());
-        h.update(&(spirv.words.len() as u64).to_le_bytes());
-        hash_words(&mut h, &spirv.words);
-        h.update(&root.key_bytes());
-        // T3.4: a pipeline made with CAPTURE_STATISTICS_KHR is another pipeline
-        // (graphics keys carry the program hashes the choice follows from).
-        if sh.pipe_exec.is_some() && stats::wanted(&spirv).is_some() {
-            h.update(b"capture-statistics");
-        }
-        // T3.4 P3: a stage made without robustness is another pipeline.
-        if narrowed(&spirv) {
-            h.update(b"robust-narrow");
-        }
-        let key = *h.finalize().as_bytes();
+        let key = sh.compute_key(&spirv, &root);
         let id = {
             let mut seen = lock(&sh.seen);
             if let Some(&id) = seen.compute.get(&key) {
@@ -1850,24 +1909,10 @@ impl CompilePool {
             seen.compute.insert(key, id);
             id
         };
-        let wave = spirv.wave_size;
-        let (lo, hi) = sh.subgroups;
-        if wave != 0 && (!sh.can_pick_subgroup || !(lo..=hi).contains(&wave)) {
-            sh.publish(
-                id,
-                Err(Error::Unsupported(
-                    "a compute program's wave size is outside the card's subgroup sizes",
-                )),
-            );
-            return Ticket(id);
-        }
-        match Layouts::plan(&[(Stage::Compute, &root)]).and_then(|(push, total)| {
-            Ok((
-                push,
-                round_push(total),
-                sh.layouts.for_push_bytes(&sh.device, total)?,
-            ))
-        }) {
+        let planned = sh
+            .wave_fits(spirv.wave_size)
+            .and_then(|()| sh.plan(&[(Stage::Compute, &root)]));
+        match planned {
             Ok((push, push_bytes, layout)) => sh.enqueue(Job::Compute(CsJob {
                 ticket: id,
                 spirv,
@@ -1901,14 +1946,11 @@ impl CompilePool {
             id
         };
         let roots: Vec<_> = programs.iter().map(|(s, _, r)| (*s, r)).collect();
-        let planned = (|| {
-            if !sh.gpl {
-                return Err(Error::Unsupported("graphics pipeline libraries"));
-            }
-            let (push, total) = Layouts::plan(&roots)?;
-            let layout = sh.layouts.for_push_bytes(&sh.device, total)?;
-            Ok((push, round_push(total), layout))
-        })();
+        let planned = if sh.gpl {
+            sh.plan(&roots)
+        } else {
+            Err(Error::Unsupported("graphics pipeline libraries"))
+        };
         match planned {
             Ok((push, push_bytes, layout)) => sh.enqueue(Job::Graphics(GfxJob {
                 ticket: id,
@@ -1921,64 +1963,6 @@ impl CompilePool {
             Err(e) => sh.publish(id, Err(e)),
         }
         Ticket(id)
-    }
-
-    /// Full precompile (`victory warm --all-graphics`): makes the
-    /// format-free pre-rasterization and fragment shader libraries of `key`
-    /// and `programs` (what [`Self::graphics`] would link them from: the same
-    /// keys, [`shader_lib_keys`]) into the driver's `VkPipelineCache`, on
-    /// this thread, and destroys them at once, so a warm of tens of
-    /// thousands of PSOs holds no library. Each library is made once per
-    /// process ([`PrimeSeen`]): one another PSO primed already, or that the
-    /// pool holds live, is [`Primed::Seen`]; the two are primed apart (a PSO
-    /// whose pre library is seen still gets its new fragment library).
-    /// `Unsupported` without GPL.
-    pub fn prime_graphics_libs(
-        &self,
-        key: &GraphicsKey,
-        programs: &[(Stage, Arc<Spirv>, RootLayout)],
-    ) -> Result<PrimeReport> {
-        let sh = &self.shared;
-        if !sh.gpl {
-            return Err(Error::Unsupported("graphics pipeline libraries"));
-        }
-        let roots: Vec<_> = programs.iter().map(|(s, _, r)| (*s, r)).collect();
-        let (push, total) = Layouts::plan(&roots)?;
-        let layout = sh.layouts.for_push_bytes(&sh.device, total)?;
-        let spirv: Vec<(Stage, Arc<Spirv>)> =
-            programs.iter().map(|(s, p, _)| (*s, p.clone())).collect();
-        let k = shader_lib_keys(&push, layout, key, &spirv)?;
-        let (new_pre, new_frag) = {
-            let mut seen = lock(&sh.primed);
-            let pre = !lock(&sh.libs.pre).contains_key(&k.pre) && seen.pre.insert(k.pre.clone());
-            let frag =
-                !lock(&sh.libs.frag).contains_key(&k.frag) && seen.frag.insert(k.frag.clone());
-            (pre, frag)
-        };
-        let prime = |made: Result<(vk::Pipeline, Feedback)>, t: Instant| match made {
-            Ok((lib, fb)) => {
-                // SAFETY: made just now, by this thread; nothing else has it.
-                unsafe { sh.device.destroy_pipeline(lib, None) };
-                Primed::Made {
-                    ms: t.elapsed().as_secs_f64() * 1e3,
-                    hit: fb.hit,
-                }
-            }
-            Err(e) => Primed::Failed(e.to_string()),
-        };
-        let pre = if new_pre {
-            let t = Instant::now();
-            prime(pre_lib(sh, &k.pre, &k.pre_programs, How::default()), t)
-        } else {
-            Primed::Seen
-        };
-        let frag = if new_frag {
-            let t = Instant::now();
-            prime(frag_lib(sh, &k.frag, k.pixel, How::default()), t)
-        } else {
-            Primed::Seen
-        };
-        Ok(PrimeReport { pre, frag })
     }
 
     /// The pipeline, if made (the best one so far).
@@ -2272,16 +2256,16 @@ impl CompilePool {
         }
     }
 
-    /// Saves the driver's pipeline cache blob now; its bytes.
+    /// Whether the driver writes the pipelines to its own cache as they are
+    /// made ([`super::driver_cache`]): [`Self::save_blob`] has nothing to do.
+    pub fn driver_keeps(&self) -> bool {
+        self.shared.own.keeps()
+    }
+
+    /// Saves the driver's pipeline cache blob now, where there is one; the
+    /// bytes the pipelines take on disk.
     pub fn save_blob(&self) -> Result<usize> {
-        let sh = &self.shared;
-        // SAFETY: the cache is internally synchronised (no EXTERNALLY_SYNCHRONIZED flag).
-        let blob = unsafe { sh.device.get_pipeline_cache_data(sh.vk_cache) }
-            .map_err(|e| Error::vk("vkGetPipelineCacheData", e))?;
-        if !blob.is_empty() {
-            sh.cache.save_pipeline_blob(&blob)?;
-        }
-        Ok(blob.len())
+        self.shared.save_blob()
     }
 
     /// Blocks until `t` is made (for warm / tests; never on a title thread).
@@ -2337,11 +2321,7 @@ impl Shared {
         // SAFETY: the pool's workers are joined; the caller has waited for
         // the device, so no recording that names these is pending.
         unsafe {
-            if let Ok(blob) = self.device.get_pipeline_cache_data(self.vk_cache) {
-                if !blob.is_empty() {
-                    let _ = self.cache.save_pipeline_blob(&blob);
-                }
-            }
+            let _ = self.save_blob();
             for (_, pipe) in lock(&self.retire_fast).drain(..) {
                 self.device.destroy_pipeline(pipe, None);
             }
@@ -2463,7 +2443,7 @@ fn save_blob_now_and_then(sh: &Shared) {
             .and_then(|v| v.trim().parse::<u64>().ok());
         (s, m)
     });
-    if secs == 0 {
+    if secs == 0 || sh.own.keeps() {
         return;
     }
     let min_made = min_override.unwrap_or_else(|| {
@@ -2513,19 +2493,14 @@ fn save_blob_now_and_then(sh: &Shared) {
     *since = now;
     let made = MADE.swap(0, Ordering::Relaxed);
     SAVED_AT_MISSES.store(DRIVER_MISSES.load(Ordering::Relaxed), Ordering::Relaxed);
-    // SAFETY: the cache is internally synchronised (no EXTERNALLY_SYNCHRONIZED flag).
-    if let Ok(blob) = unsafe { sh.device.get_pipeline_cache_data(sh.vk_cache) }
-        && !blob.is_empty()
-    {
-        let ok = sh.cache.save_pipeline_blob(&blob).is_ok();
-        tracing::info!(
-            bytes = blob.len(),
-            made,
-            misses,
-            ok,
-            "vk pipeline cache blob saved (periodic)"
-        );
-    }
+    let saved = sh.save_blob();
+    tracing::info!(
+        bytes = saved.as_ref().copied().unwrap_or(0),
+        made,
+        misses,
+        ok = saved.is_ok(),
+        "vk pipeline cache blob saved (periodic)"
+    );
 }
 
 /// `VICTORY_VK_CACHE_SAVE_HITS=1` (off): the periodic save counts every
@@ -2668,7 +2643,7 @@ fn run(sh: &Shared, job: Job) {
 
 /// Wave 35: a program's [`spirv_hash`] as the slow-compile warnings name it
 /// (its first 8 bytes in hex; only made on those).
-fn spirv_short(spirv: &Spirv) -> String {
+pub fn spirv_short(spirv: &Spirv) -> String {
     spirv_hash(spirv)[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -2751,9 +2726,11 @@ impl<'a> Modules<'a> {
 
     fn make(&mut self, spirv: &Spirv) -> Result<vk::ShaderModule> {
         let ci = vk::ShaderModuleCreateInfo::default().code(&spirv.words);
+        let t = times::Began::now();
         // SAFETY: valid SPIR-V words (the translator's output).
         let m = unsafe { self.device.create_shader_module(&ci, None) }
             .map_err(|e| Error::vk("vkCreateShaderModule", e))?;
+        times::note(Work::Module, t, &"-", spirv.words.len(), String::new);
         self.list.push(m);
         Ok(m)
     }
@@ -2769,6 +2746,12 @@ impl Drop for Modules<'_> {
 }
 
 fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
+    compute_pipeline(sh, j, false)?.ok_or(Error::Unsupported("a compute pipeline not made"))
+}
+
+/// `j`'s pipeline; with `fail_on_compile`, `None` if the driver has it in no
+/// cache.
+fn compute_pipeline(sh: &Shared, j: &CsJob, fail_on_compile: bool) -> Result<Option<Pipeline>> {
     let mut modules = Modules::new(&sh.device);
     let module = modules.make(&j.spirv)?;
     let wave = j.spirv.wave_size;
@@ -2789,20 +2772,39 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
     if stats.is_some() {
         flags |= vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
     }
+    if fail_on_compile {
+        flags |= vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
+    }
     let ci = [vk::ComputePipelineCreateInfo::default()
         .flags(flags)
         .stage(stage)
         .layout(j.layout)];
     // SAFETY: a valid create info; `module`, `size` and `rob` live past the
     // call.
-    let made = unsafe { sh.device.create_compute_pipelines(sh.vk_cache, &ci, None) };
-    let pipeline = made
-        .map_err(|(_, e)| Error::vk("vkCreateComputePipelines", e))?
-        .remove(0);
+    let t = times::Began::now();
+    let made = unsafe {
+        sh.device
+            .create_compute_pipelines(sh.made_through(), &ci, None)
+    };
+    times::note(
+        Work::Compute,
+        t,
+        &format_args!("{}", spirv_short(&j.spirv)),
+        j.spirv.words.len(),
+        || format!("wave {wave}"),
+    );
+    let pipeline = match made {
+        Ok(v) => v[0],
+        Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => vk::Pipeline::null(),
+        Err((_, e)) => return Err(Error::vk("vkCreateComputePipelines", e)),
+    };
+    if pipeline == vk::Pipeline::null() {
+        return Ok(None);
+    }
     if let (Some(label), Some(pe)) = (&stats, &sh.pipe_exec) {
         stats::dump(pe, pipeline, label, "compute");
     }
-    Ok(Pipeline {
+    Ok(Some(Pipeline {
         pipeline,
         layout: j.layout,
         bind_point: vk::PipelineBindPoint::COMPUTE,
@@ -2813,7 +2815,7 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
         robust,
         strip_cut: false,
         uav_writes: true,
-    })
+    }))
 }
 
 /// T3.4: the label of a graphics job whose statistics are captured (some
@@ -3389,11 +3391,22 @@ fn build_graphics_monolithic(
     if !mesh {
         ci = ci.vertex_input_state(&vi).input_assembly_state(&ia);
     }
+    let t = times::Began::now();
     // SAFETY: valid create info whose chained structures outlive the call.
     let made = unsafe {
         sh.device
-            .create_graphics_pipelines(sh.vk_cache, std::slice::from_ref(&ci), None)
+            .create_graphics_pipelines(sh.made_through(), std::slice::from_ref(&ci), None)
     };
+    times::note(
+        Work::Graphics,
+        t,
+        &j.ticket,
+        j.programs.iter().map(|(_, p)| p.words.len()).sum(),
+        || {
+            let p: Vec<_> = j.programs.iter().map(|(_, p)| spirv_short(p)).collect();
+            p.join(" ")
+        },
+    );
     if let (Ok(v), Some(label), Some(pe)) = (&made, &stats, &sh.pipe_exec)
         && v[0] != vk::Pipeline::null()
     {
@@ -3530,7 +3543,7 @@ fn create_graphics(sh: &Shared, ci: &vk::GraphicsPipelineCreateInfo<'_>) -> Resu
     // SAFETY: a valid create info whose chained structures outlive the call.
     let made = unsafe {
         sh.device
-            .create_graphics_pipelines(sh.vk_cache, std::slice::from_ref(ci), None)
+            .create_graphics_pipelines(sh.made_through(), std::slice::from_ref(ci), None)
     };
     match made {
         Ok(v) => Ok(v[0]),

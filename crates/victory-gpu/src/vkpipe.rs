@@ -45,8 +45,10 @@ use victory_vk::shader::cache::Key;
 use victory_vk::shader::keep::Kept;
 use victory_vk::shader::layout::{RootLayout, Spirv, Stage, Target};
 use victory_vk::shader::pipeline::{
-    Blend, DepthStencil, GraphicsKey, Layouts, PrimeReport, Raster, StencilFace, Ticket, VertexAttr,
+    Blend, DepthStencil, GraphicsKey, Layouts, PrimeReport, Raster, StencilFace, Ticket,
+    VertexAttr, Warmed,
 };
+use victory_vk::shader::times::{self, Work};
 
 use crate::pipeline::{Shader, Translated};
 
@@ -803,6 +805,20 @@ pub(crate) struct VkPso {
 }
 
 impl VkPso {
+    /// Its graphics half and the state it was made with; `Err` says why it
+    /// has no graphics pipeline.
+    fn drawable(&self) -> Result<(&GraphicsPso, &PsoState), Why> {
+        let g = match &self.kind {
+            Kind::Graphics(g) => g,
+            Kind::Refused(why) => return Err(why.clone()),
+            Kind::Compute(..) => return Err("a compute pipeline".into()),
+        };
+        match &g.state {
+            Some(state) => Ok((g, state)),
+            None => Err("graphics state not kept (plain description)".into()),
+        }
+    }
+
     /// The compile pool's ticket of a compute PSO.
     pub(crate) fn compute_ticket(&self) -> Option<Ticket> {
         match self.kind {
@@ -992,6 +1008,19 @@ fn rect_key_program(vs: &[u8], ps: Option<&[u8]>) -> Vec<u8> {
 /// and its kin) still hits; the emitter has these behaviours built in.
 const LEGACY_OPTIONS_KEY: &str = "extra=19,52,56";
 
+/// This thread's time in the translator's parts since it was last asked
+/// (`victory_shader::phase`), in words for the time lines.
+pub(crate) fn phases_said() -> String {
+    let (ns, lowered) = victory_shader::phase::take();
+    let mut out = format!("lowered={lowered}");
+    for (name, ns) in victory_shader::phase::NAMES.iter().zip(ns) {
+        if ns > 0 {
+            out.push_str(&format!(" {name}={:.2}", ns as f64 / 1e6));
+        }
+    }
+    out
+}
+
 /// [`revision`] without the emitter's options: what `victory warm`'s stamp
 /// (`pipeline::warm_stamp`) compares, with no backend made. The options
 /// part is not: its float controls come from the device
@@ -1031,8 +1060,9 @@ static MESH_HOIST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// A mesh stage's SPIR-V with its output stores placed early (as it was when
 /// nothing could move). Logged for the first one and every 50th.
 fn mesh_hoist(words: Vec<u32>) -> Vec<u32> {
-    let t = std::time::Instant::now();
+    let t = times::Began::now();
     let placed = victory_vk::shader::mesh_hoist::place(&words);
+    times::note(Work::Rewrite, t, &"mesh", words.len(), String::new);
     let n = MESH_HOIST[0].fetch_add(1, Ordering::Relaxed) + 1;
     let out = match placed {
         Some((out, s)) => {
@@ -1099,8 +1129,9 @@ fn guard_simplify(
         GUARD[1].fetch_add(1, Ordering::Relaxed);
         return (hit, Some(key.0));
     }
-    let t = std::time::Instant::now();
+    let t = times::Began::now();
     let made = gs::simplify(&s.words);
+    times::note(Work::Rewrite, t, &"guards", s.words.len(), String::new);
     let us = t.elapsed().as_micros() as u64;
     let n = GUARD[4].fetch_add(1, Ordering::Relaxed) + 1;
     GUARD[5].fetch_add(us, Ordering::Relaxed);
@@ -1202,6 +1233,7 @@ fn convert(
         };
         #[cfg(not(test))]
         let fixture: Option<(Vec<u32>, Option<u32>)> = None;
+        let (t, _) = (times::Began::now(), victory_shader::phase::take());
         let made = match (fixture, source) {
             (Some(f), _) => Ok(f),
             (None, Source::Title { container, .. }) => {
@@ -1212,6 +1244,13 @@ fn convert(
                 victory_shader::emit::rect_list_gs_spirv(vs, ps, &layout)
             }
         };
+        times::note(
+            Work::Spirv,
+            t,
+            &format_args!("{stage:?}"),
+            made.as_ref().map_or(0, |m| m.0.len()),
+            phases_said,
+        );
         let (words, wave_size) = match made {
             Ok(m) => m,
             Err(e) => {
@@ -1230,9 +1269,11 @@ fn convert(
             words,
             wave_size: wave_size.unwrap_or(0),
         };
+        let t = times::Began::now();
         if let Err(e) = b.cache.put(&key, &s) {
             tracing::debug!(error = %e, "vk: translation not cached");
         }
+        times::note(Work::Cache, t, &"put", s.words.len(), String::new);
         s
     };
     let (s, simplified) = if simplify {
@@ -1399,6 +1440,15 @@ fn prepare(
         }
     };
     let (spirv, hash) = spv_lab(shader, stage, spirv, hash);
+    if times::logged() {
+        times::line(format_args!(
+            "program,{},{},{stage:?},{},{}",
+            victory_vk::shader::pipeline::spirv_short(&spirv),
+            shader.hash,
+            spirv.words.len(),
+            shader.program_name().unwrap_or_default()
+        ));
+    }
     // T3.4: names the program for `VICTORY_VK_PIPE_STATS_FILTER`.
     if victory_vk::shader::pipeline::stats::on() {
         let name = shader.program_name();
@@ -1602,47 +1652,86 @@ impl GraphicsPso {
     }
 }
 
-/// Full precompile (`victory warm`): primes the format-free shader libraries
-/// (`CompilePool::prime_graphics_libs`) of graphics PSO `pso` drawn as a
-/// [`graphics`] call with the same arguments would draw it. Only what those
-/// libraries hold matters: the program pairing, the raster state, and of
-/// the draw the depth/stencil aspects and the sample count (the colour
-/// formats are the output library's). `Err` says why the PSO has no
-/// pipeline.
-pub(crate) fn prime(
+/// Why a warm did not make a pipeline.
+#[derive(Debug)]
+pub(crate) enum NotWarmed {
+    /// The PSO has none (a program that does not translate, state Vulkan
+    /// has no word for).
+    Refused(Why),
+    /// The driver (or the card) would not make it.
+    Failed(String),
+}
+
+/// `victory warm`: the compute pipeline of `shaders` ([`make`]'s for the same
+/// program) made into the driver's cache on this thread, and let go.
+pub(crate) fn warm_compute(shaders: &[Arc<Shader>]) -> Result<Warmed, NotWarmed> {
+    let (Some(b), [cs]) = (active(), shaders) else {
+        return Err(NotWarmed::Refused("no backend, or not one shader".into()));
+    };
+    let (p, _) = prepare(b, cs, Stage::Compute, 0).map_err(NotWarmed::Refused)?;
+    let failed = |e: victory_vk::error::Error| NotWarmed::Failed(e.to_string());
+    let spirv = p.spirv.get().map_err(failed)?;
+    #[cfg(windows)]
+    crate::pipeline::vk_warm::note_compute(shaders);
+    b.compile.warm_compute(&spirv, &p.root).map_err(failed)
+}
+
+/// `victory warm`: the whole pipeline of graphics PSO `pso` as a [`graphics`]
+/// call with the same arguments asks for it, made into the driver's cache on
+/// this thread, and let go.
+pub(crate) fn warm_graphics(
     pso: &VkPso,
     colors: &[u32],
     depth: u32,
     samples: u32,
     ia_rects: bool,
-) -> Result<PrimeReport, Why> {
-    let g = match &pso.kind {
-        Kind::Graphics(g) => g,
-        Kind::Refused(why) => return Err(why.clone()),
-        Kind::Compute(..) => return Err("a compute pipeline".into()),
-    };
-    let Some(state) = &g.state else {
-        return Err("graphics state not kept (plain description)".into());
-    };
-    let rects = state.topology == RECTANGLES || ia_rects;
-    let bound = Bound::new(colors, depth, samples).with_rects(rects);
-    let (programs, stages) = g.programs(pso.b, rects)?;
-    let key = key_of(state, &bound, stages, &g.locations)?;
+) -> Result<Warmed, NotWarmed> {
+    let (g, state) = pso.drawable().map_err(NotWarmed::Refused)?;
+    let (key, programs) = key_and_programs(pso.b, g, state, colors, depth, samples, ia_rects)
+        .map_err(NotWarmed::Refused)?;
+    let made = pso
+        .b
+        .compile
+        .warm_graphics(&key, &programs)
+        .map_err(|e| NotWarmed::Failed(e.to_string()))?;
+    #[cfg(windows)]
+    crate::pipeline::vk_warm::note_graphics(&g.shaders, state, colors, depth, samples, ia_rects);
+    Ok(made)
+}
+
+/// Full precompile (`victory warm`): primes the format-free shader libraries
+/// (`CompilePool::prime_graphics_libs`) of graphics PSO `pso`, a PSO-book
+/// record (`p`: no draw seen): with the depth format and sample count the PSO
+/// declares, no colour targets (they key nothing the shader libraries hold,
+/// and an unknown one would refuse the record), and the rectangle list only
+/// for a type-19 PSO. `Err` says why the PSO has no pipeline.
+pub(crate) fn prime_declared(pso: &VkPso) -> Result<PrimeReport, Why> {
+    let (g, state) = pso.drawable()?;
+    let (depth, samples) = (state.depth_format, state.sample_count);
+    let (key, programs) = key_and_programs(pso.b, g, state, &[], depth, samples, false)?;
     pso.b
         .compile
         .prime_graphics_libs(&key, &programs)
         .map_err(|e| e.to_string())
 }
 
-/// [`prime`] for a PSO-book record (`p`: no draw seen): the depth format and
-/// sample count the PSO declares, no colour targets (they key nothing the
-/// shader libraries hold, and an unknown one would refuse the record), and
-/// the rectangle list only for a type-19 PSO.
-pub(crate) fn prime_declared(pso: &VkPso) -> Result<PrimeReport, Why> {
-    let Some(state) = pso.state() else {
-        return Err("graphics state not kept (plain description)".into());
-    };
-    prime(pso, &[], state.depth_format, state.sample_count, false)
+/// The key and the programs of graphics PSO `g` (its `state`) drawn as a
+/// [`graphics`] call with the same arguments draws it.
+#[allow(clippy::type_complexity)]
+fn key_and_programs(
+    b: &Backend,
+    g: &GraphicsPso,
+    state: &PsoState,
+    colors: &[u32],
+    depth: u32,
+    samples: u32,
+    ia_rects: bool,
+) -> Result<(GraphicsKey, Vec<(Stage, Arc<Spirv>, RootLayout)>), Why> {
+    let rects = state.topology == RECTANGLES || ia_rects;
+    let bound = Bound::new(colors, depth, samples).with_rects(rects);
+    let (programs, stages) = g.programs(b, rects)?;
+    let key = key_of(state, &bound, stages, &g.locations)?;
+    Ok((key, programs))
 }
 
 /// The compile pool's ticket for graphics PSO `pso` drawn into `colors` (the
@@ -1660,14 +1749,7 @@ pub(crate) fn graphics(
     samples: u32,
     ia_rects: bool,
 ) -> Result<Ticket, Why> {
-    let g = match &pso.kind {
-        Kind::Graphics(g) => g,
-        Kind::Refused(why) => return Err(why.clone()),
-        Kind::Compute(..) => return Err("a compute pipeline".into()),
-    };
-    let Some(state) = &g.state else {
-        return Err("graphics state not kept (plain description)".into());
-    };
+    let (g, state) = pso.drawable()?;
     let rects = state.topology == RECTANGLES || ia_rects;
     // H23: the PSO's last pair, read with no lock (`RecentTicket`).
     let opt = rec_opt_on();

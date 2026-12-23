@@ -147,6 +147,11 @@ impl Cache {
         decode_blob_owned(bytes)
     }
 
+    /// Removes the blob, if there is one.
+    pub fn drop_pipeline_blob(&self) {
+        let _ = fs::remove_file(self.dir.join(BLOB_NAME));
+    }
+
     pub fn save_pipeline_blob(&self, blob: &[u8]) -> Result<()> {
         // Wave 46: stream header + blob + blake3 checksum directly to the temp file
         // without allocating a second 2+ GiB copy of `blob` in RAM.
@@ -587,7 +592,12 @@ mod tests {
         c.save_pipeline_blob(&blob).unwrap();
         c.save_pipeline_blob(&blob).unwrap();
         drop(c);
-        assert_eq!(Cache::open(&d).unwrap().pipeline_blob().unwrap(), blob);
+        let c = Cache::open(&d).unwrap();
+        assert_eq!(c.pipeline_blob().unwrap(), blob);
+        c.drop_pipeline_blob();
+        assert!(c.pipeline_blob().is_none());
+        c.drop_pipeline_blob();
+        c.save_pipeline_blob(&blob).unwrap();
         // A torn blob is none (a cut blob must never reach the driver).
         let blob_files: Vec<_> = files(&d)
             .into_iter()

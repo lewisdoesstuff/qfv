@@ -208,9 +208,14 @@ pub fn parse(line: &str) -> Option<Line<'_>> {
     }
 }
 
+/// The bytes of container `hash` in folder `containers` (0: it is not there).
+pub fn container_bytes(containers: &Path, hash: &str) -> u64 {
+    std::fs::metadata(containers.join(format!("{hash}.cdxil"))).map_or(0, |m| m.len())
+}
+
 /// The list's records: its non-empty lines, but for `#` comments (a
 /// preset's header, [`core_marker`]).
-pub fn records(text: &str) -> impl Iterator<Item = &str> {
+pub fn records(text: &str) -> impl Iterator<Item = &str> + Clone {
     text.lines()
         .map(str::trim_end)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -234,17 +239,15 @@ pub fn core_marker(text: &str) -> Option<usize> {
         })
 }
 
-/// Every container hash the list's readable records name.
-pub fn hashes(text: &str) -> BTreeSet<String> {
-    records(text)
-        .filter_map(parse)
-        .flat_map(|l| {
-            l.stages()
-                .iter()
-                .map(|(_, h)| (*h).to_owned())
-                .collect::<Vec<_>>()
-        })
-        .collect()
+/// Every container hash the readable ones of `records` name.
+pub fn hashes<'r>(records: impl Iterator<Item = &'r str>) -> BTreeSet<String> {
+    let mut out: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for r in records {
+        // The state is not needed: a record is read whole when it is made.
+        let stages = r.split('\t').nth(1).unwrap_or_default();
+        out.extend(parse_stages(stages).iter().flatten().map(|(_, h)| *h));
+    }
+    out.into_iter().map(str::to_owned).collect()
 }
 
 /// Whether `dir` holds container `hash`, whole (its bytes hash to its name).
@@ -253,13 +256,60 @@ pub fn has_container(dir: &Path, hash: &str) -> bool {
         .is_ok_and(|b| super::cache_dir::container_hash(&b) == hash)
 }
 
-/// The hashes the list names that `dir` (the library's `containers/`)
-/// lacks or holds damaged.
-pub fn missing(text: &str, dir: &Path) -> BTreeSet<String> {
-    hashes(text)
-        .into_iter()
-        .filter(|h| !has_container(dir, h))
-        .collect()
+/// The containers of a library's `containers/` folder that lists name:
+/// each is read and hashed once, whatever number of lists ask.
+pub struct Stock<'a> {
+    dir: &'a Path,
+    have: BTreeSet<String>,
+    lack: BTreeSet<String>,
+}
+
+impl<'a> Stock<'a> {
+    pub fn new(dir: &'a Path) -> Stock<'a> {
+        Stock {
+            dir,
+            have: BTreeSet::new(),
+            lack: BTreeSet::new(),
+        }
+    }
+
+    /// Those of `hashes` the folder lacks or holds damaged.
+    pub fn missing(&mut self, hashes: &BTreeSet<String>) -> BTreeSet<String> {
+        let new: Vec<&String> = hashes
+            .iter()
+            .filter(|h| !self.have.contains(*h) && !self.lack.contains(*h))
+            .collect();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let whole: Vec<bool> = std::thread::scope(|s| {
+            let parts: Vec<_> = new
+                .chunks(new.len().div_ceil(threads).max(1))
+                .map(|part| {
+                    s.spawn(|| {
+                        let has = part.iter().map(|h| has_container(self.dir, h));
+                        has.collect::<Vec<bool>>()
+                    })
+                })
+                .collect();
+            let each = parts.into_iter().map(|p| p.join().unwrap_or_default());
+            each.flatten().collect()
+        });
+        for (h, whole) in new.into_iter().zip(whole) {
+            if whole {
+                self.have.insert(h.clone());
+            } else {
+                self.lack.insert(h.clone());
+            }
+        }
+        hashes.difference(&self.have).cloned().collect()
+    }
+
+    /// `hashes` were put into the folder.
+    pub fn added(&mut self, hashes: &BTreeSet<String>) {
+        for h in hashes {
+            self.lack.remove(h);
+            self.have.insert(h.clone());
+        }
+    }
 }
 
 /// A list checked against a containers folder (`victory warm --vk
@@ -284,17 +334,15 @@ impl Check {
     }
 }
 
-pub fn check(text: &str, dir: &Path) -> Check {
-    let have: BTreeSet<String> = hashes(text)
-        .into_iter()
-        .filter(|h| has_container(dir, h))
-        .collect();
+/// `records` checked against `stock`.
+pub fn check<'r>(records: impl Iterator<Item = &'r str> + Clone, stock: &mut Stock) -> Check {
+    let lack = stock.missing(&hashes(records.clone()));
     let mut c = Check::default();
-    for line in records(text) {
+    for line in records {
         c.records += 1;
         match parse(line) {
             None => c.unreadable += 1,
-            Some(l) if l.stages().iter().any(|(_, h)| !have.contains(*h)) => {
+            Some(l) if l.stages().iter().any(|(_, h)| lack.contains(*h)) => {
                 c.without_container += 1;
             }
             Some(Line::Compute(_)) => c.compute += 1,
@@ -466,12 +514,16 @@ mod tests {
             graphics_line(&ha, &hc),
             created_line(&hb, &ha)
         );
-        assert_eq!(hashes(&text).len(), 3);
+        assert_eq!(hashes(records(&text)).len(), 3);
+        let mut stock = Stock::new(dir.path());
         assert_eq!(
-            missing(&text, dir.path()).into_iter().collect::<Vec<_>>(),
+            stock
+                .missing(&hashes(records(&text)))
+                .into_iter()
+                .collect::<Vec<_>>(),
             vec![hc.clone()]
         );
-        let c = check(&text, dir.path());
+        let c = check(records(&text), &mut stock);
         assert_eq!(
             c,
             Check {
@@ -508,7 +560,7 @@ mod tests {
             unreadable.first()
         );
         if let Some(dir) = std::env::var_os("VICTORY_TEST_VK_CONTAINERS") {
-            let c = check(&text, Path::new(&dir));
+            let c = check(records(&text), &mut Stock::new(Path::new(&dir)));
             assert_eq!(c.broken(), 0, "{c:?}");
             assert_eq!(c.compute + c.graphics + c.created, n);
         }

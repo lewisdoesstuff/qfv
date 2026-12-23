@@ -1,8 +1,8 @@
 //! `victory warm`: compiles the Vulkan pipelines the last runs recorded
 //! (`vk/vk-warm.txt`, or `--list`s), and with `--all-compute` every compute
-//! shader of the game's archive, into the driver's pipeline blob, with the
-//! title not running (`victory_gpu::pipeline::warm_vk`); in child batches
-//! (`--batch`, [`batch`]) that a driver crash or hang cannot end. When it
+//! shader of the game's archive, into the driver's pipeline cache, with the
+//! title not running (`victory_gpu::pipeline::warm_vk`); in a child process
+//! ([`batch`]), so a driver crash or hang cannot end it. When it
 //! is done (or its core is) it writes the stamp `vk/warm-stamp.txt`, which
 //! `--status` compares with now (`warm_stamp`).
 
@@ -43,36 +43,21 @@ pub struct Options {
     /// Every graphics PSO of the PSO book too (`--all-graphics`,
     /// `vk/vk-created.txt`): their shader libraries are primed.
     pub all_graphics: bool,
-    /// Records a child process warms (0: all in this one). Default: 512
-    /// with `--all-compute` or `--all-graphics` ([`book_batch`] for the
-    /// book's records), else 0.
+    /// Records a child process warms at most (0: everything in this
+    /// process). Default: the whole queue in one child with `--all-compute`
+    /// or `--all-graphics`, else 0.
     pub batch: Option<usize>,
-    /// A child that makes nothing for this long is ended, and its batch cut
-    /// down to the record that hangs.
+    /// A child whose every record has been in the making for this long is
+    /// ended, and the one that hangs is found and left out.
     pub hang: Duration,
-    /// Writes no stamp (the children of a batched warm: their parent does).
+    /// Writes no stamp (a child warm: its parent does).
     pub no_stamp: bool,
-    /// Only says whether the blob is warm for this exe, environment and card
+    /// Says what every thread is on (a child warm: its parent reads it).
+    pub journal: bool,
+    /// Only says whether the cache is warm for this exe, environment and card
     /// (`--status`), with `require`.
     pub status: bool,
     pub require: Require,
-}
-
-/// Records a child warms by default with `--all-compute`.
-pub const DEFAULT_BATCH: usize = 512;
-
-/// PSO-book records (`p`) a child warms by default: each primes two shader
-/// libraries (most of them shared, so quick), and every child loads the
-/// driver's blob (1.5 GB) again, so a batch of 512 would reload it ~100
-/// times over a book of 50-84k PSOs.
-pub const DEFAULT_BOOK_BATCH: usize = 2000;
-
-/// [`DEFAULT_BOOK_BATCH`], or `VICTORY_WARM_BOOK_BATCH` (at least 1).
-pub fn book_batch(get: &dyn Fn(&str) -> Option<String>) -> usize {
-    get("VICTORY_WARM_BOOK_BATCH")
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_BOOK_BATCH)
 }
 
 /// Prints one line and flushes it: a launcher reading our piped stdout
@@ -88,7 +73,7 @@ macro_rules! say {
     }};
 }
 
-/// `victory warm --status`: `Ok(true)` if the blob is warm for now.
+/// `victory warm --status`: `Ok(true)` if the cache is warm for now.
 pub fn status(o: &Options) -> Result<bool> {
     let cfg = victory_core::Config::load()?;
     let dir = match &o.out {
@@ -98,7 +83,7 @@ pub fn status(o: &Options) -> Result<bool> {
     let exe = std::env::current_exe().context("finding this program")?;
     let now = warm_stamp::identity(&exe);
     let stamp = warm_stamp::read(&dir);
-    let st = warm_stamp::status(stamp.as_ref(), &now, o.require);
+    let st = warm_stamp::status_in(&dir, stamp.as_ref(), &now, o.require);
     say!("status       {}", if st.fresh { "fresh" } else { "stale" });
     for r in &st.reasons {
         say!("reason       {r}");
@@ -148,7 +133,7 @@ pub fn run(o: Options) -> Result<()> {
     let dir = o.out.clone().unwrap_or_else(|| configured.clone());
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
 
-    // A running game saves its own pipeline records and blob beside ours.
+    // A running game saves its own pipeline records and cache beside ours.
     let games = running_games();
     if !games.is_empty() {
         if same_dir(&dir, &configured) && !o.force {
@@ -207,23 +192,25 @@ fn file_name(p: &Path) -> String {
 /// `victory warm --vk`: the queue (the lists, and with `--all-compute`
 /// every compute shader of the archive), any containers it names that the
 /// cache lacks taken from the shader archive, then every pipeline compiled
-/// into the driver's blob, here or in child batches.
+/// into the driver's cache, here or in child processes.
 fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     use victory_gpu::pipeline::vk_list;
     let containers = dir.join(vk_list::CONTAINERS);
     std::fs::create_dir_all(&containers)
         .with_context(|| format!("creating {}", containers.display()))?;
+    let mut stock = vk_list::Stock::new(&containers);
     let mut lists = Vec::new();
     let mut wanted = std::collections::BTreeSet::new();
     for file in list_files(o, dir) {
         let text = vk_list::read(&file).with_context(|| format!("reading {}", file.display()))?;
         let records: Vec<String> = vk_list::records(&text).map(str::to_owned).collect();
-        let missing = vk_list::missing(&text, &containers);
+        let hashes = vk_list::hashes(vk_list::records(&text));
+        let missing = stock.missing(&hashes);
         say!(
             "vk list      {}: {} records, {} shaders, {} not in {}",
             file.display(),
             records.len(),
-            vk_list::hashes(&text).len(),
+            hashes.len(),
             missing.len(),
             containers.display()
         );
@@ -277,11 +264,18 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
             if lacking > 0 {
                 say!("vk archive   {lacking} shaders found nowhere: their pipelines are skipped");
             }
+            stock.added(&found.found);
+            stock.added(&found.compute);
             compute = found.compute;
         }
     }
     let bad = queue::read_bad(dir);
-    let q = queue::build(&lists, &compute, o.all_compute, &bad, o.core);
+    let mut q = queue::build(&lists, &compute, o.all_compute, &bad, o.core);
+    // A child's list is a queue already.
+    if !o.journal && std::env::var("VICTORY_VK_WARM_PRIME").map_or(true, |v| v.trim() != "0") {
+        let book = book_path(dir);
+        q.plan_libraries(&|| vk_list::read(&book).ok(), &bad);
+    }
     if q.bad > 0 {
         say!(
             "vk bad       {} records left out: a child warm crashed or hung on them ({})",
@@ -289,17 +283,17 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
             queue::bad_path(dir).display()
         );
     }
-    let text = q.text();
+    let records = q.records.iter().map(String::as_str);
     if o.all_compute || lists.len() > 1 {
         say!(
             "vk list      queue: {} records, {} shaders, {} compute added from the archive, {} repeats left out",
             q.records.len(),
-            vk_list::hashes(&text).len(),
+            vk_list::hashes(records.clone()).len(),
             q.extra_compute,
             q.repeats
         );
     }
-    let check = vk_list::check(&text, &containers);
+    let check = vk_list::check(records, &mut stock);
     say!(
         "vk check     {} records: {} compute, {} graphics, {} created PSOs; {} unreadable, {} without a shader",
         check.records,
@@ -309,6 +303,13 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
         check.unreadable,
         check.without_container
     );
+    if q.covered + q.libraries > 0 {
+        say!(
+            "vk libraries {} created PSOs left out (a drawn one's pipeline serves them); {} added for the drawn ones' programs",
+            q.covered,
+            q.libraries
+        );
+    }
     if o.all_graphics && check.created == 0 {
         say!(
             "vk book      no created PSOs recorded yet ({}): a run fills it",
@@ -322,7 +323,9 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     // the converter's revision is read without the device's part.
     let identity = (!o.no_stamp).then(|| {
         let exe = std::env::current_exe().unwrap_or_default();
-        warm_stamp::identity(&exe)
+        let now = warm_stamp::identity(&exe);
+        warm_stamp::clear_of_another_driver(dir, &now);
+        now
     });
     let names: Vec<String> = lists.iter().map(|l| l.name.clone()).collect();
     let stamp = |done: Done| {
@@ -348,8 +351,10 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
         lists: false,
         graphics: None,
     };
-    // `--all-graphics`: every book record (`p`) of the queue primed.
-    let book_records = q.records.iter().filter(|r| vk_list::is_created(r)).count();
+    // `--all-graphics`: every book record (`p`) of the queue primed, or served
+    // by a drawn one's pipeline.
+    let created = q.records.iter().filter(|r| vk_list::is_created(r)).count();
+    let book_records = created + q.covered;
     let at_end = Done {
         compute: o.all_compute,
         core: has_lists,
@@ -358,22 +363,9 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
             .all_graphics
             .then(|| u32::try_from(book_records).unwrap_or(u32::MAX)),
     };
-    let batch = o.batch.unwrap_or(if o.all_compute || o.all_graphics {
-        DEFAULT_BATCH
-    } else {
-        0
-    });
-    if batch > 0 {
-        return run_batched(
-            o,
-            dir,
-            &q,
-            batch,
-            identity.as_ref(),
-            &stamp,
-            &at_core,
-            &at_end,
-        );
+    let in_child = o.batch.map_or(o.all_compute || o.all_graphics, |n| n > 0);
+    if in_child {
+        return run_in_children(o, dir, &q, identity.as_ref(), &stamp, &at_core, &at_end);
     }
     let made = run_here(o, &q, &stamp, &at_core)?;
     if !made.stopped {
@@ -393,11 +385,6 @@ fn run_here(o: &Options, q: &queue::Queue, stamp: &dyn Fn(Done), at_core: &Done)
     // SAFETY: set before any thread of ours reads the environment (the
     // backend is chosen on its first use, below).
     unsafe { std::env::set_var("VICTORY_BACKEND", "vk") };
-    if std::env::var_os("VICTORY_VK_MONOLITHIC").is_none() {
-        // SAFETY: as above; monolithic warm avoids GPL library retention
-        // in VRAM and makes all warmed graphics pipelines LRU-evictable.
-        unsafe { std::env::set_var("VICTORY_VK_MONOLITHIC", "1") };
-    }
     if let Some(j) = o.jobs {
         // SAFETY: as above.
         unsafe { std::env::set_var("VICTORY_VK_COMPILE_THREADS", j.to_string()) };
@@ -417,7 +404,9 @@ fn run_here(o: &Options, q: &queue::Queue, stamp: &dyn Fn(Done), at_core: &Done)
     // any older one before it starts us).
     let stop_file = o.stop_file.clone();
     let stop = || stop_file.as_ref().is_some_and(|f| f.exists());
+    let tell = |j| say!("{}", batch::journal_line(j));
     let ctl = victory_gpu::pipeline::WarmControl {
+        journal: o.journal.then_some(&tell),
         stop: &stop,
         core,
         made: &|m| {
@@ -451,18 +440,17 @@ fn run_here(o: &Options, q: &queue::Queue, stamp: &dyn Fn(Done), at_core: &Done)
     })
 }
 
-/// The queue warmed in child processes, `batch` records each ([`batch`]).
-#[allow(clippy::too_many_arguments)]
-fn run_batched(
+/// The queue warmed in child processes ([`batch`]).
+fn run_in_children(
     o: &Options,
     dir: &Path,
     q: &queue::Queue,
-    batch: usize,
     identity: Option<&warm_stamp::Identity>,
     stamp: &dyn Fn(Done),
     at_core: &Done,
     at_end: &Done,
 ) -> Result<()> {
+    use victory_gpu::pipeline::vk_list;
     let started = std::time::Instant::now();
     let total = q.records.len();
     if q.core > 0 {
@@ -472,38 +460,30 @@ fn run_batched(
         );
     }
     let print = identity.map_or_else(String::new, warm_stamp::Identity::fingerprint);
+    let containers = dir.join(vk_list::CONTAINERS);
+    let work = q.work(&|hash| vk_list::container_bytes(&containers, hash));
     let plan = batch::Plan {
         queue: q,
+        work: &work,
         dir,
         identity: &print,
-        batch,
-        // An explicit --batch is for every record.
-        book_batch: if o.batch.is_some() {
-            batch
-        } else {
-            book_batch(&|k| std::env::var(k).ok())
-        },
+        batch: o.batch.unwrap_or(0),
         hang: o.hang,
-        jobs: o.jobs,
+        jobs: o.jobs.unwrap_or_else(cores),
         stop_file: o.stop_file.as_deref(),
         out: o.out.as_deref(),
     };
     let last_said = std::cell::Cell::new(None::<std::time::Instant>);
     let last_made = std::cell::Cell::new(usize::MAX);
-    let high_water = std::cell::Cell::new(0usize);
+    let high_water = std::cell::Cell::new((0usize, 0usize));
     let start_from = std::cell::Cell::new(None::<usize>);
-    let made = |n: usize| {
-        let clamped = n.min(total);
-        let from = match start_from.get() {
-            Some(f) => f,
-            None => {
-                start_from.set(Some(clamped));
-                clamped
-            }
-        };
-        // Never go backwards if a failed/hung batch is split and retried.
-        let n = clamped.max(high_water.get());
-        high_water.set(n);
+    let made = |n: usize, core: usize, share: f64| {
+        let from = start_from.get().unwrap_or(n);
+        start_from.set(Some(from));
+        // Never go backwards if a child ended badly and its last records are
+        // made again.
+        let (n, core) = (n.max(high_water.get().0), core.max(high_water.get().1));
+        high_water.set((n, core));
         // Every two seconds or so, and the end at once.
         let due = last_said
             .get()
@@ -521,8 +501,9 @@ fn run_batched(
         } else {
             0.0
         };
-        let left = if rate > 0.0 {
-            total.saturating_sub(n) as f64 / rate
+        // By the work, not the count: the costly pipelines come first.
+        let left = if share > 0.0 {
+            elapsed * (1.0 - share) / share
         } else {
             0.0
         };
@@ -534,9 +515,9 @@ fn run_batched(
             made_line(&victory_gpu::pipeline::WarmMade {
                 made: n,
                 total,
-                core_made: n.min(q.core),
+                core_made: core,
                 core: q.core,
-                core_ready: q.core > 0 && n >= q.core,
+                core_ready: q.core > 0 && core >= q.core,
                 saved_blob: None,
             })
         );
@@ -549,7 +530,14 @@ fn run_batched(
         );
         stamp(at_core.clone());
     };
-    let end = batch::run(&plan, &|l| say!("{l}"), &made, &core)?;
+    let end = batch::run(
+        &plan,
+        &batch::Hears {
+            say: &|l| say!("{l}"),
+            made: &made,
+            core: &core,
+        },
+    )?;
     let stopped = if end.stopped {
         format!(
             "; stopped early at {}/{total} (what was made is kept)",
@@ -559,7 +547,7 @@ fn run_batched(
         String::new()
     };
     say!(
-        "vk warm      records {total} (broken 0), batches {} of up to {batch}, bad {}; {:.1} s{stopped}",
+        "vk warm      records {total} (broken 0), children {}, bad {}; {:.1} s{stopped}",
         end.children,
         end.bad,
         started.elapsed().as_secs_f64()
@@ -773,17 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn book_records_batch_bigger() {
-        assert_eq!(book_batch(&|_| None), DEFAULT_BOOK_BATCH);
-        assert_eq!(
-            book_batch(&|k| (k == "VICTORY_WARM_BOOK_BATCH").then(|| " 500 ".into())),
-            500
-        );
-        assert_eq!(
-            book_batch(&|_| Some("0".into())),
-            DEFAULT_BOOK_BATCH,
-            "0 is no batch"
-        );
+    fn the_stamp_says_how_many_psos() {
         assert_eq!(graphics(None), "no");
         assert_eq!(graphics(Some(12)), "12 PSOs");
     }

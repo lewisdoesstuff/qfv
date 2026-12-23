@@ -313,8 +313,21 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Arc<Translated>> {
         self.translated
             .get_or_init(|| {
+                #[cfg(feature = "vk")]
+                let (t, _) = (
+                    victory_vk::shader::times::Began::now(),
+                    victory_shader::phase::take(),
+                );
                 #[allow(unused_mut)]
                 let mut done = translate(&self.container);
+                #[cfg(feature = "vk")]
+                victory_vk::shader::times::note(
+                    victory_vk::shader::times::Work::Translate,
+                    t,
+                    &self.hash,
+                    self.container.len(),
+                    || format!("{} {}", self.stage, crate::vkpipe::phases_said()),
+                );
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -735,6 +748,8 @@ pub use cache_dir::use_pipeline_cache;
 #[cfg(windows)]
 mod slot;
 #[cfg(windows)]
+pub mod vk_cover;
+#[cfg(windows)]
 pub mod vk_list;
 #[cfg(all(windows, feature = "vk"))]
 pub mod vk_warm;
@@ -766,7 +781,7 @@ pub fn warm_vk(
             String::new()
         };
         Ok(format!(
-            "records {} (broken {}), asked: compute {} graphics {} created {}, refused {}, failed {}; shader libraries primed {} ({} already cached), {} shared, {} failed; blob {} MB; {:.1} s{stopped}",
+            "records {} (broken {}), asked: compute {} graphics {} created {}, refused {}, failed {}; {} already cached; shader libraries primed {} ({} already cached), {} shared, {} failed; {} threads; {} MB on disk; {:.1} s{stopped}\nvk time      {}",
             r.records,
             r.broken,
             r.compute,
@@ -774,12 +789,15 @@ pub fn warm_vk(
             r.created,
             r.refused,
             r.failed,
+            r.cached,
             r.primed,
             r.prime_hits,
             r.prime_seen,
             r.prime_failed,
+            r.threads,
             r.blob_bytes >> 20,
-            r.elapsed.as_secs_f64()
+            r.elapsed.as_secs_f64(),
+            r.times
         ))
     }
     #[cfg(not(feature = "vk"))]
@@ -811,7 +829,7 @@ pub fn init_vk_host() -> Result<(), String> {
 
 /// What a caller can say to a warm ([`warm_vk`]) and hear from it.
 #[cfg(all(windows, feature = "vk"))]
-pub use vk_warm::{Control as WarmControl, Made as WarmMade};
+pub use vk_warm::{Control as WarmControl, Journal as WarmJournal, Made as WarmMade};
 
 /// Stand-ins for a build without `vk`: [`warm_vk`] refuses it anyway.
 #[cfg(all(windows, not(feature = "vk")))]
@@ -819,6 +837,16 @@ pub struct WarmControl<'a> {
     pub stop: &'a dyn Fn() -> bool,
     pub core: usize,
     pub made: &'a dyn Fn(WarmMade),
+    pub journal: Option<&'a (dyn Fn(WarmJournal) + Sync)>,
+}
+#[cfg(all(windows, not(feature = "vk")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmJournal {
+    At {
+        worker: usize,
+        record: Option<usize>,
+    },
+    Saved(usize),
 }
 #[cfg(all(windows, not(feature = "vk")))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

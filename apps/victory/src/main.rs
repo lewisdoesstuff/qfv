@@ -209,7 +209,7 @@ enum Command {
         title_args: Vec<String>,
     },
     /// Compile the Vulkan pipelines the last runs recorded
-    /// (`vk/vk-warm.txt`) into the driver's pipeline blob, with the game
+    /// (`vk/vk-warm.txt`) into the driver's pipeline cache, with the game
     /// not running: the next run loads them instead of compiling them in
     /// the world. Refuses while a game is running, unless --out names
     /// another folder.
@@ -271,21 +271,25 @@ enum Command {
         /// drawn in play links from them instead of compiling.
         #[arg(long)]
         all_graphics: bool,
-        /// Records each child process warms: a driver crash or hang costs
-        /// that child, the batch is cut down to the record at fault, which
-        /// goes into vk/warm-bad.txt, and the warm goes on (and resumes where
-        /// it stopped when run again). 0: everything in this process.
-        /// Default: 512 with --all-compute or --all-graphics (2000 for the
-        /// PSO book's records, `VICTORY_WARM_BOOK_BATCH`), else 0.
+        /// Records a child process warms at most. The pipelines are made in
+        /// a child: a driver crash or hang costs that child, the record at
+        /// fault is found and goes into vk/warm-bad.txt, and the warm goes on
+        /// (and makes only what is left when run again). 0: everything in
+        /// this process. Default: the whole queue in one child with
+        /// --all-compute or --all-graphics, else 0.
         #[arg(long, value_name = "N")]
         batch: Option<usize>,
-        /// Seconds a child may make nothing before it is ended as hung.
+        /// Seconds one pipeline may take before the child is ended as hung
+        /// (four times the slowest one so far, where that is more).
         #[arg(long, value_name = "S", default_value_t = 180)]
         hang_s: u64,
-        /// Write no stamp (a batched warm's children; their parent does).
+        /// Write no stamp (a child warm; its parent does).
         #[arg(long, hide = true)]
         no_stamp: bool,
-        /// Only say whether the pipeline blob is warm for this exe, its
+        /// Say what every thread is on (a child warm; its parent reads it).
+        #[arg(long, hide = true)]
+        journal: bool,
+        /// Only say whether the pipeline cache is warm for this exe, its
         /// environment and the card (vk/warm-stamp.txt): `status fresh` (exit
         /// 0) or `status stale` with a `reason` line each (exit 2). Opens no
         /// device.
@@ -534,6 +538,7 @@ fn main() -> Result<()> {
             batch,
             hang_s,
             no_stamp,
+            journal,
             status,
             require,
         } => {
@@ -555,6 +560,7 @@ fn main() -> Result<()> {
                 batch,
                 hang: std::time::Duration::from_secs(hang_s.max(1)),
                 no_stamp,
+                journal,
                 status,
                 require,
             };

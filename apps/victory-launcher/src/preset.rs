@@ -203,28 +203,47 @@ impl Counter {
     }
 }
 
-/// The driver's pipeline blob a warm writes and a run loads.
+/// The driver's pipeline blob a warm writes and a run loads (a driver that
+/// keeps no cache of its own).
 pub fn blob_path(cache: &Path) -> PathBuf {
     cache.join("pipelines").join("vk").join("pipeline.blob")
 }
 
-/// `pipeline.blob`'s size and age, or that there is none yet.
+/// The files the made pipelines are in: the blob, and those of a driver that
+/// keeps them itself (NVIDIA's: `vk/driver/GLCache/*/*/*.bin`).
+fn pipeline_files(cache: &Path) -> Vec<std::fs::Metadata> {
+    let mut dirs = vec![(cache.join("pipelines").join("vk").join("driver"), 3)];
+    let mut files = vec![blob_path(cache)];
+    while let Some((dir, below)) = dirs.pop() {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                dirs.extend((below > 0).then(|| (path, below - 1)));
+            } else if path.extension().is_some_and(|x| x == "bin") {
+                files.push(path);
+            }
+        }
+    }
+    let read = files.into_iter().filter_map(|f| std::fs::metadata(f).ok());
+    read.filter(|m| m.len() > 0).collect()
+}
+
+/// The made pipelines' size and age, or that there are none yet.
 pub fn cache_status(cache: Option<&Path>, now: SystemTime) -> String {
     let Some(cache) = cache else {
         return "Cache folder unknown".into();
     };
-    match std::fs::metadata(blob_path(cache)) {
-        Ok(m) => {
-            let age = m
-                .modified()
-                .ok()
-                .and_then(|t| now.duration_since(t).ok())
-                .map(|d| ago(d.as_secs()))
-                .unwrap_or_else(|| "at an unknown time".into());
-            format!("Pipeline cache: {} (updated {age})", size(m.len()))
-        }
-        Err(_) => "Not warmed yet".into(),
+    let files = pipeline_files(cache);
+    if files.is_empty() {
+        return "Not warmed yet".into();
     }
+    let last = files.iter().filter_map(|m| m.modified().ok()).max();
+    let age = last
+        .and_then(|t| now.duration_since(t).ok())
+        .map(|d| ago(d.as_secs()))
+        .unwrap_or_else(|| "at an unknown time".into());
+    let bytes = files.iter().map(std::fs::Metadata::len).sum();
+    format!("Pipeline cache: {} (updated {age})", size(bytes))
 }
 
 pub fn size(bytes: u64) -> String {
@@ -454,6 +473,16 @@ mod tests {
         let later = SystemTime::now() + Duration::from_secs(7200);
         let s = cache_status(Some(dir.path()), later);
         assert!(s.contains("3 MB") && s.contains("2 h ago"), "{s}");
+        // A driver that keeps them itself: its files, not their indexes.
+        std::fs::remove_file(&blob).unwrap();
+        let kept = blob.with_file_name("driver").join("GLCache/a/b");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("c.toc"), vec![0u8; 3 << 20]).unwrap();
+        assert_eq!(cache_status(Some(dir.path()), later), "Not warmed yet");
+        std::fs::write(kept.join("c.bin"), vec![0u8; 5 << 20]).unwrap();
+        let later = SystemTime::now() + Duration::from_secs(7200);
+        let s = cache_status(Some(dir.path()), later);
+        assert!(s.contains("5 MB") && s.contains("2 h ago"), "{s}");
     }
 
     #[test]

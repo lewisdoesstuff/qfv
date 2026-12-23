@@ -4,15 +4,17 @@
 //! --status`).
 //!
 //! A warmed pipeline is only of use to a run that asks the driver for the
-//! same pipeline: the same translation (the translator, the converter's
-//! revision, the switches that change what is emitted or how pipelines are
-//! laid out), the same driver and card (the blob is keyed by the card's
-//! `pipelineCacheUUID`), and, as the driver keys its own cache by the
-//! program's path (fxceless: the same pipelines loaded in 11 s from the
-//! path they were made from, ~1,100 s from another), the same exe at the
-//! same place. The stamp keeps each of those as one line, and what the warm
-//! did (every compute pipeline of the archive, a list's core, a whole list),
-//! and [`status`] compares it with now, saying which part changed.
+//! same pipeline: the same build (its size and time), the same translation
+//! (the translator, the converter's revision, the switches that change what
+//! is emitted or how pipelines are laid out), the same driver and card (the
+//! driver's cache is keyed by the card's `pipelineCacheUUID`). Where the exe
+//! is does not matter: NVIDIA's driver would key its cache by that (fxceless:
+//! the same pipelines loaded in 11 s from the path they were made from,
+//! ~1,100 s from another), but is told a name of ours
+//! (`victory_vk::shader::driver_cache`). The stamp keeps each of those as one
+//! line, and what the warm did (every compute pipeline of the archive, a
+//! list's core, a whole list), and [`status`] compares it with now, saying
+//! which part changed.
 //!
 //! Everything in the identity is read without a backend: the converter's
 //! options part of the revision is not (its float controls come from the
@@ -30,6 +32,42 @@ use std::path::{Path, PathBuf};
 
 /// The stamp's file, in the pipeline folder's `vk` folder.
 pub const STAMP_FILE: &str = "warm-stamp.txt";
+
+/// The driver's pipeline cache beside it (`victory_vk::shader::cache`), of a
+/// driver that keeps none itself.
+pub const BLOB_FILE: &str = "pipeline.blob";
+
+/// The bytes the made pipelines take in pipeline folder `dir`: the blob, or
+/// what the driver keeps itself. `None`: there are none.
+pub fn on_disk(dir: &Path) -> Option<u64> {
+    let vk = dir.join("vk");
+    #[cfg(feature = "vk")]
+    {
+        use victory_vk::shader::driver_cache;
+        if let Some((bytes, _)) = driver_cache::kept_in(&driver_cache::folder(&vk)) {
+            return Some(bytes);
+        }
+    }
+    std::fs::metadata(vk.join(BLOB_FILE)).ok().map(|m| m.len())
+}
+
+/// Removes what the driver kept in `dir` if it was made for another card or
+/// another version of the driver than `now` (the stamp says for which): it
+/// is never read again, and nobody else would clear it away.
+pub fn clear_of_another_driver(dir: &Path, now: &Identity) {
+    let known = |i: &Identity| Some(i.get("card").to_owned()).filter(|c| c.contains(" driver "));
+    let was = read(dir).and_then(|s| known(&s.identity));
+    if let (Some(was), Some(now)) = (was, known(now))
+        && was != now
+    {
+        // (ours, not a folder the user has set)
+        #[cfg(feature = "vk")]
+        let _ = std::fs::remove_dir_all(
+            dir.join("vk")
+                .join(victory_vk::shader::driver_cache::FOLDER),
+        );
+    }
+}
 
 /// The stamp's format; a stamp of another is read as none (stale once).
 pub const VERSION: u32 = 2;
@@ -65,7 +103,7 @@ pub const KEY_SWITCHES: &[&str] = &[
 ];
 
 /// The identity's parts, in the order the stamp writes them.
-pub const PARTS: [&str; 6] = ["exe", "build", "translator", "revision", "switches", "card"];
+pub const PARTS: [&str; 5] = ["build", "translator", "revision", "switches", "card"];
 
 /// What the blob is warmed for: one value for each of [`PARTS`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -253,14 +291,13 @@ pub fn switches_line(names: &[&str], get: &dyn Fn(&str) -> Option<String>) -> St
     set.join(" ")
 }
 
-/// This process's identity: `exe` (normally `current_exe`) and its size and
-/// time, the translator, the converter's revision, the effective switches
+/// This process's identity: the size and time of `exe` (normally
+/// `current_exe`), the translator, the converter's revision, the effective switches
 /// ([`effective_switches`]) and the card. Opens no device (only an instance,
 /// for the card's line). Call it after `vk_env`'s defaults are exported:
 /// the translation settings it reads are kept for the process.
 pub fn identity(exe: &Path) -> Identity {
-    let exe_path = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
-    let build = std::fs::metadata(&exe_path)
+    let build = std::fs::metadata(exe)
         .map(|m| {
             let secs = m
                 .modified()
@@ -272,7 +309,6 @@ pub fn identity(exe: &Path) -> Identity {
         .unwrap_or_else(|e| format!("unreadable ({e})"));
     let switches = switches_now();
     Identity::from_pairs([
-        ("exe", display(&exe_path)),
         ("build", build),
         (
             "translator",
@@ -282,12 +318,6 @@ pub fn identity(exe: &Path) -> Identity {
         ("switches", switches),
         ("card", card()),
     ])
-}
-
-/// A path as the stamp writes it: without Windows' `\\?\` prefix.
-fn display(p: &Path) -> String {
-    let s = p.display().to_string();
-    s.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(s)
 }
 
 fn revision() -> String {
@@ -357,7 +387,7 @@ pub struct Stamp {
 impl Stamp {
     pub fn render(&self) -> String {
         let mut out = String::from(
-            "# victory warm stamp: what pipelines/vk/pipeline.blob was warmed for (victory warm --status)\n",
+            "# victory warm stamp: what the pipelines here were warmed for (victory warm --status)\n",
         );
         out.push_str(&format!("version {VERSION}\n"));
         for p in PARTS {
@@ -463,6 +493,18 @@ pub struct Status {
     pub reasons: Vec<String>,
 }
 
+/// [`status`] of pipeline folder `dir`, whose stamp is `stamp`: what it says
+/// was warmed must still be there ([`on_disk`]).
+pub fn status_in(dir: &Path, stamp: Option<&Stamp>, now: &Identity, require: Require) -> Status {
+    let mut s = status(stamp, now, require);
+    if stamp.is_some() && on_disk(dir).is_none() {
+        s.fresh = false;
+        s.reasons
+            .push("the pipelines are gone from the cache folder".into());
+    }
+    s
+}
+
 /// Compares the stamp (`None`: there is none) with `now`.
 pub fn status(stamp: Option<&Stamp>, now: &Identity, require: Require) -> Status {
     let Some(stamp) = stamp else {
@@ -548,7 +590,6 @@ mod tests {
 
     fn id(card: &str) -> Identity {
         Identity::from_pairs([
-            ("exe", r"C:\v\victory.exe".to_owned()),
             ("build", "100 bytes, modified 5".to_owned()),
             ("translator", "t1".to_owned()),
             ("revision", "rev".to_owned()),
@@ -718,6 +759,33 @@ mod tests {
         };
         let s = status(Some(&bare), &now, Require::Compute);
         assert!(!s.fresh && s.reasons[0].contains("compute"));
+        // The stamp is there, the pipelines are not.
+        let dir = std::env::temp_dir().join(format!("victory-stamp-gone-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("vk")).unwrap();
+        let s = status_in(&dir, Some(&warmed), &now, Require::Any);
+        assert!(!s.fresh && s.reasons[0].contains("gone"), "{:?}", s.reasons);
+        std::fs::write(dir.join("vk").join(BLOB_FILE), b"blob").unwrap();
+        assert_eq!(on_disk(&dir), Some(4));
+        assert!(status_in(&dir, Some(&warmed), &now, Require::Any).fresh);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn another_drivers_pipelines_are_cleared_away() {
+        let dir = std::env::temp_dir().join(format!("victory-stamp-drv-{}", std::process::id()));
+        let kept = dir.join("vk").join("driver").join("GLCache");
+        std::fs::create_dir_all(&kept).unwrap();
+        let of = |n: u32| id(&format!("rtx 10de:2c05 driver {n:#x} device 0 cache 1"));
+        // No stamp, the same driver, or one that is not known: they stay.
+        clear_of_another_driver(&dir, &of(1));
+        record(&dir, &of(1), &Done::default(), &[]).unwrap();
+        clear_of_another_driver(&dir, &of(1));
+        clear_of_another_driver(&dir, &id("unknown (no Vulkan loader)"));
+        assert!(kept.is_dir());
+        clear_of_another_driver(&dir, &of(2));
+        assert_eq!(kept.is_dir(), !cfg!(feature = "vk"));
+        assert!(path(&dir).is_file());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

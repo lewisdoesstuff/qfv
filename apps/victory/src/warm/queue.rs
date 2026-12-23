@@ -10,7 +10,7 @@
 //! pipelines need their pairing, state and bound formats, so they only come
 //! from lists.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use victory_shader::{Container, DxilProgram, FourCC, HwStage, ShaderKind, native_programs};
@@ -61,6 +61,12 @@ pub struct Queue {
     pub repeats: usize,
     /// Every compute record of the queue is in its core.
     pub compute_in_core: bool,
+    /// Book records left out: a `g` record's pipeline serves them
+    /// (`vk_cover::drop_covered`).
+    pub covered: usize,
+    /// Records added for the libraries of the `g` records' programs
+    /// (`vk_cover::leftovers`: a queue without the book).
+    pub libraries: usize,
 }
 
 impl Queue {
@@ -71,6 +77,52 @@ impl Queue {
             t.push('\n');
         }
         t
+    }
+
+    /// What each record costs to make, by the bytes of the containers (`size`)
+    /// it is the first to need: nearly all the time goes into compiling, a
+    /// compile takes about as long as its program is long, and the driver
+    /// has what an earlier record compiled. A drawn PSO's whole pipeline is
+    /// a compile of its programs together, a created one's libraries one of
+    /// each program.
+    pub fn work(&self, size: &dyn Fn(&str) -> u64) -> Vec<f64> {
+        let mut seen: HashSet<(&str, &str)> = HashSet::new();
+        let mut size_of: HashMap<&str, f64> = HashMap::new();
+        // (looking it up and asking the driver)
+        const ASKED: f64 = 100.0;
+        let records = self.records.iter().map(|r| {
+            let mut fields = r.split('\t');
+            let kind = fields.next().unwrap_or_default();
+            let stages = fields.next().unwrap_or_default();
+            let whole = kind != "p" && seen.insert((kind, stages));
+            let programs = stages.split(',').filter(|s| match kind {
+                "p" => seen.insert((kind, s)),
+                _ => whole,
+            });
+            let bytes = programs.filter_map(|s| {
+                let hash = s.split_once(':')?.1;
+                Some(*size_of.entry(hash).or_insert_with(|| size(hash) as f64))
+            });
+            ASKED + bytes.sum::<f64>()
+        });
+        records.collect()
+    }
+
+    /// Settles which shader libraries are made beside the `g` records' whole
+    /// pipelines: with the PSO book in the queue, those of its records no `g`
+    /// record covers; else (`book`: its text, where there is one) those a run
+    /// may still ask for of the programs the `g` records draw with, last in
+    /// the queue and never in its core.
+    pub fn plan_libraries(&mut self, book: &dyn Fn() -> Option<String>, bad: &HashSet<String>) {
+        use victory_gpu::pipeline::{vk_cover, vk_list};
+        if self.records.iter().any(|r| vk_list::is_created(r)) {
+            self.covered = vk_cover::drop_covered(&mut self.records, self.core);
+        } else if self.records.iter().any(|r| r.starts_with("g\t")) {
+            let mut more = vk_cover::leftovers(&self.records, book().as_deref());
+            more.retain(|r| !bad.contains(r));
+            self.libraries = more.len();
+            self.records.extend(more);
+        }
     }
 }
 
@@ -321,6 +373,59 @@ mod tests {
             Some(9),
         );
         assert_eq!(q.core, 2);
+    }
+
+    #[test]
+    fn the_work_is_what_a_record_is_first_to_compile() {
+        let q = Queue {
+            records: [
+                "c\tcompute:aa",
+                "g\tvertex:bb,pixel:cc\t00\t28\t0\t1\t0",
+                "g\tvertex:bb,pixel:cc\t01\t28\t0\t1\t0",
+                "p\tvertex:bb,pixel:cc\t00",
+                "p\tvertex:bb,pixel:dd\t00",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..Queue::default()
+        };
+        let size = |h: &str| u64::from_str_radix(h, 16).unwrap() * 1000;
+        let got = q.work(&size);
+        let (b, c) = (0xbb as f64 * 1000.0, 0xcc as f64 * 1000.0);
+        let want = [
+            0xaa as f64 * 1000.0,
+            b + c,
+            0.0,
+            b + c,
+            0xdd as f64 * 1000.0,
+        ];
+        assert_eq!(got, want.map(|w| w + 100.0));
+    }
+
+    #[test]
+    fn a_queue_without_the_book_ends_with_its_libraries() {
+        // Which records are covered is `vk_cover`'s to test: these have no
+        // state it reads, so none is.
+        let p = |n: u32| format!("p\tvertex:{n:016x},pixel:{n:016x}\t00");
+        let made = |records: Vec<String>, book: Option<String>, bad: &HashSet<String>| {
+            let mut q = build(&[list("p", records, 1)], &BTreeSet::new(), false, bad, None);
+            q.plan_libraries(&|| book.clone(), bad);
+            (q.records, q.core, q.libraries)
+        };
+        let none = HashSet::new();
+        let one = || vec![g(1), c(1)];
+        assert_eq!(made(one(), None, &none), (vec![g(1), c(1), p(1)], 1, 1));
+        // The book's records of the programs drawn with, not of another.
+        let book = format!("{}\n{}\n", p(2), p(1));
+        let got = made(one(), Some(book.clone()), &none);
+        assert_eq!(got, (vec![g(1), c(1), p(1)], 1, 1));
+        // Not one known to break the driver.
+        let bad: HashSet<String> = [p(1)].into_iter().collect();
+        assert_eq!(made(one(), Some(book), &bad), (one(), 1, 0));
+        // None for compute alone, or with the book in the queue.
+        assert_eq!(made(vec![c(1)], None, &none), (vec![c(1)], 1, 0));
+        let with_book = || vec![g(1), p(2)];
+        assert_eq!(made(with_book(), None, &none), (with_book(), 1, 0));
     }
 
     #[test]
