@@ -1185,6 +1185,7 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                 let cw = victory_mem::Engine::take_cpu_split();
                 // vk-eliminate-11mb-cpu-watch: own stores past the watch.
                 let ow = victory_mem::guard::take_own_counts();
+                let same = crate::vkdesc::copy_same::take_counts();
                 tracing::info!(
                     take_split = %format_args!(
                         "locks={:.0}ms cpu_watch={:.0}ms ring={:.0}ms written={:.0}ms takes={}",
@@ -1195,7 +1196,7 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                         ts[4]
                     ),
                     own_writes = %format_args!(
-                        "on={} alias={}/{}KB title={} looks={}/{} resets={}/{} copy_chg={}",
+                        "on={} alias={}/{}KB title={} looks={}/{} resets={}/{} copy_chg={} copy_same={}/{} (bytes={} state={} card={})",
                         u8::from(crate::vkdesc::own_writes_on()),
                         ow[0],
                         ow[1] >> 10,
@@ -1204,7 +1205,12 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                         ow[4],
                         ow[5],
                         ow[6],
-                        crate::vkdesc::OWN_COPY_CHANGED.swap(0, Relaxed)
+                        crate::vkdesc::OWN_COPY_CHANGED.swap(0, Relaxed),
+                        same[1],
+                        same[0],
+                        same[2],
+                        same[3],
+                        same[4]
                     ),
                     cpu_watch_split = %format_args!(
                         "hash={:.0}ms begin={:.0}ms rearm={:.0}ms (lock={:.0}ms vp={:.0}ms all_shards={}) finish={:.0}ms protects={} hot_units={}",
@@ -3446,6 +3452,11 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
+        // Over slots that hold these records already: nothing to do.
+        #[cfg(all(windows, feature = "vk"))]
+        if crate::vkdesc::copy_same::same(kind, dst, src, count) {
+            return;
+        }
         // Arch A Step 2 (`crate::create_pin`): a view copy into a heap that
         // is not shader-visible moves the source handles' Class B ranges to
         // the destination handles, before the bytes land. Copies into a
