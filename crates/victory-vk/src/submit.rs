@@ -3247,6 +3247,22 @@ impl Shared {
         let mut sc = self.scratch_on(lane_family)?;
         let pre = sc.next(d)?;
         let pre_span = cg::begin(d, pre, lane_family, cg::Kind::Prelude, qi, ahead);
+        // The steps dump (`list::card_time`): what each part of the prelude
+        // took on the card and how much it did.
+        let dump = cg::active() && crate::list::card_time::dumps();
+        let part = |what: &'static str, n: [usize; 3]| {
+            if dump {
+                barrier(
+                    d,
+                    pre,
+                    (S::ALL_COMMANDS, A::MEMORY_WRITE),
+                    (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE),
+                );
+                let n = [qi as u32, n[0] as u32, n[1] as u32, n[2] as u32];
+                crate::list::card_time::rt_stamp(d, pre, what, n);
+            }
+        };
+        part("pre:begin", [0; 3]);
         let mut binds_at = None;
         let mut prepared = None;
         let mut prep_wrote = false;
@@ -3341,6 +3357,9 @@ impl Shared {
                 sent[2] = v;
             }
             mem.record(d, pre, &p);
+            if dump {
+                part("pre:mem", p.pushed());
+            }
             prep_wrote |= mem.writes_anything(&p);
             // WP-M20b: the creation prelude (each new image's UNDEFINED ->
             // GENERAL transition and zero fill) goes before the hook's
@@ -3350,7 +3369,9 @@ impl Shared {
             // and the zero fill after it would wipe it. A texture marked in
             // this release was created before the plan drained its mark, so
             // its prelude item is in what this records.
+            let made = if dump { self.prelude.pending() } else { 0 };
             prep_wrote |= self.prelude.record_any_on(d, pre, compute_only);
+            part("pre:create", [made, 0, 0]);
             let t_hook = std::time::Instant::now();
             if let Some(h) = self.on_release.get() {
                 let before = p.uploads.len();
@@ -3363,6 +3384,10 @@ impl Shared {
                 crate::tex::set_compute_prelude(false);
                 crate::pipe::phase(crate::pipe::Phase::HookEnd);
                 prep_wrote |= p.wrote || p.uploads.len() != before || !p.dirty_textures.is_empty();
+                part(
+                    "pre:hook",
+                    [p.uploads.len() - before, p.dirty_textures.len(), 0],
+                );
             }
             // H18a: the hook's ring DMA (and a VRAM ring's first zero fill)
             // on the copy lane, ahead of this batch (`ring_transfer_on`).
@@ -3431,12 +3456,15 @@ impl Shared {
         // added since (images made on other title threads while the memory
         // half ran, or by the hook itself), so those wait no further batch.
         // With nothing new it returns at once.
+        let made = if dump { self.prelude.pending() } else { 0 };
         prep_wrote |= self.prelude.record_any_on(d, pre, compute_only);
+        part("pre:create2", [made, 0, 0]);
         // B4: the view heap's card writes pushed so far (every list of this
         // batch was synced before it was executed), before the lists; other
         // queues' next batches wait on this prelude (`prep_wrote`).
         if let Some(g) = self.gpu_desc.get() {
             prep_wrote |= g.record(pre, qi as u32, b.items[0].item.value);
+            part("pre:heap", [0; 3]);
         }
         // T2.5: texture uploads the hook served from the BCPack decoder's
         // slab (`crate::produced`) wait for the decoder's batch that wrote
@@ -3459,6 +3487,7 @@ impl Shared {
                 crate::desc::tic_flush::note_carrier_skipped();
             }
         }
+        part("pre:carrier", [0; 3]);
         cg::end(d, pre, pre_span);
         end(d, pre)?;
         // Per item: its hoisted clamps (a list's first segment) and a title

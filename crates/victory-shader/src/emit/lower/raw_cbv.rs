@@ -825,6 +825,9 @@ impl<'a> Lower<'a> {
     /// load and dword, in the entry block when the table is at a user-data
     /// address and a constant offset, else in the load's block.
     pub(super) fn record_buffer(&mut self, load: Site, first: u8) -> Result<PView, Why> {
+        if !self.x.st.turns.is_empty() {
+            return Err("a buffer read by its record beside turns of one console lane");
+        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let entry_key = match &li.fields {
             Fields::Smem {

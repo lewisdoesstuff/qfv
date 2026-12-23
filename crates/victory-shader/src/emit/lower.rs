@@ -81,6 +81,8 @@ pub(super) mod exchange;
 pub(crate) mod nan_scrub;
 // `VICTORY_MUL_CLASS_SLICE`: exact legacy multiplies only where a class test can tell.
 pub(crate) mod class_slice;
+// `VICTORY_PAIR_TURNS`: what needs no other lane runs one console lane at a time.
+pub(super) mod turns;
 // The blocks every thread of a group of several console waves runs as often: where the split
 // form's own group barriers may go.
 pub(super) mod group_all;
@@ -163,6 +165,12 @@ enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
     Fail(ShaderError),
+}
+
+impl From<Why> for Stop {
+    fn from(why: Why) -> Self {
+        unsupported(0, why)
+    }
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -335,8 +343,9 @@ struct Lower<'a> {
     geo: geometry::Geo<'a>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// `VICTORY_RECORD_VIEWS`: the host index of each descriptor load and
-    /// dword, made once in the load's block ([`Lower::heap_index`]).
-    record_view_at: HashMap<(Site, u8), V>,
+    /// dword, made once in the load's block ([`Lower::heap_index`]), and whose it is
+    /// ([`Lower::view_of`]).
+    record_view_at: HashMap<(Site, u8, u8), V>,
     /// The same for views at a user-data address (parameter, dword) and a
     /// constant byte offset, made in the entry block.
     record_view_entry: HashMap<(usize, u32, u32), V>,
@@ -473,6 +482,17 @@ struct Lower<'a> {
     rq_traced: HashMap<usize, V>,
     /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
     tlas_srvs: Vec<(u8, u8, u32)>,
+    /// [`Self::paired`], per stretch run one console lane at a time ([`Structured::turns`]): its
+    /// loop, once it is entered.
+    turns: Vec<Option<turns::Loop>>,
+    /// The stretch of each IR block (empty without any).
+    turn_of: Vec<Option<usize>>,
+    /// The stretch whose lane (the one whose turn it is) the per-lane fields hold.
+    turn: Option<usize>,
+    /// Joins in scalar registers that are the wave's numbers ([`turns::wave_joins`]).
+    wave_joins: HashSet<Value>,
+    /// A turn asked for the other half's lane: the program is not lowered so.
+    turn_broken: bool,
 }
 
 /// Default loop iteration limit: `0` (uncapped). Loops run until their own
@@ -2261,13 +2281,21 @@ impl<'a> Lower<'a> {
             rq_handles: HashMap::new(),
             rq_merge_phis: HashMap::new(),
             rq_traced: HashMap::new(),
+            turns: x.st.turns.iter().map(|_| None).collect(),
+            turn_of: turns::by_block(x.st),
+            turn: None,
+            wave_joins: if x.st.turns.is_empty() {
+                HashSet::new()
+            } else {
+                turns::wave_joins(p)
+            },
+            turn_broken: false,
         }
     }
 
-    /// [`Self::paired`]: makes the other half's lane the current one.
-    fn swap_half(&mut self) {
+    /// Exchanges the current lane's fields with those `o` holds.
+    fn swap_state(&mut self, o: &mut HalfState) {
         use std::mem::swap;
-        let mut o = self.other.take().expect("paired lowering");
         swap(&mut self.vals, &mut o.vals);
         swap(&mut self.floats, &mut o.floats);
         swap(&mut self.bools, &mut o.bools);
@@ -2280,12 +2308,23 @@ impl<'a> Lower<'a> {
         swap(&mut self.strides, &mut o.strides);
         swap(&mut self.src0, &mut o.src0);
         swap(&mut self.clane, &mut o.clane);
+    }
+
+    /// [`Self::paired`]: makes the other half's lane the current one.
+    fn swap_half(&mut self) {
+        let mut o = self.other.take().expect("paired lowering");
+        self.swap_state(&mut o);
         self.other = Some(o);
         self.half ^= 1;
     }
 
     /// [`Self::paired`]: `f` run as the other half's lane.
     fn in_other<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.turn.is_some() {
+            // (a turn is one lane's: [`Self::check_turns`] refuses the program)
+            self.turn_broken = true;
+            return f(self);
+        }
         self.swap_half();
         let r = f(self);
         self.swap_half();
@@ -3097,7 +3136,10 @@ impl<'a> Lower<'a> {
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
         #[cfg(test)]
-        LAST_BARRIERS.set((self.paired, Vec::new()));
+        {
+            LAST_BARRIERS.set((self.paired, Vec::new()));
+            turns::LAST.set((self.paired, self.turns.len()));
+        }
         self.halves_only = self.places_read_as_halves();
         self.class_check = p
             .blocks
@@ -3157,6 +3199,10 @@ impl<'a> Lower<'a> {
             if self.rq.skipped_blocks.contains(&b) {
                 continue;
             }
+            if let Some(k) = self.turn_with(b) {
+                self.turn_block(k, b)?;
+                continue;
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -3203,16 +3249,24 @@ impl<'a> Lower<'a> {
                 self.lds_meeting();
             }
             self.tail[b] = Some(self.cur);
-            self.exit(b)?;
+            match self.turns_after(b) {
+                Some(k) => self.enter_turns(k)?,
+                None => self.exit(b)?,
+            }
         }
         if let Some(b) = self.parted_sync {
             return Err(unsupported(p.blocks[b].offset, PARTED_SYNC));
         }
-        // (the second call finds the loop counters taken)
-        if self.paired {
-            self.in_other(|l| l.fill_phis())?;
+        if self.turns.is_empty() {
+            // (the second call finds the loop counters taken)
+            if self.paired {
+                self.in_other(|l| l.fill_phis())?;
+            }
+            self.fill_phis()?;
+        } else {
+            self.fill_all_phis()?;
+            self.check_turns()?;
         }
-        self.fill_phis()?;
         self.mesh_counts();
         // (the root views the clean-up leaves are those declared)
         self.s.clean_up();
@@ -3517,6 +3571,13 @@ impl<'a> Lower<'a> {
         if self.phi_at.contains_key(&v) {
             self.read_phis.insert(v);
         }
+        // (in a turn: what came before its stretch is read there)
+        if self.turn.is_some()
+            && !self.vals.contains_key(&v)
+            && let Some(taken) = self.turn_lookup(v)
+        {
+            return taken;
+        }
         let is_mask = self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v);
         match self.vals.get(&v) {
             Some(&Val::Missing(_)) | None if self.mask_ok && is_mask => {
@@ -3534,6 +3595,9 @@ impl<'a> Lower<'a> {
         if let Some(loaded) = self.lazy_barycentric(v) {
             loaded?;
             return Ok(self.vals[&v]);
+        }
+        if let Some(left) = self.turn_lookup(v) {
+            return left;
         }
         Err("a value defined after its use")
     }
@@ -3760,6 +3824,9 @@ impl<'a> Lower<'a> {
             Some(&lo) => (lo, true),
             None => (v, false),
         };
+        if self.turn.is_some() {
+            return self.turn_wave(lo, |l| l.mask_dword(v));
+        }
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
@@ -3793,7 +3860,7 @@ impl<'a> Lower<'a> {
                     // Program inputs (EXEC on entry).
                     None => self.s.entry,
                     Some(&b) if b == self.cur_ir => self.cur,
-                    Some(&b) => self.tail[b].ok_or("a lane mask written after its use")?,
+                    Some(&b) => self.past(b).ok_or("a lane mask written after its use")?,
                 };
                 if !self.balloting.insert(lo) {
                     return Err("a lane mask whose lanes depend on its own value");
@@ -3946,8 +4013,8 @@ impl<'a> Lower<'a> {
                     Reg::S(reg)
                 };
                 let val = inst.read(r).ok_or("an unread operand")?;
-                match self.floats.get(&val) {
-                    Some(&f) => f,
+                match self.float_known(val) {
+                    Some(f) => f,
                     None => {
                         let x = self.i32_of(val)?;
                         self.as_float(x)
@@ -4266,16 +4333,16 @@ impl<'a> Lower<'a> {
     /// `VICTORY_MUL_LEGACY=exact` restores the exact form (the tests always
     /// take it); a picture fault that it cures is one of these three cases.
     ///
-    /// A program that moves 16-bit halves as bits (`halves_only`, the face
-    /// network's) keeps the exact form: with the plain product and the
-    /// halves fix together the player's face was black at the house (run
-    /// 1018; fine with either alone, runs 1002 and 1021).
+    /// Exact where the program can tell (below), as little of it as that takes
+    /// ([`legacy`]; `VICTORY_MUL_NARROW=0`: all of it, and every multiply of a
+    /// program that moves 16-bit halves as bits, `halves_only`).
     /// `VICTORY_MUL_LEGACY=plain` takes the plain product there too.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         #[cfg(not(test))]
         {
+            use super::bitcode::legacy;
             // 0: by the program; 1: exact everywhere; 2: plain everywhere;
             // 3 (`halves`): by the program, halves alone (before f9586a2).
             static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -4295,20 +4362,23 @@ impl<'a> Lower<'a> {
             if mode == 2 || mode == 3 && self.halves_only.is_empty() {
                 return m;
             }
-            // By the program: exact where it moves halves, where a factor or
-            // the product is a value it classifies (`class_slice`; every
-            // multiply of a program that classifies floats with
-            // `VICTORY_MUL_CLASS_SLICE=0`), or a factor may be an infinity or
-            // NaN from a reciprocal, log, rsqrt or exp (`ShallowWaterSim`'s
-            // `1 / 0`, `PS_FoamIntensity`'s `exp2(log2(0) * k)`: the console's
-            // `0 * inf` is 0, the host's NaN; vodka f9586a2, spiky water).
-            if mode == 0
-                && self.halves_only.is_empty()
-                && !self.class_here()
-                && !self.s.m.may_be_non_finite(a, 3)
-                && !self.s.m.may_be_non_finite(b, 3)
-            {
-                return m;
+            // By the program: exact where a factor or the product is a value
+            // it classifies (`class_slice`; every multiply of a program that
+            // classifies floats with `VICTORY_MUL_CLASS_SLICE=0`), or a
+            // factor may be an infinity or NaN from a reciprocal, log, rsqrt
+            // or exp (`ShallowWaterSim`'s `1 / 0`, `PS_FoamIntensity`'s
+            // `exp2(log2(0) * k)`: the console's `0 * inf` is 0, the host's
+            // NaN; vodka f9586a2, spiky water).
+            if mode == 0 && !self.class_here() {
+                let near = if legacy::narrow() {
+                    self.s.m.legacy_near(c, a, b, m)
+                } else {
+                    let may = |v| self.s.m.may_be_non_finite(v, 3);
+                    (self.halves_only.is_empty() && !may(a) && !may(b)).then_some(m)
+                };
+                if let Some(r) = near {
+                    return r;
+                }
             }
         }
         let zero = self.s.m.f32(0);
@@ -4379,12 +4449,22 @@ impl<'a> Lower<'a> {
 
     fn atom(&mut self, atom: Atom, at: usize) -> Result<V, Why> {
         match atom {
-            Atom::Lane(v) => self.lane_bits.get(&v).copied().ok_or_else(|| {
-                self.lane_fail
+            Atom::Lane(v) => {
+                if let Some(&x) = self.lane_bits.get(&v) {
+                    return Ok(x);
+                }
+                let made = self.def_block.get(&v).copied();
+                if let Some(x) = self.turn_bit(made, |l| l.atom(atom, at)) {
+                    let x = x?;
+                    self.lane_bits.insert(v, x);
+                    return Ok(x);
+                }
+                Err(self
+                    .lane_fail
                     .get(&v)
                     .copied()
-                    .unwrap_or("a lane mask from a carry")
-            }),
+                    .unwrap_or("a lane mask from a carry"))
+            }
             Atom::Uniform(v) | Atom::Opaque(v, _) if self.geo.wave_mask.contains(&v) => {
                 Ok(self.s.m.bool(true))
             }
@@ -4404,6 +4484,11 @@ impl<'a> Lower<'a> {
                     .phi_at
                     .get(&id)
                     .ok_or("a lane-mask join without a phi")?;
+                if let Some(x) = self.turn_bit(Some(b), |l| l.atom(atom, at)) {
+                    let x = x?;
+                    self.mask_phis.insert(id, x);
+                    return Ok(x);
+                }
                 let blk = self.block[b].ok_or("an unreachable join")?;
                 let v = self.s.m.phi(blk, self.s.t.i1);
                 self.mask_phis.insert(id, v);
@@ -4556,6 +4641,12 @@ impl<'a> Lower<'a> {
         if let Some(v) = self.clane {
             return v;
         }
+        if self.turn.is_some() {
+            let v = self.turn_value(|l| Ok(l.console_lane()));
+            let v = v.expect("both halves' lanes have their numbers");
+            self.clane = Some(v);
+            return v;
+        }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let f = self.console_thread();
         let _ = i32t;
@@ -4673,12 +4764,15 @@ impl<'a> Lower<'a> {
     /// the console's waves the host wave's answer is the console's; two host waves of 32
     /// exchange theirs, which needs every lane there.
     fn scc_some(&mut self, scc: Value) -> Result<V, Why> {
+        if self.turn.is_some() {
+            return self.turn_wave(scc, |l| l.scc_some(scc));
+        }
         let &m = self.x.st.scc_some.get(&scc).ok_or(LANE_MASK)?;
         if self.paired {
             let at = match self.def_block.get(&scc).copied() {
                 None => self.s.entry,
                 Some(b) if b == self.cur_ir => self.cur,
-                Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
+                Some(b) => self.past(b).ok_or("a lane mask written after its use")?,
             };
             let (b0, b1) = self.both_halves(|l| l.boolean(m, at))?;
             let either = self.s.m.bin(at, Bin::Or, b0, b1);
@@ -5305,7 +5399,7 @@ impl<'a> Lower<'a> {
 
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
-        if let Some(&f) = self.floats.get(&v) {
+        if let Some(f) = self.float_known(v) {
             return Ok(f);
         }
         let x = self.i32_of(v)?;
@@ -7504,11 +7598,19 @@ impl<'a> Lower<'a> {
         consts: Option<(&[[u32; 4]], &[u32])>,
     ) -> Result<V, Why> {
         const WHY: Why = "a descriptor chosen by control flow";
+        if let Some(x) = self.turn_join(block, |l| {
+            l.descriptor_phi(block, args, sampler, depth, consts)
+        }) {
+            return x;
+        }
         let p = self.x.p;
         let mut incoming = Vec::new();
-        for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
+        for (n, (&q, arg)) in p.blocks[block].preds.iter().zip(args).enumerate() {
             if self.block[q].is_none() {
                 continue;
+            }
+            if self.turn_edge(n, block).is_some() {
+                return Err(WHY);
             }
             let tail = self.tail[q].ok_or(WHY)?;
             let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
@@ -7626,26 +7728,35 @@ impl<'a> Lower<'a> {
                 // it reads is there: the dwords are, on that edge); the join
                 // picks the one of the edge the lane came by. An edge no
                 // lane reading it takes gives index 0.
+                if let Some(x) = self.turn_bit(Some(*block), |l| l.lane_heap_index(src, sampler)) {
+                    return x;
+                }
                 let join =
                     self.block[*block].ok_or("a per-lane descriptor chosen by control flow")?;
+                let brought = |l: &mut Self, n: usize, at: usize| match args.get(n) {
+                    Some(Some(arg)) => {
+                        let here = std::mem::replace(&mut l.cur, at);
+                        let index = l.lane_heap_index(arg, sampler);
+                        l.cur = here;
+                        index
+                    }
+                    _ => Ok(l.s.m.i32(0)),
+                };
                 let mut incoming = Vec::new();
-                for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                for (n, &q) in self.x.p.blocks[*block].preds.iter().enumerate() {
                     if self.block[q].is_none() {
+                        continue;
+                    }
+                    if let Some((k, first)) = self.turn_edge(n, *block) {
+                        if first {
+                            incoming.push(self.turn_joined(k, false, brought)?);
+                        }
                         continue;
                     }
                     let tail =
                         self.tail[q].ok_or("a per-lane descriptor joined from a later block")?;
                     let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
-                    let index = match arg {
-                        Some(arg) => {
-                            let here = std::mem::replace(&mut self.cur, at);
-                            let index = self.lane_heap_index(arg, sampler);
-                            self.cur = here;
-                            index?
-                        }
-                        None => self.s.m.i32(0),
-                    };
-                    incoming.push((index, at));
+                    incoming.push((brought(self, n, at)?, at));
                 }
                 let phi = self.s.m.phi(join, self.s.t.i32);
                 self.s.m.set_phi(phi, incoming);
@@ -7743,6 +7854,9 @@ impl<'a> Lower<'a> {
         if sampler || !(bindless || (table && record_views::hooked())) {
             return self.heap_index_here(load, first, sampler);
         }
+        if let Some(index) = self.turn_load(load, |l| l.heap_index(load, first, sampler)) {
+            return index;
+        }
         // A table's view at a user-data address and a constant offset is
         // found once for the program, in the entry block (the user data is
         // read there), whichever loads read it.
@@ -7770,7 +7884,8 @@ impl<'a> Lower<'a> {
         {
             return Ok(v);
         }
-        if let Some(&v) = self.record_view_at.get(&(load, first)) {
+        let whose = self.view_of(load);
+        if let Some(&v) = self.record_view_at.get(&(load, first, whose)) {
             return Ok(v);
         }
         #[cfg(test)]
@@ -7795,14 +7910,14 @@ impl<'a> Lower<'a> {
         let at = if entry_key.is_some() {
             self.s.entry
         } else {
-            self.tail.get(load.0).copied().flatten().unwrap_or(self.cur)
+            self.past(load.0).unwrap_or(self.cur)
         };
         let here = std::mem::replace(&mut self.cur, at);
         let index = self.heap_index_here(load, first, sampler);
         // (a guarded store may have split the block meanwhile: never here)
         self.cur = if at == here { self.cur } else { here };
         if let Ok(v) = index {
-            self.record_view_at.insert((load, first), v);
+            self.record_view_at.insert((load, first, whose), v);
             if let Some(key) = entry_key {
                 self.record_view_entry.insert(key, v);
             }
@@ -8447,8 +8562,8 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
-                let acc = match self.floats.get(&acc) {
-                    Some(&x) => x,
+                let acc = match self.float_known(acc) {
+                    Some(x) => x,
                     None => {
                         let x = self.i32_of(acc)?;
                         self.as_float(x)
@@ -11348,6 +11463,14 @@ impl<'a> Lower<'a> {
                 if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
                     continue;
                 }
+                if let Some((k, first)) = self.turn_edge(n, b) {
+                    if first {
+                        let bit = |l: &mut Self, n: usize, at: usize| l.boolean(args[n], at);
+                        let bit = self.turn_joined(k, false, bit);
+                        incoming.push(bit.map_err(|w| unsupported(offset, w))?);
+                    }
+                    continue;
+                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let x = self
@@ -11385,96 +11508,30 @@ impl<'a> Lower<'a> {
         }
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
-            let bit = phi.reg == Reg::Scc;
             // A join of numbers with dead registers (`dead`): the paths that bring those
             // never read the result, so they bring zero. Not for a join that is itself a
             // lane mask (a ballot gives that one as data).
             let st = self.x.st;
-            let numbers = !bit
+            let numbers = phi.reg != Reg::Scc
                 && !st.masks.contains_key(&phi.value)
                 && !st.highs.contains_key(&phi.value)
-                && phi
-                    .args
-                    .iter()
-                    .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
+                && phi.args.iter().any(|&a| self.has_number(a));
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
                     continue;
                 }
+                if let Some((k, first)) = self.turn_edge(n, b) {
+                    if first {
+                        let wave = self.wave_joins.contains(&phi.value);
+                        let arg = |l: &mut Self, n: usize, _: usize| l.join_arg(b, i, n, numbers);
+                        incoming.push(self.turn_joined(k, wave, arg)?);
+                    }
+                    continue;
+                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let arg = phi.args[n];
-                if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {
-                    let _ = self.lazy_barycentric(arg);
-                    // A root parameter nothing read before the join (user
-                    // data is loaded on first use, in the entry block).
-                    if !self.vals.contains_key(&arg)
-                        && let Some(&(param, dword)) = self.params.get(&arg)
-                    {
-                        let val = self.user(param, dword);
-                        self.vals.insert(arg, val);
-                    }
-                }
-                let x = match (self.vals.get(&arg).copied(), bit) {
-                    (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
-                    (Some(Val::Missing(_)) | None, false)
-                        if numbers && self.dead(arg, &mut Vec::new()) =>
-                    {
-                        self.s.m.i32(0)
-                    }
-                    // A lane mask joined with numbers (a traversal that keeps its lanes' masks on
-                    // a stack with its node numbers): the mask comes as the number it is, the
-                    // ballot of its lanes where it is written.
-                    (Some(Val::Missing(_)) | None, false)
-                        if self.read_phis.contains(&phi.value)
-                            && self.mask_data == MaskData::Console
-                            && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg)) =>
-                    {
-                        match self.mask_dword(arg) {
-                            Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
-                        }
-                    }
-                    // SCC of a mask operation ("some lane is left") joined with a scalar test:
-                    // the compiler branches around code that sets SCC and tests SCC after it,
-                    // the skip bringing "no lane" along. As data it is "some lane of the wave
-                    // has the bit" - right only if the wave took that skip together, as the
-                    // console does: a lane that skipped alone would bring "some lane" where the
-                    // console has the skipped code's SCC. So the branch must be one the wave
-                    // takes together; else its region is named for `emit`'s retry to widen it.
-                    (Some(Val::Missing(_)) | None, true)
-                        if self.read_phis.contains(&phi.value)
-                            && self.mask_data == MaskData::Console
-                            && st.scc_some.contains_key(&arg) =>
-                    {
-                        let per_lane = !st.wide.contains(&q)
-                            && matches!(st.exits[q], LaneExit::Branch { when, .. }
-                                if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
-                        if per_lane {
-                            for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
-                                need(other);
-                            }
-                            return Err(Stop::Retry(phi.value, LANE_MASK));
-                        }
-                        match self.scc_some(arg) {
-                            Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
-                        }
-                    }
-                    (Some(Val::Bit(_)), false) if self.read_phis.contains(&phi.value) => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
-                    }
-                    (Some(Val::Missing(why)), _) if self.read_phis.contains(&phi.value) => {
-                        return Err(Stop::Retry(phi.value, why));
-                    }
-                    _ if self.read_phis.contains(&phi.value) => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
-                    }
-                    _ if bit => self.s.m.bool(false),
-                    _ => self.s.m.i32(0),
-                };
-                incoming.push((x, qb));
+                incoming.push((self.join_arg(b, i, n, numbers)?, qb));
             }
             self.s.m.set_phi(v, incoming);
         }
@@ -11498,6 +11555,84 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(phi, incoming);
         }
         Ok(())
+    }
+
+    /// What the `n`th edge into IR block `b` brings to its `i`th join, one of numbers or of SCC
+    /// as data (`numbers`: some edge brings a number).
+    fn join_arg(&mut self, b: usize, i: usize, n: usize, numbers: bool) -> Result<V, Stop> {
+        let (p, st) = (self.x.p, self.x.st);
+        let phi = &p.blocks[b].phis[i];
+        let q = p.blocks[b].preds[n];
+        let bit = phi.reg == Reg::Scc;
+        let arg = phi.args[n];
+        if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {
+            let _ = self.lazy_barycentric(arg);
+            // A root parameter nothing read before the join (user
+            // data is loaded on first use, in the entry block).
+            if !self.vals.contains_key(&arg)
+                && let Some(&(param, dword)) = self.params.get(&arg)
+            {
+                let val = self.user(param, dword);
+                self.vals.insert(arg, val);
+            }
+        }
+        self.turn_peek(arg);
+        Ok(match (self.vals.get(&arg).copied(), bit) {
+            (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
+            (Some(Val::Missing(_)) | None, false) if numbers && self.dead(arg, &mut Vec::new()) => {
+                self.s.m.i32(0)
+            }
+            // A lane mask joined with numbers (a traversal that keeps its lanes' masks on
+            // a stack with its node numbers): the mask comes as the number it is, the
+            // ballot of its lanes where it is written.
+            (Some(Val::Missing(_)) | None, false)
+                if self.read_phis.contains(&phi.value)
+                    && self.mask_data == MaskData::Console
+                    && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg)) =>
+            {
+                match self.mask_dword(arg) {
+                    Ok(x) => x,
+                    Err(why) => return Err(Stop::Retry(phi.value, why)),
+                }
+            }
+            // SCC of a mask operation ("some lane is left") joined with a scalar test:
+            // the compiler branches around code that sets SCC and tests SCC after it,
+            // the skip bringing "no lane" along. As data it is "some lane of the wave
+            // has the bit" - right only if the wave took that skip together, as the
+            // console does: a lane that skipped alone would bring "some lane" where the
+            // console has the skipped code's SCC. So the branch must be one the wave
+            // takes together; else its region is named for `emit`'s retry to widen it.
+            (Some(Val::Missing(_)) | None, true)
+                if self.read_phis.contains(&phi.value)
+                    && self.mask_data == MaskData::Console
+                    && st.scc_some.contains_key(&arg) =>
+            {
+                let per_lane = !st.wide.contains(&q)
+                    && matches!(st.exits[q], LaneExit::Branch { when, .. }
+                        if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
+                if per_lane {
+                    for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
+                        need(other);
+                    }
+                    return Err(Stop::Retry(phi.value, LANE_MASK));
+                }
+                match self.scc_some(arg) {
+                    Ok(x) => x,
+                    Err(why) => return Err(Stop::Retry(phi.value, why)),
+                }
+            }
+            (Some(Val::Bit(_)), false) if self.read_phis.contains(&phi.value) => {
+                return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+            }
+            (Some(Val::Missing(why)), _) if self.read_phis.contains(&phi.value) => {
+                return Err(Stop::Retry(phi.value, why));
+            }
+            _ if self.read_phis.contains(&phi.value) => {
+                return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+            }
+            _ if bit => self.s.m.bool(false),
+            _ => self.s.m.i32(0),
+        })
     }
 }
 

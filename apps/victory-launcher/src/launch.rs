@@ -6,7 +6,6 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{GAME_EXE, Settings, ShaderMode};
-use crate::dlss::DlssPreset;
 use crate::graphics::DEFAULT_RENDER_SCALE_PCT;
 
 /// The validated Vulkan profile (runs 2077/2082/2087/2089, after wave 20): every switch the launcher
@@ -116,9 +115,7 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
         // upscaler and the render scale are ignored by the engine then.
         set(&mut env, "VICTORY_DLSS", "1");
         set(&mut env, "VICTORY_DLSS_MODE", s.dlss_mode.env());
-        if s.dlss_preset != DlssPreset::Default {
-            set(&mut env, "VICTORY_DLSS_PRESET", s.dlss_preset.env());
-        }
+        set(&mut env, "VICTORY_DLSS_PRESET", s.dlss_preset.env());
         // Left unset when off: the engine's default is off too.
         if s.dlss_rr {
             set(&mut env, "VICTORY_DLSS_RR", "1");
@@ -444,7 +441,7 @@ pub fn powershell_command(exe: &Path, args: &[String], env: &[(String, String)])
 mod tests {
     use super::*;
     use crate::config::{Console, FpsCap, FpsLimit, HdrMode, PresentMode, Resolution};
-    use crate::dlss::DlssMode;
+    use crate::dlss::{DlssMode, DlssPreset};
     use crate::graphics::{GraphicsPreset, Upscaler};
 
     fn get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -671,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn dlss_performance_with_the_default_preset_leaves_the_preset_unset() {
+    fn dlss_performance_passes_every_mode_and_preset() {
         let s = Settings {
             dlss: true,
             dlss_mode: DlssMode::Performance,
@@ -682,7 +679,7 @@ mod tests {
         let env = environment(&s, 12);
         assert_eq!(get(&env, "VICTORY_DLSS"), Some("1"));
         assert_eq!(get(&env, "VICTORY_DLSS_MODE"), Some("performance"));
-        assert_eq!(get(&env, "VICTORY_DLSS_PRESET"), None);
+        assert_eq!(get(&env, "VICTORY_DLSS_PRESET"), Some("default"));
         assert_eq!(get(&env, "VICTORY_RENDER_SCALE"), None);
         // Every mode and preset is passed by its engine name.
         for m in DlssMode::ALL {
@@ -694,6 +691,17 @@ mod tests {
             assert_eq!(
                 get(&environment(&s, 12), "VICTORY_DLSS_MODE"),
                 Some(m.env())
+            );
+        }
+        for p in DlssPreset::ALL {
+            let s = Settings {
+                dlss: true,
+                dlss_preset: p,
+                ..Settings::default()
+            };
+            assert_eq!(
+                get(&environment(&s, 12), "VICTORY_DLSS_PRESET"),
+                Some(p.env())
             );
         }
         // Chosen but switched off: nothing of DLSS reaches the game, and

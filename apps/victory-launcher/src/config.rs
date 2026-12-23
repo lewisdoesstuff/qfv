@@ -342,7 +342,7 @@ pub struct Settings {
     /// `VICTORY_DLSS_MODE`.
     #[serde(default)]
     pub dlss_mode: DlssMode,
-    /// `VICTORY_DLSS_PRESET` (`default` leaves the variable unset).
+    /// `VICTORY_DLSS_PRESET` (defaults to Preset K).
     #[serde(default)]
     pub dlss_preset: DlssPreset,
     /// `VICTORY_DLSS_RR=1`: DLSS Ray Reconstruction (denoises and
@@ -714,7 +714,7 @@ mod tests {
         // uncapped, and the engine's own default of reading generic pads.
         assert!(!s.dlss);
         assert_eq!(s.dlss_mode, DlssMode::Quality);
-        assert_eq!(s.dlss_preset, DlssPreset::Default);
+        assert_eq!(s.dlss_preset, DlssPreset::K);
         assert!(!s.dlss_rr);
         assert_eq!(s.dlss_fg, DlssFrameGen::Off);
         assert!(!s.vsync);
@@ -807,7 +807,7 @@ mod tests {
         assert_eq!(s.fps_limit.fps(), Some(48));
         // What the file leaves out keeps its default, the pads included.
         assert!(!s.vsync);
-        assert_eq!(s.dlss_preset, DlssPreset::Default);
+        assert_eq!(s.dlss_preset, DlssPreset::K);
         std::fs::write(&path, "vsync = true\n").unwrap();
         let s = Settings::load(&path).unwrap();
         assert!(s.vsync && s.generic_hid_pads && !s.dlss);

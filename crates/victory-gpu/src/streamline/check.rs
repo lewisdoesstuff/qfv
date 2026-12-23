@@ -310,7 +310,9 @@ mod on_device {
         super::super::DLSS_READY.store(true, Relaxed);
         super::super::log_version(sl);
         let f = super::super::FUNCTIONS.get().ok_or("no DLSS functions")?;
-        let preset = super::super::PLAN.get().map_or(0, |p| p.asked.preset);
+        let preset = super::super::PLAN
+            .get()
+            .map_or(plan::DEFAULT_PRESET, |p| p.asked.preset);
         let mut render = None;
         {
             let mut calls = super::super::calls();

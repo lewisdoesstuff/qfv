@@ -153,6 +153,11 @@ pub fn one_size_for_all(sizes: &[(u32, Option<[u32; 2]>)]) -> Option<[u32; 2]> {
 /// one per the mode actually taken ([`resolve`]).
 pub const AUTO: u32 = u32::MAX;
 
+/// The default SR preset when `VICTORY_DLSS_PRESET` is unset: Preset K
+/// (Transformer). Cuts DLSS GPU time by ~0.6 ms at 4K Performance compared
+/// with Streamline's default (Preset M in Performance mode).
+pub const DEFAULT_PRESET: u32 = 11;
+
 /// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`),
 /// or [`AUTO`] to pick it by the mode.
 pub fn preset(name: &str) -> Option<u32> {

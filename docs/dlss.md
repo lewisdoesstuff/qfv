@@ -40,7 +40,7 @@ once and the title's own upscaling runs as before.
 | --- | --- | --- |
 | `VICTORY_DLSS` | `1` on | off |
 | `VICTORY_DLSS_MODE` | `dlaa` (1.0), `quality` (2/3), `balanced` (0.58), `performance` (0.5), `ultraperformance` (1/3) | `quality` |
-| `VICTORY_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` | `default` |
+| `VICTORY_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` | `k` |
 | `VICTORY_DLSS_JITTER` | two factors (`x,y`) on the jitter, e.g. `-1,1` | `1,1` |
 | `VICTORY_DLSS_MV` | two factors on the motion vector scale | `1,1` |
 | `VICTORY_DLSS_REACTIVE` | `0`: the reactive mask is not given to DLSS | given |

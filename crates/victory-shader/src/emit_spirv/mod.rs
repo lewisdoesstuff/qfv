@@ -606,7 +606,10 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         if let Some((m, cont)) = sc.loop_merges[b_idx] {
             let m_lbl = ctx.block_labels[m];
             let c_lbl = ctx.block_labels[cont];
-            ctx.w.emit_void(spv::OP_LOOP_MERGE, &[m_lbl, c_lbl, 0]);
+            // (DontUnroll where the lowering wants the passes as one piece of code)
+            let control = 2 * u32::from(ctx.shader.m.is_whole_loop(b_idx));
+            ctx.w
+                .emit_void(spv::OP_LOOP_MERGE, &[m_lbl, c_lbl, control]);
         } else if let Some(m) = sc.sel_merges[b_idx] {
             let m_lbl = ctx.block_labels[m];
             ctx.w.emit_void(spv::OP_SELECTION_MERGE, &[m_lbl, 0]);

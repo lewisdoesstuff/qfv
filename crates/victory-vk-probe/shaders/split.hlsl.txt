@@ -1,0 +1,135 @@
+// The mesh split bench's programs (`src/draws/split.rs`). Compiled by RGA's DXC:
+//   dxc -spirv -fspv-target-env=vulkan1.3 -T ms_6_5 -E mesh -D MAXV=128 -D MAXP=128 -D ATTRS=12
+//   (the same with -D RECORD: the reads made ahead by `gather`; with -D PIECES=2 and 64 for 128: half a meshlet)
+//   dxc -spirv -fspv-target-env=vulkan1.3 -T cs_6_5 -E gather  (and -E expand)
+//   dxc -spirv -fspv-target-env=vulkan1.3 -T vs_6_0 -E vert -D ATTRS=12
+// The pixel programs are `draw.hlsl.txt`'s.
+#ifndef MAXV
+#define MAXV 128
+#define MAXP 128
+#endif
+#ifndef ATTRS
+#define ATTRS 12
+#endif
+#ifndef PIECES
+#define PIECES 1
+#endif
+
+struct Push {
+    // Bit 0: the triangles are on a pixel of their own (else off the screen). Then the first
+    // pixel, the vertices and the triangles of a meshlet (of a piece, with PIECES).
+    uint place, pixel, verts, prims;
+    // A buffer, the mask of its 16-byte rows, and the dependent reads: 8 bits of those a meshlet
+    // shares, 8 of each vertex's own after them, 8 of its own that `gather` leaves to the mesh program.
+    uint lo, hi, mask, reads;
+    float4 colour;
+    // The draw's first meshlet in the pass; vertices a whole meshlet has.
+    uint first, whole;
+    // What `gather` or `expand` writes.
+    uint olo, ohi;
+};
+[[vk::push_constant]] Push p;
+
+struct V {
+    float4 at : SV_Position;
+    float4 a[ATTRS] : A;
+};
+
+static const uint STRIDE = 128;
+
+uint64_t data_at(uint row) { return (((uint64_t)p.hi << 32) | p.lo) + (uint64_t)row * 16; }
+uint64_t out_at(uint64_t at) { return (((uint64_t)p.ohi << 32) | p.olo) + at; }
+
+uint follow(uint x, uint row) { return x * 1664525u + 1013904223u + vk::RawBufferLoad<uint>(data_at(row)); }
+
+uint shared_reads(uint n) {
+    uint x = n * 2654435761u;
+    for (uint k = 0; k < (p.reads & 255u); k++)
+        x = follow(x, (x >> 5) & p.mask);
+    return x;
+}
+
+// A meshlet's vertices read rows side by side, as in a vertex buffer: `x` is the same for all of
+// them (the buffer holds zeros, which the compiler can't know).
+uint own_reads(uint x, uint i, uint n) {
+    for (uint k = 0; k < n; k++)
+        x = follow(x, ((x >> 5) & p.mask & ~127u) + i);
+    return x;
+}
+
+uint own() { return (p.reads >> 8) & 255u; }
+uint left() { return (p.reads >> 16) & 255u; }
+
+float4 corner(uint i, uint n) {
+    float2 o = (p.place & 1u) == 0u ? float2(3.0, 3.0)
+                             : float2(-1.0 + (n % 1900u) / 960.0, -1.0 + (n / 1900u % 1070u) / 540.0);
+    return float4(o + float2(i == 1u ? 0.002 : 0.0, i == 2u ? 0.0037 : 0.0), 0.5, 1.0);
+}
+
+float4 attribute(uint x, uint i, uint k) { return float4(x & 255u, i + k, k * 3u, x >> 24) / 255.0; }
+
+V vertex(uint i, uint n, uint x) {
+    V v;
+    v.at = corner(i % 3u, n);
+    for (uint k = 0; k < ATTRS; k++)
+        v.a[k] = attribute(x, i, k);
+    return v;
+}
+
+[outputtopology("triangle")]
+[numthreads(MAXV, 1, 1)]
+void mesh(uint g : SV_GroupID, uint i : SV_GroupIndex, out vertices V v[MAXV], out indices uint3 t[MAXP]) {
+    uint nv = min(p.verts, MAXV), np = min(p.prims, MAXP);
+    SetMeshOutputCounts(nv, np);
+    uint m = p.first + g / PIECES;
+    uint n = p.pixel + m;
+    // The vertex of the whole meshlet: a piece's are neighbours of each other.
+    uint w = i + (g % PIECES) * (p.whole - nv);
+    if (i < nv) {
+#ifdef RECORD
+        uint x = vk::RawBufferLoad<uint>(out_at((uint64_t)(m * STRIDE + w) * 4));
+        x = own_reads(x, w, left());
+#else
+        uint x = own_reads(shared_reads(n), w, own() + left());
+#endif
+        v[i] = vertex(w, n, x);
+    }
+    if (i < np) {
+        uint a = i * (nv - 3u) / (np - 1u);
+        t[i] = uint3(a, a + 1u, a + 2u);
+    }
+}
+
+// One group a meshlet of the whole pass: every vertex's reads but the last ones.
+[numthreads(128, 1, 1)]
+void gather(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
+    if (i >= p.whole)
+        return;
+    uint x = own_reads(shared_reads(p.pixel + g.x), i, own());
+    vk::RawBufferStore<uint>(out_at((uint64_t)(g.x * STRIDE + i) * 4), x);
+}
+
+// The whole vertex: 16 bytes of position and 20 components.
+[numthreads(128, 1, 1)]
+void expand(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
+    if (i >= p.whole)
+        return;
+    uint n = p.pixel + g.x;
+    uint x = own_reads(shared_reads(n), i, own() + left());
+    uint64_t at = out_at((uint64_t)(g.x * p.whole + i) * 96);
+    vk::RawBufferStore<float4>(at, corner(i % 3u, n), 16);
+    for (uint k = 0; k < 5u; k++)
+        vk::RawBufferStore<float4>(at + 16 + k * 16, attribute(x, i, k), 16);
+}
+
+V vert(uint id : SV_VertexID) {
+    uint64_t at = out_at((uint64_t)id * 96);
+    V v;
+    v.at = vk::RawBufferLoad<float4>(at, 16);
+    float4 a[5];
+    for (uint k = 0; k < 5u; k++)
+        a[k] = vk::RawBufferLoad<float4>(at + 16 + k * 16, 16);
+    for (uint j = 0; j < ATTRS; j++)
+        v.a[j] = a[j % 5u] + j / 5u;
+    return v;
+}

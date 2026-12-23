@@ -40,6 +40,7 @@ pub mod chain_trace;
 /// Wave D: the arenas' clamp rings and tables as chunks of two buffers.
 pub mod clamp_pool;
 pub mod indirect;
+pub mod indirect_vis;
 mod programs;
 pub mod rgb9e5;
 /// DLSS Ray Reconstruction's guides and the SR/RR bias mask (Wave C).
@@ -459,6 +460,30 @@ fn drop_overwritten(vals: &mut Vec<(vk::Buffer, u64, ValueWrite)>) -> usize {
     n - vals.len()
 }
 
+/// What a value write is made visible to: the host watcher (`submit.rs`) and
+/// later shader, indirect and transfer commands. `MEMORY_READ` stands for the
+/// reads of those stages, so that the indirect one is owed like any other
+/// barrier's ([`indirect_vis`]).
+const VALUE_READERS: (vk::PipelineStageFlags2, vk::AccessFlags2) = {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    (
+        S::from_raw(
+            S::HOST.as_raw()
+                | S::COMPUTE_SHADER.as_raw()
+                | S::FRAGMENT_SHADER.as_raw()
+                | S::DRAW_INDIRECT.as_raw()
+                | S::TRANSFER.as_raw(),
+        ),
+        A::from_raw(
+            A::MEMORY_READ.as_raw()
+                | A::HOST_READ.as_raw()
+                | A::SHADER_WRITE.as_raw()
+                | A::TRANSFER_WRITE.as_raw(),
+        ),
+    )
+};
+
 /// A memory dependency: (source stages, source accesses, destination
 /// stages, destination accesses).
 type Dep = (
@@ -599,6 +624,7 @@ fn report_drain_counters() {
             waits_on_empty = pc[PC_WAIT_ON_EMPTY],
             waits_merged = pc[PC_WAIT_MERGED],
             wait_merge = wait_merge_on(),
+            exact_indirect = %indirect_vis::report(),
             "vk Bucket 3 drain counters (10 s)"
         );
     }
@@ -1082,7 +1108,7 @@ pub struct CmdArena {
     /// `ts_used` slots are taken in the current recording.
     ts_pools: Vec<vk::QueryPool>,
     ts_used: u32,
-    /// Card-time marks (`VICTORY_VK_CARD_TIME=1`), made at the first mark.
+    /// Card-time marks (`VICTORY_VK_CARD_TIME`), made at the first mark.
     marks: Option<card_time::Marks>,
     /// The arena's clamp rings ([`Recorder::indirect`]), made on demand;
     /// `ring_at` is the one slots come from now (checkout resets them all).
@@ -3307,6 +3333,14 @@ pub struct Recorder {
     pass_work: u32,
     /// Commands recorded since `cb` began (`PASS_COUNTERS`: empty segments).
     seg_work: u32,
+    /// The visibility this command buffer owes indirect-argument reads, and
+    /// whether the next command makes one ([`indirect_vis`]).
+    owed: indirect_vis::Owed,
+    read_next: bool,
+    /// The graphics pipeline set when the open pass began
+    /// ([`indirect_vis::Hints`]).
+    pass_first: u64,
+    read_feats: indirect_vis::Feats,
     /// T2.6b: value writes queued by [`Self::write_value_buf`] under
     /// [`value_defer_on`], in title order, not yet recorded on `cb`.
     deferred_values: Vec<(vk::Buffer, u64, ValueWrite)>,
@@ -3360,6 +3394,10 @@ pub struct Recorder {
     /// Tests: what the recorder recorded, in order ([`FenceEv`]).
     #[cfg(test)]
     fence_log: Vec<FenceEv>,
+    /// The memory barriers as recorded (the log has them as asked for:
+    /// [`Self::exact`]).
+    #[cfg(test)]
+    exact_log: Vec<Dep>,
 }
 
 /// Tests: one recorder event, for the order of clears, barriers, passes
@@ -3670,6 +3708,10 @@ impl Recorder {
             pending_barrier: None,
             pending_src: 0,
             stages: StageTrack::START,
+            owed: indirect_vis::Owed::start(),
+            read_next: false,
+            pass_first: 0,
+            read_feats: dev.read_feats,
             w4: IdleProbe::default(),
             trip: None,
             trip_used: false,
@@ -3691,6 +3733,8 @@ impl Recorder {
             clear_fence: crate::sync::clear_fence_on(),
             #[cfg(test)]
             fence_log: Vec::new(),
+            #[cfg(test)]
+            exact_log: Vec::new(),
         });
         r.card_mark(card_time::OWN);
         Ok(r)
@@ -4128,8 +4172,9 @@ impl Recorder {
         };
         let src = std::mem::take(&mut self.pending_src);
         debug_assert!(!self.pass_open, "flush_barrier called inside an open pass");
-        let ((ss, sa, ds, da), narrowed) = self.stages.emit(barrier_opt_on(), want);
+        let (dep, narrowed) = self.stages.emit(barrier_opt_on(), want);
         Self::count_narrow(narrowed);
+        let (ss, sa, ds, da) = self.exact(dep);
         let idle = self.w4.judge((ss, sa, ds, da), self.seg_work);
         for (on, i) in [
             (idle.src_idle, DC_W4_SRC_IDLE),
@@ -4158,8 +4203,10 @@ impl Recorder {
                 &vk::DependencyInfo::default().memory_barriers(&mb),
             );
         }
+        self.card_step();
         #[cfg(test)]
-        self.fence_log.push(FenceEv::Barrier(ss, sa, ds, da));
+        self.fence_log
+            .push(FenceEv::Barrier(dep.0, dep.1, dep.2, dep.3));
         self.tracker.recorded += 1;
         self.seg_work += 1;
         self.w4.emitted((ss, sa, ds, da), self.seg_work);
@@ -4183,11 +4230,66 @@ impl Recorder {
         report_drain_counters();
     }
 
+    /// `dep` as it is recorded: without the indirect-argument read, unless
+    /// the next command makes one ([`indirect_vis`]).
+    #[inline]
+    fn exact(&mut self, dep: Dep) -> Dep {
+        let exact = self
+            .owed
+            .barrier(indirect_vis::on(), dep, self.read_next, self.read_feats);
+        #[cfg(test)]
+        self.exact_log.push(exact);
+        exact
+    }
+
+    /// Before a command that reads indirect arguments (outside a pass, its
+    /// barrier recorded): what is still owed to such reads.
+    #[inline]
+    fn pay_indirect(&mut self) {
+        let Some((ss, sa, ds, da)) = self.owed.pay() else {
+            return;
+        };
+        debug_assert!(!self.pass_open, "a payment inside an open pass");
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(ss)
+            .src_access_mask(sa)
+            .dst_stage_mask(ds)
+            .dst_access_mask(da)];
+        // SAFETY: `self.cb` is recording outside a render pass.
+        unsafe {
+            self.dev.cmd_pipeline_barrier2(
+                self.cb,
+                &vk::DependencyInfo::default().memory_barriers(&mb),
+            );
+        }
+        #[cfg(test)]
+        self.exact_log.push((ss, sa, ds, da));
+    }
+
+    /// The next command reads indirect arguments (or may, out of our sight):
+    /// barriers until then are recorded whole, and an open pass ends if
+    /// something is owed. [`Self::read_done`] after it.
+    #[inline]
+    fn reads_indirect(&mut self) {
+        self.read_next = true;
+        if self.pass_open && self.owed.any() {
+            indirect_vis::count(indirect_vis::Count::MidPass);
+            indirect_vis::HINTS.learn(self.pass_first);
+            self.end_pass(PassEnd::Indirect);
+        }
+    }
+
+    #[inline]
+    fn read_done(&mut self) {
+        self.read_next = false;
+    }
+
     /// Begins the pass over the shadowed targets (`LOAD`) unless one is open.
     /// Wave 19A: a deferred clear of one of its attachments' views, over the
     /// pass's whole area and layers, is that attachment's `CLEAR` load op;
     /// the other deferred clears are recorded before the pass.
-    /// Wave 38: never a new part (see [`Self::ensure_pass_split`]).
+    /// Wave 38: never a new part (see [`Self::ensure_pass_split`]), unless
+    /// the last pass that began with this pipeline had to end for one.
     #[inline]
     fn ensure_pass(&mut self) {
         self.open_pass(false);
@@ -4210,10 +4312,18 @@ impl Recorder {
         // The pass's clears are taken as load ops before the split's
         // `emit_barrier` records the others in the old part (as in Wave 37).
         let loads = self.take_load_clears();
-        if split && self.split_due() {
+        self.pass_first = self.st.pipeline[GFX].map_or(0, |p| vk::Handle::as_raw(p.pipeline));
+        let hints = indirect_vis::on();
+        if (split || (hints && indirect_vis::SPLITS.has(self.pass_first))) && self.split_due() {
             self.split_part();
         }
+        let read_next = self.read_next;
+        self.read_next |= hints && indirect_vis::HINTS.has(self.pass_first);
         self.emit_barrier();
+        if self.read_next {
+            self.pay_indirect();
+        }
+        self.read_next = read_next;
         self.stages.pass_began(false);
         let (area, layers) = begin_rendering(
             &self.dev,
@@ -4277,6 +4387,7 @@ impl Recorder {
         self.parts.push((self.segments.len(), self.cb));
         self.cb = next;
         self.stages = StageTrack::START;
+        self.owed = indirect_vis::Owed::start();
         self.w4.reset(self.seg_work);
         self.st.reemit_all();
         self.part_dirty = false;
@@ -4937,6 +5048,9 @@ impl Recorder {
         };
         self.end_pass(PassEnd::Compute);
         self.emit_barrier();
+        if self.read_next {
+            self.pay_indirect();
+        }
         self.bind_pipeline(CMP, &p);
         if !self.root_views_ready(CMP, &p) || !self.bind_heaps(CMP, &p) {
             return false;
@@ -5325,6 +5439,27 @@ impl Recorder {
         }
     }
 
+    /// `VICTORY_VK_CARD_TIME=steps`: a mark just after a barrier (before
+    /// one, NVIDIA's `ALL_COMMANDS` timestamp does not wait for dispatches
+    /// still running: `victory-vk-probe`'s `scaling::stamps`).
+    #[inline]
+    fn card_step(&mut self) {
+        if card_time::mode() == card_time::Mode::Steps {
+            self.card_mark(card_time::STEP);
+        }
+    }
+
+    /// `VICTORY_VK_CARD_TIME=steps`: the call just marked dispatches `n`
+    /// workgroups.
+    #[inline]
+    fn card_groups(&mut self, n: u64) {
+        if card_time::mode() == card_time::Mode::Steps
+            && let Some(m) = self.arena.as_mut().and_then(|a| a.marks.as_mut())
+        {
+            m.groups(n);
+        }
+    }
+
     /// A card-time mark charging the interval after it to the recorder's
     /// own `op` (`card_time::own_op`).
     fn card_mark_op(&mut self, op: crate::sync::CrumbOp) {
@@ -5423,6 +5558,7 @@ impl Recorder {
         }
         if self.flush_compute() {
             self.crumb();
+            self.card_groups(u64::from(x) * u64::from(y) * u64::from(z));
             chain_trace::note(|| format!("dispatch {x}x{y}x{z} cb={:?}", self.cb));
             // SAFETY: recording outside a pass with the state emitted above.
             unsafe { self.dev.cmd_dispatch(self.cb, x, y, z) };
@@ -5562,6 +5698,8 @@ impl Recorder {
             }
         }
         self.crumb();
+        indirect_vis::count(indirect_vis::Count::Calls);
+        self.reads_indirect();
         let (args_buf, args_off) = args;
         match kind {
             Indirect::Draw | Indirect::DrawIndexed => {
@@ -5622,6 +5760,7 @@ impl Recorder {
                 }
             }
         }
+        self.read_done();
     }
 
     pub fn indirect(
@@ -5705,6 +5844,7 @@ impl Recorder {
             && !(self.compute_list && self.compute_only)
         {
             if self.pass_open && self.part_dirty && self.open_queries == 0 && self.split_due() {
+                indirect_vis::SPLITS.learn(self.pass_first);
                 self.end_pass(PassEnd::Indirect);
             }
             if !self.pass_open {
@@ -6657,12 +6797,19 @@ impl Recorder {
         self.flush_clears();
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
+        // (Not one of them for indirect reads: owed.)
+        const FULL: Dep = (
+            S::ALL_COMMANDS,
+            A::MEMORY_WRITE,
+            S::ALL_COMMANDS,
+            A::from_raw(A::MEMORY_READ.as_raw() | A::MEMORY_WRITE.as_raw()),
+        );
+        let to = self.exact(FULL).3;
         let mut mem: [vk::MemoryBarrier2<'_>; 2] = [vk::MemoryBarrier2::default()
             .src_stage_mask(S::ALL_COMMANDS)
             .src_access_mask(A::MEMORY_WRITE)
             .dst_stage_mask(S::ALL_COMMANDS)
-            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE);
-            2];
+            .dst_access_mask(to); 2];
         let mut n_mem = 1;
         if barrier_narrow_on() {
             if !self.deferred_values.is_empty() {
@@ -6670,8 +6817,9 @@ impl Recorder {
             }
             if let Some(want) = self.pending_barrier.take() {
                 self.pending_src = 0;
-                let ((ss, sa, ds, da), narrowed) = self.stages.emit(barrier_opt_on(), want);
+                let (dep, narrowed) = self.stages.emit(barrier_opt_on(), want);
                 Self::count_narrow(narrowed);
+                let (ss, sa, ds, da) = self.exact(dep);
                 DRAIN_COUNTERS[DC_COALESCED].fetch_add(1, Ordering::Relaxed);
                 // Kept beside the global one: it may name the host stage
                 // (value writes), which `ALL_COMMANDS` does not cover.
@@ -6692,7 +6840,7 @@ impl Recorder {
                     .src_stage_mask(S::ALL_COMMANDS)
                     .src_access_mask(A::MEMORY_WRITE)
                     .dst_stage_mask(S::ALL_COMMANDS)
-                    .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)
+                    .dst_access_mask(to)
                     .old_layout(vk::ImageLayout::UNDEFINED)
                     .new_layout(vk::ImageLayout::GENERAL)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -6713,6 +6861,7 @@ impl Recorder {
         // SAFETY: `self.cb` is recording outside a render pass and every image
         // is kept alive by the caller's list holds until submission completes.
         unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
+        self.card_step();
         self.seg_work += 1;
         {
             use vk::AccessFlags2 as A;
@@ -6771,14 +6920,21 @@ impl Recorder {
         }
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
+        let (ss, sa, ds, da) = self.exact((
+            S::CLEAR,
+            A::TRANSFER_WRITE,
+            S::ALL_COMMANDS,
+            A::MEMORY_READ | A::MEMORY_WRITE,
+        ));
         let mb = [vk::MemoryBarrier2::default()
-            .src_stage_mask(S::CLEAR)
-            .src_access_mask(A::TRANSFER_WRITE)
-            .dst_stage_mask(S::ALL_COMMANDS)
-            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+            .src_stage_mask(ss)
+            .src_access_mask(sa)
+            .dst_stage_mask(ds)
+            .dst_access_mask(da)];
         let dep = vk::DependencyInfo::default().memory_barriers(&mb);
         // SAFETY: recording outside a render pass.
         unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
+        self.card_step();
         self.seg_work += 1;
         self.stages = StageTrack::COVERED;
         self.shader_dirty = 0;
@@ -6896,13 +7052,8 @@ impl Recorder {
         self.queue_barrier(
             S::TRANSFER,
             A::TRANSFER_WRITE,
-            S::HOST | S::COMPUTE_SHADER | S::FRAGMENT_SHADER | S::DRAW_INDIRECT | S::TRANSFER,
-            A::HOST_READ
-                | A::SHADER_READ
-                | A::SHADER_WRITE
-                | A::INDIRECT_COMMAND_READ
-                | A::TRANSFER_READ
-                | A::TRANSFER_WRITE,
+            VALUE_READERS.0,
+            VALUE_READERS.1,
         );
         self.pending_src |= SRC_VALUE;
         self.writes.push(w);
@@ -6973,13 +7124,8 @@ impl Recorder {
         self.queue_barrier(
             S::TRANSFER,
             A::TRANSFER_WRITE,
-            S::HOST | S::COMPUTE_SHADER | S::FRAGMENT_SHADER | S::DRAW_INDIRECT | S::TRANSFER,
-            A::HOST_READ
-                | A::SHADER_READ
-                | A::SHADER_WRITE
-                | A::INDIRECT_COMMAND_READ
-                | A::TRANSFER_READ
-                | A::TRANSFER_WRITE,
+            VALUE_READERS.0,
+            VALUE_READERS.1,
         );
         self.pending_src |= SRC_VALUE;
     }
@@ -7019,7 +7165,11 @@ impl Recorder {
             S::ACCELERATION_STRUCTURE_BUILD_KHR | S::COMPUTE_SHADER | S::TRANSFER,
             A::ACCELERATION_STRUCTURE_READ_KHR | A::SHADER_READ | A::MEMORY_READ,
         );
+        // `f` may read indirect arguments: nothing is owed when it runs.
+        self.reads_indirect();
         self.flush_barrier();
+        self.pay_indirect();
+        self.read_done();
         self.card_mark(card_time::RT);
         let out = f(self.cb);
         self.seg_work += 1;
@@ -7177,6 +7327,7 @@ impl Recorder {
         self.cb = cb;
         self.wait = wait;
         self.stages = StageTrack::START;
+        self.owed = indirect_vis::Owed::start();
         self.st.reemit_all();
         self.seg_work = 0;
         self.w4.reset(0);
@@ -7197,12 +7348,17 @@ impl Recorder {
             return;
         }
         self.seg_work += 1;
+        // A pass can't be broken while a query is open: what a later
+        // indirect draw in it would need is paid now.
+        self.reads_indirect();
         // The draws that follow are in the pass: begin the query in it too.
         if !self.st.colors.is_empty() || self.st.depth.is_some() {
             self.ensure_pass();
         } else {
             self.flush_barrier();
+            self.pay_indirect();
         }
+        self.read_done();
         let flags = if precise && self.precise_ok && heap.kind == crate::query::QueryKind::Occlusion
         {
             vk::QueryControlFlags::PRECISE
@@ -7446,6 +7602,9 @@ mod tests {
 
     // H27A: graphics stages dropped from barrier sources after a cover.
     mod h27a_tests;
+
+    // P1: indirect arguments shown only before the calls that read them.
+    mod exact_indirect_tests;
 
     /// Wave 22A (`ARENA`): a reused arena's pool is reset keeping its
     /// memory (the default `release` mode would release it), and the
@@ -8825,6 +8984,8 @@ mod tests {
         let Some(k) = Kit::for_test() else { return };
         let dev = &k.dev;
         let w = world(dev, "part-split-w38");
+        // (Another test may have had a pipeline of this handle.)
+        indirect_vis::SPLITS.forget();
         let args = args_buffer(dev);
         args.words()[..4].fill(0);
         args.words()[16..20].copy_from_slice(&[3, 1, 0, 0]);
@@ -8876,6 +9037,22 @@ mod tests {
         assert_eq!(rec.clamps[1].at, indirect::ClampAt::Part(1));
         assert_eq!(rec.segments[0].run.len(), 3, "part 0, the batch, part 1");
         run_clamped(&w, dev, rec);
+
+        // 4. The same again: the plain draw's pass begins the new part.
+        let mut r = w.recorder(dev);
+        r.copy_buffer((args.buffer, 0), (args.buffer, 64), 16);
+        setup(&mut r, &w, 0);
+        r.draw(3, 1, 0, 0);
+        r.indirect(Indirect::Draw, args.address, 16, 1, None, true);
+        r.indirect(Indirect::Draw, args.address, 16, 1, None, true);
+        assert_eq!(passes(&r), if indirect_vis::on() { 1 } else { 2 });
+        let rec = r.finish().unwrap();
+        assert_eq!(rec.clamps[0].at, indirect::ClampAt::Part(1));
+        assert_eq!(rec.clamps[1].at, indirect::ClampAt::Part(1));
+        assert_eq!(rec.segments[0].run.len(), 3, "part 0, the batch, part 1");
+        run_clamped(&w, dev, rec);
+        let p = w.pixels(dev);
+        assert!(drawn(&p, 0, 0), "the batch saw the copied record");
         dev.free(&args);
         w.end(dev);
         k.vvl_check().unwrap();

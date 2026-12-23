@@ -1,0 +1,7 @@
+#version 460
+// Scaling bench: a triangle over the whole target at depth `z`.
+layout(push_constant) uniform P { float z; uint noise; uint seed; uint pad; } p;
+void main() {
+    vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+    gl_Position = vec4(uv * 2.0 - 1.0, p.z, 1.0);
+}

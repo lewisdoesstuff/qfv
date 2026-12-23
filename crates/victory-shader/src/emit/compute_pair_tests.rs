@@ -6,14 +6,12 @@
 //! The programs are ours (the shapes the console compiler emits for HLSL wave operations and
 //! a group prefix scan); none is a title's.
 
-use std::collections::HashSet;
-
 use super::test_host::{Dispatch, Root, TestHost as Host, View};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
-use crate::{ShaderError, io, ir, resource, structure};
+use crate::{ShaderError, ir};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 pub(super) const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
@@ -77,33 +75,45 @@ pub(super) fn native(body: &[u32], threads: u32, lds: u32) -> NativeProgram {
     }
 }
 
-/// `native` lowered two console lanes per host thread for a host of 32-lane waves, every
-/// per-lane branch wave-wide (as `emit::pairs` does).
-fn paired(native: &NativeProgram) -> Result<HostShader, ShaderError> {
+/// The ways `emit::pairs` has to lower a program two console lanes per host thread, the last
+/// tried first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Form {
+    /// Every instruction for both lanes.
+    Both,
+    /// The stretches that need no other lane one lane at a time (`lower::turns`).
+    Turns,
+    /// The same with the program's blocks cut for it.
+    Cut,
+}
+
+impl Form {
+    pub(super) const ALL: [Form; 3] = [Form::Both, Form::Turns, Form::Cut];
+}
+
+/// `native` lowered two console lanes per host thread for a host of 32-lane waves, as
+/// `emit::pairs` does (a program without stretches as [`Form::Both`], one with nothing to cut
+/// as [`Form::Turns`]).
+pub(super) fn lower_paired(native: &NativeProgram, form: Form) -> Result<HostShader, ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let mut wide = HashSet::new();
-    let st = loop {
-        let st = structure::structure_wide(&p, &wide).expect("structure");
-        let more: Vec<usize> = lower::lane_branches(&st)
-            .into_iter()
-            .filter(|b| !wide.contains(b))
-            .collect();
-        if more.is_empty() {
-            break st;
-        }
-        wide.extend(more);
+    let (plain, wide) = super::pairs_form(native, &p).expect("the paired form");
+    let cuts: &[bool] = match form {
+        Form::Both => &[],
+        Form::Turns => &[false],
+        Form::Cut => &[true, false],
     };
-    let res =
-        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
-    let io = io::raise(&p, native).expect("io::raise");
+    let turns = cuts
+        .iter()
+        .find_map(|&cut| super::turns_form(native, &plain, &wide, cut));
+    let s = turns.as_ref().unwrap_or(&plain);
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let lowered = lower::with_pairs(|| {
         lower::lower(&lower::Parts {
             native,
-            p: &p,
-            st: &st,
-            io: &io,
-            res: &res,
+            p: &s.p,
+            st: &s.st,
+            io: &s.io,
+            res: &s.res,
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
@@ -118,7 +128,7 @@ fn paired(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         Some(32),
         "paired programs ask for 32-lane waves"
     );
-    let shader = HostShader {
+    Ok(HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -127,10 +137,15 @@ fn paired(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
-        root_indexed_views: res.root_indexed_views,
+        root_indexed_views: s.res.root_indexed_views.clone(),
         record_srvs: Vec::new(),
         half_views: Vec::new(),
-    };
+    })
+}
+
+/// [`lower_paired`], validated.
+pub(super) fn paired_as(native: &NativeProgram, form: Form) -> Result<HostShader, ShaderError> {
+    let shader = lower_paired(native, form)?;
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
@@ -138,9 +153,42 @@ fn paired(native: &NativeProgram) -> Result<HostShader, ShaderError> {
     Ok(shader)
 }
 
+/// [`lower_paired`] with the SPIR-V the direct emitter writes, and its wave size.
+pub(super) fn paired_spirv(native: &NativeProgram, form: Form) -> (HostShader, Vec<u32>, u32) {
+    use crate::emit_spirv::{SpirvLayout, SpirvRootViewKind};
+    use victory_vk::shader::layout::RootViewKind;
+    let host = lower_paired(native, form).expect("lower");
+    let root = super::test_host::root_layout(&host);
+    let layout = SpirvLayout {
+        user_data_words: root.user_data_words,
+        root_views: root
+            .root_views
+            .iter()
+            .map(|&(r, k)| {
+                let k = match k {
+                    RootViewKind::Cbv => SpirvRootViewKind::Cbv,
+                    RootViewKind::Srv => SpirvRootViewKind::Srv,
+                    RootViewKind::Uav => SpirvRootViewKind::Uav,
+                };
+                (r, k)
+            })
+            .collect(),
+        push_base: root.push_base,
+        bounded: root.bounded,
+        ..SpirvLayout::default()
+    };
+    let (_, out) = crate::emit_spirv::capture_for_test(&layout, || lower_paired(native, form));
+    let (words, wave) = out.unwrap_or_else(|e| panic!("direct SPIR-V: {e}"));
+    (host, words, wave.unwrap_or(0))
+}
+
+fn paired(native: &NativeProgram) -> Result<HostShader, ShaderError> {
+    paired_as(native, Form::Both)
+}
+
 /// Runs `shader` as one group and returns its UAV of `dwords`, or none without a hardware
 /// device of 32-lane waves.
-fn run(shader: &HostShader, dwords: u32) -> Option<Vec<u32>> {
+pub(super) fn run(shader: &HostShader, dwords: u32) -> Option<Vec<u32>> {
     // (WARP refuses `WaveSize(32)`: hardware only)
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
@@ -197,8 +245,11 @@ fn gpu_ballots_lane_numbers_and_lane_reads_are_the_consoles() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    for threads in [64, 256, 512] {
-        let shader = paired(&native(&body, threads, 0)).expect("lower");
+    for (threads, form) in [64, 256, 512]
+        .into_iter()
+        .flat_map(|n| Form::ALL.map(|f| (n, f)))
+    {
+        let shader = paired_as(&native(&body, threads, 0), form).expect("lower");
         let Some(out) = run(&shader, 4 * threads) else {
             return;
         };
@@ -231,8 +282,11 @@ fn gpu_the_first_lane_of_exec_may_be_in_the_upper_half() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    for threads in [64, 256] {
-        let shader = paired(&native(&body, threads, 0)).expect("lower");
+    for (threads, form) in [64, 256]
+        .into_iter()
+        .flat_map(|n| Form::ALL.map(|f| (n, f)))
+    {
+        let shader = paired_as(&native(&body, threads, 0), form).expect("lower");
         let Some(out) = run(&shader, 4 * threads) else {
             return;
         };
@@ -431,9 +485,12 @@ fn gpu_a_group_prefix_scan_over_several_console_waves_is_exact() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    for threads in [64, 256, 512] {
+    for (threads, form) in [64, 256, 512]
+        .into_iter()
+        .flat_map(|n| Form::ALL.map(|f| (n, f)))
+    {
         let native = native(&body, threads, 32);
-        let shader = paired(&native).expect("lower");
+        let shader = paired_as(&native, form).expect("lower");
         let Some(out) = run(&shader, 4 * threads) else {
             return;
         };

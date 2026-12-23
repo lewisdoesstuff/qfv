@@ -1,7 +1,7 @@
 //! The M0 probes as card tests (run only through gpu-test.sh; see lib.rs).
 
 use crate::ctx::{Ctx, Options};
-use crate::{caps, corpus, family, gate, record, report, rt, sparse, validation};
+use crate::{caps, corpus, draws, family, gate, record, report, rt, scaling, sparse, validation};
 
 fn ctx(heap: bool) -> Ctx {
     gate();
@@ -146,6 +146,150 @@ fn gpu_v03_sparse() {
         .and_then(|()| sparse::run(&c, 128, false))
         .and_then(|()| sparse::run(&c, 950, true));
     check("sparse", r);
+}
+
+/// What the way our images are made costs the card (long GPU steps, 12-22).
+#[test]
+fn gpu_scaling_images() {
+    let c = ctx(false);
+    let r = scaling::images(&c);
+    check("scaling_images", r);
+}
+
+/// Which places in card memory give an image big pages.
+#[test]
+fn gpu_scaling_placement() {
+    let c = ctx(false);
+    let r = scaling::placement(&c);
+    check("scaling_placement", r);
+}
+
+/// How often each way of placing an image gets big pages.
+#[test]
+fn gpu_scaling_page_luck() {
+    let c = ctx(false);
+    let r = scaling::page_luck(&c);
+    check("scaling_page_luck", r);
+}
+
+/// What a dispatch costs the card's front end.
+#[test]
+fn gpu_scaling_calls() {
+    let c = ctx(false);
+    let r = scaling::calls(&c);
+    check("scaling_calls", r);
+}
+
+/// What a meshlet's declared output costs.
+#[test]
+fn gpu_scaling_meshlets() {
+    let c = ctx(false);
+    let r = draws::meshlets(&c);
+    check("scaling_meshlets", r);
+}
+
+/// What a stream of draws costs by the length of its mesh programs.
+#[test]
+fn gpu_scaling_streams() {
+    let c = ctx(false);
+    let r = draws::streams(&c);
+    check("scaling_streams", r);
+}
+
+/// What a meshlet's shared reads cost, in the mesh program and ahead of it.
+#[test]
+fn gpu_scaling_ahead() {
+    let c = ctx(false);
+    let r = draws::ahead(&c);
+    check("scaling_ahead", r);
+}
+
+/// Gate G3: a mesh draw against the same with its reads made ahead.
+#[test]
+fn gpu_scaling_mesh_split() {
+    let c = ctx(false);
+    let r = draws::split::mesh_split(&c);
+    check("scaling_mesh_split", r);
+}
+
+/// Gate G3's C7 arm: small groups of long programs packed into large ones.
+#[test]
+fn gpu_scaling_packed() {
+    let c = ctx(false);
+    let r = draws::split::packed(&c);
+    check("scaling_packed", r);
+}
+
+/// Gate G4b: whether a draw overlaps an earlier dispatch.
+#[test]
+fn gpu_scaling_overlap() {
+    let c = ctx(false);
+    let r = draws::split::overlap(&c);
+    check("scaling_overlap", r);
+}
+
+/// What 64 KiB pages cost mesh programs.
+#[test]
+fn gpu_scaling_mesh_pages() {
+    let c = ctx(false);
+    let r = draws::mesh_pages(&c);
+    check("scaling_mesh_pages", r);
+}
+
+/// What a draw and a change of its programs cost.
+#[test]
+fn gpu_scaling_draws() {
+    let c = ctx(false);
+    let r = draws::draws(&c);
+    check("scaling_draws", r);
+}
+
+/// What a program's length costs.
+#[test]
+fn gpu_scaling_code() {
+    let c = ctx(false);
+    let r = draws::code(&c);
+    check("scaling_code", r);
+}
+
+/// What a program's first run costs.
+#[test]
+fn gpu_scaling_cold() {
+    let c = ctx(false);
+    let r = draws::cold(&c);
+    check("scaling_cold", r);
+}
+
+/// What the card-time marks measure, and what barriers cost.
+#[test]
+fn gpu_scaling_stamps() {
+    let c = ctx(false);
+    let r = scaling::stamps(&c);
+    check("scaling_stamps", r);
+}
+
+/// How often each way of placing a buffer gets big pages.
+#[test]
+fn gpu_scaling_buffer_luck() {
+    let c = ctx(false);
+    let r = scaling::buffer_luck(&c);
+    check("scaling_buffer_luck", r);
+}
+
+/// What a buffer's declaration in the shader costs its reads.
+#[test]
+fn gpu_scaling_declared() {
+    let c = ctx(false);
+    let r = scaling::declared(&c);
+    check("scaling_declared", r);
+}
+
+/// What our memory's 64 KiB pages cost the card's reads.
+#[test]
+fn gpu_scaling_buffers() {
+    let c = ctx(false);
+    let r = scaling::buffers(&c);
+    check("scaling_buffers", r);
 }
 
 #[test]

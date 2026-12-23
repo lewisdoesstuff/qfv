@@ -17,9 +17,11 @@
 pub mod caps;
 pub mod corpus;
 pub mod ctx;
+pub mod draws;
 pub mod family;
 pub mod record;
 pub mod rt;
+pub mod scaling;
 pub mod sparse;
 pub mod spv;
 

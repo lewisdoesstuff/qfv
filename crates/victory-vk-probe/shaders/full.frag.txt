@@ -1,0 +1,20 @@
+#version 460
+// Scaling bench: one colour everywhere (compresses) or a hash of the pixel (does not).
+layout(push_constant) uniform P { float z; uint noise; uint seed; uint pad; } p;
+layout(location = 0) out vec4 color;
+uint hash(uint x) {
+    x = (x ^ 61u) ^ (x >> 16);
+    x *= 9u;
+    x ^= x >> 4;
+    x *= 0x27d4eb2du;
+    return x ^ (x >> 15);
+}
+void main() {
+    if (p.noise == 0u) {
+        color = vec4(0.25, 0.5, 0.75, 0.5);
+    } else {
+        uvec2 v = uvec2(gl_FragCoord.xy);
+        uint h = hash(v.x + v.y * 8192u + p.seed);
+        color = vec4(h & 255u, (h >> 8) & 255u, (h >> 16) & 255u, h >> 24) / 255.0;
+    }
+}

@@ -183,6 +183,8 @@ struct State {
     dropped: u64,
     /// (card ticks, host instant) of one calibration at the window's open.
     calib: Option<(u64, Instant)>,
+    /// The same at its close (the steps dump gives both).
+    calib_close: Option<(u64, Instant)>,
     open: Option<Instant>,
     close: Option<Instant>,
 }
@@ -342,7 +344,9 @@ pub(crate) fn calibrated() -> bool {
 /// [`take`]).
 pub(crate) fn close() {
     if PHASE.load(Relaxed) == 1 {
-        state().close = Some(Instant::now());
+        let mut s = state();
+        s.calib_close = s.clock.as_ref().and_then(|c| calibrate(c.dev.handle()));
+        s.close = Some(Instant::now());
         PHASE.store(2, Relaxed);
     }
 }
@@ -577,6 +581,7 @@ pub(crate) struct Taken {
     pub(crate) dropped: u64,
     pub(crate) host: Vec<(Host, Instant, Instant)>,
     pub(crate) calib: Option<(u64, Instant)>,
+    pub(crate) calib_close: Option<(u64, Instant)>,
     pub(crate) open: Option<Instant>,
     pub(crate) close: Option<Instant>,
     pub(crate) period_ns: f64,
@@ -625,6 +630,7 @@ pub(crate) fn take() -> Option<Taken> {
         dropped: std::mem::take(&mut s.dropped),
         host: std::mem::take(&mut s.host),
         calib: s.calib,
+        calib_close: s.calib_close,
         open: s.open,
         close: s.close,
         period_ns,

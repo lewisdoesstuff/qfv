@@ -1,0 +1,54 @@
+#version 460
+// Scaling bench: `iters` 16-byte reads a thread from `mask + 1` rows at
+// `addr`. mode 0: a random row a thread; mode 1: a random place a group,
+// its threads side by side; mode 2: as 1, and each place depends on the
+// value read before it (latency). With `shift`, the `mask + 1` rows are
+// spread out: one somewhere in every `1 << shift` rows. SPLIT reads a row
+// dword by dword, as a translated raw read does.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+// Makes programs of their own out of this one.
+layout(constant_id = 0) const uint VARIANT = 0u;
+#ifdef SPLIT
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Rows { uint v[]; };
+uvec4 READ(Rows rows, uint i) { i *= 4u; return uvec4(rows.v[i], rows.v[i + 1u], rows.v[i + 2u], rows.v[i + 3u]); }
+#else
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Rows { uvec4 v[]; };
+#define READ(rows, i) rows.v[i]
+#endif
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Words { uint w[]; };
+layout(push_constant) uniform P {
+    uint64_t addr;
+    uint64_t to;
+    uint mask;
+    uint iters;
+    uint mode;
+    uint seed;
+    uint shift;
+} p;
+uint hash(uint x) {
+    x = (x ^ 61u) ^ (x >> 16);
+    x *= 9u;
+    x ^= x >> 4;
+    x *= 0x27d4eb2du;
+    return x ^ (x >> 15);
+}
+uint row(uint r, uint side) {
+    if (p.shift == 0u) return (r + side) & p.mask;
+    uint k = r & p.mask;
+    return ((k << p.shift) | (hash(k) & ((1u << p.shift) - 1u))) ^ side;
+}
+void main() {
+    Rows rows = Rows(p.addr);
+    uint r = hash((p.mode == 0u ? gl_GlobalInvocationID.x : gl_WorkGroupID.x) + p.seed);
+    uint side = p.mode == 0u ? 0u : gl_LocalInvocationID.x;
+    uvec4 sum = uvec4(VARIANT * 40503u);
+    for (uint i = 0u; i < p.iters; i++) {
+        r = hash(r + i);
+        uvec4 v = READ(rows, row(r, side));
+        sum += v;
+        if (p.mode == 2u) r += v.x;
+    }
+    if ((sum.x ^ sum.y ^ sum.z ^ sum.w) == 0x12345678u) Words(p.to).w[gl_LocalInvocationID.x] = sum.x;
+}
