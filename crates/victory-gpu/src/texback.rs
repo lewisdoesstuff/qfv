@@ -116,7 +116,14 @@ pub(crate) struct Ticket {
     valid: AtomicBool,
 }
 
+/// The tickets not landed yet. Held for a look only: a recording's close makes
+/// tickets on the title's recording threads, which waited here 2 ms at a time
+/// for the landing under way while a landing held it (12-23, a kernel trace of
+/// the house: 0.5 ms a frame over the recorders).
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
+/// Held while landings write title memory ([`while_valid_each`]), and taken by
+/// an [`invalidate`] that found tickets of its memory, after it marked them.
+static LANDING: Mutex<()> = Mutex::new(());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
@@ -137,6 +144,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
+    let mut found = false;
     TICKETS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -146,9 +154,17 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
             };
             if matches(&ticket) {
                 ticket.valid.store(false, Ordering::Release);
+                found = true;
             }
             true
         });
+    // A landing reads the marks under this lock: one that read a ticket as
+    // valid before the mark is over once it is taken here, and a later one
+    // sees the mark. (Also for a ticket somebody else marked: their wait is
+    // not this caller's.)
+    if found {
+        drop(LANDING.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 /// A ticket for a write of ours into title memory `[at, end)` of the
@@ -170,7 +186,7 @@ impl Ticket {
 /// Runs `write` (a write of ours into the ticket's title memory) only if the
 /// ticket is still valid, holding what [`land`] holds: no mapping changes
 /// meanwhile, and a release, replace or remap of the memory waits until
-/// `write` returns (they take the ticket table to invalidate). `None`: the
+/// `write` returns ([`LANDING`]). `None`: the
 /// allocation changed, nothing was written. (Tests: the vk landings use
 /// [`while_valid_each`].)
 #[cfg(test)]
@@ -185,8 +201,9 @@ pub(crate) fn while_valid_each<'a, R>(
     tickets: impl IntoIterator<Item = &'a Ticket>,
     write: impl FnOnce(&[bool]) -> R,
 ) -> R {
+    let _up = victory_mem::ceiling::raise();
     let _mapping = crate::watch::title_memory_reading();
-    let _tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let _landing = LANDING.lock().unwrap_or_else(|e| e.into_inner());
     let valid: Vec<bool> = tickets
         .into_iter()
         .map(|t| t.valid.load(Ordering::Acquire))
@@ -302,6 +319,25 @@ mod tests {
         releaser.join().unwrap();
         assert!(released_at.lock().unwrap().is_some());
         assert!(!t.valid());
+    }
+
+    /// A landing under way holds up neither a recording's new ticket nor a
+    /// change of memory without one (both waited for it before 12-23).
+    #[test]
+    fn serial_tickets_are_made_while_a_landing_is_under_way() {
+        let t = ticket(0x7_6000, 0x9d_0000, 0x9e_0000);
+        let made = while_valid(&t, || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let other = ticket(0x7_7000, 0x9f_0000, 0xa0_0000);
+                released(0x7_8000);
+                remapped(0xa1_0000, 0x1_0000);
+                let _ = tx.send(other.valid());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(20)).ok()
+        });
+        assert_eq!(made, Some(Some(true)));
+        assert!(t.valid());
     }
 
     #[test]
