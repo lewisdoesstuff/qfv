@@ -74,6 +74,8 @@ pub(super) const NOT_OURS: usize = 15;
 pub(super) const TEXELS: usize = 16;
 
 pub(super) fn count(which: usize, n: u64) {
+    // Tests read the counters right after what they count.
+    const BATCH: u32 = if cfg!(test) { 1 } else { 256 };
     thread_local! {
         static LOCAL: std::cell::RefCell<([u64; N], u32)> =
             const { std::cell::RefCell::new(([0; N], 0)) };
@@ -82,7 +84,7 @@ pub(super) fn count(which: usize, n: u64) {
         let mut guard = c.borrow_mut();
         guard.0[which] += n;
         guard.1 += 1;
-        if guard.1 >= 256 {
+        if guard.1 >= BATCH {
             for i in 0..N {
                 if guard.0[i] != 0 {
                     COUNTS[i].fetch_add(guard.0[i], Relaxed);

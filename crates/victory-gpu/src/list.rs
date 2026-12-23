@@ -1264,6 +1264,11 @@ mod tests {
 
     #[test]
     fn gpu_every_inline_command_falls_back_to_the_table() {
+        if !crate::test_card::in_vk() {
+            return;
+        }
+        // A list made with no backend has no Vulkan side to reset.
+        crate::test_card::backend();
         let null = std::ptr::null();
         let mut allocator = null;
         assert_eq!(

@@ -20,7 +20,7 @@ fn take(l: This) -> (&'static str, Option<(bool, Arc<ListKeep>)>) {
 /// failed closes as failed and a Reset clears it.
 #[test]
 fn gpu_vk_a_list_goes_from_open_to_closed_and_back() {
-    if !in_vk("gpu_vk_a_list_goes_from_open_to_closed_and_back") {
+    if !in_vk() {
         return;
     }
     let b = backend();

@@ -9,7 +9,7 @@ use super::*;
 // record that goes leaves a null of its kind and clears its entry.
 #[test]
 fn gpu_vk_buffer_views_land_in_the_heap_and_the_strides_table() {
-    if !in_vk("gpu_vk_buffer_views_land_in_the_heap_and_the_strides_table") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -59,13 +59,12 @@ fn gpu_vk_buffer_views_land_in_the_heap_and_the_strides_table() {
         (got.refused, got.textures_pending, got.extra_heap_writes),
         (0, 0, 0)
     );
-    let held = |s: u32| b.heap.title_of(s);
-    assert_eq!(held(3), range(data, 256));
-    assert_eq!(held(4), range(data + 0x1000 + 64, 1024));
-    assert_eq!(held(5), range(data + 0x4000 + 32, 400));
-    assert_eq!(held(6), range(data + 0x8000, 256));
-    assert_eq!(held(8), range(data + 0xA000, 128));
-    assert_eq!(held(7), None, "a miss is a null");
+    shows(b, 3, (data, 256));
+    shows(b, 4, (data + 0x1000 + 64, 1024));
+    shows(b, 5, (data + 0x4000 + 32, 400));
+    shows(b, 6, (data + 0x8000, 256));
+    shows(b, 8, (data + 0xA000, 128));
+    shows_null(b, 7, NullKind::Uniform);
     assert_eq!(kind_at(3), Some(NullKind::Uniform));
     assert_eq!(kind_at(4), Some(NullKind::Storage));
     assert_eq!(kind_at(5), Some(NullKind::Storage));
@@ -87,21 +86,23 @@ fn gpu_vk_buffer_views_land_in_the_heap_and_the_strides_table() {
         }
     }
     assert_eq!(kind_at(7), Some(NullKind::Uniform));
+    // A raw view's stride is 1 and a typed one's its element's bytes: 0 says
+    // that the slot holds no buffer view.
     assert_eq!(
         strides_of(b, &[3, 4, 5, 6, 7, 8]),
         vec![
             (0, 0),
             (16, data + 0x1000 + 64),
-            (0, data + 0x4000 + 32),
-            (0, data + 0x8000),
+            (1, data + 0x4000 + 32),
+            (4, data + 0x8000),
             (0, 0),
-            (0, data + 0xA000)
+            (4, data + 0xA000)
         ]
     );
 
     // The structured slot made a constant buffer view: no stride left.
     create_cbv(heap.handle(4), data + 0x2000, 512);
-    assert_eq!(held(4), range(data + 0x2000, 512));
+    shows(b, 4, (data + 0x2000, 512));
     assert_eq!(kind_at(4), Some(NullKind::Uniform));
     assert_eq!(strides_of(b, &[4]), vec![(0, 0)]);
 
@@ -111,8 +112,8 @@ fn gpu_vk_buffer_views_land_in_the_heap_and_the_strides_table() {
     write_raw(heap.handle(5), [0; 32]);
     crate::descriptor::mirror(heap.handle(5));
     assert_eq!(since(before).nulls, 1);
-    assert_eq!(held(5), None);
-    assert_eq!(kind_at(5), Some(NullKind::Storage));
+    shows_null(b, 5, NullKind::Storage);
+    assert_eq!(kind_at(5), None, "cleared once, not at every look");
     assert_eq!(strides_of(b, &[5]), vec![(0, 0)]);
     // A slot that never held anything stays as it is.
     let before = counts();
@@ -129,7 +130,7 @@ fn gpu_vk_buffer_views_land_in_the_heap_and_the_strides_table() {
 // sampler heap at its title slot.
 #[test]
 fn gpu_vk_samplers_of_both_encodings_land_in_the_sampler_heap() {
-    if !in_vk("gpu_vk_samplers_of_both_encodings_land_in_the_sampler_heap") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -194,7 +195,7 @@ fn gpu_vk_samplers_of_both_encodings_land_in_the_sampler_heap() {
 // destination.
 #[test]
 fn gpu_vk_copied_descriptors_follow_their_sources() {
-    if !in_vk("gpu_vk_copied_descriptors_follow_their_sources") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -203,7 +204,6 @@ fn gpu_vk_copied_descriptors_follow_their_sources() {
     let samplers = make_heap(1, 128, true, Some(base + 0x10000));
     let cpu = make_heap(0, 16, false, None);
     let data = (base + 0x20000) as u64;
-    let held = |s: u32| b.heap.title_of(s);
 
     // Inside the heap: a constant buffer view and a structured one.
     create_cbv(views.handle(10), data, 256);
@@ -217,15 +217,15 @@ fn gpu_vk_copied_descriptors_follow_their_sources() {
     copy_simple(2, views.handle(20), views.handle(10), 0);
     let got = since(before);
     assert_eq!((got.copied_slots, got.written), (2, 0), "{got:?}");
-    assert_eq!(held(20), range(data, 256));
-    assert_eq!(held(21), range(data + 0x1000, 1024));
+    shows(b, 20, (data, 256));
+    shows(b, 21, (data + 0x1000, 1024));
     assert_eq!(kind_at(20), Some(NullKind::Uniform));
     assert_eq!(kind_at(21), Some(NullKind::Storage));
     assert_eq!(strides_of(b, &[20, 21]), vec![(0, 0), (16, data + 0x1000)]);
     // Overlapping, the destination above the source: 10, 11 go to 11, 12.
     copy_simple(2, views.handle(11), views.handle(10), 0);
-    assert_eq!(held(11), range(data, 256));
-    assert_eq!(held(12), range(data + 0x1000, 1024));
+    shows(b, 11, (data, 256));
+    shows(b, 12, (data + 0x1000, 1024));
     assert_eq!(strides_of(b, &[11, 12]), vec![(0, 0), (16, data + 0x1000)]);
     // The records are the title's bytes: the sync finds nothing new.
     assert_eq!(record_at(views.handle(12)), record_at(views.handle(21)));
@@ -240,11 +240,11 @@ fn gpu_vk_copied_descriptors_follow_their_sources() {
     copy_simple(2, views.handle(30), cpu.handle(0), 0);
     let got = since(before);
     assert_eq!((got.written, got.copied_slots), (2, 0), "{got:?}");
-    assert_eq!(held(30), range(data + 0x2000, 256));
-    assert_eq!(held(31), range(data + 0x3000, 128));
+    shows(b, 30, (data + 0x2000, 256));
+    shows(b, 31, (data + 0x3000, 128));
     copy_ranges((views.handle(40), 2), (cpu.handle(0), 2), 0);
-    assert_eq!(held(40), range(data + 0x2000, 256));
-    assert_eq!(held(41), range(data + 0x3000, 128));
+    shows(b, 40, (data + 0x2000, 256));
+    shows(b, 41, (data + 0x3000, 128));
     // Into a heap the title keeps to itself: nothing happens.
     let before = counts();
     copy_simple(2, cpu.handle(4), cpu.handle(0), 0);
@@ -281,7 +281,7 @@ fn gpu_vk_copied_descriptors_follow_their_sources() {
 // cut to it. On the old code the heap was untracked and nothing mirrored.
 #[test]
 fn gpu_vk_a_heap_the_kernel_cannot_watch_is_synced_from_the_engines_cpu_watch() {
-    if !in_vk("gpu_vk_a_heap_the_kernel_cannot_watch_is_synced_from_the_engines_cpu_watch") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -305,22 +305,21 @@ fn gpu_vk_a_heap_the_kernel_cannot_watch_is_synced_from_the_engines_cpu_watch() 
     write_raw(views.handle(50), record_at(cpu.handle(0)));
     crate::descriptor::sync_heaps();
     assert_eq!(since(before).raw_slots, 0);
-    assert_eq!(b.heap.title_of(50), None);
+    assert_eq!(kind_at(50), None, "the slot was never written");
 
     // The watch reports the slot's unit (and a range past the heap's end,
-    // which is cut): mirrored by the queue's Execute, as the title's
-    // lists are submitted (run 1119: nothing called the sync under vk).
+    // which is cut): mirrored as a list the title executed is submitted
+    // (run 1119: nothing called the sync under vk).
     let slot_at = views.handle(50) as u64;
     INJECTED_CPU_WRITES.lock().unwrap().extend([
         Range::new(slot_at & !0xfff, 0x1000),
         Range::new(base as u64 + 256 * 32, 0x1000),
     ]);
-    let q = crate::queue::for_tests::queue(0);
     let before = counts();
-    crate::queue::for_tests::execute_lists(q, &[]);
+    run_an_empty_list();
     let got = since(before);
-    assert_eq!((got.raw_slots, got.written), (1, 1), "{got:?}");
-    assert_eq!(b.heap.title_of(50), range(data, 256));
+    assert_eq!((got.raw_slots, got.nulls), (1, 0), "{got:?}");
+    shows(b, 50, (data, 256));
 
     // Reported again, unchanged: looked at, not mirrored.
     INJECTED_CPU_WRITES
@@ -331,7 +330,6 @@ fn gpu_vk_a_heap_the_kernel_cannot_watch_is_synced_from_the_engines_cpu_watch() 
     crate::descriptor::sync_heaps();
     assert_eq!(since(before).raw_slots, 0);
 
-    assert_eq!(release(q), 0);
     drop((views, cpu));
     victory_vk::platform::host_free(mem);
     vvl_clean();
@@ -343,7 +341,7 @@ fn gpu_vk_a_heap_the_kernel_cannot_watch_is_synced_from_the_engines_cpu_watch() 
 // title zeroes leaves a null of its kind. Counted as raw slots.
 #[test]
 fn gpu_vk_raw_record_writes_are_found_by_the_sync() {
-    if !in_vk("gpu_vk_raw_record_writes_are_found_by_the_sync") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -357,7 +355,6 @@ fn gpu_vk_raw_record_writes_are_found_by_the_sync() {
     );
     let cpu = make_heap(0, 16, false, None);
     let data = (base + 0x20000) as u64;
-    let held = |s: u32| b.heap.title_of(s);
     // Records made where no heap mirrors them, to be copied as bytes.
     create_cbv(cpu.handle(0), data, 256);
     create_placed(
@@ -374,9 +371,9 @@ fn gpu_vk_raw_record_writes_are_found_by_the_sync() {
     write_raw(views.handle(41), record_at(cpu.handle(1)));
     crate::descriptor::sync_heaps();
     let got = since(before);
-    assert_eq!((got.raw_slots, got.written), (2, 2), "{got:?}");
-    assert_eq!(held(40), range(data, 256));
-    assert_eq!(held(41), range(data + 0x1000, 1024));
+    assert_eq!((got.raw_slots, got.nulls), (2, 0), "{got:?}");
+    shows(b, 40, (data, 256));
+    shows(b, 41, (data + 0x1000, 1024));
     assert_eq!(kind_at(41), Some(NullKind::Storage));
     assert_eq!(strides_of(b, &[40, 41]), vec![(0, 0), (16, data + 0x1000)]);
 
@@ -394,9 +391,10 @@ fn gpu_vk_raw_record_writes_are_found_by_the_sync() {
     crate::descriptor::sync_heaps();
     let got = since(before);
     assert_eq!((got.raw_slots, got.nulls), (1, 1), "{got:?}");
-    assert_eq!(held(41), None);
+    shows_null(b, 41, NullKind::Storage);
+    assert_eq!(kind_at(41), None, "cleared");
     assert_eq!(strides_of(b, &[41]), vec![(0, 0)]);
-    assert_eq!(held(40), range(data, 256), "the other slot stands");
+    shows(b, 40, (data, 256));
 
     drop((views, cpu));
     vvl_clean();
@@ -406,7 +404,7 @@ fn gpu_vk_raw_record_writes_are_found_by_the_sync() {
 // its kind and counts as pending until textures exist.
 #[test]
 fn gpu_vk_texture_views_write_a_null_and_count_pending() {
-    if !in_vk("gpu_vk_texture_views_write_a_null_and_count_pending") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -415,7 +413,7 @@ fn gpu_vk_texture_views_write_a_null_and_count_pending() {
     let data = (base + 0x20000) as u64;
     // A buffer view first, so the slot has something to let go of.
     create_cbv(heap.handle(50), data, 256);
-    assert_eq!(b.heap.title_of(50), range(data, 256));
+    shows(b, 50, (data, 256));
     let before = counts();
     create_placed(
         false,
@@ -469,12 +467,9 @@ fn gpu_vk_texture_views_write_a_null_and_count_pending() {
         (2, 0, 0),
         "{got:?}"
     );
-    assert_eq!(
-        b.heap.title_of(50),
-        None,
-        "the buffer it replaced is let go of"
-    );
+    // The buffer it replaced is let go of.
     assert_eq!(kind_at(50), Some(NullKind::SampledImage));
+    shows_null(b, 50, NullKind::SampledImage);
     assert_eq!(kind_at(51), Some(NullKind::StorageImage));
     drop(heap);
     vvl_clean();
@@ -485,7 +480,7 @@ fn gpu_vk_texture_views_write_a_null_and_count_pending() {
 // and the next one made takes it.
 #[test]
 fn gpu_vk_a_second_view_heap_gets_no_vk_slots() {
-    if !in_vk("gpu_vk_a_second_view_heap_gets_no_vk_slots") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -500,10 +495,10 @@ fn gpu_vk_a_second_view_heap_gets_no_vk_slots() {
     create_cbv(second.handle(1), data, 256);
     let got = since(before);
     assert_eq!((got.extra_heap_writes, got.written), (1, 0), "{got:?}");
-    assert_eq!(b.heap.title_of(1), None);
+    assert_eq!(kind_at(1), None, "the slot was never written");
     // The first heap's slot is another one.
     create_cbv(first.handle(1), data, 256);
-    assert_eq!(b.heap.title_of(1), range(data, 256));
+    shows(b, 1, (data, 256));
     drop(first);
     assert!(!claimed(second.at(), false));
     let third = make_heap(0, 64, true, Some(base + 0x20000 + 0x10000));

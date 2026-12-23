@@ -10,28 +10,17 @@ fn gpu_vk_arenas_import_and_bar_placement_on_the_real_backend() {
     // A over real host memory through `Backend::resolve`, and class C placed
     // by `platform::target` + `BarArena::place` (needs ReBAR; without it
     // `place_class_c` is None and only class A is checked).
-    crate::gate::card("vk_arenas");
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = victory_vk::backend::Config {
-        vvl: false,
-        heap_slots: victory_vk::desc::TITLE_SLOTS,
-        sampler_slots: 4096,
-        compile_threads: 1,
-        cache_dir: dir.path().to_path_buf(),
-        staging_slab: 64 << 20,
-        staging_slabs: 2,
-        fence_slots: 64,
-        device_extra: Default::default(),
-        hdr: None,
-    };
-    let backend: &'static victory_vk::backend::Backend =
-        Box::leak(Box::new(victory_vk::backend::Backend::new(&cfg).unwrap()));
+    if !crate::test_card::in_vk() {
+        return;
+    }
+    let backend = crate::test_card::bare_backend();
     let arenas = Arc::new(Arenas::new());
     arenas.attach(Arc::new(BackendCard::new(backend)));
 
     // Class A: the title's memory, imported when the card names it.
     let mem = victory_vk::platform::host_alloc((8 * MIB) as usize, true).unwrap();
     let at = mem.ptr as usize;
+    crate::test_card::touch(at, mem.len);
     arenas.on_reserved(at, mem.len, A_PROTECT, A_COMMIT);
     arenas.on_committed(at, mem.len);
     assert_eq!(arenas.counters().host_imports, 0);
@@ -45,8 +34,13 @@ fn gpu_vk_arenas_import_and_bar_placement_on_the_real_backend() {
     assert_eq!((c.host_imports, c.host_import_bytes), (1, mem.len as u64));
     assert_eq!(backend.resolver.stats().missed(), 0);
 
-    // Class C: a BarArena at the address `platform::target` found.
-    if let Some(bar) =
+    // Class C: a BarArena at the address `platform::target` found. Not under
+    // wine: `platform::place` reserves the rest of the address space around
+    // the arena, and wine keeps a byte for every reserved page, 32 GB for
+    // 128 TiB (64 MB for each 256 GiB, measured with wine 10.0).
+    if crate::test_card::wine() {
+        crate::test_card::not_checked("class C placement (32 GB of page bookkeeping under wine)");
+    } else if let Some(bar) =
         arenas.place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
     {
         assert_eq!(bar % (64 << 10), 0);
@@ -61,6 +55,7 @@ fn gpu_vk_arenas_import_and_bar_placement_on_the_real_backend() {
         assert!(backend.resolve(&mut snap, bar as u64, Some(4096)).is_ok());
     }
     victory_vk::platform::host_free(mem);
+    crate::test_card::vvl_clean();
 }
 
 #[test]
@@ -70,22 +65,10 @@ fn gpu_vk_heap_slabs_and_dedicated_blocks_import_on_the_real_backend() {
     // name it, a dedicated block has its own import, a freed dedicated block
     // is homeless again. Prints the import times by size (the knob for the
     // slab size).
-    crate::gate::card("vk_heap");
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = victory_vk::backend::Config {
-        vvl: false,
-        heap_slots: victory_vk::desc::TITLE_SLOTS,
-        sampler_slots: 4096,
-        compile_threads: 1,
-        cache_dir: dir.path().to_path_buf(),
-        staging_slab: 64 << 20,
-        staging_slabs: 2,
-        fence_slots: 64,
-        device_extra: Default::default(),
-        hdr: None,
-    };
-    let backend: &'static victory_vk::backend::Backend =
-        Box::leak(Box::new(victory_vk::backend::Backend::new(&cfg).unwrap()));
+    if !crate::test_card::in_vk() {
+        return;
+    }
+    let backend = crate::test_card::bare_backend();
     let arenas = Arc::new(Arenas::new());
     arenas.attach(Arc::new(BackendCard::new(backend)));
     let heap = Heap::with_config(
@@ -135,4 +118,5 @@ fn gpu_vk_heap_slabs_and_dedicated_blocks_import_on_the_real_backend() {
     assert!(backend.resolve(&mut snap, gone.at, Some(0x1000)).is_err());
     assert_eq!(backend.resolver.stats().homeless, before + 1);
     assert_eq!(arenas.counters().host_imports, 3);
+    crate::test_card::vvl_clean();
 }

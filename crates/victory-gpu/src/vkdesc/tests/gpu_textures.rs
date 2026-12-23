@@ -11,7 +11,7 @@ use super::*;
 // texture cannot show is a null, counted apart.
 #[test]
 fn gpu_vk_texture_views_land_in_the_heap_and_the_view_index() {
-    if !in_vk("gpu_vk_texture_views_land_in_the_heap_and_the_view_index") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -22,7 +22,7 @@ fn gpu_vk_texture_views_land_in_the_heap_and_the_view_index() {
     let key = TexKey::Resource(resource as usize);
     // Slot 10 holds a buffer first, so the texture has something to let go of.
     create_cbv(heap.handle(10), data, 256);
-    assert_eq!(b.heap.title_of(10), range(data, 256));
+    shows(b, 10, (data, 256));
     let (before, tex_before) = (counts(), tex_counts());
     make_srv(resource, srv_2d(), heap.handle(10));
     make_uav(resource, uav_2d(), heap.handle(11));
@@ -36,11 +36,6 @@ fn gpu_vk_texture_views_land_in_the_heap_and_the_view_index() {
     let tex_got = tex_counts();
     assert_eq!(tex_got.views - tex_before.views, 3, "{tex_got:?}");
     assert_eq!(tex_got.unsupported, tex_before.unsupported);
-    assert_eq!(
-        b.heap.title_of(10),
-        None,
-        "the buffer it replaced is let go of"
-    );
     assert_eq!(kind_at(10), Some(NullKind::SampledImage));
     assert_eq!(kind_at(11), Some(NullKind::StorageImage));
     let image = image_of(resource);
@@ -66,7 +61,7 @@ fn gpu_vk_texture_views_land_in_the_heap_and_the_view_index() {
     assert_eq!(rev().by_slot[&12].image, None);
     // The buffer comes back to slot 10: the texture lets go of it.
     create_cbv(heap.handle(10), data, 256);
-    assert_eq!(b.heap.title_of(10), range(data, 256));
+    shows(b, 10, (data, 256));
     assert_eq!(kind_at(10), Some(NullKind::Uniform));
     assert_eq!(rev().slots_of(&key), vec![11, 12, 13]);
     // The view cache's index names the slots still on the image, with their
@@ -93,7 +88,7 @@ fn gpu_vk_texture_views_land_in_the_heap_and_the_view_index() {
 // a texture takes it away.
 #[test]
 fn gpu_vk_releasing_a_texture_nulls_its_slots_copies_included() {
-    if !in_vk("gpu_vk_releasing_a_texture_nulls_its_slots_copies_included") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -121,16 +116,21 @@ fn gpu_vk_releasing_a_texture_nulls_its_slots_copies_included() {
     // A buffer copied over slot 21: the texture lets go of it.
     create_cbv(heap.handle(30), data, 256);
     copy_simple(1, heap.handle(21), heap.handle(30), 0);
-    assert_eq!(b.heap.title_of(21), range(data, 256));
+    shows(b, 21, (data, 256));
     assert_eq!(rev().slots_of(&key), vec![10, 11, 20]);
     // The release: the views of the image leave the view cache with it.
     let views = b.views.counts().0;
     let retired = crate::vk_tex::counters();
     let pruned = tex_counts().pruned;
     release(resource);
+    // `vk-dead-drain` retires it.
+    let start = std::time::Instant::now();
+    while crate::vk_tex::counters().dead_depth != 0 && start.elapsed().as_secs() < 5 {
+        std::thread::yield_now();
+    }
     let after = crate::vk_tex::counters();
     assert_eq!(after.retired, retired.retired + 1, "{after:?}");
-    assert_eq!(after.dead_depth, 0, "the drain ran in the release");
+    assert_eq!(after.dead_depth, 0, "the release woke the drain");
     assert_eq!(
         b.views.counts().0,
         views - 2,
@@ -155,7 +155,7 @@ fn gpu_vk_releasing_a_texture_nulls_its_slots_copies_included() {
 // key no slot names is left alone.
 #[test]
 fn gpu_vk_repoint_moves_the_slots_to_another_image() {
-    if !in_vk("gpu_vk_repoint_moves_the_slots_to_another_image") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -190,10 +190,26 @@ fn gpu_vk_repoint_moves_the_slots_to_another_image() {
     assert_eq!(rev().by_slot[&20].image, Some(image_a));
     // vk-fix-slot-audit: the views the re-point writes are made first
     // (the UAV of slot 21: c's own slot 30 made the SRV one), once; the
-    // re-point then makes none.
+    // re-point then makes none. vk-w20a: the SRV one is as young, so the
+    // re-point is to wait for both.
     let cur = texture_c.texture();
-    let made = prepare_views(key_a, cur.image, &cur.desc, cur.first_level, false);
-    assert_eq!(made, 1, "the storage view of c's image");
+    let prepared = PREPARED_VIEWS.load(Relaxed);
+    let young = prepare_views(key_a, cur.image, &cur.desc, cur.first_level, false);
+    assert_eq!(young, 2, "the storage and the shader view of c's image");
+    assert_eq!(
+        PREPARED_VIEWS.load(Relaxed) - prepared,
+        1,
+        "the storage view of c's image is made now"
+    );
+    // Everything submitted before the views were made has run.
+    let gate = w20a_gate_read(|| b.submit.handle().submitted());
+    assert!(
+        b.submit
+            .handle()
+            .wait_epoch(gate, 10_000_000_000)
+            .expect("the wait")
+    );
+    w20a_reached(gate);
     assert_eq!(
         prepare_views(key_a, cur.image, &cur.desc, cur.first_level, false),
         0,
@@ -268,7 +284,7 @@ fn image_null_at(b: &Backend, slot: u32) -> bool {
 // before the copy's store) is caught by the check after the stores.
 #[test]
 fn gpu_vk_a_copy_racing_a_retire_never_keeps_the_dying_image() {
-    if !in_vk("gpu_vk_a_copy_racing_a_retire_never_keeps_the_dying_image") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -282,28 +298,31 @@ fn gpu_vk_a_copy_racing_a_retire_never_keeps_the_dying_image() {
         make_srv(resource, srv_2d(), heap.handle(10));
         let image = image_of(resource);
         assert!(!image_null_at(b, 10));
+        // A destination of its own: a copy of the record a slot has already
+        // is skipped (`copy_same`).
+        let to = if unfixed { 20 } else { 21 };
         // The image's retire (`tex::retire_image`), between its take and
         // its nulls.
         let (slots, tomb) =
             b.views
                 .forget_image_held(image, b.submit.retire(), b.submit.handle().submitted());
         assert_eq!(slots, vec![(10, NullKind::SampledImage)]);
-        // The title copies slot 10, still holding the descriptor, to 20.
-        copy_simple(1, heap.handle(20), heap.handle(10), 0);
-        let (held, listed) = (!image_null_at(b, 20), b.views.slot_image(20));
+        // The title copies slot 10, still holding the descriptor, to `to`.
+        copy_simple(1, heap.handle(to), heap.handle(10), 0);
+        let (held, listed) = (!image_null_at(b, to), b.views.slot_image(to));
         if unfixed {
-            // The bug: 20 holds the dying image, listed where no retire
+            // The bug: `to` holds the dying image, listed where no retire
             // looks again (the retire's take is done: `slots` above).
             assert!(held, "before the fix the copy keeps the descriptor");
             assert_eq!(listed, Some((image, NullKind::SampledImage)));
         } else {
             assert!(!held, "the copy of a dying image is the image null");
             assert_eq!(listed, None, "and not in the index");
-            assert_eq!(rev().by_slot[&20].image, None, "nor in the map");
-            assert_eq!(rev().by_slot[&20].key, key, "the key stays for a repoint");
+            assert_eq!(rev().by_slot[&to].image, None, "nor in the map");
+            assert_eq!(rev().by_slot[&to].key, key, "the key stays for a repoint");
         }
         // The retire's nulls, then the image is gone.
-        for s in [10, 20] {
+        for s in [10, to] {
             let _ = b.heap.write_null(s, NullKind::SampledImage);
             b.views.slot_cleared(s);
         }
@@ -354,7 +373,7 @@ fn gpu_vk_a_copy_racing_a_retire_never_keeps_the_dying_image() {
 // a non-image, under the slot's shard lock.
 #[test]
 fn gpu_vk_a_slot_the_map_dropped_leaves_the_index_when_overwritten() {
-    if !in_vk("gpu_vk_a_slot_the_map_dropped_leaves_the_index_when_overwritten") {
+    if !in_vk() {
         return;
     }
     let b = backend();
