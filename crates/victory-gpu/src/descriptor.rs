@@ -3274,7 +3274,7 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    let view = View::Shader(resource as usize, words(desc));
+    let view = View::Shader(resource as usize, object_view_words(desc, false));
     create_pinned(handle, &view);
     record(handle, view);
 }
@@ -3287,7 +3287,11 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    let view = View::Unordered(resource as usize, counter as usize, words(desc));
+    let view = View::Unordered(
+        resource as usize,
+        counter as usize,
+        object_view_words(desc, true),
+    );
     create_pinned(handle, &view);
     record(handle, view);
 }
@@ -3334,6 +3338,15 @@ fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16
         unordered,
         placed_normalize(),
     ))
+}
+
+/// The description of a view of a resource object, with the words its kind
+/// does not use set to zero as a placed one's are ([`placed_view_words`]).
+fn object_view_words(desc: *const [u32; 10], unordered: bool) -> Option<[u32; 10]> {
+    let mut whole = [0; 16];
+    whole[..10].copy_from_slice(&words(desc)?);
+    let whole = victory_decode::view::placed_view_words(whole, unordered, placed_normalize());
+    whole.first_chunk().copied()
 }
 
 /// Wave H14e: single cached gate combining the four immutable env switches
@@ -3863,6 +3876,46 @@ mod tests {
         tex[3] = 0;
         (tex[8], tex[9]) = (0, 0);
         assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
+    }
+
+    /// The same of views of a resource object: a description that differs in
+    /// unused words only is the entry made before (each was a new one, kept
+    /// until the resource went).
+    #[test]
+    fn views_of_a_resource_ignore_unused_view_words() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let null: This = std::ptr::null();
+        let (texture, counter) = (0x7e57_4000_0000usize as This, 0x7e57_4100_0000usize as This);
+        // A 2D view uses words 4-7 of a shader view, 2-3 of an unordered one.
+        let srv = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+        let uav = [28, 4, 1, 0, 0, 0, 0, 0, 0, 0];
+        let shader = View::Shader(texture as usize, Some(srv));
+        let unordered = View::Unordered(texture as usize, counter as usize, Some(uav));
+        for noise in [0, 1, 0xdead_beef] {
+            let (mut s, mut u) = (srv, uav);
+            for w in [3, 8, 9] {
+                s[w] = noise;
+            }
+            u[4..].fill(noise);
+            create_srv(null, texture, &s, handle);
+            let first = slot;
+            assert_eq!(view(handle), Some(shader.clone()));
+            create_uav(null, texture, counter, &u, handle);
+            assert_eq!(view(handle), Some(unordered.clone()));
+            create_srv(null, texture, &srv, handle);
+            assert_eq!(slot, first);
+        }
+        assert_eq!(views_read().by_resource[&(texture as usize)].len(), 2);
+        // A used word still counts, and no description is one of its own.
+        let mut other = srv;
+        other[5] = 2;
+        create_srv(null, texture, &other, handle);
+        create_srv(null, texture, std::ptr::null(), handle);
+        assert_eq!(view(handle), Some(View::Shader(texture as usize, None)));
+        assert_eq!(views_read().by_resource[&(texture as usize)].len(), 4);
+        forget(texture as usize);
+        forget(counter as usize);
     }
     use crate::object::{S_OK, slot};
 
