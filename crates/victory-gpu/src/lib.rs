@@ -653,6 +653,8 @@ mod vkq;
 // accessors are the seam the P5 recorder calls; until it does, only tests do.
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+pub use texback::on_landed as on_texture_landed;
 #[cfg(feature = "vk")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vkpipe;
