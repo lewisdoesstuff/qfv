@@ -240,58 +240,74 @@ impl Textures {
         *stale && t.last.get().is_none()
     }
 
-    /// WP-M28: a heap slot names texture `id` of `key` for the first time
-    /// (vkdesc, after it let go of its reverse map; callable with no vkdesc
-    /// lock held). A stale texture is live again: its source is guarded
-    /// again, **then** every subresource is queued, so the next release's
-    /// walk uploads them all before the list that reads them is handed
-    /// (vkdesc's sync of the title's slot writes comes before that release).
-    /// Any other texture: nothing.
+    /// A heap slot names texture `id` of `key` for the first time (vkdesc,
+    /// after it let go of its reverse map; callable with no vkdesc lock
+    /// held): [`Self::named`], if the id is a texture of that key in the
+    /// tables. One that is not may be unlinked (`vk_tex/retire.rs`): its
+    /// relink makes up for this call.
+    pub(crate) fn on_named_with(&self, key: TexKey, id: u64) {
+        let t = u32::try_from(id)
+            .ok()
+            .and_then(|i| self.by_id(TextureId(i)));
+        if let Some(t) = t.filter(|t| t.key == key) {
+            self.named(&t);
+        }
+    }
+
+    /// A heap slot names `t`. One held small may grow back (presence
+    /// decides, at the next step).
+    ///
+    /// WP-M28: a stale one is live again: its source is guarded again,
+    /// **then** every subresource is queued, so the next release's walk
+    /// uploads them all before the list that reads them is handed (vkdesc's
+    /// sync of the title's slot writes comes before that release).
     ///
     /// The stale lock is held across the re-arm and the queueing, and `table`
     /// is taken under it (stale → `table`, as the decision's); nothing that
     /// holds `table` takes the stale lock. The card's re-arm is called with
     /// `table` not held.
-    pub(crate) fn on_named_with(&self, key: TexKey, id: u64) {
+    pub(super) fn named(&self, t: &VkTexture) {
+        let tid = t.texture_id();
+        if super_shrink_on() && t.held_small.swap(false, Relaxed) {
+            self.counts.super_named.fetch_add(1, Relaxed);
+            lock(&self.resid).recompute.insert(tid);
+        }
+        if !self.stale_on.load(Relaxed) {
+            return;
+        }
         let Some(card) = self.card.get() else {
             return;
         };
-        let Some(t) = u32::try_from(id)
-            .ok()
-            .and_then(|i| self.by_id(TextureId(i)))
-        else {
-            return;
-        };
-        if t.key != key {
-            return;
-        }
         t.superseded_unslotted.store(false, Relaxed);
         let mut stale = lock(&t.stale);
         if !*stale {
             return;
         }
-        *stale = false;
-        self.counts.stale_now.fetch_sub(1, Relaxed);
-        self.counts.named_stale.fetch_add(1, Relaxed);
-        let tid = t.texture_id();
         let cur = t.texture();
-        if let Some(src) = cur.desc.source.as_ref() {
+        let n = if let Some(src) = cur.desc.source.as_ref() {
             card.resume_source(tid, src);
+            src.subresources.len() as u32
         } else {
             card.rearm_source(tid);
-        }
-        let n = cur
-            .desc
-            .source
-            .as_ref()
-            .map_or(0, |s| s.subresources.len() as u32);
-        if n > 0 {
+            0
+        };
+        {
             let mut table = lock(&self.table);
-            // Released meanwhile: the entry would outlive the texture.
-            if table.by_id.contains_key(&tid) {
+            // Out of the tables since the caller looked it up: it stays
+            // stale. Released, `release` takes it out of the gauge (an entry
+            // in `pending` would outlive it); unlinked, the relink comes
+            // here again. Live with nothing queued, it would keep its old
+            // image.
+            if !table.by_id.contains_key(&tid) {
+                return;
+            }
+            if n > 0 {
                 table.pending.entry(tid).or_default().extend(0..n);
             }
         }
+        *stale = false;
+        self.counts.stale_now.fetch_sub(1, Relaxed);
+        self.counts.named_stale.fetch_add(1, Relaxed);
     }
 
     /// WP-M25: a dirty texture in a release's plan, and whether a newer live
@@ -316,22 +332,7 @@ pub(crate) fn stale_on() -> bool {
 /// WP-M28: heap slot writes (vkdesc, after its reverse-map lock is let go)
 /// tell the table that a slot now names texture `texture_id` of `key` for the
 /// first time (a first slot, another texture of the key, a copy's new entry).
-/// A stale texture is made live again. Off: returns at once.
+/// A stale texture is made live again.
 pub(crate) fn on_named(key: TexKey, texture_id: u64) {
-    let t = global();
-    if super_shrink_on()
-        && let Some(v) = u32::try_from(texture_id)
-            .ok()
-            .and_then(|i| t.by_id(TextureId(i)))
-        && v.key == key
-        && v.held_small.swap(false, Relaxed)
-    {
-        // Named again: it may grow back (presence decides, next step).
-        t.counts.super_named.fetch_add(1, Relaxed);
-        lock(&t.resid).recompute.insert(v.texture_id());
-    }
-    if !t.stale_on.load(Relaxed) {
-        return;
-    }
-    t.on_named_with(key, texture_id);
+    global().on_named_with(key, texture_id);
 }
