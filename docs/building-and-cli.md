@@ -110,6 +110,9 @@ Common switches:
 | `VICTORY_RENDERDOC=<dll>` | Load RenderDoc into the process |
 | `VICTORY_BENCH=<route file>` | Scripted benchmark route with per-segment frame statistics |
 
+Switches that change the title's own code for speed (all off by default) are in
+[title-hooks.md](title-hooks.md).
+
 Most other switches are named and documented where the code reads them—search
 for the `VICTORY_` prefix. Required Vulkan 1.4 device extensions are listed in
 `WANTED` inside `crates/victory-vk/src/device.rs`.

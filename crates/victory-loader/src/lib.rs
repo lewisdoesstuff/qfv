@@ -26,6 +26,7 @@
 pub mod after_scripts;
 #[cfg(windows)]
 mod console_insn;
+#[cfg(windows)]
 mod crash;
 pub mod frame_rate;
 pub mod heap_feed_hook;
@@ -52,6 +53,9 @@ pub mod streamed_wcheap_hooks;
 mod threads;
 #[cfg(windows)]
 mod thunks;
+/// Hooks in the title's own calls, for speed (all off by default).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod title_hooks;
 #[cfg(windows)]
 mod tls;
 pub mod ultrawide;

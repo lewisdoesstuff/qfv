@@ -395,51 +395,57 @@ pub fn run(
         // announces each range it hands out.
         if victory_gpu::heap_feed::wanted() {
             let (head, slots, mask) = victory_gpu::heap_feed::ring_addrs();
-            // SAFETY: as above; the ring is a process-lifetime static.
-            let done = unsafe {
-                victory_loader::heap_feed_hook::install(image.base(), size, head, slots, mask)
-            };
-            victory_gpu::heap_feed::said(
-                victory_loader::heap_feed_hook::BUMP.what,
-                &format!("{done:?}"),
-            );
-            // The pool's second bump (16-byte aligned; run 1632's missed
-            // descriptor slots).
-            // SAFETY: as above.
-            let done = unsafe {
-                victory_loader::heap_feed_hook::install_bump16(
-                    image.base(),
-                    size,
-                    head,
-                    slots,
-                    mask,
-                )
-            };
-            victory_gpu::heap_feed::said(
-                victory_loader::heap_feed_hook::BUMP16.what,
-                &format!("{done:?}"),
-            );
-            // Each fresh page's 0x18-byte header (the bumps never hand it
-            // out; VICTORY_VK_HEAP_FEED_PAGE=whole: the page whole), in both
-            // contexts' page takes.
-            let whole = victory_gpu::heap_feed::page_whole();
-            for site in [
-                &victory_loader::heap_feed_hook::TAKE_GFX,
-                &victory_loader::heap_feed_hook::TAKE_COMPUTE,
-            ] {
+            if victory_loader::title_hooks::pool_close::asked() {
+                // Published when a list is closed instead (put in with the
+                // other title hooks below).
+                victory_loader::title_hooks::pool_close::feed(head, slots, mask);
+            } else {
+                // SAFETY: as above; the ring is a process-lifetime static.
+                let done = unsafe {
+                    victory_loader::heap_feed_hook::install(image.base(), size, head, slots, mask)
+                };
+                victory_gpu::heap_feed::said(
+                    victory_loader::heap_feed_hook::BUMP.what,
+                    &format!("{done:?}"),
+                );
+                // The pool's second bump (16-byte aligned; run 1632's missed
+                // descriptor slots).
                 // SAFETY: as above.
                 let done = unsafe {
-                    victory_loader::heap_feed_hook::install_take(
+                    victory_loader::heap_feed_hook::install_bump16(
                         image.base(),
                         size,
-                        site,
                         head,
                         slots,
                         mask,
-                        whole,
                     )
                 };
-                victory_gpu::heap_feed::said(site.what, &format!("{done:?}"));
+                victory_gpu::heap_feed::said(
+                    victory_loader::heap_feed_hook::BUMP16.what,
+                    &format!("{done:?}"),
+                );
+                // Each fresh page's 0x18-byte header (the bumps never hand it
+                // out; VICTORY_VK_HEAP_FEED_PAGE=whole: the page whole), in both
+                // contexts' page takes.
+                let whole = victory_gpu::heap_feed::page_whole();
+                for site in [
+                    &victory_loader::heap_feed_hook::TAKE_GFX,
+                    &victory_loader::heap_feed_hook::TAKE_COMPUTE,
+                ] {
+                    // SAFETY: as above.
+                    let done = unsafe {
+                        victory_loader::heap_feed_hook::install_take(
+                            image.base(),
+                            size,
+                            site,
+                            head,
+                            slots,
+                            mask,
+                            whole,
+                        )
+                    };
+                    victory_gpu::heap_feed::said(site.what, &format!("{done:?}"));
+                }
             }
             // The pool's globals, for the check's page offsets.
             victory_gpu::heap_feed::set_pool_globals(
@@ -608,6 +614,32 @@ pub fn run(
         // SAFETY: as above; the build, its functions and the sites' bytes
         // are checked before anything is written.
         unsafe { victory_loader::mapdata_guard::install_asked(image.base(), size, hash.as_str()) };
+        // Hooks in the title's own calls, for speed (docs/title-hooks.md;
+        // each off without its switch, VICTORY_TITLE_HOOKS=parity asks for
+        // all that keep the picture). Before the spin fixes, which leave a
+        // lock that is hooked already alone.
+        // SAFETY: as above; the build, and every place's bytes, are checked
+        // before anything is written.
+        unsafe {
+            victory_loader::title_hooks::install_asked(
+                image.base(),
+                size,
+                hash.as_str(),
+                victory_gpu::ab_switched,
+            )
+        };
+        if victory_gpu::heap_feed::wanted() && victory_loader::title_hooks::pool_close::asked() {
+            let hook = &victory_loader::title_hooks::pool_close::HOOK;
+            let done = if victory_loader::title_hooks::installed().contains(&hook.name) {
+                "Done"
+            } else {
+                "left out"
+            };
+            victory_gpu::heap_feed::said(hook.what, done);
+        }
+        if victory_loader::title_hooks::wave_shadow::wanted() {
+            victory_gpu::on_texture_landed(victory_loader::title_hooks::wave_shadow::landed);
+        }
         // Wave D: the title's lock and job-queue pop spin politely
         // (VICTORY_TITLE_SPINFIX, on; tequila 6995186). Last, after every
         // other patch: each site is checked by its functions' hashes.

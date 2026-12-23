@@ -6,6 +6,11 @@
 //! another index. Every such load is turned into a call to a thunk that
 //! yields `&array[index]` instead, and the image's `_tls_index` (which CRT
 //! code does read, and adds to the array pointer) is set to 0.
+//!
+//! `VICTORY_HOOK_TLS_INLINE=1` ([`inline`]) has each load read the answer from
+//! a slot of the thread's own instead, with no call. The title has 53,246 such
+//! loads, one for every 500 of its instructions, in its allocator, its
+//! lock and its render calls among others.
 
 use std::ffi::c_void;
 
@@ -56,7 +61,11 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     if index == 0 {
         return Ok(0);
     }
-    let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
+    let inline = inline::prepare(index);
+    let thunks = match inline {
+        Some(_) => 0,
+        None => thunks(near(base, info.size_of_image as usize, 4096)?, index)?,
+    };
     let mut patched = 0;
     for section in info
         .sections
@@ -75,7 +84,10 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         }
         // SAFETY: writable now, and no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-        patched += patch(code, start, thunks);
+        patched += match inline {
+            Some(load) => patch(code, |_, rex, modrm| load.code(rex, modrm)),
+            None => patch(code, |i, rex, modrm| call(start + i, thunks, rex, modrm)),
+        };
         // SAFETY: restoring the protection we changed; flushing our own code.
         unsafe {
             VirtualProtect(start as _, len, old, &mut old);
@@ -84,19 +96,28 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     }
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
-    tracing::info!(index, patched, "static TLS redirected");
+    tracing::info!(
+        index,
+        patched,
+        inline = inline.is_some(),
+        "static TLS redirected"
+    );
     Ok(patched)
 }
 
-/// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
-/// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`.
-fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
+/// The register that a load's REX and ModRM name.
+fn register(rex: u8, modrm: u8) -> usize {
+    usize::from((modrm >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 }
+}
+
+/// Rewrites each `mov r64, gs:[0x58]` in `code` as what `with` gives for its
+/// offset, REX and ModRM.
+fn patch(code: &mut [u8], with: impl Fn(usize, u8, u8) -> [u8; LOAD_LEN]) -> usize {
     let mut count = 0;
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {
         let c = &code[i..i + LOAD_LEN];
         let rex = c[1];
-        let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
         // shortcut: a byte match, not a decode. In the title all
         // 53,246 hits are instruction starts and none is missed (checked
         // against a full disassembly); decode .text if a title shows one.
@@ -105,12 +126,10 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
             && c[2] == 0x8B
             && c[3] & 0xC7 == 0x04
             && c[4..] == [0x25, 0x58, 0, 0, 0]
-            && reg != 4
+            && register(rex, c[3]) != 4
         {
-            let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
-            code[i] = 0xE8;
-            code[i + 1..i + 5].copy_from_slice(&(rel as i32).to_le_bytes());
-            code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
+            let new = with(i, rex, c[3]);
+            code[i..i + LOAD_LEN].copy_from_slice(&new);
             count += 1;
             i += LOAD_LEN;
         } else {
@@ -118,6 +137,149 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
         }
     }
     count
+}
+
+/// `call thunks[r]; nop4` for the load at address `at`. `thunks` must be
+/// within 2 GiB of it.
+fn call(at: usize, thunks: usize, rex: u8, modrm: u8) -> [u8; LOAD_LEN] {
+    let to = thunks + register(rex, modrm) * THUNK_SIZE;
+    let rel = (to as i64 - (at + 5) as i64) as i32;
+    let mut c = [0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x40, 0x00];
+    c[1..5].copy_from_slice(&rel.to_le_bytes());
+    c
+}
+
+/// Every thread has 64 slots in its own environment block for `TlsAlloc`.
+/// Two of them stand in for the TLS array:
+///
+/// ```text
+/// slot b: the title's TLS block of this thread
+/// slot a: the address of slot b
+/// ```
+///
+/// `mov r, gs:[slot a]` then gives an array of one entry, whose entry 0 is
+/// the title's block: what the title's load gave on the console. It is the
+/// load that the title has, with another displacement: the same length, no
+/// flag, no stack, no call.
+///
+/// Slot b holds the block and not its place in the array, because Windows may
+/// move the array when a DLL is loaded. The block stays for the thread's life.
+///
+/// The slots are filled before any title code runs on a thread
+/// ([`this_thread`], from our TLS callback, which runs the title's own
+/// ones after it), and for the threads that exist when the image is mapped.
+pub(crate) mod inline {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use windows_sys::Win32::System::Threading::{TlsAlloc, TlsFree};
+
+    use super::LOAD_LEN;
+
+    /// The thread environment block: the TLS array, and the 64 slots.
+    const TEB_TLS_ARRAY: usize = 0x58;
+    const TEB_SLOTS: usize = 0x1480;
+    const TEB_SLOTS_LEN: u32 = 64;
+
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static ARRAY_SLOT: AtomicU32 = AtomicU32::new(0);
+    static BLOCK_SLOT: AtomicU32 = AtomicU32::new(0);
+    static INDEX: AtomicU32 = AtomicU32::new(0);
+
+    /// How a load reads the title's TLS.
+    #[derive(Clone, Copy)]
+    pub(super) struct Load {
+        /// Offset of slot a in the thread environment block.
+        at: u32,
+    }
+
+    impl Load {
+        /// `mov r64, gs:[at]` for the register that `rex` and `modrm` name.
+        pub(super) fn code(self, rex: u8, modrm: u8) -> [u8; LOAD_LEN] {
+            let mut c = [0x65, rex, 0x8B, modrm, 0x25, 0, 0, 0, 0];
+            c[5..].copy_from_slice(&self.at.to_le_bytes());
+            c
+        }
+    }
+
+    /// Takes two slots and fills them for every thread, if the switch asks for
+    /// it. `None`: the loads go through thunks.
+    pub(super) fn prepare(index: u32) -> Option<Load> {
+        if !crate::title_hooks::parity_asked("VICTORY_HOOK_TLS_INLINE") {
+            return None;
+        }
+        match arm(index) {
+            Ok(load) => Some(load),
+            Err(why) => {
+                tracing::warn!("title hook tls-inline: {why}; the loads go through thunks");
+                None
+            }
+        }
+    }
+
+    pub(super) fn arm(index: u32) -> Result<Load, &'static str> {
+        // SAFETY: takes two of the process's slots.
+        let (a, b) = unsafe { (TlsAlloc(), TlsAlloc()) };
+        if a.max(b) >= TEB_SLOTS_LEN {
+            for slot in [a, b] {
+                // SAFETY: taken above; one that was not is refused.
+                unsafe { TlsFree(slot) };
+            }
+            return Err("no slot left in the thread environment block");
+        }
+        ARRAY_SLOT.store(a, Ordering::Relaxed);
+        BLOCK_SLOT.store(b, Ordering::Relaxed);
+        INDEX.store(index, Ordering::Relaxed);
+        // From here on every new thread fills its own.
+        ARMED.store(true, Ordering::SeqCst);
+        crate::threads::each_environment(|teb| {
+            // SAFETY: the environment block of a thread of this process.
+            unsafe { fill(teb) }
+        })?;
+        Ok(Load {
+            at: TEB_SLOTS as u32 + 8 * a,
+        })
+    }
+
+    /// This thread's slots, before title code can run on it.
+    pub(crate) fn this_thread() {
+        if ARMED.load(Ordering::SeqCst) {
+            let teb: usize;
+            // SAFETY: `gs:[30h]` is the thread environment block's address.
+            unsafe {
+                std::arch::asm!("mov {}, gs:[0x30]", out(reg) teb,
+                    options(nostack, readonly, preserves_flags));
+                fill(teb);
+            }
+        }
+    }
+
+    /// What slot a of this thread holds.
+    #[cfg(test)]
+    pub(super) fn slot_a() -> usize {
+        // SAFETY: a slot taken with `TlsAlloc`.
+        let value = unsafe {
+            windows_sys::Win32::System::Threading::TlsGetValue(ARRAY_SLOT.load(Ordering::Relaxed))
+        };
+        value as usize
+    }
+
+    /// # Safety
+    /// `teb` is the environment block of a live thread of this process.
+    unsafe fn fill(teb: usize) {
+        let [a, b, index] =
+            [&ARRAY_SLOT, &BLOCK_SLOT, &INDEX].map(|v| v.load(Ordering::Relaxed) as usize);
+        // SAFETY: the caller's promise. An array that is there has a block for
+        // every mapped image.
+        unsafe {
+            let array = *((teb + TEB_TLS_ARRAY) as *const *const usize);
+            if array.is_null() {
+                return; // Not started yet: it fills its own.
+            }
+            let slot = |n: usize| (teb + TEB_SLOTS + 8 * n) as *mut usize;
+            slot(b).write_volatile(*array.add(index));
+            slot(a).write_volatile(slot(b) as usize);
+        }
+    }
 }
 
 /// Fills `block` with one thunk per register: `mov r, gs:[0x58];
@@ -153,9 +315,9 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
     Ok(block as usize)
 }
 
-/// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
-/// title code calls into it for the life of the process.
-fn near(base: usize, size: usize) -> Result<*mut u8> {
+/// `len` writable bytes within `rel32` reach of `[base, base + size)`. Leaked:
+/// title code calls into them for the life of the process.
+pub(crate) fn near(base: usize, size: usize, len: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
     // The search spans 1 GiB each side, so every call site stays in reach.
     if size >= 1 << 30 {
@@ -172,7 +334,7 @@ fn near(base: usize, size: usize) -> Result<*mut u8> {
             let p = unsafe {
                 VirtualAlloc(
                     hint as *const c_void,
-                    4096,
+                    len,
                     MEM_COMMIT | MEM_RESERVE,
                     PAGE_READWRITE,
                 )
@@ -199,8 +361,65 @@ mod tests {
 
     #[test]
     fn loads_become_calls_that_yield_the_title_slot() {
-        let page = near(tls_array as *const () as usize, 0).unwrap();
-        let thunks = thunks(near(page as usize, 4096).unwrap(), 3).unwrap();
+        let page = near(tls_array as *const () as usize, 0, 4096).unwrap();
+        let thunks = thunks(near(page as usize, 4096, 4096).unwrap(), 3).unwrap();
+        returned_by_each_load(page, |i, rex, modrm| {
+            (
+                call(page as usize + i, thunks, rex, modrm),
+                tls_array() + 3 * 8,
+            )
+        });
+    }
+
+    /// The loads read slot a, whose array of one entry holds the block: on
+    /// this thread, on one that was there before the slots were taken, and on
+    /// one that starts after.
+    #[test]
+    fn inline_loads_yield_an_array_of_the_titles_block() {
+        use std::sync::mpsc::channel;
+        // Our own image's TLS stands in for the title's.
+        unsafe extern "C" {
+            static _tls_index: u32;
+        }
+        // SAFETY: the linker's word, set when the image was mapped.
+        let index = unsafe { _tls_index };
+        // Entry 0 of the array in slot a, and the block it should be.
+        let both = move || {
+            // SAFETY: the array has every image's block; slot a is filled.
+            unsafe {
+                (
+                    *(inline::slot_a() as *const usize),
+                    *((tls_array() + 8 * index as usize) as *const usize),
+                )
+            }
+        };
+        let (ready, is_ready) = channel::<()>();
+        let (go, wait) = channel::<()>();
+        let before = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            wait.recv().unwrap();
+            both()
+        });
+        is_ready.recv().unwrap();
+        let load = inline::arm(index).unwrap();
+        let page = near(tls_array as *const () as usize, 0, 4096).unwrap();
+        returned_by_each_load(page, |_, rex, modrm| {
+            (load.code(rex, modrm), inline::slot_a())
+        });
+        go.send(()).unwrap();
+        let after = std::thread::spawn(both);
+        for (entry, block) in [both(), before.join().unwrap(), after.join().unwrap()] {
+            assert_ne!(block, 0);
+            assert_eq!(entry, block);
+        }
+    }
+
+    /// Runs a load into rax, r8 and r12, rewritten as `with` says (the bytes,
+    /// and what the load then gives).
+    fn returned_by_each_load(
+        page: *mut u8,
+        with: impl Fn(usize, u8, u8) -> ([u8; LOAD_LEN], usize),
+    ) {
         // (before the load, REX, ModRM, after the load): each case returns
         // the loaded register in rax; r12 is saved, being callee-saved.
         let cases: [(&[u8], u8, u8, &[u8]); 3] = [
@@ -220,13 +439,19 @@ mod tests {
             // SAFETY: the page is ours and writable.
             let bytes = unsafe { std::slice::from_raw_parts_mut(page, code.len()) };
             bytes.copy_from_slice(&code);
-            assert_eq!(patch(bytes, page as usize, thunks), 1);
+            let given = std::cell::Cell::new(0);
+            let patched = patch(bytes, |i, rex, modrm| {
+                let (code, gives) = with(i, rex, modrm);
+                given.set(gives);
+                code
+            });
+            assert_eq!(patched, 1);
             let mut old = 0;
             // SAFETY: our page, made executable to run the patched code.
             unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
             // SAFETY: the page holds the patched load and a return.
             let f: extern "system" fn() -> usize = unsafe { std::mem::transmute(page) };
-            assert_eq!(f(), tls_array() + 3 * 8, "REX {rex:#x} ModRM {modrm:#x}");
+            assert_eq!(f(), given.get(), "REX {rex:#x} ModRM {modrm:#x}");
             // SAFETY: our page again.
             unsafe { VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut old) };
         }
