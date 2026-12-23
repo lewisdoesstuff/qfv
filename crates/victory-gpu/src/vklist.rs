@@ -92,8 +92,6 @@ pub(crate) mod e5_targets;
 pub(crate) mod fg;
 /// PresentX: the flip into the title's window and the capture (P8).
 pub(crate) mod flip;
-/// How long a draw waits for a pipeline that is still being made.
-mod gfx_wait;
 /// Depth clears held for a following `RESUMMARIZE_HTILE` (the mirror, 12-19).
 pub(crate) mod held_clear;
 /// `VICTORY_VK_MESH_YZ_AUDIT`: which mesh programs run X-only indirect records.
@@ -7145,25 +7143,12 @@ fn wait_ticket_kind(b: &Backend, ticket: Ticket, graphics: bool) -> Result<Pipel
     }
     let mut budget = BUDGET.get().unwrap_or_else(|| WaitBudget::new(start));
     let mut limit = budget.allowed(start);
-    let one = if graphics { gfx_wait_limit() } else { None };
-    // A draw's pipeline is waited for in vain only once (`gfx_wait`).
-    let once = one.filter(|_| gfx_wait::on());
-    if let Some(one) = once {
-        if b.compile.gave_up(ticket) && b.compile.get(ticket).is_none() {
-            return Err(Wait::Busy);
-        }
-        limit = limit.min(gfx_wait::allowed(b.compile.frame(), one));
-    } else if let Some(one) = one {
-        limit = limit.min(one);
+    if graphics && let Some(g) = gfx_wait_limit() {
+        limit = limit.min(g);
     }
     let r = wait_ticket_for(b, ticket, start, Some(limit));
     budget.spend(start.elapsed());
     BUDGET.set(Some(budget));
-    if let Some(one) = once
-        && gfx_wait::waited(limit >= one, !matches!(r, Err(Wait::Busy)))
-    {
-        b.compile.give_up(ticket);
-    }
     r
 }
 

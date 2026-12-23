@@ -1035,8 +1035,7 @@ struct Slot {
     /// Raw `vk::Pipeline` handle of the live compute / opt / monolithic
     /// pipeline (`0` if not yet built or currently evicted).
     live_opt: AtomicU64,
-    /// The age clock's stamp ([`Shared::age`]) when a recording last asked
-    /// for this slot.
+    /// Last presented frame that bound/retrieved this slot.
     last_used: AtomicU64,
     /// A recording asked for this slot's pipeline at least once
     /// ([`evict_unused_frames_of`]).
@@ -1048,9 +1047,6 @@ struct Slot {
     evicted: AtomicBool,
     /// Prevents duplicate urgent recreate jobs when multiple threads call `get`.
     recreating: AtomicBool,
-    /// A draw waited for this slot's pipeline as long as a draw may, and
-    /// went without it ([`CompilePool::give_up`]). Cleared by a publish.
-    gave_up: AtomicBool,
     /// Spec used to recreate an evicted pipeline from `VkPipelineCache`.
     recreate: OnceLock<RecreateSpec>,
     /// Set once `fast` was moved into `Shared::retire_fast`, so `teardown`
@@ -1432,12 +1428,6 @@ struct Shared {
     queues: Mutex<Queues>,
     /// Latest presented frame number, updated by `CompilePool::on_frame`.
     frame: AtomicU64,
-    /// The clock evictions go by: the stamp of [`super::age`]'s last tick,
-    /// or of the frame number with `VICTORY_VK_PIPE_AGE_CLOCK=0`.
-    age: AtomicU64,
-    /// Different pipelines asked for since the clock's last tick.
-    age_used: AtomicU64,
-    age_clock: Mutex<super::age::AgeClock>,
     /// Superseded `slot.fast` pipelines awaiting deferred `vkDestroyPipeline`:
     /// `(published_at_frame, handle)`.
     retire_fast: Mutex<Vec<(u64, vk::Pipeline)>>,
@@ -1479,7 +1469,6 @@ impl Shared {
     fn publish(&self, id: u64, r: Result<Pipeline>) {
         if let Some(slot) = self.slot(id) {
             let _ = slot.fast.set(r);
-            slot.gave_up.store(false, Ordering::Release);
         }
         self.wake();
     }
@@ -1492,12 +1481,10 @@ impl Shared {
                 slot.evictable.store(true, Ordering::Release);
             }
             let f = self.frame.load(Ordering::Acquire);
-            slot.last_used
-                .store(self.age.load(Ordering::Relaxed), Ordering::Relaxed);
+            slot.last_used.store(f, Ordering::Relaxed);
             let prev = slot.live_opt.swap(p.pipeline.as_raw(), Ordering::AcqRel);
             slot.evicted.store(false, Ordering::Release);
             slot.recreating.store(false, Ordering::Release);
-            slot.gave_up.store(false, Ordering::Release);
             if prev != 0 {
                 lock(&self.retire_fast).push((f, vk::Pipeline::from_raw(prev)));
             }
@@ -1783,9 +1770,6 @@ impl CompilePool {
             primed: Mutex::new(PrimeSeen::default()),
             queues: Mutex::new(Queues::default()),
             frame: AtomicU64::new(0),
-            age: AtomicU64::new(0),
-            age_used: AtomicU64::new(0),
-            age_clock: Mutex::default(),
             retire_fast: Mutex::new(Vec::new()),
             trimmed_fast: AtomicU64::new(0),
             trimmed_libs: AtomicU64::new(0),
@@ -2005,11 +1989,15 @@ impl CompilePool {
         let slot = self.shared.slot(t.0)?;
         let raw = slot.live_opt.load(Ordering::Acquire);
         if raw != 0 {
-            let now = self.shared.age.load(Ordering::Relaxed);
-            if super::age::ask(&slot.last_used, now, &self.shared.age_used)
-                && !slot.asked.load(Ordering::Relaxed)
-            {
-                slot.asked.store(true, Ordering::Relaxed);
+            let f = self.shared.frame.load(Ordering::Relaxed);
+            // H23: stored only when it changes. Every recording thread asks
+            // for the same hot pipelines all frame; a store each time moved
+            // the slot's cache line between their cores for the same value.
+            if slot.last_used.load(Ordering::Relaxed) != f {
+                slot.last_used.store(f, Ordering::Relaxed);
+                if !slot.asked.load(Ordering::Relaxed) {
+                    slot.asked.store(true, Ordering::Relaxed);
+                }
             }
             if let Some(&meta) = slot.opt_meta.get() {
                 return Some(Ok(meta.with_handle(vk::Pipeline::from_raw(raw))));
@@ -2049,28 +2037,6 @@ impl CompilePool {
         sh.urgent_work.notify_one();
         sh.wake_general_for_urgent();
         Some(at)
-    }
-
-    /// A draw has waited for `t` as long as a draw may and goes without it:
-    /// later asks need not wait again ([`gave_up`](Self::gave_up)) until the
-    /// pipeline is made.
-    pub fn give_up(&self, t: Ticket) {
-        if let Some(slot) = self.shared.slot(t.0) {
-            slot.gave_up.store(true, Ordering::Release);
-        }
-    }
-
-    /// Whether a draw has already waited its time for `t`, which is still
-    /// not made.
-    pub fn gave_up(&self, t: Ticket) -> bool {
-        self.shared
-            .slot(t.0)
-            .is_some_and(|slot| slot.gave_up.load(Ordering::Acquire))
-    }
-
-    /// The last presented frame's number.
-    pub fn frame(&self) -> u64 {
-        self.shared.frame.load(Ordering::Relaxed)
     }
 
     /// W39-2: sleeps a recording waiting for a pipeline for up to `d`, or
@@ -2239,32 +2205,13 @@ impl CompilePool {
                 EVICT_UNUSED_FRAMES_DEFAULT
             },
         );
-        // The ages are frames of play, not of a menu at 1,000 fps.
-        let (cool_at, evict_at) = if super::age::on() {
-            let now = Instant::now();
-            let mut clock = lock(&sh.age_clock);
-            if clock.due(now) {
-                let t = clock.tick(now, sh.age_used.swap(0, Ordering::Relaxed));
-                sh.age.store(t.stamp, Ordering::Relaxed);
-                (Some(t.paced), t.scene)
-            } else {
-                (None, None)
-            }
-        } else {
-            sh.age
-                .store(super::age::stamp(frame, frame), Ordering::Relaxed);
-            (Some(frame), Some(frame))
-        };
-        let whole_second = |t: &u64| *t > 0 && *t % 60 == 0;
         // `VICTORY_VK_SPIRV_DROP`: the words of stages no pipeline was made
         // from for a while are let go (`keep`; one pass, no reads).
-        if let Some(at) = cool_at.filter(whole_second) {
-            super::keep::cool(at);
+        if frame > 0 && frame % 60 == 0 {
+            super::keep::cool(frame);
         }
         let mut newly_evicted = 0u64;
-        if evict_frames > 0
-            && let Some(age_now) = evict_at.filter(whole_second)
-        {
+        if evict_frames > 0 && frame > 0 && frame % 60 == 0 {
             let count = sh.next.load(Ordering::Relaxed) as usize;
             let mut to_retire = Vec::new();
             for chunk_idx in 0..count.div_ceil(CHUNK) {
@@ -2279,18 +2226,16 @@ impl CompilePool {
                     if slot.live_opt.load(Ordering::Relaxed) == 0 {
                         continue;
                     }
-                    let last = super::age::scene_of(slot.last_used.load(Ordering::Relaxed));
+                    let last = slot.last_used.load(Ordering::Relaxed);
                     let age = if slot.asked.load(Ordering::Relaxed) {
                         evict_frames
                     } else {
                         evict_unused_frames
                     };
-                    if age_now >= last.saturating_add(age) {
+                    if frame >= last.saturating_add(age) {
                         let old_raw = slot.live_opt.swap(0, Ordering::AcqRel);
                         if old_raw != 0 {
                             slot.evicted.store(true, Ordering::Release);
-                            // Made again it is a new wait.
-                            slot.gave_up.store(false, Ordering::Release);
                             to_retire.push((frame, vk::Pipeline::from_raw(old_raw)));
                         }
                     }
@@ -2321,7 +2266,6 @@ impl CompilePool {
                 total_fast = tf,
                 total_libs = tl,
                 total_evicted = te,
-                age = super::age::scene_of(sh.age.load(Ordering::Relaxed)),
                 mono_hits = sh.mono_hits.load(Ordering::Relaxed),
                 "vk: trimmed superseded/evicted pipelines"
             );
