@@ -460,6 +460,30 @@ fn drop_overwritten(vals: &mut Vec<(vk::Buffer, u64, ValueWrite)>) -> usize {
     n - vals.len()
 }
 
+/// What a value write is made visible to: the host watcher (`submit.rs`) and
+/// later shader, indirect and transfer commands. `MEMORY_READ` stands for the
+/// reads of those stages, so that the indirect one is owed like any other
+/// barrier's ([`indirect_vis`]).
+const VALUE_READERS: (vk::PipelineStageFlags2, vk::AccessFlags2) = {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    (
+        S::from_raw(
+            S::HOST.as_raw()
+                | S::COMPUTE_SHADER.as_raw()
+                | S::FRAGMENT_SHADER.as_raw()
+                | S::DRAW_INDIRECT.as_raw()
+                | S::TRANSFER.as_raw(),
+        ),
+        A::from_raw(
+            A::MEMORY_READ.as_raw()
+                | A::HOST_READ.as_raw()
+                | A::SHADER_WRITE.as_raw()
+                | A::TRANSFER_WRITE.as_raw(),
+        ),
+    )
+};
+
 /// A memory dependency: (source stages, source accesses, destination
 /// stages, destination accesses).
 type Dep = (
@@ -3313,6 +3337,9 @@ pub struct Recorder {
     /// whether the next command makes one ([`indirect_vis`]).
     owed: indirect_vis::Owed,
     read_next: bool,
+    /// The graphics pipeline set when the open pass began
+    /// ([`indirect_vis::Hints`]).
+    pass_first: u64,
     read_feats: indirect_vis::Feats,
     /// T2.6b: value writes queued by [`Self::write_value_buf`] under
     /// [`value_defer_on`], in title order, not yet recorded on `cb`.
@@ -3367,6 +3394,10 @@ pub struct Recorder {
     /// Tests: what the recorder recorded, in order ([`FenceEv`]).
     #[cfg(test)]
     fence_log: Vec<FenceEv>,
+    /// The memory barriers as recorded (the log has them as asked for:
+    /// [`Self::exact`]).
+    #[cfg(test)]
+    exact_log: Vec<Dep>,
 }
 
 /// Tests: one recorder event, for the order of clears, barriers, passes
@@ -3679,6 +3710,7 @@ impl Recorder {
             stages: StageTrack::START,
             owed: indirect_vis::Owed::start(),
             read_next: false,
+            pass_first: 0,
             read_feats: dev.read_feats,
             w4: IdleProbe::default(),
             trip: None,
@@ -3701,6 +3733,8 @@ impl Recorder {
             clear_fence: crate::sync::clear_fence_on(),
             #[cfg(test)]
             fence_log: Vec::new(),
+            #[cfg(test)]
+            exact_log: Vec::new(),
         });
         r.card_mark(card_time::OWN);
         Ok(r)
@@ -4171,7 +4205,8 @@ impl Recorder {
         }
         self.card_step();
         #[cfg(test)]
-        self.fence_log.push(FenceEv::Barrier(ss, sa, ds, da));
+        self.fence_log
+            .push(FenceEv::Barrier(dep.0, dep.1, dep.2, dep.3));
         self.tracker.recorded += 1;
         self.seg_work += 1;
         self.w4.emitted((ss, sa, ds, da), self.seg_work);
@@ -4199,8 +4234,12 @@ impl Recorder {
     /// the next command makes one ([`indirect_vis`]).
     #[inline]
     fn exact(&mut self, dep: Dep) -> Dep {
-        self.owed
-            .barrier(indirect_vis::on(), dep, self.read_next, self.read_feats)
+        let exact = self
+            .owed
+            .barrier(indirect_vis::on(), dep, self.read_next, self.read_feats);
+        #[cfg(test)]
+        self.exact_log.push(exact);
+        exact
     }
 
     /// Before a command that reads indirect arguments (outside a pass, its
@@ -4224,7 +4263,7 @@ impl Recorder {
             );
         }
         #[cfg(test)]
-        self.fence_log.push(FenceEv::Barrier(ss, sa, ds, da));
+        self.exact_log.push((ss, sa, ds, da));
     }
 
     /// The next command reads indirect arguments (or may, out of our sight):
@@ -4235,6 +4274,7 @@ impl Recorder {
         self.read_next = true;
         if self.pass_open && self.owed.any() {
             indirect_vis::count(indirect_vis::Count::MidPass);
+            indirect_vis::HINTS.learn(self.pass_first);
             self.end_pass(PassEnd::Indirect);
         }
     }
@@ -4248,7 +4288,8 @@ impl Recorder {
     /// Wave 19A: a deferred clear of one of its attachments' views, over the
     /// pass's whole area and layers, is that attachment's `CLEAR` load op;
     /// the other deferred clears are recorded before the pass.
-    /// Wave 38: never a new part (see [`Self::ensure_pass_split`]).
+    /// Wave 38: never a new part (see [`Self::ensure_pass_split`]), unless
+    /// the last pass that began with this pipeline had to end for one.
     #[inline]
     fn ensure_pass(&mut self) {
         self.open_pass(false);
@@ -4271,13 +4312,18 @@ impl Recorder {
         // The pass's clears are taken as load ops before the split's
         // `emit_barrier` records the others in the old part (as in Wave 37).
         let loads = self.take_load_clears();
-        if split && self.split_due() {
+        self.pass_first = self.st.pipeline[GFX].map_or(0, |p| vk::Handle::as_raw(p.pipeline));
+        let hints = indirect_vis::on();
+        if (split || (hints && indirect_vis::SPLITS.has(self.pass_first))) && self.split_due() {
             self.split_part();
         }
+        let read_next = self.read_next;
+        self.read_next |= hints && indirect_vis::HINTS.has(self.pass_first);
         self.emit_barrier();
         if self.read_next {
             self.pay_indirect();
         }
+        self.read_next = read_next;
         self.stages.pass_began(false);
         let (area, layers) = begin_rendering(
             &self.dev,
@@ -5798,6 +5844,7 @@ impl Recorder {
             && !(self.compute_list && self.compute_only)
         {
             if self.pass_open && self.part_dirty && self.open_queries == 0 && self.split_due() {
+                indirect_vis::SPLITS.learn(self.pass_first);
                 self.end_pass(PassEnd::Indirect);
             }
             if !self.pass_open {
@@ -7005,13 +7052,8 @@ impl Recorder {
         self.queue_barrier(
             S::TRANSFER,
             A::TRANSFER_WRITE,
-            S::HOST | S::COMPUTE_SHADER | S::FRAGMENT_SHADER | S::DRAW_INDIRECT | S::TRANSFER,
-            A::HOST_READ
-                | A::SHADER_READ
-                | A::SHADER_WRITE
-                | A::INDIRECT_COMMAND_READ
-                | A::TRANSFER_READ
-                | A::TRANSFER_WRITE,
+            VALUE_READERS.0,
+            VALUE_READERS.1,
         );
         self.pending_src |= SRC_VALUE;
         self.writes.push(w);
@@ -7082,13 +7124,8 @@ impl Recorder {
         self.queue_barrier(
             S::TRANSFER,
             A::TRANSFER_WRITE,
-            S::HOST | S::COMPUTE_SHADER | S::FRAGMENT_SHADER | S::DRAW_INDIRECT | S::TRANSFER,
-            A::HOST_READ
-                | A::SHADER_READ
-                | A::SHADER_WRITE
-                | A::INDIRECT_COMMAND_READ
-                | A::TRANSFER_READ
-                | A::TRANSFER_WRITE,
+            VALUE_READERS.0,
+            VALUE_READERS.1,
         );
         self.pending_src |= SRC_VALUE;
     }
@@ -8947,6 +8984,8 @@ mod tests {
         let Some(k) = Kit::for_test() else { return };
         let dev = &k.dev;
         let w = world(dev, "part-split-w38");
+        // (Another test may have had a pipeline of this handle.)
+        indirect_vis::SPLITS.forget();
         let args = args_buffer(dev);
         args.words()[..4].fill(0);
         args.words()[16..20].copy_from_slice(&[3, 1, 0, 0]);
@@ -8998,6 +9037,22 @@ mod tests {
         assert_eq!(rec.clamps[1].at, indirect::ClampAt::Part(1));
         assert_eq!(rec.segments[0].run.len(), 3, "part 0, the batch, part 1");
         run_clamped(&w, dev, rec);
+
+        // 4. The same again: the plain draw's pass begins the new part.
+        let mut r = w.recorder(dev);
+        r.copy_buffer((args.buffer, 0), (args.buffer, 64), 16);
+        setup(&mut r, &w, 0);
+        r.draw(3, 1, 0, 0);
+        r.indirect(Indirect::Draw, args.address, 16, 1, None, true);
+        r.indirect(Indirect::Draw, args.address, 16, 1, None, true);
+        assert_eq!(passes(&r), if indirect_vis::on() { 1 } else { 2 });
+        let rec = r.finish().unwrap();
+        assert_eq!(rec.clamps[0].at, indirect::ClampAt::Part(1));
+        assert_eq!(rec.clamps[1].at, indirect::ClampAt::Part(1));
+        assert_eq!(rec.segments[0].run.len(), 3, "part 0, the batch, part 1");
+        run_clamped(&w, dev, rec);
+        let p = w.pixels(dev);
+        assert!(drawn(&p, 0, 0), "the batch saw the copied record");
         dev.free(&args);
         w.end(dev);
         k.vvl_check().unwrap();

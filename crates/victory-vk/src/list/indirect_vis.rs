@@ -17,7 +17,9 @@
 //! reads indirect arguments pays first: the barrier just before it is
 //! recorded whole, or without one a `DRAW_INDIRECT -> DRAW_INDIRECT` barrier
 //! with `INDIRECT_COMMAND_READ` goes in. An indirect draw that finds the
-//! debt inside an open pass ends the pass for it.
+//! debt inside an open pass ends the pass for it, and the next pass that
+//! begins with the same pipeline pays when it begins ([`Hints`]). The switch
+//! also covers the other reason a pass ended at an indirect call ([`SPLITS`]).
 //!
 //! **Command buffers start owing** (the ones before may have ended with a
 //! debt), so nothing is paid at a command buffer's end. The readers this
@@ -237,6 +239,39 @@ impl Owed {
     }
 }
 
+/// The pipelines whose passes began with a plain draw and had to end for a
+/// payment: 4096 bits by a hash of the handle. Only a hint: a pass that pays
+/// for nothing costs one barrier's price, one that does not ends once.
+pub(crate) struct Hints([AtomicU64; 64]);
+
+pub(crate) static HINTS: Hints = Hints([const { AtomicU64::new(0) }; 64]);
+/// The same for passes that had to end because a clamped call in them needed
+/// a new part (`Recorder::split_due`): the next one begins it.
+pub(crate) static SPLITS: Hints = Hints([const { AtomicU64::new(0) }; 64]);
+
+impl Hints {
+    fn at(pipeline: u64) -> (usize, u64) {
+        let h = pipeline.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52;
+        ((h >> 6) as usize, 1 << (h & 63))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget(&self) {
+        self.0.iter().for_each(|w| w.store(0, Ordering::Relaxed));
+    }
+
+    pub(crate) fn learn(&self, pipeline: u64) {
+        let (i, bit) = Self::at(pipeline);
+        self.0[i].fetch_or(bit, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn has(&self, pipeline: u64) -> bool {
+        let (i, bit) = Self::at(pipeline);
+        self.0[i].load(Ordering::Relaxed) & bit != 0
+    }
+}
+
 /// What the 10 s line counts.
 #[derive(Clone, Copy)]
 pub(crate) enum Count {
@@ -367,6 +402,20 @@ mod tests {
         assert_eq!(o.barrier(false, BLOCK, false, ALL), BLOCK);
         assert_eq!(o.pay(), Some(PAYMENT));
         assert_eq!(o.pay(), None);
+    }
+
+    #[test]
+    fn vk_cpu_hints_hold_the_pipelines_they_learned() {
+        let h = Hints([const { AtomicU64::new(0) }; 64]);
+        // Handles as the driver gives them: heap pointers.
+        let p = |i: u64| 0x0000_01c4_5a00_0000 + i * 0x140;
+        assert!(!h.has(p(0)));
+        for i in 0..32 {
+            h.learn(p(i));
+        }
+        assert!((0..32).all(|i| h.has(p(i))));
+        let wrong = (32..1032).filter(|&i| h.has(p(i))).count();
+        assert!(wrong < 50, "{wrong} of 1000 others");
     }
 
     #[test]

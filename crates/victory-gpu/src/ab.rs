@@ -161,14 +161,14 @@ fn sync_switches() {
         if let Some(b) = *CONSOLE_FLUSH.get_or_init(|| bit("VICTORY_VK_CONSOLE_FLUSH")) {
             victory_vk::sync::set_console_flush(on(b));
         }
-        // Main 12-13 (Objective 1): the barrier after clears recorded
-        // outside a pass, and render-target barriers naming clears (read at
         // P1 (12-22): indirect-argument visibility only before an indirect
         // call (read per barrier; what is owed when it goes off is paid).
         static EXACT_INDIRECT: OnceLock<Option<u32>> = OnceLock::new();
         if let Some(b) = *EXACT_INDIRECT.get_or_init(|| bit("VICTORY_VK_EXACT_INDIRECT")) {
             victory_vk::list::indirect_vis::set_on(on(b));
         }
+        // Main 12-13 (Objective 1): the barrier after clears recorded
+        // outside a pass, and render-target barriers naming clears (read at
         // each list's begin and per title barrier).
         static CLEAR_FENCE: OnceLock<Option<u32>> = OnceLock::new();
         if let Some(b) = *CLEAR_FENCE.get_or_init(|| bit("VICTORY_VK_CLEAR_FENCE")) {

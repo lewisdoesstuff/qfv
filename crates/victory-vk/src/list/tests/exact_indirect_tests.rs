@@ -22,17 +22,13 @@ fn records(dev: &Device) -> Buf {
     b
 }
 
-/// Each barrier and pass of `r`: whether the barrier shows memory to
-/// indirect reads, `None` for a pass, a clear or a dispatch.
-fn shown(r: &Recorder) -> Vec<Option<bool>> {
-    r.fence_log
+/// Whether each barrier recorded so far shows memory to indirect reads.
+fn shown(r: &Recorder) -> Vec<bool> {
+    r.exact_log
         .iter()
-        .map(|e| match e {
-            FenceEv::Barrier(_, _, ds, da) => Some(
-                ds.intersects(S::ALL_COMMANDS | S::DRAW_INDIRECT)
-                    && da.intersects(A::MEMORY_READ | A::INDIRECT_COMMAND_READ),
-            ),
-            _ => None,
+        .map(|(_, _, ds, da)| {
+            ds.intersects(S::ALL_COMMANDS | S::DRAW_INDIRECT)
+                && da.intersects(A::MEMORY_READ | A::INDIRECT_COMMAND_READ)
         })
         .collect()
 }
@@ -56,8 +52,8 @@ fn vk_gpu_exact_indirect_shows_arguments_only_before_the_call() {
     r.dispatch(1, 1, 1);
     if indirect_vis::on() {
         let log = shown(&r);
-        assert!(log.contains(&Some(false)), "split barriers: {log:?}");
-        assert!(!log.contains(&Some(true)), "nothing reads them yet");
+        assert!(log.contains(&false), "split barriers: {log:?}");
+        assert!(!log.contains(&true), "nothing reads them yet");
         assert!(r.owed.any());
     }
     // No barrier between: the call pays by itself.
@@ -68,8 +64,7 @@ fn vk_gpu_exact_indirect_shows_arguments_only_before_the_call() {
     r.indirect_direct(Indirect::DispatchSingle, (args.buffer, 0), 12, 1, None);
     assert!(!r.owed.any());
     if indirect_vis::on() {
-        let log = shown(&r);
-        assert_eq!(log.iter().filter(|e| **e == Some(true)).count(), 2);
+        assert_eq!(shown(&r).iter().filter(|&&s| s).count(), 2);
     }
     let rec = r.finish().unwrap();
     w.run(dev, rec);
@@ -91,6 +86,8 @@ fn vk_gpu_exact_indirect_ends_a_pass_that_owes_once() {
     let w = world(dev, "exact-indirect-pass");
     let args = records(dev);
     args.words()[64..68].copy_from_slice(&[3, 1, 0, 0]);
+    // (Another test may have had a pipeline of this handle.)
+    indirect_vis::HINTS.forget();
     let mut r = w.recorder(dev);
     r.copy_buffer((args.buffer, 0), (args.buffer, 256), 16);
     r.full_barrier();
@@ -101,8 +98,18 @@ fn vk_gpu_exact_indirect_ends_a_pass_that_owes_once() {
     r.indirect_direct(Indirect::Draw, (args.buffer, 0), 16, 1, None);
     assert!(r.pass_open && !r.owed.any());
     r.indirect_direct(Indirect::Draw, (args.buffer, 0), 16, 1, None);
-    let passes = r.fence_log.iter().filter(|e| matches!(e, FenceEv::Pass));
-    assert_eq!(passes.count(), if indirect_vis::on() { 2 } else { 1 });
+    let passes = |r: &Recorder| {
+        let pass = |e: &&FenceEv| matches!(e, FenceEv::Pass);
+        r.fence_log.iter().filter(pass).count()
+    };
+    let first = if indirect_vis::on() { 2 } else { 1 };
+    assert_eq!(passes(&r), first);
+    // The next pass that begins with this pipeline has paid.
+    r.full_barrier();
+    r.draw(3, 1, 0, 0);
+    assert!(r.pass_open && !r.owed.any());
+    r.indirect_direct(Indirect::Draw, (args.buffer, 0), 16, 1, None);
+    assert_eq!(passes(&r), first + 1);
     let rec = r.finish().unwrap();
     w.run(dev, rec);
     let p = w.pixels(dev);
