@@ -113,17 +113,12 @@ fn object_view_words(desc: *const [u32; 10], unordered: bool) -> Option<[u32; 10
     whole.first_chunk().copied()
 }
 
-/// Wave H14e: single cached gate combining the four immutable env switches
+/// Wave H14e: single cached gate combining the two immutable env switches
 /// checked on every `create_placed_srv` / `create_placed_uav` call.
 #[inline(always)]
 fn placed_inline_fast() -> bool {
     static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FAST.get_or_init(|| {
-        inline()
-            && !victory_shader::emit::record_buffers_on()
-            && !victory_shader::emit::record_index_on()
-            && !bindless::on()
-    })
+    *FAST.get_or_init(|| inline() && !bindless::on())
 }
 
 /// Wave H6d + Wave H14e: fast path for `create_placed_srv` / `create_placed_uav`

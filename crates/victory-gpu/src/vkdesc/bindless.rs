@@ -401,14 +401,8 @@ fn make(b: &'static Backend) -> Option<Vt> {
         Some("the strides buffer did not grow")
     } else if !victory_vk::submit::prep_wait_on() {
         Some("needs VICTORY_VK_PREP_WAIT (compute batches wait on the prelude's record DMA)")
-    } else if victory_shader::emit::slot_view_on()
-        || victory_shader::emit::record_index_on()
-        || victory_shader::emit::record_views_on()
-        || victory_shader::emit::record_roots_on()
-    {
-        Some(
-            "not with the D3D12 record switches (SLOT_VIEW, RECORD_INDEX, RECORD_VIEWS, RECORD_ROOTS)",
-        )
+    } else if victory_shader::emit::slot_view_on() || victory_shader::emit::record_views_on() {
+        Some("not with VICTORY_SLOT_VIEW or VICTORY_RECORD_VIEWS")
     } else if b.heap.gpu_desc().is_some() {
         Some("not with VICTORY_VK_GPU_DESC")
     } else {

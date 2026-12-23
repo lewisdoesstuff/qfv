@@ -38,13 +38,6 @@ pub(super) fn record(handle: u64, view: View) {
         return;
     }
     let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
-    // `VICTORY_RECORD_BUFFERS=1`: a buffer view's bytes and stride, inline.
-    let inline = (victory_shader::emit::record_buffers_on() && !sampler)
-        .then(|| {
-            buffer_view::buffer_range(&view)
-                .map(|r| (r, buffer_view::buffer_stride(&view).unwrap_or(0)))
-        })
-        .flatten();
     // T3.1 (`VICTORY_VK_BINDLESS_VIEWS=1`): the view, kept for its view
     // table entry (nothing kept with the switch off).
     let for_table = (!sampler && bindless::on()).then(|| view.clone());
@@ -56,40 +49,8 @@ pub(super) fn record(handle: u64, view: View) {
     {
         bindless::recorded(i, generation, &v);
     }
-    // `VICTORY_RECORD_INDEX=1`: a view's record is written whole, dwords
-    // 3-7 zero, so a record made over another never carries the old one's
-    // host index, and the heap sync stamps dword 3 only into bytes that are
-    // all a record of ours (the title reuses heap memory for its own data,
-    // a stale tag left in front of it, run 677). Sampler records are 16 bytes: as before.
-    // `VICTORY_RECORD_TEXTURES` (with or without 2a): the same whole
-    // record, with the entry in dword 3.
-    let whole = (victory_shader::emit::record_buffers_on()
-        || victory_shader::emit::record_index_on())
-        && !sampler;
-    if victory_shader::emit::record_buffers_on() && !sampler {
-        // `VICTORY_RECORD_BUFFERS=1` (stage 2a): a buffer view's record
-        // holds the view inline in its upper half (`RECORD_BUFFER_TAG`'s
-        // layout: dwords 4-5 the title address of its first byte and its
-        // structure stride, 6 its bytes, 7 the check of dwords 0-2), which
-        // translated shaders read on the card; any other view's dwords 3-7
-        // are zero. Written whole here, inside the title's own call, and
-        // never later.
-        let mut words = [VIEW_TAG, i, generation, 0, 0, 0, 0, 0];
-        if let Some(((address, len), stride)) = inline {
-            words[4] = address as u32;
-            words[5] = (address >> 32) as u32 & 0xFF | stride << 8;
-            words[6] = len.min(u64::from(u32::MAX)) as u32;
-            words[7] = victory_shader::emit::record_buffer_check(VIEW_TAG, i, generation);
-        }
-        // SAFETY: as below; a view descriptor is 32 bytes.
-        unsafe { store_record(handle, words) };
-    } else if whole {
-        // SAFETY: as below; a view descriptor is 32 bytes.
-        unsafe { store_record(handle, [VIEW_TAG, i, generation, 0, 0, 0, 0, 0]) };
-    } else {
-        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-        unsafe { store_record(handle, [VIEW_TAG, i, generation]) };
-    }
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    unsafe { store_record(handle, [VIEW_TAG, i, generation]) };
     #[cfg(windows)]
     mirror(handle);
 }
