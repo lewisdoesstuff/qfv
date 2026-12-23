@@ -14,6 +14,7 @@ use super::module::*;
 use super::op::{Op, class};
 use super::random::{Kind, Rng, program};
 use super::{Passes, passes, print, write};
+use crate::emit_spirv::resources::without_read_only_heap;
 
 const WORDS: u32 = LANES * OWN;
 
@@ -35,8 +36,13 @@ fn input(seed: u64) -> Vec<u32> {
 
 /// What the card leaves in the two buffers `m` writes, for each input.
 fn on_card(kit: &Kit, m: &Module, inputs: &[Vec<u32>]) -> Vec<Vec<Vec<u32>>> {
+    run(kit, m, &without_read_only_heap(write::write(m)), inputs)
+}
+
+/// [`on_card`] of `m` written as `words`.
+fn run(kit: &Kit, m: &Module, words: &[u32], inputs: &[Vec<u32>]) -> Vec<Vec<Vec<u32>>> {
     let run = kit
-        .compute_waved(&write::write(m), &RootLayout::default(), LANES)
+        .compute_waved(words, &RootLayout::default(), LANES)
         .unwrap_or_else(|e| panic!("{e}\n{}", print::program(m)));
     inputs
         .iter()
@@ -162,7 +168,13 @@ mod tests {
             for (s, input) in inputs.iter().enumerate() {
                 let right = by_hand(&old, input);
                 assert!(right[1].iter().any(|&x| x != 0), "nothing came out");
-                assert_eq!(right, by_hand(&new, input), "program {seed}, input {s}");
+                let d = differing(&right, &by_hand(&new, input));
+                assert!(
+                    d.is_empty(),
+                    "program {seed}, input {s}, interpreted: {d:x?}\nbefore:\n{}\nafter:\n{}",
+                    print::program(&old),
+                    print::program(&new)
+                );
                 for (run, name) in runs.iter().zip(["as it was", "optimized"]) {
                     let d = differing(&right, &run[s]);
                     if !d.is_empty() {
@@ -175,6 +187,24 @@ mod tests {
         assert!(changed > 0);
         kit.vvl_check().expect("Vulkan validation error");
         assert_eq!(wrong, 0);
+    }
+
+    /// How many programs a card's compiler gets wrong while the view of the buffer that is only
+    /// read is `NonWritable` beside the one that is written: why
+    /// [`without_read_only_heap`] is there (NVIDIA 595.99: 5 of 150).
+    #[test]
+    #[ignore = "a question to a driver"]
+    fn vk_gpu_non_writable_beside_writes() {
+        let Some(kit) = kit() else { return };
+        let mut wrong = Vec::new();
+        for seed in seeds(150) {
+            let m = program(seed, size(seed), Kind::Card);
+            let inputs = [input(seed << 8)];
+            if run(kit, &m, &write::write(&m), &inputs)[0] != by_hand(&m, &inputs[0]) {
+                wrong.push(seed);
+            }
+        }
+        eprintln!("{} wrong: {wrong:?}", wrong.len());
     }
 
     /// Finds the first values of the programs `SSA_PROGRAMS` that the card has otherwise

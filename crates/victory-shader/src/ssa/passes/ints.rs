@@ -379,6 +379,17 @@ fn shift(
                 let k = p.m.scalar(ty, mask >> k);
                 return p.turn(v, Op::BitwiseAnd, &[x, k], &[]);
             }
+            // The upper bits of a field.
+            if let Some(s) = m.as_op(a, Op::BitFieldUExtract)
+                && let (x, Some(from), Some(n)) = (s[0], m.int_value(s[1]), m.int_value(s[2]))
+                && u64::from(k) < n
+                && from + n <= u64::from(bits)
+                && m.type_of(x) == ty
+            {
+                let from = p.m.u32_const(from as u32 + k);
+                let n = p.m.u32_const(n as u32 - k);
+                return p.turn(v, Op::BitFieldUExtract, &[x, from, n], &[]);
+            }
             // (x + j) >> k, where nothing is carried out of the number.
             if let Some((x, j)) = with_constant(m, a, Op::IAdd)
                 && j & ones(k) == 0

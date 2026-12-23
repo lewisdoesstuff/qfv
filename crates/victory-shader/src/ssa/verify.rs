@@ -674,7 +674,7 @@ fn structure(m: &Module, cfg: &Cfg) -> Result<(), String> {
                 continue;
             }
             for &p in &m.block(b).preds {
-                if frame.reached[p.at()] && !frame.dominates(c.header, p) {
+                if frame.reached[p.at()] && p != c.header && !inside(p) {
                     return Err(format!(
                         "b{} enters the construct of b{} at b{}",
                         p.0, c.header.0, b.0

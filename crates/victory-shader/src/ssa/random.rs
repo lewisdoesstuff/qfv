@@ -10,7 +10,10 @@
 //! [`Kind::Card`] programs keep to what every card computes alike, so that a program and what
 //! the passes made of it give the same bits on a real one: floats that are whole numbers small
 //! enough for sums and products to be exact, whether or not the driver fuses them, and subgroup
-//! operations only where all invocations are together.
+//! operations only where all invocations are together. The sign of a zero is hidden there:
+//! NVIDIA's compiler (595.99) minds it only so far (it makes a saturate of `min(max(x, -0), 1)`,
+//! and some `y * (1 - x)` of `fma(x, -y, y)`), whatever `SignedZeroInfNanPreserve` says. The
+//! interpreter does see it, in the programs of the other kind.
 
 use super::build::{Build, OWN};
 use super::module::*;
@@ -215,8 +218,17 @@ impl Machine {
         self.write(k, v);
     }
     /// The bits of a float register, with one NaN for all: which one it is, nobody promises.
+    /// For a card, with one zero as well.
     fn tidy(&mut self, v: Value) -> Value {
         let f = self.b.as_float(v);
+        let v = if self.kind == Kind::Card {
+            let zero = self.b.kf(0.0);
+            let is = self.b.is(Op::FOrdEqual, &[f, zero]);
+            let zero = self.b.k(0);
+            self.b.select(is, zero, v)
+        } else {
+            v
+        };
         let nan = self.b.is(Op::IsNan, &[f]);
         let one = self.b.k(0x7fc0_0000);
         self.b.select(nan, one, v)
@@ -256,6 +268,18 @@ impl Machine {
             38 => self.vector(),
             _ => self.wide(),
         }
+    }
+
+    /// One register of a kind takes what another holds: round a loop, that is what it held the
+    /// turn before.
+    fn move_one(&mut self) {
+        let (from, n) = if self.r.one_in(2) {
+            (0, INTS)
+        } else {
+            (INTS, REGS - INTS)
+        };
+        let (to, k) = (self.r.below(n), self.r.below(n));
+        self.regs[from + to] = self.regs[from + k];
     }
 
     fn integer(&mut self) {
@@ -525,8 +549,25 @@ impl Machine {
         self.b.go(header);
         self.b.enter(header);
         let count = self.b.join(&[zero]);
+        // (two turns, told apart by a bool: how the halves of a wave of 64 take theirs)
+        let halves = self.r.one_in(3).then(|| {
+            let no = self.b.m.bool_const(false);
+            self.b.join(&[no])
+        });
         let regs = self.regs.clone();
         let joins: Vec<Value> = regs.iter().map(|&v| self.b.join(&[v])).collect();
+        self.regs = joins.clone();
+        let bools = self.bools.len();
+        // (some of the work in the header itself, as the translation has it)
+        if self.r.one_in(2) {
+            for _ in 0..1 + self.r.below(4) {
+                match self.r.below(3) {
+                    0 => self.integer(),
+                    1 => self.arithmetic(),
+                    _ => self.move_one(),
+                }
+            }
+        }
         self.b.end(
             Merge::Loop {
                 merge,
@@ -536,12 +577,14 @@ impl Machine {
             Term::Branch(start),
         );
         self.b.enter(start);
-        self.regs = joins.clone();
         self.loops += 1;
-        let (outer, bools) = (self.mask, self.bools.len());
+        let outer = self.mask;
         let mut ways: Vec<Vec<Value>> = Vec::new();
         self.depth += 1;
         self.some();
+        if self.r.one_in(2) {
+            self.move_one();
+        }
         if self.r.one_in(2) {
             let c = self.bool();
             let on = self.b.block();
@@ -559,7 +602,10 @@ impl Machine {
         }
         let (one, last) = (self.b.k(1), self.b.k(turns));
         let more = self.b.int(Op::IAdd, &[count, one]);
-        let again = self.b.is(Op::ULessThan, &[more, last]);
+        let again = match halves {
+            Some(second) => self.b.is(Op::LogicalNot, &[second]),
+            None => self.b.is(Op::ULessThan, &[more, last]),
+        };
         self.b.end(
             Merge::None,
             Term::CondBranch {
@@ -572,6 +618,10 @@ impl Machine {
         self.b.enter(next);
         self.b.go(header);
         self.b.m.inst_mut(count).args.push(more);
+        if let Some(second) = halves {
+            let yes = self.b.m.bool_const(true);
+            self.b.m.inst_mut(second).args.push(yes);
+        }
         for (&j, &v) in joins.iter().zip(&self.regs) {
             self.b.m.inst_mut(j).args.push(v);
         }

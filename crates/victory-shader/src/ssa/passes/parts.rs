@@ -71,7 +71,10 @@ pub fn join(p: &mut Number, v: Value) -> Option<Value> {
         }
     }
     match (one, undefined) {
-        (Some(a), _) if p.at_hand(a) => return Some(a),
+        // (what this very block makes is, to its joins, the turn before's)
+        (Some(a), _) if p.at_hand(a) && m.inst(a).place != Place::Block(p.here()) => {
+            return Some(a);
+        }
         (None, Some(u)) => return Some(u),
         _ => {}
     }

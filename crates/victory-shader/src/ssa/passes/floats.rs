@@ -4,6 +4,7 @@
 
 use super::number::{Number, Step};
 use crate::ssa::eval::{self, Kind};
+use crate::ssa::known::Range;
 use crate::ssa::module::*;
 use crate::ssa::op::{Op, glsl};
 
@@ -174,10 +175,9 @@ fn extended(p: &mut Number, v: Value) -> Step {
             }
             let (x, y) = (p.know.float(p.m, a), p.know.float(p.m, b));
             if !x.nan && !y.nan {
-                // (equal zeros of different signs: either may be the smaller)
-                let smaller = if x.hi <= y.lo {
+                let smaller = if below(x, y) {
                     Some((a, b))
-                } else if y.hi <= x.lo {
+                } else if below(y, x) {
                     Some((b, a))
                 } else {
                     None
@@ -232,14 +232,14 @@ fn extended(p: &mut Number, v: Value) -> Step {
                 p.know.float(p.m, lo),
                 p.know.float(p.m, hi),
             );
-            if !x.nan && !l.nan && !h.nan && l.hi <= h.lo {
-                if x.lo >= l.hi && x.hi <= h.lo {
+            if !x.nan && !l.nan && !h.nan && below(l, h) {
+                if below(l, x) && below(x, h) {
                     return Step::Is(a);
                 }
-                if x.hi <= l.lo {
+                if below(x, l) {
                     return Step::Is(lo);
                 }
-                if x.lo >= h.hi {
+                if below(h, x) {
                     return Step::Is(hi);
                 }
             }
@@ -258,6 +258,13 @@ fn extended(p: &mut Number, v: Value) -> Step {
         }
         _ => Step::Keep,
     }
+}
+
+/// Whether a number of `x` is always the smaller of it and one of `y`: a minus zero counts as
+/// smaller than a zero, as the console and the cards have it. (SPIR-V lets either be the
+/// smaller; the sign shows in what is divided by the clamped value.)
+fn below(x: Range, y: Range) -> bool {
+    x.hi <= y.lo && !(x.has_zero() && y.has_zero() && y.minus_zero)
 }
 
 pub fn compare(p: &mut Number, v: Value) -> Step {

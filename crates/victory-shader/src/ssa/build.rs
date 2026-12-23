@@ -88,6 +88,8 @@ impl Build {
             mark(Decl::Value(v), None, 34, &[0]);
             mark(Decl::Value(v), None, 33, &[0]);
         }
+        // (as the emitter marks its views of the heap: Aliased, and NonWritable for constants)
+        mark(Decl::Value(write), None, 20, &[]);
         mark(Decl::Value(read), None, deco::NON_WRITABLE, &[]);
         mark(Decl::Value(index), None, deco::BUILTIN, &[29]);
         m.blocks.push(Block::default());

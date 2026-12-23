@@ -32,6 +32,8 @@ mod interp;
 pub mod known;
 pub mod module;
 pub mod op;
+#[cfg(test)]
+mod pass_tests;
 pub mod passes;
 pub mod print;
 #[cfg(test)]
@@ -39,6 +41,8 @@ mod random;
 pub mod read;
 pub mod small;
 pub mod verify;
+#[cfg(test)]
+mod verify_tests;
 pub mod write;
 
 pub use module::Module;
