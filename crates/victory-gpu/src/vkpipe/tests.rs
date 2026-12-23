@@ -12,6 +12,7 @@ use crate::pipeline::{
     Bytecode, ComputeHead, GraphicsHead, PIPELINE_IIDS, StreamDesc, create_compute,
     create_graphics, create_stream, prime_translation, vk_of,
 };
+use crate::test_card::{backend, in_vk, vvl_clean};
 
 // Stage 1 of the 12-11 cleanup: the translation cache keys made while dxil-spirv was a
 // route (`C:/victory-cache/vk-w21a-fctrl` and its kin) must still hit, so the revision
@@ -921,32 +922,6 @@ fn vk_cpu_static_samplers_map_d3d12_filters_and_modes() {
 
 // --- under vk, on the card ---------------------------------------------------------------
 
-/// Runs the test in a child with the vk backend (latched once per
-/// process). `true` in the child, where the test does its work. Run
-/// through `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child inherits).
-fn in_vk(name: &str) -> bool {
-    if crate::backend::on() {
-        return true;
-    }
-    crate::test_child::run_in_child(
-        "vkpipe",
-        &["vkpipe::tests::gpu_vk_"],
-        &[("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")],
-        &format!("{name}: the backend is chosen once per process"),
-    );
-    false
-}
-
-fn backend() -> &'static Backend {
-    crate::backend::vk().expect("the vk backend is made in the child")
-}
-
-/// The validation layer saw nothing wrong.
-fn vvl_clean() {
-    let (errors, _warnings, first) = victory_vk::device::take_messages();
-    assert_eq!(errors, 0, "validation errors: {first:?}");
-}
-
 /// The pipeline of `t`, waited for on another thread: a hang fails the test.
 fn made(b: &'static Backend, t: Ticket) -> Result<Pipeline, String> {
     let (tx, rx) = mpsc::channel();
@@ -1021,7 +996,7 @@ fn compute_pso(container: &[u8]) -> This {
 // translate leaves a refused PSO, not a panic. VVL clean.
 #[test]
 fn gpu_vk_compute_pso_translates_at_create_and_makes_its_pipeline() {
-    if !in_vk("gpu_vk_compute_pso_translates_at_create_and_makes_its_pipeline") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -1106,7 +1081,7 @@ fn gpu_vk_compute_pso_translates_at_create_and_makes_its_pipeline() {
 // vertex shader's signature). A plain description keeps no state.
 #[test]
 fn gpu_vk_graphics_pso_keeps_its_stages_and_asks_per_format_set() {
-    if !in_vk("gpu_vk_graphics_pso_keeps_its_stages_and_asks_per_format_set") {
+    if !in_vk() {
         return;
     }
     backend();

@@ -3,13 +3,12 @@
 
 use super::*;
 
-/// In the child: the vk backend exists, and the arena glue is attached.
 // vk-lead 12-02 (rung 1, run 1114): the vk backend gives the translator its host wave (the
 // card's widest subgroup), as the D3D12 host does at its device; it was 0 under vk, so console
 // wave64 compute programs never got their 32-lane forms. Fails on the code before (0).
 #[test]
 fn gpu_vk_the_backend_gives_the_translator_its_host_wave() {
-    if !in_vk("gpu_vk_the_backend_gives_the_translator_its_host_wave") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -24,7 +23,7 @@ fn gpu_vk_the_backend_gives_the_translator_its_host_wave() {
 // data is the table's byte offset (heap slot 5 = 160) and the constants; VVL clean.
 #[test]
 fn gpu_vk_list_dispatches_with_constants_a_table_and_a_root_uav() {
-    if !in_vk("gpu_vk_list_dispatches_with_constants_a_table_and_a_root_uav") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -123,24 +122,6 @@ fn memory_path_program() -> victory_shader::native::NativeProgram {
     }
 }
 
-/// The host shader the translator makes of a console program: `emit::translate`'s steps
-/// from the parsed program on, for a program that has no container of its own.
-fn translate_native(native: &victory_shader::native::NativeProgram) -> HostShader {
-    use victory_shader::{Container, emit, io, resource, spill, structure};
-    let c = Container {
-        digest: [0; 16],
-        version: (0, 0),
-        parts: Vec::new(),
-    };
-    let p = spill::build(native).expect("spill::build");
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())
-        .expect("resource::track");
-    let io = io::raise(&p, native).expect("io::raise");
-    let st = st.expect("structure");
-    emit::emit(&c, native, &p, &st, &io, &res).expect("emit")
-}
-
 // vk-lead (memory path, 12-03): a translated compute shader that reads a title dword by its
 // 40-bit address (`global_load`), adds 1 and stores it 4 bytes on (`global_store`), lowers to
 // the memory directory (root SRV `SLOT_MEMORY`, fault list `SLOT_FAULTS`, the user word
@@ -148,7 +129,7 @@ fn translate_native(native: &victory_shader::native::NativeProgram) -> HostShade
 // path, nothing is skipped, the calls are bound and VVL is clean.
 #[test]
 fn gpu_vk_a_shader_reads_and_writes_title_memory_by_address() {
-    if !in_vk("gpu_vk_a_shader_reads_and_writes_title_memory_by_address") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -157,19 +138,10 @@ fn gpu_vk_a_shader_reads_and_writes_title_memory_by_address() {
     assert!(hi < 256, "a 40-bit title address: {at:#x}");
     put_words(at, &[41, 0]);
 
-    let host = translate_native(&memory_path_program());
+    let container = console::compute_container(&memory_path_program());
+    let host = victory_shader::emit::translate(&container).expect("a console program");
     assert!(host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY));
     assert!(host.root_uavs.contains(&victory_shader::emit::SLOT_FAULTS));
-    let container = b"memory path test container: a global load, +1, a global store".to_vec();
-    prime_translation(
-        "compute",
-        &container,
-        Translated {
-            host,
-            used: Vec::new(),
-            stores: true,
-        },
-    );
     let pso = compute_pso(&container);
     let before = counts();
     let bound_before = crate::vk_mempath::counts()[0];
@@ -204,7 +176,8 @@ fn gpu_vk_a_shader_reads_and_writes_title_memory_by_address() {
 // through it; an empty table's dispatch still runs (it reads a null).
 #[test]
 fn gpu_vk_a_table_written_after_the_draw_is_mirrored_by_the_executes_sync() {
-    if !in_vk("gpu_vk_a_table_written_after_the_draw_is_mirrored_by_the_executes_sync") {
+    // The switch turns the count of such tables on.
+    if !in_vk_with(&[("VICTORY_VK_LATE_TABLES", "1")]) {
         return;
     }
     backend();
@@ -290,7 +263,7 @@ fn gpu_vk_a_table_written_after_the_draw_is_mirrored_by_the_executes_sync() {
 // old code refused the second Execute (dst kept the first source).
 #[test]
 fn gpu_vk_a_closed_list_runs_again_until_reset_and_gives_its_arena_back() {
-    if !in_vk("gpu_vk_a_closed_list_runs_again_until_reset_and_gives_its_arena_back") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -417,7 +390,7 @@ fn gpu_vk_a_closed_list_runs_again_until_reset_and_gives_its_arena_back() {
 // and the bias (4, 12) as user data, and reads the dword the title's address names.
 #[test]
 fn gpu_vk_root_views_at_unaligned_addresses_get_their_bias() {
-    if !in_vk("gpu_vk_root_views_at_unaligned_addresses_get_their_bias") {
+    if !in_vk() {
         return;
     }
     backend();

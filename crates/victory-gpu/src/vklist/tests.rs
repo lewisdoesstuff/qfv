@@ -15,6 +15,7 @@ use crate::queue::for_tests::{execute_lists, queue};
 const MIB: usize = 1 << 20;
 
 mod bind_memo;
+mod console;
 mod fixed_state;
 mod gpu_compute;
 mod gpu_draws;

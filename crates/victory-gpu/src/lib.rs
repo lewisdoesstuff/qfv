@@ -231,6 +231,8 @@ mod placement;
 #[cfg(windows)]
 pub mod splash;
 #[cfg(all(windows, test))]
+mod test_card;
+#[cfg(all(windows, test))]
 mod test_child;
 #[cfg(windows)]
 mod vram_home;

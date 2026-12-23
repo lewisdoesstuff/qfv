@@ -1,51 +1,9 @@
 //! The card tests' device, title memory, heaps, lists and queues.
 
 use super::*;
+pub(super) use crate::test_card::{backend, in_vk, in_vk_with, title, vvl_clean};
 
 // --- under vk, on the card ---------------------------------------------------------------
-
-/// Runs the test in a child with the vk backend (latched once per
-/// process). `true` in the child, where the test does its work. Run
-/// through `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child
-/// inherits).
-pub(super) fn in_vk(name: &str) -> bool {
-    if crate::backend::on() {
-        return true;
-    }
-    crate::test_child::run_in_child(
-        "vklist",
-        &["vklist::tests::gpu_vk_"],
-        &[("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")],
-        &format!("{name}: the backend is chosen once per process"),
-    );
-    false
-}
-
-pub(super) fn backend() -> &'static Backend {
-    crate::vk_arenas::register();
-    crate::backend::vk().expect("the vk backend is made in the child")
-}
-
-pub(super) fn vvl_clean() {
-    let (errors, _warnings, first) = victory_vk::device::take_messages();
-    assert_eq!(errors, 0, "validation errors: {first:?}");
-}
-
-/// 32 MiB of write-watched title memory, a class A reservation the card
-/// imports when it first names an address in it. Never freed.
-pub(super) fn title() -> usize {
-    static AT: OnceLock<usize> = OnceLock::new();
-    *AT.get_or_init(|| {
-        backend();
-        let mem = victory_vk::platform::host_alloc(32 * MIB, true).expect("title memory");
-        assert!(mem.write_watch, "the title's memory is write-watched");
-        let (at, len) = (mem.ptr as usize, mem.len);
-        // Class A: cached private memory, reserved and committed at once.
-        crate::vk_arenas::on_reserved(at, len, 0x2004, 0x3000);
-        crate::vk_arenas::on_committed(at, len);
-        at
-    })
-}
 
 /// 32 MiB of write-watched class A title memory at a title address below 128 GiB, where
 /// the memory directory reaches (`title` is a host address above 2^40, which a 40-bit
@@ -79,9 +37,7 @@ pub(super) fn low_title() -> usize {
             };
             if !p.is_null() {
                 let at = p as usize;
-                // Class A: cached private memory, reserved and committed at once.
-                crate::vk_arenas::on_reserved(at, LEN, 0x2004, 0x3000);
-                crate::vk_arenas::on_committed(at, LEN);
+                crate::test_card::class_a(at, LEN);
                 return at;
             }
             hint += 64 * MIB as u64;
@@ -311,9 +267,8 @@ pub(super) fn run(lists: &[This]) {
         within(Duration::from_secs(10), || completed(f) == 1),
         "the lists ran and the fence reached 1"
     );
-    for o in [f, q] {
-        assert_eq!(release(o), 0);
-    }
+    crate::test_card::release_signalled(f);
+    assert_eq!(release(q), 0);
 }
 
 /// Arenas out of the pool: made less free ones. Waits (5 s) for the retire queue to bring

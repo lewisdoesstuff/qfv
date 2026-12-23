@@ -1,5 +1,4 @@
 use std::ffi::c_void;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -7,8 +6,7 @@ use crate::fence::FENCE_IIDS;
 use crate::list::{ALLOCATOR_IIDS, LIST_IIDS};
 use crate::object::{HRESULT, Iid, S_OK, slot};
 use crate::queue::for_tests::{queue, signal_fence};
-
-const MIB: usize = 1 << 20;
+use crate::test_card::{backend, in_vk, in_vk_with, title, vvl_clean};
 
 // --- pure helpers ----------------------------------------------------------------------
 
@@ -600,76 +598,6 @@ fn vk_cpu_copy_formats_go_through_within_a_view_family() {
 
 // --- under vk, on the card ---------------------------------------------------------------
 
-/// The card tests that share one vk child. The barrier test has a child of its own (it also
-/// turns synchronization validation on).
-const PLAIN: [&str; 6] = [
-    "vklist::copies::tests::gpu_vk_buffer_copies_over_class_a_match_their_bytes",
-    "vklist::copies::tests::gpu_vk_footprints_round_trip_through_two_mips_and_two_layers",
-    "vklist::copies::tests::gpu_vk_clear_render_target_colours_only_its_rects",
-    "vklist::copies::tests::gpu_vk_clear_depth_stencil_clears_each_plane_and_its_rects",
-    "vklist::copies::tests::gpu_vk_resolve_of_a_four_sample_target_gives_its_colours",
-    "vklist::copies::tests::gpu_vk_bc_blocks_go_from_an_uncompressed_texture_and_back",
-];
-const SYNC: &str = "vklist::copies::tests::gpu_vk_barriers_of_each_kind_then_write_after_read";
-
-/// Runs the test in a child with the vk backend (latched once per process). `true` in the
-/// child, where the test does its work. Run through `gpu-test.sh`.
-fn in_vk(name: &str) -> bool {
-    if crate::backend::on() {
-        return true;
-    }
-    crate::test_child::run_in_child(
-        "vkcopies",
-        &PLAIN,
-        &[("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")],
-        &format!("{name}: the backend is chosen once per process"),
-    );
-    false
-}
-
-/// As [`in_vk`], with synchronization validation on (a child of its own).
-fn in_vk_sync(name: &str) -> bool {
-    if crate::backend::on() && std::env::var("VICTORY_VK_VVL_SYNC").is_ok_and(|v| v == "1") {
-        return true;
-    }
-    crate::test_child::run_in_child(
-        "vkcopies-sync",
-        &[SYNC],
-        &[
-            ("VICTORY_BACKEND", "vk"),
-            ("VICTORY_VK_VVL", "1"),
-            ("VICTORY_VK_VVL_SYNC", "1"),
-        ],
-        &format!("{name}: the backend is chosen once per process"),
-    );
-    false
-}
-
-fn backend() -> &'static Backend {
-    crate::vk_arenas::register();
-    crate::backend::vk().expect("the vk backend is made in the child")
-}
-
-fn vvl_clean() {
-    let (errors, _warnings, first) = victory_vk::device::take_messages();
-    assert_eq!(errors, 0, "validation errors: {first:?}");
-}
-
-/// 32 MiB of write-watched title memory, a class A reservation the card imports when it
-/// first names an address in it. Never freed.
-fn title() -> usize {
-    static AT: OnceLock<usize> = OnceLock::new();
-    *AT.get_or_init(|| {
-        backend();
-        let mem = victory_vk::platform::host_alloc(32 * MIB, true).expect("title memory");
-        assert!(mem.write_watch, "the title's memory is write-watched");
-        let (at, len) = (mem.ptr as usize, mem.len);
-        crate::vk_arenas::on_reserved(at, len, 0x2004, 0x3000);
-        crate::vk_arenas::on_committed(at, len);
-        at
-    })
-}
-
 /// The title writes `words` at `at`.
 fn put_words(at: usize, words: &[u32]) {
     for (i, w) in words.iter().enumerate() {
@@ -767,7 +695,7 @@ fn run(lists: &[This]) {
         within(Duration::from_secs(10), || completed(f) == 1),
         "the lists ran and the fence reached 1"
     );
-    assert_eq!(release(f), 0);
+    crate::test_card::release_signalled(f);
     assert_eq!(release(q), 0);
 }
 
@@ -1079,7 +1007,7 @@ const COLOR: Read = Read {
 // many bytes as both have). The bytes match, the bytes around them are untouched, VVL clean.
 #[test]
 fn gpu_vk_buffer_copies_over_class_a_match_their_bytes() {
-    if !in_vk("gpu_vk_buffer_copies_over_class_a_match_their_bytes") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -1186,7 +1114,7 @@ fn gpu_vk_buffer_copies_over_class_a_match_their_bytes() {
 // the right (mip, layer) and the others are zero. VVL clean.
 #[test]
 fn gpu_vk_footprints_round_trip_through_two_mips_and_two_layers() {
-    if !in_vk("gpu_vk_footprints_round_trip_through_two_mips_and_two_layers") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -1299,7 +1227,7 @@ fn gpu_vk_footprints_round_trip_through_two_mips_and_two_layers() {
 // clears nothing. Read back, the colours match. VVL clean.
 #[test]
 fn gpu_vk_clear_render_target_colours_only_its_rects() {
-    if !in_vk("gpu_vk_clear_render_target_colours_only_its_rects") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -1379,7 +1307,7 @@ fn gpu_vk_clear_render_target_colours_only_its_rects() {
 // another. Each plane read back holds its own clear where it was made.
 #[test]
 fn gpu_vk_clear_depth_stencil_clears_each_plane_and_its_rects() {
-    if !in_vk("gpu_vk_clear_depth_stencil_clears_each_plane_and_its_rects") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -1455,7 +1383,7 @@ fn gpu_vk_clear_depth_stencil_clears_each_plane_and_its_rects() {
 // (the console clips the source to the destination). The resolved colours match; VVL clean.
 #[test]
 fn gpu_vk_resolve_of_a_four_sample_target_gives_its_colours() {
-    if !in_vk("gpu_vk_resolve_of_a_four_sample_target_gives_its_colours") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -1538,7 +1466,9 @@ fn gpu_vk_resolve_of_a_four_sample_target_gives_its_colours() {
 // validation is on in this child: it is clean, and the bytes are those of the order.
 #[test]
 fn gpu_vk_barriers_of_each_kind_then_write_after_read() {
-    if !in_vk_sync("gpu_vk_barriers_of_each_kind_then_write_after_read") {
+    // Under a layer beneath wine its own setting turns the synchronization part on
+    // (`test_card`).
+    if !in_vk_with(&[("VICTORY_VK_VVL_SYNC", "1")]) {
         return;
     }
     // The title's newer layout (ID3D12Device11), which has the enhanced barrier call (0x490).
@@ -1647,7 +1577,7 @@ fn gpu_vk_barriers_of_each_kind_then_write_after_read() {
 // back as they went, VVL clean.
 #[test]
 fn gpu_vk_bc_blocks_go_from_an_uncompressed_texture_and_back() {
-    if !in_vk("gpu_vk_bc_blocks_go_from_an_uncompressed_texture_and_back") {
+    if !in_vk() {
         return;
     }
     let base = title();
@@ -1734,14 +1664,7 @@ fn gpu_vk_bc_blocks_go_from_an_uncompressed_texture_and_back() {
 
 #[test]
 fn gpu_vk_buffer_to_texture_copy_from_heap_memory() {
-    const NAME: &str = "vklist::copies::tests::gpu_vk_buffer_to_texture_copy_from_heap_memory";
-    if !crate::backend::on() {
-        crate::test_child::run_in_child(
-            "vkcopies-heap",
-            &[NAME, "--exact"],
-            &[("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")],
-            &format!("{NAME}: the backend is chosen once per process"),
-        );
+    if !in_vk() {
         return;
     }
     let b = backend();

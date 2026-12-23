@@ -7,34 +7,7 @@ use super::*;
 use crate::fence::FENCE_IIDS;
 use crate::object::slot;
 use crate::queue::for_tests::{execute_lists, queue};
-
-/// Runs the test in a child with the vk backend (it is latched once per
-/// process). `true` in the child, where the test does its work. Run
-/// through `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child
-/// inherits).
-fn in_vk(name: &str) -> bool {
-    if crate::backend::on() {
-        return true;
-    }
-    crate::test_child::run_in_child(
-        "vkq",
-        &["vkq::tests::gpu_vk_"],
-        &[("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")],
-        &format!("{name}: the backend is chosen once per process"),
-    );
-    false
-}
-
-/// In the child: the vk backend exists, so fences and queues are vk ones.
-fn backend() -> &'static Backend {
-    crate::backend::vk().expect("the vk backend is made in the child")
-}
-
-/// The validation layer saw nothing wrong.
-fn vvl_clean() {
-    let (errors, _warnings, first) = victory_vk::device::take_messages();
-    assert_eq!(errors, 0, "validation errors: {first:?}");
-}
+use crate::test_card::{backend, in_vk, vvl_clean};
 
 fn fence(initial: u64) -> This {
     let mut f = std::ptr::null();
@@ -143,7 +116,7 @@ fn blocking_wait(f: This, value: u64) -> mpsc::Receiver<HRESULT> {
 // signal reaches it.
 #[test]
 fn gpu_vk_fence_values_events_and_address() {
-    if !in_vk("gpu_vk_fence_values_events_and_address") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -204,7 +177,7 @@ fn gpu_vk_fence_values_events_and_address() {
 // would have F2 at 1 at once.
 #[test]
 fn gpu_vk_queue_signal_is_ordered_behind_a_wait() {
-    if !in_vk("gpu_vk_queue_signal_is_ordered_behind_a_wait") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -238,7 +211,7 @@ fn gpu_vk_queue_signal_is_ordered_behind_a_wait() {
 // given the work before graphics signals F: G stays 0 until F is 3.
 #[test]
 fn gpu_vk_two_queues_signal_and_wait() {
-    if !in_vk("gpu_vk_two_queues_signal_and_wait") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -280,7 +253,7 @@ fn gpu_vk_two_queues_signal_and_wait() {
 fn gpu_vk_page_calls_count_the_ones_that_land_while_the_queue_holds_work() {
     use crate::queue::for_tests::copy_pages;
     use crate::vk_pages::counters;
-    if !in_vk("gpu_vk_page_calls_count_the_ones_that_land_while_the_queue_holds_work") {
+    if !in_vk() {
         return;
     }
     static MAPS: AtomicU64 = AtomicU64::new(0);
@@ -349,7 +322,7 @@ fn gpu_vk_page_calls_count_the_ones_that_land_while_the_queue_holds_work() {
 // signalled, never runs it dry.
 #[test]
 fn gpu_vk_released_fence_slots_come_back() {
-    if !in_vk("gpu_vk_released_fence_slots_come_back") {
+    if !in_vk() {
         return;
     }
     let b = backend();

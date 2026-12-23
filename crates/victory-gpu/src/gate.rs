@@ -30,6 +30,7 @@ fn gpu_lock_ok() -> bool {
 #[cfg(test)]
 pub(crate) fn card(what: &str) {
     static LOCKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    log_to_stderr();
     if !*LOCKED.get_or_init(gpu_lock_ok) {
         // The line first, so a caught panic (a pipeline build runs under
         // `catch_unwind`) still shows in a test's output.
@@ -39,6 +40,49 @@ pub(crate) fn card(what: &str) {
              tools/runq/gpu-test.sh (it sets VICTORY_GPU_LOCK=1)"
         );
     }
+}
+
+/// `VICTORY_TEST_LOG=1`: what the runtime logs (INFO and worse) goes to the
+/// test's stderr. A card test that fails usually fails because something was
+/// refused, and the reason is only in the log.
+#[cfg(test)]
+fn log_to_stderr() {
+    use std::fmt::Write as _;
+    use tracing::field::{Field, Visit};
+
+    struct Line(String);
+    impl Visit for Line {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let _ = match field.name() {
+                "message" => write!(self.0, " {value:?}"),
+                name => write!(self.0, " {name}={value:?}"),
+            };
+        }
+    }
+    struct Stderr;
+    impl tracing::Subscriber for Stderr {
+        fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+            *m.level() <= tracing::Level::INFO
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, e: &tracing::Event<'_>) {
+            let mut line = Line(format!("LOG {}", e.metadata().level()));
+            e.record(&mut line);
+            eprintln!("{}", line.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var("VICTORY_TEST_LOG").is_ok_and(|v| v == "1") {
+            let _ = tracing::subscriber::set_global_default(Stderr);
+        }
+    });
 }
 
 #[cfg(not(test))]

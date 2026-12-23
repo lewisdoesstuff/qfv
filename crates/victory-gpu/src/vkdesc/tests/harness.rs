@@ -1,52 +1,9 @@
 //! The card tests' device, title memory, heaps and the calls a title makes.
 
 use super::*;
+pub(super) use crate::test_card::{backend, in_vk, title, vvl_clean};
 
 // ---- through the vtables, on the card ----
-
-/// Runs the test in a child with the vk backend (it is latched once per
-/// process). `true` in the child, where the test does its work. Run
-/// through `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child
-/// inherits).
-pub(super) fn in_vk(name: &str) -> bool {
-    if crate::backend::on() {
-        return true;
-    }
-    crate::test_child::run_in_child(
-        "vkdesc",
-        &["vkdesc::tests::gpu_vk_"],
-        &[("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")],
-        &format!("{name}: the backend is chosen once per process"),
-    );
-    false
-}
-
-/// In the child: the vk backend exists, and the arena glue is attached.
-pub(super) fn backend() -> &'static Backend {
-    crate::vk_arenas::register();
-    crate::backend::vk().expect("the vk backend is made in the child")
-}
-
-pub(super) fn vvl_clean() {
-    let (errors, _warnings, first) = victory_vk::device::take_messages();
-    assert_eq!(errors, 0, "validation errors: {first:?}");
-}
-
-/// 32 MiB of write-watched title memory, a class A reservation the card
-/// imports when it first names an address in it. Never freed.
-pub(super) fn title() -> usize {
-    static AT: OnceLock<usize> = OnceLock::new();
-    *AT.get_or_init(|| {
-        backend();
-        let mem = victory_vk::platform::host_alloc(32 * MIB, true).expect("title memory");
-        assert!(mem.write_watch, "the title's memory is write-watched");
-        let (at, len) = (mem.ptr as usize, mem.len);
-        // Class A: cached private memory, reserved and committed at once.
-        crate::vk_arenas::on_reserved(at, len, 0x2004, 0x3000);
-        crate::vk_arenas::on_committed(at, len);
-        at
-    })
-}
 
 /// A descriptor heap of the title.
 pub(super) struct TitleHeap {
@@ -116,6 +73,42 @@ pub(super) fn make_heap(kind: u32, count: u32, visible: bool, at: Option<usize>)
     }
 }
 
+/// Executes an empty list on a graphics queue and waits (10 s) for a fence
+/// the queue signals behind it (an Execute alone may stay parked).
+pub(super) fn run_an_empty_list() {
+    use crate::queue::for_tests::{execute_lists, queue, signal_fence};
+    let (mut a, mut l, mut f): (This, This, This) = Default::default();
+    let null = std::ptr::null();
+    assert_eq!(
+        crate::list::create_allocator(null, 0, &crate::list::ALLOCATOR_IIDS[0], &mut a),
+        S_OK
+    );
+    assert_eq!(
+        crate::list::create_list(null, 0, 0, a, null, &crate::list::LIST_IIDS[0], &mut l),
+        S_OK
+    );
+    assert_eq!(
+        slot::<extern "system" fn(This) -> HRESULT>(l, 0x48)(l),
+        S_OK
+    );
+    assert_eq!(
+        crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut f),
+        S_OK
+    );
+    let q = queue(0);
+    execute_lists(q, &[l]);
+    assert_eq!(signal_fence(q, f, 1), S_OK);
+    let start = std::time::Instant::now();
+    while crate::fence::completed(f) < 1 {
+        assert!(start.elapsed().as_secs() < 10, "the list ran");
+        std::thread::yield_now();
+    }
+    crate::test_card::release_signalled(f);
+    for o in [q, l, a] {
+        assert_eq!(release(o), 0);
+    }
+}
+
 pub(super) fn create_cbv(handle: u64, address: u64, size: u32) {
     let desc = [address as u32, (address >> 32) as u32, size, 0];
     slot::<extern "system" fn(This, *const [u32; 4], u64)>(dev(), 0x88)(dev(), &desc, handle);
@@ -163,8 +156,49 @@ pub(super) fn write_raw(handle: u64, record: [u8; 32]) {
     unsafe { (handle as *mut [u8; 32]).write_unaligned(record) };
 }
 
-pub(super) fn range(at: u64, len: u64) -> Option<victory_mem::Range> {
-    Some(victory_mem::Range::new(at, len))
+/// A slot no test heap reaches, for [`shows`] to write what it compares with.
+const SPARE: u32 = 5000;
+
+/// View slot `slot` holds, by its bytes, the descriptor of the `len` bytes of
+/// title memory at `at`, a buffer view of the slot's kind. (`Heap::title_of`
+/// keeps the ranges of class B memory only: class A, which the tests' title
+/// memory is, has no pages to pin.)
+#[track_caller]
+pub(super) fn shows(b: &Backend, slot: u32, (at, len): (u64, u64)) {
+    let kind = kind_at(slot).expect("a slot that was written");
+    let address = b
+        .resolve(&mut b.addr(), at, Some(len))
+        .expect("title memory")
+        .address;
+    let desc = match kind {
+        NullKind::Uniform => BufferDesc::Cbv { address, len },
+        NullKind::Storage => BufferDesc::Storage {
+            address,
+            len,
+            writable: true,
+        },
+        _ => panic!("slot {slot} is no buffer's: {kind:?}"),
+    };
+    b.heap
+        .write_buffer(&b.dev, SPARE, &desc, None)
+        .expect("a descriptor");
+    same_as_spare(b, slot, &format!("a {kind:?} of {len} bytes at {at:#x}"));
+}
+
+/// View slot `slot` holds, by its bytes, the null of `kind`.
+#[track_caller]
+pub(super) fn shows_null(b: &Backend, slot: u32, kind: NullKind) {
+    b.heap.write_null(SPARE, kind).expect("a null");
+    same_as_spare(b, slot, &format!("the null {kind:?}"));
+}
+
+#[track_caller]
+fn same_as_spare(b: &Backend, slot: u32, what: &str) {
+    assert_eq!(
+        b.heap.slot_bytes(slot),
+        b.heap.slot_bytes(SPARE),
+        "slot {slot} holds {what}"
+    );
 }
 
 /// The strides table's (stride, address) of each of `slots`, read back
@@ -321,11 +355,13 @@ pub(super) fn flush_prelude(b: &'static Backend) {
     );
 }
 
-/// `forget_image` as `tex::retire` calls it, for the slots it names (sorted).
+/// `forget_image_held` as `tex::retire` calls it, for the slots it names
+/// (sorted). The image lives on, so its tombstone is lifted at once.
 pub(super) fn index_of(b: &Backend, image: vk::Image) -> Vec<(u32, NullKind)> {
-    let mut slots = b
-        .views
-        .forget_image(image, b.submit.retire(), b.submit.handle().submitted());
+    let (mut slots, tomb) =
+        b.views
+            .forget_image_held(image, b.submit.retire(), b.submit.handle().submitted());
+    tomb.lift();
     slots.sort_by_key(|&(s, _)| s);
     slots
 }

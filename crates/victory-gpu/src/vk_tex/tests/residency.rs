@@ -1161,6 +1161,9 @@ fn a_list_that_recorded_against_the_old_image_keeps_it_alive_until_it_retires() 
 
 #[test]
 fn gpu_vk_tex_residency_shrinks_and_grows_a_table_texture_through_the_real_card() {
+    if !crate::test_card::in_vk() {
+        return;
+    }
     // The seam's real half: `swap_prepare` and `swaps_begin` over a `SubmitHandle` item, `reached`,
     // the swap, `retire_replaced` through the dead queue and the retire queue,
     // `policy.set_resident`; vkdesc's `repoint` of a key no slot names is a
@@ -1255,6 +1258,7 @@ fn gpu_vk_tex_residency_shrinks_and_grows_a_table_texture_through_the_real_card(
     assert!(t.release(&key(1), || {}, || {}, || {}));
     victory_vk::platform::host_free(mem);
     invariant(&t.counters());
+    crate::test_card::vvl_clean();
 }
 
 #[test]
@@ -1424,6 +1428,9 @@ fn a_shrink_of_a_storage_texture_is_refused_counted_and_leaves_its_slots_alone()
 
 #[test]
 fn gpu_vk_tex_residency_refuses_a_storage_texture_through_the_real_card() {
+    if !crate::test_card::in_vk() {
+        return;
+    }
     // The real half: `tex::create` does not track a storage texture, a swap
     // asked for anyway is refused by the step before the prelude check (and
     // counted), and the card's own `swap_prepare` refuses it too.
@@ -1471,6 +1478,7 @@ fn gpu_vk_tex_residency_refuses_a_storage_texture_through_the_real_card() {
     assert!(t.release(&key(1), || {}, || {}, || {}));
     victory_vk::platform::host_free(mem);
     invariant(&t.counters());
+    crate::test_card::vvl_clean();
 }
 
 // T2.1b: XLAT-2's texture entries hold for the texture they were made from

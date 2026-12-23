@@ -9,7 +9,7 @@ use super::*;
 // row 0, by the viewport's negative height). VVL clean.
 #[test]
 fn gpu_vk_a_triangle_into_a_render_target_lands_in_the_right_rows() {
-    if !in_vk("gpu_vk_a_triangle_into_a_render_target_lands_in_the_right_rows") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -53,9 +53,10 @@ fn gpu_vk_a_triangle_into_a_render_target_lands_in_the_right_rows() {
 // attachments (VVL clean), and is counted; nothing is skipped.
 #[test]
 fn gpu_vk_a_draw_with_no_targets_runs_when_its_pipeline_wants_none() {
-    if !in_vk("gpu_vk_a_draw_with_no_targets_runs_when_its_pipeline_wants_none") {
+    if !in_vk() {
         return;
     }
+    backend();
     let pso = triangle_pso_into("no targets", 0);
     let a = allocator();
     let l = new_list(a, pso);
@@ -87,7 +88,7 @@ fn gpu_vk_a_draw_with_no_targets_runs_when_its_pipeline_wants_none() {
 // [0, 0, 255, 255] in the second.
 #[test]
 fn gpu_vk_one_pso_into_two_format_sets_makes_two_pipelines() {
-    if !in_vk("gpu_vk_one_pso_into_two_format_sets_makes_two_pipelines") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -138,7 +139,7 @@ fn gpu_vk_one_pso_into_two_format_sets_makes_two_pipelines() {
 // continues linearly into the implied fourth corner. VVL clean.
 #[test]
 fn gpu_vk_a_rectangle_list_covers_its_four_corners_with_every_attribute() {
-    if !in_vk("gpu_vk_a_rectangle_list_covers_its_four_corners_with_every_attribute") {
+    if !in_vk() {
         return;
     }
     check_rect_draw("rect type", 19);
@@ -149,7 +150,7 @@ fn gpu_vk_a_rectangle_list_covers_its_four_corners_with_every_attribute() {
 // geometry stage. VVL clean.
 #[test]
 fn gpu_vk_a_rectangle_list_into_a_triangle_pipeline_is_completed_too() {
-    if !in_vk("gpu_vk_a_rectangle_list_into_a_triangle_pipeline_is_completed_too") {
+    if !in_vk() {
         return;
     }
     check_rect_draw("triangle type", 3);

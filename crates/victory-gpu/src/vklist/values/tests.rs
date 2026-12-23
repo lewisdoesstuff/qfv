@@ -12,8 +12,7 @@ use crate::pipeline::{
     prime_translation,
 };
 use crate::queue::for_tests::{execute_lists, queue};
-
-const MIB: usize = 1 << 20;
+use crate::test_card::{backend, in_vk_with, title, vvl_clean};
 
 // --- fixtures (the shaders and helpers are P5's, `vklist/tests/`, copied: those are private) ---
 
@@ -790,58 +789,16 @@ fn visible_qwords_are_little_endian_and_chunked_by_the_caller() {
 
 // --- under vk, on the card ---------------------------------------------------------------
 
-/// Runs the test in a child with the vk backend (latched once per process). `true` in the
-/// child, where the test does its work. Run through `gpu-test.sh` (it sets
-/// `VICTORY_GPU_LOCK`, which the child inherits). The `gpu_vk_` tests run the card's
-/// occlusion queries (`VICTORY_VK_ALL_QUERIES_VISIBLE=0`); the `gpu_vkvis_` ones, in a
-/// child of their own, the default (all visible).
-fn in_vk(test: &str) -> bool {
-    if crate::backend::on() {
-        return true;
-    }
-    let (group, filter, visible) = if test.starts_with("gpu_vkvis_") {
-        ("vkvalues-visible", "vklist::values::tests::gpu_vkvis_", "1")
-    } else {
-        ("vkvalues", "vklist::values::tests::gpu_vk_", "0")
-    };
-    crate::test_child::run_in_child(
-        group,
-        &[filter],
-        &[
-            ("VICTORY_BACKEND", "vk"),
-            ("VICTORY_VK_VVL", "1"),
-            ("VICTORY_VK_ALL_QUERIES_VISIBLE", visible),
-        ],
-        &format!("{test}: the backend is chosen once per process"),
-    );
-    false
-}
-
-/// In the child: the vk backend exists, and the arena glue is attached.
-fn backend() -> &'static Backend {
-    crate::vk_arenas::register();
-    crate::backend::vk().expect("the vk backend is made in the child")
-}
-
-fn vvl_clean() {
-    let (errors, _warnings, first) = victory_vk::device::take_messages();
-    assert_eq!(errors, 0, "validation errors: {first:?}");
-}
-
-/// 32 MiB of write-watched title memory, a class A reservation the card imports when it
-/// first names an address in it. Never freed.
-fn title() -> usize {
-    static AT: OnceLock<usize> = OnceLock::new();
-    *AT.get_or_init(|| {
-        backend();
-        let mem = victory_vk::platform::host_alloc(32 * MIB, true).expect("title memory");
-        assert!(mem.write_watch, "the title's memory is write-watched");
-        let (at, len) = (mem.ptr as usize, mem.len);
-        // Class A: cached private memory, reserved and committed at once.
-        crate::vk_arenas::on_reserved(at, len, 0x2004, 0x3000);
-        crate::vk_arenas::on_committed(at, len);
-        at
-    })
+/// The `gpu_vk_` tests run the card's occlusion queries; the `gpu_vkvis_` ones the default
+/// (all visible).
+fn in_vk() -> bool {
+    let vis = std::thread::current()
+        .name()
+        .is_some_and(|n| n.contains("::gpu_vkvis_"));
+    in_vk_with(&[(
+        "VICTORY_VK_ALL_QUERIES_VISIBLE",
+        if vis { "1" } else { "0" },
+    )])
 }
 
 /// The title writes `words` at `at`.
@@ -981,12 +938,16 @@ fn allocator() -> This {
     a
 }
 fn new_list(allocator: This, pipeline: This) -> This {
+    new_list_of(0, allocator, pipeline)
+}
+/// A list for the queues of `kind` (0 direct, 2 compute).
+fn new_list_of(kind: u32, allocator: This, pipeline: This) -> This {
     let mut l: This = std::ptr::null();
     let create = slot::<
         extern "system" fn(This, u32, u32, This, This, *const Iid, *mut This) -> HRESULT,
     >(dev(), 0x60);
     assert_eq!(
-        create(dev(), 0, 0, allocator, pipeline, &LIST_IIDS[0], &mut l),
+        create(dev(), 0, kind, allocator, pipeline, &LIST_IIDS[0], &mut l),
         S_OK
     );
     l
@@ -1094,9 +1055,8 @@ fn run_on(kind: u32, lists: &[This]) {
         within(Duration::from_secs(10), || completed(f) == 1),
         "the lists ran and the fence reached 1"
     );
-    for o in [f, q] {
-        assert_eq!(release(o), 0);
-    }
+    crate::test_card::release_signalled(f);
+    assert_eq!(release(q), 0);
 }
 
 // P7, vk-lead 12-02: a list writes values (32 and 64 bits) and a second queue's list waits
@@ -1107,7 +1067,7 @@ fn run_on(kind: u32, lists: &[This]) {
 // the values, and both stores are in memory. VVL clean.
 #[test]
 fn gpu_vk_a_value_written_by_one_queue_releases_a_wait_on_another() {
-    if !in_vk("gpu_vk_a_value_written_by_one_queue_releases_a_wait_on_another") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -1122,7 +1082,7 @@ fn gpu_vk_a_value_written_by_one_queue_releases_a_wait_on_another() {
     let a = allocator();
     let before = counts();
 
-    let waiter = new_list(a, pso);
+    let waiter = new_list_of(2, a, pso);
     wait_value64(waiter, flag64 as u64, 3, 0x1_0000_0077);
     compute_srv(waiter, 3, src as u64);
     compute_uav(waiter, 2, dst as u64);
@@ -1160,28 +1120,24 @@ fn gpu_vk_a_value_written_by_one_queue_releases_a_wait_on_another() {
     assert_eq!(after.waits - before.waits, 1);
     assert_eq!(after.unresolved, before.unresolved);
     assert_eq!(after.unaligned, before.unaligned);
-    for o in [
-        done_waiting,
-        done_writing,
-        compute,
-        graphics,
-        waiter,
-        writer,
-        a,
-        pso,
-    ] {
+    for f in [done_waiting, done_writing] {
+        crate::test_card::release_signalled(f);
+    }
+    for o in [compute, graphics, waiter, writer, a, pso] {
         assert_eq!(release(o), 0);
     }
     vvl_clean();
 }
 
 // P7, vk-lead 12-02: WriteValue64 with flag 1 stores the card's timestamp in ticks, and the
-// queue's GetTimestampFrequency is the card's (1e9 / period): two writes one known sleep
-// (200 ms) apart differ by about frequency x sleep (+-50%). A write with flag 2 (the
+// queue's GetTimestampFrequency is the card's (1e9 / period): the time between two writes
+// is, within 1%, at least that from the first's fence to the second's Execute (a sleep of
+// 200 ms) and at most that from the first's Execute to the second's fence, by the CPU's
+// clock. A write with flag 2 (the
 // system timestamp) is skipped and counted, its memory left alone. VVL clean.
 #[test]
 fn gpu_vk_gpu_timestamps_agree_with_the_queues_frequency() {
-    if !in_vk("gpu_vk_gpu_timestamps_agree_with_the_queues_frequency") {
+    if !in_vk() {
         return;
     }
     let b = backend();
@@ -1204,19 +1160,23 @@ fn gpu_vk_gpu_timestamps_agree_with_the_queues_frequency() {
     write64(l, first as u64, 0, 1);
     write64(l, system as u64, 0, 2);
     assert_eq!(close(l), S_OK);
+    let before_first = Instant::now();
     run_on(0, &[l]);
+    let after_first = Instant::now();
     std::thread::sleep(Duration::from_millis(200));
     let l2 = new_list(a, std::ptr::null());
     write64(l2, second as u64, 0, 1);
     assert_eq!(close(l2), S_OK);
+    let least = after_first.elapsed().as_secs_f64();
     run_on(0, &[l2]);
+    let most = before_first.elapsed().as_secs_f64();
 
     let (t0, t1) = (get_u64(first), get_u64(second));
     assert!(t0 > 0 && t1 > t0, "ticks {t0} then {t1}");
     let seconds = (t1 - t0) as f64 / hz as f64;
     assert!(
-        (0.1..=0.3).contains(&seconds),
-        "{seconds} s between the writes, for a 0.2 s sleep"
+        (least * 0.99..=most * 1.01).contains(&seconds),
+        "{seconds} s between the writes, {least} to {most} s by the clock"
     );
     assert_eq!(
         get_words(system, 2),
@@ -1260,7 +1220,7 @@ fn copied(groups: usize) -> Vec<u32> {
 // arguments is skipped and counted (`indirect_args`). VVL clean.
 #[test]
 fn gpu_vk_execute_indirect_of_a_dispatch_runs_the_counted_commands() {
-    if !in_vk("gpu_vk_execute_indirect_of_a_dispatch_runs_the_counted_commands") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -1357,7 +1317,7 @@ fn gpu_vk_execute_indirect_of_a_dispatch_runs_the_counted_commands() {
 // pipeline-statistics resolve writes 88 zero bytes and no more (counted). VVL clean.
 #[test]
 fn gpu_vk_an_occlusion_query_around_a_draw_resolves_to_the_covered_pixels() {
-    if !in_vk("gpu_vk_an_occlusion_query_around_a_draw_resolves_to_the_covered_pixels") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -1444,7 +1404,7 @@ fn gpu_vk_an_occlusion_query_around_a_draw_resolves_to_the_covered_pixels() {
 // 1) with no card query: no begin, end or reset, no pool. VVL clean.
 #[test]
 fn gpu_vkvis_occlusion_queries_resolve_visible_with_no_card_query() {
-    if !in_vk("gpu_vkvis_occlusion_queries_resolve_visible_with_no_card_query") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -1505,7 +1465,7 @@ fn gpu_vkvis_occlusion_queries_resolve_visible_with_no_card_query() {
 // (A timestamp nobody wrote stays zero: only occlusion queries resolve as visible.)
 #[test]
 fn gpu_vk_timestamp_queries_resolve_what_was_written_and_zero_the_rest() {
-    if !in_vk("gpu_vk_timestamp_queries_resolve_what_was_written_and_zero_the_rest") {
+    if !in_vk() {
         return;
     }
     backend();
@@ -1555,7 +1515,7 @@ fn gpu_vk_timestamp_queries_resolve_what_was_written_and_zero_the_rest() {
 // code before: there the copy could wait for ever and hang the card.
 #[test]
 fn gpu_vk_a_resolve_of_a_query_no_executed_list_ended_finishes() {
-    if !in_vk("gpu_vk_a_resolve_of_a_query_no_executed_list_ended_finishes") {
+    if !in_vk() {
         return;
     }
     backend();

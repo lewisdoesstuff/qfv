@@ -5,6 +5,7 @@ use crate::fence::FENCE_IIDS;
 use crate::list::{ALLOCATOR_IIDS, LIST_IIDS};
 use crate::object::{HRESULT, Iid, S_OK, slot};
 use crate::queue::for_tests::{execute_lists, queue};
+use crate::test_card::{in_vk, in_vk_with, vvl_clean};
 
 // --- pure helpers (CPU) ------------------------------------------------------------------
 
@@ -175,33 +176,40 @@ pub(super) fn hidden_window(width: u32, height: u32) -> Option<(isize, isize)> {
     }
 }
 
-/// Runs the test in a child of its own with the vk backend (latched once per process) and
-/// `env` besides. `true` in the child, where the test does its work. Run through
-/// `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child inherits).
-fn in_vk(extra: &[(&str, &str)], name: &str) -> bool {
-    if crate::backend::on() {
-        return true;
-    }
-    let mut env = vec![("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")];
-    env.extend_from_slice(extra);
-    crate::test_child::run_self_in_child(
-        &env,
-        &format!("{name}: the backend is chosen once per process"),
-    );
-    false
-}
-
 /// In the child: the vk backend exists and the arena glue is attached; the flip's window is
 /// hidden.
 fn backend() -> &'static Backend {
     HIDDEN.store(true, Relaxed);
-    crate::vk_arenas::register();
-    crate::backend::vk().expect("the vk backend is made in the child")
+    crate::test_card::backend()
 }
 
-fn vvl_clean() {
-    let (errors, _warnings, first) = victory_vk::device::take_messages();
-    assert_eq!(errors, 0, "validation errors: {first:?}");
+/// Whether the card's driver presents to this display at all, asked of a
+/// window of the test's own and not of the code under test. NVIDIA's Linux
+/// driver does not on an X server without DRI3, such as the Xvfb the tests
+/// run on under wine: it lists the surface's formats and answers the query
+/// for its present modes with `VK_ERROR_UNKNOWN`, to a native program too.
+/// No swapchain can be made there, so what needs a flip is not checked. On
+/// Windows the answer is always yes: a driver that refuses fails the test.
+fn presents_here(b: &Backend) -> bool {
+    if !crate::test_card::wine() {
+        return true;
+    }
+    let (hwnd, hinstance) = hidden_window(64, 64).expect("a window");
+    let (entry, instance) = (&b.dev.entry, &b.dev.instance);
+    let surface = victory_vk::platform::create_surface(entry, instance, Window { hwnd, hinstance })
+        .expect("a surface on the window");
+    let surfaces = ash::khr::surface::Instance::new(entry, instance);
+    // SAFETY: a query of the live surface, which nothing else has.
+    let modes = unsafe {
+        let modes = surfaces.get_physical_device_surface_present_modes(b.dev.pdev, surface);
+        surfaces.destroy_surface(surface, None);
+        modes
+    };
+    if modes == Err(vk::Result::ERROR_UNKNOWN) {
+        crate::test_card::not_checked("flips (the driver does not present to this X server)");
+        return false;
+    }
+    true
 }
 
 fn release(o: This) -> u32 {
@@ -441,13 +449,10 @@ const CLEARED: [u8; 4] = [51, 153, 230, 255];
 fn gpu_vk_present_x_flips_a_cleared_target_and_captures_its_pixels() {
     let dir = tempfile::tempdir().expect("a capture folder");
     let folder = dir.path().to_str().expect("a utf-8 path").to_owned();
-    if !in_vk(
-        &[
-            ("VICTORY_CAPTURE", &folder),
-            ("VICTORY_CAPTURE_FRAMES", "2"),
-        ],
-        "gpu_vk_present_x_flips_a_cleared_target_and_captures_its_pixels",
-    ) {
+    if !in_vk_with(&[
+        ("VICTORY_CAPTURE", &folder),
+        ("VICTORY_CAPTURE_FRAMES", "2"),
+    ]) {
         return;
     }
     let b = backend();
@@ -462,21 +467,24 @@ fn gpu_vk_present_x_flips_a_cleared_target_and_captures_its_pixels() {
     // Frame 1, then frame 2 (the one that is saved).
     assert_eq!(present_x(q, rt), S_OK);
     assert_eq!(present_x(q, rt), S_OK);
-    assert!(
-        within(Duration::from_secs(10), || b.submit.flips().0 >= flips0 + 2),
-        "both flips were presented: {:?}",
-        b.submit.flips()
-    );
-    assert_eq!(b.submit.flips(), (flips0 + 2, errors0), "none failed");
     let n = counts();
-    assert_eq!(n.queued, 2, "two flips queued: {n:?}");
-    assert!(n.skipped.is_empty(), "nothing skipped: {n:?}");
+    if presents_here(b) {
+        assert!(
+            within(Duration::from_secs(10), || b.submit.flips().0 >= flips0 + 2),
+            "both flips were presented: {:?}",
+            b.submit.flips()
+        );
+        assert_eq!(b.submit.flips(), (flips0 + 2, errors0), "none failed");
+        assert_eq!(n.queued, 2, "two flips queued: {n:?}");
+        assert!(n.skipped.is_empty(), "nothing skipped: {n:?}");
+        assert!(
+            WINDOW.lock().unwrap().attached,
+            "the swapchain is on the (hidden) window"
+        );
+    }
+    // A frame is captured whether or not it could be shown.
     assert!(n.captures_saved >= 1, "the named frame was saved: {n:?}");
     assert!(n.captures_skipped.is_empty(), "{n:?}");
-    assert!(
-        WINDOW.lock().unwrap().attached,
-        "the swapchain is on the (hidden) window"
-    );
     // The capture's pixels: the last saved is frame 2 (diagnostics builds also save frame 1).
     let (frame, w, h, rgba) = LAST.lock().unwrap().clone().expect("a capture was kept");
     assert_eq!((frame, w, h), (2, width, height));
@@ -513,13 +521,13 @@ fn gpu_vk_present_x_flips_a_cleared_target_and_captures_its_pixels() {
 // `VICTORY_VK_VVL_SYNC=1` is set for the run).
 #[test]
 fn gpu_vk_present_x_with_two_planes_lays_the_interface_over_the_scene() {
-    if !in_vk(
-        &[],
-        "gpu_vk_present_x_with_two_planes_lays_the_interface_over_the_scene",
-    ) {
+    if !in_vk() {
         return;
     }
     let b = backend();
+    if !presents_here(b) {
+        return;
+    }
     let (width, height) = (128, 96);
     let scene = render_target(28, width, height);
     let ui = render_target(28, width, height);
@@ -564,13 +572,13 @@ fn gpu_vk_present_x_with_two_planes_lays_the_interface_over_the_scene() {
 // F = 1 lets the clear and the flip through and the flip is presented. VVL clean.
 #[test]
 fn gpu_vk_a_present_behind_a_held_wait_is_shown_once_the_fence_is_signalled() {
-    if !in_vk(
-        &[],
-        "gpu_vk_a_present_behind_a_held_wait_is_shown_once_the_fence_is_signalled",
-    ) {
+    if !in_vk() {
         return;
     }
     let b = backend();
+    if !presents_here(b) {
+        return;
+    }
     let rt = render_target(28, 64, 64);
     let mut memory = Vec::new();
     let view = render_target_view(rt, &mut memory);
@@ -610,10 +618,7 @@ fn gpu_vk_a_present_behind_a_held_wait_is_shown_once_the_fence_is_signalled() {
 // submitter's flips stay put.
 #[test]
 fn gpu_vk_a_present_on_a_compute_queue_is_skipped_and_counted() {
-    if !in_vk(
-        &[],
-        "gpu_vk_a_present_on_a_compute_queue_is_skipped_and_counted",
-    ) {
+    if !in_vk() {
         return;
     }
     let b = backend();

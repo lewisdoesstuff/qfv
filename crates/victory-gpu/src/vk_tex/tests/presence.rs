@@ -1091,12 +1091,14 @@ mod real {
 
     #[test]
     fn gpu_vk_tex_a_title_style_stream_grows_then_shrinks_a_class_b_texture() {
+        if !crate::test_card::in_vk() {
+            return;
+        }
         use victory_vk::submit::QueueKind;
         let backend = real_backend();
         // The layer's messages since the last take are earlier tests' (the
         // gpu tests share a process): drop them, so the check at the end is
         // this test's own.
-        let _ = victory_vk::device::take_messages();
         let b = base(1);
         class_b_home(backend, b);
         let t = Textures::new();
@@ -1167,8 +1169,7 @@ mod real {
         while backend.submit.retire().pending() > 0 && t0.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let (errors, _warnings, first) = victory_vk::device::take_messages();
-        assert_eq!(errors, 0, "validation errors: {first:?}");
+        crate::test_card::vvl_clean();
         drop(vt);
         assert!(t.release(&key(1), || {}, || {}, || {}));
         invariant(&t.counters());
@@ -1176,10 +1177,12 @@ mod real {
 
     #[test]
     fn gpu_vk_tex_a_texture_with_only_its_tail_mapped_is_made_at_the_tail() {
+        if !crate::test_card::in_vk() {
+            return;
+        }
         use victory_vk::submit::QueueKind;
         let backend = real_backend();
         // As above: earlier tests' validation messages are theirs.
-        let _ = victory_vk::device::take_messages();
         let b = base(2);
         class_b_home(backend, b);
         let t = Textures::new();
@@ -1221,8 +1224,7 @@ mod real {
         }
         let vt2 = t.get_or_create(key(3), &d, b2).expect("create");
         assert_eq!(vt2.first_level(), tail);
-        let (errors, _warnings, first) = victory_vk::device::take_messages();
-        assert_eq!(errors, 0, "validation errors: {first:?}");
+        crate::test_card::vvl_clean();
         for (k, v) in [(2, vt), (3, vt2)] {
             drop(v);
             assert!(t.release(&key(k), || {}, || {}, || {}));

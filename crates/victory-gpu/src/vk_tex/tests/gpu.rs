@@ -9,6 +9,9 @@ use super::*;
 // transition stayed queued.
 #[test]
 fn gpu_vk_tex_a_texture_released_before_its_transition_ran_leaves_the_prelude() {
+    if !crate::test_card::in_vk() {
+        return;
+    }
     use victory_vk::submit::QueueKind;
     let backend = real_backend();
     let t = Textures::new();
@@ -46,34 +49,14 @@ fn gpu_vk_tex_a_texture_released_before_its_transition_ran_leaves_the_prelude() 
     }
     victory_vk::platform::host_free(mem);
     invariant(&t.counters());
+    crate::test_card::vvl_clean();
 }
 
 // ---- the real card ----
 
 /// One backend for the process (made on first use).
 pub(super) fn real_backend() -> &'static victory_vk::backend::Backend {
-    use std::sync::OnceLock;
-    static B: OnceLock<&'static victory_vk::backend::Backend> = OnceLock::new();
-    B.get_or_init(|| {
-        crate::gate::card("vk_tex");
-        let dir: &'static tempfile::TempDir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-        let cfg = victory_vk::backend::Config {
-            // `VICTORY_VK_VVL=1` (the validation layer, which `Device::new`
-            // reads itself) and the config agree; the gpu tests that check
-            // for validation errors read them with `take_messages`.
-            vvl: std::env::var("VICTORY_VK_VVL").is_ok_and(|v| v == "1"),
-            heap_slots: victory_vk::desc::TITLE_SLOTS,
-            sampler_slots: 4096,
-            compile_threads: 1,
-            cache_dir: dir.path().to_path_buf(),
-            staging_slab: 64 << 20,
-            staging_slabs: 2,
-            fence_slots: 64,
-            device_extra: Default::default(),
-            hdr: None,
-        };
-        Box::leak(Box::new(victory_vk::backend::Backend::new(&cfg).unwrap()))
-    })
+    crate::test_card::bare_backend()
 }
 
 /// Sampled descs a title makes, by hand: runs 1000 and the other house runs
@@ -216,6 +199,9 @@ fn create_and_upload(
 
 #[test]
 fn gpu_vk_tex_card_creates_and_uploads_hand_built_descs_on_the_real_backend() {
+    if !crate::test_card::in_vk() {
+        return;
+    }
     // The card seam alone (no table, no conversion): `tex::create`, an upload
     // after a CPU write through `record_upload`, `tex::retire`.
     let backend = real_backend();
@@ -271,6 +257,7 @@ fn gpu_vk_tex_card_creates_and_uploads_hand_built_descs_on_the_real_backend() {
             Err(e) => panic!("{name}: refused: {e}"),
         }
     }
+    crate::test_card::vvl_clean();
 }
 
 /// `usage_of`'s table for the logged flags, by hand (the real function is
@@ -289,6 +276,9 @@ fn usage_of_by_hand(flags: u32) -> vk::ImageUsageFlags {
 
 #[test]
 fn gpu_vk_tex_title_descs_through_the_table_and_the_hook_on_the_real_backend() {
+    if !crate::test_card::in_vk() {
+        return;
+    }
     // The whole path on the real backend: `get_or_create` (conversion and
     // `tex::create`), an upload after a CPU write through the hook body, and
     // Release with its drain.
@@ -348,6 +338,7 @@ fn gpu_vk_tex_title_descs_through_the_table_and_the_hook_on_the_real_backend() {
     invariant(&c);
     assert_eq!((c.live, c.dead_depth), (0, 0));
     assert!(backend.engine.textures.is_empty());
+    crate::test_card::vvl_clean();
 }
 
 /// WP-M18b: D24S8 and D32S8 textures flagged for UAV and depth/stencil, made
@@ -355,13 +346,15 @@ fn gpu_vk_tex_title_descs_through_the_table_and_the_hook_on_the_real_backend() {
 /// `VICTORY_VK_VVL=1`) and no STORAGE usage.
 #[test]
 fn gpu_vk_tex_depth_stencil_with_uav_flags_makes_no_validation_messages() {
+    if !crate::test_card::in_vk() {
+        return;
+    }
     use victory_vk::submit::QueueKind;
     let backend = real_backend();
     let t = Textures::new();
     t.attach(Arc::new(BackendTexCard::new(backend)));
     let h = backend.submit.handle();
     // Messages of earlier tests in this process are theirs.
-    let _ = victory_vk::device::take_messages();
     for (n, (name, format)) in [
         ("D24S8 (console 118)", 118u32),
         ("D32S8 (19)", 19),
@@ -392,8 +385,7 @@ fn gpu_vk_tex_depth_stencil_with_uav_flags_makes_no_validation_messages() {
         assert!(t.release(&key(500 + n as u64), || {}, || {}, || {}));
     }
     t.drain_dead();
-    let (errors, _warnings, first) = victory_vk::device::take_messages();
-    assert_eq!(errors, 0, "validation errors: {first:?}");
+    crate::test_card::vvl_clean();
 }
 
 /// WP-M20a, the run 1120 case on the real backend: a texture over a class A
@@ -403,11 +395,13 @@ fn gpu_vk_tex_depth_stencil_with_uav_flags_makes_no_validation_messages() {
 /// image holds the new bytes (read back; run with `VICTORY_VK_VVL=1`).
 #[test]
 fn gpu_vk_tex_a_class_a_texture_the_cpu_rewrites_holds_the_new_bytes_after_the_harvest() {
+    if !crate::test_card::in_vk() {
+        return;
+    }
     use crate::vk_arenas::{Arenas, BackendCard};
     use crate::vk_heap::{Config, Heap, SourceClass, Space, WinSpace};
     use victory_vk::submit::QueueKind;
     let backend = real_backend();
-    let _ = victory_vk::device::take_messages();
     // The title's reservation: write-watched memory below 2^40, committed,
     // reported to the glue as class A (a home in the engine's table).
     let arenas = Arc::new(Arenas::new());
@@ -543,8 +537,7 @@ fn gpu_vk_tex_a_class_a_texture_the_cpu_rewrites_holds_the_new_bytes_after_the_h
     );
     let c = t.counters();
     assert!(c.class_reuploads[SourceClass::TitleWatched.index()] >= 1);
-    let (errors, _warnings, first_error) = victory_vk::device::take_messages();
-    assert_eq!(errors, 0, "validation errors: {first_error:?}");
+    crate::test_card::vvl_clean();
     drop(vt);
     assert!(t.release(&key(1), || {}, || {}, || {}));
     assert_eq!(heap.class_harvest(SourceClass::TitleWatched).1, 0);
@@ -560,11 +553,13 @@ fn gpu_vk_tex_a_class_a_texture_the_cpu_rewrites_holds_the_new_bytes_after_the_h
 /// staging ring and card; the recorder's own first use is vk-lead's path.)
 #[test]
 fn gpu_vk_tex_a_texture_made_over_bytes_written_before_holds_them_after_the_first_release() {
+    if !crate::test_card::in_vk() {
+        return;
+    }
     use crate::vk_arenas::{Arenas, BackendCard};
     use crate::vk_heap::{Config, Heap, SourceClass, Space, WinSpace};
     use victory_vk::submit::QueueKind;
     let backend = real_backend();
-    let _ = victory_vk::device::take_messages();
     let arenas = Arc::new(Arenas::new());
     arenas.attach(Arc::new(BackendCard::new(backend)));
     let len = MIB;
@@ -658,14 +653,16 @@ fn gpu_vk_tex_a_texture_made_over_bytes_written_before_holds_them_after_the_firs
             .iter()
             .any(|(id, _)| *id == vt.texture_id())
     );
-    let (errors, _warnings, first_error) = victory_vk::device::take_messages();
-    assert_eq!(errors, 0, "validation errors: {first_error:?}");
+    crate::test_card::vvl_clean();
     drop(vt);
     assert!(t.release(&key(2), || {}, || {}, || {}));
 }
 
 #[test]
 fn gpu_vk_tex_forget_watch_stops_the_engine_and_policy_and_retire_after_it_is_harmless() {
+    if !crate::test_card::in_vk() {
+        return;
+    }
     // Release's step 1 on the real engine and policy; `tex::retire`'s own
     // forgets, later, are no-ops.
     let backend = real_backend();
@@ -703,6 +700,7 @@ fn gpu_vk_tex_forget_watch_stops_the_engine_and_policy_and_retire_after_it_is_ha
     card.retire(again, backend.submit.handle().submitted());
     assert!(backend.engine.textures.is_empty());
     victory_vk::platform::host_free(mem);
+    crate::test_card::vvl_clean();
 }
 
 /// WP-M28, on the real backend (class A reservation, as M20a's test): a
@@ -713,11 +711,13 @@ fn gpu_vk_tex_forget_watch_stops_the_engine_and_policy_and_retire_after_it_is_ha
 /// bytes (read back from the card copy). Run with `VICTORY_VK_VVL=1`.
 #[test]
 fn gpu_vk_tex_m28_a_stale_texture_named_again_holds_the_new_bytes() {
+    if !crate::test_card::in_vk() {
+        return;
+    }
     use crate::vk_arenas::{Arenas, BackendCard};
     use crate::vk_heap::{Config, Heap, SourceClass, Space, WinSpace};
     use victory_vk::submit::QueueKind;
     let backend = real_backend();
-    let _ = victory_vk::device::take_messages();
     let arenas = Arc::new(Arenas::new());
     arenas.attach(Arc::new(BackendCard::new(backend)));
     let len = MIB;
@@ -752,7 +752,8 @@ fn gpu_vk_tex_m28_a_stale_texture_named_again_holds_the_new_bytes() {
     let vt = t.get_or_create(key(1), &desc, source).expect("made");
     assert_eq!(vt.source_class(), SourceClass::TitleWatched);
     // No heap slot names it: the real reverse map has none. (The audit's
-    // flag, `superseded`, is set below by hand; its own tests are M25's.)
+    // flags, `superseded` and that no slot names it, are set below by hand;
+    // its own tests are M25's.)
     assert_eq!(
         crate::vkdesc::slots_naming(&[(key(1), vt.id())]),
         vec![0],
@@ -828,6 +829,7 @@ fn gpu_vk_tex_m28_a_stale_texture_named_again_holds_the_new_bytes() {
     // (Whatever the create marked is behind us.) The audit pass flags it.
     let _ = backend.engine.begin_submission(0, &[]);
     vt.superseded.store(true, Relaxed);
+    vt.superseded_unslotted.store(true, Relaxed);
 
     // The title rewrites the texture; the harvest names it; the release finds
     // it dirty: stale. No upload; the card copy keeps the old bytes.
@@ -866,8 +868,7 @@ fn gpu_vk_tex_m28_a_stale_texture_named_again_holds_the_new_bytes() {
     assert_eq!(read(epoch), third, "the image holds the new bytes");
     let c = t.counters();
     assert_eq!((c.named_stale, c.stale_now), (1, 0));
-    let (errors, _warnings, first_error) = victory_vk::device::take_messages();
-    assert_eq!(errors, 0, "validation errors: {first_error:?}");
+    crate::test_card::vvl_clean();
     drop(vt);
     assert!(t.release(&key(1), || {}, || {}, || {}));
 }
