@@ -260,7 +260,7 @@ use walk::*;
 mod hook_stats;
 use hook_stats::*;
 mod counts;
-pub(crate) use counts::*;
+pub use counts::*;
 mod stale;
 pub(crate) use stale::*;
 mod reup_hash;
@@ -279,7 +279,7 @@ mod residency;
 mod visit;
 pub(crate) use residency::*;
 mod entry;
-pub(crate) use entry::*;
+pub use entry::*;
 mod source_log;
 pub(crate) use source_log::*;
 mod audit_pass;
@@ -289,7 +289,7 @@ pub(crate) use switches::*;
 mod shrunk;
 pub(crate) use shrunk::*;
 mod use_stamps;
-pub(crate) use use_stamps::*;
+pub use use_stamps::*;
 
 // ---- the process-global instance ----------------------------------------------------------
 
