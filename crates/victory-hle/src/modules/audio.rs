@@ -687,7 +687,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     voice.trace.frames += 1;
     decoder.set_tables(victory_gpu::xma_tables());
     let decoding = std::time::Instant::now();
-    let cycles = chain::thread_cycles();
+    let meter = chain::Meter::start();
     // Wave 20B: the frame's samples from the cache when its chain was
     // decoded before; else the decoder catches up, then decodes it.
     let key = voice.follow.next(&frame.data, frame.bits as u64, on);
@@ -717,7 +717,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         channels,
         pcm.len() / channels.max(1),
         decoding.elapsed(),
-        chain::thread_cycles().saturating_sub(cycles),
+        meter.cycles(),
     );
     if let Err(e) = decoded {
         voice.trace.bad_frames += 1;

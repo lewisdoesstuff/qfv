@@ -95,6 +95,10 @@ pub(crate) mod w31;
 #[path = "vkdesc_w35.rs"]
 pub(crate) mod w35;
 
+/// Copies that change nothing (`VICTORY_VK_COPY_SAME`).
+#[path = "vkdesc_copy_same.rs"]
+pub(crate) mod copy_same;
+
 /// B4's 10 s line and CHECK pass (nothing with the card path off), and
 /// T3.1's (nothing with `VICTORY_VK_BINDLESS_VIEWS` off).
 pub(crate) fn gpu_log_10s() {

@@ -49,6 +49,7 @@
 #![allow(unused_variables)] // skeleton: goes when the last todo!() does
 
 pub mod budget;
+pub mod ceiling;
 pub mod committed;
 pub mod copy;
 pub mod cpu;

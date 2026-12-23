@@ -4096,6 +4096,8 @@ fn watch(sh: Arc<Shared>) {
     // Pump hold: the card's ns per item, per queue.
     let mut rate = crate::submit_hold::RateMeter::new();
     while !sh.stop.load(Ordering::Acquire) {
+        // It wakes the title's fence waits and holds the submitter's lock.
+        crate::feed_prio::apply_shared(crate::submit_thread_priority());
         let done = match sh.completed() {
             Ok(done) => {
                 sh.retire.reached(done);

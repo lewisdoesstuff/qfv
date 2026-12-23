@@ -514,6 +514,8 @@ fn worker() -> Option<&'static Mutex<std::sync::mpsc::Sender<Job>>> {
             .name("vk-texback".into())
             .spawn(move || {
                 for job in rx {
+                    // A landing holds the mapping lock and the harvest's.
+                    victory_mem::ceiling::helper(0);
                     job.run();
                 }
             }) {

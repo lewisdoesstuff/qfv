@@ -9,8 +9,12 @@
 //! Each event runs on the title thread of the call, inside the title's
 //! function. Before the vk backend's engine is attached (or with the D3D12
 //! backend) an event does nothing: no guard exists yet to spare.
+//!
+//! The streaming thread, below the job threads, makes most of these calls, and
+//! the recording threads want the same maps: hence the locks' ceiling.
 
 use victory_loader::streamed_wcheap_hooks as hooks;
+use victory_mem::ceiling;
 use victory_mem::finals::{Buffer, Lock, Windows};
 
 use super::engine::attached_engine;
@@ -46,35 +50,41 @@ fn placed(w: hooks::Windows, chunks: &[(usize, usize)]) {
         return;
     };
     let chunks: Vec<(u64, u64)> = chunks.iter().map(|&(a, s)| (a as u64, s as u64)).collect();
+    let _up = ceiling::raise();
     e.streamed_placed(windows(w), &chunks);
 }
 
 fn released(w: hooks::Windows, at: usize, size: usize, in_map: bool) {
     if let Some(e) = attached_engine() {
+        let _up = ceiling::raise();
         e.streamed_released(windows(w), at as u64, size as u64, in_map);
     }
 }
 
 fn created(r: hooks::Resource, allocates: bool, initial_data: bool) {
     if let Some(e) = attached_engine() {
+        let _up = ceiling::raise();
         e.wcheap_created(buffer(r), allocates, initial_data);
     }
 }
 
 fn locked(l: hooks::Lock) {
     if let Some(e) = attached_engine() {
+        let _up = ceiling::raise();
         e.wcheap_locked(lock(l));
     }
 }
 
 fn unlocking(l: hooks::Lock) {
     if let Some(e) = attached_engine() {
+        let _up = ceiling::raise();
         e.wcheap_unlocking(lock(l));
     }
 }
 
 fn parts_released(memory: usize, cpu_kind: u8) {
     if let Some(e) = attached_engine() {
+        let _up = ceiling::raise();
         e.wcheap_released(memory as u64, cpu_kind);
     }
 }

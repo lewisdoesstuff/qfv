@@ -44,6 +44,10 @@
 //! Lock order: the batch's writer, then the book, then the view cache and
 //! the texture table (as the CPU path takes them). The hooks take the book
 //! alone (never the batch's writer).
+//!
+//! V5 ([`placed`], `VICTORY_VK_GPU_DESC_XLAT_V5`): the ring's other texture
+//! views too: unordered ones, and those of placed memory. An entry whose image
+//! went is asked for again once a frame (V4: the CPU's for its generation).
 
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -52,8 +56,17 @@ use victory_vk::desc::xlat::{DICT_CAP, IMG_VER_MASK, ImgOp};
 
 use super::*;
 
+/// V5: the ring's texture views of placed memory.
+#[path = "vkdesc_arch_a_placed.rs"]
+pub(super) mod placed;
+
 /// `dict_state`'s card kind of an image entry (`D_CARD`).
 pub(super) const WC_IMG: u8 = 3;
+/// V5: the same of an unordered view (the CPU's while V5 is off).
+pub(super) const WC_IMG_U: u8 = 5;
+/// V5: why a texture view is the CPU's (`D_IMG`) for a while only: its
+/// texture or view was not made yet, or its image went ([`asked_again`]).
+pub(super) const W_AGAIN: u8 = 1;
 
 /// Frames an entry the pre-filter has not met since still names its texture
 /// ([`naming`]) and needs no `on_named` again: a ring table is read only by
@@ -64,6 +77,8 @@ const NAMING_FRAMES: u32 = 8;
 struct Ent {
     generation: u32,
     words: [u32; 3],
+    /// An unordered view (V5).
+    unordered: bool,
     key: TexKey,
     /// The texture's id (`VkTexture::id`, `on_named`).
     id: u64,
@@ -111,7 +126,10 @@ pub(super) const I_ALT: usize = 4;
 pub(super) const I_RETRY: usize = 5;
 pub(super) const I_STICKY: usize = 6;
 pub(super) const I_NAMED: usize = 7;
-pub(super) const I_N: usize = 8;
+/// V5: keys given an entry, entries taken from a key not met for long.
+pub(super) const I_PLACED: usize = 8;
+pub(super) const I_AGED: usize = 9;
+pub(super) const I_N: usize = 10;
 pub(super) static ICOUNTS: [AtomicU64; I_N] = [const { AtomicU64::new(0) }; I_N];
 
 #[inline]
@@ -127,6 +145,12 @@ fn icount(i: usize, n: u64) {
 #[inline]
 pub(super) fn on(xg: &XlatGpu) -> bool {
     xl::img_requested() && xg.has_img()
+}
+
+/// V5: unordered views and views of placed memory go too.
+#[inline]
+pub(super) fn v5_on(xg: &XlatGpu) -> bool {
+    crate::toggled!("VICTORY_VK_GPU_DESC_XLAT_V5", on) && on(xg)
 }
 
 /// Sets the sweep's range to the ring's slots of the claimed heap (once:
@@ -173,25 +197,65 @@ pub(super) enum Pack {
     Retry,
 }
 
-/// The CPU path's view of `t` for `words` (a shader view): its image and
-/// descriptor, the view's birth (`made`, serial). `None`: none (unsupported).
+/// The CPU path's view of a texture for a record ([`view_of`]).
+struct Seen {
+    /// The texture's own image, and the one the view is of (an unordered view
+    /// of a depth texture: its colour twin's).
+    base: vk::Image,
+    image: vk::Image,
+    /// The view's descriptor and birth (`made`, serial).
+    born: victory_vk::desc::Born,
+    want: victory_vk::desc::ViewDesc,
+}
+
+/// The CPU path's view of `t` for `words` (`unordered`: an unordered view), as
+/// `texture_view_fast` makes it. `None`: none (unsupported).
 fn view_of(
     b: &Backend,
     t: &crate::vk_tex::VkTexture,
     words: [u32; 3],
-) -> Option<(
-    vk::Image,
-    victory_vk::desc::Born,
-    victory_vk::desc::ViewDesc,
-)> {
+    unordered: bool,
+) -> Option<Seen> {
     let view = crate::descriptor::view_of_words(words)?;
-    let tex = t.texture();
-    let l = look(view_words(&view).as_ref(), false, &tex.desc)
+    let words = view_words(&view);
+    let mut tex = t.texture();
+    let base = tex.image;
+    if unordered && let Some(tw) = t.twin() {
+        let format = words.map_or(0, |w| victory_decode::format::pc_format(w[0]));
+        if let Some((img, _)) = tw.for_view(format) {
+            tex = img.clone();
+        }
+    }
+    let l = look(words.as_ref(), unordered, &tex.desc)
         .and_then(|l| resident(l, tex.first_level))
         .ok()?;
     let want = l.view_desc(tex.image);
     let born = b.views.get_born(&b.dev, &want, 0).ok()?;
-    Some((tex.image, born, want))
+    Some(Seen {
+        base,
+        image: tex.image,
+        born,
+        want,
+    })
+}
+
+/// Whether a texture view the card does not have (`st`: its entry's state,
+/// of its generation) is asked for again now: one the CPU has for a while
+/// only, once a frame.
+#[inline]
+pub(super) fn asked_again(st: u64, i: u32, frame: u32) -> bool {
+    if st & 3 == 0 {
+        return true;
+    }
+    if st & 3 != D_IMG || (st >> 2 & 0x3f) as u8 != W_AGAIN {
+        return false;
+    }
+    let (cell, now) = (&hot()[i as usize], stamp(frame));
+    let v = cell.load(Relaxed);
+    (v >> 32) as u32 != now
+        && cell
+            .compare_exchange(v, u64::from(now) << 32, Relaxed, Relaxed)
+            .is_ok()
 }
 
 fn bytes16(d: &victory_vk::desc::DescBytes) -> Option<[u8; 16]> {
@@ -241,10 +305,11 @@ fn kill(bk: &mut Book, g: &GpuDesc, x: &XCore, i: u32) {
     let st = cell.load(Acquire);
     if st >> 8 == u64::from(e.generation) {
         cell.store(
-            dict_word(e.generation, 0, D_IMG),
+            dict_word(e.generation, W_AGAIN, D_IMG),
             std::sync::atomic::Ordering::Release,
         );
     }
+    placed::unlink(i);
     let (key, image) = (e.key, e.image);
     if let Some(v) = bk.by_key.get_mut(&key) {
         v.retain(|&k| k != i);
@@ -261,9 +326,9 @@ fn kill(bk: &mut Book, g: &GpuDesc, x: &XCore, i: u32) {
     icount(I_KILLS, 1);
 }
 
-/// A dictionary record `(i, generation)` whose plan is a texture view
-/// (`unordered`: an unordered one): its image table entry made and put in the
-/// open batch (`w`'s) if the CPU path's view of it is cached and not young.
+/// A record `(i, generation)` that is a texture view (`words`; `unordered`:
+/// an unordered one, V5's): its image table entry made and put in the open
+/// batch (`w`'s) if the CPU path's view of it is cached and not young.
 pub(super) fn pack(
     cx: Cx<'_>,
     w: &Writer<'_>,
@@ -277,7 +342,7 @@ pub(super) fn pack(
     let Some(g) = b.heap.gpu_desc() else {
         return Pack::Sticky;
     };
-    if unordered || i as usize >= DICT_CAP {
+    if i as usize >= DICT_CAP {
         icount(I_STICKY, 1);
         return Pack::Sticky;
     }
@@ -319,14 +384,17 @@ pub(super) fn pack(
     // Under the book: a swap's re-point of the key waits for it, so the
     // image read here is the one the entry follows from now on.
     let swaps = t.swap_gen();
-    let Some((image, born, _)) = view_of(b, &t, words) else {
+    let Some(Seen {
+        base, image, born, ..
+    }) = view_of(b, &t, words, unordered)
+    else {
         icount(I_RETRY, 1);
         return Pack::Retry;
     };
     if born.made
         || b.views.is_young(born.serial)
         || t.swap_gen() != swaps
-        || t.current_image() != image
+        || t.current_image() != base
     {
         icount(I_RETRY, 1);
         return Pack::Retry;
@@ -351,6 +419,7 @@ pub(super) fn pack(
         Ent {
             generation,
             words,
+            unordered,
             key: source.key,
             id: t.id(),
             image,
@@ -411,6 +480,16 @@ fn stamp(frame: u32) -> u32 {
     frame.wrapping_add(1).max(1)
 }
 
+/// Whether the pre-filter met a record of entry `i` within [`NAMING_FRAMES`]
+/// frames: a table in flight may name it.
+pub(crate) fn met_lately(i: u32) -> bool {
+    let Some(cell) = hot().get(i as usize) else {
+        return false;
+    };
+    let f = (cell.load(Relaxed) >> 32) as u32;
+    f != 0 && stamp(crate::frame::current() as u32).wrapping_sub(f) <= NAMING_FRAMES
+}
+
 /// The `on_named` calls [`met`] queued on this thread (outside the batch's
 /// lock and the book's).
 pub(super) fn flush_named() {
@@ -448,7 +527,10 @@ enum Again {
 /// Entry `e`'s descriptor made again against `t` (as `fill_young` does with
 /// `Young::Repoint`).
 fn again(b: &Backend, e: &Ent, t: &crate::vk_tex::VkTexture) -> Again {
-    let Some((image, born, want)) = view_of(b, t, e.words) else {
+    let Some(Seen {
+        image, born, want, ..
+    }) = view_of(b, t, e.words, e.unordered)
+    else {
         return Again::Dead;
     };
     let young = born.made || b.views.is_young(born.serial);
@@ -683,9 +765,39 @@ pub(super) fn entry_now(i: u32, generation: u32) -> Option<([u8; 16], u32)> {
         .map(|e| (e.bytes, e.ver))
 }
 
-/// The book's size (the 10 s line): live entries, dead ones.
-pub(super) fn sizes() -> (usize, usize) {
+/// The book's size (the 10 s line): live entries, dead ones, and of the live
+/// the unordered views (V5).
+pub(super) fn sizes() -> (usize, usize, usize) {
     let bk = book();
     let live = bk.ents.values().filter(|e| e.live).count();
-    (live, bk.ents.len() - live)
+    let unordered = bk.ents.values().filter(|e| e.live && e.unordered).count();
+    (live, bk.ents.len() - live, unordered)
+}
+
+/// VERIFY: the live entries against the view the CPU path would write for
+/// their record now: how many show the same descriptor, how many another one
+/// (a re-point's or a young view's for a few frames only), how many a texture
+/// that has no such view.
+pub(super) fn audit(b: &Backend) -> (u64, u64, u64) {
+    crate::vk_tex::register();
+    let table = crate::vk_tex::global();
+    let ents: Vec<([u32; 3], bool, TexKey, [u8; 16])> = book()
+        .ents
+        .values()
+        .filter(|e| e.live)
+        .map(|e| (e.words, e.unordered, e.key, e.bytes))
+        .collect();
+    let (mut same, mut other, mut none) = (0, 0, 0);
+    for (words, unordered, key, bytes) in ents {
+        let now = table
+            .lookup(&key)
+            .and_then(|t| view_of(b, &t, words, unordered))
+            .and_then(|s| bytes16(&s.born.bytes));
+        match now {
+            Some(n) if n == bytes => same += 1,
+            Some(_) => other += 1,
+            None => none += 1,
+        }
+    }
+    (same, other, none)
 }

@@ -7224,6 +7224,7 @@ impl Textures {
         victory_vk::submit_hold::set_pump_hold(crate::toggled!("VICTORY_VK_PUMP_HOLD", on));
         victory_vk::submit_busy::set_busy_stamps(crate::toggled!("VICTORY_VK_BUSY_STAMPS", on));
         victory_vk::feed_prio::set(crate::toggled!("VICTORY_VK_FEED_PRIO", on));
+        victory_mem::ceiling::set(crate::toggled!("VICTORY_LOCK_CEILING", on));
         victory_vk::mem::release::set_par_join(crate::toggled!("VICTORY_VK_PAR_JOIN", on));
         victory_vk::tex::set_class_b_gpu_detile(crate::toggled!(
             "VICTORY_VK_CLASS_B_GPU_DETILE",
@@ -9070,10 +9071,10 @@ static AUDIT_PHASE_US: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// vk-audit-spike-killer: the audit thread's priority. It runs below normal
 /// (`THREAD_PRIORITY_BELOW_NORMAL`, so its ~60-90 ms of CPU every period
-/// yields to the title's and our own threads), and back at normal while it
-/// takes locks the title's threads also take ([`Normal::raise`]): a
-/// below-normal holder that is preempted would keep them waiting (no SRW lock
-/// passes its waiters' priority on).
+/// yields to the title's and our own threads), and at the locks' ceiling
+/// (`victory_mem::ceiling`; off, normal, as before) while it takes locks the
+/// title's threads also take ([`Normal::raise`]): a holder that is preempted
+/// would keep them waiting (no SRW lock passes its waiters' priority on).
 pub(crate) mod audit_prio {
     /// Puts the calling thread below normal (the audit thread, at start).
     pub(crate) fn lower_this_thread() {
@@ -9092,18 +9093,24 @@ pub(crate) mod audit_prio {
         }
     }
 
-    /// Normal priority until dropped, on the audit thread only (any other
-    /// thread: nothing).
-    pub(crate) struct Normal(bool);
+    /// The ceiling (or normal priority) until dropped, on the audit thread
+    /// only (any other thread: nothing).
+    pub(crate) struct Normal(
+        bool,
+        #[allow(dead_code)] Option<victory_mem::ceiling::Ceiling>,
+    );
 
     impl Normal {
         pub(crate) fn raise() -> Normal {
             let on = super::on_audit_thread();
+            if on && victory_mem::ceiling::on() {
+                return Normal(false, Some(victory_mem::ceiling::raise()));
+            }
             #[cfg(windows)]
             if on {
                 set(windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL);
             }
-            Normal(on)
+            Normal(on, None)
         }
     }
 

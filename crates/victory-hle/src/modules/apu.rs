@@ -769,7 +769,7 @@ fn process_with(
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
     let pcm = &mut pcm[..MAX_FRAMES * channels];
     let began = std::time::Instant::now();
-    let cycles = chain::thread_cycles();
+    let meter = chain::Meter::start();
     // Wave 20B: the packet's samples from the cache when its chain was
     // decoded before; else the decoder catches up on what the cache handed
     // out, then decodes it.
@@ -813,7 +813,7 @@ fn process_with(
         frames,
         target_pitch != 1.0 || pitch_ramp != 0.0,
         began.elapsed().as_micros() as u64,
-        chain::thread_cycles().saturating_sub(cycles),
+        meter.cycles(),
     );
     // SAFETY: the title's output buffer holds `output_length` bytes.
     let out = unsafe { std::slice::from_raw_parts_mut(output.cast::<f32>(), frames * channels) };

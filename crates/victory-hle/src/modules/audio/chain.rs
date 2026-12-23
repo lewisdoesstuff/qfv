@@ -25,6 +25,7 @@
 //! audio and hit 23-34% against 88-94% possible; run 1027's LRU bound was
 //! 46-56% at 256 MB.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -46,7 +47,7 @@ pub(crate) fn link(chain: u128, bytes: &[u8], extra: u64) -> u128 {
 
 /// The CPU cycles this thread has run (`QueryThreadCycleTime`): not the
 /// wall clock, which counts the time a below-normal thread was preempted.
-pub(crate) fn thread_cycles() -> u64 {
+fn thread_cycles() -> u64 {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::GetCurrentThread;
@@ -59,6 +60,33 @@ pub(crate) fn thread_cycles() -> u64 {
     #[cfg(not(windows))]
     {
         0
+    }
+}
+
+/// A decoder thread's packets for each one whose cycles are read. A reading
+/// is two system calls, more than a packet out of the cache costs (12-23, a
+/// kernel trace of the house: 0.37 ms of thread time a frame for the
+/// readings, 3.3 ms for the decoders they measure).
+const METERED_EVERY: u32 = 16;
+
+/// The cycles of a packet, read for one in [`METERED_EVERY`] and counted for
+/// all of them.
+pub(crate) struct Meter(Option<u64>);
+
+impl Meter {
+    pub(crate) fn start() -> Meter {
+        thread_local!(static PACKETS: Cell<u32> = const { Cell::new(0) });
+        let n = PACKETS.get();
+        PACKETS.set(n.wrapping_add(1));
+        Meter(n.is_multiple_of(METERED_EVERY).then(thread_cycles))
+    }
+
+    /// The cycles since [`Self::start`] of all the packets this one stands
+    /// for; 0 if it stands for none.
+    pub(crate) fn cycles(self) -> u64 {
+        self.0.map_or(0, |began| {
+            thread_cycles().saturating_sub(began) * u64::from(METERED_EVERY)
+        })
     }
 }
 

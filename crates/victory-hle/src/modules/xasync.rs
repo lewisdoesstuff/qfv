@@ -522,6 +522,26 @@ fn release(block: *mut AsyncBlock) {
     }
 }
 
+/// Whether `block` can begin a call: it has none in flight. A finished call
+/// whose result nobody took ends here: our state is found by the block's
+/// address, and the title frees such a block (it wanted the status only) and
+/// gets the same address for its next one. Refusing that one failed a call of
+/// the title's now and then, whichever came next.
+fn free(block: *mut AsyncBlock, identity: *const c_void) -> bool {
+    let Some(old) = call(block) else { return true };
+    let done = *lock(&old.done);
+    tracing::info!(
+        done,
+        old = format_args!("{:#x}", old.identity),
+        new = ?identity,
+        "an async block is used again before its result was taken"
+    );
+    if done {
+        release(block);
+    }
+    done
+}
+
 pub fn XAsyncBegin(
     block: *mut AsyncBlock,
     context: *mut c_void,
@@ -532,7 +552,7 @@ pub fn XAsyncBegin(
     let Some(provider) = provider else {
         return E_INVALIDARG;
     };
-    if block.is_null() || call(block).is_some() {
+    if block.is_null() || !free(block, identity) {
         return E_INVALIDARG;
     }
     let (status, size) = words(block);
@@ -597,6 +617,13 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
     if *done {
         return;
     }
+    if result < 0 {
+        tracing::debug!(
+            hr = format_args!("{result:#010x}"),
+            identity = format_args!("{:#x}", call.identity),
+            "an async call failed"
+        );
+    }
     // Read before publishing: once the status is set, the title may free
     // the block.
     // SAFETY: a block in flight is valid.
@@ -626,6 +653,12 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
     if wait && let Some(call) = call(block) {
         let done = lock(&call.done);
         drop(call.finished.wait_while(done, |d| !*d));
+    }
+    // A call that ends without a result leaves the table a moment before its
+    // status is written ([`XAsyncComplete`]): a wait does not return "pending"
+    // for that moment.
+    while wait && status(block) == E_PENDING && call(block).is_none() {
+        std::thread::yield_now();
     }
     status(block)
 }
@@ -1145,6 +1178,38 @@ mod tests {
         assert_eq!((value, used), (42, 8));
         assert!(call(&mut block).is_none(), "the call ends with its result");
         XTaskQueueCloseHandle(q);
+    }
+
+    /// A finished block whose result nobody took begins another call (the
+    /// title freed it and got its address again); one in flight does not.
+    #[test]
+    fn a_finished_block_begins_again_without_its_result_taken() {
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let identity = 0x2e as *const c_void;
+        let ok = |n: u32| Ok::<_, HRESULT>(bytes(n));
+        assert_eq!(finished_with(&mut block, identity, ok(1)), S_OK);
+        assert!(call(&mut block).is_some(), "its result waits to be taken");
+        assert_eq!(finished_with(&mut block, identity, ok(2)), S_OK);
+        let mut value = 0u32;
+        assert_eq!(result(&mut block, identity, &mut value), S_OK);
+        assert_eq!(value, 2);
+
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let work = move || {
+            let _ = wait.recv();
+            ok(3)
+        };
+        assert_eq!(pending_with(&mut block, identity, work), S_OK);
+        assert_eq!(finished_with(&mut block, identity, ok(4)), E_INVALIDARG);
+        go.send(()).unwrap();
+        assert_eq!(XAsyncGetStatus(&mut block, true), S_OK);
+        assert_eq!(result(&mut block, identity, &mut value), S_OK);
+        assert_eq!(value, 3);
     }
 
     #[test]

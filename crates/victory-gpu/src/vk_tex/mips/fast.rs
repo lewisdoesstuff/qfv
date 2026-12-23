@@ -133,6 +133,8 @@ impl<T: Send + 'static> Pipe<T> {
             .name(name.into())
             .spawn(move || {
                 while let Ok(item) = rx.recv() {
+                    // It shows textures under the locks the recorders want.
+                    victory_mem::ceiling::helper(0);
                     work(item);
                     theirs.fetch_sub(1, Relaxed);
                     after();

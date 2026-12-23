@@ -24,6 +24,10 @@
 //! every [`RECHECK`] calls (another part may have set it). Off, each goes
 //! back to that base. They are short bursts (tens of ms of CPU a second);
 //! none spins without a bound.
+//!
+//! [`apply_shared`] is the same for the helpers that hold locks (ours or the
+//! driver's) the frame's threads wait for, under `VICTORY_LOCK_CEILING`
+//! (`victory_mem::ceiling`): `vk-arena-reset`, `vk-submit-watch`, `vk-arm`.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -92,7 +96,20 @@ thread_local! {
 /// At the top of a card-feeding thread's loop: its priority for the switch
 /// now. `base` is the priority it has with the switch off.
 pub fn apply(base: i32) {
-    let want = wanted(on(), base);
+    apply_when(on(), base);
+}
+
+/// [`apply`] for a helper whose locks the frame's threads share: raised with
+/// `VICTORY_LOCK_CEILING`. `vk-arena-reset` spent 3.1 ms of every 27.7 ms
+/// frame of the CPU-bound house on the critical path at normal priority, 0.3
+/// of them running: off the processor inside `vkResetCommandPool` and
+/// `vkBeginCommandBuffer` with the driver's lock held.
+pub fn apply_shared(base: i32) {
+    apply_when(victory_mem::ceiling::on(), base);
+}
+
+fn apply_when(on: bool, base: i32) {
+    let want = wanted(on, base);
     let calls = CALLS.with(|c| {
         let n = c.get().wrapping_add(1);
         c.set(n);
@@ -111,7 +128,7 @@ pub fn apply(base: i32) {
                 thread = std::thread::current().name().unwrap_or("?"),
                 priority = want,
                 base,
-                "vk: a card-feeding thread's priority (VICTORY_VK_FEED_PRIO, level {})",
+                "vk: a card-feeding thread's priority (VICTORY_VK_FEED_PRIO, VICTORY_LOCK_CEILING; level {})",
                 level()
             );
         }

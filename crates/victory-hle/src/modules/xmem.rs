@@ -13,6 +13,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
+use victory_mem::ceiling::{self, Ceiling};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -1257,16 +1258,21 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
 struct Changing {
     physical: MutexGuard<'static, Physical>,
     _remapping: victory_gpu::Remapping,
+    /// The title changes mappings on a thread below its job threads, which
+    /// the frame's threads then wait for (last: the locks go first).
+    _ceiling: Ceiling,
 }
 
 impl Changing {
     fn new() -> Changing {
         use super::dstorage::prof::{Phase, timed};
+        let _ceiling = ceiling::raise();
         let physical = timed(Phase::MapLockWait, 0, physical);
         let _remapping = timed(Phase::RemapWait, 0, victory_gpu::title_memory_remapping);
         Changing {
             physical,
             _remapping,
+            _ceiling,
         }
     }
 }
@@ -1348,6 +1354,9 @@ static REMAP_SAME: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 /// [`REMAP_SAME`]'s line, every ~10 s, on whichever thread counts.
 fn remap_same_line() {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if cfg!(test) {
+        return; // the line takes the counts, which a test compares
+    }
     let secs = {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let Some(t) = *last else {
@@ -1584,6 +1593,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
+    let _up = ceiling::raise();
     // The sections the vk backend's readers held on to are let go here, not
     // on its threads (`engine::empty_graveyard`).
     engine::empty_graveyard();
@@ -1702,6 +1712,7 @@ impl Drop for View {
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
+    let _up = ceiling::raise();
     let physical = physical();
     let mut runs: Vec<(Slice, usize)> = Vec::new();
     for page in pages {
@@ -1892,6 +1903,7 @@ fn merge_spans(mut pieces: Vec<(usize, usize, usize)>) -> Vec<(usize, usize, usi
 /// the bytes are there, and without the page table's lock ([`shown_at`]
 /// takes and leaves it).
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
+    let _up = ceiling::raise();
     // The ring's arena holds copies of its pages (`ring`): the bytes there.
     ring::storage_written(pages, offset, len);
     // The vk backend's memory engine, when there is one.
@@ -1949,6 +1961,7 @@ impl Written {
         };
         let mut found = Vec::with_capacity(touched.len());
         {
+            let _up = ceiling::raise();
             let physical = physical();
             for (i, page) in touched.iter().enumerate() {
                 let Some(slice) = physical.pages.get(page) else {
@@ -2015,6 +2028,7 @@ impl Written {
         if self.pages.is_empty() {
             return;
         }
+        let _up = ceiling::raise();
         let ranges: Vec<(Slice, usize, usize)> = self
             .pages
             .into_values()
@@ -2135,6 +2149,7 @@ pub(crate) fn address_target(at: usize, len: usize) -> Option<AddressTarget> {
     if at < lo || end > hi {
         return None;
     }
+    let _up = ceiling::raise();
     let segs: Vec<(Slice, usize, usize)> = timed(Phase::PageTable, 0, || {
         let physical = physical();
         let mut out: Vec<(Slice, usize, usize)> = Vec::new();
@@ -2236,6 +2251,7 @@ pub(crate) fn address_target(at: usize, len: usize) -> Option<AddressTarget> {
 /// DirectStorage summary: plain destinations that could be written through
 /// a view of our own).
 pub(crate) fn in_view(at: usize) -> bool {
+    let _up = ceiling::raise();
     let physical = physical();
     physical
         .views
@@ -2261,6 +2277,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         tracing::warn!(n, "XMemMapPhysicalPages: a range past the address space");
         return std::ptr::null_mut();
     };
+    let _up = ceiling::raise();
     timed(Phase::MapPhysCall, bytes, || {
         map_physical_pages(address, n, pages)
     })
@@ -2337,6 +2354,8 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     use super::dstorage::prof::{Phase, timed};
+    // Once for the call, not twice a page.
+    let _up = ceiling::raise();
     timed(Phase::ScatterCall, n * PAGE, || {
         map_scatter(addresses, n, pages)
     })
@@ -2375,6 +2394,7 @@ fn map_scatter(addresses: *const *mut c_void, n: usize, pages: *const usize) -> 
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     use super::dstorage::prof::{Phase, timed};
+    let _up = ceiling::raise();
     timed(Phase::AliasCall, len as usize, || {
         map_alias_now(to, from, len)
     })
@@ -3660,6 +3680,7 @@ mod tests {
     /// as before.
     #[test]
     fn serial_mapping_works_with_an_engine_attached() {
+        let _serial = engine::tests::serial_guard();
         let engine = Arc::new(victory_mem::Engine::new(victory_mem::Range::new(
             1 << 44,
             PAGE as u64,
@@ -3670,7 +3691,6 @@ mod tests {
         pages_say_where_they_are_mapped();
         cut_calls_map_and_unmap_as_the_full_ones();
         split_sections_map_and_write_across_their_seams();
-        engine::detach();
     }
 
     #[test]
@@ -3760,6 +3780,7 @@ mod tests {
     #[test]
     fn serial_remap_opt_changes_nothing_the_title_can_see() {
         use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        let _serial = engine::tests::serial_guard();
         const N: usize = 6;
         let script = |on: bool| {
             REMAP_OPT.store(if on { 2 } else { 1 }, Ordering::Relaxed);
@@ -3883,6 +3904,7 @@ mod tests {
     /// Times real system calls: `serial_`.
     #[test]
     fn serial_remap_opt_microbench_1000_remaps() {
+        let _serial = engine::tests::serial_guard();
         const VIEWS: usize = 64;
         const CALLS: usize = 1000;
         let mut pages = [0usize; VIEWS + 2];

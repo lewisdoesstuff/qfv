@@ -14,9 +14,14 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 mod buffer_view;
 #[cfg(windows)]
 pub(crate) use buffer_view::buffer_range;
+/// Views at texture handles go with the handle.
+#[cfg(all(windows, feature = "vk"))]
+mod handle_views;
 // vk-sync-page-fast: the submit thread's sync as one pipeline.
 #[cfg(all(windows, feature = "vk"))]
 mod sync_pipe;
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) use handle_views::{handle_gone, handles_waited};
 
 pub(crate) const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -1185,6 +1190,7 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                 let cw = victory_mem::Engine::take_cpu_split();
                 // vk-eliminate-11mb-cpu-watch: own stores past the watch.
                 let ow = victory_mem::guard::take_own_counts();
+                let same = crate::vkdesc::copy_same::take_counts();
                 tracing::info!(
                     take_split = %format_args!(
                         "locks={:.0}ms cpu_watch={:.0}ms ring={:.0}ms written={:.0}ms takes={}",
@@ -1195,7 +1201,7 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                         ts[4]
                     ),
                     own_writes = %format_args!(
-                        "on={} alias={}/{}KB title={} looks={}/{} resets={}/{} copy_chg={}",
+                        "on={} alias={}/{}KB title={} looks={}/{} resets={}/{} copy_chg={} copy_same={}/{} (bytes={} state={} card={})",
                         u8::from(crate::vkdesc::own_writes_on()),
                         ow[0],
                         ow[1] >> 10,
@@ -1204,7 +1210,12 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                         ow[4],
                         ow[5],
                         ow[6],
-                        crate::vkdesc::OWN_COPY_CHANGED.swap(0, Relaxed)
+                        crate::vkdesc::OWN_COPY_CHANGED.swap(0, Relaxed),
+                        same[1],
+                        same[0],
+                        same[2],
+                        same[3],
+                        same[4]
                     ),
                     cpu_watch_split = %format_args!(
                         "hash={:.0}ms begin={:.0}ms rearm={:.0}ms (lock={:.0}ms vp={:.0}ms all_shards={}) finish={:.0}ms protects={} hot_units={}",
@@ -1834,10 +1845,11 @@ pub(crate) use victory_decode::view::View;
 /// every second (run 65). So the two kinds that carry an address are not
 /// entries any more: their records name them whole ([`constant_words`],
 /// [`placed_words`]), and the table holds only what is bounded: views of
-/// resource objects (freed with the resource), samplers (as many as there
-/// are sampler states), and the shapes of placed views (their descriptions
-/// without the address: as many as the title has kinds of textures and
-/// buffers, however often it moves them).
+/// resource objects (freed with the resource), views at texture handles
+/// (placed ones, which a record has no room for; freed after the handle:
+/// `handle_views`), samplers (as many as there are sampler states), and the
+/// shapes of placed views (their descriptions without the address: as many as
+/// the title has kinds of textures and buffers, however often it moves them).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
 struct Views {
     /// Each entry's view and generation.
@@ -1957,8 +1969,10 @@ fn shape_table() -> bool {
 }
 
 /// Slots of [`SHAPE_FIND`] (8 bytes each; untouched pages are never
-/// committed), and how far a find or an insert probes.
-const SHAPE_FIND_SLOTS: usize = 1 << 17;
+/// committed), and how far a find or an insert probes. The house has 14,000
+/// shapes, five minutes of driving 80,000: a buffer's length is in its shape,
+/// and each model has buffers of its own lengths.
+const SHAPE_FIND_SLOTS: usize = 1 << 19;
 const SHAPE_FIND_PROBES: usize = 32;
 
 /// Open addressing by [`crate::front_cache::shape_hash`]: per slot, the
@@ -2234,7 +2248,7 @@ impl Views {
                         self.list.len() as u32 - 1
                     }
                 };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                for r in owners(&view).into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(view, i);
@@ -2246,6 +2260,16 @@ impl Views {
             }
         };
         [i, self.list[i as usize].1]
+    }
+}
+
+/// What `view`'s entry goes with ([`forget`]; 0: nothing): the resource
+/// objects it names, or the texture handle a placed view is at.
+fn owners(view: &View) -> [usize; 2] {
+    match view {
+        #[cfg(all(windows, feature = "vk"))]
+        View::Placed(_, _, desc) => [handle_views::handle_of(desc), 0],
+        _ => view.resources(),
     }
 }
 
@@ -2321,6 +2345,14 @@ fn words_for(view: View) -> [u32; 2] {
 
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The view table's size: its entries in use, those it has room for (its
+/// highest index), and the shapes of placed views.
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn view_table_sizes() -> (usize, usize, usize) {
+    let views = views_read();
+    (views.index.len(), views.list.len(), views.shapes.len())
 }
 
 fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
@@ -2926,15 +2958,23 @@ fn record(handle: u64, view: View) {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
+    forget_unless(resource, |_| false);
+}
+
+/// [`forget`], but nothing (`false`) while an entry of its views is `used`.
+fn forget_unless(resource: usize, used: impl Fn(u32) -> bool) -> bool {
     let mut views = views_write();
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
+    let Some(entries) = views.by_resource.get(&resource) else {
+        return true;
     };
-    for i in entries {
+    if entries.iter().any(|&i| used(i)) {
+        return false;
+    }
+    for i in views.by_resource.remove(&resource).unwrap_or_default() {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
         // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+        if views.index.get(&view) != Some(&i) || !owners(&view).contains(&resource) {
             continue;
         }
         views.index.remove(&view);
@@ -2948,6 +2988,7 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
+    true
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -3268,7 +3309,7 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    let view = View::Shader(resource as usize, words(desc));
+    let view = View::Shader(resource as usize, object_view_words(desc, false));
     create_pinned(handle, &view);
     record(handle, view);
 }
@@ -3281,7 +3322,11 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    let view = View::Unordered(resource as usize, counter as usize, words(desc));
+    let view = View::Unordered(
+        resource as usize,
+        counter as usize,
+        object_view_words(desc, true),
+    );
     create_pinned(handle, &view);
     record(handle, view);
 }
@@ -3328,6 +3373,15 @@ fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16
         unordered,
         placed_normalize(),
     ))
+}
+
+/// The description of a view of a resource object, with the words its kind
+/// does not use set to zero as a placed one's are ([`placed_view_words`]).
+fn object_view_words(desc: *const [u32; 10], unordered: bool) -> Option<[u32; 10]> {
+    let mut whole = [0; 16];
+    whole[..10].copy_from_slice(&words(desc)?);
+    let whole = victory_decode::view::placed_view_words(whole, unordered, placed_normalize());
+    whole.first_chunk().copied()
 }
 
 /// Wave H14e: single cached gate combining the four immutable env switches
@@ -3446,6 +3500,11 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
+        // Over slots that hold these records already: nothing to do.
+        #[cfg(all(windows, feature = "vk"))]
+        if crate::vkdesc::copy_same::same(kind, dst, src, count) {
+            return;
+        }
         // Arch A Step 2 (`crate::create_pin`): a view copy into a heap that
         // is not shader-visible moves the source handles' Class B ranges to
         // the destination handles, before the bytes land. Copies into a
@@ -3852,6 +3911,46 @@ mod tests {
         tex[3] = 0;
         (tex[8], tex[9]) = (0, 0);
         assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
+    }
+
+    /// The same of views of a resource object: a description that differs in
+    /// unused words only is the entry made before (each was a new one, kept
+    /// until the resource went).
+    #[test]
+    fn views_of_a_resource_ignore_unused_view_words() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let null: This = std::ptr::null();
+        let (texture, counter) = (0x7e57_4000_0000usize as This, 0x7e57_4100_0000usize as This);
+        // A 2D view uses words 4-7 of a shader view, 2-3 of an unordered one.
+        let srv = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+        let uav = [28, 4, 1, 0, 0, 0, 0, 0, 0, 0];
+        let shader = View::Shader(texture as usize, Some(srv));
+        let unordered = View::Unordered(texture as usize, counter as usize, Some(uav));
+        for noise in [0, 1, 0xdead_beef] {
+            let (mut s, mut u) = (srv, uav);
+            for w in [3, 8, 9] {
+                s[w] = noise;
+            }
+            u[4..].fill(noise);
+            create_srv(null, texture, &s, handle);
+            let first = slot;
+            assert_eq!(view(handle), Some(shader.clone()));
+            create_uav(null, texture, counter, &u, handle);
+            assert_eq!(view(handle), Some(unordered.clone()));
+            create_srv(null, texture, &srv, handle);
+            assert_eq!(slot, first);
+        }
+        assert_eq!(views_read().by_resource[&(texture as usize)].len(), 2);
+        // A used word still counts, and no description is one of its own.
+        let mut other = srv;
+        other[5] = 2;
+        create_srv(null, texture, &other, handle);
+        create_srv(null, texture, std::ptr::null(), handle);
+        assert_eq!(view(handle), Some(View::Shader(texture as usize, None)));
+        assert_eq!(views_read().by_resource[&(texture as usize)].len(), 4);
+        forget(texture as usize);
+        forget(counter as usize);
     }
     use crate::object::{S_OK, slot};
 

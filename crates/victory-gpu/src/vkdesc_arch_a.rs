@@ -47,7 +47,8 @@
 //! alone. Slots the card deferred (unbound arenas) are synced by the CPU at
 //! the next page ([`take_deferred`]).
 //!
-//! `VICTORY_VK_GPU_DESC_XLAT_VERIFY=1`: every card slot's expected binding 0
+//! `VICTORY_VK_GPU_DESC_XLAT_VERIFY=<n>`: one card slot in `n` a batch (`1`:
+//! every one, seconds a frame): its expected binding 0
 //! and strides entry is made by the CPU path's own resolve and packing (the
 //! sync's address table snapshot) and compared with what the card wrote once
 //! its batch is done (`verify_mismatches`, the first ones in full). A slot
@@ -65,6 +66,7 @@ use super::*;
 /// V4: texture views on the card (the image table's book and its hooks).
 #[path = "vkdesc_arch_a_img.rs"]
 pub(super) mod img;
+pub(crate) use img::met_lately as entry_met_lately;
 
 // ---- switches ------------------------------------------------------------------
 
@@ -281,6 +283,12 @@ enum Class {
         texel: bool,
         img: bool,
     },
+    /// The card's, V5: a texture view of placed memory, staged as the record
+    /// of image table entry `i` (`img::placed`).
+    Placed {
+        i: u32,
+        generation: u32,
+    },
     Tex,
     Dict(DictWhy),
     Other,
@@ -294,7 +302,18 @@ impl Class {
 
     #[inline]
     fn card(self) -> bool {
-        matches!(self, Class::Card { .. })
+        self.taken().is_some()
+    }
+
+    /// The card's: whether it writes binding 1, binding 2, and the record
+    /// (after its tag) the slot is staged with if not the title's (V5).
+    #[inline]
+    fn taken(self) -> Option<(bool, bool, Option<[u32; 2]>)> {
+        match self {
+            Class::Card { texel, img } => Some((texel, img, None)),
+            Class::Placed { i, generation } => Some((false, true, Some([i, generation]))),
+            _ => None,
+        }
     }
 }
 
@@ -331,6 +350,9 @@ fn dict_word(generation: u32, why: u8, state: u64) -> u64 {
 struct Cx<'a> {
     b: &'a Backend,
     snap: &'a victory_vk::addr::AddrTable,
+    /// V5 is on for this staging (`img::v5_on`), and its frame.
+    v5: bool,
+    frame: u32,
 }
 
 /// A dictionary record's plan as the card makes it ([`dict_plan`]).
@@ -524,16 +546,20 @@ fn classify(
                 },
             }
         }
+        3 if cx.v5 && ring => img::placed::classify(cx, w, xg, x, words),
         3 => Class::Tex,
         _ => {
             let (i, generation) = (words[1], words[2]);
-            if i as usize >= xl::DICT_CAP || !crate::descriptor::record_still_names(words) {
+            if i as usize >= img::placed::OWN_BASE || !crate::descriptor::record_still_names(words)
+            {
                 return Class::Dict(DictWhy::Cap);
             }
             let way = i as usize * 2 + (generation & 1) as usize;
             let cell = &x.dict_state[i as usize];
             let st = cell.load(std::sync::atomic::Ordering::Acquire);
-            if st >> 8 == u64::from(generation) && st & 3 != 0 {
+            // V5: a view the CPU has for a while only is asked for again.
+            let again = st & 3 == D_IMG && cx.v5 && img::asked_again(st, i, cx.frame);
+            if st >> 8 == u64::from(generation) && st & 3 != 0 && !again {
                 let why = (st >> 2 & 0x3f) as u8;
                 match st & 3 {
                     D_CARD => {}
@@ -549,11 +575,15 @@ fn classify(
                     );
                     return Class::Dict(DictWhy::Texel(W_MOVED));
                 }
-                if why == img::WC_IMG {
+                let image = matches!(why, img::WC_IMG | img::WC_IMG_U);
+                if image {
                     if !ring {
                         return Class::Dict(DictWhy::ImgStatic);
                     }
-                    img::met(i, crate::frame::current() as u32);
+                    if why == img::WC_IMG_U && !cx.v5 {
+                        return Class::Dict(DictWhy::Img);
+                    }
+                    img::met(i, cx.frame);
                 }
                 let use_ = &x.dict_use[way];
                 let ser = w.serial();
@@ -562,7 +592,7 @@ fn classify(
                 }
                 return Class::Card {
                     texel: why == WC_TEXEL,
-                    img: why == img::WC_IMG,
+                    img: image,
                 };
             }
             let (entry, wc) = match gpu::gx_of(words) {
@@ -575,7 +605,7 @@ fn classify(
                 }
                 None => match dict_plan(cx, xg, words) {
                     DictPlan::Entry(e, wc) => (e, wc),
-                    DictPlan::Img(unordered) if img::on(xg) => {
+                    DictPlan::Img(unordered) if img::on(xg) && (!unordered || cx.v5) => {
                         // V4: the way first (no table entry put for a way
                         // that cannot be written now).
                         let last = x.dict_use[way].load(Relaxed);
@@ -583,6 +613,7 @@ fn classify(
                             return Class::Dict(DictWhy::Busy);
                         }
                         match img::pack(cx, w, x, i, generation, words, unordered) {
+                            img::Pack::Card(e) if unordered => (e, img::WC_IMG_U),
                             img::Pack::Card(e) => (e, img::WC_IMG),
                             img::Pack::Sticky => {
                                 cell.store(
@@ -591,12 +622,22 @@ fn classify(
                                 );
                                 return Class::Dict(DictWhy::Img);
                             }
-                            img::Pack::Retry => return Class::Dict(DictWhy::Img),
+                            img::Pack::Retry => {
+                                if cx.v5 {
+                                    cell.store(
+                                        dict_word(generation, img::W_AGAIN, D_IMG),
+                                        std::sync::atomic::Ordering::Release,
+                                    );
+                                }
+                                return Class::Dict(DictWhy::Img);
+                            }
                         }
                     }
-                    DictPlan::Img(_) => {
+                    DictPlan::Img(unordered) => {
+                        // An unordered one: V5's, if it is on later.
+                        let why = if unordered { img::W_AGAIN } else { 0 };
                         cell.store(
-                            dict_word(generation, 0, D_IMG),
+                            dict_word(generation, why, D_IMG),
                             std::sync::atomic::Ordering::Release,
                         );
                         return Class::Dict(DictWhy::Img);
@@ -626,17 +667,18 @@ fn classify(
                 dict_word(generation, wc, D_CARD),
                 std::sync::atomic::Ordering::Release,
             );
-            if wc == img::WC_IMG {
+            let image = matches!(wc, img::WC_IMG | img::WC_IMG_U);
+            if image {
                 if !ring {
                     // On the card for the ring's slots; this one the CPU's.
                     return Class::Dict(DictWhy::ImgStatic);
                 }
-                img::met(i, crate::frame::current() as u32);
+                img::met(i, cx.frame);
             }
             use_.store(w.serial(), Relaxed);
             Class::Card {
                 texel: wc == WC_TEXEL,
-                img: wc == img::WC_IMG,
+                img: image,
             }
         }
     }
@@ -870,6 +912,79 @@ impl Top {
     }
 }
 
+/// One staging in this many is timed (the 10 s line's split, scaled up): the
+/// ten clock reads a page took as long as its copy.
+const TIMED_EVERY: u32 = 16;
+
+/// Whether a staging is timed ([`TIMED_EVERY`]).
+#[derive(Clone, Copy)]
+struct Timed(bool);
+
+impl Timed {
+    fn next() -> Timed {
+        std::thread_local! {
+            static N: Cell<u32> = const { Cell::new(0) };
+        }
+        let n = N.try_with(|n| n.replace(n.get().wrapping_add(1)));
+        Timed(n.is_ok_and(|n| n % TIMED_EVERY == 0))
+    }
+
+    #[inline]
+    fn now(self) -> Option<std::time::Instant> {
+        self.0.then(std::time::Instant::now)
+    }
+
+    /// The time since `t`, for the stagings this one stands for (ns).
+    #[inline]
+    fn since(self, t: Option<std::time::Instant>) -> u64 {
+        t.map_or(0, |t| t.elapsed().as_nanos() as u64) * u64::from(TIMED_EVERY)
+    }
+}
+
+/// Lanes `lane0..lane0 + take` of a group, a bit each.
+#[inline]
+fn lane_mask(lane0: u32, take: u32) -> [u64; 2] {
+    let below = |n: u32| match n {
+        0 => 0u64,
+        1..64 => (1 << n) - 1,
+        _ => u64::MAX,
+    };
+    let (a, b) = (lane0, lane0 + take);
+    [
+        below(b) & !below(a),
+        below(b.saturating_sub(64)) & !below(a.saturating_sub(64)),
+    ]
+}
+
+/// The lanes whose record the card takes whatever its slot held before and
+/// with nothing to note here ([`classify`]'s [`Class::PLAIN`] without the
+/// dictionary): one that is not ours, a constant buffer view, a placed buffer
+/// view of a shape the card has.
+#[inline]
+fn plain_lanes(
+    x: &XCore,
+    words: &[[u32; 3]; GROUP_SLOTS as usize],
+    lane0: u32,
+    take: u32,
+) -> [u64; 2] {
+    let mut out = [0u64; 2];
+    for lane in lane0..lane0 + take {
+        let w = words[lane as usize];
+        let ours = w[0] == crate::descriptor::VIEW_TAG;
+        let kind = w[2] >> 30;
+        let (base, n) = crate::descriptor::placed_parts(w);
+        // (The table is read for a placed buffer view only: no branch to
+        // guess, the records of a page are of every kind.)
+        let placed = ours & (kind == 2) & (base != 0) & ((n as usize) < xl::SHAPE_CAP);
+        let at = if placed { n as usize } else { 0 };
+        let known = x.shape_state[at].load(std::sync::atomic::Ordering::Acquire) == 1;
+        // (All ones: a record past the page's end.)
+        let plain = (!ours & (w != [u32::MAX; 3])) | (ours & (kind == 1)) | (placed & known);
+        out[lane as usize >> 6] |= u64::from(plain) << (lane & 63);
+    }
+    out
+}
+
 /// Stages slots `first..first + n` (`rec(i)`: slot `first + i`'s 32 record
 /// bytes), group by group; `hand`: CPU slots may be handed to the card;
 /// `top`: the CPU path's top is done here for CPU slots (a page's sync: the
@@ -895,10 +1010,16 @@ fn stage(
     let t = table(false);
     let slots = x.slots.min(t.slots.len() as u32);
     let tag = crate::descriptor::VIEW_TAG;
-    let cx = Cx { b, snap };
+    let cx = Cx {
+        b,
+        snap,
+        v5: img::v5_on(xg),
+        frame: crate::frame::current() as u32,
+    };
     let texel_ok = xg.has_texel();
     let mut i = 0u32;
-    let t_copy = std::time::Instant::now();
+    let timed = Timed::next();
+    let t_copy = timed.now();
     let mut copy_ns = 0u64;
     let mut last_use = 0u32;
     // Buffer views over CPU slots holding plain images: the images let go of
@@ -919,8 +1040,8 @@ fn stage(
     } else {
         Vec::new()
     };
-    let t_lock = std::time::Instant::now();
-    add(C_PF_IMG_NS, t_lock.duration_since(t_copy).as_nanos() as u64);
+    let t_lock = timed.now();
+    add(C_PF_IMG_NS, timed.since(t_copy));
     let mut stage_ns = 0u64;
     // V4: the ring's slots (a texture view is the card's only there).
     let (rlo, rhi) = xg.sweep_range();
@@ -930,7 +1051,7 @@ fn stage(
         let w = g.core.writer();
         serial = w.serial();
         let ok = xg.set_arenas(snap.seq(), snap, &|s| w.done(s));
-        add(C_PF_LOCK_NS, t_lock.elapsed().as_nanos() as u64);
+        add(C_PF_LOCK_NS, timed.since(t_lock));
         if !ok {
             // The CPU path takes the page whole (those let go of too).
             for &(ts, _) in &torn {
@@ -951,9 +1072,9 @@ fn stage(
                 continue;
             }
             let take = take.min(slots - slot);
-            let t_st = std::time::Instant::now();
+            let t_st = timed.now();
             let staged = w.stage(grp, lane0, lane0 + take);
-            stage_ns += t_st.elapsed().as_nanos() as u64;
+            stage_ns += timed.since(t_st);
             let Some(mut run) = staged else {
                 // No room: the CPU path, the card's slots taken back.
                 for k in 0..take {
@@ -981,7 +1102,7 @@ fn stage(
                 i += take;
                 continue;
             };
-            let tc = std::time::Instant::now();
+            let tc = timed.now();
             let mut words = [[0u32; 3]; GROUP_SLOTS as usize];
             // Lanes carrying the CPU's writes from an earlier run of the
             // batch: their bytes stay unless the slot is handed over.
@@ -1028,7 +1149,7 @@ fn stage(
                     }
                 }
             }
-            copy_ns += tc.elapsed().as_nanos() as u64;
+            copy_ns += timed.since(tc);
             let mut gpu_word = 0u64;
             let mut gpu_word_at = u32::MAX;
             // Hands `lane`'s slot to the card (its CPU state plain now):
@@ -1062,8 +1183,21 @@ fn stage(
                 // back syncs its record again.
                 t.slots[s as usize].seen.store(0, Relaxed);
             };
-            for k in 0..take {
-                let lane = lane0 + k;
+            // The card's slots whose record it takes as it is: nothing to do
+            // (about five in six of a page).
+            let group = grp * GROUP_SLOTS;
+            let plain = plain_lanes(x, &words, lane0, take);
+            let mut todo = lane_mask(lane0, take);
+            for (half, todo) in todo.iter_mut().enumerate() {
+                let done = *todo & plain[half] & x.gpu.word(group + half as u32 * 64);
+                tally.gpu += u64::from(done.count_ones());
+                *todo &= !done;
+            }
+            while todo != [0, 0] {
+                let half = usize::from(todo[0] == 0);
+                let lane = half as u32 * 64 + todo[half].trailing_zeros();
+                todo[half] &= todo[half] - 1;
+                let k = lane - lane0;
                 let s = slot + k;
                 let wd = words[lane as usize];
                 // The pre-pass's slot here, if any (one it listed but that is
@@ -1101,8 +1235,8 @@ fn stage(
                     // Classified again for this batch (a dictionary way is
                     // stamped with the serial its run goes into).
                     if tw == wd
-                        && let Class::Card { texel, img: ci } =
-                            classify(cx, &w, xg, x, wd, s >= rlo && s < rhi)
+                        && let Some((texel, ci, under)) =
+                            classify(cx, &w, xg, x, wd, s >= rlo && s < rhi).taken()
                         && !(ci && x.img_busy(s, |ser| w.done(ser)))
                     {
                         // A buffer view (V4: or a texture view) over the
@@ -1110,6 +1244,7 @@ fn stage(
                         // image's descriptor until then: seeded as holding
                         // one).
                         give(&mut run, lane, s, true, false, texel, k);
+                        stage_under(&mut run, lane, under);
                         if ci {
                             w.give_img(s);
                             tally.img += 1;
@@ -1154,8 +1289,9 @@ fn stage(
                     }
                 }
                 let class = classify(cx, &w, xg, x, wd, s >= rlo && s < rhi);
-                if let Class::Card { texel, img: ci } = class {
+                if let Some((texel, ci, under)) = class.taken() {
                     if owned {
+                        stage_under(&mut run, lane, under);
                         // The card writes binding 1 from here (a typed view).
                         if texel && !x.tx.get(s) {
                             x.tx.set(s);
@@ -1190,6 +1326,7 @@ fn stage(
                             texel,
                             k,
                         );
+                        stage_under(&mut run, lane, under);
                         if ci {
                             w.give_img(s);
                             tally.img += 1;
@@ -1230,11 +1367,20 @@ fn stage(
     }
     add(C_PF_STAGE_NS, stage_ns);
     add(C_COPY_NS, copy_ns);
-    add(
-        C_PREFILTER_NS,
-        (t_copy.elapsed().as_nanos() as u64).saturating_sub(copy_ns),
-    );
+    add(C_PREFILTER_NS, timed.since(t_copy).saturating_sub(copy_ns));
     Some(serial)
+}
+
+/// V5: `lane`'s staged record becomes that of the image table entry the slot
+/// is staged `under` (none: the title's own stays).
+#[inline]
+fn stage_under(run: &mut xl::Run<'_>, lane: u32, under: Option<[u32; 2]>) {
+    if let Some([i, generation]) = under {
+        let at = lane as usize * 32;
+        let r = &mut run.records()[at + 4..at + 12];
+        r[..4].copy_from_slice(&i.to_le_bytes());
+        r[4..].copy_from_slice(&generation.to_le_bytes());
+    }
 }
 
 /// Counts a staging's tallies.
@@ -1598,7 +1744,7 @@ fn expected(
                     // V4: a texture view the card makes: its image table
                     // entry's descriptor in binding 0 and binding 2 (the
                     // entry made by the CPU path's own view lookup).
-                    Plan::Texture { unordered: false } => {
+                    Plan::Texture { .. } => {
                         let (bytes, ver) = img::entry_now(words[1], words[2])?;
                         return Some(Want {
                             b0: bytes,
@@ -1636,6 +1782,18 @@ fn expected(
                 }
             }
         },
+        // V5: a texture view of placed memory: its entry's descriptor.
+        3 => {
+            let (i, generation) = img::placed::entry_of(words)?;
+            let (bytes, ver) = img::entry_now(i, generation)?;
+            return Some(Want {
+                b0: bytes,
+                st: (0, 0),
+                b1: tnull,
+                b2: Some(bytes),
+                img: Some((i, generation, ver)),
+            });
+        }
         _ => return None,
     };
     let (b0, b1) = if len == 0 {
@@ -1693,7 +1851,7 @@ fn verify_note(
         if let Some(c) = touch.get(slot as usize) {
             c.fetch_max(serial, Relaxed);
         }
-        if !x.gpu.get(slot) {
+        if !x.gpu.get(slot) || !xl::verify_picks(slot, serial, xl::verify_every()) {
             continue;
         }
         let Some(r) = rec(k) else { continue };
@@ -1923,7 +2081,7 @@ pub(crate) fn log_10s(b: &Backend) {
     );
     // V4: texture views on the card, the pre-filter's split, the book.
     let ic: [u64; img::I_N] = std::array::from_fn(|i| img::ICOUNTS[i].swap(0, Relaxed));
-    let (live, dead) = img::sizes();
+    let (live, dead, unordered) = img::sizes();
     let pf_loop = c[C_PREFILTER_NS]
         .saturating_sub(c[C_PF_IMG_NS])
         .saturating_sub(c[C_PF_LOCK_NS])
@@ -1949,6 +2107,32 @@ pub(crate) fn log_10s(b: &Backend) {
         ic[img::I_STICKY],
         ic[img::I_NAMED],
     ));
+    // V5: its entries (unordered views of any kind, keys of placed views held,
+    // given and let go for age).
+    line.push_str(&format!(
+        " v5=[on={} unordered={unordered} placed_held={} placed_new={} placed_aged={}]",
+        u8::from(img::v5_on(xg)),
+        img::placed::held(),
+        ic[img::I_PLACED],
+        ic[img::I_AGED],
+    ));
+    // The title's view table: entries in use, its highest, and the first the
+    // card has no room for; the shapes of placed views, and the first the card
+    // has none for; and the released texture handles whose views waited once
+    // more, as records still named them.
+    let (used, top, shapes) = crate::descriptor::view_table_sizes();
+    line.push_str(&format!(
+        " views=[entries={used}/{top} of={} shapes={shapes} of={} handles_waited={}]",
+        img::placed::OWN_BASE,
+        xl::SHAPE_CAP,
+        crate::descriptor::handles_waited(),
+    ));
+    if xl::verify_requested() {
+        let (same, other, none) = img::audit(b);
+        line.push_str(&format!(
+            " img_audit=[same={same} other={other} none={none}]"
+        ));
+    }
     line.push_str(" card=[");
     for (k, name) in xl::STAT_NAMES.iter().enumerate() {
         if k > 0 {
@@ -2009,6 +2193,64 @@ pub(crate) fn log_10s(b: &Backend) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A group's lanes as two words, at every start and length.
+    #[test]
+    fn vk_cpu_arch_a_lane_masks_cover_the_lanes() {
+        for lane0 in 0..GROUP_SLOTS {
+            for take in 1..=GROUP_SLOTS - lane0 {
+                let m = lane_mask(lane0, take);
+                for lane in 0..GROUP_SLOTS {
+                    let on = m[lane as usize >> 6] >> (lane & 63) & 1 != 0;
+                    assert_eq!(on, (lane0..lane0 + take).contains(&lane), "{lane0} {take}");
+                }
+            }
+        }
+    }
+
+    /// The lanes the pre-filter passes over on a card slot are the ones
+    /// `classify` calls the card's plain ones with nothing to note.
+    #[test]
+    fn vk_cpu_arch_a_plain_lanes_need_nothing_of_the_cpu() {
+        let mut stage = vec![0u128; xl::STAGE_RUNS * xl::RUN_BYTES / 16];
+        // SAFETY: the bytes outlive the core.
+        let x = unsafe { XCore::new(stage.as_mut_ptr().cast(), 256) };
+        x.shape_state[5].store(1, Relaxed);
+        x.shape_state[6].store(2, Relaxed);
+        let tag = crate::descriptor::VIEW_TAG;
+        let placed = |kind: u32, n: u32, base: u64| {
+            [tag, base as u32, kind << 30 | n << 8 | (base >> 32) as u32]
+        };
+        let cases: [([u32; 3], bool); 12] = [
+            ([0; 3], true),
+            ([1, 2, 3], true),
+            ([u32::MAX, 2, 3], true),
+            // A record past the page.
+            ([u32::MAX; 3], false),
+            // A constant buffer view.
+            ([tag, 0x1000, 1 << 30], true),
+            // Placed buffer views: of a shape on the card, of one the CPU's,
+            // of one not seen, at no address, past the card's shapes.
+            (placed(2, 5, 0x12_3456_7890), true),
+            (placed(2, 6, 0x12_3456_7890), false),
+            (placed(2, 7, 0x12_3456_7890), false),
+            (placed(2, 5, 0), false),
+            (placed(2, xl::SHAPE_CAP as u32 + 5, 0x1000), false),
+            // A placed texture view, a dictionary record.
+            (placed(3, 5, 0x1000), false),
+            ([tag, 9, 1], false),
+        ];
+        let mut words = [[0u32; 3]; GROUP_SLOTS as usize];
+        for (k, w) in words.iter_mut().enumerate() {
+            *w = cases[k % cases.len()].0;
+        }
+        let m = plain_lanes(&x, &words, 3, 120);
+        for lane in 0..GROUP_SLOTS as usize {
+            let on = m[lane >> 6] >> (lane & 63) & 1 != 0;
+            let want = (3..123).contains(&lane) && cases[lane % cases.len()].1;
+            assert_eq!(on, want, "lane {lane}: {:x?}", words[lane]);
+        }
+    }
 
     #[test]
     fn vk_cpu_arch_a_only_plain_cpu_state_is_handed_to_the_card() {
