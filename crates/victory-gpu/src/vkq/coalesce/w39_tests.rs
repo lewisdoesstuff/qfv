@@ -1,4 +1,3 @@
-
 use super::dry_wake_wanted;
 
 #[test]
