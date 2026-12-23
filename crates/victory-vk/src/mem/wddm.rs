@@ -339,11 +339,10 @@ impl Watch {
     ) -> Option<Watch> {
         if !on() {
             tracing::info!("vk spill recovery: off (VICTORY_VK_SPILL_RECOVERY=0)");
-            if std::env::var_os("VICTORY_VK_SPIKE_TEST").is_none() {
-                return None;
-            }
         }
-        if dev.props.vendor_id != crate::device::NVIDIA && wanted() != Some(true) {
+        let asked = on() || std::env::var_os("VICTORY_VK_SPIKE_TEST").is_some();
+        let known = dev.props.vendor_id == crate::device::NVIDIA || wanted() == Some(true);
+        if !asked || !known {
             return None;
         }
         let luid = super::device_luid(&dev)?;
