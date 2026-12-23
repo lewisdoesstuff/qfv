@@ -76,6 +76,9 @@ pub fn inst(m: &Module, v: Value) -> String {
     if i.non_uniform {
         s.push_str(" nonuniform");
     }
+    if i.exact {
+        s.push_str(" exact");
+    }
     if let Some(at) = i.origin.offset() {
         let _ = write!(s, " @{at:#x}");
     }

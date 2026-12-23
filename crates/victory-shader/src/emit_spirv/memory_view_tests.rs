@@ -93,6 +93,26 @@ fn emitted(last: u32) -> [Vec<u32>; 2] {
     both
 }
 
+/// Each instruction of the SSA form says which console instruction it was made for.
+#[test]
+fn what_the_program_does_is_told_by_console_instruction() {
+    use crate::ssa::op::Op;
+    emitted(LAST);
+    let m = crate::ssa::LAST.take().expect("the passes ran");
+    // (the load at byte 8, the sum at 20, the store at 24, the atomic at 32)
+    let made_for = |op: Op| -> Vec<u32> {
+        let of = m.placed().filter(|&v| m.op(v) == op);
+        let mut at: Vec<u32> = of.filter_map(|v| m.inst(v).origin.offset()).collect();
+        at.dedup();
+        at
+    };
+    assert_eq!(made_for(Op::AtomicIAdd), [32]);
+    assert!(made_for(Op::Load).contains(&8));
+    assert!(made_for(Op::Store).contains(&24));
+    let listing = crate::ssa::print::program(&m);
+    assert!(listing.contains(" @0x14"), "{listing}");
+}
+
 #[test]
 fn memory_views_keep_their_run_past_the_null_slot() {
     for words in emitted(LAST) {

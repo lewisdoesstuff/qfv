@@ -237,6 +237,12 @@ impl Reader {
 
 /// Reads a module. `Err` (what was not understood) leaves the caller with its words.
 pub fn read(words: &[u32]) -> Result<Module, String> {
+    read_marked(words, &[])
+}
+
+/// [`read`], where from word `marks[k].0` on the instructions were made for `marks[k].1`
+/// ([`Origin`]).
+pub fn read_marked(words: &[u32], marks: &[(usize, u32)]) -> Result<Module, String> {
     if words.len() < 5 || words[0] != 0x0723_0203 {
         return Err("not SPIR-V".into());
     }
@@ -266,8 +272,13 @@ pub fn read(words: &[u32]) -> Result<Module, String> {
     let mut current: Option<BlockId> = None;
     // Block ends and merges, by block.
     let mut ends: Vec<(BlockId, u16, &[u32])> = Vec::new();
+    let (mut at, mut marks, mut origin) = (5, marks.iter().peekable(), Origin::NONE);
     for inst in instructions(words) {
         let (op, a) = inst?;
+        while let Some(m) = marks.next_if(|m| m.0 <= at) {
+            origin = Origin(m.1);
+        }
+        at += 1 + a.len();
         let w = |i: usize| -> Result<u32, String> {
             a.get(i)
                 .copied()
@@ -362,6 +373,7 @@ pub fn read(words: &[u32]) -> Result<Module, String> {
                     (void, a)
                 };
                 let v = r.m.make(kind, ty, &[], &[]);
+                r.m.insts[v.at()].origin = origin;
                 if kind.has_result() {
                     r.define(w(1)?, Id::Value(v))?;
                 }
@@ -472,10 +484,11 @@ pub fn read(words: &[u32]) -> Result<Module, String> {
             && r.m.inst(v).place != Place::Module
         {
             // On an instruction's result: only what the form has a place for.
-            if kind != deco::NON_UNIFORM || member.is_some() {
-                return Err(format!("decoration {kind} on an instruction"));
+            match (kind, member) {
+                (deco::NON_UNIFORM, None) => r.m.inst_mut(v).non_uniform = true,
+                (deco::NO_CONTRACTION, None) => r.m.inst_mut(v).exact = true,
+                _ => return Err(format!("decoration {kind} on an instruction")),
             }
-            r.m.inst_mut(v).non_uniform = true;
             continue;
         }
         r.m.decorations.push(Decoration {

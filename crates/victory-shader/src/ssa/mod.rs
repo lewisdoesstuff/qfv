@@ -55,6 +55,8 @@ mod corpus_tests;
 thread_local! {
     /// A test's choice for [`passes_on`], for its thread only.
     pub(crate) static TEST_PASSES: std::cell::Cell<Option<Passes>> = const { std::cell::Cell::new(None) };
+    /// The last program optimized on this thread, as the passes left it.
+    pub(crate) static LAST: std::cell::RefCell<Option<Module>> = const { std::cell::RefCell::new(None) };
 }
 
 /// For tests of the emitter: what `emit` makes before the passes, once they were seen to make the
@@ -119,33 +121,58 @@ pub fn settings_key() -> String {
     key
 }
 
-/// Optimizes a shader as [`crate::emit_spirv`] wrote it. `wave_size` is the subgroup size its
-/// pipeline requires. Gives `words` back unchanged when the passes are off, or when there is
-/// something in them this does not know.
-pub fn optimize(words: Vec<u32>, wave_size: Option<u32>) -> Vec<u32> {
+/// Optimizes a shader as [`crate::emit_spirv`] wrote it. `marks` say what its instructions were
+/// made for ([`read::read_marked`]); `wave_size` is the subgroup size its pipeline requires.
+///
+/// Gives `words` back unchanged when the passes are off, and when something is wrong: an
+/// instruction the form does not know, a program the verifier refuses after the passes, a pass
+/// that panics. A shader is then as large as the emitter made it, and right. Tests and debug
+/// builds stop there instead.
+pub fn optimize(words: Vec<u32>, marks: &[(usize, u32)], wave_size: Option<u32>) -> Vec<u32> {
     let on = passes_on();
     if on == Passes::NONE {
         return words;
     }
-    match optimized(&words, wave_size, on) {
+    let run = || optimized(&words, marks, wave_size, on);
+    let new = if cfg!(debug_assertions) {
+        run()
+    } else {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+            .unwrap_or_else(|_| Err("a pass panicked".into()))
+    };
+    match new {
         Ok(new) => new,
         Err(e) => {
-            // (a test's shader must get through: the table of operations is to be complete)
             debug_assert!(false, "the SSA form: {e}");
+            #[cfg(feature = "diagnostics")]
+            eprintln!("victory-shader: a shader goes without the SSA passes: {e}");
+            let _ = e;
             words
         }
     }
 }
 
-fn optimized(words: &[u32], wave_size: Option<u32>, on: Passes) -> Result<Vec<u32>, String> {
-    let mut m = read::read(words)?;
+fn optimized(
+    words: &[u32],
+    marks: &[(usize, u32)],
+    wave_size: Option<u32>,
+    on: Passes,
+) -> Result<Vec<u32>, String> {
+    let mut m = read::read_marked(words, marks)?;
     m.wave_size = wave_size;
+    // (after every pass where time does not count, else once, for a fortieth of the passes' own)
     let check = cfg!(debug_assertions);
     if check {
         verify::verify(&m).map_err(|e| format!("as emitted: {e}"))?;
     }
     passes::run(&mut m, on, check)?;
-    Ok(write::write(&m))
+    if !check {
+        verify::verify(&m)?;
+    }
+    let words = write::write(&m);
+    #[cfg(test)]
+    LAST.set(Some(m));
+    Ok(words)
 }
 
 #[cfg(test)]
@@ -160,6 +187,22 @@ mod tests {
         assert_eq!(parse(Some(" OFF ")), Passes::NONE);
         let p = parse(Some("-flow, -nothing,-dead"));
         assert!(!p.has(Pass::Flow) && !p.has(Pass::Dead) && p.has(Pass::Number));
+    }
+
+    /// What the form does not know goes on as the emitter made it. (A debug build stops there.)
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn a_program_the_form_does_not_know_is_left_alone() {
+        let mut b = build::Build::new();
+        let x = b.read(b.lane);
+        b.int(op::Op::IMul, &[x, x]);
+        b.out(0, x);
+        let words = write::write(&b.finish());
+        assert!(optimize(words.clone(), &[], Some(32)).len() < words.len());
+        // (an instruction of no meaning after the capabilities)
+        let mut strange = words;
+        strange.splice(7..7, [1 << 16 | 9999]);
+        assert_eq!(optimize(strange.clone(), &[], Some(32)), strange);
     }
 
     #[test]

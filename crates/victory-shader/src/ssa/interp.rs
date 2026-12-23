@@ -293,7 +293,7 @@ impl Run<'_> {
                 self.real.insert(mix(space, k as u64), k);
             }
         }
-        self.values[v.at()] = vec![(space, true), (0, true)].repeat(self.lanes.len());
+        self.values[v.at()] = [(space, true), (0, true)].repeat(self.lanes.len());
         if let Some(&init) = i.args.first() {
             let ty = self.m.type_of(init);
             for k in 0..self.lanes.len() {

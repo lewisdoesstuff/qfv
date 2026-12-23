@@ -32,6 +32,7 @@ struct Key {
     lits: Lits,
     at: (u32, u32),
     non_uniform: bool,
+    exact: bool,
 }
 
 /// What a rule did with an instruction.
@@ -60,6 +61,7 @@ pub struct Number<'a> {
     /// The current block's instructions so far.
     out: Vec<Value>,
     origin: Origin,
+    exact: bool,
     memory: Memory,
     helper: Option<Value>,
     pub changed: bool,
@@ -87,6 +89,7 @@ pub fn run(m: &mut Module, cfg: &Cfg) -> bool {
         block: m.entry(),
         out: Vec::new(),
         origin: Origin::NONE,
+        exact: false,
         memory,
         helper,
         changed: false,
@@ -127,7 +130,7 @@ impl Number<'_> {
         let insts = std::mem::take(&mut self.m.block_mut(b).insts);
         self.out = Vec::with_capacity(insts.len());
         for v in insts {
-            self.origin = self.m.inst(v).origin;
+            (self.origin, self.exact) = (self.m.inst(v).origin, self.m.inst(v).exact);
             self.visit(v);
         }
         self.m.block_mut(b).insts = std::mem::take(&mut self.out);
@@ -271,6 +274,7 @@ impl Number<'_> {
             lits: Lits::new(),
             at: (b.0, 0),
             non_uniform: false,
+            exact: false,
         };
         self.look_up(key, v)
     }
@@ -390,6 +394,7 @@ impl Number<'_> {
             lits: i.lits.clone(),
             at,
             non_uniform: mark && i.non_uniform,
+            exact: i.exact,
         })
     }
 
@@ -413,6 +418,7 @@ impl Number<'_> {
             lits: Lits::new(),
             at,
             non_uniform: false,
+            exact: false,
         };
         self.table.entry(key).or_default().push(x);
     }
@@ -423,6 +429,7 @@ impl Number<'_> {
     pub fn make(&mut self, op: Op, ty: TypeId, args: &[Value], lits: &[u32]) -> Value {
         let v = self.m.make(op, ty, args, lits);
         self.m.inst_mut(v).origin = self.origin;
+        self.m.inst_mut(v).exact = self.exact && op.may_fuse();
         self.visit(v)
     }
 

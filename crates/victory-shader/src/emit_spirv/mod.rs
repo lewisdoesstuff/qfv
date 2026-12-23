@@ -605,8 +605,10 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
             )?;
         }
         for &inst_idx in &block.body {
+            ctx.w.made_for(shader.m.origin(inst_idx));
             emit_inst(&mut ctx, inst_idx)?;
         }
+        ctx.w.made_for(0);
 
         // Structured merge headers computed by `cfg::structurize_and_install`.
         if let Some((m, cont)) = sc.loop_merges[b_idx] {
@@ -662,7 +664,8 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
 
     let wave_size = ctx.shader.wave_size;
     let beside_writes = resources::heap_rows_beside_writes(&ctx);
-    let words = crate::ssa::optimize(ctx.w.finish(), wave_size);
+    let (words, marks) = ctx.w.finish_marked();
+    let words = crate::ssa::optimize(words, &marks, wave_size);
     Ok(if beside_writes {
         resources::without_read_only_heap(words)
     } else {

@@ -319,6 +319,33 @@ fn the_high_half_of_a_product_is_known_only_of_narrow_factors() {
     assert_eq!(high(false), None);
 }
 
+/// A product that is not to be fused (`NoContraction`) stays so, and apart from one that may be.
+#[test]
+fn exact_operations_stay_exact() {
+    let mut b = Build::new();
+    let x = b.read(b.lane);
+    let x = b.as_float(x);
+    let one = b.kf(1.5);
+    let products = [0, 1, 2].map(|_| b.float(Op::FMul, &[x, x]));
+    b.m.inst_mut(products[1]).exact = true;
+    b.m.inst_mut(products[2]).exact = true;
+    for (k, p) in (0..).zip(products) {
+        let s = b.float(Op::FAdd, &[p, one]);
+        let s = b.as_int(s);
+        b.out(k, s);
+    }
+    let m = after(b);
+    let again = super::read::read(&super::write::write(&m)).unwrap();
+    for m in [m, again] {
+        let exact: Vec<bool> = m
+            .placed()
+            .filter(|&v| m.op(v) == Op::FMul)
+            .map(|v| m.inst(v).exact)
+            .collect();
+        assert_eq!(exact, [false, true]);
+    }
+}
+
 // ---- memory (number) ----
 
 #[test]

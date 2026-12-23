@@ -318,8 +318,12 @@ pub fn write(m: &Module) -> Vec<u32> {
         w.inst(op, &ops);
     }
     for v in m.placed() {
-        if m.inst(v).non_uniform {
+        let i = m.inst(v);
+        if i.non_uniform {
             w.inst(code::DECORATE, &[w.values[v.at()], deco::NON_UNIFORM]);
+        }
+        if i.exact && i.op.may_fuse() {
+            w.inst(code::DECORATE, &[w.values[v.at()], deco::NO_CONTRACTION]);
         }
     }
     let mut ops: Vec<u32> = Vec::with_capacity(16);

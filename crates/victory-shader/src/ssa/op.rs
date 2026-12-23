@@ -302,6 +302,11 @@ impl Op {
         self as u16
     }
 
+    /// Whether a card may fuse it with another (a product with a sum), unless it is told not to.
+    pub fn may_fuse(self) -> bool {
+        matches!(self, Op::FAdd | Op::FSub | Op::FMul | Op::FDiv)
+    }
+
     /// Whether the two operands may change places without changing the value. Float sums and
     /// products are: which NaN they give is not specified, and nothing else depends on the order.
     pub fn commutes(self) -> bool {
@@ -525,6 +530,7 @@ pub mod class {
 #[allow(missing_docs)]
 pub mod deco {
     pub const NON_WRITABLE: u32 = 24;
+    pub const NO_CONTRACTION: u32 = 42;
     pub const NON_UNIFORM: u32 = 5300;
     pub const BUILTIN: u32 = 11;
     pub const FLAT: u32 = 14;

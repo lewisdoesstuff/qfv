@@ -67,6 +67,14 @@ impl Lower<'_> {
     /// instruction once (its values are the wave's, which masks read as numbers make from both
     /// halves' bits), a vector one for each half's lane.
     pub(super) fn inst_halves(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+        let offset = self.x.p.blocks[b].insts[i].machine.offset;
+        self.s.m.making_for = offset as u32 + 1;
+        let r = self.each_half(b, i);
+        self.s.m.making_for = 0;
+        r
+    }
+
+    fn each_half(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         self.inst(b, i)?;
         if !self.paired {
             return Ok(());

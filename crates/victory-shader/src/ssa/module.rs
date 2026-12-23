@@ -120,6 +120,8 @@ pub struct Inst {
     pub place: Place,
     /// Decorated `NonUniform`.
     pub non_uniform: bool,
+    /// Decorated `NoContraction`: never fused with another operation.
+    pub exact: bool,
     pub origin: Origin,
 }
 
@@ -389,6 +391,7 @@ impl Module {
             lits: Lits::from(lits),
             place: Place::Nowhere,
             non_uniform: false,
+            exact: false,
             origin: Origin::NONE,
         });
         v

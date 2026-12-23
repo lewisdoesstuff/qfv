@@ -201,3 +201,79 @@ fn optimize() {
     );
     assert_eq!(failed.load(Relaxed), 0);
 }
+
+/// The validation layer finds nothing in what the passes make of the modules
+/// (`VICTORY_VK_VVL=1`).
+#[test]
+#[ignore = "takes a folder of modules"]
+fn vk_gpu_what_the_passes_make_is_valid() {
+    let Some(kit) = victory_vk::testkit::Kit::for_test() else {
+        eprintln!("no Vulkan device (set VICTORY_GPU_LOCK=1); skipped");
+        return;
+    };
+    let modules = corpus();
+    let mut bad = 0;
+    for (name, words) in &modules {
+        let after = optimize_words(words);
+        for (what, words) in [("as emitted", words), ("optimized", &after)] {
+            if let Err(e) = kit.validate_spirv_module(words) {
+                bad += usize::from(what == "optimized");
+                eprintln!("{name}, {what}: {e}");
+            }
+        }
+    }
+    eprintln!("{} modules, {bad} with errors", modules.len());
+    assert_eq!(bad, 0);
+}
+
+fn optimize_words(words: &[u32]) -> Vec<u32> {
+    optimized(words, &[], Some(32), Passes::ALL).unwrap()
+}
+
+/// What the passes save and what they cost, module by module and pass by pass: run it in a
+/// release build.
+#[test]
+#[ignore = "takes a folder of modules"]
+fn report() {
+    let (mut before, mut after) = ([0; 2], [0; 2]);
+    let mut took = std::collections::BTreeMap::<&str, std::time::Duration>::new();
+    for (name, words) in corpus() {
+        let start = std::time::Instant::now();
+        let mut m = read::read(&words).unwrap();
+        m.wave_size = Some(32);
+        *took.entry("(read)").or_default() += start.elapsed();
+        let size = m.size();
+        for r in passes::run(&mut m, Passes::ALL, false).unwrap() {
+            *took.entry(r.pass.name()).or_default() += r.took;
+        }
+        let start = std::time::Instant::now();
+        verify::verify(&m).unwrap();
+        *took.entry("(verify)").or_default() += start.elapsed();
+        let start = std::time::Instant::now();
+        let new = write::write(&m);
+        *took.entry("(write)").or_default() += start.elapsed();
+        eprintln!(
+            "{name}: {} -> {} words, {size} -> {} instructions",
+            words.len(),
+            new.len(),
+            m.size()
+        );
+        for (sum, x) in before.iter_mut().zip([words.len(), size]) {
+            *sum += x;
+        }
+        for (sum, x) in after.iter_mut().zip([new.len(), m.size()]) {
+            *sum += x;
+        }
+    }
+    let less = |k: usize| 100.0 - 100.0 * after[k] as f64 / before[k] as f64;
+    eprintln!(
+        "all: {} -> {} words (-{:.1}%), {} -> {} instructions (-{:.1}%)\ntook {:?}: {took:?}",
+        before[0],
+        after[0],
+        less(0),
+        before[1],
+        after[1],
+        less(1),
+        took.values().sum::<std::time::Duration>()
+    );
+}
