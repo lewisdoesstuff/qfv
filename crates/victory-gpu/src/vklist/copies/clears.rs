@@ -71,7 +71,7 @@ impl Side {
         }
     }
 
-    /// Records a held whole-view clear ([`super::held_clear`]) now.
+    /// Records a held whole-view clear ([`held_clear`](crate::vklist::held_clear)) now.
     pub(in crate::vklist) fn record_held_clear(
         &mut self,
         record: crate::descriptor::RtvRecord,
@@ -167,7 +167,7 @@ impl Open<'_> {
     }
 
     /// [`Open::clear_dsv`] of a view record already read (a held clear,
-    /// [`super::held_clear`], keeps the record, not the title's slot).
+    /// [`held_clear`](crate::vklist::held_clear), keeps the record, not the title's slot).
     fn clear_dsv_record(
         &mut self,
         record: crate::descriptor::RtvRecord,

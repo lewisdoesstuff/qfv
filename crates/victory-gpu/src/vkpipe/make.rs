@@ -187,7 +187,7 @@ pub(crate) enum NotWarmed {
     Failed(String),
 }
 
-/// `victory warm`: the compute pipeline of `shaders` ([`make`]'s for the same
+/// `victory warm`: the compute pipeline of `shaders` ([`make()`]'s for the same
 /// program) made into the driver's cache on this thread, and let go.
 pub(crate) fn warm_compute(shaders: &[Arc<Shader>]) -> Result<Warmed, NotWarmed> {
     let (Some(b), [cs]) = (active(), shaders) else {

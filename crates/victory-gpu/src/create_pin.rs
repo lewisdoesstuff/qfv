@@ -44,7 +44,7 @@
 //! logs the first) that are not: `verify_unpinned` must stay 0.
 //!
 //! **Cost.** Creates that are no Class B view: the plan of the view and one
-//! relaxed counter load ([`BLOOM`]: no handle that could hold a Class B
+//! relaxed counter load ([`bloom_of`]: no handle that could hold a Class B
 //! view hashes there), no lock. Class B creates, overwrites of such a
 //! handle, CPU-to-CPU copies of one: a shard's lock, a map entry, a pin.
 

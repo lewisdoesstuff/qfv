@@ -7,8 +7,8 @@ use super::*;
 /// under [`VIEWS`]' read lock each time, as before).
 ///
 /// Entry `i` holds one view under one generation from [`Views::entry`] until
-/// [`forget`] frees it and moves its generation on (and [`LIVE`] to 0), so
-/// words once found for a view are still its words while [`LIVE`] says
+/// [`forget`] frees it and moves its generation on (and `LIVE` to 0), so
+/// words once found for a view are still its words while `LIVE` says
 /// entry `i` holds that generation; the memo keeps the view itself and
 /// compares it whole.
 pub(super) fn entry_memo() -> bool {
@@ -90,7 +90,7 @@ pub(super) fn entry_memo_get(view: &View, h: u64) -> Option<[u32; 2]> {
     hit
 }
 
-/// `view` is entry `words` (kept only where [`LIVE`] can tell it went).
+/// `view` is entry `words` (kept only where `LIVE` can tell it went).
 pub(super) fn entry_memo_put(view: &View, h: u64, words: [u32; 2]) {
     let [i, generation] = words;
     if live(i).is_none() {

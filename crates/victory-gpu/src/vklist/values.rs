@@ -27,7 +27,7 @@
 //!   a recording has ended it (else a wait for its availability could never end):
 //!   the rest of the range resolves to zero.
 //!
-//!   **All visible** ([`all_queries_visible`], on): every
+//!   **All visible** ([`all_queries_visible`](queries::all_queries_visible), on): every
 //!   occlusion and binary occlusion query resolves visible (`1 << 20`, `1`:
 //!   `victory_decode::misc::resolved`) and none runs on the card (no reset,
 //!   begin or end, no pool). The card query was opened inside a render pass,

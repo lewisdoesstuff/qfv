@@ -34,7 +34,7 @@ pub(super) fn wait_budget() -> Duration {
     .unwrap_or(PROFILE_WAIT_BUDGET)
 }
 
-/// [`wait_budget`] when `VICTORY_VK_WAIT_BUDGET_S` is unset.
+/// [`wait_budget()`] when `VICTORY_VK_WAIT_BUDGET_S` is unset.
 const PROFILE_WAIT_BUDGET: Duration = Duration::from_secs(8);
 
 pub(super) fn ticket_limit() -> Duration {

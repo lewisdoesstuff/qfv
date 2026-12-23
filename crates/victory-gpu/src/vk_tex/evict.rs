@@ -81,7 +81,7 @@ pub(crate) static EVICT_BURSTS: AtomicU64 = AtomicU64::new(0);
 /// most once every [`PRESSURE_STEP_EVERY_MS`], `VICTORY_VK_PRESSURE_STEP_ITEMS`
 /// (32; 0: never) items in up to 1 ms, else `None` (the default step).
 ///
-/// main 12-09 (run 1754): the old [`bake_flush`] stalls were also where most
+/// main 12-09 (run 1754): the old `bake_flush` stalls were also where most
 /// of the pressure shrinks ran (1749: 80,936 superseded shrinks, 107k shrinks
 /// in all; with the flush skipped: 14,560 and 32k, and the card ended 1 GB
 /// further over its budget). The default step (4 items, 0.2 ms) spends its
@@ -198,5 +198,5 @@ pub(super) fn calm_allows(card: &dyn TexCard) -> bool {
 /// How often a title entry may run the wider pressure step ([`pressure_budget`]).
 const PRESSURE_STEP_EVERY_MS: u64 = 4;
 
-/// The longest [`bake_flush`] so far, ms (its log line carries it).
+/// The longest `bake_flush` so far, ms (its log line carries it).
 pub(super) static BAKE_FLUSH_MAX_MS: AtomicU64 = AtomicU64::new(0);

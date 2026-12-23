@@ -2,7 +2,7 @@
 //! `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md` §3.6
 //! X01-X03 and X08).
 //!
-//! `pipeline.rs` calls [`make`] at the end of each create entry point, once
+//! `pipeline.rs` calls [`make()`] at the end of each create entry point, once
 //! the backend was made. A pipeline then holds a [`VkPso`]:
 //!
 //! - **compute**: the shader's translation (`Shader::translated`) is converted

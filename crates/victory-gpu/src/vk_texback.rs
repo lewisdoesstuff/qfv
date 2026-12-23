@@ -1,4 +1,4 @@
-//! Texture readback under vk (`VICTORY_BACKEND=vk`): the Vulkan side of
+//! Texture readback under vk: the Vulkan side of
 //! [`crate::texback`]. On the console the CPU and the GPU share memory, so
 //! what a pass writes into a texture is in title memory for the title's CPU
 //! to read. Here a texture is an image of ours, and its title memory keeps

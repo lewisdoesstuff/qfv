@@ -6,7 +6,7 @@
 
 use super::*;
 
-/// Slots of a bound table [`Args::tables_written`] looks at (r1q).
+/// Slots of a bound table `note_unwritten_tables` looks at (r1q).
 pub(super) const TABLE_LOOK: u32 = 8;
 /// Bytes of one record in the title's view heap (`descriptor::increment`).
 pub(super) const TITLE_RECORD: usize = 32;

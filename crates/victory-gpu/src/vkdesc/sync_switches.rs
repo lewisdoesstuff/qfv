@@ -16,7 +16,7 @@ use super::*;
 
 /// The lazy not-ours path ([`desc_lazy_not_ours_on`]).
 pub(super) const AB_LAZY: u8 = 1;
-/// The wide XLAT-2 apply ([`xlat2_wide_on`]).
+/// The wide XLAT-2 apply ([`xlat_wide_now`]).
 pub(super) const AB_WIDE: u8 = 2;
 /// The look-ahead prefetch ([`sync_pf_ahead`]).
 pub(super) const AB_PF: u8 = 4;

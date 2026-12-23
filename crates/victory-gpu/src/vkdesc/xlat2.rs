@@ -385,7 +385,7 @@ impl DenseXlat {
         self.lookup(at, key, valid).ok()
     }
 
-    /// [`get`](Self::get), with why nothing came back.
+    /// The entry of `key`, if `valid` takes it, or why nothing came back.
     #[inline]
     pub(crate) fn lookup<V: Pack>(
         &self,

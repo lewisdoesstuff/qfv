@@ -49,18 +49,18 @@ use std::sync::{Mutex, OnceLock};
 
 pub mod abi;
 pub mod check;
-/// DLSS Frame Generation through NGX directly (`VICTORY_DLSS_G`, default
-/// off): the generated frames are ours to pace and present.
+// DLSS Frame Generation through NGX directly (`VICTORY_DLSS_G`, default
+// off): the generated frames are ours to pace and present.
 pub mod fg;
-/// The driver's NGX core, called directly (frame generation).
+// The driver's NGX core, called directly (frame generation).
 pub(crate) mod ngx;
 /// NGX's ABI, written by hand.
 pub mod ngx_abi;
 pub mod plan;
 pub(crate) mod record;
-/// DLSS Ray Reconstruction's CPU side (`VICTORY_DLSS_RR=1`, Wave C).
+// DLSS Ray Reconstruction's CPU side (`VICTORY_DLSS_RR=1`, Wave C).
 pub mod rr;
-/// Ray Reconstruction's and the bias mask's images and state buffer.
+// Ray Reconstruction's and the bias mask's images and state buffer.
 pub(crate) mod rr_images;
 pub mod window;
 

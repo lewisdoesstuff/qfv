@@ -44,7 +44,7 @@ pub(in crate::vkrt) fn resolve_geometry_token(
 /// memory holds (procedural, no vertices).
 const INACTIVE_TOKEN: u128 = 0x1A_C71E;
 
-/// [`resolve_geometry`], decoding the title builder's own formats with
+/// `resolve_geometry`, decoding the title builder's own formats with
 /// `decode`, and the geometry's content token: `Some` only when what the
 /// card builds from is wholly known on the host (decoded sources hashed
 /// with `VICTORY_VK_RT_DECODE_CACHE`, or a geometry inactive by its

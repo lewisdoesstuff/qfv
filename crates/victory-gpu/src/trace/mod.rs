@@ -27,7 +27,7 @@
 //! **Capture** (`VICTORY_TRACE_OUT=<file>`): from the start, objects'
 //! creations and lists' calls since their reset are kept (history). At the
 //! present `VICTORY_TRACE_AT` (default: the first present after the world
-//! has settled, see [`capture::settled`]), discovery begins: `VICTORY_TRACE_FRAMES`
+//! has settled), discovery begins: `VICTORY_TRACE_FRAMES`
 //! frames (default 6) during which the memory the card reads is noted; then
 //! the window: the snapshot is written and the next `VICTORY_TRACE_FRAMES`
 //! frames are captured; the trace is closed and capture stops.

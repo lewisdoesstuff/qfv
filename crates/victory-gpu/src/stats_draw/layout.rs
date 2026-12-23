@@ -221,7 +221,7 @@ impl Layout {
         Layout::with_ab(level, scale, false)
     }
 
-    /// As [`Layout::new`], with the two lines of an A/B run's status if `ab`.
+    /// The layout at `level` and `scale`, with the two lines of an A/B run's status if `ab`.
     pub(crate) fn with_ab(level: u8, scale: u32, ab: bool) -> Layout {
         Layout {
             scale: scale.clamp(1, 8),

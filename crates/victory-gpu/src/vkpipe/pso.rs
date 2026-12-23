@@ -124,6 +124,7 @@ impl VkPso {
     }
 
     /// How many times the compile pool was asked for a graphics pipeline.
+    #[cfg(test)]
     pub(crate) fn pool_asks(&self) -> u64 {
         match &self.kind {
             Kind::Graphics(g) => g.asks.load(Ordering::Relaxed),
@@ -132,6 +133,7 @@ impl VkPso {
     }
 
     /// The backend's compile pool (to wait for a ticket on).
+    #[cfg(test)]
     pub(crate) fn backend(&self) -> &'static Backend {
         self.b
     }

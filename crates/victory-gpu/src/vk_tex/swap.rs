@@ -111,7 +111,7 @@ pub(super) struct Pending {
     /// pressure while the swap is in flight.
     pub(super) freed: u64,
     /// A grow (`to` finer than the image it replaces), not a shrink or a
-    /// move: [`bake_flush`] waits only for these.
+    /// move: `bake_flush` waits only for these.
     pub(super) grow: bool,
     /// Subresources the release hook handled for this texture in calls
     /// numbered above `seq0` (uploaded to the old image, or returned not

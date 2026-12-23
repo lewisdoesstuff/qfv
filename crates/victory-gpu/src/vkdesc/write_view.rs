@@ -17,7 +17,7 @@ pub(super) fn write_view(
     write_view_out(b, index, view, snap, None, None)
 }
 
-/// [`write_view`], telling `out` the slot's whole outcome when it is a plain
+/// [`write_view()`], telling `out` the slot's whole outcome when it is a plain
 /// buffer one ([`Xlat`]: a buffer descriptor, no pin, texel or
 /// acceleration structure), for the sync's translated-record cache, and
 /// `tex_out` the same of a texture view ([`TexXlat`]).

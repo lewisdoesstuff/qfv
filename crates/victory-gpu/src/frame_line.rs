@@ -15,7 +15,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{InternalGetWindowText, SetWindowTextW};
 use windows::core::PCWSTR;
 
-/// H35a: a line for every frame past `VICTORY_VK_SLOW_FRAME_MS` (40).
+// H35a: a line for every frame past `VICTORY_VK_SLOW_FRAME_MS` (40).
 mod slow;
 
 /// Time spent in submissions since the last frame-rate line, in

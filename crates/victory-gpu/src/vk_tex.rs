@@ -1,4 +1,4 @@
-//! Textures of the Vulkan backend (`VICTORY_BACKEND=vk`): the frontend half
+//! Textures of the Vulkan backend: the frontend half
 //! of package P2b (vk-mem). Spec: victory-notes/vk/p2-design-2026-12-02.md
 //! (D2, D3, D4, "vk-lead's answers"), p2-memory-research-2026-12-02.md §2-4,
 //! frontend-surface-2026-12-02.md §3.7 (R01-R09) and §5 P2. The tests are in

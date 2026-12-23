@@ -4,7 +4,7 @@
 use super::*;
 
 /// vk-fix-slot-audit (runs 1846-1850, house-pan device losses): makes, ahead
-/// of a [`repoint`] of `key` onto `image` (`desc`, finest level held
+/// of a [`repoint()`] of `key` onto `image` (`desc`, finest level held
 /// `first_level`), every view that repoint will write into the slots naming
 /// the key now. Returns how many it made now (0: each was made before, or no
 /// slot names the key).

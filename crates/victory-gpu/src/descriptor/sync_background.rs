@@ -3,11 +3,6 @@
 
 use super::*;
 
-/// [`sync_heaps`] under vk (P3, H08): the pages the title changed in the
-/// placed shader-visible heaps victory-vk mirrors, their records read through
-/// the kernel and handed to [`crate::vkdesc::sync_record`], which skips the
-/// ones it last saw there. Heaps that are not write-watched (never tracked)
-/// are not seen at all; [`crate::vkdesc::heap_made`] counts them.
 /// Wave 45: non-blocking overlapped background descriptor sync threads for Vulkan
 /// (`VICTORY_VK_SYNC_BG_THREADS`, default `2`, `0` disables).
 /// Background workers drain `GetWriteWatch` dirty pages from the 27 MiB `0x8404`

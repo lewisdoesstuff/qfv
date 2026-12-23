@@ -4,10 +4,10 @@
 //!
 //! The title writes records into descriptor memory of its own (`descriptor.rs`
 //! gives them their own format: a tag and two words naming a view). Under vk,
-//! every way a record changes ends in [`mirror`]: the `Create*View` calls
+//! every way a record changes ends in [`mirror()`]: the `Create*View` calls
 //! (H02-H06) and the copies (H07) through `descriptor::mirror`, and the raw
 //! writes of records into a placed heap (H08) through
-//! `descriptor::sync_heaps` and [`sync_record`]. The record is decoded
+//! `descriptor::sync_heaps` and [`sync_page_fast`]. The record is decoded
 //! (`victory_decode::view`, P0) and written to victory-vk's heaps.
 //!
 //! **Slots.** The title makes one shader-visible view heap (1,245,184 slots)
@@ -22,7 +22,7 @@
 //!
 //! **Textures** (P3b). [`texture_view_fast`] gets the texture a record names from
 //! `vk_tex` (`lookup`, else `get_or_create`, keyed by the resource as the
-//! recorder keys it), makes its view with `ViewCache::get` ([`look`] decodes
+//! recorder keys it), makes its view with `ViewCache::get` ([`look()`] decodes
 //! the record, formats through `pc_format` and `fmt::from_dxgi`, the pair
 //! `vk_tex::texture_desc` made the image with), writes the image descriptor
 //! and notes the slot with `ViewCache::note_slot`. A texture that cannot be
@@ -33,7 +33,7 @@
 //! **The reverse map** (TexKey → slots, [`Rev`]) holds every slot whose
 //! record names a texture, with the record, and is kept on texture writes,
 //! on the writes that take a slot away (nulls, buffers: before the new
-//! descriptor is stored) and on copies. [`repoint`] re-decodes a key's slots
+//! descriptor is stored) and on copies. [`repoint()`] re-decodes a key's slots
 //! against a texture's image (WP-20b's grow and shrink): `note_slot` moves to
 //! the new image first, so vk-mem's `forget_image(old)` finds none of them.
 //!
@@ -62,29 +62,29 @@ use crate::object::This;
 use crate::sharded::ShardedSet;
 use crate::vk_tex::{TexKey, VkTexture};
 
-/// B4: the sync's card path (`VICTORY_VK_GPU_DESC=1`).
+// B4: the sync's card path (`VICTORY_VK_GPU_DESC=1`).
 pub(crate) mod gpu;
 
-/// True Architecture A: the sync's plain slots decoded on the card
-/// (`VICTORY_VK_GPU_DESC_XLAT`, on unless `=0`).
+// True Architecture A: the sync's plain slots decoded on the card
+// (`VICTORY_VK_GPU_DESC_XLAT`, on unless `=0`).
 pub(crate) mod arch_a;
 
 /// XLAT-2 (T2.1): the process-wide translated-record cache.
 pub(crate) mod xlat2;
 
-/// T3.1 Phase 1: the bindless view table's events
-/// (`VICTORY_VK_BINDLESS_VIEWS=1`, default off).
+// T3.1 Phase 1: the bindless view table's events
+// (`VICTORY_VK_BINDLESS_VIEWS=1`, default off).
 pub(crate) mod bindless;
 
 /// vk-fix-mottled-tex: the image array's consistency audit
 /// (`VICTORY_VK_SLOT_AUDIT=1`, diagnostic, default off).
 mod slot_audit;
 
-/// Wave 31: the page sync's scan (`VICTORY_VK_W31_DESC_OPT`).
+// Wave 31: the page sync's scan (`VICTORY_VK_W31_DESC_OPT`).
 pub(crate) mod w31;
 
-/// Wave 35: constant views and lasting nulls without the full path
-/// (`VICTORY_VK_W35_OPT`).
+// Wave 35: constant views and lasting nulls without the full path
+// (`VICTORY_VK_W35_OPT`).
 pub(crate) mod w35;
 
 /// Copies that change nothing (`VICTORY_VK_COPY_SAME`).

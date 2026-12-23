@@ -1,6 +1,6 @@
 //! Step 5c/d/e/f: the title's ray-tracing structure builder on the Vulkan
-//! RT cores (`VICTORY_BACKEND=vk` with `VICTORY_VK_HW_RT=1`; off by default,
-//! and with it unset nothing here runs).
+//! RT cores (`VICTORY_VK_HW_RT=1`, which the app sets
+//! unless told otherwise; with it unset nothing here runs).
 //!
 //! `XboxBvhBuilder.dll` is replaced by `victory-hle`'s `xboxbvh` module (the
 //! twelve exports forward here). Its prebuild, build, rehydrate and copy calls
@@ -11,7 +11,7 @@
 //! - a BLAS: the geometry is read from the title's descriptors, the vertex and
 //!   index addresses go through the address table to card addresses, and
 //!   `rt::build_blas` builds it;
-//! - a TLAS: a [`RemapTable`] of the console BLAS addresses the manager knows
+//! - a TLAS: a [`RemapTable`](victory_vk::rt::remap::RemapTable) of the console BLAS addresses the manager knows
 //!   goes to the card, the remap pass rewrites the title's instance records
 //!   (which the title wrote on the card) to host BLAS addresses, and
 //!   `rt::build_tlases_from_buffers` builds over them (step 5b).

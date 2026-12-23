@@ -20,7 +20,7 @@
 //! slot as the one pass did; consecutive unchanged slots naming the same
 //! texture stamp it once (a stamp within an epoch is idempotent).
 //!
-//! Counted for the 10 s line `vk w31 desc (10 s)` ([`line`]), with the TSC
+//! Counted for the 10 s line `vk w31 desc (10 s)` ([`line()`]), with the TSC
 //! cycles of the sync's pages by the switch's state, so a lap A/B
 //! (`VICTORY_BENCH_AB=VICTORY_VK_W31_DESC_OPT`) reads both sides' cost a
 //! record.
@@ -215,7 +215,7 @@ pub(super) fn scan(
 
 // ---- the 10 s line ----------------------------------------------------------
 
-/// [`line`]'s counters.
+/// [`line()`]'s counters.
 pub(super) const PAGES_ON: usize = 0;
 pub(super) const PAGES_OFF: usize = 1;
 pub(super) const CYC_ON: usize = 2;

@@ -167,9 +167,9 @@ pub(crate) struct Counts {
     /// Resolves of pipeline statistics (and unknown types) that wrote zeros.
     pub stats_zeros: u64,
     /// Occlusion queries begun with no card query under
-    /// [`all_queries_visible`] (they resolve visible).
+    /// [`all_queries_visible`](super::queries::all_queries_visible) (they resolve visible).
     pub all_visible: u64,
-    /// Occlusion queries resolved visible under [`all_queries_visible`].
+    /// Occlusion queries resolved visible under [`all_queries_visible`](super::queries::all_queries_visible).
     pub visible_resolved: u64,
     /// Queries a resolve asked for that no recording had ended (zero).
     pub unwritten: u64,

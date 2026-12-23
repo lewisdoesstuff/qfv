@@ -14,6 +14,6 @@ pub(crate) enum TexKey {
     /// `PLACED_TEXTURES` stores resources).
     Resource(usize) = 0,
     /// A streamed texture under a handle of the engine hooks
-    /// ([`mips`]: a mip handle, or a loaded texture's).
+    /// ([`super::mips`]: a mip handle, or a loaded texture's).
     Handle(u64) = 2,
 }

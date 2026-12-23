@@ -8,10 +8,10 @@ use super::*;
 
 // ---- the reverse map ----------------------------------------------------
 
-/// What a texture slot was written with: the record (so [`repoint`] can
+/// What a texture slot was written with: the record (so [`repoint()`] can
 /// decode it again), the texture it names and the image it shows now. Its
 /// [`Hot`] part is what the sync reads and writes; `view` is read only to
-/// decode the record again ([`repoint`], [`prepare_views`]).
+/// decode the record again ([`repoint()`], [`prepare_views`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Named {
     pub(super) hot: Hot,
@@ -266,7 +266,7 @@ impl SlotMap {
         self.find(*slot).is_some()
     }
 
-    /// The whole entry of `slot` (its view copied): for [`repoint`] and the
+    /// The whole entry of `slot` (its view copied): for [`repoint()`] and the
     /// copies, which write it on.
     #[inline]
     pub(super) fn named(&self, slot: &u32) -> Option<Named> {

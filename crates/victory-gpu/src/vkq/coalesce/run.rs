@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// How [`run`] may push a flush job to the pipe.
+/// How [`run()`] may push a flush job to the pipe.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Push {
     /// Wait for room (a title API call, the stall breaker).
@@ -113,7 +113,7 @@ pub(super) fn run(tids: &mut TidHist, f: CoalesceFlush<Pend, SigPend>, how: Push
     IN_FLUSH.with(|c| c.set(false));
 }
 
-/// What [`run`]'s submit side takes from the title side: the backend,
+/// What [`run()`]'s submit side takes from the title side: the backend,
 /// the paired recordings, their holds, the frame, and the entry and
 /// sync ns.
 type Taken = (
@@ -125,7 +125,7 @@ type Taken = (
     u64,
 );
 
-/// H18b-B: [`run`]'s submit side in one submitter call: `taken`'s lists
+/// H18b-B: [`run()`]'s submit side in one submitter call: `taken`'s lists
 /// (if any), then `signals` in title order on `kind` behind them, one
 /// pump. Each fence gets its signal's epoch and its parked reference
 /// back, as [`signal_now`] does for one.

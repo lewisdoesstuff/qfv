@@ -102,7 +102,7 @@ pub(super) struct Record {
     pub(super) cpu_image: Option<CpuImage>,
     pub(super) loaded: Option<Box<Loading>>,
     /// W40-1: the handle the title's texture moved to from this one
-    /// ([`succeed`]; 0: none), for [`release`]'s hand-off of the slots that
+    /// ([`succeed()`]; 0: none), for [`release`]'s hand-off of the slots that
     /// still name this one.
     pub(super) successor: u64,
     /// Reverse link of `successor`: the handle this one succeeded (0: none),
@@ -160,7 +160,7 @@ pub(super) fn wake() {
     WORK.notify_one();
 }
 
-/// H34: the finisher ended a round: a worker waiting in [`coalesce`] looks
+/// H34: the finisher ended a round: a worker waiting in `coalesce` looks
 /// again (no work is flagged; a worker waiting for work waits on).
 pub(super) fn finisher_done() {
     let _g = WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner());

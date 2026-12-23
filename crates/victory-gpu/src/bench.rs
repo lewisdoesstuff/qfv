@@ -241,7 +241,7 @@ pub fn route_pad() -> Option<Pad> {
     Some(pad)
 }
 
-/// The title's image, for the clock reads ([`run.rs`] sets it before the
+/// The title's image, for the clock reads (the app's `run.rs` sets it before the
 /// title runs).
 static IMAGE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 

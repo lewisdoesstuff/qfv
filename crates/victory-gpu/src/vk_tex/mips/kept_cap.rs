@@ -175,7 +175,7 @@ pub(super) fn next_kept_cap_w27b(
 }
 
 /// W4 (`VICTORY_VK_KEPT_GROW_HOLD`, on; `=0`: the cap grows back to
-/// [`kept_cap`] after every trim, as before): once VRAM pressure has
+/// [`kept_cap()`] after every trim, as before): once VRAM pressure has
 /// trimmed the kept side, the cap grows back only to
 /// [`kept_ceiling_after_pressure`] (Wave 27B's held floor), never to the
 /// full cap again.

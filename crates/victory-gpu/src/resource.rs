@@ -1372,7 +1372,7 @@ pub(crate) extern "system" fn create_at_address(
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address);
 /// its host texture is let go when nothing names it any more
-/// ([`let_go_idle`]) and made again on the next use.
+/// (`vk_tex/retire.rs`) and made again on the next use.
 #[cfg(windows)]
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());

@@ -13,7 +13,7 @@
 //!
 //! **What the CPU path did per slot, here per entry.**
 //! - The reverse map (a texture's re-point rewrites the slots naming its
-//!   key): [`repoint`] / [`forget_key_to`] make the entry's descriptor again
+//!   key): [`repoint()`] / [`forget_key_to`] make the entry's descriptor again
 //!   against the new image (as `fill_young` does, `Young::Repoint`: a young
 //!   view is not written; the newest safe view of the image, or the old one
 //!   kept and the key's adopt queued) and put it with a new version; the
@@ -56,7 +56,7 @@ use victory_vk::desc::xlat::{DICT_CAP, IMG_VER_MASK, ImgOp};
 
 use super::*;
 
-/// V5: the ring's texture views of placed memory.
+// V5: the ring's texture views of placed memory.
 pub(super) mod placed;
 
 /// `dict_state`'s card kind of an image entry (`D_CARD`).

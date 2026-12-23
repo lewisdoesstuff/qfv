@@ -809,7 +809,7 @@ pub(crate) fn ring_prefetch_kick(k: RingPrefetch) {
 #[cfg(windows)]
 use victory_vk::submit::RingPrefetch;
 
-/// [`take_vk_ring_vram_dirty_spans`] for the release hook: waits (at most
+/// [`take_vk_ring_vram_dirty_spans_for`] for the release hook: waits (at most
 /// [`prefetch_wait`]) for a drain that covers this release's `need`, then
 /// takes the spans with no syscall of its own; with none asked (or the wait
 /// run out), as before. Also returns the ns it waited.
@@ -886,7 +886,7 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<BufferCopy> {
     take_vk_ring_vram_dirty_spans_for(0)
 }
 
-/// [`take_vk_ring_vram_dirty_spans`]; `need` (non-zero): the ring
+/// `take_vk_ring_vram_dirty_spans`; `need` (non-zero): the ring
 /// write-watch sequence a whole-ring drain of the `vk-ring-ww` helper must
 /// have read for this take (H24 Cut 1 / H26, [`ring_ww_async`]): when the
 /// hub's latest one did, the kernel is not asked again.

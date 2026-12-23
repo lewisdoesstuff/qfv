@@ -47,7 +47,7 @@ const SYNC_GRAIN: usize = 8;
 pub(super) static SYNC_PAGE_SPLIT: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// The records of `pages` handed to [`crate::vkdesc::sync_record`].
+/// The records of `pages` handed to [`crate::vkdesc::sync_page_fast`].
 #[cfg(windows)]
 pub(super) fn sync_pages(pages: &[SyncPage]) {
     // vk-desc-micro-opt: one write-combined batch over the run's pages

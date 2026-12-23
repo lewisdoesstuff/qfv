@@ -78,7 +78,7 @@ pub(crate) fn twin_lazy_back_enabled() -> bool {
     twin_lazy_back_on()
 }
 
-/// [`twins_settle_plan`] with the reason, and (W40-4) with `lazy` a pending
+/// `twins_settle_plan` with the reason, and (W40-4) with `lazy` a pending
 /// copy back goes only before a dispatch that may read its texture: one
 /// that reads the view heap by index (`reads` is `None`) or whose table
 /// SRVs name it. A dispatch that does not name it leaves it pending; draws,
@@ -151,7 +151,7 @@ pub(super) fn twin_copy_back(b: &Backend, rec: &mut Recorder, p: TwinPending) {
 }
 
 /// Wave 17A: before a dispatch's binds: the pending copies back it may not
-/// run ahead of ([`twins_settle_plan`]) are recorded; the others stay.
+/// run ahead of (`twins_settle_plan`) are recorded; the others stay.
 pub(super) fn twins_settle(
     b: &Backend,
     rec: &mut Recorder,

@@ -370,9 +370,8 @@ pub(crate) extern "system" fn signal(this: This, fence: This, value: u64) -> HRE
 /// `value`: how the console orders work between queues (the title's
 /// compute queue waits for the depth the graphics queue draws). Our
 /// submissions run when they are made, so a wait for a value already
-/// reached is nothing; otherwise what the queue is given next is held
-/// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
-/// fence there.
+/// reached is nothing; otherwise what the queue is given next is held on the card
+/// until a signal or a list's bottom-of-pipe write gets the fence there.
 pub(crate) extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;

@@ -53,7 +53,7 @@ pub(crate) fn take_live_to_null_split() -> [u64; 3] {
     std::array::from_fn(|i| LIVE_TO_NULL_SPLIT[i].swap(0, Relaxed))
 }
 
-/// [`fill`]; vk-w20a: `young` says what to do when the view to write is
+/// [`fill()`]; vk-w20a: `young` says what to do when the view to write is
 /// young ([`Young`]); `deferred` is set when it was not written (the caller
 /// queues the key's adopt).
 #[allow(clippy::too_many_arguments)]
@@ -181,7 +181,7 @@ fn same_texture_key(prev: TexKey, cur: TexKey) -> bool {
 /// `ViewCache::note_slot`; the reverse map keeps the slot under the texture's
 /// key. True if it wrote the descriptor. Otherwise it left a null of the
 /// slot's kind: counted as pending when no texture could be made (the map
-/// keeps the slot, and the next [`repoint`] of the key fills it), as
+/// keeps the slot, and the next [`repoint()`] of the key fills it), as
 /// unsupported when the texture cannot show the record. `out` gets what was
 /// written when XLAT-2 can keep it ([`TexXlat`]: an image descriptor of a
 /// resource's texture, made on the pre-resolved path, no twin).

@@ -1,5 +1,5 @@
 //! A record the title wrote reaches the heap: from a call or a copy
-//! ([`mirror`]), or from a page the sync read ([`mirror_words`]).
+//! ([`mirror()`]), or from a page the sync read ([`mirror_words`]).
 
 use super::*;
 
@@ -30,7 +30,7 @@ pub(crate) fn mirror(heap: &Heap, index: u32, handle: u64) {
     mirror_words(heap, index, crate::descriptor::record_words(handle));
 }
 
-/// [`mirror`] for a record read from a page copy (the sync, H08).
+/// [`mirror()`] for a record read from a page copy (the sync, H08).
 pub(crate) fn mirror_words(heap: &Heap, index: u32, words: [u32; 3]) {
     mirror_words_with_snap(heap, index, words, None);
 }

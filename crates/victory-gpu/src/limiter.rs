@@ -230,7 +230,7 @@ fn three() -> bool {
 }
 
 /// The image's base, noted with or without the limiter: the title's
-/// counters ([`title_frame`], the owners `crate::ei_diag` asks) are read at
+/// counters ([`title_u32`], the owners `crate::ei_diag` asks) are read at
 /// 2 frames too (`VICTORY_EI_DIAG=2`'s parity log).
 pub fn note_base(base: usize) {
     BASE.store(base, Relaxed);

@@ -7,7 +7,7 @@ use super::*;
 pub(super) struct At {
     pub(super) m: &'static game::Mips,
     pub(super) base: usize,
-    /// The title's slot of the thread's TLS array ([`title_tls_block`]).
+    /// The title's slot of the thread's TLS array (`title_tls_block`).
     pub(super) tls_index: u32,
 }
 

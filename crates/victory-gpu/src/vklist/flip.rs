@@ -1,7 +1,7 @@
 //! PresentX under vk (work package P8; `victory-notes/vk/WORK-PACKAGES.md`,
 //! `frontend-surface-2026-12-02.md` §3.8 P01-P03 and §3.9 B01, B07).
 //!
-//! `queue.rs`'s `present_now` calls [`present`] on a vk queue; what does not
+//! `queue.rs`'s `present_now` calls [`present()`] on a vk queue; what does not
 //! need a backend stays there (`FRAMES`, the power-of-two line, the frame log,
 //! `ab` and `bench`).
 //!

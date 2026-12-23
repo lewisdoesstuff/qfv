@@ -1,4 +1,4 @@
-//! Arena glue for the Vulkan backend (`VICTORY_BACKEND=vk`, bring-up rung 2):
+//! Arena glue for the Vulkan backend:
 //! gives every title arena a home in the memory engine's range table and,
 //! for classes A and C, a Vulkan object in the backend's address table.
 //! Package WP-M10 (vk-mem). Spec: victory-notes/vk/mem-arena-glue-2026-12-02.md

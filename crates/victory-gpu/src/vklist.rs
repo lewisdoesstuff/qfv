@@ -6,7 +6,7 @@
 //! backend existed holds a [`Side`], a `victory_vk::list::Recorder` per
 //! recording. The recording is begun at `CreateCommandList[X]` and at `Reset[X]`, finished
 //! at `Close` into a `Recorded` kept on the list, and handed to the
-//! submitter by `ExecuteCommandLists` ([`execute`]).
+//! submitter by `ExecuteCommandLists` ([`execute()`]).
 //!
 //! What the title sets is kept until a draw or dispatch needs it: a root
 //! array per bind point (tables hold the handle, constants the values, views
@@ -58,20 +58,20 @@ pub(crate) mod e5_targets;
 /// copies at the interface composite, the depth and motion vectors at the
 /// upscale.
 pub(crate) mod fg;
-/// PresentX: the flip into the title's window and the capture (P8).
+// PresentX: the flip into the title's window and the capture (P8).
 pub(crate) mod flip;
 /// Depth clears held for a following `RESUMMARIZE_HTILE` (the mirror, 12-19).
 pub(crate) mod held_clear;
-/// `VICTORY_VK_MESH_YZ_AUDIT`: which mesh programs run X-only indirect records.
+// `VICTORY_VK_MESH_YZ_AUDIT`: which mesh programs run X-only indirect records.
 pub(crate) mod mesh_audit;
 /// Black mirrors: the mirror TAA's root table 1 entry 6 CBV checked for a zero address.
 pub(crate) mod mirror_cbv;
-/// A recording's wait for a pipeline of the compile pool.
+// A recording's wait for a pipeline of the compile pool.
 mod pipe_wait;
 /// DLSS Ray Reconstruction (Wave C): the G-buffer and hit-distance captures
 /// and the evaluation.
 pub(crate) mod rr;
-/// Value writes and waits, ExecuteIndirect and queries (P7).
+// Value writes and waits, ExecuteIndirect and queries (P7).
 pub(crate) mod values;
 
 mod alias;

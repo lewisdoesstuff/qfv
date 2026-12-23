@@ -9,7 +9,7 @@ use super::*;
 /// and target, which key themselves). It names the converter dxil-spirv had
 /// when the cache was first filled and is **kept verbatim** after the route
 /// went: changing a character misses every cached SPIR-V. Bump the emitter's
-/// own revision (`direct-spv-vN` in [`revision`]) for a change of output.
+/// own revision (`direct-spv-vN` in [`revision()`]) for a change of output.
 pub(crate) const CONVERTER_REV: &str = "dxil-spirv b540c8a2 api-2.79 victory-vk-options/1";
 
 /// The program bytes the translation-cache key of a rectangle stage hashes:
@@ -36,7 +36,7 @@ pub(super) fn rect_key_program(vs: &[u8], ps: Option<&[u8]>) -> Vec<u8> {
 /// and its kin) still hits; the emitter has these behaviours built in.
 const LEGACY_OPTIONS_KEY: &str = "extra=19,52,56";
 
-/// [`revision`] without the emitter's options: what `victory warm`'s stamp
+/// [`revision()`] without the emitter's options: what `victory warm`'s stamp
 /// (`pipeline::warm_stamp`) compares, with no backend made. The options
 /// part is not: its float controls come from the device
 /// (`emit_spirv::options::module_float_controls`), and `revision` keeps the
@@ -61,14 +61,14 @@ pub(super) fn revision() -> &'static str {
     })
 }
 
-/// [`revision`] for mesh stages translated with `VICTORY_SHADER_MESH_HOIST`
+/// [`revision()`] for mesh stages translated with `VICTORY_SHADER_MESH_HOIST`
 /// on: only their entries are made again.
 pub(super) fn mesh_revision() -> &'static str {
     static REV: OnceLock<String> = OnceLock::new();
     REV.get_or_init(|| format!("{}{}", revision(), victory_vk::shader::mesh_hoist::KEY_SALT))
 }
 
-/// [`revision`] or [`mesh_revision`] with `guard_simplify::KEY_SALT`: the
+/// [`revision()`] or [`mesh_revision`] with `guard_simplify::KEY_SALT`: the
 /// key of a stage the guard-tree pass rewrote (and, with no SPIR-V, the
 /// mark that the pass left that stage as it was).
 pub(super) fn guard_revision(mesh: bool) -> &'static str {

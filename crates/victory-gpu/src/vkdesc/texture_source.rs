@@ -5,7 +5,7 @@ use super::*;
 // ---- texture views -------------------------------------------------------
 
 /// Placed R9G9B9E5 shader views resolved to the texture the title writes
-/// in their memory ([`texture_source`]), since launch.
+/// in their memory ([`texture_source()`]), since launch.
 pub(crate) static ALIAS_READS: AtomicU64 = AtomicU64::new(0);
 
 /// The texture a view record names: its key, description and title address.

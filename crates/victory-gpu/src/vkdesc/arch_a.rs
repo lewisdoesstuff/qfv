@@ -3,7 +3,7 @@
 //! `victory_vk::desc::xlat` for the card's program, the runs, the ownership
 //! bits and the ordering rules.
 //!
-//! Per dirty page of the claimed view heap ([`page`]), per 128-slot group:
+//! Per dirty page of the claimed view heap ([`page()`]), per 128-slot group:
 //! the page's records are copied (4 KiB, from the sync's own frozen copy of
 //! the page) into a staging run of the open batch, and a one-load pre-filter
 //! sorts each record:
@@ -45,7 +45,7 @@
 //! Copies (`copy_views`) into or out of card slots stage their destination
 //! records the same way; a single record (`mirror`) over a card slot is staged
 //! alone. Slots the card deferred (unbound arenas) are synced by the CPU at
-//! the next page ([`take_deferred`]).
+//! the next page (`take_deferred`).
 //!
 //! `VICTORY_VK_GPU_DESC_XLAT_VERIFY=<n>`: one card slot in `n` a batch (`1`:
 //! every one, seconds a frame): its expected binding 0
@@ -63,7 +63,7 @@ use victory_vk::desc::xlat::{self as xl, GROUP_SLOTS, XCore, XlatGpu};
 
 use super::*;
 
-/// V4: texture views on the card (the image table's book and its hooks).
+// V4: texture views on the card (the image table's book and its hooks).
 pub(super) mod img;
 
 mod classify;

@@ -283,7 +283,7 @@ impl FrameRing {
         self.last_since(out, 0)
     }
 
-    /// As [`FrameRing::last`], of the frames noted after the `since`th only
+    /// The newest frames, as many as `out` holds, of those noted after the `since`th only
     /// (the count [`FrameRing::count`] gave then).
     pub(crate) fn last_since(&self, out: &mut [u32], since: u64) -> usize {
         let head = self.head.load(Acquire);
@@ -296,7 +296,7 @@ impl FrameRing {
     }
 }
 
-/// What the snapshot holds (each a number; see [`lines`] for how each reads).
+/// What the snapshot holds, each a number.
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(crate) enum F {

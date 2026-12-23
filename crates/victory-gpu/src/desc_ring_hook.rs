@@ -48,11 +48,11 @@
 //! `fetch_and(AcqRel)`: a bit seen means the bytes it stands for are seen; a
 //! bit set after the drain waits for the next one.
 //!
-//! **Modes.** Both off: nothing is put in and nothing changes. The hooks go
-//! in when either switch is set (`VICTORY_VK_DESC_RING_NO_WW` also when it
-//! is one of `VICTORY_AB`'s), on the 1.0.2.1 build only, after both
-//! builders' thunks and bodies and the three calls are compared byte for
-//! byte with the image.
+//! **Modes.** The hooks go in when either switch is on (also when
+//! `VICTORY_VK_DESC_RING_NO_WW` is one of `VICTORY_AB`'s), so by default, on
+//! the 1.0.2.1 build only, after both builders' thunks and bodies and the
+//! three calls are compared byte for byte with the image. With both off
+//! nothing is put in and nothing changes.
 //! - `VICTORY_VK_DESC_RING_HOOK_VERIFY=1` (diagnostic): the take still asks
 //!   `GetWriteWatch` and syncs what it says, as before. The hooks' pages for
 //!   the same range are compared with it at every take: `hook_pages`,

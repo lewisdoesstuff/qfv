@@ -8,13 +8,13 @@ use super::*;
 /// What the texture side did since the process began.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TexCounts {
-    /// Image descriptors written (by [`texture_view_fast`] and [`repoint`]).
+    /// Image descriptors written (by [`texture_view_fast`] and [`repoint()`]).
     pub views: u64,
     /// Records of a made texture that it cannot show (a view its flags,
     /// format or dimension forbid, or the card refused): a null of the slot's
     /// kind.
     pub unsupported: u64,
-    /// [`repoint`] calls that found slots, and the slots they rewrote.
+    /// [`repoint()`] calls that found slots, and the slots they rewrote.
     pub repoints: u64,
     pub repointed_slots: u64,
     /// Slots the reverse map holds now.

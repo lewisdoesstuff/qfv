@@ -30,7 +30,7 @@
 //! `write_view_out` for every kind byte a slot can hold.
 //!
 //! The recorder's push blocks (`victory_vk::list::w35`) are the same
-//! switch. Both are counted on the 10 s line `vk w35 (10 s)` ([`line`]).
+//! switch. Both are counted on the 10 s line `vk w35 (10 s)` ([`line()`]).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 

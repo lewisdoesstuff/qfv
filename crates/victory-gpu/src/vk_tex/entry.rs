@@ -3,8 +3,6 @@
 
 use super::*;
 
-/// The dead textures one [`Textures::drain_dead`] call retires at least
-/// (`VICTORY_VK_DEAD_BATCH`, 64; 0: all of them, the old drain).
 /// `VICTORY_VK_RETIRE_BATCH` (default on; `0`: each dead texture's image
 /// retires on its own, a pass of the view cache's 64 index shards each, as
 /// before vk-desc-sync-fast). Flippable in an in-run A/B.
@@ -12,6 +10,8 @@ pub(super) fn retire_batch_on() -> bool {
     crate::toggled!("VICTORY_VK_RETIRE_BATCH", on)
 }
 
+/// The dead textures one [`Textures::drain_dead`] call retires at least
+/// (`VICTORY_VK_DEAD_BATCH`, 64; 0: all of them, the old drain).
 pub(super) fn dead_batch() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -40,14 +40,12 @@ pub(super) static FIN_SUB_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub(super) static EV_PICKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Call site: a title-thread entry point with no backend lock held
-/// (`ExecuteCommandLists`). Under vk: retires dead textures and advances
-/// residency. Nothing under D3D12.
+/// (`ExecuteCommandLists`): retires dead textures and advances residency.
 pub fn title_entry() {
     entry_steps(true, true, true);
 }
 
-/// T2.3 v2 (`VICTORY_VK_PIPE_SUBMIT=1`; `STRUCTURAL-REWRITES-PLAN-2026-12-08`
-/// §3.2 A5): the steps of [`title_entry`] that may overlap a release running
+/// T2.3 v2 (`STRUCTURAL-REWRITES-PLAN-2026-12-08` §3.2 A5): the steps of [`title_entry`] that may overlap a release running
 /// on `vk-pipe-submit`: `drain_dead` (its queue has a leaf lock, and the card
 /// is called with nothing held), `source_tick`, `kernel_writes::reap_done` and
 /// `vk_hostmem::tick`.

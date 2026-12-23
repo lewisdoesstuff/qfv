@@ -16,7 +16,7 @@
 //! on the units the kernel is about to write, failing the read in the
 //! completion. So the write is **kept** ([`Pending`]) until its `OVERLAPPED`
 //! has completed: `Internal` (its status) is no longer `STATUS_PENDING`.
-//! [`reap`] looks, at every title entry point (`vk_tex::title_entry`: each
+//! [`Pending::reap`] looks, at every title entry point (`vk_tex::title_entry`: each
 //! `ExecuteCommandLists` and `Create*`) and at every new kernel write. The
 //! status is read with `ReadProcessMemory` on this process, so an
 //! `OVERLAPPED` the title has already freed answers "unreadable" (the write

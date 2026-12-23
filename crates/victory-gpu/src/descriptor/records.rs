@@ -157,7 +157,7 @@ pub(super) fn view_at(i: u32, generation: u32) -> Option<View> {
 /// What a [`view_at`] call found its view by (counted for its frame line).
 #[derive(Clone, Copy)]
 pub(super) enum At {
-    /// An entry from this thread's [`QUICK`].
+    /// An entry from this thread's `QUICK`.
     EntryKept,
     /// An entry looked up under the lock (and kept, with [`views_quick`]).
     Locked,
@@ -225,7 +225,7 @@ pub(crate) fn view_at_line(frames: f64) {
     );
 }
 
-/// Entry `i`'s generation while it holds a view, from [`LIVE`] without
+/// Entry `i`'s generation while it holds a view, from `LIVE` without
 /// the lock (0: free or not kept). The view table's publish check, which
 /// may run under a lock `forget` takes, so it must take none.
 #[cfg(windows)]

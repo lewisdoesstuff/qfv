@@ -129,7 +129,7 @@ pub(super) enum C {
     UnknownHost,
     UnsetViews,
     ViewMisses,
-    /// r1q: bound tables our mirror never wrote ([`Args::tables_written`]).
+    /// r1q: bound tables our mirror never wrote (`note_unwritten_tables`).
     LateTables,
     /// r1z3: draws with no target whose pipeline wants none (UAV-only),
     /// recorded in a pass with no attachments.

@@ -82,18 +82,18 @@ mod backend;
 pub use backend::{EngineHook, disable_vk_for_tests, on_vk_engine};
 #[cfg(windows)]
 pub use window::on_window_close;
-/// The in-game benchmark (`VICTORY_BENCH`); gameinput reads its route pad.
+// The in-game benchmark (`VICTORY_BENCH`); gameinput reads its route pad.
 pub mod bench;
 mod gate;
-/// Wave B: native HDR10 output (`VICTORY_HDR`); victory-hle's
-/// `XDisplayTryEnableHdrMode` asks it.
+// Wave B: native HDR10 output (`VICTORY_HDR`); victory-hle's
+// `XDisplayTryEnableHdrMode` asks it.
 pub mod hdr;
-/// Input-to-present latency telemetry (`VICTORY_INPUT_LATENCY_LOG=1`).
+// Input-to-present latency telemetry (`VICTORY_INPUT_LATENCY_LOG=1`).
 pub mod input_latency;
-/// Native pause-drawer-styled in-game settings menu (`F1` to open/close).
+// Native pause-drawer-styled in-game settings menu (`F1` to open/close).
 #[cfg(windows)]
 pub mod menu;
-/// Alt+Enter borderless toggle and `VICTORY_FIT_MONITOR`.
+// Alt+Enter borderless toggle and `VICTORY_FIT_MONITOR`.
 pub mod window_mode;
 
 /// xmem's census of the title's page mappings (`VICTORY_POOL_CENSUS=1`,
@@ -200,7 +200,7 @@ mod capture;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
-/// Wave 29: CPU topology and thread placement (`VICTORY_VK_W29_CORES`).
+// Wave 29: CPU topology and thread placement (`VICTORY_VK_W29_CORES`).
 #[cfg(windows)]
 mod cores;
 #[cfg(windows)]
@@ -211,13 +211,13 @@ mod cpu_groups;
 mod driver_cache;
 #[cfg(feature = "mimalloc")]
 mod heap;
-/// The graphics-heap feed (`VICTORY_VK_HEAP_FEED`, `VICTORY_VK_HEAP_CHECK`).
+// The graphics-heap feed (`VICTORY_VK_HEAP_FEED`, `VICTORY_VK_HEAP_CHECK`).
 pub mod heap_feed;
 mod hot_count;
 #[cfg(windows)]
 mod placement;
-/// That window made at process start, with a status screen until the first
-/// flip (`victory run`'s cold start).
+// That window made at process start, with a status screen until the first
+// flip (`victory run`'s cold start).
 #[cfg(windows)]
 pub mod splash;
 #[cfg(all(windows, test))]
@@ -501,20 +501,19 @@ static HEAP: heap::Chosen = heap::Chosen;
 #[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
 mod alloc_profile;
 pub mod descriptor;
-// vk-sync-page-fast: the descriptor sync's fork-join (late workers skip).
-/// The title's ray-tracing structure memory followed: its frees evict the
-/// host structures in them (`VICTORY_VK_RT_FREE_HOOK`, Wave H16b; from
-/// ka1qux/clancy-larp, GPL-3.0).
+// The title's ray-tracing structure memory followed: its frees evict the
+// host structures in them (`VICTORY_VK_RT_FREE_HOOK`, Wave H16b; from
+// ka1qux/clancy-larp, GPL-3.0).
 #[cfg(windows)]
 pub mod bvh_mem;
-/// The title's static descriptor free list kept out of its guarded heap
-/// (`VICTORY_OPT_DESC_FREELIST`, Track 2a, 12-15).
+// The title's static descriptor free list kept out of its guarded heap
+// (`VICTORY_OPT_DESC_FREELIST`, Track 2a, 12-15).
 #[cfg(windows)]
 pub mod desc_freelist;
-/// The title's two dynamic descriptor-table builders hooked: the ring
-/// overlap's written pages without `GetWriteWatch`
-/// (`VICTORY_VK_DESC_RING_HOOK_VERIFY`, `VICTORY_VK_DESC_RING_NO_WW`; Track
-/// 2a part B, 12-15).
+// The title's two dynamic descriptor-table builders hooked: the ring
+// overlap's written pages without `GetWriteWatch`
+// (`VICTORY_VK_DESC_RING_HOOK_VERIFY`, `VICTORY_VK_DESC_RING_NO_WW`; Track
+// 2a part B, 12-15).
 #[cfg(windows)]
 pub mod desc_ring_hook;
 pub mod device;
@@ -522,42 +521,40 @@ pub mod device;
 mod draw;
 pub mod dxgi;
 pub mod fence;
-/// The title's fence busy-wait, replaced (`VICTORY_OPT_FENCE_WAIT`; from
-/// ka1qux/clancy-larp, GPL-3.0).
+// The title's fence busy-wait, replaced (`VICTORY_OPT_FENCE_WAIT`; from
+// ka1qux/clancy-larp, GPL-3.0).
 #[cfg(windows)]
 pub mod fence_wait;
 /// A short list kept on the stack.
 #[cfg(windows)]
 mod few;
-/// The title's list-recording threads raised to `THREAD_PRIORITY_HIGHEST`
-/// (`VICTORY_RECORD_PRIORITY`; from ka1qux/clancy-larp, GPL-3.0).
+// The title's list-recording threads raised to `THREAD_PRIORITY_HIGHEST`
+// (`VICTORY_RECORD_PRIORITY`; from ka1qux/clancy-larp, GPL-3.0).
 #[cfg(windows)]
 mod record_priority;
-/// A counter many threads add to, a cache line per group of threads.
+// A counter many threads add to, a cache line per group of threads.
 #[cfg(windows)]
 mod sharded;
-#[cfg(windows)]
-mod sync_join;
-// `VICTORY_SIGNAL_TIMES`: the title's queue signals, call to fence set.
+// The descriptor sync's fork-join (late workers skip).
 #[cfg(windows)]
 mod fpsbox;
+pub mod frame;
 #[cfg(windows)]
 mod frame_line;
+#[cfg(windows)]
+mod sync_join;
 #[cfg(windows)]
 mod title_buffers;
 #[cfg(windows)]
 mod title_mem;
-// `VICTORY_FRONT_CACHE`: the recording front end's per-thread memos.
-pub mod frame;
-/// `VICTORY_VK_FRAME_TRACE=1`: every frame's length and the long ones' parts.
+// `VICTORY_VK_FRAME_TRACE=1`: every frame's length and the long ones' parts.
 #[cfg(windows)]
 pub(crate) mod frame_trace;
 #[cfg(windows)]
 pub mod framelog;
+// `VICTORY_FRONT_CACHE`: the recording front end's per-thread memos.
 mod front_cache;
-/// Frame capture (`VICTORY_TRACE_OUT`) and `victory replay`.
-pub mod trace;
-// `VICTORY_REPLAY_CACHE`: the replay's per-table caches.
+// Frame capture (`VICTORY_TRACE_OUT`) and `victory replay`.
 #[cfg(windows)]
 mod cpu_split;
 mod gpu_class;
@@ -596,7 +593,8 @@ mod stats;
 mod stats_draw;
 mod switches;
 mod thread_list;
-/// `VICTORY_MEM_SNAPSHOT`: address-space walks and their differences (Wave 5).
+pub mod trace;
+// `VICTORY_MEM_SNAPSHOT`: address-space walks and their differences (Wave 5).
 #[cfg(windows)]
 mod va_snapshot;
 #[cfg(windows)]
@@ -618,14 +616,13 @@ mod vk_root_cbv_stats;
 // kinds (the ocean's height and displacement maps) copied back into title
 // memory after their list has run (`crate::texback`'s vk side).
 #[cfg(windows)]
-mod vk_texback;
-mod vkq;
-// P4: the vk side of pipeline states. `vkpipe::graphics` and the PSO's
-// accessors are the seam the P5 recorder calls; until it does, only tests do.
-#[cfg(windows)]
 mod texback;
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(windows)]
+mod vk_texback;
+// The title's pipeline states as Vulkan pipelines (`vkpipe::graphics` is what
+// the recorder asks).
 mod vkpipe;
+mod vkq;
 pub mod vkrt;
 #[cfg(windows)]
 mod watch;

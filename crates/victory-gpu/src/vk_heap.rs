@@ -1,4 +1,4 @@
-//! Title-visible memory under the Vulkan backend (`VICTORY_BACKEND=vk`):
+//! Title-visible memory under the Vulkan backend:
 //! package WP-M18 (vk-mem). Spec: victory-notes/vk/mem-M18-high-band.md.
 //!
 //! # Why
@@ -776,7 +776,7 @@ impl Heap {
     /// (and over nothing else), one call per reservation span, and marks the
     /// textures over the written pages dirty (the engine reports them at the
     /// next submission). A texture is hot from its creation and for
-    /// [`Tiers::hot`] passes after each find. Every [`Tiers::cold_every`]-th
+    /// `VICTORY_VK_HARVEST_HOT` passes after each find. Every `cold_every`-th
     /// pass reads all textures instead (0: never; the background sweep,
     /// [`Heap::sweep_cold`], does that). If the sweep is reading, this pass
     /// is skipped (counted): it would wait for the sweep's call. Returns the
@@ -853,7 +853,7 @@ impl Heap {
         (out, w.pages)
     }
 
-    /// [`Heap::own_write`] over several ranges at once (a list's landings,
+    /// `write` over several ranges at once (a list's landings,
     /// `crate::vk_texback`): one hold of the pass lock, `write` writes them
     /// all, then the pages that hold any of them are read and reset once
     /// each. What lies inside any range is dropped; only what lies outside

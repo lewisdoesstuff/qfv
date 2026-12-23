@@ -3,7 +3,7 @@
 //! Ported from larpcity/larp (GPL-3.0), `apps/larp/src/mips.rs`, with the
 //! title's lines as LARP transcribed them; the layer it calls is
 //! [`super`] (vk_tex's), the table [`super::table`], and the patching is
-//! victory-loader's `mips_tex_hooks` ([`sites`], [`installed`]).
+//! victory-loader's `mips_tex_hooks` ([`sites()`], [`installed`]).
 //!
 //! The title kept the address of a range of its memory where a texture's
 //! levels lived: in the texture's memory field (+0x18) and in a job entry's
@@ -44,7 +44,7 @@
 //! longer names a loaded handle; the title's CPU readers of loaded texels:
 //! the eight CPU sampler view fills (`tex_cpu_view_fill_*_q`), which give
 //! their view a plain image of the texture's level, kept for the process's
-//! life, and a layout object of this module's ([`plain_layout`]) whose
+//! life, and a layout object of this module's ([`plain_layout()`]) whose
 //! vtable answers for a plain image; and the wind's two
 //! (`tex_bc_readback_sync_level0_q`,
 //! `tex_wind_entry_level_readbacks_create_q`), which make their readback
@@ -60,7 +60,7 @@
 //! the texture's memory itself, linearly, and is given the memory's start
 //! as it was placed ([`rows_from_memory`]). A view of
 //! any texture whose address is a handle is the layer's view of the handle,
-//! with a resource object or without one ([`placed_view`]).
+//! with a resource object or without one ([`views`]).
 //!
 //! Notation: `cur` the levels an entry holds now (qword 0 bits 0-2), `w` the
 //! levels it wants (bits 61-63), `n` the class's count of levels that reload

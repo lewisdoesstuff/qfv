@@ -25,6 +25,11 @@ pub(crate) fn mirror(handle: u64) {
 /// few hundred views made by calls; without it those host slots stayed
 /// null, or went on showing what they showed before.
 /// `VICTORY_HEAP_SYNC=0`: not done, as before.
+///
+/// The changed pages' records are read through the kernel and handed to
+/// [`crate::vkdesc::sync_page_fast`], which skips the ones it last saw there.
+/// Heaps that are not write-watched (never tracked) are not seen at all;
+/// [`crate::vkdesc::heap_made`] counts them.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     let _trace = crate::frame_trace::Timer::new(crate::frame_trace::G::SyncHeapsNs);

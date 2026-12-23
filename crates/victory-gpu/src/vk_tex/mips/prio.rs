@@ -32,7 +32,7 @@
 //!   distant pop-in for up to [`AGE`] (run 2420: `complete_to_shown` 27-40
 //!   -> 41-58 ms mean, max 155-275 ms).
 //! - **Prune** ([`superseded`]): a handle the title moved its texture away
-//!   from ([`super::succeed`]: its successor, of the same description)
+//!   from ([`super::succeed()`]: its successor, of the same description)
 //!   whose successor is live and asks for at least the levels of every
 //!   change the handle still has to show. Those shows would only improve
 //!   slots that still name the old handle, which the title re-points to the

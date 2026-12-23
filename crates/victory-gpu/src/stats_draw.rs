@@ -48,7 +48,7 @@
 
 use std::time::Instant;
 
-/// `COMPILING SHADERS n/m` while the overlay is hidden.
+// `COMPILING SHADERS n/m` while the overlay is hidden.
 pub(crate) mod banner;
 
 use crate::fpsbox::{DOT, glyph};

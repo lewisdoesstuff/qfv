@@ -195,7 +195,7 @@ pub(crate) fn image_dxgi(flags: u32, dxgi: u32) -> u32 {
     // mask, 2560x1440 B5G5R5A1, is written as unordered access, and NVIDIA
     // has no storage for A1R5G5B5: every write dropped, all shadowed): a
     // 16-bit colour or R9G9B9E5 texture the card renders to or writes as
-    // unordered access is made in the D3D12 path's stand-in (`STAND_INS`:
+    // unordered access is made in a stand-in (`STAND_INS`:
     // 86/115 -> 28 RGBA8, 67 -> 10 RGBA16F); its views name it too
     // (`vkdesc::view_dxgi`). `VICTORY_VK_STAND_INS=0`: off.
     // Main 12-13 (run 2242: `id=2121`, a 2560x1440 B4G4R4A4 render target,

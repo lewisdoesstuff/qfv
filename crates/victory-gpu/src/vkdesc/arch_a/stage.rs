@@ -7,13 +7,13 @@ use super::*;
 
 /// Whether a CPU slot of kind byte `k` holds a plain image (sampled or
 /// storage; no texel or structure): a buffer view over it is
-/// handed to the card once the image is let go of ([`let_image_go`]).
+/// handed to the card once the image is let go of ([`let_images_go`]).
 #[inline]
 pub(super) fn image_plain(k: u8) -> bool {
     k & (HAS_TEXEL | HAS_ACCEL) == 0 && matches!(k & 0x07, 1 | 2)
 }
 
-/// [`stage`]'s pre-pass (`hand`): of slots `first..first + n` (`rec(k)`:
+/// [`stage()`]'s pre-pass (`hand`): of slots `first..first + n` (`rec(k)`:
 /// slot `first + k`'s record), the CPU slots holding a plain image whose
 /// record is a buffer view the card takes (changed, with `top`) are let go
 /// of as the CPU path does before it writes a buffer over an image, but the
@@ -285,7 +285,7 @@ pub(super) fn lane_mask(lane0: u32, take: u32) -> [u64; 2] {
 }
 
 /// The lanes whose record the card takes whatever its slot held before and
-/// with nothing to note here ([`classify`]'s [`Class::PLAIN`] without the
+/// with nothing to note here ([`classify()`]'s [`Class::PLAIN`] without the
 /// dictionary): one that is not ours, a constant buffer view, a placed buffer
 /// view of a shape the card has.
 #[inline]

@@ -134,7 +134,7 @@ impl VkRtManager {
         done
     }
 
-    /// Builds up to [`REBUILD_PER_OP`] evicted BLASes an instance named
+    /// Builds up to `REBUILD_PER_OP` evicted BLASes an instance named
     /// (`recipes::Evicted::take_wanted`) from their recipes on `cb`.
     /// One whose inputs do not resolve now stays evicted. Whether any
     /// was built (the caller's BLAS barrier follows).

@@ -225,7 +225,7 @@ pub(crate) fn forget_key(key: TexKey) {
 /// instead of nulled. A `late_view` class moves its view only at the
 /// release (`front::swap_levels`), so the title's slots can still name the
 /// old handle when it goes (run 2340: the one-frame nulls of
-/// `live_to_null`). As [`repoint`] for each slot (no young view written,
+/// `live_to_null`). As [`repoint()`] for each slot (no young view written,
 /// the key's adopt queued for one that waits), under the shards of `old`'s
 /// bucket; `new`'s bucket is held in each before its texture is looked at
 /// ([`KEY_SHARDS`]). If `new` no longer has `t` (released meanwhile: its own

@@ -127,7 +127,7 @@ pub fn sites(blake3_hex: &str) -> Option<(Vec<ReplaceSite>, Vec<CallSite>)> {
     Some((replaces, calls))
 }
 
-/// Every site of [`sites`] was patched in the image at `base`, before any
+/// Every site of [`sites()`] was patched in the image at `base`, before any
 /// title code ran: the replacements find their table, and the layer's
 /// worker starts.
 pub fn installed(blake3_hex: &str, base: usize, tls_index: u32) {

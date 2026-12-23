@@ -96,9 +96,9 @@ pub(crate) fn present(graphics: bool, frame: u64, scene: Scene, ui: Option<crate
 /// T2.3 v2 phase B: what the title's half of
 /// a present left to do.
 pub(crate) enum PresentSplit {
-    /// Nothing (skipped, as [`present`] skips).
+    /// Nothing (skipped, as [`present()`] skips).
     Done,
-    /// Run [`present`] here instead (a captured frame: its read-back
+    /// Run [`present()`] here instead (a captured frame: its read-back
     /// follows the flip; or no window attached yet: the window is made on
     /// the title's thread).
     Inline,
@@ -107,7 +107,7 @@ pub(crate) enum PresentSplit {
     Job(Box<dyn FnOnce() + Send>),
 }
 
-/// T2.3 v2 phase B: [`present`] with the flip handed back as a job. The
+/// T2.3 v2 phase B: [`present()`] with the flip handed back as a job. The
 /// title's half keeps the texture lookup and the frame accounting (the
 /// drawn counts, the overlay's frame time, the frame line); the job holds
 /// the texture.

@@ -122,7 +122,7 @@ pub(super) fn mesh_direct_on() -> bool {
 /// place. `DispatchMesh` only when `mesh_direct` ([`mesh_direct_on`]), not
 /// `yz_fix` (the pipeline has an `ST_DS_…` stage,
 /// [`crate::pipeline::mesh_yz_fix`]) and not `audit`
-/// ([`super::mesh_audit`]: every mesh call is clamped and audited): the
+/// ([`mesh_audit`](crate::vklist::mesh_audit): every mesh call is clamped and audited): the
 /// console's mesh arguments are X only (Y and Z are ignored there; terrain's
 /// `CS_CalcChunkOffsets` writes `(X, 0, 0, 0)` for `ST_DS_TerrainTransform`),
 /// and Vulkan runs X·Y·Z groups, so a direct call of those runs none. The
@@ -183,7 +183,7 @@ impl Call {
     /// The recorder's call. `yz_fix`: an indirect mesh call whose records
     /// are X only (an `ST_DS_…` pipeline, [`crate::pipeline::mesh_yz_fix`]):
     /// clamped (Y = Z = 1), never direct. `audit`: a mesh call's tag under
-    /// `VICTORY_VK_MESH_YZ_AUDIT` ([`super::mesh_audit`]): clamped and
+    /// `VICTORY_VK_MESH_YZ_AUDIT` ([`mesh_audit`](crate::vklist::mesh_audit)): clamped and
     /// audited, never direct.
     pub(in crate::vklist) fn record(self, rec: &mut Recorder, yz_fix: bool, audit: Option<u64>) {
         let direct_draw = direct_indirect_draws()

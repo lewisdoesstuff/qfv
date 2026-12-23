@@ -421,7 +421,7 @@ pub(super) static AUDIT_PHASE_US: [AtomicU64; 7] = [const { AtomicU64::new(0) };
 /// (`THREAD_PRIORITY_BELOW_NORMAL`, so its ~60-90 ms of CPU every period
 /// yields to the title's and our own threads), and at the locks' ceiling
 /// (`victory_mem::ceiling`; off, normal, as before) while it takes locks the
-/// title's threads also take ([`Normal::raise`]): a holder that is preempted
+/// title's threads also take (`Normal::raise`): a holder that is preempted
 /// would keep them waiting (no SRW lock passes its waiters' priority on).
 pub(crate) mod audit_prio {
     /// Puts the calling thread below normal (the audit thread, at start).

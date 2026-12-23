@@ -48,7 +48,7 @@ static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Counts a view named whole (`kind` 0: a constant buffer view, 1: a
-/// placed view) for [`NAMED_WHOLE`], from each thread's count every 256.
+/// placed view) for `NAMED_WHOLE`, from each thread's count every 256.
 /// vk-render-words-opt (uProf 1761: `words_for` IPC 0.65, 9.3% L1 misses;
 /// #1 on three of the five render workers in WPR 1763): a shared add on
 /// every view bounced one line between the render workers. Nothing reads
@@ -217,7 +217,7 @@ pub(crate) fn record_words(handle: u64) -> [u32; 3] {
 /// Whether record words `words` still name the view they named when it
 /// was looked up, without the lock (`crate::replay_cache`): a constant
 /// buffer view or a placed view is held whole in its words (shapes are
-/// never removed); an entry while [`LIVE`] says its generation is the
+/// never removed); an entry while `LIVE` says its generation is the
 /// entry's. `false` when that cannot be told without the lock.
 pub(crate) fn record_still_names(words: [u32; 3]) -> bool {
     let [tag, i, generation] = words;

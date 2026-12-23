@@ -1,4 +1,4 @@
-//! Translated buffer views: what [`write_view`] made of a record, kept for
+//! Translated buffer views: what [`write_view()`] made of a record, kept for
 //! the process ([`xlat2`]) and written again without decoding.
 //!
 //! Invariant: a kept translation is used only while the address table it was
@@ -9,7 +9,7 @@ use super::*;
 
 // ---- translated records (vk-desc-fast) -----------------------------------
 
-/// What [`write_view`] made of a record in a slot, when that is the whole of
+/// What [`write_view()`] made of a record in a slot, when that is the whole of
 /// it: the buffer descriptor written (no title range pinned), the slot's kind
 /// byte afterwards (its kind code, and [`HAS_STRIDE`] at most) and its
 /// strides entry. Run 1531 (`VICTORY_VK_VIEW_SPLIT`): a changed buffer slot

@@ -56,7 +56,7 @@ pub(super) static UPLOADED_SUBS: AtomicU64 = AtomicU64::new(0);
 pub(super) static RETRIES: AtomicU64 = AtomicU64::new(0);
 /// Uses of a handle with no image yet ([`texture`]).
 pub(super) static NULLS: AtomicU64 = AtomicU64::new(0);
-/// Handles that took the image of the handle before them ([`succeed`]).
+/// Handles that took the image of the handle before them ([`succeed()`]).
 pub(super) static INHERITED: AtomicU64 = AtomicU64::new(0);
 /// Brand-new handles shown immediately from the kept store at `hand_out`.
 pub(super) static FOUND_IMMEDIATE: AtomicU64 = AtomicU64::new(0);

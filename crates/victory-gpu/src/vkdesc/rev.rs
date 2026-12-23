@@ -1,5 +1,5 @@
 //! The reverse map's one shard: texture key to slots and slot to entry, kept
-//! in step, with the per-bucket counts and shard bits that [`repoint`] and
+//! in step, with the per-bucket counts and shard bits that [`repoint()`] and
 //! [`forget_key`] use to lock only the shards that may hold a key.
 
 use super::*;
@@ -345,7 +345,7 @@ pub(super) static KEY_REFS: [std::sync::atomic::AtomicU32; KEY_REF_BUCKETS] =
 /// bucket ([`Rev::hold`]). A shard's bit is set and cleared only under that
 /// shard's lock, always by a `SeqCst` read-modify-write of the one word, so
 /// the word's modification order is the order of every shard's changes.
-/// [`repoint`] and [`forget_key`] lock only the shards of the key's bucket
+/// [`repoint()`] and [`forget_key`] lock only the shards of the key's bucket
 /// ([`lock_key_shards`]); they used to lock all 64 for each of the
 /// 2,600-9,000 swaps a 10 s window (run 1792: `repoint` 115-214 ms a
 /// window on the title's threads).

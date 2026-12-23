@@ -23,7 +23,7 @@
 //! addresses resolved before it is taken ([`prepare`]). [`forgot`] runs
 //! under the title's view lock and takes only the banks' short shard lock.
 //!
-//! **One flag.** [`records`] decides both the `t251` binding (the heap's
+//! **One flag.** [`records_view`] decides both the `t251` binding (the heap's
 //! records on the card, or the zero page) and the CPU sync's skip of kind-0
 //! records ([`skip_kind0`]), so the two never disagree.
 

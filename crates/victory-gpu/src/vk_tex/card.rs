@@ -24,7 +24,7 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         desc: &tex::TextureDesc,
         present: Option<&[bool]>,
     ) -> Result<tex::Texture, String>;
-    /// Wave 10: [`create`] with optional physical-page keys for render-target
+    /// Wave 10: [`TexCard::create`] with optional physical-page keys for render-target
     /// aliasing (`VICTORY_VK_ALIAS_TARGETS`, default on).
     fn create_aliased(
         &self,

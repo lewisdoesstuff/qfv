@@ -158,7 +158,7 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
     );
 }
 
-/// Puts `op` into title list `list` at its place ([`record_rt_op`]).
+/// Puts `op` into title list `list` at its place ([`Side::record_rt_op`](crate::vklist::Side::record_rt_op)).
 pub(crate) fn record_op(list: This, op: VkRtOp) {
     // `VICTORY_TRACE_OUT`: a list call of its own, and the memory it reads.
     #[cfg(windows)]

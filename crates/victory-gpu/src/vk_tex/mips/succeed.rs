@@ -77,7 +77,7 @@ pub(super) fn inherit_if(on: bool, old: u64, new: u64) -> bool {
     succeed_with(on, false, old, new)
 }
 
-/// [`succeed`] with its switches given: with `lend`, `new` takes `old`'s
+/// [`succeed()`] with its switches given: with `lend`, `new` takes `old`'s
 /// image if it can (whether it did is returned; why not is counted in
 /// [`INHERIT_NO`]); with `link`, `old` names `new` as its successor (same
 /// key and texinfo only) for [`release`]'s hand-off.
