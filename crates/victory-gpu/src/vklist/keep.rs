@@ -15,9 +15,10 @@ pub(super) enum Phase {
     /// copies in `list::reset`/`list::close`).
     Open(Box<Recorder>),
     /// Closed: executed any number of times until Reset or Release. The
-    /// `Executable` holds the recording's textures (`keep`) until the list
-    /// lets go of it and every execution has passed.
-    Closed(Executable),
+    /// `Executable` holds the recording's textures until the list lets go of
+    /// it and every execution has passed; Execute tells each image in the
+    /// same [`ListKeep`] the epoch of every execution.
+    Closed(Executable, Arc<ListKeep>),
     /// Failed (the reason): skipped at Execute.
     Failed(String),
     /// Between recordings (only inside `discard` and `begin`).
@@ -45,13 +46,4 @@ pub(crate) struct ListKeep {
     /// The recording's texture readbacks (`crate::vk_texback`): landed
     /// after each execution, ended when the keep goes.
     pub(crate) backs: Option<Arc<crate::vk_texback::Backs>>,
-}
-
-/// A keep with nothing in it.
-pub(super) fn empty_keep() -> Arc<ListKeep> {
-    Arc::new(ListKeep {
-        held: Box::new([]),
-        alias: Default::default(),
-        backs: None,
-    })
 }

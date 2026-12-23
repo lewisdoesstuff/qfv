@@ -9,7 +9,6 @@ impl Side {
     pub(super) fn begin(&mut self) {
         self.snap = self.b.addr();
         self.ran = false;
-        self.closed = empty_keep();
         // Wave 12B: one setting for the whole recording; its caches start
         // empty (the pipelines and shaders of the last one need not be
         // alive any more).
@@ -330,17 +329,13 @@ impl Side {
                 });
                 self.alias_draw_uavs.clear();
                 self.alias_bound.clear();
-                self.closed = holds.clone();
                 // The ray-tracing builds' scratch and structures live as long
                 // as the textures: until the last execution has run.
                 let rt = self.rt.take();
                 // Wave C: RR's images live as long.
                 let rr_keep = std::mem::take(&mut self.rr_keep);
-                Phase::Closed(
-                    self.b
-                        .submit
-                        .executable(r, Some(Box::new((holds, rt, rr_keep)))),
-                )
+                let keep = Box::new((holds.clone(), rt, rr_keep));
+                Phase::Closed(self.b.submit.executable(r, Some(keep)), holds)
             }
             Err(e) => {
                 tracing::error!(error = %e, "vk: a list recording cannot finish");
@@ -352,10 +347,10 @@ impl Side {
     /// What `ExecuteCommandLists` takes of this list.
     pub(crate) fn take(&mut self) -> Take {
         match &self.phase {
-            Phase::Closed(e) => Take::Ready(
+            Phase::Closed(e, keep) => Take::Ready(
                 e.clone(),
                 std::mem::replace(&mut self.ran, true),
-                self.closed.clone(),
+                keep.clone(),
             ),
             Phase::Failed(why) => Take::Failed(why.clone()),
             Phase::Open(_) => Take::NotClosed,

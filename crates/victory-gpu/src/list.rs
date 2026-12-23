@@ -836,8 +836,14 @@ pub(crate) mod state {
             }
         }
     }
+    /// The bytes of a render target view in its heap.
+    const TARGET_VIEW: u64 = 128;
+    /// The most render targets a set has (D3D12's limit; a set takes no more
+    /// of a longer list).
+    const MOST_TARGETS: usize = 8;
+
     /// `(count, handles, one range, depth)`: with one range, the handles
-    /// follow the first at the render target view size (128 bytes).
+    /// follow the first at the render target view size.
     pub(crate) extern "system" fn targets(
         this: This,
         count: u32,
@@ -847,16 +853,17 @@ pub(crate) mod state {
     ) {
         #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
-            let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
-                // SAFETY: the title passes the first handle.
-                let first = unsafe { *handles };
-                (0..u64::from(count)).map(|i| first + 128 * i).collect()
-            } else {
-                items(handles, count).to_vec()
-            };
             // SAFETY: the title passes a handle or null.
             let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-            side.set_targets(&handles, depth);
+            if one_range != 0 && !handles.is_null() {
+                // SAFETY: the title passes the first handle.
+                let first = unsafe { *handles };
+                let range: [u64; MOST_TARGETS] =
+                    std::array::from_fn(|i| first.wrapping_add(TARGET_VIEW * i as u64));
+                side.set_targets(&range[..(count as usize).min(MOST_TARGETS)], depth);
+            } else {
+                side.set_targets(items(handles, count), depth);
+            }
         }
     }
     pub(crate) extern "system" fn draw(
@@ -1240,6 +1247,28 @@ pub(crate) static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Every method of the older layout is in its slot, no slot is named
+    /// twice, and a newer list has the same methods two slots later from
+    /// 0x1d8 on, with the newer ones in slots none of them took.
+    #[test]
+    fn a_list_has_each_method_in_its_slot_in_both_layouts() {
+        let all: Vec<(usize, *const ())> = METHODS.iter().chain(&MORE_METHODS).copied().collect();
+        let slots: std::collections::HashSet<usize> = all.iter().map(|m| m.0).collect();
+        assert_eq!(slots.len(), all.len(), "a slot named twice");
+        let (old, new) = (list_table(false), list_table(true));
+        for &(slot, method) in &all {
+            assert_eq!(old[slot], method, "slot {:#x}", slot * 8);
+            let later = if slot * 8 < 0x1d8 { slot } else { slot + 2 };
+            assert_eq!(new[later], method, "newer slot {:#x}", later * 8);
+            assert!(NEWER_METHODS.iter().all(|m| m.0 != later));
+        }
+        for (slot, method) in NEWER_METHODS {
+            assert_eq!(new[slot], method, "newer slot {:#x}", slot * 8);
+        }
+        // Everything else says it is missing rather than being null.
+        assert!(old.iter().chain(&new).all(|f| !f.is_null()));
+    }
 
     #[test]
     fn gpu_every_inline_command_falls_back_to_the_table() {

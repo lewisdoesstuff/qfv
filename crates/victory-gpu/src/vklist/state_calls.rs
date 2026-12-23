@@ -231,8 +231,10 @@ impl Side {
         // Wave 17A: a twin's writes go back before its texture may be bound.
         self.flush_deferred_keep_held();
         let b = self.b;
-        let mut t = Targets::default();
-        let mut made = Vec::new();
+        // The set before this one stays bound until this one is whole; both
+        // lists keep their room from call to call.
+        let mut t = std::mem::take(&mut self.targets_spare);
+        let mut made = std::mem::take(&mut self.targets_made);
         for &h in handles.iter().take(MAX_COLORS) {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 count(C::NullTargets, 1);
@@ -340,7 +342,7 @@ impl Side {
                 .collect();
             self.rr_targets(handles.len(), &t, &colors);
         }
-        for held in made {
+        for held in made.drain(..) {
             // One hold per image: a texture swapped between two recordings of
             // the same list is held at both images.
             if !self.holds.iter().any(|h| Arc::ptr_eq(&h.snap, &held.snap)) {
@@ -352,7 +354,9 @@ impl Side {
         {
             rec.set_targets(&t.colors, t.depth);
         }
-        self.targets = t;
+        self.targets_spare = std::mem::replace(&mut self.targets, t);
+        self.targets_spare.clear();
+        self.targets_made = made;
         self.targets_gen = self.targets_gen.wrapping_add(1);
     }
 }

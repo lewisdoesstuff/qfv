@@ -545,6 +545,9 @@ pub mod fence;
 /// ka1qux/clancy-larp, GPL-3.0).
 #[cfg(windows)]
 pub mod fence_wait;
+/// A short list kept on the stack.
+#[cfg(windows)]
+mod few;
 /// The title's list-recording threads raised to `THREAD_PRIORITY_HIGHEST`
 /// (`VICTORY_RECORD_PRIORITY`; from ka1qux/clancy-larp, GPL-3.0).
 #[cfg(windows)]

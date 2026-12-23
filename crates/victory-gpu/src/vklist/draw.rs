@@ -21,19 +21,21 @@ impl Side {
         }
         // R9G9B9E5 targets (`e5_targets`): their contents into the
         // stand-ins, the draw, the stand-ins packed back.
-        let bound = self.targets.e5.clone();
+        // Taken for the draw, which does not look at them, and put back.
+        let bound = std::mem::take(&mut self.targets.e5);
         let b: &'static Backend = self.b;
         let dev = &b.dev;
-        let Some(rec) = self.recorder() else {
-            self.draw_counted(draw);
-            return;
-        };
-        rec.external_foreign(|cb| e5_targets::record_before(dev, cb, &bound));
-        self.draw_counted(draw);
         if let Some(rec) = self.recorder() {
-            rec.external_foreign(|cb| e5_targets::record_after(dev, cb, &bound));
+            rec.external_foreign(|cb| e5_targets::record_before(dev, cb, &bound));
+            self.draw_counted(draw);
+            if let Some(rec) = self.recorder() {
+                rec.external_foreign(|cb| e5_targets::record_after(dev, cb, &bound));
+            }
+            e5_targets::note_draw(bound[0].s.extent);
+        } else {
+            self.draw_counted(draw);
         }
-        e5_targets::note_draw(bound[0].s.extent);
+        self.targets.e5 = bound;
     }
 
     /// [`Side::draw`] but the R9G9B9E5 stand-ins' work.

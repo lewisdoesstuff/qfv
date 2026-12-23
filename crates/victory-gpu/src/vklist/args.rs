@@ -144,15 +144,15 @@ impl Args<'_> {
         };
         let host = &t.host;
         let facts = if self.opt { shader.vk_facts() } else { None };
-        // vk-lead 12-03: title memory by address (`vk_mempath`).
+        // vk-lead 12-03: title memory by address (`vk_mempath`), and what the
+        // root arguments name of it.
+        let mut named = Vec::new();
         let memory = if facts.map_or_else(|| uses_memory(host), |f| f.uses_memory) {
             if !crate::vk_mempath::on() {
                 return Err(Skip::MemoryPath);
             }
-            crate::vk_mempath::name_for_directory(
-                snap,
-                &crate::vk_mempath::named_addresses(self.roots),
-            );
+            named = crate::vk_mempath::named_addresses(self.roots);
+            crate::vk_mempath::name_for_directory(snap, &named);
             Some(crate::vk_mempath::ready(self.b, snap).ok_or(Skip::MemoryPath)?)
             // (`ready` may bind arenas into `snap`: mp3b.)
         } else {
@@ -249,10 +249,7 @@ impl Args<'_> {
             // Phase 1 (vk-mem 12-03): what the root arguments point at is
             // named (backed and pushed before the list runs) and, for a
             // stage that stores, written (claimed after it).
-            let windows = crate::vk_mempath::written_windows(
-                snap,
-                &crate::vk_mempath::named_addresses(self.roots),
-            );
+            let windows = crate::vk_mempath::written_windows(snap, &named);
             // `VICTORY_VK_MEMORY_CLAIM=0` (diagnostic, main 12-03): name the
             // windows but don't claim them as GPU writes (D3D12 claims only
             // root UAVs); 8 MiB claims copy stale card bytes over the

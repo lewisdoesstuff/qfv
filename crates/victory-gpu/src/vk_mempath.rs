@@ -191,9 +191,17 @@ pub(crate) fn log_at_crash() {
 /// (a crash's address can be looked up against them).
 pub(crate) fn say_named(windows: &[Range], shader: &str) {
     static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if FULL.load(Relaxed) {
+        return;
+    }
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     for r in windows {
-        if seen.len() >= 64 || seen.contains(&r.start) {
+        if seen.len() >= 64 {
+            FULL.store(true, Relaxed);
+            return;
+        }
+        if seen.contains(&r.start) {
             continue;
         }
         seen.push(r.start);
@@ -354,16 +362,14 @@ impl State {
 /// up to date with `table`, the copies' views in the heap. `None` if the
 /// buffers cannot be made (the call is then skipped).
 pub(crate) fn ready(b: &Backend, table: &mut Arc<AddrTable>) -> Option<Ready> {
-    let fresh = STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_none_or(|s| !s.seen.as_ref().is_some_and(|t| Arc::ptr_eq(t, table)));
-    if fresh {
-        // Outside the lock: the arena glue's hook imports memory.
-        bind_homes(b, table);
-    }
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let filled = |s: &State| s.seen.as_ref().is_some_and(|t| Arc::ptr_eq(t, table));
+    if !guard.as_ref().is_some_and(filled) {
+        // Outside the lock: the arena glue's hook imports memory.
+        drop(guard);
+        bind_homes(b, table);
+        guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    }
     if guard.is_none() {
         *guard = State::new(b);
     }

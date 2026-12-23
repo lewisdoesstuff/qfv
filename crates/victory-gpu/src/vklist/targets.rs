@@ -2,6 +2,9 @@
 //! format on the card, its texture and view.
 
 use super::*;
+use memo::{FirstSeen, Renderable};
+
+mod memo;
 
 /// What the title bound with `OMSetRenderTargets`, as the recorder and the
 /// pipeline key take it.
@@ -184,49 +187,35 @@ pub(super) struct TargetView {
 /// Whether the card renders to `format` (colour, or depth/stencil) with
 /// optimal tiling; asked once per format.
 fn renderable(b: &Backend, format: vk::Format, depth: bool) -> bool {
-    static KNOWN: std::sync::Mutex<Vec<(i32, bool, bool)>> = std::sync::Mutex::new(Vec::new());
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, _, ok)) = known
-        .iter()
-        .find(|&&(f, d, _)| f == format.as_raw() && d == depth)
-    {
-        return ok;
-    }
-    // SAFETY: a plain query of the physical device the backend made.
-    let props = unsafe {
-        b.dev
-            .instance
-            .get_physical_device_format_properties(b.dev.pdev, format)
-    };
-    let want = if depth {
-        vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
-    } else {
-        vk::FormatFeatureFlags::COLOR_ATTACHMENT
-    };
-    let ok = props.optimal_tiling_features.contains(want);
-    known.push((format.as_raw(), depth, ok));
-    ok
+    static KNOWN: Renderable = Renderable::new();
+    KNOWN.get(format.as_raw(), depth, || {
+        // SAFETY: a plain query of the physical device the backend made.
+        let props = unsafe {
+            b.dev
+                .instance
+                .get_physical_device_format_properties(b.dev.pdev, format)
+        };
+        let want = if depth {
+            vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+        } else {
+            vk::FormatFeatureFlags::COLOR_ATTACHMENT
+        };
+        props.optimal_tiling_features.contains(want)
+    })
 }
 
-/// The texture of `resource` (made at its first use, P2b) and a view of the
-/// slice `words` describe (none: the whole texture in its own format).
-/// The view's format is the title's, through `pc_format` and
-/// `vkdesc::view_dxgi`: the one the image was made with
-/// (`vk_tex::texture_desc`, the RGBA8 stand-in of a 16-bit colour target).
 /// r1w (runs 1148/1149: a depth clear's breadcrumb named an image the depth
 /// log never had): each depth target's image the first time it is cleared
 /// or drawn to (the first 512 images), so a breadcrumb's image is found by
 /// its handle: the texture, the image's format and usage, the view's.
 pub(super) fn say_depth_target(what: &str, m: &TargetView) {
-    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
-        std::sync::Mutex::new(None);
+    static SEEN: FirstSeen = FirstSeen::new(512);
+    std::thread_local! {
+        static LAST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
     let raw = vk::Handle::as_raw(m.image);
-    {
-        let mut s = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let s = s.get_or_insert_with(Default::default);
-        if s.len() >= 512 || !s.insert(raw) {
-            return;
-        }
+    if !LAST.with(|last| SEEN.first(raw, last)) {
+        return;
     }
     let t = m.tex.texture();
     tracing::info!(
@@ -243,6 +232,11 @@ pub(super) fn say_depth_target(what: &str, m: &TargetView) {
     );
 }
 
+/// The texture of `resource` (made at its first use, P2b) and a view of the
+/// slice `words` describe (none: the whole texture in its own format).
+/// The view's format is the title's, through `pc_format` and
+/// `vkdesc::view_dxgi`: the one the image was made with
+/// (`vk_tex::texture_desc`, the RGBA8 stand-in of a 16-bit colour target).
 pub(super) fn target_view(
     b: &'static Backend,
     resource: This,

@@ -55,17 +55,17 @@ pub(crate) struct Side {
     pub(super) index: IndexView,
     pub(super) vertex: [VertexView; 32],
     pub(super) targets: Targets,
+    /// The room of the set bound before `targets`, and of the textures a set
+    /// is made of, empty between calls ([`Side::set_targets`]).
+    pub(super) targets_spare: Targets,
+    pub(super) targets_made: Vec<Held>,
     /// The textures this recording names (targets): held until it has run
     /// or the list is reset (the P2b contract: a list holds its `Arc`s), with
     /// the image snapshot each was recorded against (WP-20b). At Close they
-    /// move into the `Executable` and `closed`.
+    /// move into the [`ListKeep`] of the closed recording.
     pub(super) holds: Vec<Held>,
-    /// The closed recording's holds, shared with its `Executable`s: Execute
-    /// tells each snapshot the epoch of every execution. Cleared at Reset and
-    /// Release.
-    pub(super) closed: Arc<ListKeep>,
     /// This recording's uses of alias-pool images (`vk_alias_own`); at
-    /// Close they move into `closed`.
+    /// Close they move into its [`ListKeep`] too.
     pub(super) alias: crate::vk_alias_own::InList<Arc<crate::vk_tex::TexImage>>,
     /// The pooled images the last draw's table UAVs named (noted again at
     /// each draw whose bound state did not change).
@@ -243,8 +243,9 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         index: IndexView::default(),
         vertex: [VertexView::default(); 32],
         targets: Targets::default(),
+        targets_spare: Targets::default(),
+        targets_made: Vec::new(),
         holds: Vec::new(),
-        closed: empty_keep(),
         alias: Default::default(),
         alias_draw_uavs: Vec::new(),
         alias_bound: Vec::new(),

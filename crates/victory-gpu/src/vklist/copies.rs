@@ -11,9 +11,10 @@
 //!   `GENERAL`, so a transition is an execution and memory barrier, not a
 //!   layout change; a barrier that names a buffer adds one unordered access
 //!   barrier, as on D3D12 (the host's buffers there are copies, ours are
-//!   title memory the card writes). The enhanced barrier groups (0x490) have
-//!   no decode yet: each is one global barrier with full sync and access,
-//!   counted (`coarse_barriers`).
+//!   title memory the card writes). The enhanced barrier groups (0x490) are
+//!   global barriers with the title's own sync and access; only a group that
+//!   cannot be read is one with full sync and access, counted
+//!   (`coarse_barriers`).
 //! - **Buffer copies** (L08, L09, L14): both ranges go through
 //!   `Backend::resolve` on the recording's snapshot; the source is named,
 //!   the destination is a GPU write.
@@ -57,6 +58,7 @@ use crate::object::This;
 use crate::resource::PlacedFootprint;
 use crate::vk_tex::{TexImage, TexKey, VkTexture};
 
+mod barrier_plan;
 mod barriers;
 mod clears;
 mod copy;
@@ -64,6 +66,7 @@ mod counters;
 mod footprint;
 mod subresource;
 
+pub(in crate::vklist) use barrier_plan::TextureBarrier;
 pub(crate) use barriers::*;
 #[cfg(test)]
 use clears::*;
