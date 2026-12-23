@@ -65,10 +65,8 @@ mod sampler_choice;
 /// `_SMEM_ALIGN`, `_CODE_RECORDS`, `_OPSEL_VOP3`; on unless `=0`).
 mod dpp_rev;
 // `VICTORY_SLOT_VIEW`: heap-picked views through the host's table (structural item 2b-1).
-pub(crate) mod slot_view;
-// `VICTORY_RECORD_INDEX`: heap-picked views by their record's host index (C2).
-pub(crate) mod record_index;
 pub(crate) mod record_views;
+pub(crate) mod slot_view;
 // `VICTORY_VK_BINDLESS_VIEWS`: views through the vk host's view table (T3.1).
 pub(crate) mod bindless;
 // T3.4 P1 (`VICTORY_WAVE_WATERFALL_LOCAL`): waterfall loops are half-local.
@@ -169,8 +167,6 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
-    /// Table buffers read by record (`HostShader::record_srvs`).
-    pub record_srvs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
@@ -323,11 +319,6 @@ struct Lower<'a> {
     /// The same for views at a user-data address (parameter, dword) and a
     /// constant byte offset, made in the entry block.
     record_view_entry: HashMap<(usize, u32, u32), V>,
-    /// `VICTORY_RECORD_BUFFERS`: each table buffer's window, first byte and
-    /// bytes from its record, made once per descriptor load and dword
-    /// ([`Lower::record_buffer`]), or once per user-data address and offset.
-    record_buffer_at: HashMap<(Site, u8), raw_cbv::PView>,
-    record_buffer_entry: HashMap<(usize, u32, u32), raw_cbv::PView>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -945,8 +936,6 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             record_view_at: HashMap::new(),
             record_view_entry: HashMap::new(),
-            record_buffer_at: HashMap::new(),
-            record_buffer_entry: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -1172,16 +1161,6 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        // vk-main: `ROOT_SRV0`'s slice-P views share the TLAS slots' range
-        // (`t230..=t239`): a lifted program with one there keeps its walk
-        // (`lower` lowers it again without lifting).
-        if self.rq.is_active()
-            && self.s.root_srvs.iter().any(|r| {
-                (super::shader::SLOT_TLAS_BASE..=super::shader::SLOT_TLAS_MAX).contains(&r.0)
-            })
-        {
-            return Err(unsupported(0, "a slice-P root SRV in the TLAS slots"));
-        }
         // (the lifted queries' structures are root SRVs too, [`SLOT_TLAS_BASE`])
         let root_srvs = self
             .s
@@ -1192,9 +1171,6 @@ impl<'a> Lower<'a> {
             .collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
-        let mut record_srvs = std::mem::take(&mut self.s.record_srvs);
-        record_srvs.sort_unstable();
-        record_srvs.dedup();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         #[cfg(test)]
@@ -1221,7 +1197,6 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
-            record_srvs,
             half_views: self.half_views.iter().copied().collect(),
             #[cfg(test)]
             nonuniform_handles,

@@ -47,12 +47,12 @@ pub fn spirv_host() -> bool {
 
 fn translate_here(container: &[u8]) -> Result<HostShader, ShaderError> {
     if !hw_rt() {
-        return translate_budgeted(container);
+        return translate_or_first_halves(container);
     }
     // With hardware ray tracing: what became of the program's ray queries,
     // for [`ray_queries`] (the last program lowered is the one returned).
     LAST_RAY_QUERIES.take();
-    let out = translate_budgeted(container);
+    let out = translate_or_first_halves(container);
     let rq = LAST_RAY_QUERIES.take();
     if out.is_ok() {
         ray_query_book()
@@ -63,61 +63,7 @@ fn translate_here(container: &[u8]) -> Result<HostShader, ShaderError> {
     out
 }
 
-fn translate_budgeted(container: &[u8]) -> Result<HostShader, ShaderError> {
-    within_root_budget(translate_unbudgeted(container)?, || {
-        translate_unbudgeted(container)
-    })
-}
-
-/// `VICTORY_RECORD_ROOTS`: a translation whose root dwords pass its stage's
-/// budget ([`STAGE_ROOT_DWORDS`] for a graphics stage, all of
-/// [`ROOT_SIGNATURE_DWORDS`] for compute) is made again with fewer root views
-/// of tables: P's last first, then K's (`lower::raw_cbv::with_view_limits`;
-/// a view left out is read from its table as without the switch). The same
-/// program always comes out the same.
-fn within_root_budget(
-    mut sh: HostShader,
-    again: impl Fn() -> Result<HostShader, ShaderError>,
-) -> Result<HostShader, ShaderError> {
-    if !record_roots_on() {
-        return Ok(sh);
-    }
-    let budget = if sh.stage == HwStage::Cs {
-        ROOT_SIGNATURE_DWORDS
-    } else {
-        STAGE_ROOT_DWORDS
-    };
-    let places = |slots: &[u8], first: u8| -> Vec<u32> {
-        let mut v: Vec<u32> = slots
-            .iter()
-            .filter(|&&s| (first..first + 16).contains(&s))
-            .map(|&s| u32::from(s - first))
-            .collect();
-        v.sort_unstable();
-        v
-    };
-    while sh.root_dwords(true) > budget {
-        let mut k = places(&sh.root_cbvs, ROOT_CBV0);
-        let mut p = places(&sh.root_srvs, ROOT_SRV0);
-        if k.is_empty() && p.is_empty() {
-            break;
-        }
-        // Each view left out saves its 2 dwords (the last one the
-        // parameters' 2 too; a constant buffer back in its table may need
-        // the rows' 2, which the next turn sees).
-        let over = sh.root_dwords(true) - budget;
-        for _ in 0..over.div_ceil(2) {
-            if p.pop().is_none() {
-                k.pop();
-            }
-        }
-        let limit = |v: &[u32]| v.last().map_or(0, |&last| last + 1);
-        sh = lower::raw_cbv::with_view_limits((limit(&k), limit(&p)), &again)?;
-    }
-    Ok(sh)
-}
-
-fn translate_unbudgeted(container: &[u8]) -> Result<HostShader, ShaderError> {
+fn translate_or_first_halves(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))

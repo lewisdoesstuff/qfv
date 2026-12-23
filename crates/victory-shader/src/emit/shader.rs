@@ -37,219 +37,9 @@ pub const SLOT_ADDRESSES_AT: u32 = SLOT_STRIDES_COUNT * 4;
 /// index it computes reads its host index here and uses it for the heap, the strides and the
 /// addresses.
 pub const SLOT_VIEW_AT: u32 = SLOT_STRIDES_COUNT * 12;
-/// Byte offset in the [`SLOT_STRIDES`] buffer of a fifth table (`VICTORY_RECORD_INDEX=1`,
-/// `lower/record_index.rs`): a dword per host view index, the generation of the entry it holds
-/// now (dword 0 is `u32::MAX`, which no record carries). A record whose generation differs
-/// names an entry let go of since. The buffer is [`RECORD_GEN_AT`] + 4 x [`SLOT_STRIDES_COUNT`]
-/// bytes with it.
-pub const RECORD_GEN_AT: u32 = SLOT_STRIDES_COUNT * 16;
-/// Bits of a record's dword 3 that hold the host index (`VICTORY_RECORD_INDEX=1`); the
-/// [`RECORD_GEN_BITS`] above them hold the entry's generation. 2^20 is past NVIDIA's cap of
-/// 1,000,000 slots in a view heap.
-pub const RECORD_INDEX_BITS: u32 = 20;
-/// `VICTORY_RECORD_BUFFERS=1` (stage 2a; the format agreed with stage 2b,
-/// gpu/stage2b-design.md §6a): a buffer view's record holds the view inline
-/// in its upper half: dword 4 the title address of its first byte, bits
-/// 0-31; dword 5 bits 32-39, its structure stride above them (bits 8-31, 0
-/// for none); dword 6 its bytes; dword 7 [`record_buffer_check`] of dwords
-/// 0-2 (dword 3 is the view's host index, stage 2b's). A record is read
-/// inline only when dword 0 is ours (`RECORD_VIEW_TAG`) and dword 7 checks.
-///
-/// Dword 7 of a buffer view's record for the lower half `d0`-`d2`: a 32-bit
-/// hash of them (murmur3's finalizer), so that an upper half the title's
-/// 16-byte copies did not move with its lower half (run 784: ~4.7k records
-/// a frame), or a console descriptor the title placed over one of ours,
-/// reads at its slot, not as another view's bytes. (It was a 16-bit hash
-/// under a "vB" tag until runs 798/803/806: with ~40 such records a frame,
-/// one passed every couple of minutes and a compute program read a stale
-/// view's bytes and hung, ef154ebc9e03d1b1.) The translator emits the same
-/// arithmetic (`lower/raw_cbv.rs`).
-pub fn record_buffer_check(d0: u32, d1: u32, d2: u32) -> u32 {
-    let h = d0
-        .wrapping_add(d1.wrapping_mul(0x9E37_79B1))
-        .wrapping_add(d2.wrapping_mul(0x85EB_CA77));
-    let h = (h ^ (h >> 16)).wrapping_mul(0x85EB_CA6B);
-    let h = (h ^ (h >> 13)).wrapping_mul(0xC2B2_AE35);
-    h ^ (h >> 16)
-}
-/// `VICTORY_RECORD_BUFFERS=1`: windows of title memory start every
-/// 2^this bytes of their buffer (the C4 table's, or VRAM home's arena's) and
-/// are [`RECORD_WINDOW_BYTES`] long, so a view of at most 2^this bytes lies
-/// whole in the window it starts in.
-pub const RECORD_WINDOW_STEP_LOG2: u32 = 28;
-/// `VICTORY_RECORD_BUFFERS=1`: whether translated shaders read the buffer
-/// view whose record (at title slot `slot`) is `words` through a window,
-/// with the windows' eight strides dwords `cfg` (`RECORD_WINDOWS_AT`: table
-/// run, home run, home first and end page; `RECORD_WINDOWS_AT - 32`: ring
-/// run, ring first and end page, first dynamic slot). Where not, they read
-/// the view at its slot, which the host then makes. A table window also
-/// needs the view's first and last 64 KiB pages held in the C4 table
-/// (`held(first, last)`: the bitmap the shader reads at the slot before
-/// the table's run). The same rules as `lower/raw_cbv.rs`'s
-/// `record_buffer_here`; keep them together.
-pub fn record_buffer_windowed(
-    words: [u32; 8],
-    slot: u32,
-    cfg: [u32; 8],
-    held: &dyn Fn(u32, u32) -> bool,
-) -> bool {
-    matches!(
-        record_buffer_route(words, slot, cfg, held),
-        RecordRoute::Window { .. }
-    )
-}
-
-/// How a translated shader reads a table buffer by its record
-/// ([`record_buffer_windowed`]): through a window (of the C4 table, or of
-/// an arena), or at its slot, for this reason.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecordRoute {
-    /// Through a window; `table`: one of the C4 table's.
-    Window { table: bool },
-    /// A table in the host's dynamic slots.
-    Dynamic,
-    /// The upper half fails its check.
-    CheckFailed,
-    /// No window holds the address (above 2^37, not an arena's).
-    NoWindow,
-    /// Not whole in the window it starts in.
-    NotWhole,
-    /// In the C4 table's range, but its first or last page is not held there.
-    NotHeld,
-}
-
-/// The first and last 64 KiB title pages of the buffer view a record names
-/// (its first page for no bytes).
-pub fn record_buffer_pages(words: [u32; 8]) -> (u32, u32) {
-    let (lo, hi, size) = (words[4], words[5] & 0xFF, words[6]);
-    let page = hi << 16 | lo >> 16;
-    let span = (lo & 0xFFFF).wrapping_add(size).max(1);
-    (page, page.wrapping_add((span - 1) >> 16))
-}
-
-/// See [`record_buffer_windowed`].
-pub fn record_buffer_route(
-    words: [u32; 8],
-    slot: u32,
-    cfg: [u32; 8],
-    held: &dyn Fn(u32, u32) -> bool,
-) -> RecordRoute {
-    let [_, _, home_lo, home_end, _, ring_lo, ring_end, dynamic_from] = cfg;
-    if dynamic_from != 0 && slot >= dynamic_from {
-        return RecordRoute::Dynamic;
-    }
-    if words[0] != super::RECORD_VIEW_TAG
-        || words[7] != record_buffer_check(words[0], words[1], words[2])
-    {
-        return RecordRoute::CheckFailed;
-    }
-    let (lo, hi, size) = (words[4], words[5] & 0xFF, words[6]);
-    let (title_page, last_page) = record_buffer_pages(words);
-    let page = hi << 16 | lo >> 16;
-    let home = (home_lo..home_end).contains(&page);
-    let ring = !home && (ring_lo..ring_end).contains(&page);
-    let from = if home {
-        home_lo
-    } else if ring {
-        ring_lo
-    } else {
-        0
-    };
-    let page = page - from;
-    let w = page >> (RECORD_WINDOW_STEP_LOG2 - 16);
-    let base = (page & ((1 << (RECORD_WINDOW_STEP_LOG2 - 16)) - 1)) << 16 | (lo & 0xFFFF);
-    // As the shader: the window's bytes (a C4 part's last two are short;
-    // home's are taken short at the same places), a base past them outside.
-    let whole = record_window_bytes(w)
-        .checked_sub(base)
-        .is_some_and(|room| size <= room);
-    if !home && !ring && w >= RECORD_WINDOWS_TABLE {
-        RecordRoute::NoWindow
-    } else if !whole {
-        RecordRoute::NotWhole
-    } else if home || ring {
-        RecordRoute::Window { table: false }
-    } else if !held(title_page, last_page) {
-        RecordRoute::NotHeld
-    } else {
-        RecordRoute::Window { table: true }
-    }
-}
-
-/// The bytes of a window: a raw view holds at most 2^27 dwords.
-pub const RECORD_WINDOW_BYTES: u32 = 1 << 29;
-/// The windows over the C4 table (2^37 bytes, one every 2^28).
-pub const RECORD_WINDOWS_TABLE: u32 = 1 << (37 - RECORD_WINDOW_STEP_LOG2);
-/// The C4 table's windows in each of its parts (reserved buffers of 4 GiB:
-/// window `w` is in part `w / this`).
-pub const RECORD_WINDOWS_PER_PART: u32 = 1 << (32 - RECORD_WINDOW_STEP_LOG2);
-/// Bytes short of its part's byte 2^32 that a part's last windows end: a
-/// buffer view cannot end past byte 2^32 of its resource (the debug layer
-/// refuses CreateShaderResourceView, and the device is removed).
-pub const RECORD_WINDOW_END_SLACK: u32 = 64;
-/// The bytes of window `w` (of the C4 table's, or VRAM home's): 2^29, but
-/// for a part's last two, which end [`RECORD_WINDOW_END_SLACK`] short of the
-/// part's 4 GiB (2^29 - 64 and 2^28 - 64). A view is whole in its window
-/// when its first byte's place there plus its bytes is at most this. Home's
-/// windows are taken as short at the same places (home's arena is below
-/// 3.5 GiB: none are).
-pub const fn record_window_bytes(w: u32) -> u32 {
-    let i = w % RECORD_WINDOWS_PER_PART;
-    let to_end = ((RECORD_WINDOWS_PER_PART - i) as u64) << RECORD_WINDOW_STEP_LOG2;
-    let short = to_end - RECORD_WINDOW_END_SLACK as u64;
-    if short < RECORD_WINDOW_BYTES as u64 {
-        short as u32
-    } else {
-        RECORD_WINDOW_BYTES
-    }
-}
-/// Byte offset in the [`SLOT_STRIDES`] buffer of four dwords
-/// (`VICTORY_RECORD_BUFFERS=1`): the view heap slot of the C4 table's first
-/// window, that of the home arena's first window, and the arena's first and
-/// end 64 KiB title pages. Four dwords of the generation table below its
-/// last, which no view index reaches.
-pub const RECORD_WINDOWS_AT: u32 = RECORD_VIEW_BASE_AT - 16;
-/// Byte offset in the [`SLOT_STRIDES`] buffer of the dword holding the view
-/// heap slot of stage 2b's entries (`VICTORY_RECORD_TEXTURES=1`, with
-/// `VICTORY_RECORD_BUFFERS=1`; gpu/stage2b-design.md §12): a texture view's
-/// record holds its entry's index in dword 3, read at this base plus the
-/// index. Indices below [`RECORD_TEXTURE_NULLS`] are null views: index `d`
-/// one of D3D12 SRV dimension `d` (1 a buffer, 2-10 the textures), so a
-/// record with dword 3 zero is read at the base plus the site's dimension.
-pub const RECORD_TEXTURES_AT: u32 = RECORD_WINDOWS_AT - 16;
-/// Stage 2b's null entries ([`RECORD_TEXTURES_AT`]): the first index given
-/// to a view.
-pub const RECORD_TEXTURE_NULLS: u32 = 16;
-/// `VICTORY_RECORD_ROOTS=1` (review3 step 4, slice A's shaders): views of the
-/// view list (record kind 0) below this index have a host slot of their own,
-/// at [`RECORD_VIEW_BASE_AT`]'s base plus the index, live while the dword at
-/// [`RECORD_GEN_AT`] + 4 x index equals the record's dword 2.
-pub const RECORD_VIEW_SLOTS: u32 = 1 << 16;
-/// Byte offset in the [`SLOT_STRIDES`] buffer of the dword holding the host
-/// slot of view list index 0 (`VICTORY_RECORD_ROOTS=1`): the last dword of the
-/// generation table, which the view list never reaches.
-pub const RECORD_VIEW_BASE_AT: u32 = RECORD_GEN_AT + 4 * ((1 << 21) - 1);
-/// `VICTORY_RECORD_ROOTS=1`: the per-draw parameters of the root views a table
-/// becomes (root SRV `t248`): dword k the 16-byte rows root CBV
-/// [`ROOT_CBV0`] + k starts early by, dword 16 + j the bytes of root SRV
-/// [`ROOT_SRV0`] + j (reads at or past them give 0), dword 32 + k the bytes
-/// of root CBV k's view (from where the view starts, not the root CBV's
-/// aligned address; reads at or past them give 0, as the console's
-/// descriptor bounds them and a sized host view does).
-pub const SLOT_ROOT_PARAMS: u8 = 248;
-/// The first of the 16 root CBVs a table's constant buffers become (slice K).
-pub const ROOT_CBV0: u8 = 224;
-/// The first of the 16 root SRVs a table's buffers read untyped become
-/// (slice P).
-pub const ROOT_SRV0: u8 = 224;
-/// The dwords of [`SLOT_ROOT_PARAMS`].
-pub const ROOT_PARAMS_DWORDS: u32 = 48;
-/// Bits of a record's generation: generations go 1..2^12 and round (0 is never given).
-pub const RECORD_GEN_BITS: u32 = 32 - RECORD_INDEX_BITS;
-/// The root SRV `t<SLOT_RECORDS>` in [`ROOT_CBV_SPACE`] (`VICTORY_RECORD_INDEX=1`): a card copy
-/// of the bound view heap's 32-byte records, by title slot, whose dword 3 holds the host index
-/// and generation of the entry the record names ([`RECORD_INDEX_BITS`];
-/// `lower/record_index.rs`): the heap's title memory on the card (`c4push::gpu_va`).
+/// The root SRV `t<SLOT_RECORDS>` in [`ROOT_CBV_SPACE`] (`VICTORY_RECORD_VIEWS=1`,
+/// `VICTORY_VK_BINDLESS_VIEWS=1`): a card copy of the bound view heap's 32-byte records, by
+/// title slot.
 pub const SLOT_RECORDS: u8 = 251;
 
 /// `VICTORY_VK_BINDLESS_VIEWS=1` (T3.1, vk/STRUCTURAL-REWRITES-PLAN-2026-12-08.md §4;
@@ -276,10 +66,9 @@ pub const VT_DESC_END: u32 = VT_DESC_BASE + 2 * VT_CAP;
 /// entry: `[genbank, stride, addr_lo, addr_hi]`. `genbank` is the entry's generation (bits
 /// 0-29, [`GEN_MASK`]; 0: free) with the active bank in bit [`VT_BANK_SHIFT`]; `stride` and
 /// `addr` (the 40-bit title address of a buffer view) are the fields the per-slot tables at 0
-/// and [`SLOT_ADDRESSES_AT`] hold for a slot. After vk's per-slot tables (24 MiB). The D3D12
-/// host's [`SLOT_VIEW_AT`] and [`RECORD_GEN_AT`] tables lie in the same bytes: their switches
-/// (`VICTORY_SLOT_VIEW`, `VICTORY_RECORD_INDEX`, `VICTORY_RECORD_VIEWS`) are never on with
-/// this one.
+/// and [`SLOT_ADDRESSES_AT`] hold for a slot. After vk's per-slot tables (24 MiB).
+/// [`SLOT_VIEW_AT`]'s table lies in the same bytes: its switches (`VICTORY_SLOT_VIEW`,
+/// `VICTORY_RECORD_VIEWS`) are never on with this one.
 pub const VT_REC_AT: u32 = 24 << 20;
 /// Bytes of a view table record ([`VT_REC_AT`]).
 pub const VT_REC_BYTES: u32 = 16;
@@ -298,7 +87,7 @@ pub const VT_BANK_SHIFT: u32 = 31;
 /// `PLACED`; `victory-gpu` `descriptor.rs` `KIND_SHIFT`).
 pub const RECORD_KIND_SHIFT: u32 = 30;
 /// `VICTORY_VK_BINDLESS_VERIFY=1`: the first dword of the counters in the root UAV
-/// [`super::SLOT_RECORD_VERIFY`] (past what the D3D12 host's verify switches use there):
+/// [`super::SLOT_RECORD_VERIFY`] (past what `VICTORY_RECORD_VIEWS_VERIFY` uses there):
 /// [`BINDLESS_VERIFY_COPIES`] copies of [`BINDLESS_VERIFY_CLASSES`] dwords, copy `slot % 32`
 /// taking a read at title slot `slot` (fewer lanes on one address). Dword
 /// `BINDLESS_VERIFY_AT + 8 * copy + class` counts the reads of class `class` (a
@@ -485,8 +274,6 @@ pub const SLOT_FAULTS: u8 = 253;
 /// `RaytracingAccelerationStructure` SRV here, which the host binds to the
 /// host structure it built for the console one the title's descriptor names.
 /// Twelve slots, `t230..=t241` (`victory-gpu` `vkrt::SLOT_TLAS_BASE` too).
-/// They overlap [`ROOT_SRV0`]`+6..+15` (slice P): a program that has both
-/// is lowered without lifting (`lower.rs`).
 /// (Ported from sandbar hwrt-direct 1f07fbe34; Leslie-d-a/VIctory-NVIDIA-HWRT
 /// 570a7f7c; original by dakisback2/VIctory-Nvidia-Linux 85b0b11b, which used
 /// `t240..=t251`.)
@@ -773,8 +560,6 @@ pub(crate) struct Shader {
     pub root_uavs: Vec<(u8, V)>,
     /// Root `RaytracingAccelerationStructure` SRVs ([`SLOT_TLAS_BASE`]), likewise.
     pub root_tlas: Vec<(u8, V)>,
-    /// Table buffers read by record (`HostShader::record_srvs`), by place.
-    pub record_srvs: Vec<u8>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -854,7 +639,6 @@ impl Shader {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_tlas: Vec::new(),
-            record_srvs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
             slot_viewed: std::collections::HashSet::new(),

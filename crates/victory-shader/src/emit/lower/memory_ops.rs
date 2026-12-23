@@ -970,18 +970,8 @@ impl<'a> Lower<'a> {
             // stride, as the vector loads of whole rows suggest.
             let raw = self.table_constants_raw(src);
             let props = if raw { (11, 0) } else { (13, 0x1_0000) };
-            let rooted = self.k_root(used).filter(|_| !raw);
-            let (h, early) = match rooted {
-                Some(k) => (
-                    self.s
-                        .root_cbv_handle(crate::emit::shader::ROOT_CBV0 + k as u8),
-                    Some(self.k_rows(k)),
-                ),
-                None => {
-                    let h = self.handle(site, src, false, props)?;
-                    (h, self.constant_rows(src)?)
-                }
-            };
+            let h = self.handle(site, src, false, props)?;
+            let early = self.constant_rows(src)?;
             let mut byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -990,9 +980,6 @@ impl<'a> Lower<'a> {
                 }
                 None => off,
             };
-            // The byte in the view, before the rows the root CBV starts
-            // early by (what slice K's bound is of).
-            let in_view = byte;
             if let Some(early) = early {
                 byte = self.row_bytes(byte, early);
             }
@@ -1001,27 +988,12 @@ impl<'a> Lower<'a> {
             };
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
-                let mut a = self.s.m.bin(c, Bin::Add, byte, four);
-                // Slice K: read where inside, at the view's start where not
-                // (`raw_cbv::inside_or_zero`), and give 0 there.
-                let inside = rooted.map(|root| {
-                    let v = self.s.m.bin(c, Bin::Add, in_view, four);
-                    self.k_inside(root, v)
-                });
-                if let (Some(inside), Some(early)) = (inside, early) {
-                    let zero = self.s.m.i32(0);
-                    let start = self.row_bytes(zero, early);
-                    a = self.s.m.select(c, inside, a, start);
-                }
-                let mut x = if raw {
+                let a = self.s.m.bin(c, Bin::Add, byte, four);
+                let x = if raw {
                     self.raw_dwords(c, h, a, 1)[0]
                 } else {
                     self.cbuffer_dword(h, a)
                 };
-                if let Some(inside) = inside {
-                    let zero = self.s.m.i32(0);
-                    x = self.s.m.select(c, inside, x, zero);
-                }
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -1275,12 +1247,6 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        // Slice P (`raw_cbv::p_bound`): whether the read is inside the root
-        // SRV's bytes (it is read at 0 where not, and gives 0).
-        let mut p_valid: Option<V> = None;
-        // By record (`raw_cbv::p_indexed`): whether the first load is the one
-        // read, and the other.
-        let mut p_alt: Option<(V, V)> = None;
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -1312,76 +1278,29 @@ impl<'a> Lower<'a> {
                     if stride < 4 || !stride.is_multiple_of(4) {
                         return Err("a structured buffer of unknown stride");
                     }
-                    // Slice P by index too (`raw_cbv::p_indexed`).
-                    if let Some(j) = self
-                        .p_root(used)
-                        .filter(|_| !uav && !d16 && narrow.is_none())
-                    {
-                        let v = self.p_view(j, src)?;
-                        let (r, valid, alt) = self.p_indexed(v, index, stride, off, mask, count);
-                        p_alt = alt;
-                        p_valid = Some(valid);
-                        r
-                    } else {
-                        let h = self.handle(site, src, false, (12 | u, stride))?;
-                        self.s.op(
-                            c,
-                            "rawBufferLoad.f32",
-                            Attr::ReadOnly,
-                            self.s.t.res_ret,
-                            139,
-                            &[h, index, off, mask, align],
-                        )
-                    }
-                }
-                None => {
-                    // Slice P: a table's buffer read untyped, through its
-                    // root SRV (its bytes from the per-draw parameters).
-                    let p = self
-                        .p_root(used)
-                        .filter(|_| !uav && !d16 && narrow.is_none());
-                    let mut verify = None;
-                    let (h, at) = match p {
-                        Some(j) => {
-                            let v = self.p_view(j, src)?;
-                            let valid = self.p_bound(v.bytes, off, None, count);
-                            p_valid = Some(valid);
-                            if let Some(s) = v.split.filter(|_| raw_cbv::record_buffers_verify()) {
-                                verify = Some((s, valid));
-                            }
-                            let byte = self.s.m.bin(c, Bin::Add, v.base, off);
-                            (v.h, self.inside_or_zero(valid, byte))
-                        }
-                        None => (self.handle(site, src, false, (11 | u, 0))?, off),
-                    };
-                    let r = self.s.op(
+                    let h = self.handle(site, src, false, (12 | u, stride))?;
+                    self.s.op(
                         c,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
                         self.s.t.res_ret,
                         139,
-                        &[h, at, iu, mask, align],
-                    );
-                    // Verifying: the view's own slot (the host made it) at
-                    // the same byte of the view.
-                    if let Some((s, valid)) = verify {
-                        let h2 = self.s.heap_handle(c, s.verify_slot, false, false, (11, 0));
-                        let r2 = self.s.op(
-                            c,
-                            "rawBufferLoad.f32",
-                            Attr::ReadOnly,
-                            self.s.t.res_ret,
-                            139,
-                            &[h2, off, iu, mask, align],
-                        );
-                        self.p_verify(s, r, r2, valid);
-                    }
-                    r
+                        &[h, index, off, mask, align],
+                    )
+                }
+                None => {
+                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    self.s.op(
+                        c,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, off, iu, mask, align],
+                    )
                 }
             }
         };
-        // Verifying (`raw_cbv::p_verify`) may have moved to a later block.
-        let c = self.cur;
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err("a buffer result");
         };
@@ -1408,18 +1327,7 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = match p_alt {
-                Some((ok, r2)) => {
-                    let y = self.s.m.extract(c, r2, k);
-                    self.s.m.select(c, ok, x, y)
-                }
-                None => x,
-            };
-            let mut x = if halves { x } else { self.as_int(x) };
-            if let Some(valid) = p_valid {
-                let zero = self.s.m.i32(0);
-                x = self.s.m.select(c, valid, x, zero);
-            }
+            let x = if halves { x } else { self.as_int(x) };
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())

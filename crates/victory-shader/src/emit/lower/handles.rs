@@ -448,13 +448,8 @@ impl<'a> Lower<'a> {
         }
         // `VICTORY_RECORD_VIEWS` (R2 option (d)): by the record's key in
         // the record map, as [`Self::heap_index`].
-        if root == Some(RootType::Table) && !sampler && record_views::hooked() {
+        if root == Some(RootType::Table) && !sampler && record_views::on() {
             return Ok(self.record_view(slot, slot_view::FETCHED));
-        }
-        // `VICTORY_RECORD_INDEX`: by the record's own index, as
-        // [`Self::heap_index`] (heap-picked views only; tables as before).
-        if root == Some(RootType::ResourceHeap) && !sampler && record_index::on() {
-            return Ok(self.record_index(slot));
         }
         // `VICTORY_SLOT_VIEW`: through the host's table, as
         // [`Self::heap_index`] (a per-lane index is clamped to the table
@@ -485,7 +480,7 @@ impl<'a> Lower<'a> {
         // `VICTORY_VK_BINDLESS_VIEWS`: tables' and heap-picked views alike.
         let bindless =
             bindless::views() && matches!(root, Some(RootType::Table | RootType::ResourceHeap));
-        if sampler || !(bindless || (table && record_views::hooked())) {
+        if sampler || !(bindless || (table && record_views::on())) {
             return self.heap_index_here(load, first, sampler);
         }
         if let Some(index) = self.turn_load(load, |l| l.heap_index(load, first, sampler)) {
@@ -579,13 +574,8 @@ impl<'a> Lower<'a> {
         // not hold reads SLOT_VIEW's table. Views picked from the heap stay
         // SLOT_VIEW's (their slots are not the per-draw tables that go
         // stale, and a lookup at each such load doubled the shaders' code).
-        if root == Some(RootType::Table) && !sampler && record_views::hooked() {
+        if root == Some(RootType::Table) && !sampler && record_views::on() {
             return Ok(self.record_view(slot, slot_view::TABLE));
-        }
-        // `VICTORY_RECORD_INDEX` (C2): a view picked from the heap is found
-        // by the host index its record carries (tables as before).
-        if root == Some(RootType::ResourceHeap) && !sampler && record_index::on() {
-            return Ok(self.record_index(slot));
         }
         // `VICTORY_SLOT_VIEW`: a view picked from the heap, or read through
         // a table, is found by the host index the host's table holds for its

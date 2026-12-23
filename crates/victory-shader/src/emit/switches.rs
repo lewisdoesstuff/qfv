@@ -127,17 +127,9 @@ pub(super) const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_SLOT_VIEW_KEEP",
     "VICTORY_SLOT_VIEW_VERIFY",
     "VICTORY_SLOT_VIEW_NONUNIFORM",
-    // Clean-slate review C2 (`lower/record_index.rs`): heap-picked views by their record's index.
-    "VICTORY_RECORD_INDEX",
     // R2 option (d) D1 (`lower/record_views.rs`): views by their record, through the record map.
     "VICTORY_RECORD_VIEWS",
-    // Review3 step 4 (`lower/record_views.rs`, `lower/raw_cbv.rs`): slices A, K and P's shaders.
-    "VICTORY_RECORD_ROOTS",
-    "VICTORY_RECORD_ROOTS_ONLY",
     "VICTORY_RECORD_VIEWS_VERIFY",
-    "VICTORY_RECORD_BUFFERS",
-    "VICTORY_RECORD_BUFFERS_VERIFY",
-    "VICTORY_RECORD_BUFFERS_VERIFY_WRITES",
     // Guard selects a later guard makes needless (`bitcode/guards.rs`).
     "VICTORY_GUARD_TRIM",
     // Upstream #1477 and #1337 (`sampler.rs`), off unless `=1`.
@@ -207,13 +199,6 @@ pub fn slot_view_on() -> bool {
     lower::slot_view::on()
 }
 
-/// Whether `VICTORY_RECORD_INDEX=1`: views the code picks from the view heap
-/// are found by the host index their record carries (`lower/record_index.rs`).
-/// The host reads it too, to write records' indices and keep their copy.
-pub fn record_index_on() -> bool {
-    lower::record_index::on()
-}
-
 /// Whether `VICTORY_VK_BINDLESS_VIEWS=1` (T3.1, `lower/bindless.rs`): views read through a
 /// table or picked from the heap are found by their record through the vk host's view table
 /// (or, with [`bindless_verify_on`], only checked against it). The host reads it too: it keeps
@@ -229,37 +214,6 @@ pub fn bindless_views_on() -> bool {
 /// given ([`BindlessVerify`]).
 pub fn bindless_verify_on() -> bool {
     lower::bindless::verify()
-}
-
-/// Whether `VICTORY_RECORD_ROOTS=1` (with `VICTORY_SLOT_VIEW=1`): review3 step 4's shaders
-/// (`lower/record_views.rs`'s `roots`). The host reads it too: its root views, the
-/// generation table, the per-draw parameters.
-pub fn record_roots_on() -> bool {
-    lower::record_views::roots()
-}
-
-/// Whether `VICTORY_RECORD_BUFFERS=1` (with `VICTORY_RECORD_ROOTS=1`; stage 2a,
-/// cpath/stage2a-design.md): a table's buffers read untyped (slice P's) are read
-/// by their record on the card, through windows of title memory picked by the
-/// address the record holds, not through root SRVs the host binds per draw
-/// (`lower/raw_cbv.rs`'s `record_buffer`). The host reads it too: it writes the
-/// records' inline address, size and stride, and the windows.
-pub fn record_buffers_on() -> bool {
-    lower::raw_cbv::record_buffers()
-}
-
-/// `VICTORY_RECORD_BUFFERS_VERIFY=1` (with [`record_buffers_on`]): reads
-/// through windows are compared with the views' own slots on the card
-/// (`RECORD_BUFFERS_VERIFY_AT`); the host makes every slot.
-pub fn record_buffers_verify_on() -> bool {
-    lower::raw_cbv::record_buffers_verify()
-}
-
-/// [`translate`] with `VICTORY_RECORD_BUFFERS` left out of this program
-/// alone (`VICTORY_RECORD_BUFFERS_SKIP`: the host keys its cache entry
-/// apart): its table buffers are read as without the switch.
-pub fn translate_without_record_buffers(container: &[u8]) -> Result<HostShader, ShaderError> {
-    lower::raw_cbv::without_record_buffers(|| translate(container))
 }
 
 /// Whether `VICTORY_RECORD_VIEWS=1` (with `VICTORY_SLOT_VIEW=1`): views read through a table

@@ -61,14 +61,11 @@ fn the_view_table_lies_past_the_vk_hosts_slots_and_tables() {
         (SLOT_RECORDS, SLOT_STRIDES, SLOT_RECORD_VERIFY),
         (251, 255, 249)
     );
-    // The counters fit the verify buffer, past the D3D12 host's dwords there.
+    // The counters fit the verify buffer, past `VICTORY_RECORD_VIEWS_VERIFY`'s five.
     let end = BINDLESS_VERIFY_AT + BINDLESS_VERIFY_CLASSES * BINDLESS_VERIFY_COPIES;
     assert!(end <= RECORD_VERIFY_DWORDS, "{end}");
     const {
-        assert!(
-            BINDLESS_VERIFY_AT
-                >= crate::emit::RECORD_BUFFERS_DUMP_AT + 32 * crate::emit::RECORD_BUFFERS_DUMPS
-        );
+        assert!(BINDLESS_VERIFY_AT >= 5);
     }
     assert_eq!(
         BindlessVerify::Unchecked as u32,

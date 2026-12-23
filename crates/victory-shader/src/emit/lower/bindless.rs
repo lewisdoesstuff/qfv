@@ -1,6 +1,6 @@
 //! `VICTORY_VK_BINDLESS_VIEWS=1` (off by default; part of the shader cache's
 //! key): T3.1 of the structural rewrites (vk/STRUCTURAL-REWRITES-PLAN-2026-12-08.md
-//! §4), C2 (`record_index.rs`) ported to the vk host's view table. A view the
+//! §4), views found by their record in the vk host's view table. A view the
 //! code picks from the view heap or reads through a table (root type
 //! `ResourceHeap` or `Table`, fetched per lane or not; samplers as before) is
 //! found through the title's 32-byte record at its slot, read from the card
@@ -40,9 +40,8 @@
 //! record and adds one to its class ([`BindlessVerify`]) in the root UAV
 //! [`SLOT_RECORD_VERIFY`], from dword [`BINDLESS_VERIFY_AT`].
 //!
-//! The D3D12 host's record switches (`VICTORY_SLOT_VIEW`, `VICTORY_RECORD_INDEX`,
-//! `VICTORY_RECORD_VIEWS`) use the same bytes of the strides buffer: with this
-//! switch on they are not consulted for views.
+//! `VICTORY_SLOT_VIEW` and `VICTORY_RECORD_VIEWS` use the same bytes of the
+//! strides buffer: with this switch on they are not consulted for views.
 
 use super::{Attr, Bin, Cast, Lower, Tag, V, pred};
 use crate::emit::shader::{

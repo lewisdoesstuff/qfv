@@ -697,7 +697,7 @@ pub(super) fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
-        record_srvs: l.record_srvs,
+        record_srvs: Vec::new(),
         half_views: l.half_views,
     };
     if hw_rt() {

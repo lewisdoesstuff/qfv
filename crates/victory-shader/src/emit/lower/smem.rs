@@ -380,18 +380,8 @@ impl Lower<'_> {
             return Ok(());
         }
         // (`VICTORY_PORT_CBV=aligned`: the rows the host's view starts early by.)
-        let rooted = self.k_root(kind);
-        let (h, early) = match rooted {
-            Some(k) => (
-                self.s
-                    .root_cbv_handle(crate::emit::shader::ROOT_CBV0 + k as u8),
-                Some(self.k_rows(k)),
-            ),
-            None => {
-                let h = self.handle(site, src, false, (13, 0x1_0000))?;
-                (h, self.constant_rows(src)?)
-            }
-        };
+        let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        let early = self.constant_rows(src)?;
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
@@ -411,15 +401,6 @@ impl Lower<'_> {
                             let mut ri = self.s.m.i32(byte >> 4);
                             if let Some(early) = early {
                                 ri = self.s.m.bin(c, Bin::Add, ri, early);
-                                // Slice K: a row whose start lies past the
-                                // view is read at the view's first row
-                                // instead (`raw_cbv::inside_or_zero`); its
-                                // dwords are made 0 below.
-                                if let Some(root) = rooted {
-                                    let start = self.s.m.i32(byte & !15);
-                                    let inside = self.k_inside(root, start);
-                                    ri = self.s.m.select(c, inside, ri, early);
-                                }
                             }
                             let r = self.s.op(
                                 c,
@@ -433,37 +414,15 @@ impl Lower<'_> {
                             r
                         }
                     };
-                    let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                    match rooted {
-                        Some(root) => {
-                            let at = self.s.m.i32(byte);
-                            self.k_bounded(root, at, x)
-                        }
-                        None => x,
-                    }
+                    self.s.m.extract(c, row, (byte >> 2) & 3)
                 }
                 None => {
                     let off = self.s.m.i32(4 * k);
-                    let in_view = self.s.m.bin(c, Bin::Add, addr, off);
-                    // Slice K: read where inside, at the view's start where
-                    // not (`raw_cbv::inside_or_zero`), and give 0 there.
-                    let inside = rooted.map(|root| self.k_inside(root, in_view));
-                    let mut at = in_view;
-                    if let Some(inside) = inside {
-                        at = self.inside_or_zero(inside, in_view);
-                    }
-                    let mut a = at;
+                    let mut a = self.s.m.bin(c, Bin::Add, addr, off);
                     if let Some(early) = early {
                         a = self.row_bytes(a, early);
                     }
-                    let x = self.cbuffer_dword(h, a);
-                    match inside {
-                        Some(inside) => {
-                            let zero = self.s.m.i32(0);
-                            self.s.m.select(c, inside, x, zero)
-                        }
-                        None => x,
-                    }
+                    self.cbuffer_dword(h, a)
                 }
             };
             self.write(inst, Reg::S(code + k as u8), x, None);
@@ -713,30 +672,19 @@ impl Lower<'_> {
         ((props, image, uav), unused): (((u32, u32), Option<u32>, bool), bool),
     ) -> Result<(), Why> {
         const OTHER: Why = "a descriptor's address or format read as data";
-        // Slice P: a rooted buffer's count from its root SRV's bytes, not its
-        // title slot (`raw_cbv::p_records`).
-        let p = (image.is_none() && !uav)
-            .then(|| self.p_root(used))
-            .flatten();
         let c = self.cur;
         let i32t = self.s.t.i32;
-        let d = match p {
-            Some(_) => None,
-            None => {
-                let h = self.handle(site, src, false, props)?;
-                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-                let mip = if image.is_some() && !uav {
-                    self.s.m.i32(0)
-                } else {
-                    self.s.m.undef(i32t)
-                };
-                Some(
-                    self.s
-                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]),
-                )
-            }
+        let h = self.handle(site, src, false, props)?;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = if image.is_some() && !uav {
+            self.s.m.i32(0)
+        } else {
+            self.s.m.undef(i32t)
         };
-        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d.expect("dimensions"), k);
+        let d = self
+            .s
+            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d, k);
         let words: Vec<(u32, V)> = match image {
             Some(kind) => {
                 let one = self.s.m.i32(1);
@@ -777,14 +725,8 @@ impl Lower<'_> {
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
                 let stride = used.map_or(0, |u| u.stride);
-                let n = match p {
-                    Some(j) => {
-                        let bytes = self.p_view(j, src)?.bytes;
-                        self.p_records(bytes, stride)
-                    }
-                    None => field(self, 0),
-                };
-                let n = if p.is_none() && props.0 & 0xFF == 11 && stride > 1 {
+                let n = field(self, 0);
+                let n = if props.0 & 0xFF == 11 && stride > 1 {
                     let k = self.s.m.i32(stride);
                     self.s.m.bin(c, Bin::UDiv, n, k)
                 } else {

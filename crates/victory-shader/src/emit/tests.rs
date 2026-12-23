@@ -94,10 +94,6 @@ fn every_translation_switch_is_in_the_cache_key() {
         "VICTORY_TURNS_DIFF_LIST",
         "VICTORY_TURNS_DIFF_SEEDS",
         "VICTORY_TURNS_DIFF_STEPS",
-        // Read by tests only (`record_buffers_tests.rs`, `record_views_tests.rs`).
-        "VICTORY_RB_DUMP_IN",
-        "VICTORY_RB_DUMP_OUT",
-        "VICTORY_D1_SAMPLE",
         // The ignored `rayquery_tests.rs` count over a local shader cache.
         "VICTORY_KNOWN_SHADERS",
         // The ignored `emit_spirv` hot-shader report's containers.

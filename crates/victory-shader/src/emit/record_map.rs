@@ -46,34 +46,6 @@ pub const SLOT_RECORD_VERIFY: u8 = 249;
 /// Dwords of the [`SLOT_RECORD_VERIFY`] buffer (device memory; the host reads a copy of it
 /// after each submission).
 pub const RECORD_VERIFY_DWORDS: u32 = 2048;
-/// `VICTORY_RECORD_BUFFERS_VERIFY` (main, after run 841): from this dword of the
-/// [`SLOT_RECORD_VERIFY`] buffer, [`RECORD_BUFFERS_DUMPS`] entries of 32 dwords, each one read
-/// where the host routed the record through a window and the card did not (`raw_cbv::Split`'s
-/// dump: the record's dwords 0-7, its check, its mark, its title slot, the eight window dwords
-/// of the strides, the bitmap's slot and words, the pages, the window, its base and room, the
-/// fallback, the window slot, the rules' bits, a tag, the null slot); dword 83 counts them.
-pub const RECORD_BUFFERS_DUMP_AT: u32 = 640;
-/// See [`RECORD_BUFFERS_DUMP_AT`].
-pub const RECORD_BUFFERS_DUMPS: u32 = 16;
-/// `VICTORY_RECORD_BUFFERS_VERIFY`: the root UAV of the marks, a buffer in system memory the host
-/// writes and shaders only read: per title slot (2^21, `SLOT_STRIDES_COUNT`), the record check
-/// (dword 7) of the record the host last made the slot's view for at a draw (else its
-/// complement); the shaders read the slot beside a window only where it is the record's (main,
-/// after run 831). Dword 70 of [`SLOT_RECORD_VERIFY`] counts reads through windows whose slot was
-/// not.
-pub const SLOT_RECORD_MARKS: u8 = 247;
-/// See [`SLOT_RECORD_MARKS`]: its dwords.
-pub const RECORD_MARKS_DWORDS: u32 = 1 << 21;
-/// `VICTORY_RECORD_BUFFERS_VERIFY` (stage 2a): its dwords in the [`SLOT_RECORD_VERIFY`] buffer:
-/// reads compared, differing through a table window, differing through an arena window, records
-/// logged; from dword [`RECORD_BUFFERS_LOG_AT`] a ring of [`RECORD_BUFFERS_LOG`] differing
-/// records' addresses (bits 0-31, bits 32-39 with 1 << 8 for an arena window), the host reading
-/// behind.
-pub const RECORD_BUFFERS_VERIFY_AT: u32 = 64;
-/// See [`RECORD_BUFFERS_VERIFY_AT`].
-pub const RECORD_BUFFERS_LOG_AT: u32 = 128;
-/// See [`RECORD_BUFFERS_VERIFY_AT`].
-pub const RECORD_BUFFERS_LOG: u32 = 256;
 /// A table slot at or past this is a host slot as it is (`slot - RECORD_DYNAMIC_BASE`): the
 /// dynamic slots a table falls back to when one of its records has no bucket.
 pub const RECORD_DYNAMIC_BASE: u32 = 1 << 21;
