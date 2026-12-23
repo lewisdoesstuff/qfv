@@ -480,6 +480,16 @@ fn stamp(frame: u32) -> u32 {
     frame.wrapping_add(1).max(1)
 }
 
+/// Whether the pre-filter met a record of entry `i` within [`NAMING_FRAMES`]
+/// frames: a table in flight may name it.
+pub(crate) fn met_lately(i: u32) -> bool {
+    let Some(cell) = hot().get(i as usize) else {
+        return false;
+    };
+    let f = (cell.load(Relaxed) >> 32) as u32;
+    f != 0 && stamp(crate::frame::current() as u32).wrapping_sub(f) <= NAMING_FRAMES
+}
+
 /// The `on_named` calls [`met`] queued on this thread (outside the batch's
 /// lock and the book's).
 pub(super) fn flush_named() {

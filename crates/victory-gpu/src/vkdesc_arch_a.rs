@@ -66,6 +66,7 @@ use super::*;
 /// V4: texture views on the card (the image table's book and its hooks).
 #[path = "vkdesc_arch_a_img.rs"]
 pub(super) mod img;
+pub(crate) use img::met_lately as entry_met_lately;
 
 // ---- switches ------------------------------------------------------------------
 
@@ -2114,6 +2115,17 @@ pub(crate) fn log_10s(b: &Backend) {
         img::placed::held(),
         ic[img::I_PLACED],
         ic[img::I_AGED],
+    ));
+    // The title's view table: entries in use, its highest, and the first the
+    // card has no room for; the shapes of placed views, and the first the card
+    // has none for; and the released texture handles whose views waited once
+    // more, as records still named them.
+    let (used, top, shapes) = crate::descriptor::view_table_sizes();
+    line.push_str(&format!(
+        " views=[entries={used}/{top} of={} shapes={shapes} of={} handles_waited={}]",
+        img::placed::OWN_BASE,
+        xl::SHAPE_CAP,
+        crate::descriptor::handles_waited(),
     ));
     if xl::verify_requested() {
         let (same, other, none) = img::audit(b);

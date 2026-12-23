@@ -1627,6 +1627,7 @@ fn let_go(handle: u64, r: Record) {
     if r.vk.is_some() {
         crate::vkdesc::forget_key(TexKey::Handle(handle));
     }
+    crate::descriptor::handle_gone(handle);
     drop(r);
     super::global().drain_dead();
 }
@@ -2410,6 +2411,7 @@ fn let_go_to(handle: u64, r: Record, next: u64, vk: &Arc<VkTexture>) {
     FORGET_SUCCESSOR[2].fetch_add(1, Relaxed);
     FORGET_SUCCESSOR[3].fetch_add(handed, Relaxed);
     FORGET_SUCCESSOR[4].fetch_add(nulled, Relaxed);
+    crate::descriptor::handle_gone(handle);
     drop(r);
     super::global().drain_dead();
 }

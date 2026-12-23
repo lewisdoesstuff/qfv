@@ -15,8 +15,13 @@ mod buffer_view;
 #[cfg(windows)]
 pub(crate) use buffer_view::buffer_range;
 // vk-sync-page-fast: the submit thread's sync as one pipeline.
+/// Views at texture handles go with the handle.
+#[cfg(all(windows, feature = "vk"))]
+mod handle_views;
 #[cfg(all(windows, feature = "vk"))]
 mod sync_pipe;
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) use handle_views::{handle_gone, handles_waited};
 
 pub(crate) const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -1840,10 +1845,11 @@ pub(crate) use victory_decode::view::View;
 /// every second (run 65). So the two kinds that carry an address are not
 /// entries any more: their records name them whole ([`constant_words`],
 /// [`placed_words`]), and the table holds only what is bounded: views of
-/// resource objects (freed with the resource), samplers (as many as there
-/// are sampler states), and the shapes of placed views (their descriptions
-/// without the address: as many as the title has kinds of textures and
-/// buffers, however often it moves them).
+/// resource objects (freed with the resource), views at texture handles
+/// (placed ones, which a record has no room for; freed after the handle:
+/// `handle_views`), samplers (as many as there are sampler states), and the
+/// shapes of placed views (their descriptions without the address: as many as
+/// the title has kinds of textures and buffers, however often it moves them).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
 struct Views {
     /// Each entry's view and generation.
@@ -2240,7 +2246,7 @@ impl Views {
                         self.list.len() as u32 - 1
                     }
                 };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                for r in owners(&view).into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(view, i);
@@ -2252,6 +2258,16 @@ impl Views {
             }
         };
         [i, self.list[i as usize].1]
+    }
+}
+
+/// What `view`'s entry goes with ([`forget`]; 0: nothing): the resource
+/// objects it names, or the texture handle a placed view is at.
+fn owners(view: &View) -> [usize; 2] {
+    match view {
+        #[cfg(all(windows, feature = "vk"))]
+        View::Placed(_, _, desc) => [handle_views::handle_of(desc), 0],
+        _ => view.resources(),
     }
 }
 
@@ -2327,6 +2343,14 @@ fn words_for(view: View) -> [u32; 2] {
 
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The view table's size: its entries in use, those it has room for (its
+/// highest index), and the shapes of placed views.
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn view_table_sizes() -> (usize, usize, usize) {
+    let views = views_read();
+    (views.index.len(), views.list.len(), views.shapes.len())
 }
 
 fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
@@ -2932,15 +2956,23 @@ fn record(handle: u64, view: View) {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
+    forget_unless(resource, |_| false);
+}
+
+/// [`forget`], but nothing (`false`) while an entry of its views is `used`.
+fn forget_unless(resource: usize, used: impl Fn(u32) -> bool) -> bool {
     let mut views = views_write();
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
+    let Some(entries) = views.by_resource.get(&resource) else {
+        return true;
     };
-    for i in entries {
+    if entries.iter().any(|&i| used(i)) {
+        return false;
+    }
+    for i in views.by_resource.remove(&resource).unwrap_or_default() {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
         // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+        if views.index.get(&view) != Some(&i) || !owners(&view).contains(&resource) {
             continue;
         }
         views.index.remove(&view);
@@ -2954,6 +2986,7 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
+    true
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
