@@ -1261,9 +1261,7 @@ impl Startup {
             anyhow::bail!("the device could not be made ({hr:#x})");
         }
         if crate::backend::vk().is_none() {
-            anyhow::bail!(
-                "no vk backend (set VICTORY_BACKEND=vk; the trace was captured under vk)"
-            );
+            anyhow::bail!("no Vulkan backend: no card here makes it");
         }
         self.device = true;
         Ok(())

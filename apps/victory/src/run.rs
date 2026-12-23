@@ -26,7 +26,7 @@ pub fn run(
     // The window now, with a status screen until the first flip takes it,
     // and the shaders warmed first when the cache is not warm for this exe
     // (`prewarm`): a cold start never sits silent on a black screen.
-    if execute && std::env::var("VICTORY_BACKEND").is_ok_and(|b| b.trim() == "vk") {
+    if execute {
         victory_gpu::splash::open("Starting...");
         crate::prewarm::gate();
         victory_gpu::splash::set("Starting the game...", "", None);
@@ -498,7 +498,8 @@ pub fn run(
                 );
             }
         }
-        // The title's write-back helper (VICTORY_CLWB_HOOK=1, a counter).
+        // The title's cache write-backs (VICTORY_CLWB_HOOK, on): the heap
+        // feed's ring cover takes the graphics ring's writes from them.
         if victory_gpu::writeback::on() {
             let site = victory_loader::resolution::Site {
                 at: victory_gpu::writeback::HELPER,

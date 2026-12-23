@@ -241,7 +241,7 @@ pub fn route_pad() -> Option<Pad> {
     Some(pad)
 }
 
-/// The title's image, for the clock reads ([`run.rs`] sets it before the
+/// The title's image, for the clock reads (the app's `run.rs` sets it before the
 /// title runs).
 static IMAGE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
@@ -426,12 +426,11 @@ fn lap_bits(lap: u32) -> u32 {
     }
 }
 
-/// A monotonic count of the title's draws, for world detection (B01). On
-/// D3D12 the draws the host executed; under vk (P8, vk-lead 12-02) the draws
-/// recorded (`vklist::counts().draws`: nothing runs on a D3D12 host there).
+/// A monotonic count of the title's draws, for world detection (B01): those
+/// recorded (`vklist::counts().draws`; P8, vk-lead 12-02).
 fn drawn_so_far() -> u64 {
-    #[cfg(all(windows, feature = "vk"))]
-    if crate::backend::selected() == crate::backend::Backend::Vk {
+    #[cfg(windows)]
+    if crate::backend::on() {
         return crate::vklist::counts().draws;
     }
     crate::draw::drawn()
@@ -840,7 +839,6 @@ fn open(b: &Bench, at: route::At, now: Instant, start: Instant, presents: u64) -
     // `VICTORY_VK_CARD_TIMELINE_SEG=<segment name>` (frame pacing, 12-09):
     // the card time's 3 s timeline (`VICTORY_VK_CARD_TIME`) starts as the
     // first segment of that name opens, plus 2 s.
-    #[cfg(feature = "vk")]
     {
         static WANT: OnceLock<Option<String>> = OnceLock::new();
         static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

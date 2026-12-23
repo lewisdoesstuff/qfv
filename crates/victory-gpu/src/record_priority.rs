@@ -186,3 +186,6 @@ fn restore() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

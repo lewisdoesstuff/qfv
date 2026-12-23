@@ -213,20 +213,12 @@ pub fn follow_boot() {
 
 /// The pool's load if the backend is made (never made here).
 fn compile_load(last: usize) -> (usize, u64) {
-    #[cfg(feature = "vk")]
-    {
-        match crate::backend::vk_if_made() {
-            Some(b) => (
-                b.compile.busy_try().unwrap_or(last),
-                victory_vk::shader::pipeline::jobs_finished(),
-            ),
-            None => (0, 0),
-        }
-    }
-    #[cfg(not(feature = "vk"))]
-    {
-        let _ = last;
-        (0, 0)
+    match crate::backend::vk_if_made() {
+        Some(b) => (
+            b.compile.busy_try().unwrap_or(last),
+            victory_vk::shader::pipeline::jobs_finished(),
+        ),
+        None => (0, 0),
     }
 }
 

@@ -76,13 +76,7 @@ fn map_level(b: &Backend, src: &tex::Source, mips: u32, l: u32) {
 
 #[test]
 fn gpu_vk_a_slot_written_before_a_grow_names_the_new_image_after_it() {
-    // Its own child (the parent's `in_vk` child names only the tests directly
-    // in `vkdesc::tests`).
-    if crate::backend::selected() != crate::backend::Backend::Vk {
-        crate::test_child::run_self_in_child(
-            &[("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")],
-            "the backend is chosen once per process",
-        );
+    if !in_vk() {
         return;
     }
     let b = backend();

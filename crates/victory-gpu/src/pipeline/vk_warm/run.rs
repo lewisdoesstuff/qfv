@@ -519,7 +519,7 @@ fn ram() -> Option<(u64, u64)> {
 /// names that it lacks). The list's core records are started before the
 /// rest, and that part by part ([`order`]). `progress` is called about every two seconds with
 /// (ended, total, being made); `ctl` can stop the warm early and hears of the
-/// core records ([`Control`]). Needs `VICTORY_BACKEND=vk` and the library
+/// core records ([`Control`]). Needs the library
 /// folder set.
 pub fn run(
     text: &str,
@@ -530,9 +530,8 @@ pub fn run(
     let dir = super::super::cache_dir::dir()
         .ok_or_else(|| std::io::Error::other("no pipeline folder set (use_pipeline_cache)"))?
         .join(CONTAINERS);
-    let b = crate::backend::vk().ok_or_else(|| {
-        std::io::Error::other("no vk backend (VICTORY_BACKEND=vk, and a card that makes it)")
-    })?;
+    let b = crate::backend::vk()
+        .ok_or_else(|| std::io::Error::other("no Vulkan backend: no card here makes it"))?;
     let lines: Vec<&str> = vk_list::records(text).collect();
     let core = ctl.core.min(lines.len());
     let sizes = std::cell::RefCell::new(HashMap::<String, u64>::new());

@@ -46,6 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Foundation::RECT;
 
 use super::Side;
+use super::copies::TextureBarrier;
 use crate::descriptor::RtvRecord;
 
 /// `D3D12XBOX_RESOURCE_FLAG_DENY_DEPTH_COMPRESSION_EXPCLEAR`.
@@ -204,7 +205,7 @@ impl Side {
 pub(super) fn group_acquires(groups: u32, groups_ptr: *const u8) -> Vec<usize> {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
-        D3D12_BARRIER_TYPE_TEXTURE, D3D12_TEXTURE_BARRIER,
+        D3D12_BARRIER_TYPE_TEXTURE,
     };
     if groups_ptr.is_null() {
         return vec![0];
@@ -220,26 +221,16 @@ pub(super) fn group_acquires(groups: u32, groups_ptr: *const u8) -> Vec<usize> {
             D3D12_BARRIER_TYPE_GLOBAL | D3D12_BARRIER_TYPE_BUFFER => {}
             D3D12_BARRIER_TYPE_TEXTURE => {
                 // SAFETY: the union variant matches `g.Type`.
-                let base = unsafe { g.Anonymous.pTextureBarriers } as *const u8;
+                let base = unsafe { g.Anonymous.pTextureBarriers }.cast::<TextureBarrier>();
                 if base.is_null() {
                     out.push(0);
                     continue;
                 }
-                let stride = size_of::<D3D12_TEXTURE_BARRIER>();
                 for i in 0..n {
-                    // SAFETY: the title passes `n` barriers at `base`; the
-                    // offsets are `copies::barrier_groups_in`'s (+16 layout
-                    // before, +24 resource, +56 flags, bit 0 discard).
-                    let (before, resource, flags) = unsafe {
-                        let e = base.add(i * stride);
-                        (
-                            (e.add(16) as *const i32).read_unaligned(),
-                            (e.add(24) as *const usize).read_unaligned(),
-                            (e.add(56) as *const u32).read_unaligned(),
-                        )
-                    };
-                    if before == -1 || flags & 1 != 0 {
-                        out.push(resource);
+                    // SAFETY: the title passes `n` texture barriers at `base`.
+                    let t = unsafe { base.add(i).read_unaligned() };
+                    if t.discards() {
+                        out.push(t.resource);
                     }
                 }
             }
@@ -251,17 +242,67 @@ pub(super) fn group_acquires(groups: u32, groups_ptr: *const u8) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_BARRIER;
+    use windows::Win32::Graphics::Direct3D12::*;
 
-    /// [`super::group_acquires`] reads a texture barrier's layout before,
-    /// resource and flags at these offsets.
+    use super::group_acquires;
+
+    fn group(kind: D3D12_BARRIER_TYPE, list: &[D3D12_TEXTURE_BARRIER]) -> D3D12_BARRIER_GROUP {
+        D3D12_BARRIER_GROUP {
+            Type: kind,
+            NumBarriers: list.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pTextureBarriers: list.as_ptr(),
+            },
+        }
+    }
+
+    fn acquires(groups: &[D3D12_BARRIER_GROUP]) -> Vec<usize> {
+        group_acquires(groups.len() as u32, groups.as_ptr().cast())
+    }
+
+    fn barrier(
+        resource: usize,
+        before: D3D12_BARRIER_LAYOUT,
+        discard: bool,
+    ) -> D3D12_TEXTURE_BARRIER {
+        let mut b = D3D12_TEXTURE_BARRIER {
+            LayoutBefore: before,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            ..Default::default()
+        };
+        // SAFETY: the resource is only an address here, written over the null
+        // the default holds (no reference is counted or let go).
+        unsafe { (&raw mut b.pResource).cast::<usize>().write(resource) };
+        if discard {
+            b.Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD;
+        }
+        b
+    }
+
+    /// Only a texture that is given new contents is named: not one moved
+    /// between layouts, nor what global and buffer barriers order.
     #[test]
-    fn texture_barrier_fields_sit_where_they_are_read() {
-        assert_eq!(
-            std::mem::offset_of!(D3D12_TEXTURE_BARRIER, LayoutBefore),
-            16
-        );
-        assert_eq!(std::mem::offset_of!(D3D12_TEXTURE_BARRIER, pResource), 24);
-        assert_eq!(std::mem::offset_of!(D3D12_TEXTURE_BARRIER, Flags), 56);
+    fn a_held_clear_is_told_of_textures_with_new_contents() {
+        let read = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+        let list = [
+            barrier(0x100, read, false),
+            barrier(0x200, D3D12_BARRIER_LAYOUT_UNDEFINED, false),
+            barrier(0x300, read, true),
+        ];
+        let textures = group(D3D12_BARRIER_TYPE_TEXTURE, &list);
+        assert_eq!(acquires(&[textures]), [0x200, 0x300]);
+        let list = [barrier(0x200, D3D12_BARRIER_LAYOUT_UNDEFINED, true)];
+        assert_eq!(acquires(&[group(D3D12_BARRIER_TYPE_BUFFER, &list)]), []);
+    }
+
+    /// What cannot be read may be anything: 0, no resource's address.
+    #[test]
+    fn a_held_clear_takes_an_unreadable_group_as_any_texture() {
+        assert_eq!(group_acquires(3, std::ptr::null()), [0]);
+        let mut null = group(D3D12_BARRIER_TYPE_TEXTURE, &[]);
+        null.NumBarriers = 2;
+        null.Anonymous.pTextureBarriers = std::ptr::null();
+        let odd = group(D3D12_BARRIER_TYPE(9), &[]);
+        assert_eq!(acquires(&[null, odd]), [0, 0]);
     }
 }

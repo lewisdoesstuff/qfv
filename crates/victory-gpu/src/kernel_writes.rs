@@ -2,10 +2,10 @@
 //!
 //! The kernel's write into a read-only page fails (ERROR_NOACCESS) instead of
 //! faulting into our handler, and the title's synchronous reads retry a failed
-//! `ReadFile` forever. Under vk the guards are the engine's (texture sources,
-//! CPU watches, a backed page's write guard), not the D3D12 `watch.rs`'s, so
-//! `watch::writing` (which `ReadFile` calls first) tells the engine too:
-//! [`begin`] is `Engine::kernel_will_write`, [`VkWrite::end`] is
+//! `ReadFile` forever. The guards are the engine's (texture sources, CPU
+//! watches, a backed page's write guard), so `watch::writing` (which
+//! `ReadFile` calls first) tells the engine: [`begin`] is
+//! `Engine::kernel_will_write`, dropping its [`VkWrite`] is
 //! `Engine::kernel_wrote` (units opened and held, then the bytes are
 //! announced; the order and what a pin holds are in victory-mem's
 //! `guard/watch.rs`).
@@ -16,7 +16,7 @@
 //! on the units the kernel is about to write, failing the read in the
 //! completion. So the write is **kept** ([`Pending`]) until its `OVERLAPPED`
 //! has completed: `Internal` (its status) is no longer `STATUS_PENDING`.
-//! [`reap`] looks, at every title entry point (`vk_tex::title_entry`: each
+//! [`Pending::reap`] looks, at every title entry point (`vk_tex::title_entry`: each
 //! `ExecuteCommandLists` and `Create*`) and at every new kernel write. The
 //! status is read with `ReadProcessMemory` on this process, so an
 //! `OVERLAPPED` the title has already freed answers "unreadable" (the write
@@ -107,23 +107,17 @@ pub(crate) fn overlapped_pending(at: usize) -> bool {
 }
 
 /// The writes of overlapped reads under way.
-#[cfg(feature = "vk")]
 static PENDING: Pending<VkWrite> = Pending::new();
 
 /// The engine's part of a kernel write under way: its tokens (one for a
 /// `ReadFile`, one for each segment of a `ReadFileScatter`).
-#[cfg(feature = "vk")]
 pub(crate) struct VkWrite {
     engine: std::sync::Arc<victory_mem::Engine>,
     writes: Vec<victory_mem::engine::KernelWrite>,
 }
 
-#[cfg(not(feature = "vk"))]
-pub(crate) struct VkWrite;
-
 /// Dropping a write ends it: the bytes are there (or the write failed), and
 /// the engine hears of it.
-#[cfg(feature = "vk")]
 impl Drop for VkWrite {
     fn drop(&mut self) {
         for w in self.writes.drain(..) {
@@ -132,7 +126,6 @@ impl Drop for VkWrite {
     }
 }
 
-#[cfg(feature = "vk")]
 impl VkWrite {
     /// Keeps this write until the `OVERLAPPED` at `overlapped` completes. Its
     /// end is inferred from the `OVERLAPPED` (`reap_done`), not seen: the
@@ -146,14 +139,8 @@ impl VkWrite {
     }
 }
 
-#[cfg(not(feature = "vk"))]
-impl VkWrite {
-    pub(crate) fn keep(self, _overlapped: usize) {}
-}
-
 /// Announces the kernel write of each `(address, length)` to the vk engine,
-/// if there is one (never makes the backend). `None` under D3D12.
-#[cfg(feature = "vk")]
+/// if there is one (never makes the backend).
 pub(crate) fn begin(spans: &[(usize, usize)]) -> Option<VkWrite> {
     reap_done();
     let backend = crate::backend::vk_if_made()?;
@@ -172,20 +159,9 @@ pub(crate) fn begin(spans: &[(usize, usize)]) -> Option<VkWrite> {
     })
 }
 
-#[cfg(not(feature = "vk"))]
-pub(crate) fn begin(_spans: &[(usize, usize)]) -> Option<VkWrite> {
-    None
-}
-
 /// Ends the kept writes whose reads have completed.
-#[cfg(feature = "vk")]
 pub(crate) fn reap_done() -> usize {
     PENDING.reap(overlapped_pending)
-}
-
-#[cfg(not(feature = "vk"))]
-pub(crate) fn reap_done() -> usize {
-    0
 }
 
 #[cfg(test)]

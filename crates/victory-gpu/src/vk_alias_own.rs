@@ -239,34 +239,21 @@ fn reg() -> std::sync::RwLockReadGuard<'static, Reg> {
     REG.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A pooled image's place on the pool: its id (unique for good), its tiles,
-/// its slot in [`Reg`] (while it lives), the aspects a discard names, and
-/// whether it has not been discarded ahead of a list yet (counted).
+/// A pooled image's place on the pool: its slot in [`Reg`] (while it lives;
+/// its tiles are there), the aspects a discard names, and whether it has not
+/// been discarded ahead of a list yet (counted).
 pub(crate) struct Alias {
-    #[allow(dead_code)] // kept for debugging dumps
-    pub(crate) id: u64,
-    #[allow(dead_code)] // kept for debugging dumps
-    pub(crate) tiles: std::sync::Arc<[u32]>,
     pub(crate) slot: u32,
     pub(crate) aspect: vk::ImageAspectFlags,
     unclaimed: AtomicBool,
 }
 
 impl Alias {
-    pub(crate) fn new(
-        id: u64,
-        tiles: std::sync::Arc<[u32]>,
-        aspect: vk::ImageAspectFlags,
-    ) -> Alias {
-        let slot = REG
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .add(tiles.clone());
+    pub(crate) fn new(tiles: std::sync::Arc<[u32]>, aspect: vk::ImageAspectFlags) -> Alias {
+        let slot = REG.write().unwrap_or_else(|e| e.into_inner()).add(tiles);
         // A slot used before starts owning nothing.
         owners().valid.clear(slot);
         Alias {
-            id,
-            tiles,
             slot,
             aspect,
             unclaimed: AtomicBool::new(true),
@@ -401,7 +388,7 @@ impl<T> InList<T> {
     /// before it (it was left to be read, and this list finds it so). Only a
     /// first mention counts: after a noted use in the recording, the list
     /// reads what it wrote itself. Changes no ownership (a read takes
-    /// nothing over); [`Owners::submit`] checks it.
+    /// nothing over); [`Owners::submit_claims`] checks it.
     pub(crate) fn read_before(&mut self, slot: u32, item: impl FnOnce() -> T) {
         if self.used.get(slot) || self.readers.get(slot) {
             return;
@@ -525,31 +512,14 @@ impl Owners {
     /// it; they share no tile with one another, or the later would have been
     /// one), then each image it used owns its tiles iff no image sharing one
     /// was used after it in the list. Returns the items to discard ahead of
-    /// the list.
-    #[cfg(test)]
-    pub(crate) fn submit<'a, T>(&mut self, list: &'a InList<T>, reg: &Reg) -> Vec<&'a T> {
-        self.submit_readers(list, reg).0
-    }
-
-    /// [`Owners::submit`], and the list's readers after a takeover: images
-    /// the list finds in a read state ([`InList::read_before`]) whose tiles
-    /// another image claimed or used since they last did (in an earlier
-    /// list, or earlier in this one). What they read is
-    /// another target's bytes through their own layout and compression
-    /// (D3D12's "readers go private", alias5 / run 992); the caller moves
-    /// them off the pool. (An image that never owned its tiles is among them
-    /// too; the caller leaves out those never claimed.)
-    #[cfg(test)]
-    pub(crate) fn submit_readers<'a, T>(
-        &mut self,
-        list: &'a InList<T>,
-        reg: &Reg,
-    ) -> (Vec<&'a T>, Vec<&'a T>) {
-        let c = self.submit_claims(list, reg);
-        (c.discard, c.readers)
-    }
-
-    /// [`Owners::submit_readers`] with the counts of the 10 s line.
+    /// the list, and the list's readers after a takeover: images the list
+    /// finds in a read state ([`InList::read_before`]) whose tiles another
+    /// image claimed or used since they last did (in an earlier list, or
+    /// earlier in this one). What they read is another target's bytes
+    /// through their own layout and compression (D3D12's "readers go
+    /// private", alias5 / run 992); the caller moves them off the pool. (An
+    /// image that never owned its tiles is among them too; the caller leaves
+    /// out those never claimed.) With the counts of the 10 s line.
     pub(crate) fn submit_claims<'a, T>(&mut self, list: &'a InList<T>, reg: &Reg) -> Claims<'a, T> {
         let readers: Vec<&T> = list
             .read_order
@@ -583,13 +553,30 @@ impl Owners {
         self.valid.or(&list.valid);
         c
     }
+
+    /// [`Owners::submit_claims`]: what to discard.
+    #[cfg(test)]
+    pub(crate) fn submit<'a, T>(&mut self, list: &'a InList<T>, reg: &Reg) -> Vec<&'a T> {
+        self.submit_readers(list, reg).0
+    }
+
+    /// [`Owners::submit_claims`]: what to discard, and the readers.
+    #[cfg(test)]
+    pub(crate) fn submit_readers<'a, T>(
+        &mut self,
+        list: &'a InList<T>,
+        reg: &Reg,
+    ) -> (Vec<&'a T>, Vec<&'a T>) {
+        let c = self.submit_claims(list, reg);
+        (c.discard, c.readers)
+    }
 }
 
 /// One submitted list's claims ([`Owners::submit_claims`]).
 pub(crate) struct Claims<'a, T> {
     /// The images to discard ahead of the list.
     pub(crate) discard: Vec<&'a T>,
-    /// Readers after a takeover ([`Owners::submit_readers`]).
+    /// Readers after a takeover ([`Owners::submit_claims`]).
     pub(crate) readers: Vec<&'a T>,
     /// Images claimed (first uses that were not handovers inside the list).
     pub(crate) claims: u64,

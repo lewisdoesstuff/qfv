@@ -1,9 +1,5 @@
-//! The window the presenters flip into: one per process, owned by its own
-//! message thread. It lived in `host.rs` (the D3D12 host) and the vk flip
-//! (`vklist::flip`) borrowed it from there; D3D12 Stage 0 of the cleanup
-//! plan (victory-notes/vk/CLEANUP-PLAN-2026-12-09.md, 1.3) re-homed it so
-//! `host.rs` can go later. `host` still re-exports [`window`] and
-//! [`on_window_close`], so nothing else changed.
+//! The window the presents go to (`vklist::flip`): one per process, owned by
+//! its own message thread.
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;

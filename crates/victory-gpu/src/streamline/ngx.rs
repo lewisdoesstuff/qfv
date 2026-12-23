@@ -15,8 +15,6 @@
 //! The ABI is [`super::ngx_abi`]. The init export's argument order is
 //! OptiScaler's (GPL-3.0, `OptiScaler/inputs/NVNGX_DLSS_Vk.cpp:223-227`).
 
-#![cfg_attr(not(feature = "vk"), allow(dead_code, unused_imports))]
-
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -257,7 +255,6 @@ fn common(model_dir: &Path, verbose: bool) -> &'static Common {
 /// The device extensions NGX says frame generation needs on `pdev`
 /// (`GetFeatureDeviceExtensionRequirements`, feature 11), or `None` when the
 /// core has no such export or refused.
-#[cfg(feature = "vk")]
 pub(crate) fn device_extensions(
     ngx: &Ngx,
     instance: u64,
@@ -309,7 +306,6 @@ pub(crate) fn device_extensions(
 /// project id, `Init_Ext2` if that is refused. Streamline's own init of the
 /// same device may already have it up; a refusal of both is an error only if
 /// no parameter map can be allocated after.
-#[cfg(feature = "vk")]
 pub(crate) fn init(
     ngx: &Ngx,
     dev: &victory_vk::device::Device,

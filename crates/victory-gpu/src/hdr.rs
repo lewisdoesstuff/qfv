@@ -137,9 +137,9 @@ fn query() -> Option<Display> {
 pub fn wanted() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
     *WANTED.get_or_init(|| {
-        #[cfg(all(windows, feature = "vk"))]
-        let vk = crate::backend::selected() == crate::backend::Backend::Vk;
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(windows)]
+        let vk = crate::backend::on();
+        #[cfg(not(windows))]
         let vk = false;
         let asked = asked();
         // Off never asks DXGI.
@@ -268,7 +268,6 @@ fn paper_white_from(env: Option<&str>) -> f32 {
 /// The Vulkan backend's HDR levels (`Config::hdr`): `Some` when HDR10
 /// output is on, with the display's levels ([`mode_info`]), paper white
 /// and whether to set the swapchain's metadata; `None` for SDR.
-#[cfg(feature = "vk")]
 pub fn backend_levels() -> Option<victory_vk::hdr::HdrLevels> {
     if !wanted() {
         return None;

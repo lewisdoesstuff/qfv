@@ -28,7 +28,12 @@
 //!    - a fresh texture of the key exists: every slot of the key is
 //!      re-pointed at it, the old one goes;
 //!    - no fresh one and a slot names it: it goes back into the tables
-//!      (`relinked`), unchanged;
+//!      (`relinked`), and the naming it missed there is made up for
+//!      ([`Textures::named`]: a stale one is live again, queued whole; one
+//!      held small may grow). `on_named` looks a texture up by id, so it
+//!      found nothing in limbo, and a slot that stays names it only once. A
+//!      texture the title wrote to in limbo is a stale one by then
+//!      ([`Textures::missed`]);
 //!    - no slot: it goes.
 //!
 //! **vk-vram-fast-retire-and-reback** (run 1957, house-pan: ~19.6k dead
@@ -41,7 +46,7 @@
 //! ([`Textures::retire_limbo_tick`]), each texture once it has sat there
 //! `VICTORY_VK_TEX_RETIRE_LIMBO_MS` (default 500; `=0`: at the next pass, as
 //! before). The least age is 12 frames, and the audit runs every
-//! `VICTORY_VK_AUDIT_MS` (`vk_tex.rs`, default 2000).
+//! `VICTORY_VK_AUDIT_MS` (default 2000).
 //!
 //! "Goes" = into `ready`; each title entry drops a few
 //! (`VICTORY_VK_TEX_RETIRE_DROPS`, 64), and the dead-queue drain right after
@@ -82,12 +87,6 @@ struct State {
     /// views for those slots were made (`TexCard::prepare_views`); the
     /// re-point waits for it.
     gates: HashMap<TextureId, GpuEpoch>,
-}
-
-/// Superseded textures are retired (always on since the Stage 0 cleanup, runs
-/// 2072..2089).
-pub(super) fn on() -> bool {
-    true
 }
 
 /// `VICTORY_VK_TEX_RETIRE_PARTIAL` (vk-tex-super-and-res-opt; on, `=0`
@@ -290,7 +289,8 @@ impl Textures {
             };
             match now {
                 Some(Some(f)) if Arc::ptr_eq(&f, &a) => {
-                    // Back in the table already (not by us): nothing to do.
+                    // Back in the table already (not by us).
+                    lock(&self.table).limbo.remove(&a.texture_id());
                 }
                 Some(Some(f)) => {
                     if named {
@@ -357,12 +357,10 @@ impl Textures {
                 None => ready.push(a),
             }
         }
-        // Their gauge entries go with them (as at a Release).
-        if self.stale_on.load(Relaxed) {
+        if !ready.is_empty() {
+            let mut table = lock(&self.table);
             for a in &ready {
-                if std::mem::take(&mut *lock(&a.stale)) {
-                    self.counts.stale_now.fetch_sub(1, Relaxed);
-                }
+                table.limbo.remove(&a.texture_id());
             }
         }
         if !gate_now.is_empty() {
@@ -386,8 +384,8 @@ impl Textures {
         true
     }
 
-    /// Puts `a` back into the tables if its key is free. False: the key is
-    /// taken (the caller keeps it for the next pass).
+    /// Puts `a`, which a slot names, back into the tables if its key is free.
+    /// False: the key is taken (the caller keeps it for the next pass).
     fn retire_relink(&self, a: &Arc<VkTexture>, backlog: Option<BTreeSet<u32>>) -> bool {
         let key = a.key();
         let id = a.texture_id();
@@ -398,6 +396,7 @@ impl Textures {
             }
             table.slots.insert(key, Slot::Ready(a.clone()));
             table.by_id.insert(id, Arc::downgrade(a));
+            table.limbo.remove(&id);
             if let Some(b) = backlog {
                 table.pending.entry(id).or_default().extend(b);
             }
@@ -409,6 +408,9 @@ impl Textures {
         if self.presence_on.load(Relaxed) {
             lock(&self.resid).recompute.insert(id);
         }
+        // `on_named` found nothing while it was in limbo. After `table` is
+        // let go: the stale lock comes before it.
+        self.named(a);
         true
     }
 
@@ -441,6 +443,7 @@ impl Textures {
                 let id = a.texture_id();
                 table.slots.remove(&key);
                 table.by_id.remove(&id);
+                table.limbo.insert(id, Arc::downgrade(a));
                 let mut backlog = table.pending.remove(&id);
                 // vk-tex-sup-reup-opt: what the frame coalescing holds is
                 // backlog too (a relink puts it back into `pending`).
@@ -454,7 +457,7 @@ impl Textures {
                 out.push((a.clone(), backlog, at));
             }
         }
-        // Their presence work goes (`forget_presence` for each, under one
+        // Their presence work goes (`Resid::forget_presence` for each, under one
         // `resid` lock and one pass over the presence grows).
         if !out.is_empty() {
             let gone: HashSet<TextureId> = out.iter().map(|(a, ..)| a.texture_id()).collect();
@@ -487,6 +490,13 @@ impl Textures {
             s.ready.split_off(at)
         };
         self.retire.dropped.fetch_add(gone.len() as u64, Relaxed);
+        // Their gauge entries go with them (as at a Release). Not before: one
+        // that waits here may still go stale (`eager_decide_step`).
+        for a in &gone {
+            if std::mem::take(&mut *lock(&a.stale)) {
+                self.counts.stale_now.fetch_sub(1, Relaxed);
+            }
+        }
         super::res_skip::RETIRED_HELD_SMALL.fetch_add(
             gone.iter().filter(|t| t.held_small.load(Relaxed)).count() as u64,
             Relaxed,

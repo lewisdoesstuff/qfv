@@ -114,9 +114,10 @@ Other software and references:
   behind the console texture layouts in `victory-formats`. Mesa and LLVM also
   served as references for GFX10 format numbers and operand order, together with
   AMD's RDNA instruction-set documentation.
-- **The Khronos validation layer**, **RenderDoc**, and the **DirectX Shader
-  Compiler** (`dxcompiler.dll`) and validator (`dxil.dll`) from the Windows SDK
-  are optional tools that the diagnostics paths can load. None ships here.
+- **The Khronos validation layer** is an optional tool that the diagnostics
+  paths can load, and the **DirectX Shader Compiler** (`dxcompiler.dll`) and
+  validator (`dxil.dll`) from the Windows SDK are ones that the shader
+  translator's own checks can. None ships here.
 - **The BCPack tables** in `crates/victory-formats/src/bcpack-tables.bin` are
   constants of the console's texture packing format, not our work. See the
   exception in [docs/asset-policy.md](docs/asset-policy.md).

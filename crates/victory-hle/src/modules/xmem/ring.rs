@@ -96,8 +96,7 @@ pub(super) fn ring_split(protect: u32, size: usize) -> bool {
 pub(super) fn wc_split(base: usize, protect: u32, size: usize) -> bool {
     const WC_PROTECT: u32 = 0x2404;
     const MIN_BAR: usize = 32 << 20;
-    std::env::var("VICTORY_BACKEND").as_deref() == Ok("vk")
-        && std::env::var("VICTORY_VK_RING_BAR").as_deref() == Ok("1")
+    std::env::var("VICTORY_VK_RING_BAR").as_deref() == Ok("1")
         && protect == WC_PROTECT
         && (base as u64) < (4u64 << 30)
         && (MIN_BAR..=MOST).contains(&size)
@@ -126,8 +125,7 @@ pub(super) fn carve_wc_bar(base: usize, size: usize, protect: u32) {
 pub(super) fn cached_split(base: usize, protect: u32, size: usize) -> bool {
     const CACHED_PROTECT: u32 = 0x2004;
     const MIN_CACHED: usize = 32 << 20;
-    std::env::var("VICTORY_BACKEND").as_deref() == Ok("vk")
-        && std::env::var("VICTORY_VK_RING_CACHED").as_deref() == Ok("1")
+    std::env::var("VICTORY_VK_RING_CACHED").as_deref() == Ok("1")
         && protect == CACHED_PROTECT
         && (base as u64) < (4u64 << 30)
         && (MIN_CACHED..=MOST).contains(&size)
@@ -252,8 +250,7 @@ pub(super) fn carve_with(
     // ring across Class A / Class C BarArena / Class B broke per-draw constants
     // and made the house/terrain/foliage disappear. Keep the full 174 MiB ring
     // homed whole by default (`VICTORY_VK_RING_HOME_FULL=0` opts into split).
-    let split_only = std::env::var("VICTORY_BACKEND").as_deref() == Ok("vk")
-        && std::env::var("VICTORY_VK_RING_HOME_FULL").as_deref() == Ok("0");
+    let split_only = std::env::var("VICTORY_VK_RING_HOME_FULL").as_deref() == Ok("0");
     let end = if split_only {
         base + size
     } else {

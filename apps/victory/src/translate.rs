@@ -7,8 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
-use victory_shader::emit::host::{self, Host};
-use victory_shader::emit::{self, validator::Validator};
+use victory_shader::emit;
 use victory_shader::structure::{self, Atom, LaneExit};
 use victory_shader::{
     Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
@@ -27,6 +26,34 @@ macro_rules! say {
         let _ = writeln!(out, $($t)*);
         let _ = out.flush();
     }};
+}
+
+/// The kinds of program emission is counted by, as the report names them.
+const EMIT_KINDS: [&str; 5] = [
+    "vertex and pixel",
+    "compute",
+    "mesh",
+    "geometry",
+    "export (Es)",
+];
+
+/// Which of [`EMIT_KINDS`] a program of `stage` is.
+fn emit_kind(stage: HwStage) -> usize {
+    match stage {
+        HwStage::Cs => 1,
+        HwStage::Ms => 2,
+        HwStage::Gs => 3,
+        HwStage::Es => 4,
+        _ => 0,
+    }
+}
+
+/// How far emission got with the programs of a kind.
+#[derive(Default, Clone, Copy)]
+struct Emission {
+    /// Every earlier stage handled them.
+    programs: usize,
+    emitted: usize,
 }
 
 #[derive(Default)]
@@ -65,31 +92,8 @@ struct Tally {
     exports: BTreeMap<&'static str, usize>,
     /// Exports still packed as f16 pairs after the export patch.
     compressed: usize,
-    /// Vertex and pixel programs every earlier stage handled, and how far
-    /// emission got with them.
-    emit_programs: usize,
-    emitted: usize,
-    validated: usize,
-    pipelines: usize,
-    /// The same for compute programs.
-    cs_programs: usize,
-    cs_emitted: usize,
-    cs_validated: usize,
-    cs_pipelines: usize,
-    /// The same for mesh programs.
-    ms_programs: usize,
-    ms_emitted: usize,
-    ms_validated: usize,
-    ms_pipelines: usize,
-    /// The same for geometry and export programs (merged geometry stages).
-    gs_programs: usize,
-    gs_emitted: usize,
-    gs_validated: usize,
-    gs_pipelines: usize,
-    es_programs: usize,
-    es_emitted: usize,
-    es_validated: usize,
-    es_pipelines: usize,
+    /// Programs that reached emission, by [`emit_kind`].
+    emission: [Emission; EMIT_KINDS.len()],
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -139,26 +143,10 @@ impl Tally {
         self.interpolated += other.interpolated;
         self.vertex_values += other.vertex_values;
         self.compressed += other.compressed;
-        self.emit_programs += other.emit_programs;
-        self.emitted += other.emitted;
-        self.validated += other.validated;
-        self.pipelines += other.pipelines;
-        self.cs_programs += other.cs_programs;
-        self.cs_emitted += other.cs_emitted;
-        self.cs_validated += other.cs_validated;
-        self.cs_pipelines += other.cs_pipelines;
-        self.ms_programs += other.ms_programs;
-        self.ms_emitted += other.ms_emitted;
-        self.ms_validated += other.ms_validated;
-        self.ms_pipelines += other.ms_pipelines;
-        self.gs_programs += other.gs_programs;
-        self.gs_emitted += other.gs_emitted;
-        self.gs_validated += other.gs_validated;
-        self.gs_pipelines += other.gs_pipelines;
-        self.es_programs += other.es_programs;
-        self.es_emitted += other.es_emitted;
-        self.es_validated += other.es_validated;
-        self.es_pipelines += other.es_pipelines;
+        for (a, b) in self.emission.iter_mut().zip(other.emission) {
+            a.programs += b.programs;
+            a.emitted += b.emitted;
+        }
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -167,18 +155,6 @@ impl Tally {
             self.failed.entry(reason).or_insert((0, example)).0 += n;
         }
     }
-}
-
-/// Emitted shaders by label, shared between threads.
-type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader)>>>;
-
-/// The optional checks after emission, one set per thread.
-struct Checks {
-    /// Shaders named in `VICTORY_PAIRS` (`vs+ps,...`, label substrings),
-    /// kept to build those pipelines after the walk.
-    keep: Option<Kept>,
-    validator: Option<Validator>,
-    host: Option<(Host, emit::HostShader)>,
 }
 
 /// What `translate --warm` is asked.
@@ -527,8 +503,6 @@ pub(crate) fn progress_line(done: usize, total: usize, c: [usize; 3], secs: f64)
 
 pub fn run(
     paths: Vec<PathBuf>,
-    validate: bool,
-    pipelines: bool,
     list: bool,
     jobs: Option<usize>,
     only: Option<PathBuf>,
@@ -544,27 +518,6 @@ pub fn run(
     {
         victory_shader::emit::set_host_max_wave(n);
     }
-    let dll = validate.then(Validator::default_path).flatten();
-    if validate {
-        Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
-        println!(
-            "validator    {}",
-            dll.as_ref()
-                .map_or("dxil.dll".into(), |p| p.display().to_string())
-        );
-    }
-    if pipelines {
-        Host::new(false).map_err(anyhow::Error::msg)?;
-    }
-    // `VICTORY_PAIRS=vs+ps,...`: a pipeline from each pair of emitted
-    // shaders (labels holding these texts); `vs+gs+ps` with a geometry
-    // shader between them (`ps` `stub`: one that reads nothing).
-    let pairs: Vec<(String, String)> = std::env::var("VICTORY_PAIRS")
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|p| p.split_once('+'))
-        .map(|(v, p)| (v.trim().to_owned(), p.trim().to_owned()))
-        .collect();
     // `VICTORY_TRANSLATE_NAMES=a,b`: only records whose label (offset and
     // name) holds one of these, to look at a few programs again without the
     // whole census.
@@ -574,7 +527,6 @@ pub fn run(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
-    let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
@@ -630,17 +582,8 @@ pub fn run(
                             list,
                             ..Tally::default()
                         };
-                        let mut checks = Checks {
-                            keep: (!pairs.is_empty()).then(|| kept.clone()),
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            translate(job, entry.path(), &seen, &mut t);
                         }
                         lock(&total).merge(t);
                     });
@@ -692,63 +635,8 @@ pub fn run(
          {} vertex values; exports {:?}, {} still f16 pairs)",
         t.io_raised, t.io_programs, t.interpolated, t.vertex_values, t.exports, t.compressed
     );
-    println!(
-        "DXIL         {} emitted of {} vertex and pixel programs; {} validated, {} pipelines",
-        t.emitted, t.emit_programs, t.validated, t.pipelines
-    );
-    println!(
-        "             {} emitted of {} compute programs; {} validated, {} pipelines",
-        t.cs_emitted, t.cs_programs, t.cs_validated, t.cs_pipelines
-    );
-    println!(
-        "             {} emitted of {} mesh programs; {} validated, {} pipelines",
-        t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
-    );
-    if t.gs_programs > 0 {
-        println!(
-            "             {} emitted of {} geometry programs; {} validated, {} pipelines",
-            t.gs_emitted, t.gs_programs, t.gs_validated, t.gs_pipelines
-        );
-    }
-    if t.es_programs > 0 {
-        println!(
-            "             {} emitted of {} export (Es) programs; {} validated, {} pipelines",
-            t.es_emitted, t.es_programs, t.es_validated, t.es_pipelines
-        );
-    }
-    if !pairs.is_empty() {
-        let host = Host::new(false).map_err(anyhow::Error::msg)?;
-        let kept = lock(&kept);
-        let find = |name: &str| kept.iter().find(|(l, _)| l.contains(name));
-        let stub = host::stub_ps();
-        for (v, p) in &pairs {
-            if let Some((g, p)) = p.split_once('+') {
-                let ps = match p.trim() {
-                    "stub" => Some(&stub),
-                    p => find(p).map(|(_, ps)| ps),
-                };
-                let made = match (find(v), find(g.trim()), ps) {
-                    (Some((_, vs)), Some((_, gs)), Some(ps)) => host
-                        .geometry_pipeline(vs, gs, ps)
-                        .map(|_| "pipeline created".to_owned())
-                        .unwrap_or_else(|e| e),
-                    _ => "not emitted".to_owned(),
-                };
-                println!("triple {v} + {g} + {p}: {made}");
-                continue;
-            }
-            let made = match (find(v), find(p)) {
-                (Some((_, vs)), Some((_, ps))) => if vs.stage == HwStage::Ms {
-                    host.mesh_pipeline(vs, ps)
-                } else {
-                    host.pipeline(vs, ps)
-                }
-                .map(|_| "pipeline created".to_owned())
-                .unwrap_or_else(|e| e),
-                _ => "not emitted".to_owned(),
-            };
-            println!("pair {v} + {p}: {made}");
-        }
+    for line in emission_lines(&t.emission) {
+        println!("{line}");
     }
     let mut lines = t.lines;
     lines.sort();
@@ -761,6 +649,21 @@ pub fn run(
         println!("  {n:>7}  {reason}  (e.g. {example})");
     }
     Ok(())
+}
+
+/// The report's lines on emission. Few titles have geometry and export
+/// programs: those lines are left out without any.
+fn emission_lines(emission: &[Emission]) -> Vec<String> {
+    EMIT_KINDS
+        .iter()
+        .zip(emission)
+        .enumerate()
+        .filter(|(i, (_, e))| *i < emit_kind(HwStage::Gs) || e.programs > 0)
+        .map(|(i, (kind, e))| {
+            let head = if i == 0 { "emitted" } else { "" };
+            format!("{head:<12} {} of {} {kind} programs", e.emitted, e.programs)
+        })
+        .collect()
 }
 
 /// The containers `--only` names, by [`only_key`].
@@ -791,13 +694,7 @@ fn only_key(line: &str) -> String {
     first.rsplit(['/', '\\']).next().unwrap_or(first).to_owned()
 }
 
-fn translate(
-    source: &Source,
-    path: &Path,
-    seen: &Mutex<HashSet<blake3::Hash>>,
-    t: &mut Tally,
-    checks: &mut Checks,
-) {
+fn translate(source: &Source, path: &Path, seen: &Mutex<HashSet<blake3::Hash>>, t: &mut Tally) {
     let example = || format!("{}{}", path.display(), source.label());
     let Some(bytes) = source.bytes() else {
         return t.fail("corrupt record".into(), example);
@@ -893,7 +790,7 @@ fn translate(
     let before: Option<BTreeMap<String, usize>> = dump
         .as_ref()
         .map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
+    translate_programs(&container, programs, &example, t);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -918,7 +815,6 @@ fn translate_programs(
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
     t: &mut Tally,
-    checks: &mut Checks,
 ) {
     for p in programs {
         t.programs += 1;
@@ -983,12 +879,15 @@ fn translate_programs(
                 };
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
-                    *counter(t, p.stage, 0) += 1;
+                    let kind = emit_kind(p.stage);
+                    t.emission[kind].programs += 1;
                     match emit::emit(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
-                            *counter(t, p.stage, 1) += 1;
-                            check(shader, t, checks, label);
+                            t.emission[kind].emitted += 1;
+                            if t.list {
+                                dump_emitted(&shader, label);
+                            }
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t
                             .fail(format!("emit: {what}"), || {
@@ -1063,123 +962,19 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     let _ = lock(out).write_all(line.as_bytes());
 }
 
-/// Validates an emitted shader if asked to.
-fn check(
-    mut shader: emit::HostShader,
-    t: &mut Tally,
-    checks: &mut Checks,
-    label: impl Fn() -> String,
-) {
-    if let Some(keep) = &checks.keep {
-        lock(keep).push((label(), shader.clone()));
-    }
-    // `VICTORY_EMIT_DUMP` with `--list`: every emitted shader as a file.
-    if t.list
-        && let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP")
-    {
-        let name: String = label()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let _ = std::fs::write(
-            format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
-            &shader.dxil,
-        );
-    }
-    if let Some((h, stub_ps)) = &checks.host {
-        let made = match shader.stage {
-            HwStage::Vs | HwStage::Es => h.pipeline(&shader, stub_ps).map(drop),
-            HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-            HwStage::Gs => host::stub_vs(&shader)
-                .and_then(|vs| h.geometry_pipeline(&vs, &shader, stub_ps).map(drop)),
-            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
-        };
-        match made {
-            Ok(()) => {
-                *counter(t, shader.stage, 3) += 1;
-                if t.list {
-                    t.lines.push(format!("{}  pipeline created", label()));
-                }
-            }
-            Err(e) => t.fail(format!("pipeline: {e}"), &label),
-        }
-    }
-    let Some(v) = checks.validator.as_mut() else {
+/// `VICTORY_EMIT_DUMP=<dir>` with `--list`: every emitted module as a file.
+fn dump_emitted(shader: &emit::HostShader, label: impl Fn() -> String) {
+    let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP") else {
         return;
     };
-    match v.validate(&mut shader.dxil) {
-        Ok(()) => {
-            *counter(t, shader.stage, 2) += 1;
-            if t.list {
-                t.lines.push(format!("{}  validated", label()));
-            }
-        }
-        Err(text) => {
-            let first = text
-                .lines()
-                .find(|l| l.contains("error"))
-                .unwrap_or(text.lines().next().unwrap_or(""))
-                .to_owned();
-            if let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP") {
-                let n = t
-                    .failed
-                    .get(&format!("validator: {first}"))
-                    .map_or(0, |f| f.0);
-                if n < 3 {
-                    let name = format!(
-                        "{dir}/{}_{n}",
-                        first
-                            .chars()
-                            .filter(char::is_ascii_alphanumeric)
-                            .take(40)
-                            .collect::<String>()
-                    );
-                    let _ = std::fs::write(format!("{name}.dxil"), &shader.dxil);
-                    let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
-                }
-            }
-            t.fail(format!("validator: {first}"), label);
-        }
-    }
-}
-
-/// Emission counts of `stage`'s kind: 0 programs, 1 emitted, 2 validated,
-/// 3 pipelines.
-fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
-    let [a, b, c, d] = match stage {
-        HwStage::Cs => [
-            &mut t.cs_programs,
-            &mut t.cs_emitted,
-            &mut t.cs_validated,
-            &mut t.cs_pipelines,
-        ],
-        HwStage::Ms => [
-            &mut t.ms_programs,
-            &mut t.ms_emitted,
-            &mut t.ms_validated,
-            &mut t.ms_pipelines,
-        ],
-        HwStage::Gs => [
-            &mut t.gs_programs,
-            &mut t.gs_emitted,
-            &mut t.gs_validated,
-            &mut t.gs_pipelines,
-        ],
-        HwStage::Es => [
-            &mut t.es_programs,
-            &mut t.es_emitted,
-            &mut t.es_validated,
-            &mut t.es_pipelines,
-        ],
-        _ => [
-            &mut t.emit_programs,
-            &mut t.emitted,
-            &mut t.validated,
-            &mut t.pipelines,
-        ],
-    };
-    [a, b, c, d].into_iter().nth(k).expect("0 to 3")
+    let name: String = label()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let _ = std::fs::write(
+        format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
+        &shader.dxil,
+    );
 }
 
 fn tally_io(r: &io::Io, t: &mut Tally) {
@@ -1335,8 +1130,35 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
-mod warm_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn emission_is_reported_by_kind_and_merged_across_threads() {
+        let count = |programs, emitted| Emission { programs, emitted };
+        let mut t = Tally::default();
+        for (stage, e) in [
+            (HwStage::Vs, count(5, 4)),
+            (HwStage::Cs, count(3, 3)),
+            (HwStage::Es, count(2, 1)),
+        ] {
+            let mut other = Tally::default();
+            other.emission[emit_kind(stage)] = e;
+            t.merge(other);
+        }
+        let mut more = Tally::default();
+        more.emission[emit_kind(HwStage::Ps)] = count(1, 1);
+        t.merge(more);
+        assert_eq!(
+            emission_lines(&t.emission),
+            [
+                "emitted      5 of 6 vertex and pixel programs",
+                "             3 of 3 compute programs",
+                "             0 of 0 mesh programs",
+                "             1 of 2 export (Es) programs",
+            ]
+        );
+    }
 
     #[test]
     fn a_lists_hashes_come_in_order_of_first_appearance() {

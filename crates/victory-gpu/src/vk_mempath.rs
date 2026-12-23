@@ -2,9 +2,8 @@
 //! `vk/mem-path-design-2026-12-03.md`; the pure part is
 //! `victory_vk::mempath`): the card buffers and heap slots that the translated
 //! shaders of the memory-directory path read (`victory_shader::emit::SLOT_MEMORY`,
-//! `SLOT_FAULTS`, `USER_MEMORY_BASE`). The D3D12 host's `memory.rs` does this
-//! with host copies; under vk the title memory is already on the card, in the
-//! arenas of the address table, so:
+//! `SLOT_FAULTS`, `USER_MEMORY_BASE`). The title memory is already on the
+//! card, in the arenas of the address table, so:
 //!
 //! - the **directory** (16 MiB, host-visible) is filled from the range table
 //!   whenever the backend's `AddrTable` snapshot changes (`Arc::ptr_eq`);
@@ -17,7 +16,7 @@
 //! Writes (phase 1, agreed with vk-mem 12-03): a stage that can store through
 //! the path names as GPU writes the 4 MiB windows around each title address
 //! its root arguments give (root views; root-constant pairs and 256-byte-unit
-//! constants, as the D3D12 host), clipped to the address's home. Phase 2 (the
+//! constants), clipped to the address's home. Phase 2 (the
 //! shader's own list of written pages, claimed after the list ran with
 //! vk-mem's `Engine::claim_written`) replaces it.
 
@@ -33,7 +32,7 @@ use victory_vk::desc::{BufferDesc, NULL_VIEW_SLOT};
 use victory_vk::device::Buf;
 use victory_vk::mempath::{FillStats, MEMORY_FAULTS, MEMORY_PAGES, PAGE, RUN, Windows, fill};
 
-/// The window around a named address (as the D3D12 host's `CELL`).
+/// The window around a named address.
 const CELL: u64 = 4 << 20;
 
 /// What a call binds.
@@ -191,9 +190,17 @@ pub(crate) fn log_at_crash() {
 /// (a crash's address can be looked up against them).
 pub(crate) fn say_named(windows: &[Range], shader: &str) {
     static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if FULL.load(Relaxed) {
+        return;
+    }
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     for r in windows {
-        if seen.len() >= 64 || seen.contains(&r.start) {
+        if seen.len() >= 64 {
+            FULL.store(true, Relaxed);
+            return;
+        }
+        if seen.contains(&r.start) {
             continue;
         }
         seen.push(r.start);
@@ -354,16 +361,14 @@ impl State {
 /// up to date with `table`, the copies' views in the heap. `None` if the
 /// buffers cannot be made (the call is then skipped).
 pub(crate) fn ready(b: &Backend, table: &mut Arc<AddrTable>) -> Option<Ready> {
-    let fresh = STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_none_or(|s| !s.seen.as_ref().is_some_and(|t| Arc::ptr_eq(t, table)));
-    if fresh {
-        // Outside the lock: the arena glue's hook imports memory.
-        bind_homes(b, table);
-    }
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let filled = |s: &State| s.seen.as_ref().is_some_and(|t| Arc::ptr_eq(t, table));
+    if !guard.as_ref().is_some_and(filled) {
+        // Outside the lock: the arena glue's hook imports memory.
+        drop(guard);
+        bind_homes(b, table);
+        guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    }
     if guard.is_none() {
         *guard = State::new(b);
     }
@@ -410,7 +415,7 @@ fn bind_homes(b: &Backend, table: &mut Arc<AddrTable>) {
     }
 }
 
-/// The title addresses a call's root arguments give (the D3D12 host's rule):
+/// The title addresses a call's root arguments give:
 /// root views; a root constant followed by one of 1..=0xFF (bits 32-39) with
 /// the first at least 64 KiB; a root constant at least 2^24 taken in 256-byte
 /// units.

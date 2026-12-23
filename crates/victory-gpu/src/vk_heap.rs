@@ -1,4 +1,4 @@
-//! Title-visible memory under the Vulkan backend (`VICTORY_BACKEND=vk`):
+//! Title-visible memory under the Vulkan backend:
 //! package WP-M18 (vk-mem). Spec: victory-notes/vk/mem-M18-high-band.md.
 //!
 //! # Why
@@ -28,7 +28,7 @@
 //!
 //! Nothing under vk fed the engine's write log with the CPU's writes to
 //! class A memory (only DirectStorage and copy-back call `Engine::record`;
-//! the D3D12 write watch doesn't run), so a texture whose source bytes are
+//! nothing else asks the write watch there), so a texture whose source bytes are
 //! class A never learned they changed. The `Other` region (where textures
 //! live) is reserved with `MEM_WRITE_WATCH`, and so is every reservation xmem
 //! places for the title (WP-M20a: run 1120's intro-movie planes live in the
@@ -51,9 +51,8 @@
 //! seen one sweep late, never lost. Knobs: `VICTORY_VK_HARVEST_COLD_MS=0`
 //! (no thread; every `VICTORY_VK_HARVEST_COLD_EVERY`-th pass reads all, 8 by
 //! default, 1 = every pass, no tiers), `VICTORY_VK_HARVEST_GAP_MB` (the gap that
-//! splits a span, 64). Nothing else reads these dirty
-//! bits under vk (checked 12-03: no `vk*` module calls `watch.rs`, whose walks
-//! are D3D12's, except `descriptor.rs`'s tracker of the title's placed
+//! splits a span, 64). Nothing else reads these dirty bits (`crate::watch`
+//! asks for one caller, `descriptor.rs`'s tracker of the title's placed
 //! shader-visible descriptor heaps, which are class B placeholders, never a
 //! texture's source; victory-mem's `written_pages` has test callers only), so
 //! the reset is ours.
@@ -190,26 +189,7 @@ pub(crate) struct HeapCounters {
     pub harvest_pages: u64,
 }
 
-/// Where a title allocation path gets its memory under vk (`route`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Path {
-    /// `XMemAllocDefault`, the general path, with the title's allocation
-    /// `attributes` and the purpose a caller set on this thread
-    /// ([`with_purpose`]: `for_resource` around the title's hook).
-    XMemAllocDefault {
-        attributes: u64,
-        purpose: Option<Purpose>,
-    },
-    /// `XMemAllocDefault` with the 32-bit attribute (an `XMemVirtualAlloc`).
-    XMemAlloc32Bit,
-    /// `create_heap`'s `Memory::new`.
-    CreateHeap,
-    /// `allocate_upload`.
-    AllocateUpload,
-    /// Descriptor heap memory (`Memory::zeroed`): the card reads vk's own.
-    DescriptorHeap,
-}
-
+/// Where a title allocation gets its memory ([`route`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
     /// From the region, for this purpose.
@@ -235,28 +215,19 @@ pub(crate) fn is_graphics_type(memory_type: u32) -> bool {
 /// Bit 33 of the attributes: a 32-bit address (an `XMemVirtualAlloc`).
 const ADDRESS_32BIT: u64 = 1 << 33;
 
-/// Which paths use the region: only memory the card can name, and only under
-/// vk. `XMemAllocDefault` is most of the title's CPU heap, which the card
-/// never sees: it takes the region only for a caller that says what it is for
-/// ([`with_purpose`]: `for_resource`), or when the attributes name a graphics
-/// memory type (then `Other`: written by the CPU, perhaps textures'). All the
-/// rest stays in the Rust heap.
-pub(crate) fn route(path: Path, vk: bool) -> Route {
-    if !vk {
-        return Route::Rust;
-    }
-    match path {
-        Path::XMemAllocDefault {
-            attributes,
-            purpose,
-        } => match purpose {
-            _ if attributes & ADDRESS_32BIT != 0 => Route::Rust,
-            Some(p) => Route::Region(p),
-            None if is_graphics_type(memory_type(attributes)) => Route::Region(Purpose::Other),
-            None => Route::Rust,
-        },
-        Path::CreateHeap | Path::AllocateUpload => Route::Region(Purpose::Buffer),
-        Path::XMemAlloc32Bit | Path::DescriptorHeap => Route::Rust,
+/// Where an `XMemAllocDefault` (the general path) with these `attributes`
+/// goes; `purpose`: what a caller set on this thread ([`with_purpose`]:
+/// `for_resource` around the title's hook). Only memory the card can name uses
+/// the region: most of this path is the title's CPU heap, which the card never
+/// sees, so it takes a caller that says what it is for, or attributes that
+/// name a graphics memory type (then `Other`: written by the CPU, perhaps
+/// textures'). All the rest stays in the Rust heap.
+pub(crate) fn route(attributes: u64, purpose: Option<Purpose>) -> Route {
+    match purpose {
+        _ if attributes & ADDRESS_32BIT != 0 => Route::Rust,
+        Some(p) => Route::Region(p),
+        None if is_graphics_type(memory_type(attributes)) => Route::Region(Purpose::Other),
+        None => Route::Rust,
     }
 }
 
@@ -805,7 +776,7 @@ impl Heap {
     /// (and over nothing else), one call per reservation span, and marks the
     /// textures over the written pages dirty (the engine reports them at the
     /// next submission). A texture is hot from its creation and for
-    /// [`Tiers::hot`] passes after each find. Every [`Tiers::cold_every`]-th
+    /// `VICTORY_VK_HARVEST_HOT` passes after each find. Every `cold_every`-th
     /// pass reads all textures instead (0: never; the background sweep,
     /// [`Heap::sweep_cold`], does that). If the sweep is reading, this pass
     /// is skipped (counted): it would wait for the sweep's call. Returns the
@@ -882,7 +853,7 @@ impl Heap {
         (out, w.pages)
     }
 
-    /// [`Heap::own_write`] over several ranges at once (a list's landings,
+    /// `write` over several ranges at once (a list's landings,
     /// `crate::vk_texback`): one hold of the pass lock, `write` writes them
     /// all, then the pages that hold any of them are read and reset once
     /// each. What lies inside any range is dropped; only what lies outside

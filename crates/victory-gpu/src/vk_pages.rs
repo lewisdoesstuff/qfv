@@ -1,4 +1,4 @@
-//! Page-mapping calls under the vk backend (`VICTORY_BACKEND=vk`, P2c,
+//! Page-mapping calls under the vk backend (P2c,
 //! `victory-notes/vk/p2-design-2026-12-02.md` D1).
 //!
 //! `CopyPageMappingsBatchX` changes the engine's page table at the call (xmem

@@ -1,5 +1,3 @@
-#![cfg(feature = "vk")]
-
 use std::ffi::CStr;
 use std::path::Path;
 

@@ -1,6 +1,6 @@
 [package]
 name = "victory-decode"
-description = "The console's GPU object encodings decoded to plain data, shared by the D3D12 and Vulkan paths (no platform types)."
+description = "The console's GPU object encodings decoded to plain data, for the Vulkan paths (no platform types)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

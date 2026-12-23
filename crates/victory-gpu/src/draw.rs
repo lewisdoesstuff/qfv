@@ -1,7 +1,6 @@
 //! The title's draw counters and the draw-side constants the Vulkan recorder
 //! shares: the draws recorded ([`drawn`]), the early texture budgets and the
-//! pixel shaders of the decoration bake. The D3D12 draw state that used to
-//! live here went with the D3D12 host (Cleanup Stage 2).
+//! pixel shaders of the decoration bake.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
