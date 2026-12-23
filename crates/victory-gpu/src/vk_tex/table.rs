@@ -199,6 +199,13 @@ impl Textures {
             }
         }
         self.drain_dead();
+        // Nearly every ask: each target a draw binds and each copy's texture.
+        // The mirror has a key only while its slot is `Ready` (both change
+        // under the table's lock), and the release hook's walk holds that lock
+        // batch by batch meanwhile.
+        if let Some(a) = self.lookup(&key) {
+            return Ok(a);
+        }
         // Under the table lock: the slot only. The creation itself runs in
         // the cell's initialiser with no lock held; threads that asked for
         // the same key meanwhile block on the cell (`OnceLock`).

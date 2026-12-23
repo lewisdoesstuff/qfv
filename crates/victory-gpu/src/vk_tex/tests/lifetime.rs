@@ -425,3 +425,24 @@ fn the_engines_and_the_policys_forgets_are_idempotent() {
     policy.forget(TextureId(99));
     assert_eq!(engine.textures.len(), 1);
 }
+
+/// Recording asks for each target and copy texture again and again: one that
+/// is there comes with the table's lock held elsewhere (the release hook's
+/// walk), and it is the one every other lookup finds.
+#[test]
+fn a_texture_already_made_is_found_without_the_tables_lock() {
+    let (t, card) = setup();
+    let a = make(&t, 1);
+    let table = t.table.lock().unwrap();
+    let t2 = t.clone();
+    let again = within("get_or_create of a live texture", move || make(&t2, 1));
+    drop(table);
+    assert!(Arc::ptr_eq(&a, &again));
+    assert_eq!(t.counters().created, 1);
+    // Released, the key makes a new one.
+    drop(again);
+    assert!(t.release(&key(1), || {}, || {}, || {}));
+    let fresh = make(&t, 1);
+    assert_ne!(fresh.texture_id(), a.texture_id());
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
