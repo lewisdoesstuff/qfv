@@ -82,16 +82,16 @@ pub mod window_mode;
 /// diagnostics builds; off in others): whether it is on.
 pub fn pool_census_on() -> bool {
     #[cfg(all(windows, feature = "diagnostics"))]
-    return poolcensus::on();
+    return reservations::census_on();
     #[cfg(not(all(windows, feature = "diagnostics")))]
     false
 }
 
 /// The census's class of the title's reservation at `at`
-/// (`poolcensus::class_of`).
+/// (`reservations::class_of`).
 pub fn pool_census_class(at: usize) -> usize {
     #[cfg(all(windows, feature = "diagnostics"))]
-    return poolcensus::class_of(writeback::protection_of(at));
+    return reservations::class_of(at);
     #[cfg(not(all(windows, feature = "diagnostics")))]
     {
         let _ = at;
@@ -546,28 +546,16 @@ pub mod trace;
 #[cfg(windows)]
 mod cpu_split;
 mod gpu_class;
-pub mod io_meter;
-pub mod list;
-pub mod object;
-#[cfg(windows)]
-mod res_meter;
-#[cfg(windows)]
-mod stats;
-#[cfg(windows)]
-mod stats_draw;
-mod thread_list;
-// S4, lazy copy-back by ownership (inplace/S4.md), behind
-// VICTORY_LAZY_BACK.
-mod alloc_free;
 #[cfg(windows)]
 mod hang;
+pub mod io_meter;
+pub mod list;
 #[cfg(windows)]
 mod memory_second;
+pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
 mod plaincopy;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod poolcensus;
 #[cfg(windows)]
 mod profile;
 pub mod query;
@@ -576,6 +564,10 @@ pub mod queue;
 mod readback_probe;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod reload;
+#[cfg(windows)]
+mod res_meter;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod reservations;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -583,7 +575,12 @@ mod safe_copy;
 #[cfg(windows)]
 pub mod shader_cache;
 pub mod signature;
+#[cfg(windows)]
+mod stats;
+#[cfg(windows)]
+mod stats_draw;
 mod switches;
+mod thread_list;
 /// `VICTORY_MEM_SNAPSHOT`: address-space walks and their differences (Wave 5).
 #[cfg(windows)]
 mod va_snapshot;
@@ -621,14 +618,11 @@ mod watch;
 #[cfg(windows)]
 pub use resource::set_physical_pages_of;
 #[cfg(windows)]
-pub use title_mem::title_memory_view;
-#[cfg(windows)]
 pub use watch::{
-    Remapping, Writing as KernelWrite, lock_waits, set_title_alias_writer, title_memory_committed,
-    title_memory_reading, title_memory_remap_counted, title_memory_remapped,
-    title_memory_remapping, title_memory_reserved, title_memory_reserved_to, title_memory_written,
-    title_pages_written, writing as kernel_will_write,
-    writing_scatter as kernel_will_write_scatter, writing_vk_only as kernel_will_write_vk,
+    Remapping, Writing as KernelWrite, title_memory_committed, title_memory_reading,
+    title_memory_remapped, title_memory_remapping, title_memory_reserved, title_memory_written,
+    writing as kernel_will_write, writing_scatter as kernel_will_write_scatter,
+    writing_vk_only as kernel_will_write_vk,
 };
 /// Ends the vk engine's part of the overlapped reads that have completed
 /// (WP-M20e; called at every title entry point and every new kernel write).

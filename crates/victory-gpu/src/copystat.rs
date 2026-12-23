@@ -951,15 +951,6 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesOnce as usize],
         c[C::TableBuffersLeft as usize],
     );
-    let [together, written, mapped, unguarded] =
-        [0, 1, 2, 3].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
-    tracing::info!(
-        "guards over several views of a page, since the start: {together} blocks guarded with their other views, \
-         {written} blocks made not clean by a write through another view, {mapped} views guarded as they were mapped, \
-         {unguarded} times another view could not be guarded (its pages left not clean); by runs          (VICTORY_GUARD_ALIAS_RUNS): {} calls to Windows for {} blocks",
-        crate::watch::ALIAS_RUNS[0].load(std::sync::atomic::Ordering::Relaxed),
-        crate::watch::ALIAS_RUNS[1].load(std::sync::atomic::Ordering::Relaxed),
-    );
     // Where the wall clock of a frame goes: the phases of a frame, the
     // processor time of the whole process, and what each submitting and
     // recording thread did.
@@ -1133,17 +1124,7 @@ pub(crate) fn log(frames: f64) {
         }
     }
     drop(samples);
-    tracing::info!(
-        "  write-watch askings per frame that failed in the kernel: {:.0}; not made because the range \
-         is known guarded view memory: {:.0} (VICTORY_VIEW_ASK=1 asks the kernel anyway); such ranges left \
-         out of the submissions' askings ahead: {:.0}",
-        c[C::WatchFailed as usize],
-        c[C::WatchKnownView as usize],
-        crate::watch::AHEAD_VIEWS.swap(0, Relaxed) as f64 / frames,
-    );
-    crate::watch::lazy_line(frames);
     crate::descriptor::view_at_line(frames);
-    crate::watch::fault_waits::line(frames);
     tracing::info!(
         "  stale pages an asking copied, per frame: {:.1} MB of pages taken whole; pages only partly in the range (copied in          part, left stale): {:.0} the first time since written, {:.1} MB, and {:.1} MB again since (#3289's case); refreshes          widened to whole pages by {:.1} MB (VICTORY_REFRESH_WHOLE_PAGES)",
         c[C::TakenWholeBytes as usize] / 1e6,

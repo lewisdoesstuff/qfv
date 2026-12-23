@@ -217,15 +217,11 @@ impl Meter {
         crate::gpu_class::apply();
         // The processor's time by thread group (release builds too).
         crate::cpu_groups::line(frames);
-        crate::watch::free_line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::watch::lockmeter::line(frames);
         crate::memory_second::line();
         vk_card_idle_sync();
         card_clock_line(frames, ms);
         crate::plaincopy::line(frames);
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
-            crate::writeback::line(self.logged.elapsed().as_secs_f64());
             self.logged = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             tracing::info!(

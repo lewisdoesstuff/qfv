@@ -28,7 +28,7 @@
 //!
 //! Nothing under vk fed the engine's write log with the CPU's writes to
 //! class A memory (only DirectStorage and copy-back call `Engine::record`;
-//! the D3D12 write watch doesn't run), so a texture whose source bytes are
+//! nothing else asks the write watch there), so a texture whose source bytes are
 //! class A never learned they changed. The `Other` region (where textures
 //! live) is reserved with `MEM_WRITE_WATCH`, and so is every reservation xmem
 //! places for the title (WP-M20a: run 1120's intro-movie planes live in the
@@ -51,9 +51,8 @@
 //! seen one sweep late, never lost. Knobs: `VICTORY_VK_HARVEST_COLD_MS=0`
 //! (no thread; every `VICTORY_VK_HARVEST_COLD_EVERY`-th pass reads all, 8 by
 //! default, 1 = every pass, no tiers), `VICTORY_VK_HARVEST_GAP_MB` (the gap that
-//! splits a span, 64). Nothing else reads these dirty
-//! bits under vk (checked 12-03: no `vk*` module calls `watch.rs`, whose walks
-//! are D3D12's, except `descriptor.rs`'s tracker of the title's placed
+//! splits a span, 64). Nothing else reads these dirty bits (`crate::watch`
+//! asks for one caller, `descriptor.rs`'s tracker of the title's placed
 //! shader-visible descriptor heaps, which are class B placeholders, never a
 //! texture's source; victory-mem's `written_pages` has test callers only), so
 //! the reset is ours.

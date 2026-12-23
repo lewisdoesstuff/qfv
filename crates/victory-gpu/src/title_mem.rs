@@ -51,22 +51,7 @@ fn read_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;
-    #[cfg(feature = "diagnostics")]
-    let began = std::time::Instant::now();
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
-    let read = unsafe {
-        ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0
-    };
-    #[cfg(feature = "diagnostics")]
-    crate::watch::lockmeter::kernel(2, began);
-    read
-}
-
-/// The runtime mapped `[at, at + len)` as a view of `section` from `offset`
-/// on. Call after [`crate::title_memory_remapped`] of the range. The guards
-/// learn which addresses show the same pages.
-#[cfg(windows)]
-pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
-    crate::watch::view_mapped(at, len, section, offset);
+    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }
 }

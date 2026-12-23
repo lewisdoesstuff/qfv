@@ -6,10 +6,9 @@
 //!
 //! # Design, briefly
 //!
-//! - **Record from process start.** The call sites that already tell the
-//!   D3D12 side about the title's memory (`watch::title_memory_reserved`,
-//!   `watch::title_memory_committed`, `vram_home::reserve`) also feed this
-//!   module, under vk only. Every reservation (`at`, `len`, `protect`,
+//! - **Record from process start.** The runtime's word of the title's memory
+//!   (`watch::title_memory_reserved`, `watch::title_memory_committed`,
+//!   `vram_home::reserve`) feeds this module. Every reservation (`at`, `len`, `protect`,
 //!   `kind`, committed runs) goes into [`Arenas`]'s table whether or not the
 //!   engine exists yet; [`Arenas::attach`] (from `on_vk_engine`, which fires
 //!   late: at the first `host()` call) replays the table.
@@ -71,9 +70,9 @@
 //!
 //! # Call sites
 //!
-//! Each is a minimal `if vk { vk_arenas::… }` in front of the D3D12 code
-//! (watch.rs `title_memory_reserved` / `title_memory_committed`,
-//! vram_home.rs `reserve`, xmem.rs's placeholder window and refusal through
+//! Each is a minimal `if active() { vk_arenas::… }` (watch.rs
+//! `title_memory_reserved` / `title_memory_committed`, vram_home.rs
+//! `reserve`, xmem.rs's placeholder window and refusal through
 //! `vk_placeholder_window` / `vk_placeholder_refused` in lib.rs).
 
 use std::collections::{BTreeMap, HashMap, HashSet};

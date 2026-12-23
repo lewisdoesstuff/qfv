@@ -1,8 +1,7 @@
 use super::*;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_WRITE, GetWriteWatch, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE,
-    MEM_RESERVE, MapViewOfFile, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-    UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualProtect,
+    GetWriteWatch, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS,
+    PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
 };
 
 const K4: usize = 4096;
@@ -243,91 +242,6 @@ fn the_kernel_copy_sets_write_watch_bits_too() {
         );
     }
     assert_eq!(written(true), [1, 3]);
-}
-
-/// A pagefile section's view: view memory, which `crate::watch` guards.
-struct View {
-    at: usize,
-}
-
-impl View {
-    fn new(len: usize) -> View {
-        // SAFETY: a fresh pagefile section; the view keeps it alive.
-        let at = unsafe {
-            let section = CreateFileMappingW(
-                -1isize as _,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                0,
-                len as u32,
-                std::ptr::null(),
-            );
-            assert!(!section.is_null());
-            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len);
-            windows_sys::Win32::Foundation::CloseHandle(section);
-            view.Value as usize
-        };
-        assert_ne!(at, 0);
-        View { at }
-    }
-}
-
-impl Drop for View {
-    fn drop(&mut self) {
-        crate::watch::title_memory_remapped(self.at, 2 * crate::watch::PAGE);
-        // SAFETY: our view.
-        unsafe {
-            UnmapViewOfFile(
-                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: self.at as *mut _,
-                },
-            )
-        };
-    }
-}
-
-/// A copy into a block we guard (view memory, after a host copy took it)
-/// opens it through the guard handler and notes it written, as a title
-/// write does; while a title thread writes the same block, both writes
-/// land and the block is found written at the next look.
-#[test]
-fn a_copy_into_a_guarded_block_opens_it_like_a_title_write() {
-    assert!(on());
-    let block = crate::watch::PAGE;
-    let v = View::new(2 * block);
-    let (start, end) = (v.at, v.at + 2 * block);
-    // The first look guards both blocks.
-    crate::watch::writes(start, end, true).expect("a view");
-    let (asked, written) = crate::watch::writes(start, end, true).expect("a view");
-    assert!(
-        written.iter().all(|w| w.1 < asked),
-        "clean after the first look"
-    );
-    let src = vec![0x77u8; 300];
-    let title = std::thread::spawn(move || {
-        for i in 0..1000 {
-            // SAFETY: the title's view (faults open the guard).
-            unsafe { ((start + block + 4096 + (i % 64)) as *mut u8).write_volatile(0x11) };
-        }
-    });
-    for i in 0..200 {
-        // SAFETY: inside the view; a guard fault is taken by the handlers.
-        assert!(unsafe { copy((start + block - 150 + i % 7) as *mut u8, src.as_ptr(), 300) });
-    }
-    title.join().unwrap();
-    // SAFETY: inside the view.
-    unsafe {
-        assert_eq!(((start + block - 1) as *const u8).read(), 0x77);
-        assert_eq!(((start + block + 100) as *const u8).read(), 0x77);
-        assert_eq!(((start + block + 4096) as *const u8).read(), 0x11);
-    }
-    let (now, written) = crate::watch::writes(start, end, true).expect("a view");
-    let pages: Vec<usize> = written.iter().filter(|w| w.1 == now).map(|w| w.0).collect();
-    assert_eq!(
-        pages,
-        [start / block, start / block + 1],
-        "both blocks written"
-    );
 }
 
 /// Per-call cost against the kernel's copy, at the title copies' mean size

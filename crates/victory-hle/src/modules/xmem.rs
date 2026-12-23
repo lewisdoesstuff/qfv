@@ -784,8 +784,7 @@ fn virtual_alloc(
             alloc_event!(debug);
         }
     }
-    // Memory committed for the title: the GPU side's notes that blocks there
-    // are uncommitted go (`VICTORY_ABSENT_ONCE`).
+    // Memory committed for the title: the GPU side homes it for the card.
     if !at.is_null() && kind & MEM_COMMIT != 0 {
         // Windows rounds a fixed commit's address down to a page. The
         // caller's last byte can be in the next 64 KiB watch block.
@@ -1266,7 +1265,7 @@ static MAP_CUTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
 /// which opens it); or, for an unmap, nothing shows there. Before, the view
 /// holding the page was unmapped whole and mapped again (the rest of it
 /// too, if larger; four system calls a one-page view), with every notice of
-/// new contents (texture marks, guards dropped, acceleration structures
+/// new contents (texture marks, read-backs dropped, acceleration structures
 /// evicted) for bytes that did not change. Microbench (1,000 one-page
 /// calls, `serial_remap_opt_microbench_1000_remaps`): 33 -> 2.1 us a call.
 ///
@@ -1739,8 +1738,8 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
 /// now, byte for byte, as runs (address, bytes) in address order: a write
 /// to the pages through a view of our own ([`page_window`],
 /// [`write_physical`]) lands there too, and nothing that watches those
-/// addresses sees it (the GPU side's guards fault only on a write at the
-/// guarded address itself). Empty if no view shows them. Byte for byte,
+/// addresses sees it (the memory engine's guards fault only on a write at
+/// the guarded address itself). Empty if no view shows them. Byte for byte,
 /// not by whole pages: the title packs several small textures into one
 /// page and fills each with a request of its own.
 pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
@@ -1832,10 +1831,9 @@ fn merge_spans(mut pieces: Vec<(usize, usize, usize)>) -> Vec<(usize, usize, usi
 }
 
 /// Bytes `[offset, offset + len)` of `pages` have been written through a
-/// view of our own: the GPU side is told at every title address that
-/// shows them (`victory_gpu::title_memory_written`; what it does with it
-/// is `VICTORY_PAGE_WRITES`' to say, and it counts either way). Call when
-/// the bytes are there, and without the page table's lock ([`shown_at`]
+/// view of our own: the memory engine is told of the pages, and the GPU
+/// side at every title address that shows them
+/// (`victory_gpu::title_memory_written`). Call when the bytes are there, and without the page table's lock ([`shown_at`]
 /// takes and leaves it).
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     let _up = ceiling::raise();
@@ -1844,7 +1842,7 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     // The vk backend's memory engine, when there is one.
     engine::written(pages, offset, len);
     for (at, bytes) in shown_at(pages, offset, len) {
-        victory_gpu::title_memory_written(at, bytes, true);
+        victory_gpu::title_memory_written(at, bytes);
     }
 }
 
@@ -1993,7 +1991,7 @@ impl Written {
             }
         }
         for (at, bytes) in runs {
-            victory_gpu::title_memory_written(at, bytes, true);
+            victory_gpu::title_memory_written(at, bytes);
         }
     }
 }
@@ -2809,7 +2807,7 @@ fn physical_pages_of(address: usize, len: usize, out: &mut Vec<(usize, usize)>) 
 
 pub(crate) fn module() -> HleModule {
     victory_gpu::set_physical_pages_of(physical_pages_of);
-    // The vk backend's memory engine, once it exists (never, with D3D12).
+    // The vk backend's memory engine, once it exists.
     engine::register();
     // A capture's view of title memory (`VICTORY_TRACE_OUT`).
     trace::register();

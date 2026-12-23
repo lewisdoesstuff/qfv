@@ -111,15 +111,6 @@ pub fn export_defaults(series_s: bool) {
         // SAFETY: same single-threaded startup window as above.
         unsafe { std::env::set_var(k, v) };
     }
-    // The title's cache-line write-backs are not recorded unless asked for:
-    // nothing on the Vulkan path reads the record (saves ~98k hook calls/s,
-    // runs 2050..2094).
-    for k in ["VICTORY_CLWB_RECORD", "VICTORY_CLWB_DIRTY"] {
-        if get(k).is_none() {
-            // SAFETY: same single-threaded startup window as above.
-            unsafe { std::env::set_var(k, "0") };
-        }
-    }
     // The bench kit's names and defaults, last: they read what is set now.
     for (k, v, why) in compat(&|k| std::env::var(k).ok(), series_s) {
         // SAFETY: same single-threaded startup window as above.

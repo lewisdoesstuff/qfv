@@ -2,10 +2,10 @@
 //!
 //! The kernel's write into a read-only page fails (ERROR_NOACCESS) instead of
 //! faulting into our handler, and the title's synchronous reads retry a failed
-//! `ReadFile` forever. Under vk the guards are the engine's (texture sources,
-//! CPU watches, a backed page's write guard), not the D3D12 `watch.rs`'s, so
-//! `watch::writing` (which `ReadFile` calls first) tells the engine too:
-//! [`begin`] is `Engine::kernel_will_write`, [`VkWrite::end`] is
+//! `ReadFile` forever. The guards are the engine's (texture sources, CPU
+//! watches, a backed page's write guard), so `watch::writing` (which
+//! `ReadFile` calls first) tells the engine: [`begin`] is
+//! `Engine::kernel_will_write`, dropping its [`VkWrite`] is
 //! `Engine::kernel_wrote` (units opened and held, then the bytes are
 //! announced; the order and what a pin holds are in victory-mem's
 //! `guard/watch.rs`).
@@ -140,7 +140,7 @@ impl VkWrite {
 }
 
 /// Announces the kernel write of each `(address, length)` to the vk engine,
-/// if there is one (never makes the backend). `None` under D3D12.
+/// if there is one (never makes the backend).
 pub(crate) fn begin(spans: &[(usize, usize)]) -> Option<VkWrite> {
     reap_done();
     let backend = crate::backend::vk_if_made()?;
