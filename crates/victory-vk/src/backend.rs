@@ -1428,9 +1428,15 @@ impl Backend {
                     "no device-local memory type for menu image".into(),
                 ));
             };
-            let alloc = vk::MemoryAllocateInfo::default()
-                .allocation_size(req.size)
-                .memory_type_index(ty);
+            let mut prio = vk::MemoryPriorityAllocateInfoEXT::default();
+            let alloc = crate::vram::with_priority(
+                &self.dev,
+                vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                &mut prio,
+                crate::vram::Site::Scratch,
+            );
             let memory = match self.dev.device.allocate_memory(&alloc, None) {
                 Ok(m) => m,
                 Err(r) => {

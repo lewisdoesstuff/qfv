@@ -7,14 +7,17 @@
 //! reads at ~22 GB/s against ~180. Nothing of Vulkan's says so:
 //! `VK_EXT_memory_budget` and DXGI count the allocation as before.
 //!
-//! **Why it never ended** (playtest 12-23, 4 h: a cutscene took usage from
+//! **Why it lasted** (playtest 12-23, 4 h: a cutscene took usage from
 //! 14.5 to 14.9 GB, frames went from 28 to 130 ms and stayed at ~90 after a
 //! save was loaded and usage was back at 14.0; `mem::wddm_probe` repeats it):
 //!
-//! 1. VidMm hardly ever moves a demoted allocation back. With 1.5 GB free on
-//!    the card the probe's 544 MB of demoted blocks came back at ~4 MB a
-//!    second; setting their priority again does nothing. A **new** allocation
-//!    goes to the card at once: 448 MB made again and copied took 108 ms.
+//! 1. VidMm brings demoted memory back in its own time, and only with a lot
+//!    of room. Measured: 1.1 GB in 11 s with 2.5 GB free in the game (run
+//!    2586), ~4 MB a second with 1.5 GB free in the probe, nothing in 13 s
+//!    with 0.2-0.35 GB free (the playtest's case: usage stayed within 0.3 GB
+//!    of the budget for its four minutes). Setting the priority again does
+//!    nothing. A **new** allocation goes to the card at once: 448 MB made
+//!    again and copied took 108 ms.
 //! 2. The budget is not the line. The memory the driver keeps for itself
 //!    (~300 MB here: the swapchain's, DLSS's) is in no usage figure, so
 //!    the card was full ~100 MB *under* the budget, and everything that
@@ -309,7 +312,8 @@ impl Pace {
 /// `VICTORY_VK_SPIKE_TEST=<start s>:<MB>:<hold s>[,...]` (tests; off): card
 /// memory of the highest priority taken `start` seconds after the backend
 /// was made and given back `hold` seconds later: a cutscene's spike, at
-/// will. With the recovery off the watch still runs then, and only says what
+/// will. Several may overlap (one that goes soon and one that stays leave
+/// the card with little room). With the recovery off the watch still runs then, and only says what
 /// it sees.
 fn spikes(v: &str) -> Vec<(u64, u64, u64)> {
     v.split(',')
@@ -400,8 +404,9 @@ struct Worker {
     /// When the demotion in progress was first seen, and its most bytes.
     since: Option<(Instant, u64)>,
     spikes: Vec<(u64, u64, u64)>,
-    /// The spike test's memory, and when it goes (seconds since `began`).
-    spike: Option<(u64, Vec<crate::device::Buf>)>,
+    /// The spike test's memory, each with when it goes (seconds since
+    /// `began`).
+    held: Vec<(u64, Vec<crate::device::Buf>)>,
     began: Instant,
 }
 
@@ -423,7 +428,7 @@ impl Worker {
             spikes: std::env::var("VICTORY_VK_SPIKE_TEST")
                 .map(|v| spikes(&v))
                 .unwrap_or_default(),
-            spike: None,
+            held: Vec::new(),
             began: Instant::now(),
         }
     }
@@ -717,14 +722,11 @@ impl Worker {
 
     fn spike_tick(&mut self) {
         let at = self.began.elapsed().as_secs();
-        if self.spike.as_ref().is_some_and(|s| at >= s.0) {
-            self.spike_end("given back");
-        }
-        if self.spike.is_none()
-            && let Some(i) = self
-                .spikes
-                .iter()
-                .position(|&(start, _, hold)| (start..start + hold).contains(&at))
+        self.spike_end(at);
+        while let Some(i) = self
+            .spikes
+            .iter()
+            .position(|&(start, _, hold)| (start..start + hold).contains(&at))
         {
             let (start, mb, hold) = self.spikes.remove(i);
             let mut held = Vec::new();
@@ -757,13 +759,17 @@ impl Worker {
             if let Ok(e) = r {
                 let _ = self.submit.wait_epoch(e, WAIT_NS);
             }
-            self.spike = Some((start + hold, held));
+            self.held.push((start + hold, held));
         }
     }
 
-    fn spike_end(&mut self, what: &str) {
-        if let Some((_, held)) = self.spike.take() {
-            tracing::warn!(mb = held.len() * 64, "vk spike test: card memory {what}");
+    /// Gives back the spikes whose time is up at `at` seconds.
+    fn spike_end(&mut self, at: u64) {
+        for (_, held) in self.held.extract_if(.., |h| at >= h.0) {
+            tracing::warn!(
+                mb = held.len() * 64,
+                "vk spike test: card memory given back"
+            );
             for b in &held {
                 self.dev.free(b);
             }
@@ -771,7 +777,7 @@ impl Worker {
     }
 
     fn end(&mut self) {
-        self.spike_end("given back at the end");
+        self.spike_end(u64::MAX);
     }
 }
 

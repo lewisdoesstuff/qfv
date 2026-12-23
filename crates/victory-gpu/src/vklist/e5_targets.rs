@@ -190,10 +190,12 @@ fn image(
         return Err("no device-local memory type");
     };
     let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let mut prio = vk::MemoryPriorityAllocateInfoEXT::default();
     let ai = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size)
         .memory_type_index(ty)
         .push_next(&mut dedicated);
+    let ai = vram::with_priority(dev, ai, &mut prio, vram::Site::Scratch);
     // SAFETY: a valid allocate info.
     let memory = match unsafe { d.allocate_memory(&ai, None) } {
         Ok(m) => m,
