@@ -16,6 +16,7 @@
 //! their side effects are dropped too, and what they compute is only read
 //! through derivatives.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -58,13 +59,16 @@ pub enum Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    unique: Unique,
+    memo: Memo,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// What [`Self::meet`] found out so far. (No node ever changes, so an
+    /// answer holds as long as the nodes do.)
+    seen: RefCell<Meets>,
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -98,6 +102,100 @@ impl Hasher for Fx {
     }
 }
 
+/// Three numbers' hash; the callers take its high bits.
+fn mix(a: u32, b: u32, c: u32) -> u64 {
+    let ab = (u64::from(a) << 32 | u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (ab ^ ab >> 29 ^ u64::from(c)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+}
+
+/// The number of each node of [`Bools`] by what it is made of: an open
+/// table of numbers, the nodes themselves the keys. A program can have a
+/// million of them, made one lookup at a time.
+#[derive(Debug, Clone)]
+struct Unique {
+    /// A power of two of them, 0 (a constant, never looked up) where free.
+    slots: Vec<u32>,
+}
+
+impl Unique {
+    fn new() -> Self {
+        Unique {
+            slots: vec![0; 1 << 10],
+        }
+    }
+
+    /// The node `(v, lo, hi)` of `nodes`, or the slot where it goes.
+    fn find(&self, nodes: &[(u32, Bool, Bool)], n: (u32, Bool, Bool)) -> Result<Bool, usize> {
+        let mask = self.slots.len() - 1;
+        let mut at = (mix(n.0, n.1.0, n.2.0) >> 32) as usize & mask;
+        loop {
+            match self.slots[at] {
+                0 => return Err(at),
+                b if nodes[b as usize] == n => return Ok(Bool(b)),
+                _ => at = (at + 1) & mask,
+            }
+        }
+    }
+
+    /// `nodes`' last node goes into `slot` (as [`Self::find`] gave it); the
+    /// table stays at most half full.
+    fn added(&mut self, nodes: &[(u32, Bool, Bool)], slot: usize) {
+        self.slots[slot] = nodes.len() as u32 - 1;
+        if nodes.len() * 2 > self.slots.len() {
+            self.slots = vec![0; self.slots.len() * 2];
+            for (b, &n) in nodes.iter().enumerate().skip(2) {
+                if let Err(at) = self.find(nodes, n) {
+                    self.slots[at] = b as u32;
+                }
+            }
+        }
+    }
+}
+
+/// Results of [`Bools::ite`] worked out before, one a slot, the newest
+/// kept: one that is gone is worked out again, from nodes that all exist, so
+/// the nodes made and their numbers are the same whatever is kept.
+#[derive(Debug, Clone)]
+struct Memo {
+    /// `(f, g, h, result)`; `f` is never a constant, so 0 marks a free one.
+    slots: Vec<[u32; 4]>,
+}
+
+/// The most results [`Memo`] keeps (16 bytes each).
+const MAX_MEMO: usize = 1 << 20;
+
+impl Memo {
+    fn new() -> Self {
+        Memo {
+            slots: vec![[0; 4]; 1 << 10],
+        }
+    }
+
+    fn slot(&self, f: Bool, g: Bool, h: Bool) -> usize {
+        (mix(f.0, g.0, h.0) >> 32) as usize & (self.slots.len() - 1)
+    }
+
+    fn get(&self, f: Bool, g: Bool, h: Bool) -> Option<Bool> {
+        let s = self.slots[self.slot(f, g, h)];
+        (s[..3] == [f.0, g.0, h.0]).then_some(Bool(s[3]))
+    }
+
+    /// `nodes`: how many there are now; the table grows with them.
+    fn set(&mut self, f: Bool, g: Bool, h: Bool, r: Bool, nodes: usize) {
+        if nodes > self.slots.len() && self.slots.len() < MAX_MEMO {
+            let bigger = vec![[0; 4]; self.slots.len() * 2];
+            for s in std::mem::replace(&mut self.slots, bigger) {
+                if s[0] != 0 {
+                    let at = self.slot(Bool(s[0]), Bool(s[1]), Bool(s[2]));
+                    self.slots[at] = s;
+                }
+            }
+        }
+        let at = self.slot(f, g, h);
+        self.slots[at] = [f.0, g.0, h.0, r.0];
+    }
+}
+
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
 /// Case splits [`Bools::meet`] makes before it gives up.
@@ -105,12 +203,15 @@ const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
 const MAX_MEETS: usize = 1 << 18;
 
-/// What [`Bools::meet`] found out about one [`Bools`], for its later calls:
+/// What [`Bools::meet`] found out about its [`Bools`], for its later calls:
 /// the conditions no lane satisfies, and the case splits it took to find
-/// that out of each.
-#[derive(Debug, Default)]
-pub struct Meets {
+/// that out of each; and the whole questions (never one a search came down
+/// to, whose budget is what was left of it) answered yes. A proof over a loop's
+/// values asks the same few thousand questions millions of times.
+#[derive(Debug, Clone, Default)]
+struct Meets {
     none: Map<Box<[u32]>, usize>,
+    some: HashSet<Box<[u32]>, BuildHasherDefault<Fx>>,
 }
 
 impl Bools {
@@ -120,12 +221,13 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            unique: Map::default(),
-            memo: Map::default(),
+            unique: Unique::new(),
+            memo: Memo::new(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            seen: RefCell::default(),
         }
     }
 
@@ -144,14 +246,15 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let (mut vars, mut stack) = (Vec::new(), vec![b]);
+        type Seen = HashSet<u32, BuildHasherDefault<Fx>>;
+        let (mut seen, mut seen_vars) = (Seen::default(), Seen::default());
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || !seen.insert(b.0) {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
+            if seen_vars.insert(v) {
                 vars.push(v);
             }
             stack.extend([lo, hi]);
@@ -172,9 +275,10 @@ impl Bools {
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
-        }
+        let slot = match self.unique.find(&self.nodes, (v, lo, hi)) {
+            Ok(b) => return b,
+            Err(slot) => slot,
+        };
         if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
@@ -182,7 +286,7 @@ impl Bools {
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
-        self.unique.insert((v, lo, hi), b);
+        self.unique.added(&self.nodes, slot);
         b
     }
 
@@ -204,7 +308,7 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
+        if let Some(r) = self.memo.get(f, g, h) {
             return r;
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
@@ -213,7 +317,7 @@ impl Bools {
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
-        self.memo.insert((f, g, h), r);
+        self.memo.set(f, g, h, r, self.nodes.len());
         r
     }
 
@@ -236,19 +340,33 @@ impl Bools {
 
     /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
     /// `b` where `holds`, its negation where not. Yes when the search grows
-    /// too large to finish.
+    /// too large to finish. The proofs of one program ask about the same
+    /// blocks and masks again and again, so answers are kept (which changes
+    /// none of them).
     pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
-        self.meet_seen(all, &mut Meets::default())
+        let seen = &mut *self.seen.borrow_mut();
+        // As the search takes them: without constants, as a set.
+        let mut asked: Vec<u32> = Vec::with_capacity(all.len());
+        for &(b, holds) in all {
+            if b.0 > Bool::TRUE.0 {
+                asked.push(b.0 << 1 | u32::from(holds));
+            } else if (b == Bool::TRUE) != holds {
+                return false;
+            }
+        }
+        asked.sort_unstable();
+        asked.dedup();
+        if seen.some.contains(&asked[..]) {
+            return true;
+        }
+        let met = self.meet_within(all, MAX_MEET, seen);
+        if met && seen.some.len() < MAX_MEETS {
+            seen.some.insert(asked.into());
+        }
+        met
     }
 
-    /// [`Self::meet`], which looks up in `seen` what earlier calls on these
-    /// `Bools` found out and adds what it finds. The answer is the one
-    /// `meet` gives.
-    pub fn meet_seen(&self, all: &[(Bool, bool)], seen: &mut Meets) -> bool {
-        self.meet_within(all, MAX_MEET, seen)
-    }
-
-    /// [`Self::meet_seen`] with `budget` case splits.
+    /// [`Self::meet`] with `budget` case splits.
     fn meet_within(&self, all: &[(Bool, bool)], mut budget: usize, seen: &mut Meets) -> bool {
         let mut work = all
             .iter()
@@ -470,6 +588,7 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    let _span = crate::phase::enter(crate::phase::Phase::Structure);
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
     loop {
@@ -1521,6 +1640,11 @@ mod tests {
                     }
                 }
                 assert_eq!(b.meet_within(&all, budget, &mut seen), anew);
+                if budget == MAX_MEET {
+                    // (the second time from what the first left behind)
+                    assert_eq!(b.meet(&all), anew);
+                    assert_eq!(b.meet(&all), anew);
+                }
                 if !anew {
                     none += 1;
                 } else if meet_anew(&b, all.clone(), &mut usize::MAX.clone()) {

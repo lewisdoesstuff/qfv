@@ -79,7 +79,9 @@
 //! // `OpUnreachable`.
 //! ```
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::emit::bitcode::{Block, Const, Inst, Module, Op, Term, Ty, TypeDef, V, pred};
 use crate::emit::shader::Shader;
@@ -230,7 +232,7 @@ fn dump_failure(orig: &str, errs: &[String], outcome: &str) {
 // Small graph helpers
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Succs {
     to: [usize; 2],
     len: usize,
@@ -293,6 +295,8 @@ fn for_each_use(op: &Op, f: &mut dyn FnMut(V)) {
 
 /// Dominators and friends over the reachable blocks.
 struct An {
+    /// The entry and each block's successors: all this was made from.
+    of: (usize, Vec<Succs>),
     n: usize,
     reached: Vec<bool>,
     preds: Vec<Vec<usize>>,
@@ -388,6 +392,9 @@ struct Work {
     clones: Vec<(u32, u32)>,
     /// Funnels built so far (bounded, see `MAX_FUNNELS`).
     funnels: usize,
+    /// What [`Work::analyze`] made last. Each selection asks for it, and most
+    /// find the graph as the one before left it.
+    last: RefCell<Option<Rc<An>>>,
 }
 
 /// Tail duplication: at most this many blocks / instructions per copy.
@@ -425,12 +432,32 @@ impl Work {
             ladder_mode: false,
             clones: Vec::new(),
             funnels: 0,
+            last: RefCell::new(None),
         }
     }
 
     // ---- analysis ----
 
-    fn analyze(&self) -> An {
+    fn analyze(&self) -> Rc<An> {
+        let mut last = self.last.borrow_mut();
+        if let Some(an) = &*last
+            && an.of.0 == self.entry
+            && an.of.1.len() == self.blocks.len()
+            && an
+                .of
+                .1
+                .iter()
+                .zip(&self.blocks)
+                .all(|(s, b)| *s == succs(b.term))
+        {
+            return an.clone();
+        }
+        let an = Rc::new(self.analyze_anew());
+        *last = Some(an.clone());
+        an
+    }
+
+    fn analyze_anew(&self) -> An {
         let n = self.blocks.len();
         let mut reached = vec![false; n];
         let mut post = Vec::with_capacity(n);
@@ -516,6 +543,10 @@ impl Work {
             }
         }
         An {
+            of: (
+                self.entry,
+                self.blocks.iter().map(|b| succs(b.term)).collect(),
+            ),
             n,
             reached,
             preds,
@@ -1141,8 +1172,9 @@ impl Work {
         };
         // Pass 1: which definitions need a phi.
         let mut defs: Vec<u32> = Vec::new();
-        let note = |d: u32, ub: usize, defs: &mut Vec<u32>| {
-            if need(d, ub) && !defs.contains(&d) {
+        let mut noted = vec![false; self.insts.len()];
+        let mut note = |d: u32, ub: usize, defs: &mut Vec<u32>| {
+            if need(d, ub) && !std::mem::replace(&mut noted[d as usize], true) {
                 defs.push(d);
             }
         };

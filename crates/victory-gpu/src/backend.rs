@@ -111,6 +111,9 @@ fn set_host_wave(b: &victory_vk::backend::Backend) {
     let vendor = p2.properties.vendor_id;
     let lanes = v13.max_subgroup_size;
     victory_shader::emit::set_host_max_wave(lanes);
+    // Its programs are SPIR-V: the DXIL only names them (no DXC passes over
+    // it), and the module lowered for it is the one the SPIR-V is written from.
+    victory_shader::emit::set_spirv_host(true);
     // AMD (12-16): quad-derivative compute programs name the KHR extension
     // the device enables on a card that is not NVIDIA's (in the translation
     // settings only then: NVIDIA's keys and SPIR-V are unchanged).

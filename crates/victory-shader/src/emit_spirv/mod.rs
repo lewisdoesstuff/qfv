@@ -490,6 +490,7 @@ impl<'a> EmitCtx<'a> {
 
 /// Emits SPIR-V 1.6 words directly from a cleaned-up `Shader`.
 pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<Vec<u32>, String> {
+    let _span = crate::phase::enter(crate::phase::Phase::Spirv);
     // H19 (`VICTORY_SHADER_SKIP_EDGES`): empty forward edge blocks into joins left out
     // first. Should the structurizer refuse the result, the program is structurized as it
     // was (nothing is lost by trying).
@@ -751,18 +752,28 @@ pub(crate) fn capture_for_test<R>(
     (r, out)
 }
 
-/// Whether this thread is lowering for [`translate_spirv`] (its module is never written as
-/// DXIL): forms only this emitter reads (`options::PACKED_F16`) may be used.
+/// Whether this thread is lowering for this emitter ([`translate_spirv`], or
+/// [`crate::emit::translate`] on a host of SPIR-V, which keeps the module for it; its DXIL
+/// is never run): forms only this emitter reads (`options::PACKED_F16`) may be used.
 pub(crate) fn capturing() -> bool {
-    SPIRV_HOOK.with(|slot| slot.borrow().is_some())
+    crate::emit::spirv_host() || SPIRV_HOOK.with(|slot| slot.borrow().is_some())
 }
 
 /// Translates a console DXBC/RDNA2 shader container directly to SPIR-V 1.6 words
 /// (plus optional required `wave_size`), bypassing DXIL serialization and `dxil-spirv`.
+/// Right after [`crate::emit::translate`] of the same container on this thread, on a host
+/// of SPIR-V, the module that lowered is used ([`crate::emit::kept`]); else the container is
+/// lowered here.
 pub fn translate_spirv(
     container: &[u8],
     layout: &SpirvLayout,
 ) -> Result<(Vec<u32>, Option<u32>), String> {
+    if let Some(mut shader) = crate::emit::kept::take(container) {
+        return crate::emit::overrides::with_program(container, || {
+            let wave = shader.wave_size;
+            emit_shader(&mut shader, layout).map(|words| (words, wave))
+        });
+    }
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {

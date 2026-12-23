@@ -129,6 +129,7 @@ mod mesh_count_tests;
 #[cfg(test)]
 mod nan_scrub_tests;
 // T3.4 P4: per-program overrides (`VICTORY_SHADER_OVERRIDES`).
+pub(crate) mod kept;
 pub(crate) mod overrides;
 mod own_bits;
 mod quad_helpers;
@@ -138,6 +139,7 @@ mod quad_tests;
 mod raw_cbv_tests;
 #[cfg(all(test, windows))]
 mod rayquery_tests;
+mod readers;
 #[cfg(all(test, windows))]
 mod record_buffers_tests;
 mod record_map;
@@ -1179,8 +1181,36 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let _span = crate::phase::enter(crate::phase::Phase::Parse);
+    if spirv_host() {
+        kept::forget();
+    }
     // T3.4 P4: the program's own overrides, if the file names it.
-    overrides::with_program(container, || translate_here(container))
+    let out = overrides::with_program(container, || translate_here(container));
+    if spirv_host() {
+        match out {
+            Ok(_) => kept::finish(container),
+            Err(_) => kept::forget(),
+        }
+    }
+    out
+}
+
+static SPIRV_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The host makes its programs from SPIR-V (`emit_spirv`), never from the
+/// DXIL [`translate`] gives: that names the program in caches and carries its
+/// signatures, nothing more. DXC's passes and its validator are then left out
+/// ([`opt_key`] says so in the key), and the module lowered is kept for
+/// [`crate::emit_spirv::translate_spirv`] ([`kept`]). Set before the first
+/// translation.
+pub fn set_spirv_host(on: bool) {
+    SPIRV_HOST.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_spirv_host`].
+pub fn spirv_host() -> bool {
+    SPIRV_HOST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn translate_here(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -1362,8 +1392,12 @@ pub const DEFAULT_PASSES: &str = "-simplifycfg -early-cse -instcombine -gvn -lic
 
 /// What the optimiser setting adds to a translation's identity: the passes,
 /// whether pixel programs take them, and the `dxcompiler.dll` that runs them
-/// (its size: another DXC may optimise differently); or `off`.
+/// (its size: another DXC may optimise differently); `off`; or `spirv` on a
+/// host that runs none of the DXIL ([`set_spirv_host`]).
 pub fn opt_key() -> String {
+    if spirv_host() {
+        return "spirv".into();
+    }
     match opt_passes() {
         Some((p, all)) => {
             #[cfg(windows)]
@@ -1390,6 +1424,11 @@ pub static OPT_COUNTS: [std::sync::atomic::AtomicU64; 2] = [
 #[cfg(windows)]
 fn optimized(mut shader: HostShader) -> HostShader {
     use std::cell::RefCell;
+    let _span = crate::phase::enter(crate::phase::Phase::DxilOpt);
+    // (a program lowered for its SPIR-V has no DXIL to optimise)
+    if spirv_host() || shader.dxil.is_empty() {
+        return shader;
+    }
     let Some((passes, all)) = opt_passes() else {
         return shader;
     };

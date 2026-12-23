@@ -105,13 +105,11 @@ impl Lower<'_> {
         let Some((t, pos)) = found else { return };
         let ready_here: Vec<bool> = (0..places.len() as u32).map(|i| ready(i, t, pos)).collect();
         let tail = self.s.m.split_block(t, pos);
-        let m0 = self
-            .s
-            .m
-            .clone_into(m0, t, &|i| {
-                ready_here.get(i as usize).copied().unwrap_or(false)
-            })
-            .expect("checked");
+        // (by its path: `Module` is `Clone`, and `ToOwned` has a `clone_into` too)
+        let m0 = crate::emit::bitcode::Module::clone_into(&mut self.s.m, m0, t, &|i| {
+            ready_here.get(i as usize).copied().unwrap_or(false)
+        })
+        .expect("checked");
         self.s.m.remove_insts(&prologue);
         let c = t;
         let i32t = self.s.t.i32;

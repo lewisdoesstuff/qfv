@@ -311,7 +311,7 @@ pub(super) struct Query {
 }
 
 /// Complete lifting plan computed before `Lower::new` / `Lower::run`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Plan {
     /// All lifted queries in program order.
     pub query_list: Vec<Query>,
@@ -4480,12 +4480,7 @@ impl ClauseSet {
         Self(v)
     }
 
-    fn meets_with(
-        &self,
-        st: &crate::structure::Structured,
-        extra: &[(Bool, bool)],
-        meets: &mut crate::structure::Meets,
-    ) -> bool {
+    fn meets_with(&self, st: &crate::structure::Structured, extra: &[(Bool, bool)]) -> bool {
         let mut all = Vec::with_capacity(self.0.len() + extra.len());
         all.extend_from_slice(&self.0);
         for &(b, p) in extra {
@@ -4496,7 +4491,7 @@ impl ClauseSet {
         if all.is_empty() {
             return true;
         }
-        st.bools.meet_seen(&all, meets)
+        st.bools.meet(&all)
     }
 }
 
@@ -4560,8 +4555,12 @@ fn compute_live_outside(
     other_seeds: &[(Value, usize)],
 ) -> HashSet<Value> {
     let mut obs: HashMap<Value, ObsState> = HashMap::new();
+    // How many of a value's disjuncts the loop below has carried on
+    // (`usize::MAX`: `Any`). A value comes back each time it gains one, and
+    // carrying an old one on again marks nothing: the sets only grow, and
+    // what an old disjunct marks is in them (or they are `Any`) already.
+    let mut carried: HashMap<Value, usize> = HashMap::new();
     let mut work: Vec<Value> = Vec::new();
-    let mut meets = crate::structure::Meets::default();
 
     let mark =
         |obs: &mut HashMap<Value, ObsState>, work: &mut Vec<Value>, val: Value, cs: ClauseSet| {
@@ -4629,9 +4628,6 @@ fn compute_live_outside(
     //    (b) Guarded overwrites outside `loop_blocks` whose written value CAN be
     //        observed when the instruction's guard is FALSE (attaching `!def_g`!).
     while let Some(v) = work.pop() {
-        let Some(v_obs) = obs.get(&v).cloned() else {
-            continue;
-        };
         if ir
             .def_block
             .get(&v)
@@ -4639,6 +4635,22 @@ fn compute_live_outside(
         {
             continue;
         }
+        let v_obs = match obs.get(&v) {
+            None => continue,
+            Some(ObsState::Any) => {
+                if carried.insert(v, usize::MAX) == Some(usize::MAX) {
+                    continue;
+                }
+                ObsState::Any
+            }
+            Some(ObsState::Disj(sets)) => {
+                let from = carried.insert(v, sets.len()).unwrap_or(0);
+                if from == sets.len() {
+                    continue;
+                }
+                ObsState::Disj(sets[from..].to_vec())
+            }
+        };
         if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
             let block = &ir.p.blocks[pb];
             let phi = &block.phis[pi];
@@ -4676,13 +4688,13 @@ fn compute_live_outside(
                 let forward = ir.rpo[pred] < ir.rpo[pb];
                 match &v_obs {
                     ObsState::Any => {
-                        if edge_extra.is_empty() || st.bools.meet_seen(&edge_extra, &mut meets) {
+                        if edge_extra.is_empty() || st.bools.meet(&edge_extra) {
                             mark(&mut obs, &mut work, arg, ClauseSet(edge_extra));
                         }
                     }
                     ObsState::Disj(sets) => {
                         for cs in sets {
-                            if !cs.meets_with(st, &edge_extra, &mut meets) {
+                            if !cs.meets_with(st, &edge_extra) {
                                 continue;
                             }
                             let prop = if forward {
@@ -4722,7 +4734,7 @@ fn compute_live_outside(
                 }
                 ObsState::Disj(sets) => {
                     for cs in sets {
-                        if !cs.meets_with(st, &[(def_g, false)], &mut meets) {
+                        if !cs.meets_with(st, &[(def_g, false)]) {
                             continue;
                         }
                         let next_cs = cs.with_lit(def_g, false);
@@ -5457,7 +5469,6 @@ fn find_attr_loads(
     let site_blocks: HashSet<usize> = sites.iter().map(|&(b, _)| b).collect();
     let inst_ptrs = expand_ptr_vals(ir, inst_ptr_roots, &site_blocks);
     let tri_ptrs = expand_ptr_vals(ir, tri_ptr_roots, &site_blocks);
-    let mut meets = crate::structure::Meets::default();
 
     // Pass 1: Find all instance-node loads (`tlas_base + ((inst_ptr >> 3) << 6) + offset`).
     //         Track `[instance + 60]` results as `blas_base_vals`!
@@ -5496,7 +5507,6 @@ fn find_attr_loads(
             &inst_ptrs,
             &site_blocks,
             &load_cond,
-            &mut meets,
         ) {
             match (inst.name(), byte_off) {
                 ("global_load_dword", 48) => {
@@ -5617,7 +5627,6 @@ fn find_attr_loads(
             &blas_base_vals,
             &tri_ptrs,
             &load_cond,
-            &mut meets,
         ) {
             match (inst.name(), tri_off) {
                 ("global_load_dword", TriNodeOff::Fixed(48)) => {
@@ -6247,7 +6256,6 @@ fn guarded_vgpr_split(
     st: &crate::structure::Structured,
     v: Value,
     load_cond: &[(Bool, bool)],
-    meets: &mut crate::structure::Meets,
 ) -> (Option<Value>, bool) {
     let Some(&def_site) = ir.def_inst.get(&v) else {
         return (None, true);
@@ -6268,12 +6276,12 @@ fn guarded_vgpr_split(
     };
     let mut c_false = load_cond.to_vec();
     c_false.push((def_g, false));
-    if !st.bools.meet_seen(&c_false, meets) {
+    if !st.bools.meet(&c_false) {
         return (None, true);
     }
     let mut c_true = load_cond.to_vec();
     c_true.push((def_g, true));
-    let new_can_reach = st.bools.meet_seen(&c_true, meets);
+    let new_can_reach = st.bools.meet(&c_true);
     (Some(old_v), new_can_reach)
 }
 
@@ -6285,7 +6293,6 @@ fn in_set_guarded(
     start: Value,
     set: &HashSet<Value>,
     load_cond: &[(Bool, bool)],
-    meets: &mut crate::structure::Meets,
 ) -> bool {
     let mut seen = HashSet::new();
     let mut work = vec![start];
@@ -6296,7 +6303,7 @@ fn in_set_guarded(
         if set.contains(&cur) {
             return true;
         }
-        let (old_v, new_ok) = guarded_vgpr_split(ir, st, cur, load_cond, meets);
+        let (old_v, new_ok) = guarded_vgpr_split(ir, st, cur, load_cond);
         if let Some(ov) = old_v {
             work.push(ov);
         }
@@ -6493,7 +6500,6 @@ fn match_node_byte_offset(
     start: Value,
     ptr_set: &HashSet<Value>,
     load_cond: &[(Bool, bool)],
-    meets: &mut crate::structure::Meets,
 ) -> bool {
     let mut seen = HashSet::new();
     let mut work = vec![start];
@@ -6501,7 +6507,7 @@ fn match_node_byte_offset(
         if !seen.insert(v) || seen.len() > 24 {
             continue;
         }
-        let (old_v, new_ok) = guarded_vgpr_split(ir, st, v, load_cond, meets);
+        let (old_v, new_ok) = guarded_vgpr_split(ir, st, v, load_cond);
         if let Some(ov) = old_v {
             work.push(ov);
         }
@@ -6533,7 +6539,7 @@ fn match_node_byte_offset(
                         if !shr_seen.insert(src_lo) || shr_seen.len() > 16 {
                             continue;
                         }
-                        let (so, sn) = guarded_vgpr_split(ir, st, src_lo, load_cond, meets);
+                        let (so, sn) = guarded_vgpr_split(ir, st, src_lo, load_cond);
                         if let Some(ov) = so {
                             shr_work.push(ov);
                         }
@@ -6553,7 +6559,7 @@ fn match_node_byte_offset(
                                 && sv.src.len() >= 2
                                 && const_u32(&sv.src[0]) == Some(3)
                                 && let Some(ptr) = read_op(shr_inst, &sv.src[1])
-                                && in_set_guarded(ir, st, ptr, ptr_set, load_cond, meets)
+                                && in_set_guarded(ir, st, ptr, ptr_set, load_cond)
                             {
                                 return true;
                             }
@@ -6573,7 +6579,7 @@ fn match_node_byte_offset(
                             && sv.len() >= 2
                             && const_u32(&sv[1]) == Some(3)
                             && let Some(ptr) = read_op(shr_inst, &sv[0])
-                            && in_set_guarded(ir, st, ptr, ptr_set, load_cond, meets)
+                            && in_set_guarded(ir, st, ptr, ptr_set, load_cond)
                         {
                             return true;
                         }
@@ -6650,7 +6656,6 @@ fn match_tlas_base_with_off(
     start: Value,
     tlas_lo_vals: &HashSet<Value>,
     load_cond: &[(Bool, bool)],
-    meets: &mut crate::structure::Meets,
 ) -> Option<u32> {
     let mut seen = HashSet::new();
     let mut work = vec![(start, 0u32)];
@@ -6661,7 +6666,7 @@ fn match_tlas_base_with_off(
         if tlas_lo_vals.contains(&cur) {
             return Some(off);
         }
-        let (old_v, new_ok) = guarded_vgpr_split(ir, st, cur, load_cond, meets);
+        let (old_v, new_ok) = guarded_vgpr_split(ir, st, cur, load_cond);
         if let Some(ov) = old_v {
             work.push((ov, off));
         }
@@ -6704,7 +6709,6 @@ fn match_instance_addr(
     inst_ptrs: &HashSet<Value>,
     site_blocks: &HashSet<usize>,
     load_cond: &[(Bool, bool)],
-    meets: &mut crate::structure::Meets,
 ) -> Option<u32> {
     let off0 = inst_off.max(0) as u32;
     let mut seen = HashSet::new();
@@ -6713,7 +6717,7 @@ fn match_instance_addr(
         if !seen.insert((cur, off)) || seen.len() > 32 {
             continue;
         }
-        let (old_v, new_ok) = guarded_vgpr_split(ir, st, cur, load_cond, meets);
+        let (old_v, new_ok) = guarded_vgpr_split(ir, st, cur, load_cond);
         if let Some(ov) = old_v {
             work.push((ov, off));
         }
@@ -6751,15 +6755,9 @@ fn match_instance_addr(
             };
             if let Some((a, b)) = pair {
                 for (x, y) in [(a, b), (b, a)] {
-                    if match_node_byte_offset(ir, st, x, inst_ptrs, load_cond, meets)
-                        && let Some(extra) = match_tlas_base_with_off(
-                            ir,
-                            st,
-                            y,
-                            &tlas.tlas_lo_vals,
-                            load_cond,
-                            meets,
-                        )
+                    if match_node_byte_offset(ir, st, x, inst_ptrs, load_cond)
+                        && let Some(extra) =
+                            match_tlas_base_with_off(ir, st, y, &tlas.tlas_lo_vals, load_cond)
                     {
                         return Some(off + extra);
                     }
@@ -6798,19 +6796,18 @@ fn match_blas_tri_addr(
     blas_bases: &HashSet<Value>,
     tri_ptrs: &HashSet<Value>,
     load_cond: &[(Bool, bool)],
-    meets: &mut crate::structure::Meets,
 ) -> Option<TriNodeOff> {
     if blas_bases.is_empty() {
         return None;
     }
-    let is_blas_shl8 = |start: Value, meets: &mut crate::structure::Meets| -> bool {
+    let is_blas_shl8 = |start: Value| -> bool {
         let mut seen = HashSet::new();
         let mut work = vec![start];
         while let Some(x) = work.pop() {
             if !seen.insert(x) || seen.len() > 16 {
                 continue;
             }
-            let (ov, new_ok) = guarded_vgpr_split(ir, st, x, load_cond, meets);
+            let (ov, new_ok) = guarded_vgpr_split(ir, st, x, load_cond);
             if let Some(o) = ov {
                 work.push(o);
             }
@@ -6834,7 +6831,7 @@ fn match_blas_tri_addr(
                 && sv.src.len() >= 2
                 && const_u32(&sv.src[0]) == Some(8)
                 && read_op_word(si, &sv.src[1], 0)
-                    .is_some_and(|bv| in_set_guarded(ir, st, bv, blas_bases, load_cond, meets))
+                    .is_some_and(|bv| in_set_guarded(ir, st, bv, blas_bases, load_cond))
             {
                 return true;
             }
@@ -6842,7 +6839,7 @@ fn match_blas_tri_addr(
         false
     };
 
-    let is_tri_node_base = |v: Value, meets: &mut crate::structure::Meets| -> bool {
+    let is_tri_node_base = |v: Value| -> bool {
         let v = ir.strip_mov(v);
         let Some(&s) = ir.def_inst.get(&v) else {
             return false;
@@ -6860,9 +6857,8 @@ fn match_blas_tri_addr(
         let (Some(sa), Some(sb)) = (read_op(si, &sv.src[0]), read_op(si, &sv.src[1])) else {
             return false;
         };
-        (is_blas_shl8(sa, meets) && match_node_byte_offset(ir, st, sb, tri_ptrs, load_cond, meets))
-            || (is_blas_shl8(sb, meets)
-                && match_node_byte_offset(ir, st, sa, tri_ptrs, load_cond, meets))
+        (is_blas_shl8(sa) && match_node_byte_offset(ir, st, sb, tri_ptrs, load_cond))
+            || (is_blas_shl8(sb) && match_node_byte_offset(ir, st, sa, tri_ptrs, load_cond))
     };
 
     let is_mul12 = |v: Value| -> bool {
@@ -6881,7 +6877,7 @@ fn match_blas_tri_addr(
         if !seen.insert((base_lo, off)) || seen.len() > 24 {
             continue;
         }
-        let (ov, new_ok) = guarded_vgpr_split(ir, st, base_lo, load_cond, meets);
+        let (ov, new_ok) = guarded_vgpr_split(ir, st, base_lo, load_cond);
         if let Some(o) = ov {
             work.push((o, off));
         }
@@ -6889,7 +6885,7 @@ fn match_blas_tri_addr(
             continue;
         }
         // Case 0: Direct BLAS header load `(blas_base << 8) + off` (e.g. offset 60).
-        if is_blas_shl8(base_lo, meets) {
+        if is_blas_shl8(base_lo) {
             return Some(TriNodeOff::BlasHeader(off));
         }
 
@@ -6923,18 +6919,17 @@ fn match_blas_tri_addr(
 
         // Case C: `v_add_co_u32(v_mul_u32_u24(12, vtx_idx), tri_node_base)` (triangle vertex fetch).
         if off == 0
-            && ((is_mul12(a) && is_tri_node_base(b, meets))
-                || (is_mul12(b) && is_tri_node_base(a, meets)))
+            && ((is_mul12(a) && is_tri_node_base(b)) || (is_mul12(b) && is_tri_node_base(a)))
         {
             return Some(TriNodeOff::VertexDynamic);
         }
 
         for (x, y) in [(a, b), (b, a)] {
-            if !is_blas_shl8(x, meets) {
+            if !is_blas_shl8(x) {
                 continue;
             }
             // Case A: `y` is directly `((tri_ptr >> 3) << 6)` -> fixed byte offset `off`!
-            if match_node_byte_offset(ir, st, y, tri_ptrs, load_cond, meets) {
+            if match_node_byte_offset(ir, st, y, tri_ptrs, load_cond) {
                 return Some(TriNodeOff::Fixed(off));
             }
             // Case B: `y` is `v_add_co_u32(subtri_off, (tri_ptr >> 3) << 6)` where
@@ -6948,7 +6943,7 @@ fn match_blas_tri_addr(
                     && let (Some(ya), Some(yb)) = (read_op(yi, &yv.src[0]), read_op(yi, &yv.src[1]))
                 {
                     for (p1, p2) in [(ya, yb), (yb, ya)] {
-                        if match_node_byte_offset(ir, st, p1, tri_ptrs, load_cond, meets)
+                        if match_node_byte_offset(ir, st, p1, tri_ptrs, load_cond)
                             && is_prim_id_subtri_offset(ir, p2)
                         {
                             return Some(TriNodeOff::PrimIdDynamic);
@@ -7524,10 +7519,12 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let active_guard = if let Some(mask_v) = q.active_mask
             && let Some(&b_node) = self.x.st.masks.get(&mask_v)
-            && self.x.st.bools.meet_seen(
-                &[(self.x.st.reach[header_block], true), (b_node, false)],
-                &mut crate::structure::Meets::default(),
-            ) {
+            && self
+                .x
+                .st
+                .bools
+                .meet(&[(self.x.st.reach[header_block], true), (b_node, false)])
+        {
             let active_cond = self.boolean(b_node, entry_blk).map_err(fail)?;
             // Capture pre-loop initial values for all live-outs before branching!
             let mut live_inits = Vec::with_capacity(q.live_outs.len());

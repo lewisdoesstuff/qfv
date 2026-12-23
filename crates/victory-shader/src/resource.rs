@@ -16,7 +16,7 @@ use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, RootParam, RootType};
-use crate::structure::{Bool, LaneExit, Meets, Structured};
+use crate::structure::{Bool, LaneExit, Structured};
 
 /// An instruction: block and index in [`crate::ir::Block::insts`].
 pub type Site = (usize, usize);
@@ -209,6 +209,7 @@ pub fn track(
     stage: HwStage,
     lanes: Option<&Structured>,
 ) -> Result<Resources, ShaderError> {
+    let _span = crate::phase::enter(crate::phase::Phase::Resources);
     let t = Tracer::new(p, layout, stage, lanes)?;
     let mut out = Resources {
         params: p
@@ -411,9 +412,6 @@ struct Tracer<'a> {
     /// While set, [`Self::sum`] keeps the first-lane read of an index as
     /// the computed term instead of what the lanes hold.
     read_first_lane: std::cell::Cell<bool>,
-    /// What the conditions asked of `lanes` so far came down to: the proofs
-    /// of one program ask about the same blocks and masks again and again.
-    meets: std::cell::RefCell<Meets>,
     /// Reverse-postorder index per block.
     rpo: Vec<usize>,
     /// The block of the access being traced ([`Self::live`]).
@@ -482,7 +480,6 @@ impl<'a> Tracer<'a> {
             lane_copied: Default::default(),
             lanes,
             read_first_lane: Default::default(),
-            meets: Default::default(),
             rpo,
             at: Default::default(),
         };
@@ -549,9 +546,7 @@ impl<'a> Tracer<'a> {
     ///
     /// [`Bools::meet`]: crate::structure::Bools::meet
     fn meet(&self, lanes: &Structured, conditions: &[(Bool, bool)]) -> bool {
-        lanes
-            .bools
-            .meet_seen(conditions, &mut self.meets.borrow_mut())
+        lanes.bools.meet(conditions)
     }
 
     fn inst(&self, (b, i): Site) -> &'a Inst {

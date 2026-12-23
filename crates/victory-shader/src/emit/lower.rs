@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
+use super::readers::Readers;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
@@ -195,11 +196,9 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 fn lower_with(parts: &Parts, rq: rayquery::Plan) -> Result<Lowered, ShaderError> {
     let plan = geometry::at_emit(parts)?;
     let mut bad = HashMap::new();
-    let lift = rq.is_active();
-    let mut rq = Some(rq);
     loop {
-        let this = rq.take().unwrap_or_default();
-        match Lower::new(parts, &bad, plan.as_ref(), this).run() {
+        let _span = crate::phase::enter(crate::phase::Phase::Lower);
+        match Lower::new(parts, &bad, plan.as_ref(), rq.clone()).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -207,9 +206,6 @@ fn lower_with(parts: &Parts, rq: rayquery::Plan) -> Result<Lowered, ShaderError>
                         offset: 0,
                         what: "a phi that does not settle",
                     });
-                }
-                if lift {
-                    rq = Some(rayquery::analyze(parts));
                 }
             }
             Err(Stop::Fail(e)) => return Err(e),
@@ -304,6 +300,8 @@ struct Lower<'a> {
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
+    /// See [`Self::readers`].
+    readers: std::cell::OnceCell<Readers>,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
@@ -2134,6 +2132,7 @@ impl<'a> Lower<'a> {
             vals: HashMap::new(),
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
+            readers: std::cell::OnceCell::new(),
             cur: 0,
             bools: HashMap::new(),
             lane_bits: HashMap::new(),
@@ -3258,6 +3257,9 @@ impl<'a> Lower<'a> {
         let dxil = if captured {
             Vec::new()
         } else {
+            if super::spirv_host() {
+                super::kept::keep(&self.s);
+            }
             self.s.finish()
         };
         Ok(Lowered {
@@ -3715,16 +3717,19 @@ impl<'a> Lower<'a> {
         self.s.m.extract(entry, r, index % 4)
     }
 
+    /// What reads each value of the program.
+    fn readers(&self) -> &Readers {
+        self.readers.get_or_init(|| Readers::of(self.x.p))
+    }
+
     /// Whether some instruction computes with `v` (scalar or vector
     /// arithmetic), rather than only naming it in a descriptor operand,
     /// moving it (at most `depth` moves are followed) or comparing it: a
     /// waterfall loop keeps a descriptor's dwords per lane, reads the first
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
-        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            if !i.reads.iter().any(|r| r.1 == v) {
-                return false;
-            }
+        self.readers().insts(v).any(|site| {
+            let i = &self.x.p.blocks[site.0].insts[site.1];
             let name = i.name();
             let moves = matches!(
                 name,
@@ -6839,12 +6844,9 @@ impl<'a> Lower<'a> {
             // (Or a buffer with no entry whose record count, dword 2, the code reads: the
             // fork's `unused_descriptor_kind`, a26859f.)
             let count_read = count == 4
-                && inst.write(Reg::S(code + 2)).is_some_and(|v| {
-                    x.p.blocks
-                        .iter()
-                        .flat_map(|b| &b.insts)
-                        .any(|i| i.reads.iter().any(|r| r.1 == v))
-                });
+                && inst
+                    .write(Reg::S(code + 2))
+                    .is_some_and(|v| self.readers().insts(v).next().is_some());
             let buffer = match entry {
                 Some(u) => matches!(u.kind, ResourceType::Srv | ResourceType::Uav) && u.dwords == 4,
                 None => count_read,

@@ -586,6 +586,7 @@ pub(crate) mod rq_op {
     pub const COMMITTED_INSTANCE_CONTRIBUTION: u32 = 215;
 }
 
+#[derive(Clone)]
 pub(crate) struct Types {
     pub void: Ty,
     pub i1: Ty,
@@ -734,6 +735,7 @@ pub static CBV_ROWS_MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// Dwords of the [`SLOT_CBV_ROWS`] buffer: heap indices are clamped to it.
 pub const SLOT_CBV_ROWS_COUNT: u32 = 1 << 21;
 
+#[derive(Clone)]
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -1332,6 +1334,7 @@ impl Shader {
         if std::mem::replace(&mut self.cleaned, true) {
             return;
         }
+        let _span = crate::phase::enter(crate::phase::Phase::CleanUp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes == 0 {
             return;
@@ -1380,6 +1383,7 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        let _span = crate::phase::enter(crate::phase::Phase::Dxil);
         if self.pixel {
             container::settle_row_modes(&mut self.inputs);
         }
