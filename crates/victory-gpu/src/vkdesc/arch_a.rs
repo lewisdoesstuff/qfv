@@ -64,7 +64,6 @@ use victory_vk::desc::xlat::{self as xl, GROUP_SLOTS, XCore, XlatGpu};
 use super::*;
 
 /// V4: texture views on the card (the image table's book and its hooks).
-#[path = "vkdesc_arch_a_img.rs"]
 pub(super) mod img;
 pub(crate) use img::met_lately as entry_met_lately;
 

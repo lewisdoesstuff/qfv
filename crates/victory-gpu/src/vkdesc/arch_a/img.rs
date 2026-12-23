@@ -57,7 +57,6 @@ use victory_vk::desc::xlat::{DICT_CAP, IMG_VER_MASK, ImgOp};
 use super::*;
 
 /// V5: the ring's texture views of placed memory.
-#[path = "vkdesc_arch_a_placed.rs"]
 pub(super) mod placed;
 
 /// `dict_state`'s card kind of an image entry (`D_CARD`).
