@@ -1,0 +1,311 @@
+//! Pages of records read from the title's memory and handed to
+//! [`crate::vkdesc`], on several threads when there are many; a range that
+//! could not be read is kept for the next sync.
+
+use super::*;
+
+/// One page (or part) of a claimed heap to sync.
+#[cfg(windows)]
+pub(super) struct SyncPage {
+    pub(super) at: usize,
+    pub(super) start: u64,
+    pub(super) step: u64,
+    pub(super) from: usize,
+    pub(super) to: usize,
+    /// `vram_home::DESC_PAGE`, `DESC_FED` or `DESC_REST` (the verifier's
+    /// rest: its changed records are reported).
+    pub(super) kind: u8,
+}
+
+/// Fewest pages a sync splits over threads.
+#[cfg(windows)]
+pub(super) const SYNC_SPLIT_MIN: usize = 12;
+
+/// `VICTORY_VK_SYNC_THREADS` (default from the host's topology, 6 on a
+/// 12-thread CPU: `victory_mem::cpu`; 1: on the submit thread only).
+#[cfg(windows)]
+pub(crate) fn sync_threads() -> usize {
+    crate::cores::threads(victory_mem::cpu::Pool::Sync)
+}
+
+/// Pages a sync's threads take from; one more thread past 6 for every
+/// [`SYNC_GRAIN`] pages (`victory_mem::cpu::par_threads`; up to 6: the
+/// pages' own count).
+#[cfg(windows)]
+pub(super) fn sync_split_threads(pages: usize, threads: usize) -> usize {
+    victory_mem::cpu::par_threads(pages, SYNC_GRAIN, threads)
+}
+
+/// Pages a sync gives one more thread past 6.
+#[cfg(windows)]
+const SYNC_GRAIN: usize = 8;
+
+/// Wave 7B: per-thread CPU-time split inside `sync_pages` (summed across
+/// worker threads, 10 s totals): `[read_ns, unchanged_ns, changed_ns,
+/// unchanged_slots, changed_slots]`.
+#[cfg(windows)]
+pub(super) static SYNC_PAGE_SPLIT: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The records of `pages` handed to [`crate::vkdesc::sync_record`].
+#[cfg(windows)]
+pub(super) fn sync_pages(pages: &[SyncPage]) {
+    // vk-desc-micro-opt: one write-combined batch over the run's pages
+    // (`VICTORY_VK_DESC_WC_RUN`), settled when this returns.
+    let _wc_run = crate::vkdesc::wc_run();
+    // Wave 31 (`VICTORY_VK_W31_DESC_OPT`): the page buffer is this thread's,
+    // kept from call to call, not 4 KiB zeroed on the stack each call (WPR
+    // 2160: ~5% of the page sync's time was that `memset`, its lines cold).
+    // Every page's bytes are read into it before they are used.
+    let w31 = crate::vkdesc::w31::on();
+    victory_vk::desc::heap::set_w31(w31);
+    let mut kept = if w31 {
+        SYNC_BUF.try_with(std::cell::Cell::take).ok().flatten()
+    } else {
+        None
+    };
+    let mut zeroed;
+    let stack_buf: &mut [u8; crate::watch::PAGE] = match kept.as_deref_mut() {
+        Some(b) => b,
+        None if w31 => kept.insert(Box::new([0u8; crate::watch::PAGE])),
+        None => {
+            zeroed = [0u8; crate::watch::PAGE];
+            &mut zeroed
+        }
+    };
+    let mut heap_buf: Vec<u8> = Vec::new();
+    let mut snap = crate::vkdesc::addr_snapshot();
+    let (mut read_ns, mut unch_ns, mut chg_ns, mut unch_n, mut chg_n) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut mirrored = false;
+    for p in pages {
+        // SAFETY: registered heaps are live (removed when dropped); the
+        // caller holds the list's read lock until every page is done.
+        let heap = unsafe { &*(p.at as *const Heap) };
+        let (from, to, start, step) = (p.from, p.to, p.start, p.step);
+        let len = to - from;
+        let page_bytes: &mut [u8] = if len <= stack_buf.len() {
+            &mut stack_buf[..len]
+        } else {
+            heap_buf.resize(len, 0);
+            &mut heap_buf[..]
+        };
+        let timed = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var("VICTORY_VK_SYNC_SPLIT").as_deref() == Ok("1"))
+        };
+        let t0 = timed.then(std::time::Instant::now);
+        let ok = read_heap_bytes(from, page_bytes);
+        if let Some(t) = t0 {
+            read_ns += t.elapsed().as_nanos() as u64;
+        }
+        if !ok {
+            // B1: the watch's dirty bits were taken already; dropping
+            // the range here lost its records for good (a no-access,
+            // card-claimed page: claimed=432 in runs 1133/1134).
+            keep_for_retry(p.at, from, to);
+            continue;
+        }
+        // T3.1: `t251`'s copy of the view heap gets the bytes just read
+        // (nothing with the switch off or the heap in the ring's VRAM).
+        mirrored |= crate::vkdesc::bindless::mirror_page(from, page_bytes);
+        let range = changed_slots(from, to, start as usize, step, heap.desc.count);
+        // VICTORY_VK_DESC_FEED_CHECK: a record that changed in the rest
+        // (written bytes no held fed range covers) is a miss or a race; its
+        // address goes to the next drain to tell (`heap_feed`).
+        if p.kind == crate::vram_home::DESC_REST {
+            let (mut u, mut c) = (0u64, 0u64);
+            let mut changed_at: Vec<u64> = Vec::new();
+            for index in range {
+                let handle = start + index * step;
+                let Some(off) = (handle as usize).checked_sub(from) else {
+                    continue;
+                };
+                if let Some(record) = page_bytes.get(off..off + step as usize) {
+                    let changed = crate::vkdesc::sync_record_with_snap(
+                        heap,
+                        index as u32,
+                        record,
+                        snap.as_mut(),
+                    );
+                    if changed {
+                        c += 1;
+                        changed_at.push(handle);
+                    } else {
+                        u += 1;
+                    }
+                }
+            }
+            unch_n += u;
+            chg_n += c;
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::heap_feed::DESC_SLOTS[2].fetch_add(u + c, Relaxed);
+            crate::heap_feed::DESC_SLOTS[3].fetch_add(c, Relaxed);
+            if !changed_at.is_empty() {
+                let mut v = crate::heap_feed::DESC_REST_CHANGED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let room = crate::heap_feed::DESC_REST_CAP.saturating_sub(v.len());
+                v.extend(changed_at.into_iter().take(room));
+            }
+            continue;
+        }
+        if !timed {
+            let (u, c) = crate::vkdesc::sync_page_fast(
+                heap,
+                page_bytes,
+                from,
+                start,
+                step,
+                range,
+                snap.as_mut(),
+            );
+            unch_n += u;
+            chg_n += c;
+            if p.kind == crate::vram_home::DESC_FED {
+                use std::sync::atomic::Ordering::Relaxed;
+                crate::heap_feed::DESC_SLOTS[0].fetch_add(u + c, Relaxed);
+                crate::heap_feed::DESC_SLOTS[1].fetch_add(c, Relaxed);
+            }
+            if p.kind == crate::vram_home::DESC_MISS {
+                crate::desc_ring_hook::miss_synced(from, c, page_bytes);
+            }
+            continue;
+        }
+        let chg_before = chg_n;
+        for index in range {
+            // A record that straddles the range's ends is left to
+            // the range that holds its first byte.
+            let handle = start + index * step;
+            let Some(off) = (handle as usize).checked_sub(from) else {
+                continue;
+            };
+            if let Some(record) = page_bytes.get(off..off + step as usize) {
+                let ts = std::time::Instant::now();
+                let changed =
+                    crate::vkdesc::sync_record_with_snap(heap, index as u32, record, snap.as_mut());
+                let dt = ts.elapsed().as_nanos() as u64;
+                if changed {
+                    chg_ns += dt;
+                    chg_n += 1;
+                } else {
+                    unch_ns += dt;
+                    unch_n += 1;
+                }
+            }
+        }
+        if p.kind == crate::vram_home::DESC_MISS {
+            crate::desc_ring_hook::miss_synced(from, chg_n - chg_before, page_bytes);
+        }
+    }
+    if mirrored {
+        // The copy is write-combined: drained before the submit reads it.
+        victory_vk::desc::view_table::HeapCopy::fence();
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    SYNC_PAGE_SPLIT[0].fetch_add(read_ns, Relaxed);
+    SYNC_PAGE_SPLIT[1].fetch_add(unch_ns, Relaxed);
+    SYNC_PAGE_SPLIT[2].fetch_add(chg_ns, Relaxed);
+    SYNC_PAGE_SPLIT[3].fetch_add(unch_n, Relaxed);
+    SYNC_PAGE_SPLIT[4].fetch_add(chg_n, Relaxed);
+    // Wave 31: the buffer back for this thread's next run.
+    if kept.is_some() {
+        let _ = SYNC_BUF.try_with(|c| c.set(kept));
+    }
+}
+
+#[cfg(windows)]
+std::thread_local! {
+    /// Wave 31: this thread's [`sync_pages`] page buffer between runs.
+    static SYNC_BUF: std::cell::Cell<Option<Box<[u8; crate::watch::PAGE]>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// B1 (Neon 12-03): a heap range a sync could not read, kept for the next
+/// sync (heap object, from, to). At most [`RETRY_KEPT`].
+#[cfg(windows)]
+static RETRY: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+#[cfg(windows)]
+const RETRY_KEPT: usize = 4096;
+
+/// `[first reads failed, read through the engine instead, kept for a retry,
+/// retries dropped because the list was full]` (the per-600 line).
+#[cfg(windows)]
+static HEAP_READS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// B1's counters: `[failed, through the engine, kept, dropped]`.
+#[cfg(windows)]
+pub(crate) fn heap_read_counts() -> [u64; 4] {
+    std::array::from_fn(|i| HEAP_READS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The title's heap bytes at `from`: as the title sees them (a fault on a
+/// card-claimed page fetches it back), else through the memory engine, which
+/// reads class B through its page bytes and never faults.
+#[cfg(windows)]
+pub(crate) fn read_heap_bytes(from: usize, out: &mut [u8]) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::title_mem::read_into(from as *const u8, out) {
+        return true;
+    }
+    HEAP_READS[0].fetch_add(1, Relaxed);
+    let backend = if cfg!(test) {
+        crate::backend::vk_if_made()
+    } else {
+        crate::backend::vk()
+    };
+    let engine_read = backend.is_some_and(|b| b.engine.read_bytes(from as u64, out));
+    if engine_read {
+        HEAP_READS[1].fetch_add(1, Relaxed);
+    }
+    engine_read
+}
+
+#[cfg(windows)]
+pub(super) fn keep_for_retry(heap: usize, from: usize, to: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut r = RETRY.lock().unwrap_or_else(|e| e.into_inner());
+    if r.len() < RETRY_KEPT {
+        r.push((heap, from, to));
+        HEAP_READS[2].fetch_add(1, Relaxed);
+    } else {
+        HEAP_READS[3].fetch_add(1, Relaxed);
+    }
+}
+
+/// The kept ranges of heap `heap`, taken.
+#[cfg(windows)]
+pub(super) fn heap_retries(heap: usize) -> Vec<(usize, usize)> {
+    let mut r = RETRY.lock().unwrap_or_else(|e| e.into_inner());
+    if r.is_empty() {
+        return Vec::new();
+    }
+    let mut mine = Vec::new();
+    r.retain(|&(h, from, to)| {
+        if h == heap {
+            mine.push((from, to));
+            false
+        } else {
+            true
+        }
+    });
+    mine
+}
+
+/// Title descriptor slots in a changed byte range that have host counterparts.
+/// `range_end` is exclusive.
+#[cfg(windows)]
+pub(super) fn changed_slots(
+    range_from: usize,
+    range_end: usize,
+    heap_start: usize,
+    step: u64,
+    mirrored_count: u32,
+) -> std::ops::Range<u64> {
+    let from = (range_from - heap_start) as u64;
+    let to = (range_end - heap_start) as u64;
+    let first = from / step;
+    let last = to.div_ceil(step).min(u64::from(mirrored_count));
+    first.min(last)..last
+}
