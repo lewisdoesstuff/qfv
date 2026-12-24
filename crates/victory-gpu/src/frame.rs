@@ -204,6 +204,12 @@ pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// `n` frames go by, for a test in a process of its own.
+#[cfg(test)]
+pub(crate) fn pass_for_test(n: u64) {
+    FRAME.fetch_add(n, Ordering::Relaxed);
+}
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];

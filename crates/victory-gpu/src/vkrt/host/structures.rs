@@ -27,6 +27,8 @@ pub(in crate::vkrt) struct Owned {
     pub(super) refs: Mutex<Option<Arc<RefSnap>>>,
     /// How often it was built again in place ([`Owned::built_again`]).
     builds: AtomicU64,
+    /// The recorded writes of its storage, and those that have run.
+    pub(super) writes: rt::Writes,
     pub(super) b: &'static Backend,
 }
 
@@ -45,6 +47,7 @@ impl Owned {
             accel: Some(accel),
             refs: Mutex::new(refs),
             builds: AtomicU64::new(0),
+            writes: rt::Writes::default(),
             b,
         })
     }
