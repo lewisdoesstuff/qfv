@@ -1,11 +1,10 @@
 //! A translated compute program run in parts ([`super::group_base`]): its
 //! group id x is the host's plus the first group the host sets with the
 //! part, so each group stores where it does on the console. A hand-assembled
-//! program, ours; on the default adapter (`VICTORY_WARP=1`: the software
-//! one).
+//! program, ours.
 
-use super::host::{Dispatch, Host, Root, View};
-use super::{HostShader, USER_GROUP_BASE, lower, validator};
+use super::test_host::{Dispatch, Host, View, check_spirv};
+use super::{HostShader, USER_GROUP_BASE, lower};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -103,10 +102,7 @@ fn lowered(native: &NativeProgram) -> HostShader {
         record_srvs: Vec::new(),
         half_views: Vec::new(),
     };
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+    check_spirv(&shader);
     shader
 }
 
@@ -127,15 +123,9 @@ fn a_program_reading_its_group_id_asks_for_its_first_group() {
 /// second part of a split one (65,535) and one past the second (131,070).
 #[test]
 fn gpu_groups_of_a_part_see_their_console_ids() {
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let shader = lowered(&program());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 device; not run");
-        return;
-    };
-    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    let Some(host) = Host::new() else { return };
+    let program = host.compute_pipeline(&shader);
     for base in [0u32, 65_535, 131_070] {
         let mut ud = vec![0u32; shader.user_data_dwords() as usize];
         for u in &shader.user_data {
@@ -146,18 +136,15 @@ fn gpu_groups_of_a_part_see_their_console_ids() {
                 other => panic!("unexpected user data {other:?}"),
             };
         }
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
-                    views: &[View::RawUav(4)],
-                    samplers: &[],
-                    groups: [4, 1, 1],
-                },
-            )
-            .expect("dispatch");
+        let out = host.dispatch(
+            &program,
+            &Dispatch {
+                user_data: &ud,
+                views: &[View::RawUav(4)],
+                groups: [4, 1, 1],
+                ..Default::default()
+            },
+        );
         let want: Vec<u32> = (0..4).map(|g| base + g).collect();
         assert_eq!(out[0][..4], want[..], "first group {base}");
     }

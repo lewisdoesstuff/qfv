@@ -209,6 +209,10 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) narrow_unclamped: bool,
     /// Mutable heap SSBO runtime array (set 0 binding 0).
     pub(crate) heap_ssbo_var: Option<u32>,
+    /// Whether the program reads buffers of the heap through its `u32[]` view (constant buffer
+    /// rows apart), and whether it writes any ([`resources::heap_rows_beside_writes`]).
+    pub(crate) heap_read: bool,
+    pub(crate) heap_written: bool,
     /// Mutable heap UBO runtime array (set 0 binding 0).
     pub(crate) heap_ubo_var: Option<u32>,
     /// Mutable heap image runtime arrays (set 0 binding 0) keyed by `ImageTypeKey`.
@@ -536,6 +540,8 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         narrow_clamped: 0,
         narrow_unclamped: false,
         heap_ssbo_var: None,
+        heap_read: false,
+        heap_written: false,
         heap_ubo_var: None,
         heap_image_vars: HashMap::new(),
         sampler_heap_var: None,
@@ -599,8 +605,10 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
             )?;
         }
         for &inst_idx in &block.body {
+            ctx.w.made_for(shader.m.origin(inst_idx));
             emit_inst(&mut ctx, inst_idx)?;
         }
+        ctx.w.made_for(0);
 
         // Structured merge headers computed by `cfg::structurize_and_install`.
         if let Some((m, cont)) = sc.loop_merges[b_idx] {
@@ -654,7 +662,15 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         ctx.w.source_extension(options::NARROW_MARKER);
     }
 
-    Ok(ctx.w.finish())
+    let wave_size = ctx.shader.wave_size;
+    let beside_writes = resources::heap_rows_beside_writes(&ctx);
+    let (words, marks) = ctx.w.finish_marked();
+    let words = crate::ssa::optimize(words, &marks, wave_size);
+    Ok(if beside_writes {
+        resources::without_read_only_heap(words)
+    } else {
+        words
+    })
 }
 
 /// Emits `OpPhi`, deferring unresolved `V::Inst` operands (e.g. loop back-edges

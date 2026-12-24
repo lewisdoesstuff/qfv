@@ -24,6 +24,14 @@ use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 
+mod stragglers;
+
+#[cfg(test)]
+thread_local! {
+    /// The branches of the last program structured here that let lanes outside EXEC out of a loop.
+    pub(crate) static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A per-lane boolean: a node of [`Bools`]. Equal functions are equal nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Bool(u32);
@@ -565,6 +573,13 @@ pub struct Structured {
     /// The stretches two console lanes of one host thread run one after the other
     /// (`emit::lower::turns`, which finds them; none otherwise).
     pub turns: Vec<Turn>,
+    /// Loops (by header) a lane that comes there outside EXEC may never leave: nothing that ends
+    /// them does so for it, nor can be told to (`stragglers`).
+    pub stuck: Vec<usize>,
+    /// Loops such a lane leaves along with a wave that has a lane in EXEC, by a branch of
+    /// [`Self::wide`] or a test of what a lane's register holds: one without never does. The
+    /// console's skips keep those out.
+    pub needs_a_lane: Vec<usize>,
 }
 
 /// A stretch of the program ([`Structured::turns`]): entered from one block alone, and left for
@@ -585,6 +600,12 @@ impl Turn {
 }
 
 impl Structured {
+    /// How many loops a lane, or a wave without one in EXEC, may never leave: what a form of the
+    /// program that sends lanes to more code than the console does must not have more of.
+    pub(crate) fn traps(&self) -> usize {
+        self.stuck.len() + self.needs_a_lane.len()
+    }
+
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
             Some(high) => self.paired_masks.get(&(low, high)),
@@ -596,7 +617,13 @@ impl Structured {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_wide(program, &HashSet::new())
+    structure_wide(program, &HashSet::new(), |_| false)
+}
+
+/// [`structure`] of a program without some of its skips (`ir::without_skips`): a wave none of
+/// whose lanes is in EXEC may come to any block.
+pub fn structure_stripped(program: &Program) -> Result<Structured, ShaderError> {
+    structure_wide(program, &HashSet::new(), |_| true)
 }
 
 /// [`structure`], with the branches that close the blocks of `wide` kept as the console has
@@ -607,7 +634,15 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// stays a guard on every vector instruction, as it is on the console. For a console wave
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
-pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+///
+/// `empty` says of a block whether a wave may come there with no lane in EXEC, for want of the
+/// skip that keeps it out on the console: what a loop there waits for may then never come
+/// (`stragglers`).
+pub fn structure_wide(
+    program: &Program,
+    wide: &HashSet<usize>,
+    empty: impl Fn(usize) -> bool,
+) -> Result<Structured, ShaderError> {
     let _span = crate::phase::enter(crate::phase::Phase::Structure);
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
@@ -619,7 +654,20 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
             return Err(TOO_LARGE);
         }
         if wrong.is_empty() && new_derived.is_empty() {
-            return l.finish(&execs, &cond);
+            let found = l.stragglers(&cond, &empty);
+            if l.b.overflow {
+                return Err(TOO_LARGE);
+            }
+            if found.leave.is_empty() {
+                #[cfg(test)]
+                LEFT.set(l.leave.values().map(Vec::len).sum());
+                let mut st = l.finish(&execs, &cond)?;
+                (st.stuck, st.needs_a_lane) = (found.stuck, found.needs_a_lane);
+                return Ok(st);
+            }
+            for (b, how) in found.leave {
+                l.leave.entry(b).or_default().push(how);
+            }
         }
         l.unresolved.extend(wrong);
         l.derived_phis.extend(new_derived);
@@ -677,6 +725,8 @@ struct Lanes<'a> {
     scc_every: HashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
+    /// Branches out of loops that let lanes outside EXEC out, carried across resets.
+    leave: Map<usize, Vec<stragglers::Leave>>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -757,6 +807,7 @@ impl<'a> Lanes<'a> {
             wide: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
+            leave: Map::default(),
         })
     }
 
@@ -825,7 +876,8 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { .. } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                self.when[b] = Some(self.branch(last));
+                let when = self.branch(last);
+                self.when[b] = Some(self.let_out(b, last, when));
                 self.wave_any[b] = self.wave_kind(last);
             }
         }
@@ -1006,6 +1058,8 @@ impl<'a> Lanes<'a> {
             guards,
             reach: cond.to_vec(),
             turns: Vec::new(),
+            stuck: Vec::new(),
+            needs_a_lane: Vec::new(),
         })
     }
 

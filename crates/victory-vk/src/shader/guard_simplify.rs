@@ -128,12 +128,15 @@ pub struct Stats {
 /// the structuriser's BDDs written out are muxes, and a bloated module has
 /// hundreds to thousands of them (`7bdefdfd` 1,719, `19acd330` 2,387,
 /// `5cf00dc3` 570, `939cfeb9` 235); a module without bloat has a few dozen
-/// (`982f3ccc` 84, `0a5d4f90` 6, `df11dcd0` 4).
-pub const MIN_MODULE_MUXES: u32 = 128;
+/// (`982f3ccc` 84, `0a5d4f90` 6, `df11dcd0` 4). The translator's own passes
+/// (`victory_shader::ssa`) take many of them away before this one looks and
+/// leave the trees that are large for their number: with 128 `7bdefdfd` was
+/// let through as it was, at 219 NVIDIA registers instead of 168.
+pub const MIN_MODULE_MUXES: u32 = 32;
 /// Tree size ([`Quick::mass`]) from which a node counts as bloated, and the
 /// fewest such nodes a module needs.
 pub const MASS_TREE: u16 = 8;
-pub const MIN_MODULE_MASS: u32 = 128;
+pub const MIN_MODULE_MASS: u32 = 32;
 /// Fewest tree nodes a root's tree needs to be planned anew: smaller ones
 /// are left as they are.
 pub const MIN_ROOT_NODES: u32 = 4;

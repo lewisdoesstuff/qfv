@@ -1,14 +1,13 @@
 //! `VICTORY_MESH_COUNTS` (`lower/mesh_counts.rs`): a mesh program that ends as the title's do
 //! (the counts as scalars, the allocation request from thread 0 inside a branch, 1 and 1 with
 //! a culled primitive for counts out of range) draws exactly its primitives with its own
-//! counts, as with the declared maxima, on WARP and on the hardware adapter; and the counts it
-//! passes are its own.
+//! counts, as with the declared maxima; and the counts it passes are its own.
 //!
 //! The program is ours, hand-assembled around the title's own epilogue.
 
-use super::host::{Draw, Host, Root};
+use super::HostShader;
 use super::review::{Item, test_set};
-use super::{HostShader, validator};
+use super::test_host::{Draw, Host, Operand, calls, check_spirv, white};
 use crate::native::{HwStage, NativeProgram, StageIo};
 use crate::{io, ir, resource, structure};
 
@@ -174,8 +173,7 @@ fn program() -> NativeProgram {
     }
 }
 
-/// [`program`] translated with its own counts (`on`) or the declared maxima, validated by
-/// `dxil.dll` when present.
+/// [`program`] translated with its own counts (`on`) or the declared maxima.
 fn translated(on: bool) -> HostShader {
     use super::container::{SigElement, signature};
     use crate::dxbc::{Container, FourCC};
@@ -202,89 +200,23 @@ fn translated(on: bool) -> HostShader {
     let io = io::raise(&p, &native).expect("io::raise");
     let _set = test_set(Item::MeshCounts, Some(on));
     let shader = super::emit(&c, &native, &p, &st, &io, &res).expect("translated");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone())
-            .expect("DXIL validation failed");
-    }
+    check_spirv(&shader);
     shader
-}
-
-/// The `setMeshOutputCounts` calls of a translation, as DXC disassembles them.
-fn count_calls(shader: &HostShader) -> Option<Vec<String>> {
-    let mut dxc = super::dxc::Dxc::load(super::dxc::Dxc::default_path().as_deref()).ok()?;
-    let text = dxc.disassemble(&shader.dxil).ok()?;
-    Some(
-        text.lines()
-            .filter(|l| l.contains("call void @dx.op.setMeshOutputCounts"))
-            .map(|l| l.split(';').next().unwrap_or(l).trim().to_owned())
-            .collect(),
-    )
 }
 
 #[test]
 fn mesh_programs_pass_their_own_counts() {
-    let (Some(maxima), Some(own)) = (
-        count_calls(&translated(false)),
-        count_calls(&translated(true)),
-    ) else {
-        eprintln!("no dxcompiler.dll; the calls not read");
-        return;
-    };
-    assert_eq!(maxima.len(), 1);
-    assert!(
-        maxima[0].contains("i32 168, i32 128, i32 128"),
-        "{maxima:?}"
-    );
+    let counts = |on| calls(&translated(on), "setMeshOutputCounts");
+    let maximum = [168, 128, 128].map(Operand::Int).to_vec();
+    let (maxima, own) = (counts(false), counts(true));
+    assert_eq!(maxima, std::slice::from_ref(&maximum));
     assert_eq!(own.len(), 1);
-    assert!(!own[0].contains("i32 128, i32 128"), "{own:?}");
-}
-
-/// A pixel program that writes white, from the Windows SDK's compiler.
-fn white() -> Option<HostShader> {
-    let dxc = validator::Validator::default_path()?.with_file_name("dxc.exe");
-    let dir = std::env::temp_dir().join(format!("victory-mesh-counts-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
-    let (src, out) = (dir.join("ps.hlsl"), dir.join("ps.bin"));
-    std::fs::write(
-        &src,
-        "float4 ps(float4 p : SV_Position) : SV_Target { return float4(1, 1, 1, 1); }\n",
-    )
-    .ok()?;
-    let ran = std::process::Command::new(&dxc)
-        .args(["-T", "ps_6_5", "-E", "ps", "-Fo"])
-        .arg(&out)
-        .arg(&src)
-        .output()
-        .ok()?;
-    let code = std::fs::read(&out).ok();
-    let _ = std::fs::remove_dir_all(&dir);
-    if !ran.status.success() {
-        return None;
-    }
-    Some(HostShader {
-        stage: HwStage::Ps,
-        dxil: code?,
-        user_data: Vec::new(),
-        samplers: Vec::new(),
-        static_samplers: Vec::new(),
-        root_cbvs: Vec::new(),
-        root_srvs: Vec::new(),
-        root_uavs: Vec::new(),
-        root_indexed_views: Vec::new(),
-        record_srvs: Vec::new(),
-        half_views: Vec::new(),
-    })
+    assert_ne!(own[0], maximum);
 }
 
 #[test]
 fn gpu_mesh_programs_with_their_own_counts_draw_the_same() {
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(ps) = white() else {
-        eprintln!("no Windows SDK compiler for the pixel program; skipped");
-        return;
-    };
+    let Some(host) = Host::new() else { return };
     let (w, h) = SIZE;
     // Pixel (t, 2 g) for each primitive t of each group g, nothing else.
     let mut want = vec![false; (w * h) as usize];
@@ -298,41 +230,10 @@ fn gpu_mesh_programs_with_their_own_counts_draw_the_same() {
             .map(|r| r.iter().map(|&x| if x { '#' } else { '.' }).collect())
             .collect()
     };
-    let forms = [false, true].map(|on| (on, translated(on)));
-    let mut ran = Vec::new();
-    for (label, warp) in [("warp", true), ("hardware", false)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        for (on, ms) in &forms {
-            let (root, pso) = host
-                .mesh_pipeline(ms, &ps)
-                .unwrap_or_else(|e| panic!("{label}: mesh_pipeline: {e}"));
-            let ud = vec![0; ms.user_data_dwords().max(1) as usize];
-            let texels = host
-                .draw(
-                    &root,
-                    &pso,
-                    &Draw {
-                        roots: vec![(0, Root::Constants(ud)), (1, Root::Constants(vec![0]))],
-                        textures: &[],
-                        samplers: &[],
-                        vertices: &[],
-                        stride: 0,
-                        size: SIZE,
-                        mesh_groups: GROUPS,
-                    },
-                )
-                .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
-            let got: Vec<bool> = texels.iter().map(|t| t[3] != 0.0).collect();
-            assert_eq!(rows(&got), rows(&want), "{label}: own counts {on}");
-        }
-        ran.push(label);
+    let ps = white();
+    for on in [false, true] {
+        let texels = host.draw(&[&translated(on), &ps], &Draw::MeshGroups(GROUPS), SIZE);
+        let got: Vec<bool> = texels.iter().map(|t| t[3] != 0.0).collect();
+        assert_eq!(rows(&got), rows(&want), "own counts {on}");
     }
-    assert!(!ran.is_empty(), "no SM 6.6 device");
-    eprintln!(
-        "own and declared mesh counts draw the same: {}",
-        ran.join(", ")
-    );
 }

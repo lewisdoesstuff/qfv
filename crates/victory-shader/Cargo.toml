@@ -14,20 +14,8 @@ thiserror.workspace = true
 zlib-rs.workspace = true
 
 [features]
-# Host D3D12 pipeline checks (`emit::host`).
-host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
-windows = { workspace = true, optional = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-] }
 
 [build-dependencies]
 # The translator's fingerprint (`build/fingerprint.rs`).
@@ -35,17 +23,9 @@ blake3.workspace = true
 
 [dev-dependencies]
 blake3.workspace = true
-# The Vulkan test kit (valu/wave64/compute-pair suites on Vulkan; see emit/test_host.rs).
+# The card the suites run on (`emit/test_host.rs`): the test kit, and what it lacks.
+ash.workspace = true
 victory-vk.workspace = true
-
-[target.'cfg(windows)'.dev-dependencies]
-windows = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-] }
 
 [lints]
 workspace = true

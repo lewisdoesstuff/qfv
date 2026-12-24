@@ -100,6 +100,8 @@ Common switches:
 | `VICTORY_DUMP_TARGETS=1` | With `VICTORY_CAPTURE`, save every render target of captured frames |
 | `VICTORY_VK_VVL=1` | Khronos Vulkan validation layer (`VICTORY_VK_VVL_SYNC=1` and `VICTORY_VK_VVL_GPUAV=1` add extra checks) |
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | Stop translated shader loops after `n` iterations per lane |
+| `VICTORY_SHADER_SSA_IR=0` | Leave shaders as the SPIR-V emitter writes them, without the optimizing passes; `=-need,-hoist` turns single passes off (`flow`, `choose`, `number`, `need`, `retype`, `hoist`, `dead`). Works in release builds too; the shader cache keeps both apart |
+| `VICTORY_WAVE_LDS_SYNC=0` | Leave out the waits between the lanes of a console wave around thread-group memory, in groups that fit in one wave |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | Record audio output |
 | `VICTORY_XMA_DUMP=<dir>` | Save the first 32 XMA voices' context and input |
 | `VICTORY_BENCH=<route file>` | Scripted benchmark route with per-segment frame statistics |
@@ -110,6 +112,36 @@ levels, are in [title-hooks.md](title-hooks.md).
 Most other switches are named and documented where the code reads them—search
 for the `VICTORY_` prefix. Required Vulkan 1.4 device extensions are listed in
 `WANTED` inside `crates/victory-vk/src/device.rs`.
+
+## Testing the shader passes
+
+`crates/victory-shader/src/ssa` optimizes every translated shader. After a
+change there, besides the crate's tests:
+
+```bash
+# Made-up programs, before and after the passes, in the interpreter
+SSA_PROGRAMS=0..3000 cargo test --release -p victory-shader --lib made_up_programs
+
+# Wider ones: phis with jumbled edges, loops with many exits, masks, divisions
+SSA_PROGRAMS=0..3000 cargo test --release -p victory-shader --lib wider_programs
+
+# The same kind of programs on the card, against the interpreter
+VICTORY_GPU_LOCK=1 SSA_PROGRAMS=0..3000 cargo test --release -p victory-shader --lib \
+    vk_gpu_made_up -- --test-threads=1 --nocapture
+
+# Real shaders (`.spv` files of your own; never commit them): sizes and pass
+# times, equivalence, and the validation layer
+export SSA_CORPUS=<dir>
+cargo test --release -p victory-shader --lib ssa::corpus_tests::report -- --ignored --nocapture
+cargo test --release -p victory-shader --lib ssa::corpus_tests::optimize -- --ignored --nocapture
+VICTORY_GPU_LOCK=1 VICTORY_VK_VVL=1 cargo test --release -p victory-shader --lib \
+    what_the_passes_make_is_valid -- --ignored --nocapture
+```
+
+`ssa::random::tests::smallest` finds the smallest made-up program that fails and
+the passes it takes; `ssa::card::tests::vk_gpu_where_it_differs` finds the first
+value a card has otherwise. `ssa::corpus_tests::lift` makes the `.spv` files from
+shader containers.
 
 ## Hot-reloading the shader translator
 

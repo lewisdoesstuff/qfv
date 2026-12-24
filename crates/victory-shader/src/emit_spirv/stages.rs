@@ -846,6 +846,14 @@ fn helper_lane(ctx: &mut EmitCtx<'_>) -> Result<Option<Option<u32>>, String> {
 /// 2 UAV fence (group), 3 group-shared fence.
 fn barrier(ctx: &mut EmitCtx<'_>, args: &[V]) -> Result<(), String> {
     let mode = const_arg(ctx, args, 1, "barrier mode")?;
+    if mode & 16 != 0 {
+        // The lanes of the wave that are here (`emit/bitcode/barriers.rs`, `SYNC_WAVE`).
+        let wave = ctx.w.const_u32(spv::SCOPE_SUBGROUP);
+        let sem = spv::MEM_SEM_WORKGROUP_MEMORY | spv::MEM_SEM_ACQUIRE_RELEASE;
+        let sem = ctx.w.const_u32(sem);
+        ctx.w.emit_void(spv::OP_CONTROL_BARRIER, &[wave, wave, sem]);
+        return Ok(());
+    }
     let mut scope = spv::SCOPE_WORKGROUP;
     let mut sem = 0;
     if mode & 2 != 0 {

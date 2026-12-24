@@ -7,15 +7,14 @@
 //!   (in its forced-miss form), and says why.
 //! - With the switch off nothing is counted and nothing about the program or
 //!   the translation key changes.
-//! - A `RayQuery` program as `rayquery.rs` emits it (handle in the entry, the
+//! - A `RayQuery` program as `rayquery/emit_query.rs` emits it (handle in the entry, the
 //!   structure at [`SLOT_TLAS_BASE`], `Proceed` loop, committed getters)
-//!   passes `dxil.dll`, makes a compute pipeline on WARP with the root
-//!   signature the host builds for it, and goes through vk-main's
-//!   `emit_spirv` to `SPV_KHR_ray_query` (the getters the opcodes name).
+//!   goes through `emit_spirv` to `SPV_KHR_ray_query` (the getters the
+//!   opcodes name) and makes a compute pipeline.
 //! - Offline, by hand (`--ignored`): the title's ray-tracing programs of a
 //!   local `known-shaders.bin` (`VICTORY_KNOWN_SHADERS`, never in the
 //!   repository), how many of their loops are lifted, and that every lifted
-//!   one validates. It prints counts and the programs' short hashes only.
+//!   one has valid SPIR-V. It prints counts and the programs' short hashes only.
 //!
 //! From sandbar hwrt-direct (1f07fbe34, 41c11df75, 7bbd5e56b), adapted to
 //! vk-main (its `TEST_MISS`, the miss switch on by default, `Parts::geometry`,
@@ -25,7 +24,8 @@
 use super::bitcode::{Attr, Cast, Term, pred};
 use super::intersect_tests::{WHOLE, native, program};
 use super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, Shader, rq_op};
-use super::{HostShader, TEST_HW_RT, lower, validator};
+use super::test_host::{Host, valid_spirv};
+use super::{HostShader, TEST_HW_RT, lower};
 use crate::native::HwStage;
 use crate::{io, ir, resource, structure};
 
@@ -434,38 +434,13 @@ fn a_ray_query_program_goes_through_emit_spirv() {
 }
 
 #[test]
-fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_RAYTRACING_TIER_1_1,
-    };
-    let mut cs = ray_query_program();
-    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        Ok(mut v) => v
-            .validate(&mut cs.dxil)
-            .expect("dxil.dll accepts the RayQuery program"),
-        Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
+fn gpu_a_ray_query_program_makes_a_pipeline() {
+    if let Some(host) = Host::new() {
+        host.compute_pipeline(&ray_query_program());
     }
-    let host = super::host::Host::new(true).expect("WARP");
-    let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-    // SAFETY: the query writes the structure of the given size.
-    let tier = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS5,
-            (&raw mut o5).cast(),
-            size_of_val(&o5) as u32,
-        )
-    }
-    .is_ok()
-        && o5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
-    if !tier {
-        eprintln!("WARP without DXR 1.1 here: pipeline not made");
-        return;
-    }
-    host.compute_pipeline(&cs)
-        .expect("a compute pipeline with the structure as root SRV t230");
 }
 
-/// `cargo test -p victory-shader --features host rayquery_tests -- --ignored --nocapture`
+/// `cargo test -p victory-shader rayquery_tests -- --ignored --nocapture`
 /// with `VICTORY_KNOWN_SHADERS` the path of a local `known-shaders.bin`.
 #[test]
 #[ignore = "reads a local shader cache of the title (VICTORY_KNOWN_SHADERS)"]
@@ -476,7 +451,6 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     };
     let bytes = std::fs::read(&path).expect("the shader cache");
     let _g = HwRt::on(true);
-    let mut v = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
     let (mut programs, mut whole, mut partly, mut none, mut failed, mut invalid) =
         (0, 0, 0, 0, 0, 0);
     let (mut found, mut lifted) = ([0u32; 2], [0u32; 2]);
@@ -512,7 +486,7 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
         programs += 1;
         let short: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         match super::translate(container) {
-            Ok(mut hs) => {
+            Ok(hs) => {
                 let rq = super::ray_queries(container);
                 for k in 0..2 {
                     found[k] += u32::from(rq.found[k]);
@@ -532,11 +506,10 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
                     rq.lifted[0], rq.found[0], rq.lifted[1], rq.found[1], rq.why
                 );
                 if n > 0
-                    && let Some(v) = v.as_mut()
-                    && let Err(e) = v.validate(&mut hs.dxil)
+                    && let Err(e) = valid_spirv(&hs)
                 {
                     invalid += 1;
-                    eprintln!("  {short} does not validate: {e}");
+                    eprintln!("  {short} has no valid SPIR-V: {e}");
                 }
             }
             Err(e) => {
@@ -546,13 +519,13 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
         }
     }
     eprintln!(
-        "ray-tracing programs {programs}: all lifted {whole}, partly {partly}, none {none}, not translated {failed}, lifted not validating {invalid}; loops bvh64 {}/{}, bvh32 {}/{}",
+        "ray-tracing programs {programs}: all lifted {whole}, partly {partly}, none {none}, not translated {failed}, lifted without valid SPIR-V {invalid}; loops bvh64 {}/{}, bvh32 {}/{}",
         lifted[0], found[0], lifted[1], found[1]
     );
     for (why, n) in &reasons {
         eprintln!("  {n:5} {why}");
     }
-    assert_eq!(invalid, 0, "every lifted program validates");
+    assert_eq!(invalid, 0, "every lifted program has valid SPIR-V");
 }
 
 // ---- Wave 25A: committed getters only on a hit (`emit::rq_miss_guard`) -----------------
@@ -561,7 +534,7 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
 // with `RayQueryCommittedIntersectionKHR` undefined while `CommittedStatus` is
 // `CommittedNothing`; on Blackwell the missed rays of `prologue`'s dark hallway read NaNs
 // there. With the guard, `emit_ray_query` reads them only behind a branch on
-// `CommittedStatus == COMMITTED_TRIANGLE_HIT` (`rayquery.rs`'s `committed_live_outs`,
+// `CommittedStatus == COMMITTED_TRIANGLE_HIT` (`rayquery/emit_query.rs`'s `committed_live_outs`,
 // `committed_so_far`, `committed_branch`). A synthetic traversal loop the analysis would
 // lift is out of reach here (as for the tests above), so these build a program as
 // `emit_ray_query` does, through the same functions, and read the SPIR-V the vk backend
@@ -743,7 +716,8 @@ fn miss_guard_spirv(guarded: bool) -> Vec<u32> {
         ],
         ..Default::default()
     };
-    crate::emit_spirv::emit_shader(&mut s, &layout).expect("SPIR-V")
+    // (each getter as the emitter writes it: `ssa` reads one twice only once)
+    crate::ssa::before_passes(|| crate::emit_spirv::emit_shader(&mut s, &layout)).expect("SPIR-V")
 }
 
 /// The committed hit getters of a SPIR-V module (`(opcode, label of its block)`) that a
@@ -901,20 +875,6 @@ fn committed_getters_run_only_behind_a_committed_status_branch() {
             ops.contains(&op),
             "unguarded, opcode {op} runs on a miss: {bad:?}"
         );
-    }
-}
-
-/// The guarded program passes `dxil.dll` (the D3D12 host's form of the same lowering).
-#[test]
-fn the_guarded_ray_query_program_validates() {
-    let mut s = miss_guard_shader(true);
-    s.clean_up();
-    let mut dxil = s.finish();
-    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        Ok(mut v) => v
-            .validate(&mut dxil)
-            .expect("dxil.dll accepts the guarded RayQuery program"),
-        Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
     }
 }
 
@@ -1457,7 +1417,7 @@ fn the_min_t_clamp_compares_with_the_guarded_committed_t() {
 
 /// The clamped program's committed getters all sit behind the status branch (no
 /// `SPV_KHR_ray_query` read with nothing committed) and the module is structurally valid
-/// SPIR-V and passes `dxil.dll`; with the guard off the clamp's `CommittedRayT` read runs on
+/// SPIR-V; with the guard off the clamp's `CommittedRayT` read runs on
 /// a miss, as the live-outs' own did before Wave 25A.
 #[test]
 fn the_min_t_clamp_reads_no_committed_t_on_a_miss() {
@@ -1493,16 +1453,6 @@ fn the_min_t_clamp_reads_no_committed_t_on_a_miss() {
             .any(|&(op, _)| op == spv::OP_RAY_QUERY_GET_INTERSECTION_T_KHR),
         "unguarded, CommittedRayT runs on a miss: {bad:?}"
     );
-
-    let mut s = min_t_shader(true, true).s;
-    s.clean_up();
-    let mut dxil = s.finish();
-    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        Ok(mut v) => v
-            .validate(&mut dxil)
-            .expect("dxil.dll accepts the clamped RayQuery program"),
-        Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
-    }
 }
 
 /// Without the switch (no committed `T` asked for) the guarded live-outs are

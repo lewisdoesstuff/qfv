@@ -1,10 +1,10 @@
 //! `image_get_lod` on an array: `calculateLOD` takes the coordinates
-//! without the slice, which the validator wants undef ("out of bound coord
-//! must be undef"). The title's `PS_DeferredTextured_AlphaClip`,
+//! without the slice, which is undef. The title's `PS_DeferredTextured_AlphaClip`,
 //! `PS_MirrorReflectionDeferredTextured_AlphaClip` and
 //! `PS_VfxVBuffer_AlphaClip` query a 2D array's level this way.
 
 use super::container::SigElement;
+use super::test_host::{Operand, calls, check_spirv};
 use super::*;
 use crate::native::{RootParam, StageIo};
 
@@ -89,15 +89,16 @@ fn translate(words: &[u32]) -> HostShader {
 
 #[test]
 fn an_arrays_level_query_leaves_the_slice_undef() {
-    let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref())
-    else {
-        eprintln!("no dxil.dll; validation skipped");
-        return;
-    };
     // SQ_RSRC_IMG_2D, _1D_ARRAY, _2D_ARRAY.
-    for (dim, what) in [(1, "2D"), (4, "1D array"), (5, "2D array")] {
+    for (dim, coordinates) in [(1, 2), (4, 1), (5, 2)] {
         let shader = translate(&lod_program(dim));
-        v.validate(&mut shader.dxil.clone())
-            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        check_spirv(&shader);
+        // (operands: the opcode, handle, sampler, three coordinates, clamped)
+        for level in calls(&shader, "calculateLOD") {
+            assert_eq!(level.len(), 7);
+            for (k, c) in level[3..6].iter().enumerate() {
+                assert_eq!(*c == Operand::Undef, k >= coordinates, "{dim}: {level:?}");
+            }
+        }
     }
 }

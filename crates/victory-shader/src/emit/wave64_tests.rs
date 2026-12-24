@@ -1,12 +1,12 @@
 //! A console wave64 compute program on a host of 32-lane waves: a wave reduction inside a
 //! per-lane branch, with that branch taken wave-wide ([`crate::structure::structure_wide`])
-//! so that the two host waves can exchange their halves inside it. Lowered, validated by
-//! `dxil.dll` when present, and run on the host GPU when it takes waves of 32.
+//! so that the two host waves can exchange their halves inside it. Lowered, and run on the
+//! card when it takes waves of 32.
 
 use std::collections::HashSet;
 
-use super::test_host::{Dispatch, Root, TestHost as Host, View};
-use super::{HostShader, lower, validator};
+use super::test_host::{Host, Stride, View, check_spirv};
+use super::{HostShader, lower};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -109,7 +109,7 @@ fn lowered_on(
     wide: &HashSet<usize>,
     host_wave: u32,
 ) -> Result<HostShader, ShaderError> {
-    let st = structure::structure_wide(p, wide).expect("structure");
+    let st = structure::structure_wide(p, wide, |_| false).expect("structure");
     let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(p, native).expect("io::raise");
     let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
@@ -178,10 +178,7 @@ fn gpu_a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
         6
     );
     let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+    check_spirv(&shader);
     // the console's sum: lanes 2k and 2k+1, then pairs, ... each addition rounded to 16 bits
     // (to nearest, ties to even); values here are normal numbers
     let wide =
@@ -203,44 +200,18 @@ fn gpu_a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
         tree[0], in_a_row,
         "these terms tell the tree from another order"
     );
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+    let Some(got) = on_the_card(&shader, [0, 0]) else {
         return;
     };
-    let (root, pso) = match host.compute_pipeline(&shader) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!(
-                "the hardware device does not take this program (waves of 32?): {e}; not run"
-            );
-            return;
-        }
-    };
-    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-    let out = host
-        .dispatch(
-            &root,
-            &pso,
-            &Dispatch {
-                roots: vec![(0, Root::Constants(ud))],
-                views: &[View::RawUav(1)],
-                samplers: &[],
-                groups: [1, 1, 1],
-            },
-        )
-        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
     // (the high half is lane 0's term's: zero)
     assert_eq!(
-        out[0][0],
+        got,
         u32::from(tree[0]),
         "tree {:#x}, in a row {in_a_row:#x}",
         tree[0]
     );
     eprintln!(
-        "ran on the hardware device: the sum {:#x} of the console's tree",
+        "ran on the card: the sum {:#x} of the console's tree",
         tree[0]
     );
 }
@@ -278,10 +249,7 @@ fn gpu_a_sum_of_halves_where_lanes_have_left_is_the_consoles_tree_bit_for_bit() 
     let native = native(&words);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let shader = lowered_on(&native, &p, &HashSet::new(), 64).expect("lower");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+    check_spirv(&shader);
     let wide = |h: u16| {
         if h == 0 {
             0.0
@@ -299,9 +267,6 @@ fn gpu_a_sum_of_halves_where_lanes_have_left_is_the_consoles_tree_bit_for_bit() 
         (h + u32::from(rest > 0x1000 || rest == 0x1000 && h & 1 == 1)) as u16
     };
     let add = |a: u16, b: u16| narrow(wide(a) + wide(b));
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let mut ran = false;
     for stay in [64u32, 63, 40, 33, 32, 17, 5, 1] {
         let terms: Vec<u16> = (0..64u32)
@@ -330,7 +295,7 @@ fn gpu_a_sum_of_halves_where_lanes_have_left_is_the_consoles_tree_bit_for_bit() 
         );
     }
     if ran {
-        eprintln!("ran on the hardware device: the console's tree with lanes gone, in every case");
+        eprintln!("ran on the card: the console's tree with lanes gone, in every case");
     }
 }
 
@@ -357,43 +322,17 @@ fn gpu_a_16_bit_sum_rounds_to_nearest_when_asked_to() {
             .flat_map(|b| &b.insts)
             .any(|i| i.name() == "v_add_f16")
     );
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     for nearest in [false, true] {
         let was = lower::TEST_F16_NEAREST.replace(Some(nearest));
         let shader = lowered(&native, &p, &HashSet::new());
         lower::TEST_F16_NEAREST.set(was);
         let shader = shader.expect("lower");
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = shader.dxil.clone();
-            v.validate(&mut copy).expect("DXIL validation failed");
-        }
-        let Ok(host) = Host::new(false) else {
-            eprintln!("no SM 6.6 hardware device; not run");
+        check_spirv(&shader);
+        let Some(got) = on_the_card(&shader, [0, 0]) else {
             return;
         };
-        let Ok((root, pso)) = host.compute_pipeline(&shader) else {
-            eprintln!("the hardware device does not take this program; not run");
-            return;
-        };
-        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
-                    views: &[View::RawUav(1)],
-                    samplers: &[],
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-        let got = out[0][0] & 0xFFFF;
-        eprintln!("v_add_f16 0x3c03 + 0x4000 on the hardware device, nearest {nearest}: {got:#x}");
+        let got = got & 0xFFFF;
+        eprintln!("v_add_f16 0x3c03 + 0x4000 on the card, nearest {nearest}: {got:#x}");
         if nearest {
             assert_eq!(got, 0x4202);
         } else {
@@ -434,35 +373,16 @@ fn a_wave_or_inside(skip: u32, name: &str) {
     assert_eq!(st.wave_any[branch], Some(false));
     // wave-wide, every lane runs the reduction (EXEC stays a guard on what it does there)
     let wide = HashSet::from([branch]);
-    let st = structure::structure_wide(&p, &wide).expect("structure");
+    let st = structure::structure_wide(&p, &wide, |_| false).expect("structure");
     let inside = match p.blocks[branch].exit {
         ir::Exit::Branch { not_taken, .. } => not_taken,
         _ => unreachable!(),
     };
     assert!(st.guards[inside].iter().any(Option::is_some));
     let shader = lowered(&native, &p, &wide).expect("lower");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+    check_spirv(&shader);
     // On a GPU that takes waves of 32 (two host waves for the console's one): the OR is of
     // both halves, whichever half's lanes take the branch.
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
-        return;
-    };
-    let (root, pso) = match host.compute_pipeline(&shader) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!(
-                "the hardware device does not take this program (waves of 32?): {e}; not run"
-            );
-            return;
-        }
-    };
     // (threads below s0 take the branch; thread t gives bit t >> 1)
     for (below, expected) in [
         (64u32, u32::MAX),
@@ -471,58 +391,26 @@ fn a_wave_or_inside(skip: u32, name: &str) {
         (10, 0x1F),
         (1, 1),
     ] {
-        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-        for u in &shader.user_data {
-            if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
-                ud[u.index as usize] = below;
-            }
-        }
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
-                    views: &[View::RawUav(1)],
-                    samplers: &[],
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-        assert_eq!(out[0][0], expected, "{name}: {below} threads in the branch");
+        let Some(got) = on_the_card(&shader, [below, 0]) else {
+            return;
+        };
+        assert_eq!(got, expected, "{name}: {below} threads in the branch");
     }
-    eprintln!("ran on the hardware device ({name}): the OR of both halves in every case");
+    eprintln!("ran on the card ({name}): the OR of both halves in every case");
 }
 
-/// Runs `shader` on the hardware device with the root constants `s0`, `s1` and gives dword 0
-/// of the UAV; None (and a line) without a device that takes it.
+/// Runs `shader` on the card with the root constants `s0`, `s1` and gives dword 0 of the UAV;
+/// `None` (and a line) without the GPU lock or on a card without waves of its size.
 fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
-        return None;
-    };
-    let Ok((root, pso)) = host.compute_pipeline(shader) else {
-        eprintln!("the hardware device does not take this program; not run");
-        return None;
-    };
-    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let host = Host::new()?;
+    let program = host.waved_pipeline(shader)?;
+    let mut ud = vec![0u32; shader.user_data_dwords() as usize];
     for u in &shader.user_data {
         if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
             ud[u.index as usize] = constants[d as usize];
         }
     }
-    let out = host
-        .dispatch(
-            &root,
-            &pso,
-            &Dispatch {
-                roots: vec![(0, Root::Constants(ud))],
-                views: &[View::RawUav(1)],
-                samplers: &[],
-                groups: [1, 1, 1],
-            },
-        )
-        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    let out = host.run(&program, &ud, &[View::RawUav(1)]);
     Some(out[0][0])
 }
 
@@ -546,13 +434,7 @@ fn gpu_a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
     let native = native_of(&words, false, 32);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    check_spirv(&shader);
     for (below, other, expected) in [
         (32u32, 0u32, u32::MAX),
         (10, 0, 0x3FF),
@@ -564,7 +446,7 @@ fn gpu_a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
         };
         assert_eq!(got, expected, "{below} lanes in the mask, s1 = {other}");
     }
-    eprintln!("ran on the hardware device: the mask's bits, or the number");
+    eprintln!("ran on the card: the mask's bits, or the number");
 }
 
 /// A 32-lane console wave. `if (t < s0) { ... SCC = (s1 == 7) }` and a branch on SCC after
@@ -612,13 +494,7 @@ fn gpu_scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wid
         Some(vec![branch])
     );
     let shader = lowered(&native, &p, &HashSet::from([branch])).expect("lower");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    check_spirv(&shader);
     // (lanes below s0 inside, s1) -> what lane 31 stores: 2 if SCC was set at the branch
     for (below, s1, expected) in [
         (0u32, 7u32, 1u32),
@@ -632,9 +508,7 @@ fn gpu_scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wid
         };
         assert_eq!(got, expected, "{below} lanes inside, s1 = {s1}");
     }
-    eprintln!(
-        "ran on the hardware device: the inner test's SCC for every lane once some lane is inside"
-    );
+    eprintln!("ran on the card: the inner test's SCC for every lane once some lane is inside");
 }
 
 /// `v_permlane16_b32` and `v_permlanex16_b32` with per-lane selects from two SGPRs: lane l
@@ -669,46 +543,17 @@ fn gpu_permlane16_and_x16_read_the_selected_lane_of_a_row() {
             SEL[1] >> (4 * (pos - 8))
         }) & 15
     };
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     for wave64 in [false, true] {
         let threads = if wave64 { 64 } else { 32 };
         let native = native_of(&words, wave64, threads);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = shader.dxil.clone();
-            v.validate(&mut copy).expect("DXIL validation failed");
-        }
-        let Ok(host) = Host::new(false) else {
-            eprintln!("no SM 6.6 hardware device; not run");
+        check_spirv(&shader);
+        let Some(host) = Host::new() else { return };
+        let Some(program) = host.waved_pipeline(&shader) else {
             return;
         };
-        let (root, pso) = match host.compute_pipeline(&shader) {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!(
-                    "the hardware device does not take this program (waves of 32?): {e}; not run"
-                );
-                return;
-            }
-        };
-        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
-                    views: &[View::RawUav(128)],
-                    samplers: &[],
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        let out = host.run(&program, &[], &[View::RawUav(128)]);
         for l in 0..threads {
             let row = l & !15;
             let x16 = 1000 + ((row ^ 16) | sel(l & 15));
@@ -723,7 +568,7 @@ fn gpu_permlane16_and_x16_read_the_selected_lane_of_a_row() {
                 "wave64 {wave64}: v_permlane16_b32, lane {l}"
             );
         }
-        eprintln!("ran on the hardware device, wave64 {wave64}: every lane read its selected lane");
+        eprintln!("ran on the card, wave64 {wave64}: every lane read its selected lane");
     }
 }
 
@@ -763,42 +608,19 @@ fn gpu_size_fields_of_descriptors_nothing_reads_through_come_from_the_host_view(
     native.used.push(entry(ResourceType::Srv, 16, 2, 8, 4));
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
-        return;
-    };
-    let (root, pso) = host
-        .compute_pipeline(&shader)
-        .unwrap_or_else(|e| panic!("compute_pipeline failed: {e}"));
-    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    check_spirv(&shader);
+    let Some(host) = Host::new() else { return };
     let records = [0u32; 20];
     let texels = [[0.0f32; 4]; 8];
-    let out = host
-        .dispatch(
-            &root,
-            &pso,
-            &Dispatch {
-                roots: vec![(0, Root::Constants(ud))],
-                views: &[
-                    View::RawUav(4),
-                    View::Buffer {
-                        data: &records,
-                        stride: super::test_host::Stride::Raw,
-                    },
-                    View::Texture(4, 2, &texels),
-                ],
-                samplers: &[],
-                groups: [1, 1, 1],
-            },
-        )
-        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    let views = [
+        View::RawUav(4),
+        View::Buffer {
+            data: &records,
+            stride: Stride::Raw,
+        },
+        View::Texture(4, 2, &texels),
+    ];
+    let out = host.run(&host.compute_pipeline(&shader), &[], &views);
     // 80 bytes of 16-byte records; width 4 and height 2, less one, in the GFX10 fields
     assert_eq!(out[0][0], 5, "record count");
     assert_eq!(
@@ -871,7 +693,7 @@ fn a_sampler_set_in_a_skipped_region_is_traced_with_branches_taken_wave_wide() {
     // Every per-lane branch taken wave-wide, as two console lanes per host thread take them.
     let mut wide = HashSet::new();
     let st = loop {
-        let st = structure::structure_wide(&p, &wide).expect("structure_wide");
+        let st = structure::structure_wide(&p, &wide, |_| false).expect("structure_wide");
         let more: Vec<usize> = lower::lane_branches(&st)
             .into_iter()
             .filter(|b| !wide.contains(b))
@@ -912,10 +734,7 @@ fn three_exchanges_keep_one_group_barrier_each() {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     super::bitcode::barriers::LAST.set((0, 0));
     let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+    check_spirv(&shader);
     assert!(super::lower::exchange::on());
     assert_eq!(super::bitcode::barriers::LAST.get(), (7, 3));
 }
@@ -985,8 +804,5 @@ fn self_loop_waterfall_refuses_split_exchange_and_names_self_branch() {
     // Widening the self-loop branch succeeds cleanly.
     let wide = HashSet::from([loop_blk]);
     let shader = lowered(&native, &p, &wide).expect("widened self-loop lowers");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+    check_spirv(&shader);
 }

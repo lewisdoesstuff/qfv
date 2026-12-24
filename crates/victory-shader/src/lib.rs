@@ -18,6 +18,7 @@ pub mod native;
 pub mod phase;
 pub mod resource;
 pub mod spill;
+pub mod ssa;
 pub mod structure;
 
 pub use dxbc::{Container, FourCC, Part};
