@@ -64,6 +64,8 @@ use crate::mem::sparse::SparsePool;
 use crate::mem::staging::{Direction, StagingRing, Ticket};
 use crate::submit::Retire;
 
+mod shrink;
+
 /// Ring and overflow pieces start on this boundary.
 const ALIGN: u64 = 16;
 
@@ -589,8 +591,9 @@ fn reclaim_cold(
             class_c_tex = %t32_class_c(engine),
             sub_phases = %take_rel_sub_report(),
             h29 = %format_args!(
-                "reclaim_chunk[{}] bind_after_dma={}/{}",
+                "reclaim_chunk[{}] shrink[{}] bind_after_dma={}/{}",
                 take_chunk_report(),
+                shrink::take_report(),
                 BIND_AFTER_DMA[0].swap(0, Ordering::Relaxed),
                 BIND_AFTER_DMA[1].swap(0, Ordering::Relaxed),
             ),
@@ -666,7 +669,11 @@ fn reclaim_cold(
         return freed;
     }
     if pool_free >= eff_trigger {
-        return Vec::new();
+        // Free backings enough: the reclaim has nothing to do, but the pool
+        // may still be larger than the card has room for.
+        let freed = shrink::step(engine, dev, frame, pool_free, &cfg.marks, cfg.frames);
+        PAGES.fetch_add(freed.len() as u64, Ordering::Relaxed);
+        return freed;
     }
     let next = NEXT_MS.load(Ordering::Relaxed);
     if now_ms < next {

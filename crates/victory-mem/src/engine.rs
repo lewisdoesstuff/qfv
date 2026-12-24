@@ -3927,6 +3927,21 @@ impl Engine {
             .cold_with_filter(now, frames, limit, |p| card.contains(p))
     }
 
+    /// [`PageTable::shrink_scan`] without the pages the card owns (their
+    /// snapshot is taken first, as in [`cold_for_reclaim`]). Pass the pages to
+    /// [`reclaim_pages`](Self::reclaim_pages) with `rule.frames`.
+    ///
+    /// [`cold_for_reclaim`]: Self::cold_for_reclaim
+    /// [`PageTable::shrink_scan`]: crate::page::PageTable::shrink_scan
+    pub fn shrink_scan(
+        &self,
+        now: u32,
+        rule: crate::page::shrink::ShrinkRule,
+    ) -> (Vec<PhysPage>, crate::page::shrink::ShrinkBlocks) {
+        let card = self.owners.card_owned_pages();
+        self.pages.shrink_scan(now, rule, |p| card.contains(p))
+    }
+
     /// H29 (the budget's reclaim in chunks): of `candidates` (a list
     /// [`PageTable::cold`] gave a little earlier, in its order), the ones
     /// still cold by the same rule ([`PageTable::still_cold`]) are reclaimed
