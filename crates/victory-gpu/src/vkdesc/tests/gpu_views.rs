@@ -321,6 +321,25 @@ fn gpu_vk_a_heap_the_kernel_cannot_watch_is_synced_from_the_engines_cpu_watch() 
     assert_eq!((got.raw_slots, got.nulls), (1, 0), "{got:?}");
     shows(b, 50, (data, 256));
 
+    // The title makes another view there after the sync read the page and
+    // before it writes the slot. Its record passes the watch by, so nothing
+    // names the page again: the sync's second look has to see that its own
+    // write put the older view back.
+    write_raw(views.handle(51), record_at(cpu.handle(0)));
+    let (fifty, newer) = (views.handle(50), data + 0x1000);
+    *crate::descriptor::MEANWHILE.lock().unwrap() =
+        Some(Box::new(move || create_cbv(fifty, newer, 256)));
+    create_cbv(views.handle(50), data + 0x2000, 256);
+    write_raw(views.handle(50), record_at(cpu.handle(0)));
+    INJECTED_CPU_WRITES
+        .lock()
+        .unwrap()
+        .push(Range::new(slot_at & !0xfff, 0x1000));
+    crate::descriptor::sync_heaps();
+    assert!(crate::descriptor::MEANWHILE.lock().unwrap().is_none());
+    shows(b, 50, (newer, 256));
+    shows(b, 51, (data, 256));
+
     // Reported again, unchanged: looked at, not mirrored.
     INJECTED_CPU_WRITES
         .lock()

@@ -124,7 +124,7 @@ pub(super) fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                     ts[4]
                 ),
                 own_writes = %format_args!(
-                    "on={} alias={}/{}KB title={} looks={}/{} resets={}/{} copy_chg={} copy_same={}/{} (bytes={} state={} card={})",
+                    "on={} alias={}/{}KB title={} looks={}/{} resets={}/{} copy_chg={} copy_same={}/{} (bytes={} state={} card={}) overtaken={}",
                     u8::from(crate::vkdesc::own_writes_on()),
                     ow[0],
                     ow[1] >> 10,
@@ -138,7 +138,8 @@ pub(super) fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                     same[0],
                     same[2],
                     same[3],
-                    same[4]
+                    same[4],
+                    OVERTAKEN.swap(0, Relaxed)
                 ),
                 cpu_watch_split = %format_args!(
                     "hash={:.0}ms begin={:.0}ms rearm={:.0}ms (lock={:.0}ms vp={:.0}ms all_shards={}) finish={:.0}ms protects={} hot_units={}",

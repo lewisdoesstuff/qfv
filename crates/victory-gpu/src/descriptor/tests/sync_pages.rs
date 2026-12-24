@@ -101,3 +101,36 @@ fn the_rings_pages_stay_in_the_work() {
         ]
     );
 }
+
+/// The second look finds the records that are other ones now, by their first
+/// three words, and leaves one cut by the page's ends to the other page.
+#[test]
+fn a_second_look_finds_the_records_written_since() {
+    let p = SyncPage {
+        at: 1,
+        start: START,
+        step: STEP,
+        // Inside slot 2 to inside slot 7.
+        from: START as usize + 80,
+        to: START as usize + 240,
+        kind: DESC_PAGE,
+    };
+    let was = vec![7u8; p.to - p.from];
+    let mut is = was.clone();
+    let found = |is: &[u8]| overtaken(&was, is, &p, 2..8).collect::<Vec<_>>();
+    assert_eq!(found(&is), []);
+    let at = |slot: usize, byte: usize| slot * 32 + byte - 80;
+    is[at(2, 17)] = 1; // cut: the page before has its start
+    is[at(4, 11)] = 9; // its last word
+    is[at(5, 12)] = 9; // past its words
+    is[at(6, 0)] = 9;
+    is[at(7, 0)] = 9; // cut by the end
+    let seven = 0x0707_0707;
+    assert_eq!(
+        found(&is),
+        [
+            (4, [seven, seven, 0x0907_0707]),
+            (6, [0x0707_0709, seven, seven])
+        ]
+    );
+}

@@ -49,6 +49,8 @@ fn sync_heaps_vk() {
     // Arch A Step 2: create-time pins let go of late (one load when none
     // waits).
     crate::create_pin::tick();
+    // The static slots the title freed that no list can read any more.
+    crate::desc_freelist::tick();
     // True Architecture A: the 10 s line's flush count.
     crate::vkdesc::arch_a::count_flush();
     ensure_vk_sync_thread();
