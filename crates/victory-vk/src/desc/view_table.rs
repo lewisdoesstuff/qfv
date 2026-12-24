@@ -24,7 +24,7 @@
 //! What lives where: this module owns the ABI mirror, the switches, the
 //! bank state machine (pure, unit-tested with a fake clock), the record
 //! stores and the two small buffers (the zero records page and the verify
-//! counters). `victory-gpu/src/bindless.rs` owns the event hooks and the
+//! counters). `victory-gpu/src/vkdesc/bindless.rs` owns the event hooks and the
 //! translation of views into banks.
 
 use std::sync::Mutex;

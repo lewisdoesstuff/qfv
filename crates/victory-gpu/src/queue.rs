@@ -1,11 +1,19 @@
-//! Command queues. Submitted lists run on the host GPU and are waited for,
-//! so fence signals complete at once.
+//! The title's command queues: its table of methods and what each call says.
+//! Submissions, signals and waits go to the queue's side in the backend
+//! ([`crate::vkq`]); with no backend nothing runs, and a signal completes at
+//! once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+pub(crate) use pages::PageBatch;
+#[cfg(all(test, windows))]
+use pages::PageRange;
+
+/// The page mappings a queue makes (`CopyPageMappingsBatchX`).
+mod pages;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -35,7 +43,6 @@ struct Queue {
     kind: u32,
     desc: QueueDesc,
     /// The queue's side in the backend (`crate::vkq`).
-    #[cfg(feature = "vk")]
     vk: Option<crate::vkq::QueueVk>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
@@ -64,7 +71,6 @@ pub(crate) extern "system" fn create(
         },
         kind: desc.kind,
         desc,
-        #[cfg(feature = "vk")]
         vk: crate::vkq::new_queue(desc.kind),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
@@ -113,7 +119,6 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // The backend owns the queues: nothing is held here.
-    #[cfg(feature = "vk")]
     if queue(this).vk.is_some() {
         // B1: a queue's last reference: what is parked goes first.
         if object::last_reference(this) {
@@ -124,7 +129,7 @@ pub(crate) extern "system" fn release(this: This) -> u32 {
 }
 
 /// The time the title spent in `ExecuteCommandLists`, for the meter.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn record_vk_ecl(entry_ns: u64, sync_ns: u64, submit_ns: u64) {
     ecl_meter::add(entry_ns, sync_ns, submit_ns);
 }
@@ -139,55 +144,15 @@ pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This
     // T3.6: the submitting thread and the core it runs on (placement).
     #[cfg(windows)]
     crate::placement::note_submit();
-    // B1 (`VICTORY_VK_ECL_COALESCE=1`): the recordings are taken now and
-    // parked; the pipeline below runs once per flush (`vkq::coalesce`,
-    // which also feeds `ecl_meter`, so its calls are then flushes).
-    #[cfg(all(windows, feature = "vk"))]
-    if !this.is_null()
-        && let Some(vk) = &queue(this).vk
-        && crate::vkq::coalesce_on()
-    {
-        crate::vkq::coalesce_execute(vk, count, lists);
-        return;
-    }
-    #[cfg(all(windows, feature = "vk"))]
-    let t_entry = std::time::Instant::now();
-    // Under vk a title-thread entry point: retire the textures that died.
-    #[cfg(all(windows, feature = "vk"))]
-    crate::vk_tex::title_entry();
-    // And the CPU's writes to the title heap's texture memory reach the
-    // engine's texture index (WP-M18).
-    #[cfg(all(windows, feature = "vk"))]
-    if crate::vk_tex::active() {
-        crate::vk_heap::harvest_writes();
-    }
-    #[cfg(all(windows, feature = "vk"))]
-    let entry_ns = t_entry.elapsed().as_nanos() as u64;
-    // Under vk, before the relay, the deferred lists and the host: the
-    // lists' recordings go to the submitter (P5).
-    #[cfg(feature = "vk")]
+    // The lists' recordings are taken now and parked, and go to the submitter
+    // with the next ones (`vkq::coalesce`, which also feeds `ecl_meter`: its
+    // calls are flushes).
     if !this.is_null()
         && let Some(vk) = &queue(this).vk
     {
-        // The descriptor records the title wrote into its heaps as bytes,
-        // before the lists that index them are submitted (H08). The D3D12
-        // host does this in its submission, which vk never reaches (run 1119:
-        // the CPU watch faulted 9,696 times and was never taken).
-        #[cfg(windows)]
-        let t_sync = std::time::Instant::now();
-        #[cfg(windows)]
-        crate::descriptor::sync_heaps();
-        #[cfg(windows)]
-        let sync_ns = t_sync.elapsed().as_nanos() as u64;
-        let t_submit = std::time::Instant::now();
-        crate::vkq::execute_on(vk, count, lists);
-        #[cfg(windows)]
-        crate::vram_home::clear_vk_ring_ww_cache();
-        #[cfg(windows)]
-        ecl_meter::add(entry_ns, sync_ns, t_submit.elapsed().as_nanos() as u64);
+        crate::vkq::execute(vk, count, lists);
         return;
     }
-    let _ = (this, count, lists);
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
         tracing::warn!(count, "command lists submitted; no GPU backend runs them");
@@ -243,7 +208,7 @@ fn plane_at<'a>(planes: u32, plane_parameters: *const Plane, i: u32) -> Option<&
 }
 
 /// A plane's first resource; `None` when it lists none.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn resource_of(plane: &Plane) -> Option<This> {
     if plane.count == 0 || plane.resources.is_null() {
         return None;
@@ -271,9 +236,8 @@ fn plane_roles(planes: u32, plane_parameters: *const Plane) -> (u32, Option<u32>
     }
 }
 
-/// The scene plane's first resource, as the D3D12 path decodes it (P8);
-/// `None` when the title lists none.
-#[cfg(all(windows, feature = "vk"))]
+/// The scene plane's first resource (P8); `None` when the title lists none.
+#[cfg(windows)]
 fn first_resource(planes: u32, plane_parameters: *const Plane) -> Option<This> {
     let (scene, _) = plane_roles(planes, plane_parameters);
     plane_at(planes, plane_parameters, scene).and_then(resource_of)
@@ -282,7 +246,7 @@ fn first_resource(planes: u32, plane_parameters: *const Plane) -> Option<This> {
 /// Wave B: the scene plane's `DXGI_COLOR_SPACE_TYPE` (0, SDR, when the
 /// title passes no plane): 12 (HDR10, PQ) puts the vk flip on an HDR10
 /// swapchain.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn scene_color_space(planes: u32, plane_parameters: *const Plane) -> u32 {
     let (scene, _) = plane_roles(planes, plane_parameters);
     plane_at(planes, plane_parameters, scene).map_or(COLOR_SPACE_SDR, |p| p.color_space)
@@ -291,7 +255,6 @@ fn scene_color_space(planes: u32, plane_parameters: *const Plane) -> u32 {
 /// The interface plane of a two-plane present (`VICTORY_VK_PRESENT_PLANES`):
 /// its first resource, where it is read from and where it goes. The console
 /// blends it over the scene (premultiplied alpha).
-#[cfg(feature = "vk")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UiPlane {
     pub(crate) resource: This,
@@ -306,7 +269,7 @@ pub(crate) struct UiPlane {
 
 /// The interface plane of a present, `None` with one plane (or none listed
 /// in the second, or `VICTORY_VK_PRESENT_PLANES=0`).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn ui_plane(planes: u32, plane_parameters: *const Plane) -> Option<UiPlane> {
     if planes < 2 || !victory_vk::device::composite::planes_on() {
         return None;
@@ -394,7 +357,6 @@ pub(crate) extern "system" fn signal(this: This, fence: This, value: u64) -> HRE
     }
     // The signal is ordered behind the queue's work on the card, never set
     // at the call.
-    #[cfg(feature = "vk")]
     if !this.is_null() {
         if let Some(vk) = &queue(this).vk {
             return crate::vkq::signal(vk, fence, value);
@@ -408,15 +370,13 @@ pub(crate) extern "system" fn signal(this: This, fence: This, value: u64) -> HRE
 /// `value`: how the console orders work between queues (the title's
 /// compute queue waits for the depth the graphics queue draws). Our
 /// submissions run when they are made, so a wait for a value already
-/// reached is nothing; otherwise what the queue is given next is held
-/// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
-/// fence there.
+/// reached is nothing; otherwise what the queue is given next is held on the card
+/// until a signal or a list's bottom-of-pipe write gets the fence there.
 pub(crate) extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
     // The queue holds what it is given next on the card.
-    #[cfg(feature = "vk")]
     if !this.is_null() {
         if let Some(vk) = &queue(this).vk {
             return crate::vkq::wait(vk, fence, value);
@@ -431,9 +391,9 @@ extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
         return E_INVALIDARG;
     }
     // Under vk the timestamps are the card's raw ticks (P7): its frequency.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     let frequency = crate::vklist::values::timestamp_frequency().unwrap_or(TIMESTAMP_FREQUENCY);
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let frequency = TIMESTAMP_FREQUENCY;
     // SAFETY: checked non-null.
     unsafe { out.write(frequency) };
@@ -493,11 +453,11 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     #[cfg(windows)]
     let presenting = std::time::Instant::now();
     planes_seen(planes, plane_parameters);
-    // B1 (`VICTORY_VK_ECL_COALESCE=1`): nothing parked crosses a frame; the
+    // B1: nothing parked crosses a frame; the
     // frame's lists go before its present and its counters.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     let on_vk = !this.is_null() && queue(this).vk.is_some();
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if on_vk {
         crate::vkq::coalesce_flush(victory_vk::submit::FlushReason::Present);
     }
@@ -517,10 +477,7 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
             static DISPATCHED: AtomicU64 = AtomicU64::new(0);
             let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
             // The draws and dispatches recorded (P8).
-            #[cfg(feature = "vk")]
             let (now_drawn, now_dispatched) = crate::vklist::flip::run_counts();
-            #[cfg(not(feature = "vk"))]
-            let (now_drawn, now_dispatched) = (0, 0);
             (since(&DRAWN, now_drawn), since(&DISPATCHED, now_dispatched))
         };
         #[cfg(not(windows))]
@@ -547,7 +504,7 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     crate::capture::poll_trigger(frame);
     // Plane 0's first resource is flipped into the title's window behind
     // the queue's held work, and saved if the frame is captured (P8).
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if on_vk {
         let graphics = queue(this).kind == 0;
         let res = first_resource(planes, plane_parameters);
@@ -560,7 +517,7 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
             color_space: scene_color_space(planes, plane_parameters),
         };
         if crate::vkq::pipe_present_on() {
-            // T2.3 v2 phase B (`VICTORY_VK_PIPE_PRESENT=1`): the flip goes
+            // T2.3 v2 phase B: the flip goes
             // behind the frame's flushes on `vk-pipe-submit` (the present's
             // flush above did not drain); one present in flight at most.
             crate::vkq::pipe_present(graphics, frame, scene, ui);
@@ -568,38 +525,17 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
             crate::vklist::flip::present(graphics, frame, scene, ui);
         }
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let _ = (this, planes, plane_parameters);
     S_OK
 }
-
-/// A run of destination pages: how they are mapped (0 pool pages from
-/// `start` on, 1 pool page `start` each, 2 unmapped, 3 left as they are)
-/// and how many.
-#[repr(C)]
-pub(crate) struct PageRange {
-    kind: u32,
-    start: u32,
-    count: u32,
-}
-
-/// The ranges mapped from a destination address on.
-#[repr(C)]
-pub(crate) struct PageBatch {
-    destination: u64,
-    count: u32,
-    ranges: *const PageRange,
-}
-
-/// Bytes per mapped page.
-const PAGE: u64 = 64 << 10;
 
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
-/// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
+/// one constant page or of unmapped pages). Done at once, whatever is still
+/// to run ([`note_vk_pages`]).
 pub(crate) extern "system" fn copy_page_mappings(
     this: This,
     count: u32,
@@ -617,39 +553,17 @@ pub(crate) extern "system" fn copy_page_mappings(
     // The title's streaming thread, below its job threads, changes mappings
     // the frame's threads wait for: once for the call, not a range at a time.
     let _up = victory_mem::ceiling::raise();
-    let batches = (count > 0).then(|| {
+    let batches = if count > 0 {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
-    });
+    } else {
+        &[]
+    };
     // Under vk, before the map work: does the queue hold work the map
     // would reach (Q09: the page table changes at the call, the binds at
     // the next release)? Counted, not ordered differently.
-    #[cfg(feature = "vk")]
     note_vk_pages(this, batches, pool_pages);
-    #[cfg(not(feature = "vk"))]
-    let _ = this;
-    let mut ok = true;
-    for b in batches.into_iter().flatten() {
-        if b.ranges.is_null() {
-            continue;
-        }
-        // SAFETY: each batch holds `count` ranges.
-        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-        let mut at = b.destination;
-        for r in ranges {
-            let len = u64::from(r.count) * PAGE;
-            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
-            let source = pool + u64::from(r.start) * PAGE;
-            ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
-                3 => true,
-                _ => false,
-            };
-            at += len;
-        }
-    }
+    let ok = pages::map_all(batches, pool, pool_pages, map);
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -660,8 +574,7 @@ pub(crate) extern "system" fn copy_page_mappings(
 }
 
 /// P2c: a page-mapping call on a vk queue, counted ([`crate::vk_pages`]).
-#[cfg(feature = "vk")]
-fn note_vk_pages(this: This, batches: Option<&[PageBatch]>, pool_pages: u32) {
+fn note_vk_pages(this: This, batches: &[PageBatch], pool_pages: u32) {
     if this.is_null() {
         return;
     }
@@ -669,15 +582,8 @@ fn note_vk_pages(this: This, batches: Option<&[PageBatch]>, pool_pages: u32) {
         return;
     };
     let mut pages = crate::vk_pages::Pages::default();
-    for b in batches.into_iter().flatten() {
-        if b.ranges.is_null() {
-            continue;
-        }
-        // SAFETY: each batch holds `count` ranges.
-        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-        for r in ranges {
-            pages.add(r.kind, r.start, r.count, pool_pages);
-        }
+    for r in batches.iter().flat_map(PageBatch::ranges) {
+        pages.add(r.kind, r.start, r.count, pool_pages);
     }
     crate::vkq::note_page_call(vk, pages);
 }
@@ -766,7 +672,6 @@ pub(crate) mod for_tests {
 
     /// `CopyPageMappingsBatchX` with batches of `(destination, ranges as
     /// (kind, start, count))`.
-    #[cfg(feature = "vk")]
     pub(crate) fn copy_pages(
         q: This,
         batches: &[(u64, &[(u32, u32, u32)])],
@@ -911,7 +816,7 @@ mod tests {
 /// Main 12-04: wall ms per frame inside `ExecuteCommandLists` under vk
 /// (title entry and residency, descriptor sync, submission with
 /// `MemRelease::before` and its `begin_submission`), logged every 10 s.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod ecl_meter {
     use std::sync::Mutex;
     use std::sync::atomic::Ordering::Relaxed;

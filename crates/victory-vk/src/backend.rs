@@ -52,6 +52,9 @@ pub struct Config {
 }
 
 pub struct Backend {
+    /// The demotion watch (`mem::wddm`): first, so that its thread has
+    /// stopped before anything it uses goes.
+    _spill_watch: Option<crate::mem::wddm::Watch>,
     /// Shared with the submitter's watcher thread (`submit::DevRef`).
     pub dev: Arc<Device>,
     /// The memory engine (S1): ranges, pages, write log, ownership,
@@ -580,7 +583,12 @@ impl Backend {
             w35 = %crate::desc::tic_hold::w35_report(),
             "vk w35: idle quarantine tick and budget-aware texture-header hold (VICTORY_VK_W35_VRAM_FIX)"
         );
+        let spill_watch = crate::mem::wddm::Watch::start(
+            crate::submit::DevRef::Shared(dev.clone()),
+            submit.handle(),
+        );
         Ok(Backend {
+            _spill_watch: spill_watch,
             dev,
             engine,
             addr: std::sync::RwLock::new(Arc::new(addr)),
@@ -1419,9 +1427,15 @@ impl Backend {
                     "no device-local memory type for menu image".into(),
                 ));
             };
-            let alloc = vk::MemoryAllocateInfo::default()
-                .allocation_size(req.size)
-                .memory_type_index(ty);
+            let mut prio = vk::MemoryPriorityAllocateInfoEXT::default();
+            let alloc = crate::vram::with_priority(
+                &self.dev,
+                vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                &mut prio,
+                crate::vram::Site::Scratch,
+            );
             let memory = match self.dev.device.allocate_memory(&alloc, None) {
                 Ok(m) => m,
                 Err(r) => {
@@ -1509,13 +1523,16 @@ impl Backend {
     /// The card's memory as the stats overlay shows it, in MB, from one
     /// `VK_EXT_memory_budget` look: `(device-local usage, device-local
     /// budget, usage of the other heaps)`. The last is D3D12's non-local
-    /// segment: the PC's memory the card uses (`SHARED`).
+    /// segment: the PC's memory the card uses (`SHARED`). Card memory WDDM
+    /// moved there (`mem::wddm`) counts there, as in the Task Manager:
+    /// Vulkan's own figures never show it.
     pub fn vram_mb(&self) -> (u64, u64, u64) {
         let b = crate::mem::budget(&self.dev);
+        let spilled = crate::mem::wddm::figures().map_or(0, |f| f.demoted);
         (
-            b.device_usage >> 20,
+            b.device_usage.saturating_sub(spilled) >> 20,
             b.device_budget >> 20,
-            b.host_usage >> 20,
+            (b.host_usage + spilled) >> 20,
         )
     }
 

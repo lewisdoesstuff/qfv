@@ -8,7 +8,7 @@
 //! record ([`capture::leave`], or `created`/`released`). The replay reads
 //! the arguments back in the same order and calls the same function.
 //!
-//! Methods with plain arguments are declared once in [`plain!`] (shim and
+//! Methods with plain arguments are declared once in `plain!` (shim and
 //! replay both); the rest are written out in `custom.rs`. A method not
 //! listed keeps its own slot (queries of state, markers, names: nothing the
 //! replay needs).

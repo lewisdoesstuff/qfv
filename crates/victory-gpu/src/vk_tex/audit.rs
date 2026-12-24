@@ -3,8 +3,8 @@
 //! device-local heap from 5.9 to 19.5 GB (budget 15.2 GB) in ~25 s while the
 //! scene loaded; this says what the live textures are made of:
 //!
-//! - **live by key**: `TexKey::Resource` (every production create; the title's
-//!   resource object) against `TexKey::Placed` (no production caller);
+//! - **live by key**: all of them, and none by a placed address (a placed
+//!   texture's key is its resource; the line keeps its shape);
 //! - **overlap**: live textures whose source ranges overlap another live
 //!   texture's. A cluster (overlap is transitive) is
 //!   *same shape* (every member has the same description: the title made a
@@ -29,8 +29,6 @@
 pub(crate) struct Item {
     /// The engine id (ids count up: a larger one is a newer texture).
     pub id: u32,
-    /// `TexKey::Placed` (else `Resource`).
-    pub placed: bool,
     /// The texture has a source in title memory (`start..end`).
     pub source: bool,
     pub start: u64,
@@ -154,8 +152,6 @@ pub(crate) struct Superseded {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Report {
     pub live: u64,
-    pub resource: u64,
-    pub placed: u64,
     pub no_source: u64,
     pub image_bytes: u64,
     /// Overlap clusters: same shape, format duplicates, the rest.
@@ -268,11 +264,6 @@ pub(crate) fn analyse(items: &mut [Item]) -> Report {
     let mut r = Report::default();
     for it in items.iter() {
         r.live += 1;
-        if it.placed {
-            r.placed += 1;
-        } else {
-            r.resource += 1;
-        }
         if !it.source {
             r.no_source += 1;
         }
@@ -338,11 +329,6 @@ pub(crate) fn analyse_lean(items: &mut [Item]) -> Report {
     let mut r = Report::default();
     for it in items.iter() {
         r.live += 1;
-        if it.placed {
-            r.placed += 1;
-        } else {
-            r.resource += 1;
-        }
         if !it.source {
             r.no_source += 1;
         }
@@ -442,7 +428,7 @@ pub(crate) fn format_line(
         ages(&s.retirable_by_age),
     );
     format!(
-        "vk texture budget: made {} so far, released by the title {}, retired {}; live {} (resource keys {}, placed keys {}, no source {}), images {} MB (split: non_elig={}MB 2k+={}MB 1k={}MB 512={}MB <512={}MB handles={}MB) | \
+        "vk texture budget: made {} so far, released by the title {}, retired {}; live {} (resource keys {}, placed keys 0, no source {}), images {} MB (split: non_elig={}MB 2k+={}MB 1k={}MB 512={}MB <512={}MB handles={}MB) | \
          overlapping live sources: same shape [{}]; same range in two formats [{}]; other [{}] | \
          superseded: {} | \
          levels held over unmapped pages: {} textures, {} MB of source, ~{} MB of image (~{} MB in textures residency may swap) | \
@@ -453,8 +439,7 @@ pub(crate) fn format_line(
         life.released,
         life.retired,
         r.live,
-        r.resource,
-        r.placed,
+        r.live,
         r.no_source,
         r.image_bytes / MB,
         r.split_bytes[0] / MB,
@@ -586,12 +571,11 @@ mod tests {
     }
 
     #[test]
-    fn live_counts_split_by_key_and_by_source() {
+    fn live_counts_split_by_source() {
         let mut v = [
             tex(1, 0, 0x1000, 1, 100),
             Item {
                 id: 2,
-                placed: true,
                 source: true,
                 start: 0x9000,
                 end: 0xa000,
@@ -605,10 +589,7 @@ mod tests {
             },
         ];
         let r = analyse(&mut v);
-        assert_eq!(
-            (r.live, r.resource, r.placed, r.no_source, r.image_bytes),
-            (3, 2, 1, 1, 157)
-        );
+        assert_eq!((r.live, r.no_source, r.image_bytes), (3, 1, 157));
         // No source: never in a cluster.
         assert_eq!(r.other, Bucket::default());
     }
@@ -703,7 +684,6 @@ mod tests {
             ];
             v.push(Item {
                 id: 8,
-                placed: true,
                 image_bytes: 3,
                 ..Item::default()
             });
@@ -720,20 +700,8 @@ mod tests {
         assert_eq!(sc(&full), sc(&lean));
         assert!(lean.iter().all(|i| !i.old));
         assert_eq!(
-            (
-                rl.live,
-                rl.resource,
-                rl.placed,
-                rl.no_source,
-                rl.image_bytes
-            ),
-            (
-                rf.live,
-                rf.resource,
-                rf.placed,
-                rf.no_source,
-                rf.image_bytes
-            )
+            (rl.live, rl.no_source, rl.image_bytes),
+            (rf.live, rf.no_source, rf.image_bytes)
         );
         assert_eq!(rl.same_shape, Bucket::default());
     }

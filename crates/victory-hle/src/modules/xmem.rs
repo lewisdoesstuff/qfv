@@ -512,9 +512,6 @@ pub extern "system" fn XMemVirtualAlloc(
         protect,
         victory_gpu::title_memory_committed,
     );
-    if !at.is_null() {
-        victory_gpu::title_memory_reserved_to(at as usize + size);
-    }
     trace::virtual_alloc(base as usize, size, kind, flags, protect, at as usize);
     at
 }
@@ -527,11 +524,11 @@ fn virtual_alloc(
     protect: u32,
     on_commit: impl FnOnce(usize, usize),
 ) -> *mut c_void {
-    // As the title asked, for the GPU side (lazy copy-back takes
-    // write-combined placeholders only).
+    // As the title asked, for the GPU side (the class of the memory's home
+    // on the card).
     let (asked_kind, asked_protect) = (kind, protect);
     let (mut lowest, mut highest) = address_range(flags);
-    // Under `VICTORY_BACKEND=vk` a placeholder is reserved in the sparse
+    // A placeholder is reserved in the sparse
     // pool's window (`[2^34, 2^37)`): its class B home is its offset there.
     let mut in_window = false;
     if kind & PAGES_64K == PAGES_64K
@@ -787,8 +784,7 @@ fn virtual_alloc(
             alloc_event!(debug);
         }
     }
-    // Memory committed for the title: the GPU side's notes that blocks there
-    // are uncommitted go (`VICTORY_ABSENT_ONCE`).
+    // Memory committed for the title: the GPU side homes it for the card.
     if !at.is_null() && kind & MEM_COMMIT != 0 {
         // Windows rounds a fixed commit's address down to a page. The
         // caller's last byte can be in the next 64 KiB watch block.
@@ -924,7 +920,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
-    // Under `VICTORY_BACKEND=vk` the block comes from the title heap (WP-M18):
+    // The block comes from the title heap (WP-M18):
     // below 2^40 and homed for the card. The host heap's addresses lie above
     // 2^40, unlike the console's, and nothing homes them.
     // shortcut (D3D12 and a refused vk request): the host heap's addresses
@@ -1000,9 +996,6 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-/// A section, our own view of all of it once one was needed
-/// ([`write_alias`]; 0: none yet), and the pages committed in that view
-/// (they stay committed while the view lives; used under the
 /// Lock-free committed-page bitset for [`Section::alias`] (1 bit per 64 KiB
 /// page; a 64 MiB section is 16 `AtomicU64` words = 128 B). Hot reads in
 /// `commit_in_alias` / `commit_pages_in_alias` do a single `Acquire` load with
@@ -1046,7 +1039,9 @@ impl CommittedBits {
     }
 }
 
-/// physical-page lock).
+/// A section, our own view of all of it once one was needed
+/// ([`Section::alias`]; 0: none yet), and the pages committed in that view
+/// (they stay committed while the view lives).
 struct Section(
     HANDLE,
     std::sync::OnceLock<usize>,
@@ -1068,7 +1063,8 @@ unsafe impl Sync for Section {}
 
 impl Section {
     /// Our view of the whole section, made on first use (reserved: the
-    /// pages written through it are committed first, [`write_alias`]).
+    /// pages written through it are committed first,
+    /// [`Section::commit_in_alias`]).
     fn alias(&self) -> Option<usize> {
         let at = *self.1.get_or_init(|| {
             use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
@@ -1116,13 +1112,13 @@ impl Section {
 }
 
 /// Whether DirectStorage writes physical pages through the section's one
-/// long-lived view of ours ([`Section::alias`], which the GPU side's
-/// copy-back writes through too) instead of a view mapped and unmapped for
-/// each request (on by default since runs 161 and 173;
-/// `VICTORY_DSTORAGE_SECTION_VIEW=0`: a view each, as before). A view per request costs a map, a commit, a soft fault on
-/// each 4 KiB page written and an unmap that flushes every core's TLB, each
-/// under the process's address-space lock, which the GPU side's guards
-/// (`VirtualProtect`) and the title's mapping calls take too.
+/// long-lived view of ours ([`Section::alias`]) instead of a view mapped and
+/// unmapped for each request (on by default since runs 161 and 173;
+/// `VICTORY_DSTORAGE_SECTION_VIEW=0`: a view each, as before). A view per
+/// request costs a map, a commit, a soft fault on each 4 KiB page written and
+/// an unmap that flushes every core's TLB, each under the process's
+/// address-space lock, which the vk engine's guards (`VirtualProtect`) and
+/// the title's mapping calls take too.
 fn section_views() -> bool {
     match SECTION_VIEWS.load(Ordering::Relaxed) {
         1 => false,
@@ -1146,9 +1142,8 @@ impl Drop for Section {
             && at != 0
         {
             use windows_sys::Win32::System::Memory::UnmapViewOfFile;
-            // SAFETY: our own view of the section, used by nothing now (it
-            // is used under the physical-page lock, through a slice that
-            // holds the section, or through a `View` that holds it).
+            // SAFETY: our own view of the section, used by nothing now (what
+            // uses it holds the section: a slice, or a `View`).
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                     Value: at as *mut c_void,
@@ -1157,58 +1152,6 @@ impl Drop for Section {
         }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
-    }
-}
-
-/// Writes `data` to title memory at `at` through our own view of the
-/// sections the title's views there show, not through the title's
-/// addresses: what the GPU side guards there stays guarded, and a title
-/// write to it still faults (`victory_gpu::set_title_alias_writer`). False
-/// if a byte of the range lies in no view of ours (what was written before
-/// stays written; the caller writes the whole range again its own way).
-/// Under the physical-page lock, so no view changes meanwhile.
-fn write_alias(at: usize, data: &[u8]) -> bool {
-    victory_gpu::pool_census_ours(0, at, data.len());
-    let physical = physical();
-    let _held = Held(std::time::Instant::now(), data.len());
-    let mut done = 0;
-    while done < data.len() {
-        let address = at + done;
-        let Some((&base, (len, slice))) = physical.views.range(..=address).next_back() else {
-            return false;
-        };
-        if address >= base + len {
-            return false;
-        }
-        let Some(alias) = slice.section.alias() else {
-            return false;
-        };
-        let n = (base + len - address).min(data.len() - done);
-        let to = alias + slice.index * PAGE + (address - base);
-        // The title's view shows these pages, so they are committed in the
-        // section; committing them in our view as well takes nothing more.
-        if !slice.section.commit_in_alias(alias, to, n) {
-            return false;
-        }
-        // SAFETY: `n` committed read-write bytes of our view, the same
-        // physical pages the title sees at `address`.
-        unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), to as *mut u8, n) };
-        done += n;
-    }
-    true
-}
-
-/// Counts the page table's hold by [`write_alias`] when dropped (the debug
-/// summary of DirectStorage, whose workers wait for the same lock).
-struct Held(std::time::Instant, usize);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        super::dstorage::prof::add(
-            super::dstorage::prof::Phase::AliasHold,
-            self.0.elapsed(),
-            self.1,
-        );
     }
 }
 
@@ -1322,7 +1265,7 @@ static MAP_CUTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
 /// which opens it); or, for an unmap, nothing shows there. Before, the view
 /// holding the page was unmapped whole and mapped again (the rest of it
 /// too, if larger; four system calls a one-page view), with every notice of
-/// new contents (texture marks, guards dropped, acceleration structures
+/// new contents (texture marks, read-backs dropped, acceleration structures
 /// evicted) for bytes that did not change. Microbench (1,000 one-page
 /// calls, `serial_remap_opt_microbench_1000_remaps`): 33 -> 2.1 us a call.
 ///
@@ -1608,14 +1551,12 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
 }
 
 /// A view of our own on consecutive slices of one section, committed and
-/// writable, unmapped when dropped. The GPU side is told then that the
-/// slices were written: the title's views of them change with no write
-/// through them (`victory_gpu::title_pages_written`).
+/// writable, unmapped when dropped. A write through it changes what the
+/// title's views of the slices show with no write at their addresses: who
+/// writes says so ([`pages_written`], [`Written::notify`]).
 struct View {
     at: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
-    section: usize,
-    offset: u64,
     /// A part of the section's long-lived view of ours, held alive by
     /// this ([`section_views`]): not unmapped when dropped.
     shared: Option<Arc<Section>>,
@@ -1629,8 +1570,8 @@ impl View {
         if section_views()
             && let Some(alias) = timed(Phase::PageMap, 0, || slice.section.alias())
         {
-            let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
-            let at = alias + offset as usize;
+            let len = n * PAGE;
+            let at = alias + slice.index * PAGE;
             let committed = timed(Phase::PageCommit, len, || {
                 slice.section.commit_in_alias(alias, at, len)
             });
@@ -1639,8 +1580,6 @@ impl View {
                     Value: at as *mut c_void,
                 },
                 len,
-                section: slice.section.0 as usize,
-                offset,
                 shared: Some(slice.section.clone()),
             });
         }
@@ -1668,8 +1607,6 @@ impl View {
         let view = View {
             at,
             len,
-            section: slice.section.0 as usize,
-            offset,
             shared: None,
         };
         timed(Phase::PageCommit, len, || commit(at.Value as usize, len)).then_some(view)
@@ -1698,9 +1635,6 @@ impl Drop for View {
                 UnmapViewOfFile(self.at)
             });
         }
-        timed(Phase::PageViewNotify, self.len, || {
-            victory_gpu::title_pages_written(self.section, self.offset, self.len)
-        });
     }
 }
 
@@ -1804,8 +1738,8 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
 /// now, byte for byte, as runs (address, bytes) in address order: a write
 /// to the pages through a view of our own ([`page_window`],
 /// [`write_physical`]) lands there too, and nothing that watches those
-/// addresses sees it (the GPU side's guards fault only on a write at the
-/// guarded address itself). Empty if no view shows them. Byte for byte,
+/// addresses sees it (the memory engine's guards fault only on a write at
+/// the guarded address itself). Empty if no view shows them. Byte for byte,
 /// not by whole pages: the title packs several small textures into one
 /// page and fills each with a request of its own.
 pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
@@ -1897,10 +1831,9 @@ fn merge_spans(mut pieces: Vec<(usize, usize, usize)>) -> Vec<(usize, usize, usi
 }
 
 /// Bytes `[offset, offset + len)` of `pages` have been written through a
-/// view of our own: the GPU side is told at every title address that
-/// shows them (`victory_gpu::title_memory_written`; what it does with it
-/// is `VICTORY_PAGE_WRITES`' to say, and it counts either way). Call when
-/// the bytes are there, and without the page table's lock ([`shown_at`]
+/// view of our own: the memory engine is told of the pages, and the GPU
+/// side at every title address that shows them
+/// (`victory_gpu::title_memory_written`). Call when the bytes are there, and without the page table's lock ([`shown_at`]
 /// takes and leaves it).
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     let _up = ceiling::raise();
@@ -1909,7 +1842,7 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     // The vk backend's memory engine, when there is one.
     engine::written(pages, offset, len);
     for (at, bytes) in shown_at(pages, offset, len) {
-        victory_gpu::title_memory_written(at, bytes, true);
+        victory_gpu::title_memory_written(at, bytes);
     }
 }
 
@@ -2058,7 +1991,7 @@ impl Written {
             }
         }
         for (at, bytes) in runs {
-            victory_gpu::title_memory_written(at, bytes, true);
+            victory_gpu::title_memory_written(at, bytes);
         }
     }
 }
@@ -2310,13 +2243,10 @@ fn map_pages_in(
     let base = address as usize;
     unmap(physical, base, n * PAGE);
     if pages.is_null() {
-        victory_gpu::title_memory_remap_counted(base, n, 1, false);
         return address;
     }
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
-    let mut runs = 0;
-    let counted = (base, n);
     let mut i = 0;
     while i < n {
         let Some(first) = physical.pages.get(&pages[i]).cloned() else {
@@ -2336,10 +2266,8 @@ fn map_pages_in(
         if !map(physical, base + i * PAGE, run * PAGE, first) {
             return std::ptr::null_mut();
         }
-        runs += 1;
         i += run;
     }
-    victory_gpu::title_memory_remap_counted(counted.0, counted.1, runs, true);
     address
 }
 
@@ -2541,16 +2469,9 @@ fn map_view(physical: &mut Physical, base: usize, len: usize, slice: Slice, fres
     }
     victory_mem::committed::note_committed(base as u64, len as u64, PAGE_READWRITE);
     super::dstorage::prof::add(Phase::MapKernel, kernel.elapsed(), len);
+    // New contents there.
     timed(Phase::MapNotify, len, || {
-        // New contents, read-write: the GPU side's copies no longer guard it.
-        victory_gpu::title_memory_remapped(base, len);
-        // What the range shows now: the GPU side's guards learn the aliases.
-        victory_gpu::title_memory_view(
-            base,
-            len,
-            slice.section.0 as usize,
-            (slice.index * PAGE) as u64,
-        );
+        victory_gpu::title_memory_remapped(base, len)
     });
     let census = victory_gpu::pool_census_on();
     let class = if census {
@@ -2885,11 +2806,8 @@ fn physical_pages_of(address: usize, len: usize, out: &mut Vec<(usize, usize)>) 
 }
 
 pub(crate) fn module() -> HleModule {
-    // Our copy-back of what shaders wrote goes in through the sections,
-    // past the GPU side's guards (`victory_gpu::set_title_alias_writer`).
-    victory_gpu::set_title_alias_writer(write_alias);
     victory_gpu::set_physical_pages_of(physical_pages_of);
-    // The vk backend's memory engine, once it exists (never, with D3D12).
+    // The vk backend's memory engine, once it exists.
     engine::register();
     // A capture's view of title memory (`VICTORY_TRACE_OUT`).
     trace::register();
@@ -3166,6 +3084,9 @@ mod tests {
         assert!(!fallback.contains("System commit:"));
     }
 
+    /// A write through our own view of the pages lands whatever protection
+    /// the title's view of them has (the vk engine's guards make it
+    /// read-only), and leaves that protection as it is.
     #[test]
     fn writes_through_our_own_view_pass_the_title_views_protection() {
         use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
@@ -3174,22 +3095,19 @@ mod tests {
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
         let a = XMemVirtualAlloc(
             std::ptr::null_mut(),
-            3 * PAGE,
+            2 * PAGE,
             MEM_RESERVE | PAGES_64K,
             0,
             PAGE_READWRITE,
         );
         assert!(!a.is_null());
-        // Pages 1 and 0, in that order, at the reservation's first two
-        // pages; the third stays unmapped.
+        // Pages 1 and 0, in that order: two views.
         let addresses = [a, a.wrapping_byte_add(PAGE)];
         let swapped = [pages[1], pages[0]];
         assert_eq!(
             XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, swapped.as_ptr()),
             1
         );
-        // The GPU side guards the first page: read-only at the title's
-        // address.
         let mut old = 0;
         // SAFETY: a mapped view of ours.
         assert_ne!(
@@ -3198,18 +3116,15 @@ mod tests {
         );
         // A write across both pages lands, through the right slices.
         let data: Vec<u8> = (0..32u8).collect();
+        assert!(write_physical(&swapped, PAGE - 16, &data));
         let at = a as usize + PAGE - 16;
-        assert!(write_alias(at, &data));
         // SAFETY: both pages are mapped (the first read-only).
         let landed = unsafe { std::slice::from_raw_parts(at as *const u8, 32) };
         assert_eq!(landed, &data[..]);
-        // The title's view is still read-only: nothing opened it.
         assert_eq!(query(a).host.Protect, PAGE_READONLY);
-        // Not all mapped: false.
-        assert!(!write_alias(a as usize + 2 * PAGE - 4, &[1; 8]));
         // SAFETY: as above.
         unsafe { VirtualProtect(a, PAGE, PAGE_READWRITE, &mut old) };
-        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 

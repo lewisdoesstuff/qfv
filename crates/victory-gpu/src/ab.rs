@@ -143,64 +143,60 @@ fn sync_switches() {
         victory_mem::guard::set_hot_pf(on(b));
     }
     // Wave 22A: victory-vk's arena resets (read per reset).
-    #[cfg(feature = "vk")]
-    {
-        static W22A: OnceLock<Option<u32>> = OnceLock::new();
-        if let Some(b) = *W22A.get_or_init(|| bit("VICTORY_VK_W22A_OPT")) {
-            victory_vk::list::w22a::set_on(on(b));
-        }
-        // Main 12-13: victory-vk's console-style blocking barriers (read
-        // per title barrier).
-        static CONSOLE_BLOCK: OnceLock<Option<u32>> = OnceLock::new();
-        if let Some(b) = *CONSOLE_BLOCK.get_or_init(|| bit("VICTORY_VK_CONSOLE_BLOCK")) {
-            victory_vk::sync::set_console_block(on(b));
-        }
-        // Main 12-13 (Objective 1): their shader-cache flush of outstanding
-        // shader writes (read per title barrier).
-        static CONSOLE_FLUSH: OnceLock<Option<u32>> = OnceLock::new();
-        if let Some(b) = *CONSOLE_FLUSH.get_or_init(|| bit("VICTORY_VK_CONSOLE_FLUSH")) {
-            victory_vk::sync::set_console_flush(on(b));
-        }
-        // P1 (12-22): indirect-argument visibility only before an indirect
-        // call (read per barrier; what is owed when it goes off is paid).
-        static EXACT_INDIRECT: OnceLock<Option<u32>> = OnceLock::new();
-        if let Some(b) = *EXACT_INDIRECT.get_or_init(|| bit("VICTORY_VK_EXACT_INDIRECT")) {
-            victory_vk::list::indirect_vis::set_on(on(b));
-        }
-        // Main 12-13 (Objective 1): the barrier after clears recorded
-        // outside a pass, and render-target barriers naming clears (read at
-        // each list's begin and per title barrier).
-        static CLEAR_FENCE: OnceLock<Option<u32>> = OnceLock::new();
-        if let Some(b) = *CLEAR_FENCE.get_or_init(|| bit("VICTORY_VK_CLEAR_FENCE")) {
-            victory_vk::sync::set_clear_fence(on(b));
-        }
-        // H27A: victory-vk's barrier narrowing (read per barrier).
-        static BARRIER_OPT: OnceLock<Option<u32>> = OnceLock::new();
-        if let Some(b) = *BARRIER_OPT.get_or_init(|| bit("VICTORY_VK_BARRIER_OPT")) {
-            victory_vk::list::set_barrier_opt(on(b));
-        }
-        // Wave 35: victory-vk's push blocks (read per push block); the
-        // descriptor sync's half reads the same switch with `toggled!`.
-        static W35: OnceLock<Option<u32>> = OnceLock::new();
-        if let Some(b) = *W35.get_or_init(|| bit("VICTORY_VK_W35_OPT")) {
-            victory_vk::list::w35::set_on(on(b));
-        }
-        // Wave 36: victory-vk's switch, which victory-gpu's structure builds
-        // read too (`vkrt::w36_on`): the RT barriers, TLAS sizes and drops
-        // (read per op / query / retired recording) and the recorders'
-        // deferred clears (read at each recording's begin).
-        static W36: OnceLock<Option<u32>> = OnceLock::new();
-        sync_w36(*W36.get_or_init(|| bit(W36_SWITCH)));
+
+    static W22A: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *W22A.get_or_init(|| bit("VICTORY_VK_W22A_OPT")) {
+        victory_vk::list::w22a::set_on(on(b));
     }
+    // Main 12-13: victory-vk's console-style blocking barriers (read
+    // per title barrier).
+    static CONSOLE_BLOCK: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *CONSOLE_BLOCK.get_or_init(|| bit("VICTORY_VK_CONSOLE_BLOCK")) {
+        victory_vk::sync::set_console_block(on(b));
+    }
+    // Main 12-13 (Objective 1): their shader-cache flush of outstanding
+    // shader writes (read per title barrier).
+    static CONSOLE_FLUSH: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *CONSOLE_FLUSH.get_or_init(|| bit("VICTORY_VK_CONSOLE_FLUSH")) {
+        victory_vk::sync::set_console_flush(on(b));
+    }
+    // P1 (12-22): indirect-argument visibility only before an indirect
+    // call (read per barrier; what is owed when it goes off is paid).
+    static EXACT_INDIRECT: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *EXACT_INDIRECT.get_or_init(|| bit("VICTORY_VK_EXACT_INDIRECT")) {
+        victory_vk::list::indirect_vis::set_on(on(b));
+    }
+    // Main 12-13 (Objective 1): the barrier after clears recorded
+    // outside a pass, and render-target barriers naming clears (read at
+    // each list's begin and per title barrier).
+    static CLEAR_FENCE: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *CLEAR_FENCE.get_or_init(|| bit("VICTORY_VK_CLEAR_FENCE")) {
+        victory_vk::sync::set_clear_fence(on(b));
+    }
+    // H27A: victory-vk's barrier narrowing (read per barrier).
+    static BARRIER_OPT: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *BARRIER_OPT.get_or_init(|| bit("VICTORY_VK_BARRIER_OPT")) {
+        victory_vk::list::set_barrier_opt(on(b));
+    }
+    // Wave 35: victory-vk's push blocks (read per push block); the
+    // descriptor sync's half reads the same switch with `toggled!`.
+    static W35: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *W35.get_or_init(|| bit("VICTORY_VK_W35_OPT")) {
+        victory_vk::list::w35::set_on(on(b));
+    }
+    // Wave 36: victory-vk's switch, which victory-gpu's structure builds
+    // read too (`vkrt::w36_on`): the RT barriers, TLAS sizes and drops
+    // (read per op / query / retired recording) and the recorders'
+    // deferred clears (read at each recording's begin).
+    static W36: OnceLock<Option<u32>> = OnceLock::new();
+    sync_w36(*W36.get_or_init(|| bit(W36_SWITCH)));
 }
 
 /// Wave 36's switch (`VICTORY_BENCH_AB=VICTORY_VK_W36_OPT`).
-#[cfg(feature = "vk")]
 const W36_SWITCH: &str = "VICTORY_VK_W36_OPT";
 
 /// Wave 36: victory-vk's switch follows bit `b` of the A/B, when the A/B
 /// names it.
-#[cfg(feature = "vk")]
 fn sync_w36(b: Option<u32>) {
     if let Some(b) = b {
         victory_vk::w36::set_on(on(b));
@@ -509,7 +505,6 @@ mod tests {
     /// Wave 36: a lap A/B of `VICTORY_VK_W36_OPT` (one bit, the bench's)
     /// flips victory-vk's switch, which victory-gpu's structure builds read
     /// too; a run that does not name it leaves the switch alone.
-    #[cfg(feature = "vk")]
     #[test]
     fn serial_w36_lap_ab_flips_the_victory_vk_switch() {
         let asked = vec!["VICTORY_VK_W35_OPT".to_string(), W36_SWITCH.to_string()];

@@ -1,4 +1,4 @@
-//! Arena glue for the Vulkan backend (`VICTORY_BACKEND=vk`, bring-up rung 2):
+//! Arena glue for the Vulkan backend:
 //! gives every title arena a home in the memory engine's range table and,
 //! for classes A and C, a Vulkan object in the backend's address table.
 //! Package WP-M10 (vk-mem). Spec: victory-notes/vk/mem-arena-glue-2026-12-02.md
@@ -6,10 +6,9 @@
 //!
 //! # Design, briefly
 //!
-//! - **Record from process start.** The call sites that already tell the
-//!   D3D12 side about the title's memory (`watch::title_memory_reserved`,
-//!   `watch::title_memory_committed`, `vram_home::reserve`) also feed this
-//!   module, under vk only. Every reservation (`at`, `len`, `protect`,
+//! - **Record from process start.** The runtime's word of the title's memory
+//!   (`watch::title_memory_reserved`, `watch::title_memory_committed`,
+//!   `vram_home::reserve`) feeds this module. Every reservation (`at`, `len`, `protect`,
 //!   `kind`, committed runs) goes into [`Arenas`]'s table whether or not the
 //!   engine exists yet; [`Arenas::attach`] (from `on_vk_engine`, which fires
 //!   late: at the first `host()` call) replays the table.
@@ -71,9 +70,9 @@
 //!
 //! # Call sites
 //!
-//! Each is a minimal `if vk { vk_arenas::… }` in front of the D3D12 code
-//! (watch.rs `title_memory_reserved` / `title_memory_committed`,
-//! vram_home.rs `reserve`, xmem.rs's placeholder window and refusal through
+//! Each is a minimal `if active() { vk_arenas::… }` (watch.rs
+//! `title_memory_reserved` / `title_memory_committed`, vram_home.rs
+//! `reserve`, xmem.rs's placeholder window and refusal through
 //! `vk_placeholder_window` / `vk_placeholder_refused` in lib.rs).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1551,35 +1550,28 @@ pub(crate) fn sync_ring_vram(
     // H24 Cut 1: the drain this release kicked on `vk-ring-ww`, if any
     // (`vram_home::ring_ww_async`); `wait_ns` of `ww_ns` waited for it.
     #[cfg(windows)]
-    let (spans, wait_ns) = crate::vram_home::take_vk_ring_vram_dirty_spans_prefetched();
+    let (mut regions, wait_ns) = crate::vram_home::take_vk_ring_vram_dirty_spans_prefetched();
     #[cfg(not(windows))]
-    let (spans, wait_ns): (Vec<(u64, u64)>, u64) = (Vec::new(), 0);
+    let (mut regions, wait_ns): (Vec<ash::vk::BufferCopy>, u64) = (Vec::new(), 0);
     let ww_ns = t0.elapsed().as_nanos() as u64;
     WW_NS.fetch_add(ww_ns, Relaxed);
     WW_WAIT_NS.fetch_add(wait_ns, Relaxed);
-    if spans.is_empty() {
+    if regions.is_empty() {
         EMPTY.fetch_add(1, Relaxed);
         return wait_ns;
     }
     let mut total_bytes = 0u64;
-    let mut regions = Vec::with_capacity(spans.len());
-    for (off, sz) in spans {
-        if off >= len {
-            continue;
+    regions.retain_mut(|r| {
+        let off = r.src_offset;
+        r.size = r.size.min(len.saturating_sub(off));
+        if r.size == 0 {
+            return false;
         }
-        let sz = sz.min(len - off);
-        if sz == 0 {
-            continue;
-        }
-        total_bytes += sz;
+        total_bytes += r.size;
         MIN_OFF.fetch_min(off, Relaxed);
-        MAX_END.fetch_max(off + sz, Relaxed);
-        regions.push(ash::vk::BufferCopy {
-            src_offset: off,
-            dst_offset: off,
-            size: sz,
-        });
-    }
+        MAX_END.fetch_max(off + r.size, Relaxed);
+        true
+    });
     if regions.is_empty() {
         return wait_ns;
     }
@@ -1723,7 +1715,7 @@ pub(crate) fn global() -> &'static Arc<Arenas> {
 
 /// Whether this process runs the Vulkan backend (the call sites' `if vk`).
 pub(crate) fn active() -> bool {
-    crate::backend::selected() == crate::backend::Backend::Vk
+    crate::backend::on()
 }
 
 /// For xmem under vk: the window a placeholder may be reserved in:

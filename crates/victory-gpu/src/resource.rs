@@ -424,9 +424,9 @@ impl Memory {
         // Under vk the hook may fall through to `XMemAllocDefault`, which
         // takes the title heap's memory: for a buffer (the card names it) or
         // other memory (a texture's bytes), WP-M18.
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         let vk = crate::vk_tex::active();
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         let raw = if vk {
             let purpose = if buffer {
                 crate::vk_heap::Purpose::Buffer
@@ -437,7 +437,7 @@ impl Memory {
         } else {
             alloc(layout.size(), attributes)
         };
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         let raw = {
             let _ = buffer;
             alloc(layout.size(), attributes)
@@ -445,7 +445,7 @@ impl Memory {
         let ptr = NonNull::new(raw.cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
         // A block of the title heap that was never used is zero already:
         // touching all of it would make every page resident.
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         let fresh = vk && {
             crate::vk_heap::note(
                 crate::vk_heap::Probe::ForResource,
@@ -456,7 +456,7 @@ impl Memory {
             );
             crate::vk_heap::fresh_covers(ptr.as_ptr() as u64, layout.size() as u64)
         };
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         let fresh = false;
         if !fresh {
             // SAFETY: the allocator handed out `size` bytes.
@@ -473,7 +473,7 @@ impl Memory {
     /// A heap's memory (`create_heap`): under vk a block of the title heap
     /// (the card names placed buffers in it), else `Memory::new`.
     fn for_heap(info: AllocationInfo) -> Result<Memory, HRESULT> {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if crate::vk_tex::active() && info.size > 0 {
             let layout = Layout::from_size_align(info.size as usize, info.alignment as usize)
                 .map_err(|_| E_INVALIDARG)?;
@@ -495,7 +495,7 @@ impl Memory {
             }
         }
         let memory = Memory::new(info)?;
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if crate::vk_tex::active() {
             crate::vk_heap::note(
                 crate::vk_heap::Probe::CreateHeap,
@@ -546,7 +546,7 @@ impl Drop for Memory {
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             _ => {
-                #[cfg(all(windows, feature = "vk"))]
+                #[cfg(windows)]
                 if self.heap && crate::vk_heap::free(self.ptr.as_ptr() as u64) {
                     return;
                 }
@@ -587,7 +587,7 @@ pub(crate) extern "system" fn create_heap(
         size: desc.size,
         alignment: desc.alignment.max(KIB_64),
     };
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if crate::vk_tex::active() {
         crate::vk_tex::note_heap(desc.size);
     }
@@ -1092,7 +1092,7 @@ fn hand_out_resource(
     // the render coordinator blocked 1 ms a frame there, holding
     // `PLACED_TEXTURES` against the render workers' views, and ran swaps).
     // The title's own `Create*` calls and every Execute still run it all.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if INTERNAL_MAKE.get() && crate::toggled!("VICTORY_VK_PLACED_LIGHT", on) {
         crate::vk_tex::title_entry_light();
     } else {
@@ -1170,7 +1170,6 @@ impl Drop for Resource {
         // Under vk (R09, D4): the vk texture's release in D4's order, the
         // lookups first, the descriptor records after `submitted()`; the
         // title memory frees when the fields drop after this returns.
-        #[cfg(feature = "vk")]
         if self.desc.dimension != BUFFER && crate::vk_tex::active() {
             let at = std::ptr::from_ref::<Resource>(self) as usize;
             crate::vk_tex::register();
@@ -1325,7 +1324,7 @@ pub(crate) extern "system" fn create_at_address(
     // The engine hooks' handles (`vk_tex::mips`): at a mip handle, success
     // with no object (its views are the handle's); at a loaded handle, an
     // object that names the handle until its last Release.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if crate::vk_tex::mips::is_handle(address) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe {
@@ -1373,7 +1372,7 @@ pub(crate) extern "system" fn create_at_address(
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address);
 /// its host texture is let go when nothing names it any more
-/// ([`let_go_idle`]) and made again on the next use.
+/// (`vk_tex/retire.rs`) and made again on the next use.
 #[cfg(windows)]
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -1418,7 +1417,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // A handle of the engine hooks (`vk_tex::mips`) is no memory to place a
     // resource at: its views name the handle's texture (vkdesc), and a
     // resource kept here for the run would hold a loaded handle for good.
-    #[cfg(feature = "vk")]
     if crate::vk_tex::mips::is_handle(address) {
         return None;
     }

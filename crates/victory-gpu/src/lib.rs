@@ -1,40 +1,37 @@
-//! D3D12.X on host D3D12.
+//! D3D12.X on Vulkan.
 //!
 //! D3D12.X records commands from code inlined into the title, which writes
 //! packets into the command list while its put pointer is below a limit and
 //! calls the list's method otherwise. Our lists keep the limits at zero, so
-//! every command arrives here as a call, to be run on host D3D12. The
-//! title's GPU addresses are CPU addresses (console memory is unified).
+//! every command arrives here as a call. The title's GPU addresses are CPU
+//! addresses (console memory is unified).
 //!
-//! [`device`] is the device object titles create, [`dxgi`] its adapter side,
-//! [`resource`] heaps and resources, [`fence`] fences, [`queue`] command
-//! queues, [`list`] command allocators and lists, [`descriptor`]
-//! descriptor heaps, [`root`] root signatures, [`query`] query heaps,
-//! [`signature`] command signatures, [`pipeline`] pipeline states,
-//! [`frame`] frame pacing, [`object`] what all console graphics objects
-//! share, [`console`] which console model the title sees. Planned:
-//! `present` (swap chain).
-
-/// Diagnostics: times a step for the frame budget (`crate::budget`,
-/// `VICTORY_FRAME_BUDGET=1`); the step ends with the enclosing block.
-macro_rules! budget {
-    ($k:ident) => {
-        #[cfg(feature = "diagnostics")]
-        let _budget = crate::budget::span(crate::budget::K::$k);
-    };
-}
-
-/// [`budget!`] as a value, to end before its scope does (`drop`); `()`
-/// without diagnostics.
-macro_rules! budget_span {
-    ($k:ident) => {{
-        #[cfg(feature = "diagnostics")]
-        let span = Some(crate::budget::span(crate::budget::K::$k));
-        #[cfg(not(feature = "diagnostics"))]
-        let span: Option<()> = None;
-        span
-    }};
-}
+//! The crate has two sides. The **title's side** is the interface it was built
+//! against: objects with its layouts and method tables, its structures, and no
+//! Vulkan. The **Vulkan side** is what those objects hand their calls to; it
+//! builds on `victory-vk` (the device, recorder and submitter) and
+//! `victory-mem` (which title pages the card has). A title object holds its
+//! Vulkan side from the moment it is made, so a call never looks for it.
+//!
+//! | The title's side | hands to | which does |
+//! |---|---|---|
+//! | [`device`], [`dxgi`], [`object`], [`console`] | | make the objects, their tables and what they share |
+//! | [`queue`], [`fence`] | `vkq` | submissions, coalesced and put behind one submit thread; signals and waits |
+//! | [`list`], [`query`], [`signature`] | `vklist` | one recording a list: state, draws, copies, barriers, values; the flip |
+//! | [`descriptor`], [`root`] | `vkdesc` | the title's records mirrored into the card's descriptor heaps |
+//! | [`pipeline`], [`shader_cache`] | `vkpipe` | translations to SPIR-V, pipelines made on a pool |
+//! | [`resource`], `texback` | `vk_tex`, `vk_texback` | textures made of title memory, kept as it changes, read back |
+//! | [`bvh_mem`] | [`vkrt`] | the title's ray-tracing structures built on the card |
+//!
+//! Title memory, below all of them: `vk_arenas` homes what the title reserves
+//! on the card, `vk_heap` is the heap the title allocates from, `vk_alias_own`
+//! says which of the textures sharing memory owns it, `vk_mempath` serves
+//! shaders that read it by address, and `watch` is where the runtime tells of
+//! its own changes to it.
+//!
+//! Around them: [`frame`] paces frames, `frame_line`, [`framelog`] and `stats`
+//! say how they went, [`trace`] and `capture` record a run, and `ab` and
+//! `switches` read the `VICTORY_*` switches.
 
 /// (`ab`) An on/off switch read at its decision point. Off unless its variable is
 /// set and not `0` (`toggled!("VICTORY_X")`), or on unless it is `0`
@@ -78,7 +75,6 @@ macro_rules! toggled {
 
 #[cfg(windows)]
 mod ab;
-/// The host backend seam (`VICTORY_BACKEND=d3d12|vk`).
 #[cfg(windows)]
 mod backend;
 /// S6 (WP-M7): victory-hle receives the vk memory engine through this
@@ -86,49 +82,39 @@ mod backend;
 pub use backend::{EngineHook, disable_vk_for_tests, on_vk_engine};
 #[cfg(windows)]
 pub use window::on_window_close;
-/// The in-game benchmark (`VICTORY_BENCH`); gameinput reads its route pad.
+// The in-game benchmark (`VICTORY_BENCH`); gameinput reads its route pad.
 pub mod bench;
 mod gate;
-/// Wave B: native HDR10 output (`VICTORY_HDR`); victory-hle's
-/// `XDisplayTryEnableHdrMode` asks it.
+// Wave B: native HDR10 output (`VICTORY_HDR`); victory-hle's
+// `XDisplayTryEnableHdrMode` asks it.
 pub mod hdr;
-/// Input-to-present latency telemetry (`VICTORY_INPUT_LATENCY_LOG=1`).
+// Input-to-present latency telemetry (`VICTORY_INPUT_LATENCY_LOG=1`).
 pub mod input_latency;
-/// Native pause-drawer-styled in-game settings menu (`F1` to open/close).
+// Native pause-drawer-styled in-game settings menu (`F1` to open/close).
 #[cfg(windows)]
 pub mod menu;
-/// Alt+Enter borderless toggle and `VICTORY_FIT_MONITOR`.
+// Alt+Enter borderless toggle and `VICTORY_FIT_MONITOR`.
 pub mod window_mode;
 
-/// Whether `switch` is one of those `VICTORY_AB` flips, and if so whether it
-/// is on now (for crates that poll it instead of `toggled!`). `None` outside
-/// diagnostics builds.
-/// U4's pool census (`VICTORY_POOL_CENSUS=1`, diagnostics builds): whether
-/// it is on; the class of the title's reservation bits at `at` (0x801,
-/// 0x8404, 0x2404, other); our own write of `len` bytes at `at` (0
-/// DirectStorage, 1 copy-back). Off and 3 without diagnostics.
+/// xmem's census of the title's page mappings (`VICTORY_POOL_CENSUS=1`,
+/// diagnostics builds; off in others): whether it is on.
 pub fn pool_census_on() -> bool {
     #[cfg(all(windows, feature = "diagnostics"))]
-    return poolcensus::on();
+    return reservations::census_on();
     #[cfg(not(all(windows, feature = "diagnostics")))]
     false
 }
 
+/// The census's class of the title's reservation at `at`
+/// (`reservations::class_of`).
 pub fn pool_census_class(at: usize) -> usize {
     #[cfg(all(windows, feature = "diagnostics"))]
-    return poolcensus::class_of(writeback::protection_of(at));
+    return reservations::class_of(at);
     #[cfg(not(all(windows, feature = "diagnostics")))]
     {
         let _ = at;
         3
     }
-}
-
-pub fn pool_census_ours(kind: usize, at: usize, len: usize) {
-    #[cfg(all(windows, feature = "diagnostics"))]
-    poolcensus::ours(kind, at, len);
-    #[cfg(not(all(windows, feature = "diagnostics")))]
-    let _ = (kind, at, len);
 }
 
 /// `VICTORY_QUIET_SYSCALLS` (reaudit 12-01, an A/B bit): fewer system calls
@@ -187,6 +173,9 @@ pub fn w27b_ds_opt() -> bool {
     toggled!("VICTORY_VK_W27B_DS_OPT", on)
 }
 
+/// Whether `switch` is one of those `VICTORY_AB` flips, and if so whether it
+/// is on now (for crates that poll it instead of `toggled!`). `None` outside
+/// diagnostics builds.
 pub fn ab_switched(switch: &str) -> Option<bool> {
     #[cfg(all(windows, feature = "diagnostics"))]
     {
@@ -211,48 +200,50 @@ mod capture;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
-/// Wave 29: CPU topology and thread placement (`VICTORY_VK_W29_CORES`).
+// Wave 29: CPU topology and thread placement (`VICTORY_VK_W29_CORES`).
 #[cfg(windows)]
 mod cores;
 #[cfg(windows)]
 mod cpu_groups;
 /// Wave D: the NVIDIA driver's mapped shader caches out of the working set
 /// (tequila 1faec8b).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod driver_cache;
 #[cfg(feature = "mimalloc")]
 mod heap;
-/// The graphics-heap feed (`VICTORY_VK_HEAP_FEED`, `VICTORY_VK_HEAP_CHECK`).
+// The graphics-heap feed (`VICTORY_VK_HEAP_FEED`, `VICTORY_VK_HEAP_CHECK`).
 pub mod heap_feed;
 mod hot_count;
 #[cfg(windows)]
 mod placement;
-/// That window made at process start, with a status screen until the first
-/// flip (`victory run`'s cold start).
+// That window made at process start, with a status screen until the first
+// flip (`victory run`'s cold start).
 #[cfg(windows)]
 pub mod splash;
+#[cfg(all(windows, test))]
+mod test_card;
 #[cfg(all(windows, test))]
 mod test_child;
 #[cfg(windows)]
 mod vram_home;
-/// The window the presenters flip into (re-homed out of `host.rs`).
+/// The window the presents go to.
 #[cfg(windows)]
 mod window;
 // Kernel writes into title memory under vk: the engine hears of them (WP-M20e).
 #[cfg(windows)]
 mod kernel_writes;
 // The arena glue of the Vulkan backend (WP-M10, vk-mem).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_arenas;
 // Title memory the card can name, allocated below 2^40 under vk (WP-M18,
 // vk-mem).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_heap;
 // The host-memory line of the vk memory side, once a minute (WP-M21,
 // vk-mem).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_hostmem;
 /// The vk host-memory and texture-source lines, once, at a clean process end
@@ -260,11 +251,8 @@ mod vk_hostmem;
 /// without the vk feature or the vk backend.
 #[cfg(windows)]
 pub fn log_vk_memory_at_exit() {
-    #[cfg(feature = "vk")]
-    {
-        vk_hostmem::log_at_exit();
-        vk_mempath::log_line("exit");
-    }
+    vk_hostmem::log_at_exit();
+    vk_mempath::log_line("exit");
 }
 
 /// The title crashed (the unhandled-exception filter): the vk memory path's
@@ -272,14 +260,13 @@ pub fn log_vk_memory_at_exit() {
 /// without the vk feature or the vk backend.
 #[cfg(windows)]
 pub fn log_vk_at_crash() {
-    #[cfg(feature = "vk")]
     vk_mempath::log_at_crash();
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     vklist::flip::log_validation();
 }
 // Textures of the Vulkan backend: conversion, table, retire, release hook
 // (P2b, vk-mem).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_tex;
 
@@ -312,11 +299,11 @@ pub mod mips_hooks {
     /// Whether the hooks are wanted for the image of this hash (under vk,
     /// the table's build, the switches not `0`).
     pub fn wanted(blake3_hex: &str) -> bool {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         {
             crate::vk_tex::mips::wanted(blake3_hex)
         }
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         {
             let _ = blake3_hex;
             false
@@ -325,7 +312,7 @@ pub mod mips_hooks {
 
     /// The sites to patch for the build of this hash.
     pub fn sites(blake3_hex: &str) -> Option<(Vec<Replace>, Vec<Call>)> {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         {
             let (r, c) = crate::vk_tex::mips::front::sites(blake3_hex)?;
             Some((
@@ -347,7 +334,7 @@ pub mod mips_hooks {
                     .collect(),
             ))
         }
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         {
             let _ = blake3_hex;
             None
@@ -358,9 +345,9 @@ pub mod mips_hooks {
     /// `tls_index` is the slot of the thread's TLS array that holds the
     /// title's static block (`victory_loader::title_tls_index`).
     pub fn installed(blake3_hex: &str, base: usize, tls_index: u32) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         crate::vk_tex::mips::front::installed(blake3_hex, base, tls_index);
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         let _ = (blake3_hex, base, tls_index);
     }
 
@@ -374,21 +361,19 @@ pub mod mips_hooks {
     /// while no region of the layer waits for bytes.
     #[inline]
     pub fn landed(at: usize, len: usize, ok: bool) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if crate::vk_tex::mips::regions_live() {
             crate::vk_tex::mips::landed(at, len, ok);
         }
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         let _ = (at, len, ok);
     }
 }
 // Main 12-07: per-tile ownership of the vk alias pool and the takeover
 // discard (`VICTORY_VK_ALIAS_TAKEOVER`).
-#[cfg(feature = "vk")]
-#[cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod vk_alias_own;
 // Page-mapping call counters under vk (P2c, Q09's held-work trigger).
-#[cfg(feature = "vk")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_pages;
 // DirectStorage's BCPack lane stage on the card (B2 Phase 2a); with or
@@ -402,7 +387,7 @@ pub use vk_bcpack::{
     bcpack_set_title_writer,
 };
 
-/// xmem, for a placeholder reservation under `VICTORY_BACKEND=vk`: the
+/// xmem, for a placeholder reservation: the
 /// inclusive address window to ask Windows for (`[2^34, 2^37)`, the
 /// placeholder floor to the pool window's end: lowest raised, highest
 /// capped); `None` on D3D12, or when the request lies outside it (a 32-bit
@@ -410,7 +395,6 @@ pub use vk_bcpack::{
 /// `[0, 2^37)` and homed there; one above 2^37 is reported and counted).
 #[cfg(windows)]
 pub fn vk_placeholder_window(lowest: usize, highest: usize) -> Option<(usize, usize)> {
-    #[cfg(feature = "vk")]
     if vk_arenas::active() {
         return vk_arenas::placeholder_window(lowest, highest);
     }
@@ -422,7 +406,6 @@ pub fn vk_placeholder_window(lowest: usize, highest: usize) -> Option<(usize, us
 /// window is full; counted and logged).
 #[cfg(windows)]
 pub fn vk_placeholder_refused(len: usize) {
-    #[cfg(feature = "vk")]
     if vk_arenas::active() {
         vk_arenas::placeholder_refused(len);
     }
@@ -431,21 +414,15 @@ pub fn vk_placeholder_refused(len: usize) {
 
 /// xmem's `XMemAllocDefault` (the general path, not the 32-bit one) under vk
 /// (WP-M18): `size` bytes aligned to `align` from the title heap, below 2^40
-/// and homed for the card; `None` under D3D12, or when the heap has no room
+/// and homed for the card; `None` with no backend, or when the heap has no room
 /// (then xmem allocates as before and says so: [`vk_heap_fell_back`]).
 #[cfg(windows)]
 pub fn vk_heap_alloc(size: usize, align: usize, attributes: u64) -> Option<usize> {
-    #[cfg(feature = "vk")]
     if vk_arenas::active() {
         // Only graphics memory (or a caller that said what it is for) takes
         // the title heap; the title's CPU heap stays where it was.
-        let vk_heap::Route::Region(purpose) = vk_heap::route(
-            vk_heap::Path::XMemAllocDefault {
-                attributes,
-                purpose: vk_heap::purpose_now(),
-            },
-            true,
-        ) else {
+        let vk_heap::Route::Region(purpose) = vk_heap::route(attributes, vk_heap::purpose_now())
+        else {
             return None;
         };
         let b = vk_heap::alloc(size as u64, align as u64, purpose)?;
@@ -467,16 +444,9 @@ pub fn vk_heap_alloc(size: usize, align: usize, attributes: u64) -> Option<usize
 /// for the probe, apart.
 #[cfg(windows)]
 pub fn vk_heap_fell_back(size: usize, at: usize, attributes: u64) {
-    #[cfg(feature = "vk")]
     if vk_arenas::active() {
         let refused = matches!(
-            vk_heap::route(
-                vk_heap::Path::XMemAllocDefault {
-                    attributes,
-                    purpose: vk_heap::purpose_now(),
-                },
-                true,
-            ),
+            vk_heap::route(attributes, vk_heap::purpose_now()),
             vk_heap::Route::Region(_)
         );
         vk_heap::note(
@@ -498,7 +468,6 @@ pub fn vk_heap_fell_back(size: usize, at: usize, attributes: u64) {
 /// (freed here); `false`: free it as before.
 #[cfg(windows)]
 pub fn vk_heap_free(at: usize) -> bool {
-    #[cfg(feature = "vk")]
     if vk_arenas::active() {
         return vk_heap::free(at as u64);
     }
@@ -532,20 +501,19 @@ static HEAP: heap::Chosen = heap::Chosen;
 #[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
 mod alloc_profile;
 pub mod descriptor;
-// vk-sync-page-fast: the descriptor sync's fork-join (late workers skip).
-/// The title's ray-tracing structure memory followed: its frees evict the
-/// host structures in them (`VICTORY_VK_RT_FREE_HOOK`, Wave H16b; from
-/// ka1qux/clancy-larp, GPL-3.0).
+// The title's ray-tracing structure memory followed: its frees evict the
+// host structures in them (`VICTORY_VK_RT_FREE_HOOK`, Wave H16b; from
+// ka1qux/clancy-larp, GPL-3.0).
 #[cfg(windows)]
 pub mod bvh_mem;
-/// The title's static descriptor free list kept out of its guarded heap
-/// (`VICTORY_OPT_DESC_FREELIST`, Track 2a, 12-15).
+// The title's static descriptor free list kept out of its guarded heap
+// (`VICTORY_OPT_DESC_FREELIST`, Track 2a, 12-15).
 #[cfg(windows)]
 pub mod desc_freelist;
-/// The title's two dynamic descriptor-table builders hooked: the ring
-/// overlap's written pages without `GetWriteWatch`
-/// (`VICTORY_VK_DESC_RING_HOOK_VERIFY`, `VICTORY_VK_DESC_RING_NO_WW`; Track
-/// 2a part B, 12-15).
+// The title's two dynamic descriptor-table builders hooked: the ring
+// overlap's written pages without `GetWriteWatch`
+// (`VICTORY_VK_DESC_RING_HOOK_VERIFY`, `VICTORY_VK_DESC_RING_NO_WW`; Track
+// 2a part B, 12-15).
 #[cfg(windows)]
 pub mod desc_ring_hook;
 pub mod device;
@@ -553,61 +521,53 @@ pub mod device;
 mod draw;
 pub mod dxgi;
 pub mod fence;
-/// The title's fence busy-wait, replaced (`VICTORY_OPT_FENCE_WAIT`; from
-/// ka1qux/clancy-larp, GPL-3.0).
+// The title's fence busy-wait, replaced (`VICTORY_OPT_FENCE_WAIT`; from
+// ka1qux/clancy-larp, GPL-3.0).
 #[cfg(windows)]
 pub mod fence_wait;
-/// The title's list-recording threads raised to `THREAD_PRIORITY_HIGHEST`
-/// (`VICTORY_RECORD_PRIORITY`; from ka1qux/clancy-larp, GPL-3.0).
+/// A short list kept on the stack.
+#[cfg(windows)]
+mod few;
+// The title's list-recording threads raised to `THREAD_PRIORITY_HIGHEST`
+// (`VICTORY_RECORD_PRIORITY`; from ka1qux/clancy-larp, GPL-3.0).
 #[cfg(windows)]
 mod record_priority;
-#[cfg(all(windows, feature = "vk"))]
-mod sync_join;
-// `VICTORY_SIGNAL_TIMES`: the title's queue signals, call to fence set.
+// A counter many threads add to, a cache line per group of threads.
+#[cfg(windows)]
+mod sharded;
+// The descriptor sync's fork-join (late workers skip).
 #[cfg(windows)]
 mod fpsbox;
+pub mod frame;
 #[cfg(windows)]
 mod frame_line;
+#[cfg(windows)]
+mod sync_join;
 #[cfg(windows)]
 mod title_buffers;
 #[cfg(windows)]
 mod title_mem;
-// `VICTORY_FRONT_CACHE`: the recording front end's per-thread memos.
-pub mod frame;
-/// `VICTORY_VK_FRAME_TRACE=1`: every frame's length and the long ones' parts.
+// `VICTORY_VK_FRAME_TRACE=1`: every frame's length and the long ones' parts.
 #[cfg(windows)]
 pub(crate) mod frame_trace;
 #[cfg(windows)]
 pub mod framelog;
+// `VICTORY_FRONT_CACHE`: the recording front end's per-thread memos.
 mod front_cache;
-/// Frame capture (`VICTORY_TRACE_OUT`) and `victory replay`.
-pub mod trace;
-// `VICTORY_REPLAY_CACHE`: the replay's per-table caches.
+// Frame capture (`VICTORY_TRACE_OUT`) and `victory replay`.
 #[cfg(windows)]
 mod cpu_split;
 mod gpu_class;
-pub mod io_meter;
-pub mod list;
-pub mod object;
-#[cfg(windows)]
-mod res_meter;
-#[cfg(windows)]
-mod stats;
-#[cfg(windows)]
-mod stats_draw;
-mod thread_list;
-// S4, lazy copy-back by ownership (inplace/S4.md), behind
-// VICTORY_LAZY_BACK.
-mod alloc_free;
 #[cfg(windows)]
 mod hang;
+pub mod io_meter;
+pub mod list;
 #[cfg(windows)]
 mod memory_second;
+pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
 mod plaincopy;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod poolcensus;
 #[cfg(windows)]
 mod profile;
 pub mod query;
@@ -616,6 +576,10 @@ pub mod queue;
 mod readback_probe;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod reload;
+#[cfg(windows)]
+mod res_meter;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod reservations;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -623,58 +587,55 @@ mod safe_copy;
 #[cfg(windows)]
 pub mod shader_cache;
 pub mod signature;
+#[cfg(windows)]
+mod stats;
+#[cfg(windows)]
+mod stats_draw;
 mod switches;
-/// `VICTORY_MEM_SNAPSHOT`: address-space walks and their differences (Wave 5).
+mod thread_list;
+pub mod trace;
+// `VICTORY_MEM_SNAPSHOT`: address-space walks and their differences (Wave 5).
 #[cfg(windows)]
 mod va_snapshot;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod vk_mempath;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod vkdesc;
 // Arch A Step 2 (12-15): Class B views pinned once at their `Create*`
 // (`VICTORY_VK_CREATE_TIME_PIN`, on unless `=0`/`off`), not per slot write.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod create_pin;
 // P5: the vk side of the title's command lists (a recording per list,
 // Execute's hand-over to the submitter).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod vklist;
 // Fix 2's survey: root CBV binds by alignment and size (a 10 s line).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod vk_root_cbv_stats;
 // Texture readback under vk: shader-written textures of `VICTORY_TEXTURE_BACK`'s
 // kinds (the ocean's height and displacement maps) copied back into title
 // memory after their list has run (`crate::texback`'s vk side).
-#[cfg(all(windows, feature = "vk"))]
-mod vk_texback;
-#[cfg(feature = "vk")]
-mod vkq;
-// P4: the vk side of pipeline states. `vkpipe::graphics` and the PSO's
-// accessors are the seam the P5 recorder calls; until it does, only tests do.
 #[cfg(windows)]
 mod texback;
 #[cfg(windows)]
 pub use texback::on_landed as on_texture_landed;
-#[cfg(feature = "vk")]
-#[cfg_attr(not(test), allow(dead_code))]
+mod vk_texback;
+// The title's pipeline states as Vulkan pipelines (`vkpipe::graphics` is what
+// the recorder asks).
 mod vkpipe;
+mod vkq;
 pub mod vkrt;
 #[cfg(windows)]
 mod watch;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod write_sites;
 
 #[cfg(windows)]
 pub use resource::set_physical_pages_of;
 #[cfg(windows)]
-pub use title_mem::title_memory_view;
-#[cfg(windows)]
 pub use watch::{
-    Remapping, Writing as KernelWrite, lock_waits, set_title_alias_writer, title_memory_committed,
-    title_memory_reading, title_memory_remap_counted, title_memory_remapped,
-    title_memory_remapping, title_memory_reserved, title_memory_reserved_to, title_memory_written,
-    title_pages_written, writing as kernel_will_write,
-    writing_scatter as kernel_will_write_scatter, writing_vk_only as kernel_will_write_vk,
+    Remapping, Writing as KernelWrite, title_memory_committed, title_memory_reading,
+    title_memory_remapped, title_memory_remapping, title_memory_reserved, title_memory_written,
+    writing as kernel_will_write, writing_scatter as kernel_will_write_scatter,
+    writing_vk_only as kernel_will_write_vk,
 };
 /// Ends the vk engine's part of the overlapped reads that have completed
 /// (WP-M20e; called at every title entry point and every new kernel write).

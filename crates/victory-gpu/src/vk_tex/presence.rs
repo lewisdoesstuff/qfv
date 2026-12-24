@@ -96,6 +96,7 @@ impl Textures {
     }
 
     /// Presence grows waiting, and shrinks waiting out the hysteresis.
+    #[cfg(test)]
     pub(crate) fn presence_waiting(&self) -> (usize, usize) {
         let r = lock(&self.resid);
         (r.presence_grow.len(), r.shrink_wait.len())
@@ -117,8 +118,8 @@ impl Textures {
     /// so a texture named again within its epoch costs one relaxed load of
     /// its own word. No lock, no hash, no thread-local cache. The grow-set
     /// check runs only for the call that stored the epoch's stamp.
-    #[inline]
-    #[cfg_attr(not(test), allow(dead_code))] // `vk_tex::note_use` inlines it
+    /// `vk_tex::note_use` has it inline, with the policy it cached.
+    #[cfg(test)]
     pub(crate) fn note_use_epoch_id(&self, id: TextureId, frame: u32) {
         if let Some(card) = self.card.get()
             && card
@@ -139,16 +140,6 @@ impl Textures {
         {
             self.note_use(&vk);
         }
-    }
-
-    /// Forgets `id`'s presence work (Release).
-    pub(super) fn forget_presence(&self, id: TextureId) {
-        let mut r = lock(&self.resid);
-        r.recompute.remove(&id);
-        if r.presence_set.remove(&id) {
-            r.presence_grow.retain(|&g| g != id);
-        }
-        r.shrink_wait.remove(&id);
     }
 
     /// Whether a swap of `id` is between its phases.
@@ -242,13 +233,7 @@ impl Textures {
         };
         drop(shape);
         let policy = card.policy();
-        let Some(before) = policy.target(id) else {
-            return;
-        };
-        for (level, there) in levels.iter().enumerate() {
-            policy.set_present(id, level as u32, *there);
-        }
-        let Some(after) = policy.target(id) else {
+        let Some((before, after)) = policy.set_present_levels(id, &levels) else {
             return;
         };
         self.counts.presence_recomputed.fetch_add(1, Relaxed);
@@ -575,7 +560,7 @@ impl Textures {
     }
 
     /// The textures with presence work waiting (the recompute set).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn presence_recompute_len(&self) -> usize {
         lock(&self.resid).recompute.len()
     }

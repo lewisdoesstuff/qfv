@@ -18,15 +18,13 @@
 //! away under a copy costs the old price and changes nothing else.
 //!
 //! What differs from the kernel's copy, and why it is safe:
-//! - A write into one of our guarded blocks (`crate::watch`) faults into
-//!   the guard handler, which opens the block and notes it written, as for
-//!   any title write; our handler hands such a fault to it first. The
-//!   kernel's copy failed there instead (callers open the destination's
-//!   guards first, so neither path meets one in practice).
+//! - The destination is memory of ours (`crate::title_mem::read_into` takes
+//!   a slice), so only the source can fault. If the destination ever did,
+//!   the copy would report it as it does a missing source page.
 //! - Writes into write-watched memory set the kernel's written bits. The
 //!   kernel's own copy into the same memory sets them too (tested below:
-//!   `the_kernel_copy_sets_write_watch_bits_too`), so the journal sees the
-//!   same thing either way.
+//!   `the_kernel_copy_sets_write_watch_bits_too`), so `crate::watch` sees
+//!   the same thing either way.
 //! - A `PAGE_GUARD` page read by the routine loses its guard flag (one-shot,
 //!   as for any access) and the copy falls back to the kernel. The title's
 //!   GPU memory has none.
@@ -92,71 +90,6 @@ core::arch::global_asm!(
     "mov rax, r8",
     "ret",
 );
-
-// `victory_safe_merge(dst, src, len, flags) -> bytes not done`: for each
-// whole 256-byte chunk of `len` (the caller passes a multiple of 256), the
-// chunk of `src` is compared with `dst` 16 bytes at a time (SSE2); a chunk
-// that differs is copied over whole, with ordinary stores, and its byte in
-// `flags` (one a chunk) set to 1, else 0. Same rules as the copy above: a
-// leaf with no stack, only volatile registers (rcx, rdx, r8, r9, r10, rax,
-// xmm0, xmm1); a fault in the body resumes at the fixup with r8 the bytes
-// not done (never 0 there: the loop runs while r8 >= 256).
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".text",
-    ".p2align 4",
-    ".globl victory_safe_merge",
-    "victory_safe_merge:",
-    ".globl victory_safe_merge_body",
-    "victory_safe_merge_body:",
-    "2:",
-    "cmp r8, 256",
-    "jb 6f",
-    "xor eax, eax",
-    "3:",
-    "movdqu xmm0, [rdx + rax]",
-    "movdqu xmm1, [rcx + rax]",
-    "pcmpeqb xmm0, xmm1",
-    "pmovmskb r10d, xmm0",
-    "cmp r10d, 0xffff",
-    "jne 4f",
-    "add rax, 16",
-    "cmp rax, 256",
-    "jb 3b",
-    "mov byte ptr [r9], 0",
-    "jmp 5f",
-    "4:",
-    "xor eax, eax",
-    "7:",
-    "movdqu xmm0, [rdx + rax]",
-    "movdqu [rcx + rax], xmm0",
-    "add rax, 16",
-    "cmp rax, 256",
-    "jb 7b",
-    "mov byte ptr [r9], 1",
-    "5:",
-    "add rdx, 256",
-    "add rcx, 256",
-    "sub r8, 256",
-    "inc r9",
-    "jmp 2b",
-    ".globl victory_safe_merge_body_end",
-    "victory_safe_merge_body_end:",
-    "6:",
-    "xor eax, eax",
-    "ret",
-    ".globl victory_safe_merge_fixup",
-    "victory_safe_merge_fixup:",
-    "mov rax, r8",
-    "ret",
-);
-
-#[cfg(target_arch = "x86_64")]
-unsafe extern "C" {
-    static victory_safe_merge_body: u8;
-    static victory_safe_merge_body_end: u8;
-    static victory_safe_merge_fixup: u8;
-}
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
@@ -240,19 +173,14 @@ pub(crate) fn faults() -> u64 {
     FAULTS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Registers the handler, once. It goes ahead of the crash reporter's (which
-/// reports every access fault it sees) and of the guard handler: a write
-/// fault in the routine is offered to the guard handler first.
+/// Registers the handler, once, ahead of the crash reporter's (which reports
+/// every access fault it sees).
 pub(crate) fn install() {
     #[cfg(target_arch = "x86_64")]
     {
         use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
         static ONCE: std::sync::Once = std::sync::Once::new();
-        // The guard handler first, so that ours (added later, also first in
-        // line) runs ahead of it and can hand it its faults.
-        crate::watch::install();
-        // SAFETY: the handler touches only the faulting context, and the
-        // guard state through the guard handler.
+        // SAFETY: the handler touches only the faulting context.
         ONCE.call_once(|| unsafe {
             AddVectoredExceptionHandler(1, Some(on_fault));
         });
@@ -272,33 +200,15 @@ unsafe extern "system" fn on_fault(
     // SAFETY: the system passes the exception being dispatched.
     let (r, c) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
     let (start, end, fixup) = addresses();
-    let rip = c.Rip as usize;
-    let merge = (
-        (&raw const victory_safe_merge_body) as usize,
-        (&raw const victory_safe_merge_body_end) as usize,
-        (&raw const victory_safe_merge_fixup) as usize,
-    );
-    let fixup = if rip >= start && rip < end {
-        fixup
-    } else if rip >= merge.0 && rip < merge.1 {
-        merge.2
-    } else {
+    if !(start..end).contains(&(c.Rip as usize)) {
         return EXCEPTION_CONTINUE_SEARCH;
-    };
+    }
     let code = r.ExceptionCode;
     if code != EXCEPTION_ACCESS_VIOLATION
         && code != STATUS_GUARD_PAGE_VIOLATION
         && code != EXCEPTION_IN_PAGE_ERROR
     {
         return EXCEPTION_CONTINUE_SEARCH;
-    }
-    // A write into a block we guard: the guard handler opens it and the
-    // copy goes on, as a title write would.
-    // SAFETY: the exception being dispatched.
-    if code == EXCEPTION_ACCESS_VIOLATION
-        && unsafe { crate::watch::on_write(info) } == EXCEPTION_CONTINUE_EXECUTION
-    {
-        return EXCEPTION_CONTINUE_EXECUTION;
     }
     FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     c.Rip = fixup as u64;

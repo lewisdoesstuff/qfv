@@ -1,6 +1,6 @@
 //! How a method's arguments are written into a call record and read back
 //! for the replay: one [`Arg`] per kind of argument. Object pointers become
-//! object ids ([`capture::id_of`], [`Rx::obj`]); addresses that may lie in
+//! object ids ([`super::capture::id_of`], [`Rx::obj`]); addresses that may lie in
 //! memory of ours (descriptor heaps we allocate, fences) go through the
 //! replay's address map ([`Rx::addr`]); title memory is the same address in
 //! both processes. What a pointer points at is copied whole: the title's

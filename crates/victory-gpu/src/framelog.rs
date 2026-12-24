@@ -70,7 +70,9 @@ pub enum T {
     Uploads,
     /// Waiting for host pipelines being made.
     PipelineWaitUs,
-    /// Writes taken by the guards on view memory.
+    /// Always 0: the write faults the D3D12 host's guards took. Kept for the
+    /// tools that read `guard_faults` of a `BENCH_SEG` line and the frame
+    /// log's columns by name.
     GuardFaults,
     /// The title's frame waits: time slept, on every thread.
     PaceUs,

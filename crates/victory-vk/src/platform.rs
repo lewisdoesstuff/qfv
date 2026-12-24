@@ -88,6 +88,67 @@ pub fn os_budget(luid: [u8; 8]) -> Option<OsBudget> {
     imp::os_budget(luid)
 }
 
+/// What WDDM's memory manager (VidMm) says of the card's own memory and of
+/// this process's allocations in it: `D3DKMTQueryStatistics`, the figures of
+/// Task Manager's "Dedicated GPU memory" and the only ones here that see a
+/// **demotion**. `VK_EXT_memory_budget`'s heap usage and DXGI's
+/// `CurrentUsage` count an allocation the same whether its bytes are on the
+/// card or were moved to the PC's memory (playtest 12-23: usage under the
+/// budget, `shared` flat, and every frame reading demoted memory over PCIe).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WddmResidency {
+    /// The card's memory: its size, and the bytes resident in it by every
+    /// process.
+    pub segment_limit: u64,
+    pub segment_resident: u64,
+    /// Bytes ever evicted from it, by every process (since boot).
+    pub segment_evicted: u64,
+    /// This process's bytes in it.
+    pub local: u64,
+    /// This process's bytes in every other segment (the PC's memory the card
+    /// reads over the bus): its system-memory allocations, and whatever of
+    /// its card memory was demoted.
+    pub elsewhere: u64,
+}
+
+/// [`WddmResidency`] for the card with this LUID; `None` on Linux, or when
+/// the system refuses the query. A handful of system calls (~10 us): once a
+/// second or so, never per frame.
+pub fn wddm_residency(luid: [u8; 8]) -> Option<WddmResidency> {
+    imp::wddm_residency(luid)
+}
+
+/// One segment's two query results (the segment's, this process's in it),
+/// as the words of `D3DKMT_QUERYSTATISTICS_RESULT`.
+type SegmentWords = (Option<[u64; 97]>, Option<[u64; 97]>);
+
+/// [`WddmResidency`] from the raw words of every segment (d3dkmthk.h):
+/// `SEGMENT_INFORMATION` = CommitLimit, BytesCommitted, BytesResident,
+/// TotalBytesEvicted, two counts, Aperture; `PROCESS_SEGMENT_INFORMATION` =
+/// BytesCommitted first. The card's memory is the largest segment that isn't
+/// an aperture.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wddm_sum(all: &[SegmentWords]) -> Option<WddmResidency> {
+    let card = |s: &[u64; 97]| s[5] as u32 == 0 && s[0] > 0;
+    let (at, seg) = all
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (s, _))| s.as_ref().filter(|s| card(s)).map(|s| (i, s)))
+        .max_by_key(|(_, s)| s[0])?;
+    Some(WddmResidency {
+        segment_limit: seg[0],
+        segment_resident: seg[2],
+        segment_evicted: seg[3],
+        local: all[at].1?[0],
+        elsewhere: all
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != at)
+            .filter_map(|(_, (_, p))| p.map(|p| p[0]))
+            .sum(),
+    })
+}
+
 /// Sets a Win32 event (a title's `SetEventOnCompletion` handle, as an
 /// integer; `submit`'s watcher). Linux has no title events: nothing.
 pub fn set_event(handle: usize) {
@@ -276,6 +337,66 @@ mod imp {
     struct Luid {
         low: u32,
         high: i32,
+    }
+
+    /// `D3DKMT_QUERYSTATISTICS` on x64 (d3dkmthk.h, SDK 10.0.26100: 0x328
+    /// bytes): the query's kind, the adapter, the process, the result union
+    /// at 24 and the segment asked for at 0x320.
+    #[repr(C, align(8))]
+    struct QueryStatistics {
+        ty: u32,
+        luid: Luid,
+        process: *mut c_void,
+        result: [u64; 97],
+        segment: u32,
+        pad: u32,
+    }
+    const _: () = assert!(size_of::<QueryStatistics>() == 0x328);
+    const _: () = assert!(std::mem::offset_of!(QueryStatistics, result) == 24);
+    const _: () = assert!(std::mem::offset_of!(QueryStatistics, segment) == 0x320);
+
+    const STATS_ADAPTER: u32 = 0;
+    const STATS_SEGMENT: u32 = 3;
+    const STATS_PROCESS_SEGMENT: u32 = 4;
+
+    #[link(name = "gdi32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn D3DKMTQueryStatistics(q: *mut QueryStatistics) -> i32;
+    }
+
+    /// One `D3DKMTQueryStatistics`: the result union's words.
+    fn statistics(ty: u32, luid: Luid, segment: u32) -> Option<[u64; 97]> {
+        let mut q = QueryStatistics {
+            ty,
+            luid,
+            // The process queries need a handle; the others ignore it.
+            // SAFETY: a pseudo handle, never closed.
+            process: unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() },
+            result: [0; 97],
+            segment,
+            pad: 0,
+        };
+        // SAFETY: `q` is a whole D3DKMT_QUERYSTATISTICS (the size is
+        // asserted above) and outlives the call, which only fills `result`.
+        (unsafe { D3DKMTQueryStatistics(&mut q) } >= 0).then_some(q.result)
+    }
+
+    pub fn wddm_residency(luid: [u8; 8]) -> Option<WddmResidency> {
+        let luid = Luid {
+            low: u32::from_le_bytes([luid[0], luid[1], luid[2], luid[3]]),
+            high: i32::from_le_bytes([luid[4], luid[5], luid[6], luid[7]]),
+        };
+        // D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION::NbSegments.
+        let segments = (statistics(STATS_ADAPTER, luid, 0)?[0] as u32).min(32);
+        let all: Vec<_> = (0..segments)
+            .map(|i| {
+                (
+                    statistics(STATS_SEGMENT, luid, i),
+                    statistics(STATS_PROCESS_SEGMENT, luid, i),
+                )
+            })
+            .collect();
+        super::wddm_sum(&all)
     }
 
     #[repr(C)]
@@ -576,6 +697,10 @@ mod imp {
     }
 
     pub fn os_budget(_: [u8; 8]) -> Option<OsBudget> {
+        None
+    }
+
+    pub fn wddm_residency(_: [u8; 8]) -> Option<WddmResidency> {
         None
     }
 }

@@ -53,37 +53,29 @@ pub fn run(device: bool) -> Result<(), String> {
             return Err(why);
         }
     }
-    #[cfg(feature = "vk")]
-    {
-        let extra = match super::requirements(sl) {
-            Ok(extra) => extra,
-            Err(why) => {
-                let _ = super::shutdown();
-                return Err(why);
-            }
-        };
-        println!("instance ext   {}", extra.instance_exts.join(" "));
-        println!("device ext     {}", extra.device_exts.join(" "));
-        println!("features 1.2   {}", extra.features12.join(" "));
-        println!("features 1.3   {}", extra.features13.join(" "));
-        println!(
-            "queues         {} graphics, {} compute",
-            extra.graphics_queues, extra.compute_queues
-        );
-        if device {
-            let plan = super::Plan {
-                asked: asked.clone(),
-                dir: dir.clone(),
-                extra: extra.clone(),
-            };
-            let _ = super::PLAN.set(plan);
-            return on_device::run(sl, extra);
+    let extra = match super::requirements(sl) {
+        Ok(extra) => extra,
+        Err(why) => {
+            let _ = super::shutdown();
+            return Err(why);
         }
-    }
-    #[cfg(not(feature = "vk"))]
+    };
+    println!("instance ext   {}", extra.instance_exts.join(" "));
+    println!("device ext     {}", extra.device_exts.join(" "));
+    println!("features 1.2   {}", extra.features12.join(" "));
+    println!("features 1.3   {}", extra.features13.join(" "));
+    println!(
+        "queues         {} graphics, {} compute",
+        extra.graphics_queues, extra.compute_queues
+    );
     if device {
-        let _ = super::shutdown();
-        return Err("--device needs a build with the Vulkan backend".into());
+        let plan = super::Plan {
+            asked: asked.clone(),
+            dir: dir.clone(),
+            extra: extra.clone(),
+        };
+        let _ = super::PLAN.set(plan);
+        return on_device::run(sl, extra);
     }
     let code = super::shutdown();
     println!("slShutdown     {} ({code})", abi::result_name(code));
@@ -93,7 +85,6 @@ pub fn run(device: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "vk")]
 mod on_device {
     use std::sync::atomic::Ordering::Relaxed;
 

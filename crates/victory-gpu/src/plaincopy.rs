@@ -77,8 +77,7 @@ pub(crate) fn on() -> bool {
 /// place because their source faulted lately ([`RECENT`]) or they were
 /// under [`LEAST`] bytes, and of the copies made, those above
 /// `crate::safe_copy::most` (made by its routine, [`in_place`]), since the
-/// last line; and the fills of under [`LEAST`] bytes made in place
-/// ([`copy_short`]).
+/// last line; and the fills of under [`LEAST`] bytes made in place.
 static COUNT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Whether copies above `crate::safe_copy::most` use its routine rather

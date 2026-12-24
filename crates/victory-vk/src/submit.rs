@@ -92,7 +92,7 @@ use crate::error::{Error, Result};
 use crate::list::{CmdArenaPool, Recorded, ValueWait, ValueWriter};
 use crate::mem::release::{MemRelease, Prepared, TransferSlot};
 use crate::submit_core::{Batch, Cond, Core, SegMeta, Work};
-/// B1 (`VICTORY_VK_ECL_COALESCE=1`): the decision half of parking the
+/// B1: the decision half of parking the
 /// title's `ExecuteCommandLists` calls; the glue is `victory-gpu`'s `vkq`.
 pub use crate::submit_core::{
     CoalesceConfig, CoalesceFlush, CoalesceStats, EclCoalesce, FlushReason, SignalPark,

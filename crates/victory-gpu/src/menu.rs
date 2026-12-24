@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 pub(crate) mod canvas;
 pub(crate) mod items;
 pub(crate) mod persist;
-#[cfg(feature = "vk")]
 mod vk_surface;
 
 pub use items::{
@@ -82,7 +81,6 @@ struct State {
     toast: Option<(String, Instant)>,
     last_telemetry_tick: Instant,
     pad: PadNavState,
-    #[cfg(feature = "vk")]
     surface: vk_surface::VkMenuSurface,
 }
 
@@ -102,7 +100,6 @@ impl State {
             toast: None,
             last_telemetry_tick: Instant::now(),
             pad: PadNavState::default(),
-            #[cfg(feature = "vk")]
             surface: vk_surface::VkMenuSurface::default(),
         }
     }
@@ -484,7 +481,6 @@ fn in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
 
 /// Updates the Vulkan menu overlay plane before a flip.
 /// Zero cost when closed (one relaxed atomic load).
-#[cfg(feature = "vk")]
 pub(crate) fn flip_step(b: &victory_vk::backend::Backend, fallback_extent: ash::vk::Extent2D) {
     if !enabled() {
         return;

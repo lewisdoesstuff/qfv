@@ -1,7 +1,7 @@
 //! xmem ↔ the vk backend's memory engine (WP-M7, owner vk-mem; S6's hle
 //! half plus the feed). Design: `victory-notes/vk/mem-guards-2026-12-02.md`
 //! and `vk/mem-signatures-2026-12-02.md`. Active only with
-//! `VICTORY_BACKEND=vk`, once victory-gpu hands over the engine
+//! the Vulkan backend, once victory-gpu hands over the engine
 //! (`victory_gpu::on_vk_engine`, vk-lead's seam); with the D3D12 backend
 //! nothing here runs and xmem behaves exactly as before.
 //!

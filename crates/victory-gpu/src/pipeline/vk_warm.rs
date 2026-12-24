@@ -1,5 +1,5 @@
 //! vk pipelines compiled ahead of a run (`victory warm --vk`), with the title
-//! not running: the vk side of [`super::warm`].
+//! not running.
 //!
 //! Main 12-03 (runs 1236-1239): a cold vk cache crashes the title. At the
 //! world load the title asks for a few hundred pipelines at once; the big
@@ -32,7 +32,7 @@
 //!
 //! The PSO book (full precompile, 12-13): a run also records every graphics
 //! PSO the title creates, drawn or not ([`note_created`]: `p` lines in
-//! `vk/vk-created.txt`, [`vk_list::CREATED_FILE`]; the title creates ~50-84k
+//! `vk/vk-created.txt`, [`super::vk_list::CREATED_FILE`]; the title creates ~50-84k
 //! at boot and draws with a few thousand). `victory warm --all-graphics`
 //! reads them back and primes each PSO's format-free shader libraries
 //! (`vkpipe::prime_declared`), so a pipeline first drawn in play links from

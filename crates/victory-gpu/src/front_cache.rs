@@ -11,10 +11,9 @@
 //!   (`descriptor::shader_slot`, every `mirror`: each created view and each
 //!   copied descriptor), kept with the heaps' generation, which every heap
 //!   made or dropped moves.
-//! - P4: `draw::State::tables`' scratch vectors reused, not allocated a draw
-//!   (~8.7 thread-ms a frame of mimalloc on the recording workers).
 //!
-//! Counters on one line every 2^20 lookups (release builds too).
+//! Counters on one line every 2^20 lookups (release builds too). Its "tables'
+//! scratch" is 0: that was the D3D12 host's draw.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -22,12 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// Whether the memos are used now.
 pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_FRONT_CACHE", on)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Tests: [`keep_copy`] as set here, on this thread.
-    static TEST_KEEP_COPY: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// [shape hit, shape miss, slot hit, slot miss, scratch reused, scratch
@@ -182,29 +175,9 @@ pub(crate) fn heap_put(generation: u64, start: u64, end: u64, at: usize) {
     LAST_HEAP.with(|l| l.set((generation, start, end, at)));
 }
 
-thread_local! {
-    /// `State::tables`: the tables made afresh.
-    pub(crate) static FRESH: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-    /// `State::tables`: which tables are read on the card.
-    pub(crate) static CARD: RefCell<Vec<Vec<(u8, bool)>>> = const { RefCell::new(Vec::new()) };
-    /// `State::tables`: a table's entries picked by index.
-    pub(crate) static SELECTED: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
-    /// `State::tables`: a table's record words.
-    pub(crate) static RECORDS: RefCell<Vec<Vec<[u32; 3]>>> = const { RefCell::new(Vec::new()) };
-    /// `State::tables`: a table's used resources, and with
-    /// `VICTORY_TABLES_TIGHT` the same placed by slot (null: none). Pointers
-    /// into the call's used-resource list, never kept past the call.
-    pub(crate) static USED: RefCell<Vec<Vec<*const victory_shader::UsedResource>>> =
-        const { RefCell::new(Vec::new()) };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    thread_local! {
-        static NUMBERS: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
-    }
 
     #[test]
     fn a_shape_is_found_only_as_put() {

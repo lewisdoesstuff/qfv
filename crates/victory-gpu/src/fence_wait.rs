@@ -155,12 +155,11 @@ pub fn install(
     ) {
         Ok(()) => {
             INSTALLED.store(true, Ordering::Release);
-            #[cfg(feature = "vk")]
-            {
-                victory_vk::submit::set_completed_hook(wake_sleepers);
-                // Pump hold: a held title `Signal` someone sleeps on goes.
-                victory_vk::submit_hold::set_title_sleep_words(sleep_words);
-            }
+
+            victory_vk::submit::set_completed_hook(wake_sleepers);
+            // Pump hold: a held title `Signal` someone sleeps on goes.
+            victory_vk::submit_hold::set_title_sleep_words(sleep_words);
+
             tracing::info!(
                 "fence wait: the title's wait at +{:#x} sleeps on the fence word ({NAME}; from clancy-larp)",
                 site.rva
@@ -192,7 +191,6 @@ impl Sleeping {
                 .is_ok()
         });
         // A held pump (vk `submit_hold`) may carry this word's signal.
-        #[cfg(feature = "vk")]
         victory_vk::pipe::nudge_hold();
         Sleeping(entry)
     }
@@ -224,7 +222,6 @@ pub(crate) fn wake(addr: *const AtomicU64) {
 }
 
 /// The words title threads sleep on now (vk `submit_hold`'s look).
-#[cfg(feature = "vk")]
 fn sleep_words(f: &mut dyn FnMut(usize)) {
     if SLEEPERS.load(Ordering::SeqCst) == 0 {
         return;
@@ -239,7 +236,6 @@ fn sleep_words(f: &mut dyn FnMut(usize)) {
 
 /// The card has moved a queue's completed value (the vk watcher): every
 /// word a title thread sleeps on now is woken, to be read again.
-#[cfg_attr(not(feature = "vk"), allow(dead_code))]
 pub(crate) fn wake_sleepers() {
     if SLEEPERS.load(Ordering::SeqCst) == 0 {
         return;

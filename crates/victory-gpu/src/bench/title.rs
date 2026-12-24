@@ -715,7 +715,7 @@ struct CamHold {
     since: Option<Instant>,
     checked: bool,
     seldom: Option<Instant>,
-    /// The camera is flown ([`update_camera`] moved it): the title shows
+    /// The camera is flown ([`super::fly`] moves it): the title shows
     /// it a frame or two late, so the check allows for that.
     flying: bool,
     /// One put a frame ([`super::fly`], `VICTORY_BENCH_CAM_GUARD`).
