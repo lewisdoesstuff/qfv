@@ -137,6 +137,8 @@ pub(crate) mod overrides;
 mod own_bits;
 #[cfg(test)]
 mod point_round_tests;
+#[cfg(test)]
+mod quad_fade_tests;
 mod quad_helpers;
 #[cfg(test)]
 mod quad_tests;

@@ -155,3 +155,104 @@ fn gpu_vk_a_rectangle_list_into_a_triangle_pipeline_is_completed_too() {
     }
     check_rect_draw("triangle type", 3);
 }
+
+/// The quad mask's counters: masks set, draws left out, in part, whole.
+fn quads() -> [u64; QUAD_COUNTS] {
+    QUAD_C.map(|c| COUNTS[c as usize].load(Relaxed))
+}
+
+// The title's level-of-detail fade (list method 0x470): the first draw with a mask that leaves
+// pixels out is made whole, for the pipeline's other form is not there and nothing waits for it.
+// Once it is, only the mask's pixels are drawn; another `SetPipelineState` draws them all again;
+// and a draw with no pixel left is not made. VVL clean.
+#[test]
+fn gpu_vk_a_quad_mask_leaves_out_pixels_then_draws() {
+    if !in_vk() {
+        return;
+    }
+    let b = backend();
+    let (rt, mut rtv_memory) = (render_target(28), Vec::new());
+    let handle = make_rtv(rt, Some([28, 4, 0, 0, 0, 0]), &mut rtv_memory);
+    let pso = triangle_pso("quad mask");
+    let a = allocator();
+    // A recording of `draws` after a clear in black, and what it leaves.
+    let picture = |draws: &dyn Fn(This)| {
+        let l = new_list(a, pso);
+        set_targets(l, &handle);
+        set_viewport(l, [0.0, 0.0, 64.0, 64.0, 0.0, 1.0]);
+        set_scissor(l, [0, 0, 64, 64]);
+        set_topology(l, 4);
+        set_pipeline(l, pso);
+        full_triangle(l, color(0.0, 0.0, 0.0, 1.0));
+        draws(l);
+        assert_eq!(close(l), S_OK);
+        run(&[l]);
+        assert_eq!(release(l), 0);
+        read_back(b, rt)
+    };
+    let (red, green) = (color(1.0, 0.0, 0.0, 1.0), color(0.0, 1.0, 0.0, 1.0));
+    let (is_red, is_green, is_black) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 0, 255]);
+    let skipped = counts().skipped;
+    // Pixels (1, 0) and (0, 1) of each quad.
+    const PART: u64 = 0x0000_FFFF_FFFF_0000;
+    let before = quads();
+    let first = picture(&|l| {
+        crate::list::state::quad_mask(l, PART);
+        full_triangle(l, red);
+    });
+    for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1), (62, 63), (63, 63)] {
+        assert_eq!(texel(&first, x, y), is_red, "whole, at ({x}, {y})");
+    }
+    let after = quads();
+    assert_eq!([0, 1, 2, 3].map(|k| after[k] - before[k]), [1, 0, 0, 1]);
+
+    let vk = crate::pipeline::vk_of(pso).expect("a vk PSO");
+    let limit = Duration::from_secs(20);
+    let there = || crate::vkpipe::faded(vk, &[28], 0, 1, false).is_some();
+    assert!(within(limit, there), "the form that leaves pixels out");
+    let known = || vk.writes_before_pixels().is_some();
+    assert!(within(limit, known) && vk.writes_before_pixels() == Some(false));
+
+    let before = quads();
+    let part = picture(&|l| {
+        crate::list::state::quad_mask(l, PART);
+        full_triangle(l, red);
+        // (the other half of a cross-fade)
+        crate::list::state::quad_mask(l, !PART);
+        full_triangle(l, green);
+    });
+    for (x, y) in (0..64).flat_map(|y| (0..64).map(move |x| (x, y))) {
+        let want = if (x + y) % 2 == 1 { is_red } else { is_green };
+        assert_eq!(texel(&part, x, y), want, "in part, at ({x}, {y})");
+    }
+    let after = quads();
+    assert_eq!([0, 1, 2, 3].map(|k| after[k] - before[k]), [2, 0, 2, 0]);
+
+    let before = quads();
+    let none = picture(&|l| {
+        crate::list::state::quad_mask(l, 0);
+        full_triangle(l, red);
+    });
+    assert_eq!(texel(&none, 5, 5), is_black, "a draw with no pixel left");
+    let again = picture(&|l| {
+        crate::list::state::quad_mask(l, 0);
+        set_pipeline(l, pso);
+        full_triangle(l, red);
+    });
+    assert_eq!(
+        texel(&again, 5, 5),
+        is_red,
+        "the mask goes with the pipeline"
+    );
+    let after = quads();
+    assert_eq!([0, 1, 2, 3].map(|k| after[k] - before[k]), [2, 1, 0, 0]);
+    assert_eq!(
+        counts().skipped,
+        skipped,
+        "nothing skipped for want of a pipeline"
+    );
+    for o in [a, pso, rt] {
+        assert_eq!(release(o), 0);
+    }
+    vvl_clean();
+}

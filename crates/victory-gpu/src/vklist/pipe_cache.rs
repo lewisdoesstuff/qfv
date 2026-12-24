@@ -41,7 +41,9 @@ impl<K: PartialEq + Copy> PipeCache<K> {
 
 /// A graphics pipeline's key in a [`PipeCache`]: the title's pipeline, the
 /// bound colour formats (up to 8) and their count, the depth format, the
-/// sample count and the rectangle draws (as `last_gfx_pipe`'s).
+/// sample count and the rectangle draws (as `last_gfx_pipe`'s). The forms
+/// that leave pixels out ([`crate::vkpipe::faded`]) are in a cache of their
+/// own, by the same key.
 pub(super) type GfxKey = (usize, [u32; 8], u8, u32, u32, bool);
 
 /// The slot of a [`PipeCache`] for `key`.

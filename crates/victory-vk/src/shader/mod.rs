@@ -13,6 +13,8 @@ pub mod guard_simplify;
 // Mesh output store placement (`VICTORY_SHADER_MESH_HOIST`).
 pub mod mesh_hoist;
 pub mod pipeline;
+// Pixels of each quad left out (the title's level-of-detail fades).
+pub mod quad_fade;
 pub mod reflect;
 // Where making pipelines spends its time (`VICTORY_WARM_TIMES`).
 #[cfg(test)]

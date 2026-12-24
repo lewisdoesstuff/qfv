@@ -735,6 +735,12 @@ pub(crate) mod state {
             side.set_stencil_ref(reference);
         }
     }
+    pub(crate) extern "system" fn quad_mask(this: This, mask: u64) {
+        #[cfg(windows)]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_quad_mask(mask);
+        }
+    }
     pub(crate) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
@@ -1202,12 +1208,11 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`:
+/// the samples drawn of each pixel of a 2x2 quad, sixteen bits a pixel, for
+/// the pipeline set before it (another one draws them all again).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, state::quad_mask as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

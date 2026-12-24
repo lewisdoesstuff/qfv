@@ -38,6 +38,7 @@ use victory_vk::desc::ViewDesc;
 use victory_vk::list::{Bind, ColorTarget, DepthTarget, Recorder};
 use victory_vk::shader::layout::{RootLayout, RootViewKind, Stage};
 use victory_vk::shader::pipeline::Pipeline;
+use victory_vk::shader::quad_fade;
 use victory_vk::submit::Executable;
 use victory_vk::submit::QueueKind;
 use windows::Win32::Foundation::RECT;

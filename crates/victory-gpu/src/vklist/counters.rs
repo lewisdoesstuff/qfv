@@ -148,8 +148,26 @@ pub(super) enum C {
     StageBinds,
     /// ... and stages a bind kept as they were ([`BindMemo`]).
     StageKept,
+    /// The title's quad masks (its level-of-detail fades): those set that
+    /// leave samples out ...
+    QuadMasks,
+    /// ... draws not made, for no pixel was left ...
+    QuadEmpty,
+    /// ... draws made without the pixels left out ...
+    QuadPart,
+    /// ... and draws made whole all the same: the pipeline's other form was
+    /// not there (yet).
+    QuadWhole,
 }
-pub(super) const COUNTERS: usize = C::StageKept as usize + 1;
+pub(super) const COUNTERS: usize = C::QuadWhole as usize + 1;
+
+/// The quad mask's counters, as [`Pending::quads`] has them.
+pub(super) const QUAD_C: [C; QUAD_COUNTS] = [C::QuadMasks, C::QuadEmpty, C::QuadPart, C::QuadWhole];
+pub(super) const QUAD_COUNTS: usize = 4;
+pub(super) const QUAD_MASKS: usize = 0;
+pub(super) const QUAD_EMPTY: usize = 1;
+pub(super) const QUAD_PART: usize = 2;
+pub(super) const QUAD_WHOLE: usize = 3;
 
 pub(super) static COUNTS: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 pub(super) static SKIPPED: [AtomicU64; SKIPS] = [const { AtomicU64::new(0) }; SKIPS];
@@ -336,6 +354,19 @@ pub(super) fn log_now() {
         unmapped_formats = n.unmapped_formats,
         "vk lists (per 600 frames)"
     );
+    let quads = QUAD_C.map(|c| COUNTS[c as usize].load(Relaxed));
+    if quads[QUAD_MASKS] != 0 {
+        let forms = &crate::vkpipe::FORMS;
+        tracing::info!(
+            masks = quads[QUAD_MASKS],
+            draws_left_out = quads[QUAD_EMPTY],
+            draws_in_part = quads[QUAD_PART],
+            draws_whole = quads[QUAD_WHOLE],
+            pipelines = forms[0].load(Relaxed),
+            pipelines_without = forms[1].load(Relaxed),
+            "vk level-of-detail fades (totals; VICTORY_VK_LOD_FADE=0 off)"
+        );
+    }
     // H08 (WP-M19): the engine's CPU watches of the title's descriptor heaps,
     // totals so far.
     if let Some(b) = crate::backend::vk() {

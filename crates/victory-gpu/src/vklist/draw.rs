@@ -92,6 +92,7 @@ impl Side {
             pipeline,
             heaps,
             failed,
+            quad_mask,
             topology,
             index,
             vertex,
@@ -116,6 +117,7 @@ impl Side {
             opt,
             w28a,
             gfx_pipes,
+            fade_pipes,
             targets_gen,
             last_gfx_fast,
             stage_shaders,
@@ -197,7 +199,33 @@ impl Side {
             skip(Skip::WrongKind, "mesh and vertex pipelines mixed up");
             return;
         }
-        let pipe = if let Some((lp, lg, lr, ref cached)) = *last_gfx_fast
+        // The pixels of each quad the draw is for (`quad_mask`): none, and it is left out (unless
+        // a stage before them writes memory); some, and it takes the pipeline's form that leaves
+        // the others out, once that is made.
+        let pixels = if *quad_mask == u64::MAX || !crate::vkpipe::lod_fade_on() {
+            quad_fade::ALL_PIXELS
+        } else {
+            quad_fade::pixels(*quad_mask, targets.samples)
+        };
+        if pixels == 0 && vk.writes_before_pixels() == Some(false) {
+            pend.quads[QUAD_EMPTY] += 1;
+            return;
+        }
+        let faded = (pixels != quad_fade::ALL_PIXELS)
+            .then(|| fade_pipe(fade_pipes, vk, *pipeline, targets, ia_rects))
+            .flatten();
+        if pixels != quad_fade::ALL_PIXELS {
+            let which = if faded.is_some() {
+                QUAD_PART
+            } else {
+                QUAD_WHOLE
+            };
+            pend.quads[which] += 1;
+        }
+        let pipe = if let Some(p) = faded {
+            rec.set_user_data(Bind::Graphics, Stage::Compute, 0, &[pixels]);
+            p
+        } else if let Some((lp, lg, lr, ref cached)) = *last_gfx_fast
             && lp == *pipeline
             && lg == *targets_gen
             && lr == ia_rects
@@ -710,6 +738,29 @@ impl Side {
         }
         split_marks.mark(6);
     }
+}
+
+/// The form of title pipeline `pipeline` (its `vk`) that leaves pixels out, for `targets`: the
+/// recording's own (`cache`), else [`crate::vkpipe::faded`].
+fn fade_pipe(
+    cache: &mut PipeCache<GfxKey>,
+    vk: &crate::vkpipe::VkPso,
+    pipeline: usize,
+    targets: &Targets,
+    ia_rects: bool,
+) -> Option<Pipeline> {
+    let mut formats = [0u32; 8];
+    let n = targets.formats.len().min(8);
+    formats[..n].copy_from_slice(&targets.formats[..n]);
+    let (depth, samples) = (targets.depth_format, targets.samples);
+    let key: GfxKey = (pipeline, formats, n as u8, depth, samples, ia_rects);
+    let slot = gfx_slot(&key);
+    if let Some(p) = cache.get(slot, &key) {
+        return Some(p);
+    }
+    let p = crate::vkpipe::faded(vk, &targets.formats, depth, samples, ia_rects)?;
+    cache.put(slot, key, p);
+    Some(p)
 }
 
 /// A draw the title records.

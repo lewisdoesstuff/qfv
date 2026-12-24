@@ -4,11 +4,12 @@
 //! the module that program was written from ([`module`]: `Shader::finish` leaves each one here,
 //! in tests only), has the direct emitter write its SPIR-V, as the game's backend does, and
 //! runs that. What the kit has no way to run (samplers, cubes, draws) is in [`vulkan`], and ray
-//! queries in [`rays`].
+//! queries in [`rays`], draws with pixels left out in [`masked`].
 //!
 //! Card tests run only through a GPU lock (`VICTORY_GPU_LOCK=1`), one at a time: a [`Host`] is
 //! a turn on the card.
 
+mod masked;
 mod rays;
 mod vulkan;
 
@@ -382,6 +383,20 @@ impl Host {
                 ..Default::default()
             },
         )
+    }
+
+    /// Draws with pixels of each quad left out: see [`masked::draw`].
+    pub fn draw_masked(
+        &self,
+        front: &[&HostShader],
+        pixels: u32,
+        behind: &[&HostShader],
+        size: u32,
+    ) -> Vec<[f32; 4]> {
+        let texels = masked::draw(&self.kit.dev, front, pixels, behind, size);
+        let texels = texels.unwrap_or_else(|e| panic!("draw: {e}"));
+        self.checked();
+        texels
     }
 
     /// Runs a compute program with a ray query: see [`rays::trace`].

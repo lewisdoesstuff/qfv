@@ -16,6 +16,7 @@ impl Side {
         self.w28a = w28a_rec_opt();
         self.rec_opt = crate::vkpipe::rec_opt_on();
         self.gfx_pipes.clear();
+        self.fade_pipes.clear();
         self.last_gfx_fast = None;
         self.cmp_pipes.clear();
         self.stage_shaders = None;
@@ -266,6 +267,7 @@ impl Side {
         self.heaps = [0; 2];
         self.pipeline = pipeline as usize;
         self.failed = None;
+        self.quad_mask = u64::MAX;
         self.topology = 0;
         self.index = IndexView::default();
         self.vertex = [VertexView::default(); 32];
