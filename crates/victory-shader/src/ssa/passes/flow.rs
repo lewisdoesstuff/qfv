@@ -88,6 +88,14 @@ fn decided(m: &mut Module) -> bool {
             None if yes == no => yes,
             None => continue,
         };
+        let other = if to == yes { no } else { yes };
+        if other != to && matches!(m.block(other).merge, Merge::Loop { .. }) {
+            // (a loop keeps its way back, taken or not)
+            let cfg = cfg.get_or_insert_with(|| Cfg::new(m));
+            if cfg.frame.dominates(other, b) {
+                continue;
+            }
+        }
         if let Merge::Selection { merge, .. } = m.block(b).merge {
             let cfg = cfg.get_or_insert_with(|| Cfg::new(m));
             if !may_open(m, cfg, b, merge) {
@@ -96,7 +104,6 @@ fn decided(m: &mut Module) -> bool {
             m.block_mut(b).merge = Merge::None;
         }
         m.block_mut(b).term = Term::Branch(to);
-        let other = if to == yes { no } else { yes };
         if other != to {
             m.remove_edge(b, other);
         }
@@ -243,7 +250,7 @@ fn pass_on(m: &mut Module) -> bool {
 /// How much it costs to do `v` for nothing; `None` for what must not be.
 pub fn price(m: &Module, v: Value) -> Option<u32> {
     let i = m.inst(v);
-    if !m.movable(v) {
+    if !m.movable(v) || m.may_divide_by_zero(v) {
         return None;
     }
     Some(match i.op {

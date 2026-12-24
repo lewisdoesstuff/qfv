@@ -752,3 +752,322 @@ fn a_join_of_what_its_own_block_makes_is_the_turn_before() {
     let m = after_only(b, &[Pass::Number]);
     assert_eq!(count(&m, Op::Phi), 2);
 }
+
+// ---- what a review of the passes found ----
+
+/// `loop { r = mask ? word[n] : r; mask &= n < stay; if no lane's mask holds { leave }; r += mask;
+/// n += 1 }`: the mask starts true, so in the first turn `r` is `word[0]` whatever it was, but a
+/// lane that has left the loop keeps what it had when it did.
+#[test]
+fn lanes_that_left_a_loop_keep_their_register() {
+    let mut b = Build::new();
+    let (zero, one, seven, scope) = (b.k(0), b.k(1), b.k(7), b.k(3));
+    let yes = b.m.bool_const(true);
+    let stay = b.int(Op::BitwiseAnd, &[b.lane, seven]);
+    let (header, rest, next, merge) = (b.block(), b.block(), b.block(), b.block());
+    b.go(header);
+    b.enter(header);
+    let (n, mask, r) = (b.join(&[zero]), b.join(&[yes]), b.join(&[zero]));
+    let word = b.read(n);
+    let r1 = b.select(mask, word, r);
+    let on = b.is(Op::ULessThan, &[n, stay]);
+    let left = b.is(Op::LogicalAnd, &[mask, on]);
+    let any = b.op(Op::WaveAny, b.bool, &[scope, left], &[]);
+    b.end(
+        Merge::Loop {
+            merge,
+            next,
+            control: 0,
+        },
+        Term::CondBranch {
+            cond: any,
+            yes: rest,
+            no: merge,
+        },
+    );
+    b.enter(rest);
+    let more = b.int(Op::IAdd, &[r1, one]);
+    let r2 = b.select(left, more, r1);
+    let n1 = b.int(Op::IAdd, &[n, one]);
+    b.go(next);
+    b.enter(next);
+    b.go(header);
+    for (j, v) in [(n, n1), (mask, left), (r, r2)] {
+        b.m.inst_mut(j).args.push(v);
+    }
+    b.enter(merge);
+    b.out(0, r1);
+    // (that both do the same is the test)
+    after(b);
+}
+
+/// A register written under a mask that holds in the loop's first turn, whose value from before
+/// the loop nobody looks at.
+#[test]
+fn a_register_first_written_in_a_loop_keeps_its_turns_apart() {
+    for (at_header, read_now) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut b = Build::new();
+        let x = b.read(b.lane);
+        let (zero, one, four, k) = (b.k(0), b.k(1), b.k(4), b.k(20));
+        let u32 = b.u32;
+        let none = b.m.undef(u32);
+        let (header, start, next, merge) = (b.block(), b.block(), b.block(), b.block());
+        b.go(header);
+        b.enter(header);
+        let (n, r) = (b.join(&[zero]), b.join(&[none]));
+        let on = b.is(Op::ULessThan, &[n, four]);
+        let term = if at_header {
+            Term::CondBranch {
+                cond: on,
+                yes: start,
+                no: merge,
+            }
+        } else {
+            Term::Branch(start)
+        };
+        let control = 0;
+        b.end(
+            Merge::Loop {
+                merge,
+                next,
+                control,
+            },
+            term,
+        );
+        b.enter(start);
+        let at = b.int(Op::IAdd, &[n, x]);
+        let word = b.read(at);
+        let first = b.is(Op::IEqual, &[n, zero]);
+        let some = b.is(Op::ULessThan, &[word, k]);
+        let write = b.is(Op::LogicalOr, &[first, some]);
+        let v = b.select(write, word, r);
+        if read_now {
+            b.store(n, v);
+        }
+        let more = b.int(Op::IAdd, &[n, one]);
+        if at_header {
+            b.go(next);
+        } else {
+            let again = b.is(Op::ULessThan, &[more, four]);
+            let term = Term::CondBranch {
+                cond: again,
+                yes: next,
+                no: merge,
+            };
+            b.end(Merge::None, term);
+        }
+        b.enter(next);
+        b.go(header);
+        b.m.inst_mut(n).args.push(more);
+        b.m.inst_mut(r).args.push(v);
+        b.enter(merge);
+        b.out(0, if at_header { r } else { v });
+        after(b);
+    }
+}
+
+/// `a and b` is `b` only where `a` holds, however deep in it that is known.
+#[test]
+fn a_mask_known_deep_down_is_not_its_other_half() {
+    let mut b = Build::new();
+    let few = |b: &mut Build, k: u32| {
+        let (k, forty) = (b.k(k), b.k(40));
+        let at = b.int(Op::IAdd, &[k, b.lane]);
+        let x = b.read(at);
+        b.is(Op::ULessThan, &[x, forty])
+    };
+    let c: Vec<Value> = (0..7).map(|k| few(&mut b, 10 * k)).collect();
+    let mut mask = c[0];
+    for &c in &c[1..6] {
+        mask = b.is(Op::LogicalAnd, &[mask, c]);
+    }
+    let mask = b.is(Op::LogicalOr, &[mask, c[6]]);
+    let (x, y, z) = (b.k(5), b.k(6), b.k(7));
+    let r = b.select(mask, x, y);
+    // (looked at only where c[0] does not hold)
+    let r = b.select(c[0], z, r);
+    b.out(0, r);
+    after(b);
+}
+
+/// `asfloat(x | 1) > 0`: false where the bits are a denormal the card takes for zero.
+#[test]
+fn a_denormal_may_be_a_zero() {
+    let mut b = Build::new();
+    let x = b.read(b.lane);
+    let (one, most, zero) = (b.k(1), b.k(0x7f00_0000), b.kf(0.0));
+    let bits = b.int(Op::BitwiseOr, &[x, one]);
+    let bits = b.ext(glsl::U_MIN, &[bits, most]);
+    let f = b.as_float(bits);
+    let c = b.is(Op::FOrdGreaterThan, &[f, zero]);
+    let (p, q) = (b.k(5), b.k(6));
+    let r = b.select(c, p, q);
+    b.out(0, r);
+    assert_eq!(count(&after(b), Op::FOrdGreaterThan), 1);
+}
+
+/// `max(max(x, -0), 0)` is never `-0`; `min(min(x, 0), -0)` never `0`.
+#[test]
+fn of_two_bounds_that_are_zeros_the_sign_counts() {
+    for (n, inner, outer) in [(glsl::N_MAX, -0.0f32, 0.0f32), (glsl::N_MIN, 0.0, -0.0)] {
+        let mut b = Build::new();
+        let x = b.read(b.lane);
+        let x = b.as_float(x);
+        let (i, o) = (b.kf(inner), b.kf(outer));
+        let v = b.ext(n, &[x, i]);
+        let v = b.ext(n, &[v, o]);
+        let v = b.as_int(v);
+        b.out(0, v);
+        let m = after(b);
+        let bound = m.placed().find_map(|v| m.as_ext(v, n)).unwrap()[1];
+        assert_eq!(m.const_bits(bound), Some(u64::from(outer.to_bits())));
+    }
+}
+
+/// Doubles are not folded as floats.
+#[test]
+fn doubles_are_not_folded() {
+    let mut b = Build::new();
+    b.m.header.capabilities.push(10); // Float64
+    let f64 = b.m.intern(Type::Float(64));
+    let x = b.read(b.lane);
+    let [one, two] = [1.0f64, 2.0].map(|k| b.m.scalar(f64, k.to_bits()));
+    let less = b.is(Op::FOrdLessThan, &[one, two]);
+    let k = b.k(5);
+    let r = b.select(less, x, k);
+    b.out(0, r);
+    let u32 = b.u32;
+    let t = b.op(Op::ConvertFToU, u32, &[two], &[]);
+    b.out(1, t);
+    let m = after(b);
+    assert_eq!(count(&m, Op::FOrdLessThan) + count(&m, Op::ConvertFToU), 2);
+}
+
+/// A shift of 64 bits by a choice of 32-bit counts.
+#[test]
+fn a_choice_of_counts_is_not_as_wide_as_what_they_shift() {
+    let mut b = Build::new();
+    let u64 = b.m.u64();
+    let x = b.read(b.lane);
+    let c = small(&mut b, x);
+    let (one, two) = (b.k(1), b.k(2));
+    let by = b.select(c, one, two);
+    let big = b.m.scalar(u64, 0xf000_0000_0000_0000);
+    let v = b.op(Op::ShiftRightArithmetic, u64, &[big, by], &[]);
+    let k = b.m.scalar(u64, 32);
+    let v = b.op(Op::ShiftRightLogical, u64, &[v, k], &[]);
+    let v = b.op(Op::UConvert, b.u32, &[v], &[]);
+    b.out(0, v);
+    after(b);
+}
+
+/// A division that may be by zero is undefined then, looked at or not: it stays behind the branch
+/// that asks, and keeps the divisor it was given.
+#[test]
+fn a_division_keeps_its_guard() {
+    let divisor = |b: &mut Build| {
+        let k = b.k(1);
+        let y = b.read(k);
+        let (zero, four) = (b.k(0), b.k(4));
+        let y = b.int(Op::BitwiseAnd, &[y, four]);
+        (y, b.is(Op::INotEqual, &[y, zero]))
+    };
+    let mut b = Build::new();
+    let x = b.read(b.lane);
+    let (y, ok) = divisor(&mut b);
+    let (zero, one, four) = (b.k(0), b.k(1), b.k(4));
+    b.repeat(&[zero], |b, v| {
+        let r = b.choose(ok, |b| vec![b.int(Op::UDiv, &[x, y])], |_| vec![zero]);
+        b.store(v[0], r[0]);
+        let n = b.int(Op::IAdd, &[v[0], one]);
+        (b.is(Op::ULessThan, &[n, four]), vec![n])
+    });
+    let m = after(b);
+    let d = m.placed().find(|&v| m.op(v) == Op::UDiv).unwrap();
+    assert_ne!(m.inst(d).place, Place::Block(m.entry()));
+
+    let mut b = Build::new();
+    let x = b.read(b.lane);
+    let (y, ok) = divisor(&mut b);
+    let (zero, one) = (b.k(0), b.k(1));
+    let d = b.select(ok, y, one);
+    let q = b.int(Op::UDiv, &[x, d]);
+    let r = b.select(ok, q, zero);
+    b.out(0, r);
+    let m = after(b);
+    let d = m.placed().find(|&v| m.op(v) == Op::UDiv).unwrap();
+    assert_eq!(m.op(m.arg(d, 1)), Op::Select);
+}
+
+/// `-(x * k)` of an exact product is one.
+#[test]
+fn a_negated_exact_product_is_exact() {
+    let mut b = Build::new();
+    let (x, one) = (b.read(b.lane), b.k(1));
+    let y = b.read(one);
+    let (x, y, k) = (b.as_float(x), b.as_float(y), b.kf(3.1));
+    let p = b.float(Op::FMul, &[x, k]);
+    b.m.inst_mut(p).exact = true;
+    let n = b.float(Op::FNegate, &[p]);
+    let s = b.float(Op::FAdd, &[n, y]);
+    let s = b.as_int(s);
+    b.out(0, s);
+    let m = after(b);
+    let p = m.placed().find(|&v| m.op(v) == Op::FMul).unwrap();
+    assert!(m.inst(p).exact);
+}
+
+/// A loop keeps its way back even where it is decided against: without it it is no loop.
+#[test]
+fn a_latch_that_never_goes_back_stays() {
+    let mut b = Build::new();
+    let x = b.read(b.lane);
+    let (header, next, merge) = (b.block(), b.block(), b.block());
+    b.go(header);
+    b.enter(header);
+    b.end(
+        Merge::Loop {
+            merge,
+            next,
+            control: 0,
+        },
+        Term::Branch(next),
+    );
+    b.enter(next);
+    b.out(0, x);
+    let no = b.m.bool_const(false);
+    b.end(
+        Merge::None,
+        Term::CondBranch {
+            cond: no,
+            yes: header,
+            no: merge,
+        },
+    );
+    b.enter(merge);
+    b.out(1, x);
+    after(b);
+}
+
+/// What a value is compared equal to stands for it only if it is of its type.
+#[test]
+fn a_constant_of_another_type_is_not_the_value() {
+    let mut b = Build::new();
+    let i32 = b.m.intern(Type::Int {
+        bits: 32,
+        signed: true,
+    });
+    let x = b.read(b.lane);
+    let k = b.m.scalar(i32, 5);
+    let c = b.is(Op::IEqual, &[x, k]);
+    let one = b.k(1);
+    b.choose(
+        c,
+        |b| {
+            b.store(one, x);
+            vec![]
+        },
+        |_| vec![],
+    );
+    after(b);
+}

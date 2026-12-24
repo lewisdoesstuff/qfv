@@ -47,6 +47,7 @@ pub fn step(p: &mut Number, v: Value) -> Step {
                 && let (x, Some(k)) = (s[0], bits(m, s[1]))
             {
                 let k = p.m.f32_const(k ^ MINUS_ZERO);
+                p.m.inst_mut(v).exact |= p.m.inst(a).exact;
                 return p.turn(v, Op::FMul, &[x, k], &[]);
             }
             Step::Keep
@@ -197,7 +198,11 @@ fn extended(p: &mut Number, v: Value) -> Step {
                 && let (x, Some(j)) = (s[0], m.f32_value(s[1]))
                 && !j.is_nan()
             {
-                let k = if n == glsl::N_MIN { k.min(j) } else { k.max(j) };
+                let k = if n == glsl::N_MIN {
+                    eval::n_min(k, j)
+                } else {
+                    eval::n_max(k, j)
+                };
                 let k = p.m.f32_const(k.to_bits());
                 return p.turn(v, Op::Ext, &[x, k], &[n]);
             }

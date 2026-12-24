@@ -647,6 +647,13 @@ impl Module {
         }
     }
 
+    /// Whether `v` is an integer division by something that may be zero: undefined then, so it
+    /// stays behind what keeps it from that.
+    pub fn may_divide_by_zero(&self, v: Value) -> bool {
+        matches!(self.op(v), Op::UDiv | Op::SDiv | Op::UMod | Op::SRem)
+            && self.int_value(self.arg(v, 1)).is_none_or(|k| k == 0)
+    }
+
     /// `true` for an instruction whose value is its operands' alone and may be made anywhere
     /// they are at hand.
     pub fn movable(&self, v: Value) -> bool {

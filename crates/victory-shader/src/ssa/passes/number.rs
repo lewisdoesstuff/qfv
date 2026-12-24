@@ -224,7 +224,8 @@ impl Number<'_> {
             }
             (Op::IEqual, true) | (Op::INotEqual, false) => {
                 for (a, b) in [(args[0], args[1]), (args[1], args[0])] {
-                    if self.m.is_const(b) && !self.m.is_const(a) {
+                    let alike = self.m.type_of(a) == self.m.type_of(b);
+                    if alike && self.m.is_const(b) && !self.m.is_const(a) {
                         self.equals.entry(a).or_default().push((here, b));
                     }
                 }

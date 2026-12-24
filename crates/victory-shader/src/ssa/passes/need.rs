@@ -87,6 +87,9 @@ struct Need<'a> {
     /// Questions of [`Need::settle`] that are answered, and those being asked.
     found: FastMap<(Value, Set), Found>,
     open: Vec<(Value, Set)>,
+    /// For each open question, the blocks of the joins it was met again through: what it is
+    /// found to be must stand above them all, or it is the turn before's.
+    round: Vec<Vec<BlockId>>,
     steps: u32,
 }
 
@@ -104,6 +107,7 @@ pub fn run(m: &mut Module, cfg: &Cfg) -> bool {
         here: vec![NONE; m.blocks.len()],
         found: FastMap::default(),
         open: Vec::new(),
+        round: Vec::new(),
         steps: 0,
         m,
         cfg,
@@ -322,9 +326,10 @@ impl Need<'_> {
 
     /// Whether `v` does nothing but make its value of its operands, so that they matter only
     /// where it does. (Not what asks a descriptor: a wrong index there may be worse than a wrong
-    /// value.)
+    /// value. Nor a division that may be by zero: that is undefined, wanted or not.)
     fn passes_on(&self, v: Value) -> bool {
         self.m.movable(v)
+            && !self.m.may_divide_by_zero(v)
             && self.m.op(v).class() == Class::Pure
             && !matches!(
                 self.m.op(v),
@@ -459,6 +464,7 @@ impl Need<'_> {
         self.steps -= 1;
         let depth = self.open.len();
         self.open.push((v, s));
+        self.round.push(Vec::new());
         let mut leans = ALONE;
         let mut all = Found::Same;
         let mut take = |r: (Found, usize)| {
@@ -481,8 +487,9 @@ impl Need<'_> {
                 }
             },
             Op::LogicalAnd | Op::LogicalOr => {
-                // (both known was settled above; one known here does not count)
-                match [0, 1].map(|k| self.value(i.args[k], s, 4).is_some()) {
+                // (where one is known not to decide, it is the other)
+                let ends = i.op == Op::LogicalOr;
+                match [0, 1].map(|k| self.value(i.args[k], s, 4) == Some(!ends)) {
                     [true, _] => {
                         take(self.look(i.args[1], s));
                     }
@@ -501,6 +508,9 @@ impl Need<'_> {
                 for k in 0..i.args.len() {
                     let s = self.through(s, b, k);
                     let r = self.look(i.args[k], s);
+                    if r.1 != ALONE {
+                        self.round[r.1].push(b);
+                    }
                     // (what it is must be there before the join, and be the same every turn)
                     let here = match r.0 {
                         Found::Is(x) => match m.inst(x).place {
@@ -519,12 +529,22 @@ impl Need<'_> {
             }
         }
         self.open.pop();
+        let round = self.round.pop().unwrap_or_default();
+        // (what comes round must be what it was the turn before: made above the join)
+        let above = |x: Value| match m.inst(x).place {
+            Place::Block(d) => round.iter().all(|&b| d != b && self.cfg.dominates(d, b)),
+            _ => true,
+        };
         let r = match all {
             Found::Differ => Found::Is(v),
+            Found::Is(x) if leans >= depth && !above(x) => Found::Is(v),
             // (nothing ever came in: it is never looked at)
             Found::Same if leans >= depth => Found::Any,
             r => r,
         };
+        if leans < depth {
+            self.round[leans].extend(round);
+        }
         if leans >= depth {
             self.found.insert((v, s), r);
             leans = ALONE;

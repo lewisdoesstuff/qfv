@@ -110,6 +110,9 @@ struct Lane {
     /// Variables of its own.
     own: Overlay,
     epoch: u64,
+    /// Barriers so far: what views that are only read may show.
+    views: u64,
+    images: u64,
     events: Vec<Event>,
     queries: HashMap<u64, u64>,
 }
@@ -157,6 +160,8 @@ pub fn run(m: &Module, setup: &Setup) -> Outcome {
                 shared: HashMap::new(),
                 own: HashMap::new(),
                 epoch: 1,
+                views: 0,
+                images: 0,
                 events: Vec::new(),
                 queries: HashMap::new(),
             })
@@ -383,8 +388,14 @@ impl Run<'_> {
                     let w = match c {
                         class::FUNCTION | class::PRIVATE | class::OUTPUT => return (0, false),
                         class::INPUT => word(mix(mix(mix(seed, space), at / 4), u64::from(l.id))),
+                        class::STORAGE_BUFFER if fixed => {
+                            word(mix(mix(mix(seed, space), at / 4), l.views))
+                        }
                         _ if fixed => word(mix(mix(seed, space), at / 4)),
-                        _ => word(mix(mix(mix(seed, space), at / 4), l.epoch)),
+                        class::WORKGROUP | class::TASK_PAYLOAD => {
+                            word(mix(mix(mix(seed, space), at / 4), l.epoch))
+                        }
+                        _ => word(mix(mix(mix(seed, space), at / 4), mix(l.epoch, l.images))),
                     };
                     (u64::from(w >> (at / 2 % 2 * 16) & 0xffff), true)
                 };
@@ -432,7 +443,7 @@ impl Run<'_> {
 
     fn event(&mut self, lane: usize, op: Op, with: Vec<Cell>) {
         let l = &mut self.lanes[lane];
-        if !l.demoted || op == Op::DemoteToHelperInvocation {
+        if !l.demoted || matches!(op, Op::DemoteToHelperInvocation | Op::Undef) {
             l.events.push(Event { op, with });
         }
     }
@@ -557,7 +568,16 @@ impl Run<'_> {
         let i = self.m.inst(v);
         let mut all: Vec<Cell> = Vec::new();
         for a in i.args.iter() {
-            all.extend(self.get(*a, lane));
+            let scalar = match *self.m.ty(self.m.type_of(*a)) {
+                Type::Vector(e, _) => e,
+                _ => self.m.type_of(*a),
+            };
+            let float = self.m.float_bits(scalar) == Some(32);
+            // (which NaN it is, nothing says)
+            all.extend(self.get(*a, lane).iter().map(|c| match c.0 {
+                x if float && f32::from_bits(x as u32).is_nan() => (u64::from(eval::NAN), c.1),
+                x => (x, c.1),
+            }));
         }
         let mut h = mix(self.setup.seed, u64::from(i.op.code()));
         for l in i.lits.iter() {
@@ -602,6 +622,9 @@ impl Run<'_> {
                     unreachable!()
                 };
                 let x = self.get(i.args[1], lane).to_vec();
+                if !(d1 && d2) {
+                    self.event(lane, Op::Undef, Vec::new());
+                }
                 self.store(lane, c, space, at, ty, &x);
                 if !Module::is_private_class(c) {
                     let mut with = vec![(space, d1), (at, d2)];
@@ -704,6 +727,7 @@ impl Run<'_> {
                 self.lanes[lane].demoted = true;
             }
             Op::ControlBarrier | Op::MemoryBarrier => {
+                self.lanes[lane].views += 1;
                 self.turn(lane);
                 self.event(lane, i.op, Vec::new());
             }
@@ -768,7 +792,9 @@ impl Run<'_> {
             op if op.is_image_read() || matches!(op, Op::SampledImage) => {
                 let (_, mut h, d) = self.asked(v, lane);
                 if op == Op::ImageRead {
-                    h = mix(h, self.lanes[lane].epoch);
+                    h = mix(h, mix(self.lanes[lane].epoch, self.lanes[lane].images));
+                } else if op != Op::SampledImage {
+                    h = mix(h, self.lanes[lane].views);
                 }
                 let x = self.answer(i.ty, h, d);
                 self.set(v, lane, &x);
@@ -788,7 +814,7 @@ impl Run<'_> {
                 self.event(lane, op, asked);
                 if op == Op::ImageWrite {
                     // (later reads of read-write images may see it)
-                    self.lanes[lane].epoch += 1 << 20;
+                    self.lanes[lane].images += 1;
                 }
             }
             Op::Ext if glsl::is_interpolate(i.lits[0]) => {

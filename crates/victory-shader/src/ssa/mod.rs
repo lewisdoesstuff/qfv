@@ -38,6 +38,8 @@ pub mod passes;
 pub mod print;
 #[cfg(test)]
 mod random;
+#[cfg(test)]
+mod random_wide;
 pub mod read;
 pub mod small;
 pub mod verify;

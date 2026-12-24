@@ -91,7 +91,9 @@ pub fn of_choice(p: &mut Number, v: Value) -> Option<Step> {
     if !m.is_const(arms[0]) || !m.is_const(arms[1]) || !m.is_bool(m.type_of(c)) {
         return None;
     }
-    let from = Kind::of(m, m.type_of(i.args[at]))?;
+    // (the type operated on: a shift's count, say, may be of another)
+    let first = usize::from(i.op == Op::Select);
+    let from = Kind::of(m, m.type_of(*i.args.get(first)?))?;
     let to = Kind::of(m, i.ty)?;
     let mut made = [0u64; 2];
     for (x, arm) in made.iter_mut().zip(arms) {

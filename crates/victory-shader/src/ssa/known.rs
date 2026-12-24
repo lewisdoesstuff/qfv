@@ -120,6 +120,19 @@ impl Range {
         }
     }
 
+    /// With zero for a bound that is a denormal: a card may take one for that.
+    fn flushed(mut self) -> Range {
+        let small = |x: f32| x != 0.0 && x.abs() < f32::MIN_POSITIVE;
+        if small(self.lo) && self.lo > 0.0 {
+            self.lo = 0.0;
+        }
+        if small(self.hi) && self.hi < 0.0 {
+            self.hi = 0.0;
+            self.minus_zero = true;
+        }
+        self
+    }
+
     /// Neither a NaN nor an infinity.
     pub fn finite(self) -> bool {
         !self.nan && self.lo > f32::NEG_INFINITY && self.hi < f32::INFINITY
@@ -559,7 +572,7 @@ impl Knowledge {
             return Range::ANY;
         }
         if let Some(x) = m.f32_value(v) {
-            return Range::exactly(x);
+            return Range::exactly(x).flushed();
         }
         if depth == 0 {
             return Range::ANY;
@@ -570,7 +583,8 @@ impl Knowledge {
             lo: r.lo + 0.0,
             hi: r.hi + 0.0,
             ..r
-        };
+        }
+        .flushed();
         if self.floats.len() <= v.at() {
             self.floats.resize(m.insts.len().max(v.at() + 1), None);
         }

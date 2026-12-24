@@ -140,6 +140,10 @@ pub fn run(op: Op, lits: &[u32], to: Kind, from: Kind, a: &[u64]) -> Option<u64>
             x
         });
     }
+    let double = Kind::Float(64);
+    if (from == double || to == double) && !matches!(op, Bitcast | Select | CopyObject) {
+        return run_double(op, to, from, a);
+    }
     let shift = |k: u64| (k < u64::from(w)).then_some(k as u32);
     Some(match op {
         CopyObject | Bitcast => a[0],
@@ -202,24 +206,7 @@ pub fn run(op: Op, lits: &[u32], to: Kind, from: Kind, a: &[u64]) -> Option<u64>
         SLessThanEqual => return b(s(0) <= s(1)),
         IsNan => return b(f(a[0]).is_nan()),
         IsInf => return b(f(a[0]).is_infinite()),
-        op if op.is_float_compare() => {
-            let (x, y) = (f(a[0]), f(a[1]));
-            let un = x.is_nan() || y.is_nan();
-            return b(match op {
-                FOrdEqual => x == y,
-                FUnordEqual => un || x == y,
-                FOrdNotEqual => !un && x != y,
-                FUnordNotEqual => x != y,
-                FOrdLessThan => x < y,
-                FUnordLessThan => un || x < y,
-                FOrdGreaterThan => x > y,
-                FUnordGreaterThan => un || x > y,
-                FOrdLessThanEqual => x <= y,
-                FUnordLessThanEqual => un || x <= y,
-                FOrdGreaterThanEqual => x >= y,
-                _ => un || x >= y,
-            });
-        }
+        op if op.is_float_compare() => return b(compare(op, f(a[0]), f(a[1]))),
         FConvert => match (from, to) {
             (Kind::Float(16), Kind::Float(32)) => canon(half_to_f32(a[0] as u32)),
             (Kind::Float(32), Kind::Float(16)) => u64::from(f32_to_half(f(a[0]))),
@@ -255,6 +242,56 @@ pub fn run(op: Op, lits: &[u32], to: Kind, from: Kind, a: &[u64]) -> Option<u64>
         Ext => return ext(lits[0], w, mask, a),
         _ => return None,
     })
+}
+
+/// [`run`] with a 64-bit float on either side.
+fn run_double(op: Op, to: Kind, from: Kind, a: &[u64]) -> Option<u64> {
+    use Op::*;
+    let canon = |x: f64| (if x.is_nan() { f64::NAN } else { x }).to_bits();
+    let x = |k: usize| f64::from_bits(a[k]);
+    let mask = ones(to.bits());
+    Some(match (op, from) {
+        (FConvert, Kind::Float(32)) => canon(f64::from(f(a[0]))),
+        (FConvert, _) if to == Kind::Float(32) => u64::from(match x(0) as f32 {
+            y if y.is_nan() => NAN,
+            y => y.to_bits(),
+        }),
+        (ConvertUToF, _) => canon(a[0] as f64),
+        (ConvertSToF, _) => canon(sign_extend(a[0], from.bits()) as f64),
+        (ConvertFToU, _) if to.bits() == 64 => x(0) as u64,
+        (ConvertFToU, _) => u64::from(x(0) as u32) & mask,
+        (ConvertFToS, _) if to.bits() == 64 => x(0) as i64 as u64,
+        (ConvertFToS, _) => x(0) as i32 as u64 & mask,
+        (FNegate, _) => canon(-x(0)),
+        (FAdd, _) => canon(x(0) + x(1)),
+        (FSub, _) => canon(x(0) - x(1)),
+        (FMul, _) => canon(x(0) * x(1)),
+        (FDiv, _) => canon(x(0) / x(1)),
+        (IsNan, _) => u64::from(x(0).is_nan()),
+        (IsInf, _) => u64::from(x(0).is_infinite()),
+        (op, _) if op.is_float_compare() => u64::from(compare(op, x(0), x(1))),
+        _ => return None,
+    })
+}
+
+/// A float comparison.
+fn compare<T: PartialOrd>(op: Op, x: T, y: T) -> bool {
+    use Op::*;
+    let un = x.partial_cmp(&y).is_none();
+    match op {
+        FOrdEqual => x == y,
+        FUnordEqual => un || x == y,
+        FOrdNotEqual => !un && x != y,
+        FUnordNotEqual => x != y,
+        FOrdLessThan => x < y,
+        FUnordLessThan => un || x < y,
+        FOrdGreaterThan => x > y,
+        FUnordGreaterThan => un || x > y,
+        FOrdLessThanEqual => x <= y,
+        FUnordLessThanEqual => un || x <= y,
+        FOrdGreaterThanEqual => x >= y,
+        _ => un || x >= y,
+    }
 }
 
 fn ext(n: u32, w: u32, mask: u64, a: &[u64]) -> Option<u64> {
@@ -319,8 +356,8 @@ pub fn fold(op: Op, lits: &[u32], to: Kind, from: Kind, a: &[u64]) -> Option<u64
         let x = f(x);
         x == 0.0 || x.is_normal() || x.is_infinite()
     };
-    let half = Kind::Float(16);
-    if (from == half || to == half) && !matches!(op, Bitcast | Select | CopyObject) {
+    let other = |k: Kind| matches!(k, Kind::Float(16 | 64));
+    if (other(from) || other(to)) && !matches!(op, Bitcast | Select | CopyObject) {
         return None;
     }
     match op {

@@ -118,6 +118,9 @@ change there, besides the crate's tests:
 # Made-up programs, before and after the passes, in the interpreter
 SSA_PROGRAMS=0..3000 cargo test --release -p victory-shader --lib made_up_programs
 
+# Wider ones: phis with jumbled edges, loops with many exits, masks, divisions
+SSA_PROGRAMS=0..3000 cargo test --release -p victory-shader --lib wider_programs
+
 # The same kind of programs on the card, against the interpreter
 VICTORY_GPU_LOCK=1 SSA_PROGRAMS=0..3000 cargo test --release -p victory-shader --lib \
     vk_gpu_made_up -- --test-threads=1 --nocapture

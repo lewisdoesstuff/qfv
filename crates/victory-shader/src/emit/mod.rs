@@ -115,6 +115,8 @@ mod group_base_tests;
 #[cfg(test)]
 mod intersect_tests;
 #[cfg(test)]
+mod left_loop_tests;
+#[cfg(test)]
 mod lod_tests;
 #[cfg(test)]
 mod loop_latch_tests;
