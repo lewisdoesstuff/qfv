@@ -115,18 +115,17 @@ fn missing_shipped_preset_hides_prologue_option_and_shows_no_pso_note() {
 #[test]
 fn display_controls_change_the_settings() {
     let mut rt = window("display");
-    let before = rt.state.s.vsync;
-    rt.click("vsync-switch");
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.s.vsync, !before);
-
     rt.click("fps-2");
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.s.fps, FpsCap::ALL[2]);
 
-    rt.click("present-2");
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.s.present, PresentMode::ALL[2]);
+    // The present mode is the one vertical sync control.
+    assert!(rt.find("vsync-switch").is_none());
+    for (i, mode) in PresentMode::ALL.iter().enumerate() {
+        rt.click(&format!("present-{i}"));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.s.present, *mode);
+    }
 
     let rt_before = rt.state.s.ray_tracing;
     rt.click("ray-tracing-switch");

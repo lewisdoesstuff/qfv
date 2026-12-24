@@ -186,6 +186,9 @@ fn yes() -> bool {
     true
 }
 
+/// How finished frames reach the display (`VICTORY_VK_PRESENT_MODE`). The one
+/// control for vertical sync: the older files' `vsync = true` loads as
+/// [`PresentMode::Fifo`] ([`Settings::load`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PresentMode {
@@ -197,9 +200,9 @@ pub enum PresentMode {
 
 impl PresentMode {
     pub const ALL: [PresentMode; 3] = [
-        PresentMode::Immediate,
         PresentMode::Fifo,
         PresentMode::Mailbox,
+        PresentMode::Immediate,
     ];
     /// `VICTORY_VK_PRESENT_MODE`'s value.
     pub fn env(self) -> &'static str {
@@ -211,9 +214,17 @@ impl PresentMode {
     }
     pub fn label(self) -> &'static str {
         match self {
-            PresentMode::Immediate => "Off (Immediate)",
+            PresentMode::Immediate => "Immediate",
             PresentMode::Fifo => "VSync (FIFO)",
             PresentMode::Mailbox => "Mailbox",
+        }
+    }
+    /// What the mode does, for the line under the control.
+    pub fn note(self) -> &'static str {
+        match self {
+            PresentMode::Immediate => "Shows each frame at once. Can tear.",
+            PresentMode::Fifo => "Shows every frame in order. No tearing.",
+            PresentMode::Mailbox => "Shows the newest frame and drops older ones. No tearing.",
         }
     }
 }
@@ -354,9 +365,6 @@ pub struct Settings {
     /// game makes). Only with [`Settings::dlss`]; off by default.
     #[serde(default)]
     pub dlss_fg: DlssFrameGen,
-    /// `VICTORY_VSYNC=1`: the flip waits for the display's vertical blank.
-    #[serde(default)]
-    pub vsync: bool,
     /// `VICTORY_HDR`: HDR10 output (auto: follow the desktop's HDR mode).
     #[serde(default)]
     pub hdr: HdrMode,
@@ -412,7 +420,6 @@ impl Default for Settings {
             dlss_preset: DlssPreset::default(),
             dlss_rr: false,
             dlss_fg: DlssFrameGen::Off,
-            vsync: false,
             hdr: HdrMode::Auto,
             fps_limit: FpsLimit::default(),
             generic_hid_pads: true,
@@ -427,6 +434,14 @@ impl Default for Settings {
         GraphicsPreset::SeriesX.apply(&mut s);
         s
     }
+}
+
+/// Keys older files have and [`Settings`] no longer does.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Retired {
+    /// The VSync switch: it forced FIFO whatever the present mode said.
+    vsync: bool,
 }
 
 impl Settings {
@@ -494,7 +509,14 @@ impl Settings {
     /// it until the user saves).
     pub fn load(path: &Path) -> Result<Settings, String> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Ok(text) => {
+                let mut s: Settings =
+                    toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+                if toml::from_str::<Retired>(&text).unwrap_or_default().vsync {
+                    s.present = PresentMode::Fifo;
+                }
+                Ok(s)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
@@ -633,7 +655,6 @@ mod tests {
             dlss_preset: DlssPreset::K,
             dlss_rr: true,
             dlss_fg: DlssFrameGen::X4,
-            vsync: true,
             hdr: HdrMode::Off,
             fps_limit: FpsLimit::Fps90,
             generic_hid_pads: false,
@@ -717,7 +738,7 @@ mod tests {
         assert_eq!(s.dlss_preset, DlssPreset::K);
         assert!(!s.dlss_rr);
         assert_eq!(s.dlss_fg, DlssFrameGen::Off);
-        assert!(!s.vsync);
+        assert_eq!(s.present, PresentMode::Immediate);
         assert_eq!(s.fps_limit, FpsLimit::Uncapped);
         assert!(s.generic_hid_pads);
         // Shaders are prepared before Play unless turned off.
@@ -806,14 +827,58 @@ mod tests {
         assert_eq!(s.dlss_mode, DlssMode::UltraPerformance);
         assert_eq!(s.fps_limit.fps(), Some(48));
         // What the file leaves out keeps its default, the pads included.
-        assert!(!s.vsync);
+        assert_eq!(s.present, PresentMode::Immediate);
         assert_eq!(s.dlss_preset, DlssPreset::K);
-        std::fs::write(&path, "vsync = true\n").unwrap();
+        std::fs::write(&path, "present = \"mailbox\"\n").unwrap();
         let s = Settings::load(&path).unwrap();
-        assert!(s.vsync && s.generic_hid_pads && !s.dlss);
+        assert!(s.generic_hid_pads && !s.dlss);
+        assert_eq!(s.present, PresentMode::Mailbox);
         assert_eq!(s.fps_limit, FpsLimit::Uncapped);
         assert_eq!(FpsLimit::Uncapped.label(), "Uncapped");
         assert_eq!(FpsLimit::Fps120.label(), "120 FPS");
+    }
+
+    /// Files written while VSync was a switch of its own: on, it won over
+    /// the present mode; off, the present mode stood.
+    #[test]
+    fn the_old_vsync_switch_becomes_the_present_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        for (text, want) in [
+            ("vsync = true\n", PresentMode::Fifo),
+            ("present = \"immediate\"\nvsync = true\n", PresentMode::Fifo),
+            ("present = \"mailbox\"\nvsync = true\n", PresentMode::Fifo),
+            ("present = \"fifo\"\nvsync = true\n", PresentMode::Fifo),
+            (
+                "present = \"immediate\"\nvsync = false\n",
+                PresentMode::Immediate,
+            ),
+            (
+                "present = \"mailbox\"\nvsync = false\n",
+                PresentMode::Mailbox,
+            ),
+            ("present = \"fifo\"\nvsync = false\n", PresentMode::Fifo),
+            ("vsync = false\n", PresentMode::Immediate),
+            ("", PresentMode::Immediate),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let s = Settings::load(&path).unwrap();
+            assert_eq!(s.present, want, "{text:?}");
+            // Saved, the old key is gone and the choice stays.
+            s.save(&path).unwrap();
+            let saved: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            assert!(!saved.contains_key("vsync"), "{text:?}");
+            assert_eq!(Settings::load(&path).unwrap(), s, "{text:?}");
+        }
+        // A later change of the mode is not undone by the old key.
+        std::fs::write(&path, "vsync = true\n").unwrap();
+        let mut s = Settings::load(&path).unwrap();
+        s.present = PresentMode::Immediate;
+        s.save(&path).unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().present,
+            PresentMode::Immediate
+        );
     }
 
     #[test]

@@ -629,6 +629,9 @@ pub struct Device {
     /// Wave B: `VK_EXT_hdr_metadata` (only with [`Options::hdr`]), for an
     /// HDR10 swapchain's metadata.
     pub hdr_metadata: Option<ash::ext::hdr_metadata::Device>,
+    /// `VK_EXT_present_timing` where the card has it: when each flip
+    /// reached the screen.
+    pub present_timing: Option<crate::present_timing::Timing>,
     /// What [`Options::extra`] asked for and got (empty by default), and
     /// where its queues are.
     pub extra: extra::Extra,
@@ -919,6 +922,18 @@ impl Device {
                 surface |= name == ash::khr::surface::NAME;
             }
         }
+        // When flips reach the screen (`present_timing`): the surface is
+        // asked through this one. Only where there can be a window.
+        let surface_caps2 = surface
+            && !crate::platform::surface_extensions().is_empty()
+            && inst_have.contains(
+                ash::khr::get_surface_capabilities2::NAME
+                    .to_string_lossy()
+                    .as_ref(),
+            );
+        if surface_caps2 {
+            inst_exts.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+        }
         // Wave B: HDR10 swapchains need VK_EXT_swapchain_colorspace (only
         // when HDR is asked for, so an SDR run's instance is as before).
         let swapchain_colorspace = o.hdr
@@ -1170,6 +1185,18 @@ impl Device {
         if let Some(n) = calib {
             enabled.push(n.into());
         }
+        // When each flip reached the screen (`present_timing`; outside
+        // `WANTED`), where the card has it.
+        let timing = if enabled.iter().any(|e| e == "VK_KHR_swapchain") {
+            crate::present_timing::extensions(&instance, pdev, &has, surface_caps2)
+        } else {
+            &[]
+        };
+        for n in timing {
+            if !enabled.iter().any(|e| e == n) {
+                enabled.push((*n).into());
+            }
+        }
         // `Options::extra`'s device extensions (outside `WANTED`: empty by
         // default, so the fixed set the caches key on is unchanged).
         for n in &o.extra.device_exts {
@@ -1377,6 +1404,12 @@ impl Device {
             meter_feat.p_next = dci.p_next as *mut c_void;
             dci.p_next = (&raw const meter_feat).cast();
         }
+        let (mut id2_feat, mut timing_feat) = crate::present_timing::features();
+        if !timing.is_empty() {
+            id2_feat.p_next = dci.p_next as *mut c_void;
+            timing_feat.p_next = (&raw mut id2_feat).cast();
+            dci.p_next = (&raw const timing_feat).cast();
+        }
         // SAFETY: valid create info; the feature chain lives in `feats`, the
         // diagnostics config in `dcfg`, both alive for the call.
         let device = unsafe { instance.create_device(pdev, &dci, None) }.map_err(|e| {
@@ -1407,6 +1440,11 @@ impl Device {
         if let Some(n) = calib {
             crate::list::card_gap::set_calibrator(&instance, &device, n);
         }
+        let present_timing = if timing.is_empty() {
+            None
+        } else {
+            crate::present_timing::Timing::load(&entry, &instance, &device)
+        };
         let queues = queues::Queues::get(&device, &plan);
         let queue = queues.graphics;
         let pci = vk::CommandPoolCreateInfo::default()
@@ -1523,6 +1561,7 @@ impl Device {
             push_desc,
             swapchain_colorspace,
             hdr_metadata,
+            present_timing,
             extra: o.extra,
             extra_queues,
         })
@@ -1935,12 +1974,23 @@ mod tests {
             d.enabled
         );
         eprintln!("features the card has, left off: {:?}", d.dropped_features);
+        // Outside the frozen set: the descriptor heap, and the flips' times
+        // where there can be a window.
+        let timed = crate::present_timing::EXTENSIONS;
         for n in &d.enabled {
             assert!(
-                super::WANTED.contains(&n.as_str()) || n == "VK_EXT_descriptor_heap",
+                super::WANTED.contains(&n.as_str())
+                    || n == "VK_EXT_descriptor_heap"
+                    || (cfg!(windows) && timed.contains(&n.as_str())),
                 "{n}"
             );
         }
+        let on = |n: &&str| d.enabled.iter().any(|e| e == n);
+        assert_eq!(
+            d.present_timing.is_some(),
+            timed.iter().all(on),
+            "the flips' times are loaded where their extensions are on"
+        );
         assert_eq!(d.feats.v12.timeline_semaphore, 1);
         assert_eq!(d.feats.v12.buffer_device_address, 1);
         // D3: robustBufferAccess2 is on, and with it core robustBufferAccess

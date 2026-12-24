@@ -29,6 +29,8 @@ pub mod bcpack_gpu;
 /// H17b: the CBV access microbench (test builds only).
 #[cfg(test)]
 pub(crate) mod bench_cbv;
+/// How even the intervals between presents are (every 10 s in the log).
+pub mod cadence;
 pub mod desc;
 pub mod device;
 pub mod error;
@@ -51,6 +53,12 @@ pub mod mempath;
 pub mod pace;
 pub mod pipe;
 pub mod platform;
+/// When a finished flip goes to the display (`VICTORY_VK_PRESENT_PACE`).
+pub mod present_pace;
+#[cfg(all(test, windows))]
+mod present_probe;
+/// `VK_EXT_present_timing`: when each flip reached the screen.
+pub mod present_timing;
 pub mod produced;
 pub mod query;
 pub mod rt;

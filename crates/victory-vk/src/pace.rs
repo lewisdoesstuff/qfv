@@ -108,6 +108,59 @@ pub fn now_ns() -> u64 {
         .as_nanos() as u64
 }
 
+/// The performance counter's ticks as ns (`clock_ns`'s clock).
+pub fn ticks_ns(ticks: u64) -> u64 {
+    #[cfg(windows)]
+    {
+        static HZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let hz = *HZ.get_or_init(|| {
+            let mut hz = 0i64;
+            // SAFETY: writes one integer; never fails since Windows XP.
+            unsafe {
+                windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut hz);
+            }
+            hz.max(1) as u64
+        });
+        (u128::from(ticks) * 1_000_000_000 / u128::from(hz)) as u64
+    }
+    #[cfg(not(windows))]
+    ticks
+}
+
+/// ns on the host's performance counter, the clock the display's times are
+/// given on too (`present_timing`).
+pub fn clock_ns() -> u64 {
+    #[cfg(windows)]
+    {
+        let mut t = 0i64;
+        // SAFETY: writes one integer; never fails since Windows XP.
+        unsafe {
+            windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut t);
+        }
+        ticks_ns(t.max(0) as u64)
+    }
+    #[cfg(not(windows))]
+    now_ns()
+}
+
+/// Waits until [`clock_ns`] reaches `due`: a sleep that ends a millisecond
+/// early, then the clock itself. Returns the ns waited (0: it had passed).
+pub fn wait_clock(due: u64) -> u64 {
+    const SPIN: u64 = 1_000_000;
+    let t0 = clock_ns();
+    if let Some(sleep) = due.saturating_sub(t0).checked_sub(SPIN)
+        && sleep > 0
+    {
+        std::thread::sleep(std::time::Duration::from_nanos(sleep));
+    }
+    let mut now = clock_ns();
+    while now < due {
+        std::hint::spin_loop();
+        now = clock_ns();
+    }
+    if due > t0 { now - t0 } else { 0 }
+}
+
 /// A flip has passed on the card (its retire ran; at most a watcher turn
 /// late).
 pub fn flip_done() {
@@ -152,6 +205,15 @@ pub fn take_flip_times(out: &mut Vec<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vk_cpu_pace_waits_until_the_clock_says_so() {
+        let due = clock_ns() + 6_000_000;
+        let waited = wait_clock(due);
+        assert!(clock_ns() >= due && waited >= 5_000_000, "{waited}");
+        // Passed already: nothing.
+        assert_eq!(wait_clock(due), 0);
+    }
 
     #[test]
     fn vk_cpu_pace_totals_only_count_up() {

@@ -67,15 +67,15 @@ pub(super) fn ensure_window(b: &Backend, frame: u64, extent: vk::Extent2D) -> bo
             }
         },
     };
-    let vsync = vsync_enabled();
-    match b.attach_window(Window { hwnd, hinstance }, extent, vsync) {
+    let mode = victory_vk::backend::Mode::from_env();
+    match b.attach_window(Window { hwnd, hinstance }, extent, mode) {
         Ok(()) => {
             w.attached = true;
             tracing::info!(
                 width = extent.width,
                 height = extent.height,
                 frame,
-                vsync,
+                mode = mode.name(),
                 "vk: presenting to a window"
             );
             true
