@@ -38,6 +38,7 @@ impl Textures {
                 excluded,
                 now = due.len(),
                 on_card = self.class_c_refresh.on_card_now(),
+                written = self.class_c_refresh.written_now(),
                 card_interval = class_c_refresh::CARD_INTERVAL,
                 cpu_interval = interval,
                 bar_copy_subs = tex::BAR_COPY_SUBS.load(Relaxed),
