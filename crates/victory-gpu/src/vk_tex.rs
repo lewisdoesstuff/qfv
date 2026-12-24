@@ -9259,14 +9259,16 @@ fn quiet_audit(t: &Textures) {
 }
 
 impl Textures {
-    /// The audit thread between passes: the retire's limbo check.
+    /// The audit thread between passes: which class C textures a heap slot
+    /// names (`class_c_refresh`), and the retire's limbo check.
     fn retire_tick(&self) {
-        if !retire::on() {
-            return;
-        }
         let Some(card) = self.card.get() else {
             return;
         };
+        self.class_c_refresh_ask(&**card);
+        if !retire::on() {
+            return;
+        }
         let _normal = audit_prio::Normal::raise();
         self.retire_limbo_tick(&**card);
     }

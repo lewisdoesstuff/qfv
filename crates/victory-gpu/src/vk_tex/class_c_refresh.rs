@@ -16,9 +16,26 @@
 //!
 //! Here a class C texture that is sampled only (no render, depth or storage
 //! use) is registered when it is made. Once a frame, the release hook marks
-//! the registered textures that a heap slot or a list named in the last
-//! [`WINDOW`] frames (the residency policy's lock-free use stamps; all of
-//! them when residency is off) dirty in full, so the upload re-reads them.
+//! the registered textures in use dirty in full, so the upload re-reads them.
+//! In use: a heap slot names it, or a slot write or a list named it in the
+//! last [`WINDOW`] frames (the residency policy's lock-free use stamps; all
+//! of them when residency is off).
+//!
+//! **A stamp says "just named", not "in use"** (vk-shadow-angle, 12-24). A
+//! texture in a permanent bindless slot is named once, when the slot is
+//! written, and sampled from then on. Until
+//! `VICTORY_VK_DESC_CPU_WATCH_OPT` the descriptor sync walked the heap pages
+//! our own stores had dirtied and stamped every texture named there, so the
+//! stamps alone kept such textures fresh by accident; with those walks gone
+//! they were never refreshed again and kept what their first upload held.
+//! The title's GPU culling of trees depends on some in the heap's first page
+//! (run 2637: slots 104-119): it gave most trees' sun shadow draws no groups,
+//! at some camera angles and not at others, until something happened to stamp
+//! that page. So the audit thread asks the reverse map which
+//! registered textures a slot names ([`Textures::class_c_refresh_ask`]), and
+//! those are refreshed whatever their stamps say
+//! (`VICTORY_VK_CLASS_C_REFRESH_NAMED`, on; `=0`: by the stamps alone).
+//!
 //! How the upload re-reads one decides how often: a LINEAR texture (the
 //! glyph cache) whose bytes lie in a placed BAR arena is copied on the card
 //! (`victory_vk::tex`'s class C branch: a `vkCmdCopyBuffer` out of the
@@ -44,6 +61,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use victory_mem::{Range, TextureId};
 
+use super::{TexCard, TexKey, Textures};
+
 /// A texture named within this many frames is refreshed (the use stamps are
 /// stored once per 8-frame epoch: `vk_tex::USE_EPOCH_SHIFT`).
 pub(crate) const WINDOW: u32 = 24;
@@ -58,6 +77,13 @@ pub(crate) const CARD_INTERVAL: u32 = 1;
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_CLASS_C_REFRESH").as_deref() != Ok("0"))
+}
+
+/// `VICTORY_VK_CLASS_C_REFRESH_NAMED` (on; `=0` off; flips with
+/// `VICTORY_BENCH_AB`): a texture a heap slot names is in use, however old
+/// its use stamp. Off: by the stamps alone.
+fn named_on() -> bool {
+    crate::toggled!("VICTORY_VK_CLASS_C_REFRESH_NAMED", on)
 }
 
 /// `VICTORY_VK_CLASS_C_REFRESH_INTERVAL=<frames>` (default [`CPU_INTERVAL`],
@@ -109,12 +135,24 @@ pub(crate) fn interval(card: bool, cpu_interval: u32) -> u32 {
     }
 }
 
+/// A registered texture.
+struct Entry {
+    /// Its source's hull.
+    hull: Range,
+    /// Frame of its last refresh, + 1 (0: never).
+    last: u32,
+    /// Read on the card ([`on_card`]).
+    card: bool,
+    /// A heap slot names it, as far as is known: so until the reverse map
+    /// says no ([`Refresh::set_named`]), and again from its next use stamp (a
+    /// slot written since that answer).
+    named: bool,
+}
+
 /// The registered textures and the counters (a field of `Textures`).
 #[derive(Default)]
 pub(crate) struct Refresh {
-    /// Registered: id → (source hull, frame of its last refresh + 1 (0
-    /// never), read on the card ([`on_card`])).
-    live: Mutex<BTreeMap<TextureId, (Range, u32, bool)>>,
+    live: Mutex<BTreeMap<TextureId, Entry>>,
     /// Registered textures read on the card.
     card: AtomicUsize,
     /// `live`'s size, read without the lock.
@@ -140,11 +178,17 @@ impl Refresh {
     /// card (`card`, [`on_card`]) or on the CPU.
     pub(crate) fn register(&self, id: TextureId, hull: Range, card: bool) {
         let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        match g.insert(id, (hull, 0, card)) {
+        let entry = Entry {
+            hull,
+            last: 0,
+            card,
+            named: true,
+        };
+        match g.insert(id, entry) {
             None => {
                 self.registered.fetch_add(1, Relaxed);
             }
-            Some(old) if old.2 => {
+            Some(old) if old.card => {
                 self.card.fetch_sub(1, Relaxed);
             }
             Some(_) => {}
@@ -156,11 +200,11 @@ impl Refresh {
     }
 
     /// Takes `id` out of the set; whether it was in it.
-    fn remove(&self, g: &mut BTreeMap<TextureId, (Range, u32, bool)>, id: TextureId) -> bool {
+    fn remove(&self, g: &mut BTreeMap<TextureId, Entry>, id: TextureId) -> bool {
         let Some(old) = g.remove(&id) else {
             return false;
         };
-        if old.2 {
+        if old.card {
             self.card.fetch_sub(1, Relaxed);
         }
         self.n.store(g.len(), Relaxed);
@@ -188,11 +232,31 @@ impl Refresh {
         }
     }
 
+    /// The registered textures.
+    fn ids(&self) -> Vec<TextureId> {
+        if self.n.load(Relaxed) == 0 {
+            return Vec::new();
+        }
+        let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        g.keys().copied().collect()
+    }
+
+    /// Whether a heap slot names each of these textures now.
+    fn set_named(&self, answers: impl IntoIterator<Item = (TextureId, bool)>) {
+        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, named) in answers {
+            if let Some(e) = g.get_mut(&id) {
+                e.named = named;
+            }
+        }
+    }
+
     /// Once per `frame` (the first call in it; later calls return nothing):
-    /// the registered textures to re-upload in full. `last_uses` gives each
-    /// id's last use frame (`None` for the whole answer: residency off, all
-    /// count as used); a texture refreshed less than its [`interval`] ago
-    /// (one read on the CPU: `cpu_interval` frames) waits.
+    /// the registered textures to re-upload in full: those a heap slot names
+    /// (`Entry::named`) and those used lately. `last_uses` gives each id's
+    /// last use frame (`None` for the whole answer: residency off, all count
+    /// as used); a texture refreshed less than its [`interval`] ago (one read
+    /// on the CPU: `cpu_interval` frames) waits.
     pub(crate) fn due(
         &self,
         frame: u32,
@@ -209,9 +273,10 @@ impl Refresh {
         let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
         let ids: Vec<TextureId> = g.keys().copied().collect();
         let uses = last_uses(&ids);
+        let by_slot = named_on();
         let mut out = Vec::new();
         for (k, id) in ids.iter().enumerate() {
-            let used = match &uses {
+            let stamped = match &uses {
                 None => true,
                 Some(u) => u
                     .get(k)
@@ -219,16 +284,18 @@ impl Refresh {
                     .flatten()
                     .is_some_and(|l| frame.wrapping_sub(l) <= WINDOW),
             };
-            if !used {
-                continue;
-            }
             let Some(e) = g.get_mut(id) else { continue };
-            if e.1 != 0 && frame.wrapping_sub(e.1 - 1) < interval(e.2, cpu_interval) {
+            // A slot may have been written since the last answer.
+            e.named |= stamped;
+            if !stamped && !(by_slot && e.named) {
                 continue;
             }
-            e.1 = tag;
-            self.bytes.fetch_add(e.0.end - e.0.start, Relaxed);
-            out.push((*id, e.0));
+            if e.last != 0 && frame.wrapping_sub(e.last - 1) < interval(e.card, cpu_interval) {
+                continue;
+            }
+            e.last = tag;
+            self.bytes.fetch_add(e.hull.end - e.hull.start, Relaxed);
+            out.push((*id, e.hull));
         }
         self.marks.fetch_add(out.len() as u64, Relaxed);
         out
@@ -250,6 +317,31 @@ impl Refresh {
     }
 }
 
+impl Textures {
+    /// Asks the card which registered textures a heap slot names, for the
+    /// release hook's [`Refresh::due`]. On the audit thread, between passes
+    /// (every 50-250 ms): the hook runs under the submitter's lock and takes
+    /// no lock of the reverse map for this. A card that does not know leaves
+    /// the entries as they were, and a thread that never asks leaves them
+    /// named: refreshed, never stale.
+    pub(super) fn class_c_refresh_ask(&self, card: &dyn TexCard) {
+        let (ids, keys): (Vec<TextureId>, Vec<(TexKey, u64)>) = self
+            .class_c_refresh
+            .ids()
+            .into_iter()
+            .filter_map(|id| self.by_id(id).map(|t| (id, (t.key(), t.id()))))
+            .unzip();
+        if ids.is_empty() {
+            return;
+        }
+        let slots = card.slots_naming(&keys);
+        if slots.len() == ids.len() {
+            self.class_c_refresh
+                .set_named(ids.into_iter().zip(slots.into_iter().map(|n| n != 0)));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +356,7 @@ mod tests {
         assert!(f.due(10, 1, |_| None).is_empty(), "nothing registered");
         f.register(TextureId(5), r(0x1000, 0x400), false);
         f.register(TextureId(7), r(0x8000, 0x100), false);
+        let unnamed = || f.set_named([(TextureId(5), false), (TextureId(7), false)]);
         // Residency off: all of them, once in frame 10.
         assert_eq!(
             f.due(10, 1, |_| None),
@@ -273,7 +366,8 @@ mod tests {
             ]
         );
         assert!(f.due(10, 1, |_| None).is_empty(), "once a frame");
-        // Frame 11: only the one used within the window.
+        // Frame 11, no slot naming either: only the one used within the window.
+        unnamed();
         let got = f.due(11, 1, |ids| {
             assert_eq!(ids, &[TextureId(5), TextureId(7)]);
             Some(vec![
@@ -286,6 +380,40 @@ mod tests {
         assert_eq!(got, vec![(TextureId(7), r(0x8000, 0x100))]);
         let (n, marks, bytes, _) = f.counts();
         assert_eq!((n, marks, bytes), (2, 3, 0x400 + 0x100 + 0x100));
+    }
+
+    /// vk-shadow-angle: a texture in a permanent bindless slot is named once
+    /// and sampled from then on. Its stamp ages out; it is refreshed for as
+    /// long as a slot names it.
+    #[test]
+    fn class_c_refresh_keeps_a_slot_named_texture_whatever_its_stamp() {
+        let f = Refresh::default();
+        let (bindless, gone) = (TextureId(5), TextureId(7));
+        f.register(bindless, r(0x1000, 0x400), true);
+        f.register(gone, r(0x8000, 0x100), true);
+        let ids =
+            |v: Vec<(TextureId, Range)>| v.into_iter().map(|(id, _)| id.0).collect::<Vec<_>>();
+        let old = |_: &[TextureId]| Some(vec![Some(1), None]);
+        // Not asked yet: both count as named (fresh rather than stale).
+        assert_eq!(ids(f.due(1000, 1, old)), [5, 7]);
+        // The reverse map answers: a slot names one of them.
+        f.set_named([(bindless, true), (gone, false), (TextureId(9), true)]);
+        for frame in 1001..1100 {
+            assert_eq!(ids(f.due(frame, 1, old)), [5], "frame {frame}");
+        }
+        // The other one's slot is written (a stamp): refreshed at once, and
+        // past the stamp's window until the next answer.
+        let frame = 1100 + WINDOW;
+        assert_eq!(
+            ids(f.due(frame, 1, |_| Some(vec![Some(1), Some(1100)]))),
+            [5, 7]
+        );
+        assert_eq!(
+            ids(f.due(frame + 1, 1, |_| Some(vec![Some(1), Some(1100)]))),
+            [5, 7]
+        );
+        f.set_named([(bindless, false), (gone, true)]);
+        assert_eq!(ids(f.due(frame + 2, 1, old)), [7]);
     }
 
     #[test]
