@@ -363,6 +363,15 @@ impl SlotMap {
         }
     }
 
+    /// The entries' hot parts, with their slots (in no order).
+    pub(super) fn hots(&self) -> impl Iterator<Item = (u32, &Hot)> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|&(_, &s)| s != Self::EMPTY)
+            .map(|(i, &s)| (s, self.hot_at(i)))
+    }
+
     /// The entries, with their slots (in no order).
     #[cfg(test)]
     pub(super) fn iter(&self) -> impl Iterator<Item = (u32, Named)> + '_ {
@@ -377,20 +386,5 @@ impl std::ops::Index<&u32> for SlotMap {
     type Output = Hot;
     fn index(&self, slot: &u32) -> &Hot {
         self.get(slot).expect("slot present in SlotMap")
-    }
-}
-
-impl IntoIterator for SlotMap {
-    type Item = (u32, Hot);
-    type IntoIter = std::vec::IntoIter<(u32, Hot)>;
-    fn into_iter(self) -> Self::IntoIter {
-        let out: Vec<(u32, Hot)> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|&(_, &s)| s != Self::EMPTY)
-            .map(|(i, &s)| (s, *self.hot_at(i)))
-            .collect();
-        out.into_iter()
     }
 }

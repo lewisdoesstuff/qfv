@@ -261,7 +261,7 @@ impl VkRtManager {
                 let cap: u64 = fills.iter().map(|s| s.cap).sum();
                 let used: u64 = fills.iter().map(|s| s.used).sum();
                 format!(
-                    "on={} slabs={} held={:.0}MB live={:.0}MB moved={} moved_mb={:.0} no_room={} swapped={}",
+                    "on={} slabs={} held={:.0}MB live={:.0}MB moved={} moved_mb={:.0} no_room={} swapped={} dropped={}",
                     u8::from(rt::defrag_on()),
                     fills.len(),
                     mb(cap),
@@ -270,6 +270,7 @@ impl VkRtManager {
                     mb(rt::DEFRAG_STATS[1].load(Ordering::Relaxed)),
                     rt::DEFRAG_STATS[2].load(Ordering::Relaxed),
                     DEFRAG_SWAPPED.load(Ordering::Relaxed),
+                    MOVES_DROPPED.load(Ordering::Relaxed),
                 )
             },
             named_after_evict = c[R_NAMED_AFTER_EVICT],

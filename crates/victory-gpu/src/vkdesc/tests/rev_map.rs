@@ -175,7 +175,7 @@ fn vk_cpu_slot_map_matches_a_map() {
         let mut want: Vec<(u32, u64)> = model.iter().map(|(&s, &i)| (s, i)).collect();
         want.sort_unstable();
         assert_eq!(seen, want);
-        let mut owned: Vec<(u32, u64)> = m.into_iter().map(|(s, n)| (s, n.texture_id)).collect();
+        let mut owned: Vec<(u32, u64)> = m.hots().map(|(s, n)| (s, n.texture_id)).collect();
         owned.sort_unstable();
         assert_eq!(owned, want);
     }
@@ -371,6 +371,61 @@ fn vk_cpu_rev_presence_bits_hold_under_concurrent_writers() {
             });
         }
     });
+}
+
+/// A buffer is written over a slot whose texture was still pending (a null in
+/// the heap, no entry in the view index) while the texture is released. The
+/// slot's presence bit is all that makes the writer wait. `late`: the entries
+/// went before the nulls, as they once did, and the null landed on the
+/// buffer. On a page that no other test uses.
+#[test]
+fn vk_cpu_a_released_keys_nulls_come_before_what_its_slots_get_next() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    const NULL: u32 = 2;
+    const BUFFER: u32 = 3;
+    let slot = 9300 * 128 + 5;
+    let key = TexKey::Resource(0x1c0);
+    for late in [true, false] {
+        rev_slot(slot).set(slot, named(0x1c0, 0, None, false));
+        let heap = AtomicU32::new(NULL);
+        let (go, wait) = channel::<()>();
+        let (written, seen) = channel::<()>();
+        std::thread::scope(|s| {
+            let heap = &heap;
+            s.spawn(move || {
+                wait.recv().unwrap();
+                // As `leave_image`, then the buffer's descriptor.
+                if rev_maybe_present(slot) {
+                    rev_slot(slot).remove(slot);
+                }
+                heap.store(BUFFER, Relaxed);
+                written.send(()).unwrap();
+            });
+            let mut rev = rev_slot(slot);
+            if late {
+                assert_eq!(rev.drop_key_slots(&key), vec![(slot, false)]);
+                go.send(()).unwrap();
+                seen.recv().unwrap();
+                heap.store(NULL, Relaxed);
+            } else {
+                let gone = rev.let_key_go(&key, |s, unordered| {
+                    assert_eq!((s, unordered), (slot, false));
+                    go.send(()).unwrap();
+                    // The writer cannot be done before this returns.
+                    assert!(seen.recv_timeout(Duration::from_millis(50)).is_err());
+                    heap.store(NULL, Relaxed);
+                });
+                assert_eq!(gone, 1);
+                drop(rev);
+                seen.recv().unwrap();
+            }
+        });
+        let want = if late { NULL } else { BUFFER };
+        assert_eq!(heap.load(Relaxed), want, "late: {late}");
+        assert!(!rev_maybe_present(slot));
+        assert!(rev_slot(slot).slots_of(&key).is_empty());
+    }
 }
 
 /// vk-repoint-res-cut: under a shard's lock, its bit in each bucket's

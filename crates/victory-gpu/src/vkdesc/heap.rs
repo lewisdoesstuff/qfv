@@ -203,10 +203,18 @@ pub(crate) fn heap_gone(at: usize) {
 /// cache's index let go of them, so a later retire cannot null what another
 /// heap writes there.
 fn release_slots() {
-    let mut gone = Vec::new();
+    let b = active();
     for (i, s) in rev_shards().iter().enumerate() {
         let map = {
             let mut g = s.write().unwrap_or_else(|e| e.into_inner());
+            // The nulls first, while the entries still make a writer of the
+            // slots wait for the lock ([`Rev::let_key_go`]).
+            if let Some(b) = b {
+                for (slot, n) in g.by_slot.hots() {
+                    let _ = b.heap.write_null(slot, image_kind(n.unordered));
+                    b.views.slot_cleared(slot);
+                }
+            }
             let map = std::mem::replace(&mut *g, Rev::of_shard(i));
             // Under the lock: the shard's slots have no entry from here.
             map.by_slot.untrack_all();
@@ -216,15 +224,6 @@ fn release_slots() {
         for k in map.by_key.keys() {
             KEY_REFS[key_ref_bucket(k)].fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
-        gone.extend(map.by_slot);
-    }
-    if gone.is_empty() {
-        return;
-    }
-    let Some(b) = active() else { return };
-    for (slot, n) in gone {
-        let _ = b.heap.write_null(slot, image_kind(n.unordered));
-        b.views.slot_cleared(slot);
     }
 }
 

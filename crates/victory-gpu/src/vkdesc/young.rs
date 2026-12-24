@@ -283,6 +283,7 @@ pub(crate) fn w20a_log(reason: &str) {
         w23a_on = victory_vk::desc::cache::w23a_on(),
         w23a_dying_refused = victory_vk::desc::cache::W23A_REFUSED.load(Relaxed),
         w23a_orphans = victory_vk::desc::cache::W23A_ORPHANS.load(Relaxed),
+        retire_met_writers = victory_vk::desc::cache::RETIRE_MET.load(Relaxed),
         w24a_on = victory_vk::desc::tic_flush::carrier_on(),
         w24a_prelude_dispatches = victory_vk::desc::tic_flush::CARRIER_FLUSHES.load(Relaxed),
         w24a_prelude_skipped = victory_vk::desc::tic_flush::CARRIER_SKIPPED.load(Relaxed),

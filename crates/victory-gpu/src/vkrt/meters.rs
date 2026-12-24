@@ -168,7 +168,10 @@ pub(super) const R_N: usize = 60;
 
 /// Cumulative bytes reclaimed by async static BLAS compaction.
 pub(super) static COMPACT_SAVED_TOTAL: AtomicU64 = AtomicU64::new(0);
-/// Wave D: map entries swapped to a defrag clone (`drain_defrag_batch`).
+/// Copies dropped: their original was replaced or written meanwhile
+/// (`finish_moves`).
+pub(super) static MOVES_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Map entries switched to a defrag clone (`finish_moves`).
 pub(super) static DEFRAG_SWAPPED: AtomicU64 = AtomicU64::new(0);
 
 /// [`R_VB_CLASS`]'s slot of a vertex buffer's home class (`None`: it did

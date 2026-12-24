@@ -24,6 +24,13 @@ pub(crate) struct RtKeep {
     /// Pending compacted-size query results written into `self.scratch`
     /// by `rt::record_compact_size_queries`, harvested in `Drop`.
     pub(super) compact_queries: Mutex<Vec<(rt::CompactQueryPool, usize, Vec<Candidate>)>>,
+    /// The BLASes this recording builds ([`rt::Writes`]).
+    pub(super) wrote: Mutex<Vec<Arc<Owned>>>,
+    /// The copies it makes, for the map once it has run (`moves`).
+    pub(super) moves: Mutex<Vec<moves::Move>>,
+    /// `rt::record_ran_mark`'s word inside `self.scratch` (0: none): whether
+    /// the card ran the recording.
+    pub(super) ran_mark: Mutex<usize>,
     /// The kept decoded blocks this recording's builds read
     /// (`decode::DecodeCache`).
     pub(super) decoded: Mutex<Vec<Arc<DecodedBlock>>>,
@@ -46,6 +53,9 @@ impl RtKeep {
             liveness_tables: Mutex::new(Vec::new()),
             remap_stats: Mutex::new(Vec::new()),
             compact_queries: Mutex::new(Vec::new()),
+            wrote: Mutex::new(Vec::new()),
+            moves: Mutex::new(Vec::new()),
+            ran_mark: Mutex::new(0),
             decoded: Mutex::new(Vec::new()),
             last_mark: Mutex::new(None),
         }
@@ -94,6 +104,9 @@ impl RtKeep {
                 .get_mut()
                 .unwrap_or_else(|e| e.into_inner()),
         );
+        let wrote = std::mem::take(self.wrote.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let moves = std::mem::take(self.moves.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let mark = std::mem::take(self.ran_mark.get_mut().unwrap_or_else(|e| e.into_inner()));
         let s = self
             .scratch
             .get_mut()
@@ -104,6 +117,16 @@ impl RtKeep {
             // (or never saw it). Harvest GPU-stamped BLAS liveness and
             // remap-miss stats while the scratch mapping is still intact,
             // then return to pool.
+            // SAFETY: a mapped, aligned word of `s`, 0 until the card wrote it;
+            // the recording is over.
+            let ran = mark != 0 && unsafe { (mark as *const u32).read_volatile() } != 0;
+            if ran {
+                // Before the compacted sizes below are queued: a queued one
+                // is of a structure known to be built.
+                for o in &wrote {
+                    o.writes.note_ran();
+                }
+            }
             for ptr_usize in stats {
                 if ptr_usize == 0 {
                     continue;
@@ -138,6 +161,7 @@ impl RtKeep {
                 }
             }
             if let Some(m) = manager() {
+                m.finish_moves(moves, ran);
                 if !compact_q.is_empty() {
                     m.harvest_compact_queries(compact_q);
                 }

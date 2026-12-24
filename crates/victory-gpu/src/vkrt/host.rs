@@ -26,6 +26,7 @@ mod evict;
 mod geometry;
 mod keep;
 mod keys;
+mod moves;
 mod ops;
 mod remap;
 mod report;
@@ -99,8 +100,10 @@ pub(super) struct VkRtManager {
     /// coalesce small trickle compactions into batches so `blas_gen` and
     /// `remap_cache` are not churned every frame).
     last_compact_frame: AtomicU64,
-    /// Wave D: frame index of the last `drain_defrag_batch` pass.
+    /// Frame index of the last `drain_defrag_batch` pass.
     last_defrag_frame: AtomicU64,
+    /// Frame index of the last `unpin_replaced`.
+    last_unpin_frame: AtomicU64,
 }
 
 static MGR: OnceLock<VkRtManager> = OnceLock::new();
@@ -200,6 +203,7 @@ impl VkRtManager {
             compact_queue: Mutex::new(std::collections::VecDeque::new()),
             last_compact_frame: AtomicU64::new(0),
             last_defrag_frame: AtomicU64::new(0),
+            last_unpin_frame: AtomicU64::new(0),
         })
     }
 }

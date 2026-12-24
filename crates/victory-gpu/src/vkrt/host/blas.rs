@@ -193,10 +193,12 @@ impl VkRtManager {
                     // same shape, no other address's, once per batch. A
                     // full rebuild too, as the console does: no
                     // create/destroy, no grace queue, and the address and
-                    // the TLAS remap table stay.
+                    // the TLAS remap table stay. Not while it is copied
+                    // (`moves`): a new one then.
                     let into = dest
                         .filter(|e| e.shape == shape && !e.aliased && !taken.contains(&b.dest_va))
-                        .map(|e| e.accel.clone());
+                        .map(|e| e.accel.clone())
+                        .filter(|o| o.writes.write_in_place(crate::frame::current()));
                     if let Some(owned) = &into {
                         taken.push(b.dest_va);
                         owned.built_again();
@@ -272,6 +274,7 @@ impl VkRtManager {
         // The title's builds that could not be made, with their shapes.
         let mut lost: Vec<(&OwnedBuild, u64)> = Vec::new();
         let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wrote = keep.wrote.lock().unwrap_or_else(|e| e.into_inner());
         let to_build = ready_builds
             .into_iter()
             .zip(plans)
@@ -291,8 +294,12 @@ impl VkRtManager {
                     let size = accel.size;
                     let handle = accel.handle;
                     let owned = Owned::new(self.b, accel);
+                    owned.writes.note_recorded(crate::frame::current());
                     held.push(owned.clone());
+                    wrote.push(owned.clone());
                     if do_compact && !p.updatable && size >= COMPACT_MIN_BYTES {
+                        // Its compaction moves it: not the defrag's.
+                        owned.writes.take();
                         compact_cands.push((b.dest_va, owned.clone(), handle));
                     }
                     new_entries.push((
@@ -308,6 +315,7 @@ impl VkRtManager {
                 (None, Some(owned)) => {
                     let size = owned.size();
                     self.touch_entry(b.dest_va, &owned, p.desc, content, Some(b));
+                    wrote.push(owned.clone());
                     held.push(owned);
                     rt10(if refit { R_BLAS_REFIT } else { R_BLAS_INPLACE }, 1);
                     size
@@ -324,6 +332,7 @@ impl VkRtManager {
             count(S_BLAS, "BLAS builds");
         }
         drop(held);
+        drop(wrote);
         if !compact_cands.is_empty() {
             let mut cq = keep
                 .compact_queries
@@ -332,6 +341,9 @@ impl VkRtManager {
             let mut idx = 0;
             while idx < compact_cands.len() {
                 let Some(pool) = self.take_compact_pool() else {
+                    for (_, o, _) in &compact_cands[idx..] {
+                        o.writes.release();
+                    }
                     break;
                 };
                 let end = (idx + pool.cap()).min(compact_cands.len());
@@ -346,7 +358,12 @@ impl VkRtManager {
                         rt10(R_COMPACT_QUERIED, n as u64);
                         cq.push((pool, ptr, items));
                     }
-                    _ => self.return_compact_pool(pool),
+                    _ => {
+                        for (_, o, _) in &compact_cands[idx..end] {
+                            o.writes.release();
+                        }
+                        self.return_compact_pool(pool);
+                    }
                 }
                 idx = end;
             }

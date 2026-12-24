@@ -64,7 +64,9 @@ pub(super) fn leave_image(b: &Backend, slot: u32, before: Option<NullKind>) {
     // texture from the map only, so such a slot stayed in the index, and the
     // image's retire later nulled whatever the slot held then: a buffer's
     // descriptor in binding 0, and its pin). `maybe_noted` is the index's
-    // own lock-free filter.
+    // own lock-free filter. Both bits are cleared after the null that a
+    // release or a retire writes ([`Rev::let_key_go`],
+    // `ViewCache::forget_images_held`): both clear, none is still to come.
     if !rev_maybe_present(slot) && !b.views.maybe_noted(slot) {
         return;
     }
