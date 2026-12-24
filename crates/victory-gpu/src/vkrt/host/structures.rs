@@ -25,6 +25,8 @@ pub(in crate::vkrt) struct Owned {
     /// rebuilt in place (`tlas_inplace_on`) swaps in the set of its
     /// newest build ([`Owned::swap_refs`]).
     pub(super) refs: Mutex<Option<Arc<RefSnap>>>,
+    /// The recorded writes of its storage, and those that have run.
+    pub(super) writes: rt::Writes,
     pub(super) b: &'static Backend,
 }
 
@@ -42,6 +44,7 @@ impl Owned {
         Arc::new(Owned {
             accel: Some(accel),
             refs: Mutex::new(refs),
+            writes: rt::Writes::default(),
             b,
         })
     }

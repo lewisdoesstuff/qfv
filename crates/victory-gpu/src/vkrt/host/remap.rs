@@ -13,6 +13,13 @@ pub(super) struct RefSnap {
     depth: u32,
 }
 
+impl RefSnap {
+    /// Whether it still pins what an older set named.
+    pub(super) fn chained(&self) -> bool {
+        self.depth > 0
+    }
+}
+
 /// The BLAS remap table made for one BLAS set (`VkRtManager::blas_gen`)
 /// and the BLASes it names, which every TLAS built over it pins.
 pub(super) struct RemapCache {

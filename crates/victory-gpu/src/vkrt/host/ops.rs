@@ -58,12 +58,10 @@ impl VkRtManager {
         };
         match op {
             VkRtOp::Build(builds) => {
-                // Async static BLAS compaction: drain up to 32 completed
-                // static BLASes before any TLAS build in this op so the
-                // TLAS immediately picks up their compacted addresses.
+                // Built static BLASes are compacted, and nearly-empty
+                // slabs' BLASes move to fuller ones; TLASes name the
+                // copies once this recording has run (`moves`).
                 self.drain_compact_batch(cb, keep);
-                // Wave D: nearly-empty slabs' static BLASes move to
-                // fuller ones (before the TLAS builds, as above).
                 self.drain_defrag_batch(cb, keep);
                 // Wave 19A bit 4: the flags of the static BLASes built now.
                 rt::set_static_fast_trace(
@@ -128,6 +126,7 @@ impl VkRtManager {
                     b.record(dev, cb);
                     card_stamp(dev, cb, "blas", take_blas_counts());
                 }
+                self.mark_ran(cb, scratch, keep);
             }
             VkRtOp::Copy { dest, src, mode } => self.copy(cb, dest, src, mode),
         }
