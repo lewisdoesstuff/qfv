@@ -29,6 +29,7 @@ mod insertq;
 mod population;
 mod series_s_lod;
 mod settings_tier;
+mod shared_table_race;
 mod visual_tier;
 pub mod wave_shadow;
 
@@ -76,6 +77,7 @@ pub const HOOKS: &[&Hook] = &[
     &visual_tier::HOOK,
     &population::HOOK,
     &series_s_lod::HOOK,
+    &shared_table_race::HOOK,
 ];
 
 /// The switch for all parity hooks.
@@ -416,7 +418,9 @@ mod tests {
     fn every_hook_has_its_own_name_and_switch() {
         for (i, a) in HOOKS.iter().enumerate() {
             assert!(
-                a.switch.starts_with("VICTORY_HOOK_") || a.switch.starts_with("VICTORY_PATCH_")
+                ["VICTORY_HOOK_", "VICTORY_PATCH_", "VICTORY_FIX_"]
+                    .iter()
+                    .any(|p| a.switch.starts_with(p))
             );
             assert!(!a.what.is_empty());
             for b in &HOOKS[i + 1..] {
