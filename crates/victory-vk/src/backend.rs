@@ -935,7 +935,8 @@ impl Backend {
         // flip is skipped (the generated ones are paced on the thread).
         //
         // A flip held for its turn (`present_pace`: a cap) needs the run-ahead
-        // too, or the hold would hold the title.
+        // too, or the hold would hold the title; so does one that is not held
+        // itself but comes behind one that is.
         let fg = opts.pace.is_some();
         let paced =
             !fg && self.dev.queues.present.is_some() && crate::present_pace::wanted(flip_ns);
@@ -943,7 +944,10 @@ impl Backend {
         let limit = if skip { PRESENT_SKIP_NS } else { FLIP_WAIT_NS };
         let ahead = if fg {
             f.sc.present_ahead_fg()
-        } else if paced || crate::submit::present_wait_before_khr() {
+        } else if paced
+            || crate::present_pace::holding()
+            || crate::submit::present_wait_before_khr()
+        {
             f.sc.present_ahead()
         } else {
             0

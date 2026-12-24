@@ -180,6 +180,11 @@ pub(crate) fn wanted(flip: u64) -> bool {
         .reaches(flip, interval)
 }
 
+/// Whether flips are being held: the last one on the present thread was.
+pub(crate) fn holding() -> bool {
+    PACER.lock().unwrap_or_else(|e| e.into_inner()).due != 0.0
+}
+
 /// Holds the calling (`vk-present`) thread until the flip that was ready at
 /// `ready` is due. Returns the ns it slept.
 pub(crate) fn hold(ready: u64) -> u64 {
