@@ -20,6 +20,8 @@
 
 pub(crate) mod arm_async;
 pub mod bar;
+#[cfg(test)]
+mod bar_sparse_probe;
 pub mod cardbase;
 pub(crate) mod claim_pool;
 pub mod coalesce;
