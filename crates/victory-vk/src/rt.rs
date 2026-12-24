@@ -2146,30 +2146,30 @@ pub fn build_blas_jobs_each(
     let mut out: Vec<Option<BlasOut>> = jobs.iter().map(|_| None).collect();
     let mut first = None;
     let (mut recorded, mut lost) = (false, 0);
-    let mut parts = vec![0..jobs.len()];
-    while let Some(part) = parts.pop() {
-        if part.is_empty() || lost >= LOST_IN_A_ROW {
+    let mut parts = vec![(0, jobs.len())];
+    while let Some((start, end)) = parts.pop() {
+        if start == end || lost >= LOST_IN_A_ROW {
             continue;
         }
         if recorded {
             barrier(dev, cb);
         }
-        match build_blas_jobs_with(dev, cb, scratch, &jobs[part.clone()], opts) {
+        match build_blas_jobs_with(dev, cb, scratch, &jobs[start..end], opts) {
             Ok(outs) => {
                 (recorded, lost) = (true, 0);
-                for (i, o) in part.zip(outs) {
+                for (i, o) in (start..end).zip(outs) {
                     out[i] = Some(o);
                 }
             }
             Err(e) => {
                 first.get_or_insert(e);
-                if part.len() == 1 {
+                if end - start == 1 {
                     lost += 1;
                 } else {
                     // The first half next (a later job may refit from it).
-                    let mid = part.start + part.len() / 2;
-                    parts.push(mid..part.end);
-                    parts.push(part.start..mid);
+                    let mid = start + (end - start) / 2;
+                    parts.push((mid, end));
+                    parts.push((start, mid));
                 }
             }
         }
