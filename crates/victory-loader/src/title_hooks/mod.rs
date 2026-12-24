@@ -7,15 +7,13 @@
 //! the log says what became of each hook. The same planning runs on any host
 //! against a copy of the title (`dry_run.rs`).
 //!
-//! **All are off by default** until they have been measured on a real PC.
-//!
 //! | Class | Meaning |
 //! |---|---|
-//! | [`Class::Parity`] | same picture, same game: a candidate for default-on |
+//! | [`Class::Parity`] | same picture, same game: on by default, measured on a real PC |
 //! | [`Class::Tier`] | gives up something visible for speed: opt-in only |
 //!
-//! `VICTORY_TITLE_HOOKS=parity` asks for every parity hook at once; a hook's
-//! own switch (`=0`, `=1` or its value) wins over that.
+//! `VICTORY_TITLE_HOOKS=0` leaves every parity hook out; a hook's own switch
+//! (`=0`, `=1` or its value) wins over that.
 //!
 //! The offsets are those of `game_scarlett_master.exe` 1.0.2.1. For any other
 //! build nothing is even planned.
@@ -26,17 +24,11 @@
 pub mod insn;
 pub mod plan;
 
-mod audio_zero;
 mod ctx_clear;
 mod insertq;
-mod job_wake;
-pub mod lock_barge;
-pub mod pool_close;
 mod population;
-pub mod recorders;
 mod series_s_lod;
 mod settings_tier;
-pub mod stream_try;
 mod visual_tier;
 pub mod wave_shadow;
 
@@ -77,22 +69,16 @@ pub struct Hook {
 
 /// Every hook, in the order in which they are planned.
 pub const HOOKS: &[&Hook] = &[
-    &recorders::HOOK,
-    &lock_barge::HOOK,
     &wave_shadow::HOOK,
     &ctx_clear::HOOK,
-    &audio_zero::HOOK,
     &insertq::HOOK,
-    &job_wake::HOOK,
-    &stream_try::HOOK,
-    &pool_close::HOOK,
     &settings_tier::HOOK,
     &visual_tier::HOOK,
     &population::HOOK,
     &series_s_lod::HOOK,
 ];
 
-/// The switch for a whole class.
+/// The switch for all parity hooks.
 const GROUP: &str = "VICTORY_TITLE_HOOKS";
 
 /// Whether a switch's value means no.
@@ -114,13 +100,12 @@ pub fn asked(hook: &Hook, env: &dyn Fn(&str) -> Option<String>) -> Option<String
     if let Some(v) = env(hook.switch) {
         return (!is_off(&v)).then_some(v);
     }
-    let group = env(GROUP)?;
-    (hook.class == Class::Parity && group.trim().eq_ignore_ascii_case("parity"))
-        .then(|| "1".to_owned())
+    let group = env(GROUP).is_none_or(|v| !is_off(&v));
+    (hook.class == Class::Parity && group).then(|| "1".to_owned())
 }
 
 /// Whether a parity hook that lives outside [`HOOKS`] is asked for: by its own
-/// switch, or with the group.
+/// switch, or with the others.
 pub(crate) fn parity_asked(switch: &'static str) -> bool {
     let hook = Hook {
         name: "",
@@ -180,44 +165,16 @@ pub fn plan(
 
 /// Where the hooks' bodies find the title: set before any of its code runs.
 static BASE: AtomicUsize = AtomicUsize::new(0);
-/// The slot of a thread's TLS array that holds the title's block.
-static TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
 
 /// Tells the hooks' bodies where the image is.
-pub fn set_title(base: usize, tls_index: usize) {
+pub fn set_title(base: usize) {
     BASE.store(base, Relaxed);
-    TLS_INDEX.store(tls_index, Relaxed);
 }
 
 /// The address of the image offset `at`.
 #[inline]
 fn title(at: usize) -> usize {
     BASE.load(Relaxed) + at
-}
-
-/// The title's static TLS block of this thread.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn title_block() -> usize {
-    let array: usize;
-    // SAFETY: `gs:[58h]` is the thread's TLS array on Win64; the title's slot
-    // is filled for every thread (its image is loaded).
-    unsafe {
-        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array,
-            options(nostack, readonly, preserves_flags));
-        *((array as *const usize).add(TLS_INDEX.load(Relaxed)))
-    }
-}
-
-/// The title's `WaitForSingleObject(handle, INFINITE)` and `SetEvent`
-/// wrappers.
-const WAIT: usize = 0x17_84D0;
-
-/// Waits for a handle as the title does.
-fn wait_for(handle: usize) {
-    // SAFETY: the title's own wrapper, a tail call of the import.
-    let wait: extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(title(WAIT)) };
-    wait(handle);
 }
 
 static INSTALLED: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
@@ -244,7 +201,7 @@ pub unsafe fn install_asked(
     let env = |name: &str| std::env::var(name).ok();
     let want = |h: &Hook| asked(h, &env).or_else(|| switched(h.switch).map(|_| "1".to_owned()));
     if !HOOKS.iter().any(|h| want(h).is_some()) {
-        tracing::info!("title hooks: none asked for ({GROUP}=parity, or a hook's own switch)");
+        tracing::info!("title hooks: all off ({GROUP}=0, or each hook's own switch)");
         return;
     }
     if !hash.starts_with(BUILD) {
@@ -255,7 +212,7 @@ pub unsafe fn install_asked(
         tracing::warn!("title hooks: no memory within reach of the image; none installed");
         return;
     };
-    set_title(base, crate::title_tls_index().unwrap_or(0) as usize);
+    set_title(base);
     // SAFETY: the caller's promise.
     let image = unsafe { Image::mapped(base, size) };
     let (plan, outcomes) = plan(image, arena.address(), &want);
@@ -435,7 +392,13 @@ mod tests {
                 if n == "X" { own } else { group }.map(str::to_owned)
             })
         };
-        assert_eq!(ask(Class::Parity, None, None), None);
+        assert_eq!(ask(Class::Parity, None, None).as_deref(), Some("1"));
+        assert_eq!(ask(Class::Parity, None, Some("0")), None);
+        assert_eq!(
+            ask(Class::Parity, Some("1"), Some("0")).as_deref(),
+            Some("1")
+        );
+        assert_eq!(ask(Class::Tier, None, None), None);
         assert_eq!(
             ask(Class::Parity, None, Some("parity")).as_deref(),
             Some("1")

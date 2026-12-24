@@ -12,14 +12,11 @@
 //! made, and that the hooked code runs.
 #![cfg(windows)]
 
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-
 use victory_loader::{
     ImportResolver, Provenance, Resolution, UnimplementedPolicy, prepare, title_hooks,
 };
 use victory_pe::ImportSymbol;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
 /// Kernel functions from this PC; anything else is a stub that traps.
 struct Host;
@@ -45,10 +42,7 @@ impl ImportResolver for Host {
     }
 }
 
-/// Functions of the title: its lock and unlock, and `flags(ecx)`, which sets
-/// bits of a word in the thread's TLS block and returns.
-const LOCK: usize = 0x4B40;
-const UNLOCK: usize = 0x4D9_DAB0;
+/// A function of the title, `flags(ecx)`, which sets bits of a word in the thread's TLS block and returns.
 const FLAGS: usize = 0x4FA_B4B0;
 const TLS_FLAGS: usize = 0x12D8;
 
@@ -60,7 +54,6 @@ fn the_hooks_go_in_and_the_hooked_code_runs() {
     };
     // SAFETY: the only test of this process, before it makes a thread.
     unsafe {
-        std::env::set_var("VICTORY_TITLE_HOOKS", "parity");
         std::env::set_var("VICTORY_HOOK_INSERTQ", "force");
         std::env::set_var("VICTORY_HOOK_SETTINGS_TIER", "gi:low");
         std::env::set_var("VICTORY_HOOK_VISUAL_TIER", "probes:0.5,series-s");
@@ -81,7 +74,6 @@ fn the_hooks_go_in_and_the_hooked_code_runs() {
         .bind_imports(&Host, UnimplementedPolicy::Trap)
         .unwrap();
     let (base, size) = (image.base(), image.info().size_of_image as usize);
-    title_hooks::pool_close::feed(0, 0, 0);
     // SAFETY: mapped and bound just now; none of its code has run.
     unsafe { title_hooks::install_asked(base, size, &hash, |_| None) };
     let all: Vec<_> = title_hooks::HOOKS.iter().map(|h| h.name).collect();
@@ -97,7 +89,6 @@ fn the_hooks_go_in_and_the_hooked_code_runs() {
     std::thread::spawn(move || flags_reach_the_block(base))
         .join()
         .unwrap();
-    the_lock_excludes(base);
     // SAFETY: nothing runs in it any more. (Its copy cannot be deleted while
     // it is mapped.)
     unsafe { image.unload() };
@@ -117,43 +108,4 @@ fn flags_reach_the_block(base: usize) {
         flags(0x4000_0000);
         assert_eq!(word.read_volatile(), before | 0x4000_0000);
     }
-}
-
-/// Threads that meet at one of the title's locks, few enough of them that
-/// some sleep and some pass sleepers.
-fn the_lock_excludes(base: usize) {
-    /// The title's lock: the word, a semaphore without a kernel object yet,
-    /// the count, padding, the probes.
-    #[repr(C, align(32))]
-    struct Lock([u32; 8]);
-    let mut lock = Lock([0, u32::MAX, 0x7F, 0, 0, 0, 0, 1000]);
-    let at = &raw mut lock as usize;
-    let inside = AtomicU32::new(0);
-    let mut total = 0u32;
-    let sum = &raw mut total as usize;
-    std::thread::scope(|s| {
-        for _ in 0..6 {
-            s.spawn(|| {
-                // SAFETY: the title's functions on a lock laid out as its
-                // own; `sum` is written under it.
-                unsafe {
-                    let take: extern "system" fn(usize) = std::mem::transmute(base + LOCK);
-                    let give: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK);
-                    for _ in 0..3000 {
-                        take(at);
-                        take(at);
-                        assert_eq!(inside.fetch_add(1, SeqCst), 0, "two owners");
-                        let owner = *((at + 4) as *const u32);
-                        assert_eq!(owner, GetCurrentThreadId());
-                        *(sum as *mut u32) += 1;
-                        inside.fetch_sub(1, SeqCst);
-                        give(at);
-                        give(at);
-                    }
-                }
-            });
-        }
-    });
-    assert_eq!(total, 6 * 3000);
-    assert_eq!(lock.0[..2], [0, u32::MAX], "free, nobody left");
 }

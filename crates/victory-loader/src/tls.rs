@@ -7,7 +7,8 @@
 //! yields `&array[index]` instead, and the image's `_tls_index` (which CRT
 //! code does read, and adds to the array pointer) is set to 0.
 //!
-//! `VICTORY_HOOK_TLS_INLINE=1` ([`inline`]) has each load read the answer from
+//! By default ([`inline`]; `VICTORY_HOOK_TLS_INLINE=0` keeps the thunks) each
+//! load reads the answer from
 //! a slot of the thread's own instead, with no call. The title has 53,246 such
 //! loads, one for every 500 of its instructions, in its allocator, its
 //! lock and its render calls among others.

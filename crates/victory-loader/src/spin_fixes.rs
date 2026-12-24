@@ -428,8 +428,6 @@ pub unsafe fn install(base: usize, size: usize) -> Option<Installed> {
     let lock = unsafe {
         if !switch_on("VICTORY_TITLE_SPINFIX_LOCK") {
             Patched::Failed("off (VICTORY_TITLE_SPINFIX_LOCK=0)")
-        } else if crate::title_hooks::installed().contains(&"lock-barge") {
-            Patched::Failed("VICTORY_HOOK_LOCK_BARGE has replaced it")
         } else if !(matches(base, size, &LOCK)
             && matches(base, size, &UNLOCK)
             && matches(base, size, &GET_TID)
