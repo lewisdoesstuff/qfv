@@ -75,7 +75,14 @@ mod tests {
             assert_eq!(asked(&[(GROUP, "0")]), !fix && on, "{}", h.name);
             assert_eq!(asked(&[]), on, "{}", h.name);
             assert!(!asked(&[(h.switch, "0")]), "{}", h.name);
-            assert_eq!(h.switch.starts_with("VICTORY_FIX_"), fix, "{}", h.name);
+            // One mends a race but goes with the parity hooks' group.
+            let named_fix = fix || h.name == "shared-table-race";
+            assert_eq!(
+                h.switch.starts_with("VICTORY_FIX_"),
+                named_fix,
+                "{}",
+                h.name
+            );
             // The speed hooks' switch says nothing of a fix.
             assert!(!fix || ask(h, &[("VICTORY_TITLE_HOOKS", "1")]) == on);
         }
