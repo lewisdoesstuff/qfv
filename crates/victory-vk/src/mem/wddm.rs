@@ -26,8 +26,8 @@
 //! - [`capacity`]: the usage at which the card is really full, which
 //!   [`super::budget`] takes when it is under the system's budget; while
 //!   memory is demoted, usage is over it by just that much;
-//! - [`short`]: demoted memory, or under [`SHORT_ROOM`] left, is "at the
-//!   budget" for whatever keeps its hardest measures for that.
+//! - [`short`]: no room for the demoted memory and [`SHORT_ROOM`] more is
+//!   "at the budget" for whatever keeps its hardest measures for that.
 //!
 //! The existing reclaim then makes the room, and VidMm brings the memory back
 //! by itself once there is some (runs 2586, 2590, 2597: within 6-20 s; not
@@ -60,6 +60,10 @@ const DEMOTED_MIN: u64 = 32 * MB;
 /// Less room than this on the card is "at the budget" ([`short`]): what a
 /// cutscene's textures took in one second (12-23: +330 MB in 5 s).
 pub const SHORT_ROOM: u64 = 192 * MB;
+/// Room under this says "the card is full" of a moment when memory turned up
+/// elsewhere ([`Books::judge`]). Right after a demotion there is some room
+/// again: 235 MB in run 2638, 225 in 2610.
+const FULL_ROOM: u64 = 2 * SHORT_ROOM;
 /// The longest the spike test's one item on the card is waited for.
 const WAIT_NS: u64 = 2_000_000_000;
 
@@ -96,6 +100,15 @@ pub struct Figures {
     pub others: u64,
 }
 
+impl Figures {
+    /// Less than [`SHORT_ROOM`] would be left with all of our memory on the
+    /// card. With more room than that, giving up more gains nothing: VidMm
+    /// has what it needs to bring the demoted memory back.
+    fn short(&self) -> bool {
+        self.room < self.demoted + SHORT_ROOM
+    }
+}
+
 /// WDDM's books against Vulkan's, over time.
 ///
 /// Both count this process's allocations, WDDM by where they are, Vulkan by
@@ -111,38 +124,53 @@ pub struct Books {
     own: Option<i64>,
     /// Vulkan's device usage at the reading before.
     last: Option<u64>,
+    /// System memory of ours that Vulkan doesn't know of and that is no
+    /// demoted memory: what was elsewhere with room on the card.
+    extra: u64,
+    /// Memory is demoted, and not all back yet.
+    spilled: bool,
 }
 
 impl Books {
     /// [`Figures`] from WDDM's `r` and Vulkan's usage read just before and
     /// just after it (the device-local heaps', the others').
     ///
-    /// What is elsewhere beyond Vulkan's host usage is what was demoted, as
-    /// long as the card's figure fell too: else it is system memory Vulkan
-    /// doesn't know of (DLSS's). The card's figure says only yes or no. It
-    /// can't be learnt while memory is being made (an allocation joins
-    /// WDDM's books at its first use, Vulkan's at once), and taken for the
-    /// amount it told 462 MB of the 672 demoted, so 160 MB stayed behind.
+    /// What is elsewhere beyond Vulkan's host usage was demoted if the card's
+    /// figure fell too, or if the card was full when it turned up; else it is
+    /// system memory Vulkan doesn't know of ([`Books::extra`]). From then on
+    /// all of it counts until it is gone.
+    ///
+    /// The card's figure alone doesn't do: memory that no usage figure counts
+    /// can come as ours goes, and hide it (run 2638: 3.5 GB came, 2.1 went,
+    /// and the watch said "over" at 170-280 ms a frame). Nor is it an amount:
+    /// it can't be learnt while memory is being made (an allocation joins
+    /// WDDM's books at its first use, Vulkan's at once), and taken for one it
+    /// told 462 MB of the 672 demoted, so 160 MB stayed behind.
     pub fn judge(&mut self, r: &WddmResidency, before: (u64, u64), after: (u64, u64)) -> Figures {
         let (device, host) = after;
         let own = r.local as i64 - device as i64;
-        let over = r.elsewhere.saturating_sub(host.max(before.1));
-        let quiet = |was: u64| was.abs_diff(device) < 16 * MB;
-        if quiet(before.0) && self.last.is_some_and(quiet) {
-            self.own = match self.own {
-                Some(o) => Some(o.max(own)),
-                // Never first from a reading with something elsewhere: it
-                // would make that the normal state.
-                None => (over < DEMOTED_MIN).then_some(own),
-            };
-        }
-        self.last = Some(device);
-        let fell = self.own.is_none_or(|o| o - own >= DEMOTED_MIN as i64 / 2);
-        let demoted = if over >= DEMOTED_MIN && fell { over } else { 0 };
         let room = r
             .segment_limit
             .saturating_sub(SEGMENT_SPARE)
             .saturating_sub(r.segment_resident);
+        let elsewhere = r.elsewhere.saturating_sub(host.max(before.1));
+        self.extra = self.extra.min(elsewhere);
+        let over = elsewhere - self.extra;
+        let fell = self.own.is_none_or(|o| o - own >= DEMOTED_MIN as i64 / 2);
+        self.spilled = over >= DEMOTED_MIN && (self.spilled || fell || room < FULL_ROOM);
+        let demoted = if self.spilled { over } else { 0 };
+        let quiet = |was: u64| was.abs_diff(device) < 16 * MB;
+        // Never from a reading with memory demoted: it would make that the
+        // normal state.
+        if !self.spilled && quiet(before.0) && self.last.is_some_and(quiet) {
+            self.own = Some(self.own.map_or(own, |o| o.max(own)));
+            // Nothing is demoted from a card with room. On a full one a few
+            // MB a reading may be going.
+            if room >= FULL_ROOM {
+                self.extra = elsewhere;
+            }
+        }
+        self.last = Some(device);
         Figures {
             demoted,
             room,
@@ -188,10 +216,9 @@ pub fn capacity() -> Option<u64> {
     figures().filter(|_| on()).map(|f| f.capacity)
 }
 
-/// Whether the card is as good as full: memory of ours is demoted, or less
-/// than [`SHORT_ROOM`] is left.
+/// Whether the card is as good as full ([`Figures::short`]).
 pub fn short() -> bool {
-    figures().is_some_and(|f| on() && (f.demoted > 0 || f.room < SHORT_ROOM))
+    figures().is_some_and(|f| on() && f.short())
 }
 
 /// Demotions seen (from none) and polls with memory demoted, all time.
@@ -554,6 +581,91 @@ mod tests {
         // More driver memory is, once it is quiet.
         same(&mut b, wddm(14_100, 13_340, 2_342), 13_000, 2_346);
         assert_eq!(b.own, Some(340 * MB as i64));
+    }
+
+    /// Run 2638: 3.5 GB no usage figure counts came as 2.1 GB of ours went,
+    /// so the card's figure rose.
+    #[test]
+    fn vk_cpu_spill_memory_nobody_counts_does_not_hide_a_demotion() {
+        let same = |b: &mut Books, r| {
+            let u = (13_462 * MB, 2_346 * MB);
+            b.judge(&r, u, u).demoted
+        };
+        let mut b = Books::default();
+        for _ in 0..3 {
+            assert_eq!(same(&mut b, wddm(14_300, 13_780, 2_342)), 0);
+        }
+        let full = wddm(15_632, 15_150, 2_346 + 2_071);
+        // As long as it lasts, however still the figures are.
+        for _ in 0..20 {
+            assert_eq!(same(&mut b, full), 2_071 * MB);
+        }
+        // Some of it back, and room on the card: the rest still counts.
+        let part = wddm(14_300, 13_700, 2_346 + 500);
+        for _ in 0..20 {
+            assert_eq!(same(&mut b, part), 500 * MB);
+        }
+        // All of it.
+        assert_eq!(same(&mut b, wddm(14_300, 13_780, 2_342)), 0);
+        assert_eq!(b.own, Some(318 * MB as i64));
+    }
+
+    /// A few MB a reading off a full card add up to a demotion.
+    #[test]
+    fn vk_cpu_spill_a_trickle_is_not_learnt_as_the_normal_state() {
+        let mut b = Books::default();
+        let u = (13_462 * MB, 2_346 * MB);
+        for _ in 0..3 {
+            b.judge(&wddm(14_300, 13_780, 2_346), u, u);
+        }
+        let mut told = 0;
+        for i in 1..=20u64 {
+            let r = wddm(15_880, 13_780 - 8 * i, 2_346 + 8 * i);
+            told = b.judge(&r, u, u).demoted;
+        }
+        assert_eq!(told, 160 * MB);
+    }
+
+    #[test]
+    fn vk_cpu_spill_short_until_there_is_room_for_what_went() {
+        let f = |demoted, room| {
+            Figures {
+                demoted: demoted * MB,
+                room: room * MB,
+                ..Default::default()
+            }
+            .short()
+        };
+        assert!(!f(0, 1_500) && !f(0, 192) && f(0, 191));
+        // Runs 2610 and 2632: some room, and VidMm brings nothing back.
+        assert!(f(524, 225) && f(1_010, 401));
+        // The probe: 544 MB still demoted with 1.4 GB of room.
+        assert!(!f(544, 1_409));
+    }
+
+    /// System memory Vulkan doesn't know of, made with room on the card, is
+    /// not taken for a demotion when the card fills later.
+    #[test]
+    fn vk_cpu_spill_unknown_system_memory_stays_apart() {
+        let same = |b: &mut Books, r| {
+            let u = (13_000 * MB, 2_346 * MB);
+            b.judge(&r, u, u).demoted
+        };
+        let mut b = Books::default();
+        for _ in 0..3 {
+            assert_eq!(same(&mut b, wddm(14_000, 13_300, 2_346)), 0);
+        }
+        for _ in 0..3 {
+            assert_eq!(same(&mut b, wddm(14_000, 13_300, 2_346 + 250)), 0);
+        }
+        // Others fill the card: nothing of ours moved.
+        assert_eq!(same(&mut b, wddm(15_880, 13_300, 2_346 + 250)), 0);
+        // Then 100 MB of ours goes.
+        assert_eq!(same(&mut b, wddm(15_880, 13_200, 2_346 + 350)), 100 * MB);
+        // And back, and the unknown memory with it.
+        assert_eq!(same(&mut b, wddm(15_880, 13_300, 2_346 + 250)), 0);
+        assert_eq!(same(&mut b, wddm(15_880, 13_300, 2_346)), 0);
+        assert_eq!(b.extra, 0);
     }
 
     /// The 5070 Ti on 12-24: a watch started while memory was being made
