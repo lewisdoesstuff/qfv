@@ -33,7 +33,6 @@ pub fn on_landed(listener: fn(usize, &[u8])) {
 }
 
 /// The texture at `at`, `len` bytes, landed from `tiled` in these `runs`.
-#[cfg_attr(not(feature = "vk"), allow(dead_code))]
 pub(crate) fn landed(at: u64, len: u64, tiled: &[u8], runs: &[(usize, usize)]) {
     if let Some(listener) = ON_LANDED.get()
         && let Some(bytes) = tiled.get(..len as usize)

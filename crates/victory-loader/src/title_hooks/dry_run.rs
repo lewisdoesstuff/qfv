@@ -170,8 +170,6 @@ fn dry_run_of_every_hook_against_the_title() {
         return;
     };
     let title = Title::read(&path);
-    // The one hook that needs a partner (the heap feed's ring).
-    pool_close::feed(0, 0, 0);
     let base = title.info.image_base as usize;
     // As far below the image as the loader's search may go in practice.
     let arena_at = base - 0x100_0000;

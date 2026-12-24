@@ -93,6 +93,8 @@ fn each_fault_is_survived() {
     };
     // SAFETY: the only test of this process, before it makes a thread.
     unsafe {
+        // The speed hooks are `title_hooks.rs`'s.
+        std::env::set_var("VICTORY_TITLE_HOOKS", "0");
         std::env::set_var("VICTORY_TITLE_FIXES", "1");
         std::env::set_var("VICTORY_HOOK_VRAM_BUDGET", "1");
         std::env::set_var("VICTORY_LOG_BLOCK_ARENA", "1");

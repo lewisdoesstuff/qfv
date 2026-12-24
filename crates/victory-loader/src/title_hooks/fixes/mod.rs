@@ -59,14 +59,18 @@ mod tests {
         };
         let fixes = HOOKS.iter().filter(|h| h.class == Class::Fix);
         assert_eq!(fixes.clone().count(), 6);
+        // The speed hooks have a switch of their own: out of the way.
+        let speed_off = ("VICTORY_TITLE_HOOKS", "0");
         for h in HOOKS {
-            let fix = h.class == Class::Fix;
-            assert_eq!(ask(h, &[(GROUP, "1")]), fix, "{}", h.name);
-            assert!(!ask(h, &[(GROUP, "0")]), "{}", h.name);
-            assert_eq!(ask(h, &[]), ON.contains(&h.name), "{}", h.name);
+            let (fix, on) = (h.class == Class::Fix, ON.contains(&h.name));
+            let asked = |env: &[(&str, &str)]| ask(h, &[env, &[speed_off]].concat());
+            assert_eq!(asked(&[(GROUP, "1")]), fix || on, "{}", h.name);
+            assert_eq!(asked(&[(GROUP, "0")]), !fix && on, "{}", h.name);
+            assert_eq!(asked(&[]), on, "{}", h.name);
+            assert!(!asked(&[(h.switch, "0")]), "{}", h.name);
             assert_eq!(h.switch.starts_with("VICTORY_FIX_"), fix, "{}", h.name);
-            // Not part of a comparison of the speed hooks.
-            assert!(!fix || !ask(h, &[("VICTORY_TITLE_HOOKS", "parity")]));
+            // The speed hooks' switch says nothing of a fix.
+            assert!(!fix || ask(h, &[("VICTORY_TITLE_HOOKS", "1")]) == on);
         }
         for h in fixes {
             assert!(!ask(h, &[(GROUP, "1"), (h.switch, "0")]), "{}", h.name);

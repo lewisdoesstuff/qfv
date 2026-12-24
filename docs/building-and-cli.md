@@ -106,8 +106,8 @@ Common switches:
 | `VICTORY_XMA_DUMP=<dir>` | Save the first 32 XMA voices' context and input |
 | `VICTORY_BENCH=<route file>` | Scripted benchmark route with per-segment frame statistics |
 
-Switches that change the title's own code (for speed, for a card that is full, and
-to mend its own faults; all off by default) are in
+Switches of the changes to the title's own code (for speed, for a card that is
+full, to mend its own faults, and of its quality levels) are in
 [title-hooks.md](title-hooks.md).
 
 Most other switches are named and documented where the code reads them—search
