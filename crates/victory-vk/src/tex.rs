@@ -852,6 +852,14 @@ fn tail_first(subresources: &[(u64, u64)], mips: u32) -> u32 {
         .unwrap_or(mips)
 }
 
+/// The null of a slot whose image goes, for
+/// [`crate::desc::ViewCache::forget_images_held`], which calls it under the
+/// slot's index shard.
+fn null_in(heap: &crate::desc::Heap) -> impl FnMut(u32, crate::desc::NullKind) + '_ {
+    // A slot the heap no longer has holds nothing of ours: nothing to null.
+    |slot, kind| drop(heap.write_null(slot, kind))
+}
+
 /// Retires `t`: every heap slot naming it gets a same-kind null first, the
 /// engine watch and the policy entry are dropped at once, and the image and
 /// its arena place are freed after `last` by a [`crate::submit::Retire`]
@@ -901,11 +909,7 @@ pub fn retire_many(
     }
     let images: Vec<(vk::Image, victory_mem::GpuEpoch)> =
         ts.iter().map(|(t, last)| (t.image, *last)).collect();
-    let (slots, tombs) = views.forget_images_held(&images, retire);
-    for (slot, kind) in slots {
-        // A slot the heap no longer has holds nothing of ours: nothing to null.
-        let _ = heap.write_null(slot, kind);
-    }
+    let (_, tombs) = views.forget_images_held(&images, retire, &mut null_in(heap));
     for ((t, last), tomb) in ts.into_iter().zip(tombs) {
         retire_image_after(t, dev, arena, retire, last, tomb);
     }
@@ -974,11 +978,7 @@ pub fn retire_image(
     // vk-fix-slot-audit: the image is dying from here (a copy of one of its
     // slots that notes the copy later is refused) until the tombstone is
     // lifted, after the destroy below: no image can have its handle before.
-    let (slots, tomb) = views.forget_image_held(t.image, retire, last);
-    for (slot, kind) in slots {
-        // A slot the heap no longer has holds nothing of ours: nothing to null.
-        let _ = heap.write_null(slot, kind);
-    }
+    let (_, tomb) = views.forget_image_held(t.image, retire, last, &mut null_in(heap));
     if audit && !audit_descs.is_empty() {
         let stale = heap.find_image_descriptors(&audit_descs);
         if !stale.is_empty() {
@@ -6417,6 +6417,84 @@ mod tests {
         assert_eq!(rig.retired.pending(), 0);
         assert_eq!(rig.in_use(), held - size, "the place is free after `last`");
         rd.destroy(dev);
+        rig.end(dev, vec![]);
+        k.vvl_check().unwrap();
+    }
+
+    /// Textures retire on one thread (as on `vk-dead-drain`) while two others
+    /// give the slots that name them to buffers: no buffer's descriptor is
+    /// replaced by a null of the retire. (With the nulls written after the
+    /// index had been let go of, some were in nearly every round.)
+    #[test]
+    fn vk_gpu_a_buffer_in_a_retiring_textures_slot_is_not_nulled() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "retire-race", 1 << 20, 1);
+        let buffer = dev
+            .buffer(256, vk::BufferUsageFlags::STORAGE_BUFFER, host())
+            .unwrap();
+        let desc = crate::desc::BufferDesc::Storage {
+            address: buffer.address,
+            len: 256,
+            writable: false,
+        };
+        const SLOTS: u32 = 240;
+        const SPARE: u32 = 250;
+        rig.heap.write_buffer(dev, SPARE, &desc, None).unwrap();
+        let want = rig.heap.slot_bytes(SPARE);
+        for round in 0..100u32 {
+            let ts: Vec<_> = (0..4)
+                .map(|i| {
+                    let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+                    rig.create(dev, round * 4 + i + 1, &r32_desc(usage))
+                })
+                .collect();
+            rig.flush_prelude(dev);
+            for slot in 0..SLOTS {
+                put_view(
+                    dev,
+                    &rig,
+                    &ts[slot as usize % ts.len()],
+                    vk::Format::R32_UINT,
+                    false,
+                    slot,
+                    NullKind::SampledImage,
+                );
+            }
+            let start = std::sync::Barrier::new(3);
+            let (heap, views) = (&rig.heap, &rig.views);
+            std::thread::scope(|s| {
+                for w in 0..2u32 {
+                    let (start, desc) = (&start, &desc);
+                    s.spawn(move || {
+                        start.wait();
+                        // As `vkdesc` writes a buffer over an image.
+                        for slot in (0..SLOTS).rev().filter(|s| s % 2 == w) {
+                            if views.maybe_noted(slot) {
+                                views.slot_cleared(slot);
+                            }
+                            heap.write_buffer(dev, slot, desc, None).unwrap();
+                        }
+                    });
+                }
+                start.wait();
+                super::retire_many(
+                    ts.into_iter().map(|t| (t, e(1))).collect(),
+                    dev,
+                    views,
+                    heap,
+                    &rig.arena,
+                    &rig.engine,
+                    &rig.policy,
+                    &rig.retired,
+                );
+            });
+            for slot in 0..SLOTS {
+                assert_eq!(heap.slot_bytes(slot), want, "round {round}, slot {slot}");
+            }
+            rig.retired.reached(e(1));
+        }
+        dev.free(&buffer);
         rig.end(dev, vec![]);
         k.vvl_check().unwrap();
     }

@@ -302,7 +302,26 @@ impl Rev {
         (effects, named)
     }
 
+    /// `null(slot, unordered)` for every slot that names `key`, and then the
+    /// entries go. Returns how many.
+    ///
+    /// The nulls come first: an entry's presence bit ([`rev_maybe_present`])
+    /// is what makes a writer of the slot wait for this shard's lock, and for
+    /// a slot whose texture was still pending (its image is not in the view
+    /// index) it is the only thing. Entries dropped first let a buffer into
+    /// the slot, and the null then landed on the buffer's descriptor.
+    pub(super) fn let_key_go(&mut self, key: &TexKey, mut null: impl FnMut(u32, bool)) -> usize {
+        for s in self.slots_of(key) {
+            if let Some(n) = self.by_slot.get(&s) {
+                null(s, n.unordered);
+            }
+        }
+        self.drop_key_slots(key).len()
+    }
+
     /// Drops every entry of `key`, returning `(slot, unordered)` for each.
+    /// What the slots hold is the caller's to null **before** this
+    /// ([`Self::let_key_go`]).
     pub(super) fn drop_key_slots(&mut self, key: &TexKey) -> Vec<(u32, bool)> {
         let Some(ent) = self.by_key.remove(key) else {
             return Vec::new();

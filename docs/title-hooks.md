@@ -20,6 +20,21 @@ frame over all threads; 12 are 1 ms of a frame on a 5600X.
 | `VICTORY_HOOK_TLS_INLINE` | The title's 53,246 reads of its thread-local storage take one load each, not a call to a thunk of ours | the thunks took 0.64 thread-ms at the house (kernel trace): about the most it can win. No frame-time gain was shown |
 | `VICTORY_HOOK_INSERTQ` | 19 SSE4a instructions run without an exception each | not needed on AMD, where it changes nothing. Not measured on Intel: there it rests on its unit tests |
 
+### Fixes: a race of the title's own
+
+On by default and switched like the parity hooks.
+
+| Switch | What changes |
+|---|---|
+| `VICTORY_FIX_SHARED_TABLE_RACE` | A descriptor table that all lists share, and that another thread has just finished, is not written a second time. `=count` still writes it and only counts |
+
+The title builds 62 such tables a frame on several threads and takes no lock. A
+second build is harmless on the console. On a PC it points a table that the card
+may be reading at constants that have not reached the card's memory yet, and a
+shader that takes its loop bounds from them can run until the device is lost.
+The log's line every 10 seconds says how many second writes were met, and how
+many of them were to table `0x3c`, the one that has a shader of that kind.
+
 ### Tiers: less detail for speed
 
 These are off by default. All of them together went in and ran through one short
@@ -168,6 +183,10 @@ VICTORY_TITLE_EXE=<exe> cargo test --release -p victory-loader --lib dry_run -- 
 # and each fault made on purpose with its fix in.
 VICTORY_TITLE_EXE=<exe> cargo test -p victory-loader --test title_hooks --test title_fixes
 ```
+
+The second also runs the race of `VICTORY_FIX_SHARED_TABLE_RACE` in the title's
+two table builders. With that switch set to `count` it expects the table to be
+overwritten, which is what happens without the hook.
 
 The dry run proves for each edit that its place is unique, that it begins and
 ends where instructions do, that it stays inside its function, and that no

@@ -303,9 +303,12 @@ fn gpu_vk_a_copy_racing_a_retire_never_keeps_the_dying_image() {
         let to = if unfixed { 20 } else { 21 };
         // The image's retire (`tex::retire_image`), between its take and
         // its nulls.
-        let (slots, tomb) =
-            b.views
-                .forget_image_held(image, b.submit.retire(), b.submit.handle().submitted());
+        let (slots, tomb) = b.views.forget_image_held(
+            image,
+            b.submit.retire(),
+            b.submit.handle().submitted(),
+            &mut |_, _| {},
+        );
         assert_eq!(slots, vec![(10, NullKind::SampledImage)]);
         // The title copies slot 10, still holding the descriptor, to `to`.
         copy_simple(1, heap.handle(to), heap.handle(10), 0);
@@ -336,9 +339,12 @@ fn gpu_vk_a_copy_racing_a_retire_never_keeps_the_dying_image() {
     let bytes = b.views.image_descriptors(image)[0];
     b.views.note_slot(image, 30, NullKind::SampledImage);
     let gen0 = b.views.take_gen();
-    let (slots, tomb) =
-        b.views
-            .forget_image_held(image, b.submit.retire(), b.submit.handle().submitted());
+    let (slots, tomb) = b.views.forget_image_held(
+        image,
+        b.submit.retire(),
+        b.submit.handle().submitted(),
+        &mut |_, _| {},
+    );
     // (The sync may have decoded slot 20's copied record again since: it
     // names the texture, so 20 is the image's too.)
     let slots: Vec<u32> = slots.into_iter().map(|(s, _)| s).collect();
@@ -425,6 +431,92 @@ fn gpu_vk_a_slot_the_map_dropped_leaves_the_index_when_overwritten() {
         }
     }
     UNFIXED[FIX_LEAVE].store(false, Relaxed);
+    drop(heap);
+    release(resource);
+    vvl_clean();
+}
+
+// Pending slots (a texture key with no texture yet: a null in the heap, in no
+// view index) are given to buffers by one thread while the key goes on
+// another, by each way a key goes. No buffer's descriptor is replaced by a
+// null of the release. (With the entries dropped before the nulls were
+// written, some were within these rounds.)
+#[test]
+fn gpu_vk_a_buffer_over_a_pending_slot_survives_the_keys_release() {
+    if !in_vk() {
+        return;
+    }
+    let b = backend();
+    // Two pages of slots, of two shards.
+    const FIRST: u32 = 6016;
+    const SLOTS: u32 = 256;
+    const SPARE_BUFFER: u32 = 5001;
+    let desc = BufferDesc::Storage {
+        address: b.strides.address,
+        len: 256,
+        writable: false,
+    };
+    let put = |slot: u32| {
+        b.heap
+            .write_buffer(&b.dev, slot, &desc, None)
+            .expect("a descriptor")
+    };
+    put(SPARE_BUFFER);
+    let want = b.heap.slot_bytes(SPARE_BUFFER);
+    // The texture `forget_key_to` is given is not `new`'s: the slots are nulled.
+    let resource = committed_texture(1, 4);
+    let heap = make_heap(0, 256, true, Some(title() + 13 * MIB));
+    make_srv(resource, srv_2d(), heap.handle(1));
+    let other = crate::vk_tex::global()
+        .lookup(&TexKey::Resource(resource as usize))
+        .expect("the texture was made for its view");
+    flush_prelude(b);
+    for round in 0..600usize {
+        let key = TexKey::Resource(0x7000_0000 + round * 0x100);
+        for slot in FIRST..FIRST + SLOTS {
+            let view = View::Shader(1, Some(srv_2d()));
+            rev_slot(slot).set(slot, Named::new(key, view, false, 0, None));
+            b.heap
+                .write_null(slot, NullKind::SampledImage)
+                .expect("a null");
+        }
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                start.wait();
+                // As the sync's pre-pass, a few slots at a time, and as a
+                // title thread's own write.
+                for at in (FIRST..FIRST + SLOTS).step_by(8) {
+                    let slots: Vec<u32> = (at..at + 8).collect();
+                    if at % 16 == 0 {
+                        leave_images(b, &slots);
+                    } else {
+                        for &slot in &slots {
+                            leave_image(b, slot, Some(NullKind::SampledImage));
+                        }
+                    }
+                    for slot in slots {
+                        put(slot);
+                    }
+                }
+            });
+            start.wait();
+            if round % 2 == 0 {
+                forget_key(key);
+            } else {
+                forget_key_to(key, TexKey::Resource(0x7fff_ff00), &other);
+            }
+        });
+        for slot in FIRST..FIRST + SLOTS {
+            assert_eq!(
+                b.heap.slot_bytes(slot),
+                want,
+                "round {round}, slot {slot}: the buffer's descriptor stays"
+            );
+            assert!(!rev_maybe_present(slot));
+        }
+    }
+    drop(other);
     drop(heap);
     release(resource);
     vvl_clean();

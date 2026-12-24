@@ -33,6 +33,7 @@ mod insertq;
 mod population;
 mod series_s_lod;
 mod settings_tier;
+mod shared_table_race;
 mod visual_tier;
 pub mod vram_budget;
 pub mod wave_shadow;
@@ -93,6 +94,7 @@ pub const HOOKS: &[&Hook] = &[
     &fixes::reflect_free::HOOK,
     &fixes::range_lock::HOOK,
     &fixes::element_pool::HOOK,
+    &shared_table_race::HOOK,
 ];
 
 /// The switch for all parity hooks.

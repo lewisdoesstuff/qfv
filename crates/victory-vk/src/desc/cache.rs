@@ -5,12 +5,15 @@
 //! - **Reverse index** image → heap slots. Before a view or image dies (evicted,
 //!   destroyed, re-created by `residency`), every slot naming it gets a
 //!   same-kind null *first*; then the view is handed to the retire queue
-//!   (review B1; L7/L12: PLACED_SHELLS' use-after-free).
+//!   (review B1; L7/L12: PLACED_SHELLS' use-after-free). The nulls are
+//!   written while the slots' index shard is held and still says they are
+//!   noted ([`ViewCache::forget_images_held`]), so none can land on what a
+//!   writer puts in the slot next.
 //! - Views of ring memory get a new address each time the ring moves: a
 //!   view is retired when a newer view overlaps it or it ages out (L12).
 //!   A view of title memory carries its range ([`ViewDesc::ring`]);
 //!   [`ViewCache::retire_overlapping`] and [`ViewCache::age_out`] retire
-//!   them, returning the slots to null first.
+//!   them, nulling the slots first.
 //! - Thread use: title threads call [`ViewCache::get`] and
 //!   [`ViewCache::note_slot`] at once. Hits take no exclusive lock;
 //!   descriptor bytes come back **by value** ([`DescBytes`], 64 bytes), so
@@ -177,6 +180,11 @@ pub fn w20a_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_W20A_TIC_SAFE").map_or(true, |v| v.trim() != "0"))
 }
+
+/// Writers that wanted a slot while a retire was writing its null, and so
+/// waited for it ([`ViewCache::slot_cleared`]). Had the null come after the
+/// shard was let go of, it could have replaced what they wrote.
+pub static RETIRE_MET: AtomicU64 = AtomicU64::new(0);
 
 /// The first 16 bytes of a descriptor as two words (the heap's stride): the
 /// young map's key.
@@ -615,6 +623,10 @@ impl Index {
 /// 128-slot shard page). [`ViewCache::slot_cleared`] reads it without a lock
 /// and returns at once for a slot that names no image (nulls, buffers and
 /// copies over non-image slots), the common case.
+///
+/// A clear bit also says that a retire's null of the slot has been written
+/// (`Release` in [`Occupied::set`], `Acquire` in [`Occupied::maybe`]): who
+/// sees it clear may write the slot without the lock.
 struct Occupied(Box<[AtomicU64]>);
 
 impl Occupied {
@@ -631,7 +643,7 @@ impl Occupied {
     fn maybe(&self, slot: u32) -> bool {
         self.0
             .get((slot >> 6) as usize)
-            .is_none_or(|w| w.load(Ordering::Relaxed) & (1 << (slot & 63)) != 0)
+            .is_none_or(|w| w.load(Ordering::Acquire) & (1 << (slot & 63)) != 0)
     }
 
     /// Under `slot`'s shard lock.
@@ -642,7 +654,7 @@ impl Occupied {
             let v = w.load(Ordering::Relaxed);
             let n = if on { v | bit } else { v & !bit };
             if n != v {
-                w.store(n, Ordering::Relaxed);
+                w.store(n, Ordering::Release);
             }
         }
     }
@@ -667,8 +679,9 @@ pub struct ViewCache {
     dying: Arc<Dying>,
     /// Which slots are in `index` (a lock-free filter for `slot_cleared`).
     occupied: Occupied,
-    /// vk-fix-slot-audit: retires whose takes are done ([`Self::take_gen`]),
-    /// bumped after the takes and before the caller nulls the slots.
+    /// vk-fix-slot-audit: retires that have begun to take slots
+    /// ([`Self::take_gen`]), bumped after the images are held dying and
+    /// before the first slot is taken and nulled.
     taken: AtomicU64,
     /// Samplers by content (made once per distinct description).
     samplers: Mutex<HashMap<SamplerDesc, vk::Sampler>>,
@@ -998,7 +1011,8 @@ impl ViewCache {
 
     /// `slot` was overwritten with something that is not a view of an image
     /// (a buffer record, a null, a copy): it leaves the reverse index. A slot
-    /// that names no image returns without taking the shard's lock.
+    /// that names no image returns without taking the shard's lock; one whose
+    /// image is being retired waits until its null is written.
     pub fn slot_cleared(&self, slot: u32) {
         if !self.occupied.maybe(slot) {
             return;
@@ -1007,6 +1021,10 @@ impl ViewCache {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if !self.occupied.maybe(slot) {
+            RETIRE_MET.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         ix.clear_slot(slot);
         self.occupied.set(slot, false);
     }
@@ -1024,15 +1042,21 @@ impl ViewCache {
             }
             let run = &slots[at..end];
             at = end;
-            if !run.iter().any(|&s| self.occupied.maybe(s)) {
+            let noted = run.iter().filter(|&&s| self.occupied.maybe(s)).count();
+            if noted == 0 {
                 continue;
             }
             let mut ix = self.index[sh].0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cleared = 0;
             for &s in run {
                 if self.occupied.maybe(s) {
                     ix.clear_slot(s);
                     self.occupied.set(s, false);
+                    cleared += 1;
                 }
+            }
+            if cleared < noted {
+                RETIRE_MET.fetch_add((noted - cleared) as u64, Ordering::Relaxed);
             }
         }
     }
@@ -1137,11 +1161,13 @@ impl ViewCache {
         }
     }
 
-    /// How many retires have taken their images' slots so far (`SeqCst`).
+    /// How many retires have begun to take their images' slots (`SeqCst`).
     /// A copier reads it before its [`Self::note_slot_checked`] calls and
     /// again after storing the copies: unchanged, no retire's nulls can
-    /// have landed before its stores (a retire bumps it between its takes
-    /// and its nulls), so no destination needs [`Self::slot_dying`].
+    /// have landed before its stores (a retire bumps it before its first
+    /// null), so no destination needs [`Self::slot_dying`]. A retire whose
+    /// bump the first read saw has its images held dying already, so the
+    /// copier's notes of them are refused.
     pub fn take_gen(&self) -> u64 {
         self.taken.load(Ordering::SeqCst)
     }
@@ -1225,9 +1251,9 @@ impl ViewCache {
             .collect()
     }
 
-    /// `image` is going: returns the heap slots that name it with the null
-    /// each needs (the caller writes them *before* anything is destroyed),
-    /// and hands its views to the retire queue after `last`. The image is
+    /// `image` is going: calls `null` for each heap slot that names it, with
+    /// the null the slot needs ([`Self::forget_images_held`]), returns those
+    /// slots, and hands its views to the retire queue after `last`. The image is
     /// dying ([`Self::note_slot_checked`] refuses it) until `last`: the
     /// tombstone is lifted by a closure queued now. `tex::retire_image`,
     /// which destroys the image, uses [`Self::forget_image_held`] and lifts
@@ -1237,8 +1263,9 @@ impl ViewCache {
         image: vk::Image,
         retire: &crate::submit::Retire,
         last: victory_mem::GpuEpoch,
+        null: &mut dyn FnMut(u32, NullKind),
     ) -> Vec<(u32, NullKind)> {
-        let (slots, tomb) = self.forget_image_held(image, retire, last);
+        let (slots, tomb) = self.forget_image_held(image, retire, last, null);
         retire.after(last, Box::new(move || tomb.lift()));
         slots
     }
@@ -1251,8 +1278,9 @@ impl ViewCache {
         image: vk::Image,
         retire: &crate::submit::Retire,
         last: victory_mem::GpuEpoch,
+        null: &mut dyn FnMut(u32, NullKind),
     ) -> (Vec<(u32, NullKind)>, Tombstone) {
-        let (slots, mut tombs) = self.forget_images_held(&[(image, last)], retire);
+        let (slots, mut tombs) = self.forget_images_held(&[(image, last)], retire, null);
         (slots, tombs.pop().expect("one tombstone an image"))
     }
 
@@ -1261,10 +1289,25 @@ impl ViewCache {
     /// index shards for the whole batch, not one an image). Returns every
     /// slot that named one of them, and a [`Tombstone`] for each image, in
     /// `images`' order (a repeated image gets one of each).
+    ///
+    /// **`null` writes each slot's null, and runs under the slot's index
+    /// shard lock**, before the slot counts as cleared. A writer that is to put
+    /// something else in the slot lets go of the index first
+    /// ([`Self::slot_cleared`], [`Self::maybe_noted`]), so it either did so
+    /// before the take, and the slot is not among those nulled, or it waits
+    /// for the null and writes over it. Nulls written later, with no lock
+    /// held, landed on descriptors that the slot had been given since: a
+    /// shader then read zeros from a live buffer.
+    ///
+    /// Lock order: the reverse map's shard, the index shard, then whatever a
+    /// heap write takes (the card's open batch, its groups, the image
+    /// shadow). `null` must not call this cache, and nobody may ask for an
+    /// index shard while holding one of the heap's locks.
     pub fn forget_images_held(
         &self,
         images: &[(vk::Image, victory_mem::GpuEpoch)],
         retire: &crate::submit::Retire,
+        null: &mut dyn FnMut(u32, NullKind),
     ) -> (Vec<(u32, NullKind)>, Vec<Tombstone>) {
         // V4 (true Architecture A): the card's image table entries of these
         // images die first (no lock of ours held: the hook's lock is taken
@@ -1286,8 +1329,7 @@ impl ViewCache {
             .map(|&(image, _)| self.take_views(image))
             .collect();
         let mut list: Vec<vk::Image> = images.iter().map(|&(i, _)| i).collect();
-        let slots = self.take_slots(&mut list, !early);
-        // After the takes (as before the batch), before the caller's nulls.
+        let slots = self.take_slots(&mut list, !early, null);
         for (v, &(_, last)) in views.into_iter().zip(images) {
             self.retire_views(v, retire, last);
         }
@@ -1341,16 +1383,17 @@ impl ViewCache {
     }
 
     /// A new view over `r` was made: every older ring view overlapping `r`
-    /// is retired (its slots returned, to be nulled first, as
+    /// is retired (its slots nulled first and returned, as
     /// [`ViewCache::forget_image`]).
     pub fn retire_overlapping(
         &self,
         r: victory_mem::Range,
         retire: &crate::submit::Retire,
         last: victory_mem::GpuEpoch,
+        null: &mut dyn FnMut(u32, NullKind),
     ) -> Vec<(u32, NullKind)> {
         let gone = self.drain_views(|k, _| k.ring.is_some_and(|v| v.intersect(&r).is_some()));
-        self.retire_gone_lifted(gone, retire, last)
+        self.retire_gone_lifted(gone, retire, last, null)
     }
 
     /// Ring views not used since `frame - max_age` are retired (same contract).
@@ -1360,11 +1403,12 @@ impl ViewCache {
         max_age: u32,
         retire: &crate::submit::Retire,
         last: victory_mem::GpuEpoch,
+        null: &mut dyn FnMut(u32, NullKind),
     ) -> Vec<(u32, NullKind)> {
         let cutoff = frame.saturating_sub(max_age);
         let gone =
             self.drain_views(|k, e| k.ring.is_some() && e.stamp.load(Ordering::Relaxed) < cutoff);
-        self.retire_gone_lifted(gone, retire, last)
+        self.retire_gone_lifted(gone, retire, last, null)
     }
 
     /// The ring views' retire: [`Self::take_slots`], the images' tombstones
@@ -1374,6 +1418,7 @@ impl ViewCache {
         gone: Vec<(vk::Image, vk::ImageView)>,
         retire: &crate::submit::Retire,
         last: victory_mem::GpuEpoch,
+        null: &mut dyn FnMut(u32, NullKind),
     ) -> Vec<(u32, NullKind)> {
         if gone.is_empty() {
             // A ring pass that found nothing: no shard to lock, no take.
@@ -1384,7 +1429,7 @@ impl ViewCache {
         // One hold (and one lift) a distinct image.
         images.sort_unstable();
         images.dedup();
-        let slots = self.take_slots(&mut images.clone(), true);
+        let slots = self.take_slots(&mut images.clone(), true, null);
         let tomb = Tombstone {
             dying: Arc::clone(&self.dying),
             images: TombImages::Many(images),
@@ -1487,13 +1532,19 @@ impl ViewCache {
     }
 
     /// Holds every image of `images` dying (one hold each entry: the caller
-    /// owes a [`Tombstone::lift`] for each), then returns their slots,
-    /// removing them from the index (`images` is sorted and deduplicated
-    /// here). One lock of each index shard for the whole list (a shard that
+    /// owes a [`Tombstone::lift`] for each), then takes their slots out of
+    /// the index, each nulled by `null` under its shard's lock
+    /// ([`Self::forget_images_held`] says why), and returns them (`images`
+    /// is sorted and deduplicated here). One lock of each index shard for the whole list (a shard that
     /// notes no image is let go at once).
     /// `hold`: the images are held dying here (false: the caller held each
     /// once already).
-    fn take_slots(&self, images: &mut Vec<vk::Image>, hold: bool) -> Vec<(u32, NullKind)> {
+    fn take_slots(
+        &self,
+        images: &mut Vec<vk::Image>,
+        hold: bool,
+        null: &mut dyn FnMut(u32, NullKind),
+    ) -> Vec<(u32, NullKind)> {
         if images.is_empty() {
             return Vec::new();
         }
@@ -1506,6 +1557,8 @@ impl ViewCache {
         }
         images.sort_unstable();
         images.dedup();
+        // After the holds, before the first null ([`Self::take_gen`]).
+        self.taken.fetch_add(1, Ordering::SeqCst);
         let mut slots = Vec::new();
         for shard in self.index.iter() {
             let mut ix = shard.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1516,12 +1569,13 @@ impl ViewCache {
             for &img in images.iter() {
                 ix.take_image_into(img, &mut slots);
             }
-            for &(slot, _) in &slots[from..] {
+            for &(slot, kind) in &slots[from..] {
+                // The null, then the bit: the lock-free readers of the bit
+                // take a clear one for a slot that nobody will null any more.
+                null(slot, kind);
                 self.occupied.set(slot, false);
             }
         }
-        // After every shard's take, before the caller's nulls.
-        self.taken.fetch_add(1, Ordering::SeqCst);
         slots
     }
 
@@ -1815,6 +1869,9 @@ mod tests {
         vk::Image::from_raw(n)
     }
 
+    /// For the tests of the index alone: no heap, so nothing to null.
+    fn unseen(_: u32, _: NullKind) {}
+
     fn sorted(mut v: Vec<(u32, NullKind)>) -> Vec<(u32, NullKind)> {
         v.sort_by_key(|&(s, _)| s);
         v
@@ -1840,7 +1897,7 @@ mod tests {
         cache.note_slot(b, 20, NullKind::SampledImage);
         let gen0 = cache.take_gen();
         // The retire of `a`: its slots taken, the caller not yet nulling.
-        let (slots, tomb) = cache.forget_image_held(a, &retire, epoch);
+        let (slots, tomb) = cache.forget_image_held(a, &retire, epoch, &mut unseen);
         assert_eq!(slots, vec![(10, NullKind::SampledImage)]);
         assert_ne!(cache.take_gen(), gen0, "the take is seen by copiers");
         // A copy of slot 10 (still holding `a`'s descriptor) into 20 and into
@@ -1854,7 +1911,11 @@ mod tests {
         assert!(!cache.slot_dying(20, b));
         // The index never lists a slot under `a` again: nothing escapes the
         // nulls of this retire.
-        assert!(cache.forget_image(a, &retire, epoch).is_empty());
+        assert!(
+            cache
+                .forget_image(a, &retire, epoch, &mut unseen)
+                .is_empty()
+        );
         // Other images are noted as ever, checked or not.
         assert!(cache.note_slot_checked(b, 21, NullKind::SampledImage));
         assert_eq!(cache.slot_image(21), Some((b, NullKind::SampledImage)));
@@ -1867,7 +1928,7 @@ mod tests {
         assert!(!cache.slot_dying(22, a));
         assert!(cache.note_slot_checked(a, 22, NullKind::SampledImage));
         assert_eq!(
-            cache.forget_image(a, &retire, epoch),
+            cache.forget_image(a, &retire, epoch, &mut unseen),
             vec![(22, NullKind::SampledImage)]
         );
         retire.run_all();
@@ -1891,7 +1952,7 @@ mod tests {
         let gen0 = cache.take_gen();
         // `c` names no slot (a retired texture's usual case); `a` twice.
         let (slots, tombs) =
-            cache.forget_images_held(&[(a, e1), (b, e2), (c, e1), (a, e2)], &retire);
+            cache.forget_images_held(&[(a, e1), (b, e2), (c, e1), (a, e2)], &retire, &mut unseen);
         assert_eq!(
             sorted(slots),
             vec![
@@ -1964,7 +2025,7 @@ mod tests {
         for chunk in (1..=IMAGES).collect::<Vec<_>>().chunks(16) {
             std::thread::sleep(std::time::Duration::from_micros(200));
             let batch: Vec<_> = chunk.iter().map(|&i| (img(i), epoch)).collect();
-            let (slots, t) = cache.forget_images_held(&batch, &retire);
+            let (slots, t) = cache.forget_images_held(&batch, &retire, &mut unseen);
             took += slots.len();
             tombs.extend(t);
         }
@@ -1995,6 +2056,130 @@ mod tests {
         assert!(cache.note_slot_checked(img(1), 5, NullKind::SampledImage));
     }
 
+    /// What a slot of the tests' own heap holds.
+    const IMAGE: u32 = 1;
+    const NULL: u32 = 2;
+    const BUFFER: u32 = 3;
+
+    /// A title thread gives `slot` to a buffer, as `vkdesc` does it: the
+    /// index lets go of the slot (nothing to do for one it does not note),
+    /// then the descriptor is written.
+    fn give_to_buffer(cache: &ViewCache, heap: &[AtomicU32], slot: u32) {
+        if cache.maybe_noted(slot) {
+            cache.slot_cleared(slot);
+        }
+        heap[slot as usize].store(BUFFER, Ordering::Relaxed);
+    }
+
+    /// A slot whose image is being retired is given to a buffer before the
+    /// null is written. `late`: the retire writes its nulls after the take,
+    /// with no lock held, as it once did. The buffer's descriptor was then
+    /// replaced by the image null, which a shader reads as zeros. Under the
+    /// lock, the writer waits for the null and writes over it.
+    #[test]
+    fn a_slot_given_to_a_buffer_while_its_image_retires_keeps_the_buffer() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let retire = Retire::new();
+        for late in [true, false] {
+            let cache = ViewCache::new();
+            let heap = [const { AtomicU32::new(IMAGE) }; 16];
+            cache.note_slot(img(0xA0), 10, NullKind::SampledImage);
+            let (go, wait) = channel::<()>();
+            let (written, seen) = channel::<()>();
+            std::thread::scope(|s| {
+                let (cache, heap) = (&cache, &heap);
+                s.spawn(move || {
+                    wait.recv().unwrap();
+                    give_to_buffer(cache, heap, 10);
+                    written.send(()).unwrap();
+                });
+                let null = |slot: u32| heap[slot as usize].store(NULL, Ordering::Relaxed);
+                let (slots, tomb) = cache.forget_image_held(
+                    img(0xA0),
+                    &retire,
+                    GpuEpoch([1, 0, 0]),
+                    &mut |slot, _| {
+                        if !late {
+                            go.send(()).unwrap();
+                            // The writer cannot be done before this returns.
+                            assert!(seen.recv_timeout(Duration::from_millis(50)).is_err());
+                            null(slot);
+                        }
+                    },
+                );
+                assert_eq!(slots, vec![(10, NullKind::SampledImage)]);
+                if late {
+                    go.send(()).unwrap();
+                }
+                seen.recv().unwrap();
+                if late {
+                    slots.iter().for_each(|&(slot, _)| null(slot));
+                }
+                tomb.lift();
+            });
+            let want = if late { NULL } else { BUFFER };
+            assert_eq!(heap[10].load(Ordering::Relaxed), want, "late: {late}");
+            assert_eq!(cache.slot_image(10), None);
+        }
+    }
+
+    /// The same race at speed: batches of images retire while three threads
+    /// give their slots, in every shard, to buffers. Every slot ends as its
+    /// last writer left it.
+    #[test]
+    fn slots_given_to_buffers_while_batches_retire_keep_the_buffers() {
+        const SLOTS: u32 = 128 * 64;
+        const IMAGES: u32 = 64;
+        let retire = Retire::new();
+        let cache = ViewCache::new();
+        let heap: Vec<AtomicU32> = (0..SLOTS).map(|_| AtomicU32::new(0)).collect();
+        let nulled = AtomicU32::new(0);
+        for round in 0..40u32 {
+            for slot in 0..SLOTS {
+                let image = img(u64::from(round * IMAGES + slot * 7 % IMAGES) + 1);
+                cache.note_slot(image, slot, NullKind::SampledImage);
+                heap[slot as usize].store(IMAGE, Ordering::Relaxed);
+            }
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for w in 0..3u32 {
+                    let (cache, heap, start) = (&cache, &heap, &start);
+                    s.spawn(move || {
+                        start.wait();
+                        // One in four slots is left to the retire.
+                        for slot in (0..SLOTS).filter(|s| s % 4 == w) {
+                            // Out of step with the retire's walk of the shards.
+                            give_to_buffer(cache, heap, (slot * 8 + w + 8191 * w) % SLOTS);
+                        }
+                    });
+                }
+                start.wait();
+                let images: Vec<_> = (0..IMAGES)
+                    .map(|i| (img(u64::from(round * IMAGES + i) + 1), GpuEpoch([1, 0, 0])))
+                    .collect();
+                for batch in images.chunks(8) {
+                    let (_, tombs) = cache.forget_images_held(batch, &retire, &mut |slot, _| {
+                        heap[slot as usize].store(NULL, Ordering::Relaxed);
+                        nulled.fetch_add(1, Ordering::Relaxed);
+                    });
+                    tombs.into_iter().for_each(Tombstone::lift);
+                }
+            });
+            let mut given = vec![false; SLOTS as usize];
+            for w in 0..3u32 {
+                for slot in (0..SLOTS).filter(|s| s % 4 == w) {
+                    given[((slot * 8 + w + 8191 * w) % SLOTS) as usize] = true;
+                }
+            }
+            for (slot, given) in given.into_iter().enumerate() {
+                let want = if given { BUFFER } else { NULL };
+                assert_eq!(heap[slot].load(Ordering::Relaxed), want, "slot {slot}");
+            }
+        }
+        assert!(nulled.load(Ordering::Relaxed) > 0, "the retires took slots");
+    }
+
     /// The ring views' retire (`retire_overlapping`, `age_out`) leaves their
     /// images dying until `last`, then lifts them itself.
     #[test]
@@ -2006,10 +2191,14 @@ mod tests {
         cache.note_slot(a, 5, NullKind::SampledImage);
         // No view of `a` exists: the ring paths find none (nothing to drain),
         // and leave the index alone.
-        assert!(cache.age_out(100, 1, &retire, epoch).is_empty());
+        assert!(
+            cache
+                .age_out(100, 1, &retire, epoch, &mut unseen)
+                .is_empty()
+        );
         assert_eq!(cache.slot_image(5), Some((a, NullKind::SampledImage)));
         assert_eq!(retire.pending(), 0);
-        let slots = cache.forget_image(a, &retire, epoch);
+        let slots = cache.forget_image(a, &retire, epoch, &mut unseen);
         assert_eq!(slots, vec![(5, NullKind::SampledImage)]);
         assert!(!cache.note_slot_checked(a, 6, NullKind::SampledImage));
         assert_eq!(retire.reached(GpuEpoch([1, 0, 0])), 0, "not yet");
@@ -2080,12 +2269,12 @@ mod tests {
         assert!(cache.occupied.maybe(10) && !cache.occupied.maybe(14));
         assert!(!cache.occupied.maybe(15));
         assert_eq!(
-            cache.forget_image(b, &retire, epoch),
+            cache.forget_image(b, &retire, epoch, &mut unseen),
             Vec::new(),
             "b has no slot left"
         );
         assert_eq!(
-            sorted(cache.forget_image(a, &retire, epoch)),
+            sorted(cache.forget_image(a, &retire, epoch, &mut unseen)),
             vec![
                 (10, NullKind::StorageImage),
                 (11, NullKind::StorageImage),
@@ -2097,21 +2286,25 @@ mod tests {
         for s in [10, 11, 12, 200, far] {
             assert!(!cache.occupied.maybe(s), "slot {s} left the filter");
         }
-        assert!(cache.forget_image(a, &retire, epoch).is_empty());
+        assert!(
+            cache
+                .forget_image(a, &retire, epoch, &mut unseen)
+                .is_empty()
+        );
         // a's ids are free; new images reuse them and stay distinct.
         let d = img(0xD0);
         cache.note_slot(d, 10, NullKind::SampledImage);
         cache.note_slot(a, 11, NullKind::Uniform);
         assert_eq!(
-            cache.forget_image(c, &retire, epoch),
+            cache.forget_image(c, &retire, epoch, &mut unseen),
             vec![(13, NullKind::SampledImage)]
         );
         assert_eq!(
-            cache.forget_image(d, &retire, epoch),
+            cache.forget_image(d, &retire, epoch, &mut unseen),
             vec![(10, NullKind::SampledImage)]
         );
         assert_eq!(
-            cache.forget_image(a, &retire, epoch),
+            cache.forget_image(a, &retire, epoch, &mut unseen),
             vec![(11, NullKind::Uniform)]
         );
         for k in [
@@ -2289,7 +2482,7 @@ mod tests {
         cache.note_slot(a.0, 13, NullKind::SampledImage);
         cache.slot_cleared(13);
         let epoch = GpuEpoch([9, 0, 0]);
-        let mut slots = cache.forget_image(a.0, &retire, epoch);
+        let mut slots = cache.forget_image(a.0, &retire, epoch, &mut unseen);
         slots.sort_by_key(|&(s, _)| s);
         assert_eq!(
             slots,
@@ -2302,7 +2495,9 @@ mod tests {
         );
         assert_eq!(cache.counts().0, 1, "b's view stays");
         assert!(
-            cache.forget_image(a.0, &retire, epoch).is_empty(),
+            cache
+                .forget_image(a.0, &retire, epoch, &mut unseen)
+                .is_empty(),
             "forgotten once"
         );
         // A new image may reuse the handle value: it starts with no slots and views.
@@ -2314,7 +2509,7 @@ mod tests {
         // The three views and the two forgets' lifts.
         assert_eq!(retire.reached(epoch), 5);
         assert_eq!(
-            cache.forget_image(b.0, &retire, epoch),
+            cache.forget_image(b.0, &retire, epoch, &mut unseen),
             vec![(12, NullKind::SampledImage)]
         );
         let _ = vb;
@@ -2348,10 +2543,10 @@ mod tests {
         };
         assert!(cache.get_made(dev, &storage, 3).unwrap().2, "another key");
         // Forgotten (the image retired): a view of the same key is made again.
-        cache.forget_image(a.0, &retire, GpuEpoch([1, 0, 0]));
+        cache.forget_image(a.0, &retire, GpuEpoch([1, 0, 0]), &mut unseen);
         retire.run_all();
         assert!(cache.get_made(dev, &key(a.0), 4).unwrap().2);
-        cache.forget_image(a.0, &retire, GpuEpoch([1, 0, 0]));
+        cache.forget_image(a.0, &retire, GpuEpoch([1, 0, 0]), &mut unseen);
         retire.run_all();
         cache.destroy(dev);
         free_image(dev, a);
@@ -2415,7 +2610,7 @@ mod tests {
         // An older mark never takes safety back.
         cache.mark_safe(1);
         assert!(!cache.is_young(b2.serial) && cache.is_young(b3.serial));
-        cache.forget_image(a.0, &retire, GpuEpoch([1, 0, 0]));
+        cache.forget_image(a.0, &retire, GpuEpoch([1, 0, 0]), &mut unseen);
         retire.run_all();
         cache.destroy(dev);
         free_image(dev, a);
@@ -2445,7 +2640,7 @@ mod tests {
             W23A_REFUSED.load(Ordering::Relaxed),
             W23A_ORPHANS.load(Ordering::Relaxed),
         );
-        let (slots, tomb) = cache.forget_image_held(a.0, &retire, GpuEpoch([1, 0, 0]));
+        let (slots, tomb) = cache.forget_image_held(a.0, &retire, GpuEpoch([1, 0, 0]), &mut unseen);
         assert!(slots.is_empty());
         assert!(cache.image_descriptors(a.0).is_empty(), "its views taken");
         // A writer that read the image before the retire asks for a view now.
@@ -2478,7 +2673,7 @@ mod tests {
                 "the orphan found again"
             );
         }
-        cache.forget_image(a.0, &retire, GpuEpoch([2, 0, 0]));
+        cache.forget_image(a.0, &retire, GpuEpoch([2, 0, 0]), &mut unseen);
         retire.run_all();
         cache.destroy(dev);
         free_image(dev, a);
@@ -2622,19 +2817,19 @@ mod tests {
         cache.note_slot(c.0, 3, NullKind::SampledImage);
         let e = GpuEpoch([1, 0, 0]);
         // A new view over [0x20800, 0x21800) overlaps b's only.
-        let got = cache.retire_overlapping(Range::new(0x20_800, 0x1000), &retire, e);
+        let got = cache.retire_overlapping(Range::new(0x20_800, 0x1000), &retire, e, &mut unseen);
         assert_eq!(got, vec![(2, NullKind::SampledImage)]);
         // b's view and its image's tombstone lift (vk-fix-slot-audit).
         assert_eq!((cache.counts().0, retire.pending()), (2, 2));
         // a used at frame 8; aging at 10 with max 5 keeps it, at 20 retires it.
         cache.get(dev, &ring(a.0, 0x10_000), 8).unwrap();
-        assert!(cache.age_out(10, 5, &retire, e).is_empty());
+        assert!(cache.age_out(10, 5, &retire, e, &mut unseen).is_empty());
         assert_eq!(
-            cache.age_out(20, 5, &retire, e),
+            cache.age_out(20, 5, &retire, e, &mut unseen),
             vec![(1, NullKind::SampledImage)]
         );
         assert_eq!(cache.counts().0, 1, "the fixed view stays");
-        assert!(cache.age_out(1000, 5, &retire, e).is_empty());
+        assert!(cache.age_out(1000, 5, &retire, e, &mut unseen).is_empty());
         retire.run_all();
         cache.destroy(dev);
         for i in [a, b, c] {
