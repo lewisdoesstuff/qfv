@@ -46,6 +46,73 @@ The parts of `VICTORY_HOOK_SETTINGS_TIER` take `low`, `medium`, `high` or
 for 60 frames a second: AI runs in slices at 20 or 10 Hz instead of 25, and its
 intervals grow once a frame takes longer than 16.7 ms rather than 33.
 
+### Memory: a card that is full
+
+`VICTORY_HOOK_VRAM_BUDGET` is **on by default** (`=0` leaves it out), the other
+is off.
+
+| Switch | What changes |
+|---|---|
+| `VICTORY_HOOK_VRAM_BUDGET` | While card memory stays spilled into the PC's memory, the title keeps fewer streamed textures. Nothing changes otherwise |
+| `VICTORY_LOG_BLOCK_ARENA` | Changes nothing. A line every 10 s says how much of the title's 2.2 GB arena of blocks is in use, and the peak |
+
+The title streams textures into a pool of a fixed size, 6.1 GB on a Series X.
+It knows nothing of other programs, the driver or QFV's own images, so the card
+can be full while the pool is not. Windows then moves card memory to the PC's
+memory and frames take several times as long. The hook puts a cap on the pool:
+
+- It is set when 384 MB or more of ours have been off the card for ten seconds,
+  to what is in use less what is missing. QFV gives up what nothing draws
+  first, and that ends most small spills.
+- All cuts together take at most a quarter of what was in use. A further cut
+  waits 35 s, since QFV holds freed images for 30.
+- It rises by 128 MB a second once the card holds as much of ours as before the
+  cut, or 768 MB of room have been there for five seconds. Failing both, it
+  rises after five minutes without such a spill, and the wait doubles each time
+  that this was too early.
+- It does not count while the title waits for a load.
+
+The title gives textures back only when it wants to load others, so a cut has no
+effect while the view stands still. The figures of the card come from the spill
+watch, which runs on NVIDIA cards (`VICTORY_VK_SPILL_RECOVERY=1` starts it on
+others).
+
+Measured with card memory taken away on purpose (5600X, RTX 5070 Ti, 4K; one run
+each way):
+
+| | With | Without |
+|---|---|---|
+| Opening cutscene, 2.5 GB taken: its heaviest 30 s | 44 ms a frame | 98 ms |
+| Lighter parts of it | 21-40 ms | 20-64 ms, some 2-5 ms faster than with it |
+| City drive, 3.5 GB taken: from 40 s after on | 177 ms, 1.3 GB off the card | 311 ms, 2.4 GB |
+| Cap gone after the memory came back | 33 and 35 s | |
+
+While the cap holds, some surfaces can be soft: a road was in one of four frames
+in the city, nothing was seen in the cutscene. Without anything taken away, the
+cutscene did not spill and the hook did nothing. A limit of a quarter of the pool
+was tried and dropped: 132 ms in the city, but roads lost their markings.
+
+The arena's peak was 1,835 of 2,199 MB in a drive and 1,832 at the house, so at
+most 366 MB could be won by binding it on demand. That was not thought worth
+building.
+
+### Fixes: crashes and hangs of the title's own
+
+These are **on by default**. `VICTORY_TITLE_FIXES=0` leaves them all out, and a
+fix's own switch (`=0`, `=1`) wins over that. They keep the picture and the game
+as they are: no change of either, nor of the frame time, was seen at the house
+and in a drive. None of the faults came up there, so that they are mended rests
+on `tests/title_fixes.rs`, which makes each of them in the title's own code.
+
+| Switch | Fault | Change |
+|---|---|---|
+| `VICTORY_FIX_MIXER_LOCK` | With no output to fill, the audio mixer returns with its lock held, and the next thread waits for ever | That way out unlocks too |
+| `VICTORY_FIX_COMP_NULL` | Two functions read a component that may not be there (a crash in the main menu) | A missing one reads as zeros |
+| `VICTORY_FIX_FRAME_POOL_INIT` | A thread that comes before the frame pools are set up traps. Another project counted about one start in 22 | It waits, then reads the pool again |
+| `VICTORY_FIX_REFLECT_DOUBLE_FREE` | With reflections at full size, a change of resolution or quality level frees six objects twice | Shared pointers are cleared first |
+| `VICTORY_FIX_RANGE_LOCK` | Two job threads can resize the same range at once, which breaks the allocator's list (a hang or a crash) | One lock around the whole step |
+| `VICTORY_FIX_ELEMENT_POOL` | A full pool of elements traps | It answers "none", as for an unknown element |
+
 ## Tried and dropped
 
 | Hook | Why |
@@ -91,14 +158,15 @@ in `dry_run.rs`, and run the dry run.
 
 ## Checking against the title
 
-Both checks read the user's own file, skip when `VICTORY_TITLE_EXE` is not set,
+These checks read the user's own file, skip when `VICTORY_TITLE_EXE` is not set,
 and print offsets only.
 
 ```sh
 # On any host: every edit against the whole image.
 VICTORY_TITLE_EXE=<exe> cargo test --release -p victory-loader --lib dry_run -- --nocapture
-# On Windows (or wine): the loader's own path, then hooked title code on several threads.
-VICTORY_TITLE_EXE=<exe> cargo test -p victory-loader --test title_hooks
+# On Windows (or wine): the loader's own path, then hooked title code on several threads,
+# and each fault made on purpose with its fix in.
+VICTORY_TITLE_EXE=<exe> cargo test -p victory-loader --test title_hooks --test title_fixes
 ```
 
 The dry run proves for each edit that its place is unique, that it begins and

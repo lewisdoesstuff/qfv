@@ -625,6 +625,16 @@ pub fn run(
         if victory_loader::title_hooks::wave_shadow::wanted() {
             victory_gpu::on_texture_landed(victory_loader::title_hooks::wave_shadow::landed);
         }
+        if victory_loader::title_hooks::vram_budget::wanted() {
+            use victory_loader::title_hooks::vram_budget::{Reading, reading};
+            victory_gpu::on_card_memory(|f| {
+                reading(f.map(|f| Reading {
+                    demoted: f.demoted,
+                    room: f.room,
+                    capacity: f.capacity,
+                }));
+            });
+        }
         // Wave D: the title's lock and job-queue pop spin politely
         // (VICTORY_TITLE_SPINFIX, on; tequila 6995186). Last, after every
         // other patch: each site is checked by its functions' hashes.

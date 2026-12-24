@@ -85,6 +85,11 @@ hashes in those comments identify the exact revisions.
   texture uploads.
 - **uiliannn/VItoriaBr** (`18df163`, `8c0758dd`): the level-of-detail operand
   fix, and the route by which the table-buffer idea reached this tree.
+- **EngineHook** (`6bf71a63`, GPL-3.0-or-later): where to look for the title's
+  faults and for its streaming budget (`title_hooks::fixes`, `vram_budget`,
+  `block_arena`). It names VODKA, rinsrevenge, Kestrel Next, Darner,
+  larp-more-better, leonida, sov87 and Legend as the finders of the faults. The
+  code here is our own, written from the title's behaviour.
 - **yuriko**: the setting behind the `release-thin` profile.
 - Pull requests merged into this fork earlier: #305 by Flyander, #648 and #670
   by Jonirulah, #747 by AscilCH, and #999 by cxy0072019-sketch, which ports a
