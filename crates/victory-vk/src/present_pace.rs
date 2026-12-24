@@ -7,7 +7,7 @@
 //! the flip before it plus the cap's interval. Flips are shown a little after
 //! they are ready, the *goal* below, so that one a few ms late still makes
 //! its turn. The goal follows how late frames come, and no flip is held longer
-//! than half the interval ([`hold_most`]). The title runs one flip ahead
+//! than [`hold_most`]. The title runs one flip ahead
 //! meanwhile (`Swapchain::present_ahead`), so a held flip does not hold the
 //! card's next work.
 //!
@@ -45,15 +45,16 @@ const GOAL_MOST: f64 = 3.0 * MS;
 /// Frames this far apart are a stop (loading, a menu), not a pace.
 const STOP: f64 = 250.0 * MS;
 
-/// The longest a flip is held, of a cap's `interval`: half of it.
+/// The longest a flip is held, at a cap's `interval`: 6 ms, or half of it.
 ///
-/// The title's flips come anywhere in their slots: in a drive at 30 fps two in
-/// five came over 5% early (run 2598), and with 6 ms at most many went out
-/// early still. Replayed, the mean step from one interval to the next is 7.7 ms
-/// unheld, 4.6 with 6 ms, 2.8 with half the interval (9.7 ms held on average);
-/// at the house 0.4 and 0.2 (4.2 and 5.2 ms held).
+/// The title's flips come anywhere in their slots (a drive at 30 fps: two in
+/// five over 5% early), so a longer hold sends them more evenly. The screen
+/// gains little by it: on a busy processor a present takes 1 to 10 ms from the
+/// call to the display, and more now and then. With half the interval the drive's
+/// mean step was 7.7 ms for 9.0 unheld by the kernel's own flips, for 15 ms more
+/// from flip to screen (run 2615); with 6 ms, 8.5 for 9.4 and 5 ms (2598).
 pub fn hold_most(interval: u64) -> u64 {
-    interval / 2
+    (interval / 2).min(6_000_000)
 }
 
 /// The schedule of the flips. Times are ns on one clock.

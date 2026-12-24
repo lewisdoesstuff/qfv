@@ -13,7 +13,9 @@
 //! Tried here and not kept (2026-12-24): the driver's hold (relative target
 //! times: fixed refreshes, frames 9 to 24% further apart than asked), and a
 //! present queued at once behind an event the host sets when it is due (no
-//! more even than waiting before the call, and worse on a busy processor).
+//! more even than waiting before the call, and worse on a busy processor), and
+//! presents from the compute-only family (2 ms sooner on the screen here, no
+//! sooner and no steadier in the game: run 2620 against 2615).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
