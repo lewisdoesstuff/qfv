@@ -147,6 +147,9 @@ pub struct Feats {
     /// colour image of its size (`VK_KHR_maintenance8`): the depth twins'
     /// copies with no buffer between ([`Device::has_maintenance8`]).
     pub maint8: Maintenance8Features,
+    /// Pixel programs whose loops wait for a lane to be the first one keep their helper lanes in
+    /// it (`MaximallyReconvergesKHR`, [`Device::maximal_reconvergence`]).
+    pub reconverge: vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR<'static>,
     pub heap: DescriptorHeapFeatures,
 }
 
@@ -247,7 +250,7 @@ impl Feats {
             (&raw mut self.v12).cast(),
             (&raw mut self.v13).cast(),
         ];
-        let opt: [(&str, *mut c_void); 22] = [
+        let opt: [(&str, *mut c_void); 23] = [
             // The KHR extension (promoted from NV: same structure and sType; ash 0.38 names the NV one).
             (
                 "VK_KHR_compute_shader_derivatives",
@@ -297,6 +300,10 @@ impl Feats {
             (
                 "VK_NV_device_diagnostics_config",
                 (&raw mut self.diag).cast(),
+            ),
+            (
+                "VK_KHR_shader_maximal_reconvergence",
+                (&raw mut self.reconverge).cast(),
             ),
             ("VK_EXT_pipeline_robustness", (&raw mut self.prob).cast()),
             (
@@ -487,6 +494,7 @@ impl Feats {
             diag.diagnostics_config,
             compress.image_compression_control,
             maint8.maintenance8,
+            reconverge.shader_maximal_reconvergence,
             heap.descriptor_heap,
         );
         on
@@ -538,7 +546,8 @@ impl Feats {
             diag,
             prob,
             compress,
-            maint8
+            maint8,
+            reconverge
         );
         out
     }
@@ -685,6 +694,9 @@ pub const WANTED: &[&str] = &[
     // whose image descriptors are pushed). A cache-key change: one re-warm.
     "VK_KHR_maintenance8",
     "VK_KHR_push_descriptor",
+    // 12-24: helper lanes stay in a pixel program's wave loops (`Feats::reconverge`). A
+    // cache-key change: one re-warm, with the translator's of the same day.
+    "VK_KHR_shader_maximal_reconvergence",
 ];
 
 /// PCI vendor id of NVIDIA (the card the backend is tuned and verified on).
@@ -1585,6 +1597,16 @@ impl Device {
     pub fn has_maintenance8(&self) -> bool {
         self.feats.maint8.maintenance8 == vk::TRUE
             && self.enabled.iter().any(|e| e == "VK_KHR_maintenance8")
+    }
+
+    /// `VK_KHR_shader_maximal_reconvergence` is on with its feature: a pixel program may ask for
+    /// its helper lanes to take part in subgroup operations.
+    pub fn maximal_reconvergence(&self) -> bool {
+        self.feats.reconverge.shader_maximal_reconvergence == vk::TRUE
+            && self
+                .enabled
+                .iter()
+                .any(|e| e == "VK_KHR_shader_maximal_reconvergence")
     }
 
     /// Wave 10D: `info` made `CONCURRENT` over the graphics family and the

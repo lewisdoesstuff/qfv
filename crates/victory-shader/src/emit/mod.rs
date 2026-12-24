@@ -113,6 +113,10 @@ pub mod group_base;
 #[cfg(test)]
 mod group_base_tests;
 #[cfg(test)]
+mod helper_loop_tests;
+#[cfg(test)]
+mod idle_loop_tests;
+#[cfg(test)]
 mod intersect_tests;
 #[cfg(test)]
 mod left_loop_tests;

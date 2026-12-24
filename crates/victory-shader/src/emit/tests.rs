@@ -63,6 +63,8 @@ fn every_translation_switch_is_in_the_cache_key() {
         "VICTORY_PAIR_TURNS",
         // ` ssa-ir=1` unless `=0` (`ssa::settings_key`, in `emit_spirv::options_key`).
         "VICTORY_SHADER_SSA_IR",
+        // ` reconverge=1` where the device has it, unless `=0` (`emit_spirv::options_key`).
+        "VICTORY_SHADER_RECONVERGE",
     ];
     // Logging, host checks, test inputs, and the build's own fingerprint.
     const NEUTRAL: &[&str] = &[

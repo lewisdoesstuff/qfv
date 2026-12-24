@@ -84,6 +84,8 @@ pub(super) const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_WAVE_WIDE",
     "VICTORY_WAVE_DEEP_SKIPS",
     "VICTORY_WAVE_SELECTIVE_SKIPS",
+    // Skips that keep a wave without a lane out of a loop (`ir/idle_loops.rs`): on unless `=0`.
+    "VICTORY_WAVE_IDLE_LOOPS",
     "VICTORY_WAVE_LDS_SYNC",
     "VICTORY_WAVE_PAIRS",
     // Wave 10C (`lower/exchange.rs`, `bitcode/barriers.rs`): on unless `=0`.

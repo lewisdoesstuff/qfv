@@ -495,6 +495,7 @@ impl<'a> EmitCtx<'a> {
 /// Emits SPIR-V 1.6 words directly from a cleaned-up `Shader`.
 pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<Vec<u32>, String> {
     let _span = crate::phase::enter(crate::phase::Phase::Spirv);
+    let helpers_wait = shader.pixel && options::reconverge() && shader.m.loops_ask_other_lanes();
     // H19 (`VICTORY_SHADER_SKIP_EDGES`): empty forward edge blocks into joins left out
     // first. Should the structurizer refuse the result, the program is structurized as it
     // was (nothing is lost by trying).
@@ -559,6 +560,10 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
 
     // 1. Stage execution modes, I/O interface variables, and globals (LDS / const tables).
     stages::setup_stage(&mut ctx)?;
+    if helpers_wait {
+        ctx.w.extension("SPV_KHR_maximal_reconvergence");
+        ctx.w.exec_mode(spv::MODE_MAXIMALLY_RECONVERGES_KHR, &[]);
+    }
     // Wave 21A: float controls where the lowering wrote bare FMax/FMin
     // (`options::module_float_controls`).
     let fctrl = options::module_float_controls();

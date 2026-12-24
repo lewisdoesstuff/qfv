@@ -426,7 +426,10 @@ mod tests {
         words.extend([0xBEFE_0310, 0xBF8C_0000, S_ENDPGM]); // s_mov_b32 exec_lo, s16
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let p = crate::ir::build(&code, false, 256).unwrap();
+        // (also the skips that stay for what scalars alone end)
+        crate::ir::idle_loops::TEST_ON.set(Some(false));
         let stripped = crate::ir::without_skips(&p, true).expect("a skip");
+        crate::ir::idle_loops::TEST_ON.set(None);
         let seen = |st: Result<Structured, ShaderError>| (LEFT.get(), st.unwrap().traps());
         [seen(structure(&p)), seen(structure_stripped(&stripped))]
     }
