@@ -28,13 +28,23 @@
 //! our own stores had dirtied and stamped every texture named there, so the
 //! stamps alone kept such textures fresh by accident; with those walks gone
 //! they were never refreshed again and kept what their first upload held.
-//! The title's GPU culling of trees depends on some in the heap's first page
-//! (run 2637: slots 104-119): it gave most trees' sun shadow draws no groups,
+//! Three of them are depth pyramids (128x72, 7 mips, R32_FLOAT) the title's
+//! CPU writes in rotation, one a frame, in the heap's first page (runs 2637:
+//! slots 104-119, 2653: 16,000 frames of changes under one stamp). With those
+//! stale the title's GPU culling gave most trees' sun shadow draws no groups,
 //! at some camera angles and not at others, until something happened to stamp
 //! that page. So the audit thread asks the reverse map which
 //! registered textures a slot names ([`Textures::class_c_refresh_ask`]), and
-//! those are refreshed whatever their stamps say
+//! those stay fresh whatever their stamps say
 //! (`VICTORY_VK_CLASS_C_REFRESH_NAMED`, on; `=0`: by the stamps alone).
+//!
+//! All of them every frame cost 0.7 ms a frame at the House (run 2649, 4K: 49
+//! textures, 5 MB), and nearly none ever change (run 2653: 7 of 87 in 20,000
+//! frames). So the audit thread also looks at a few lines of each one's bytes
+//! ([`Refresh::look`]): one seen to change is refreshed every frame from then
+//! on, as is one not looked at yet; the others take turns, each once in
+//! [`SLOT_INTERVAL`] frames ([`turns`]). A big one (the glyph cache) is not
+//! looked at and always takes turns: drawing text from it stamps it.
 //!
 //! How the upload re-reads one decides how often: a LINEAR texture (the
 //! glyph cache) whose bytes lie in a placed BAR arena is copied on the card
@@ -56,6 +66,7 @@
 //! it leaves the set for good ([`Refresh::exclude`]).
 
 use std::collections::BTreeMap;
+use std::hash::Hasher as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -72,6 +83,45 @@ pub(crate) const CPU_INTERVAL: u32 = 120;
 
 /// Frames between refreshes of one texture the card copies out of the BAR.
 pub(crate) const CARD_INTERVAL: u32 = 1;
+
+/// Frames within which a texture in use only because a heap slot names it (its
+/// stamp is older than [`WINDOW`]) is refreshed, when its bytes were not seen
+/// to change. One read on the CPU: its [`interval`].
+pub(crate) const SLOT_INTERVAL: u32 = 120;
+
+/// Textures over this many bytes are not looked at ([`Refresh::look`]).
+const LOOK_MAX: u64 = 256 << 10;
+
+/// The most places [`look_at`] reads of one texture, and the bytes of each.
+const LOOK_LINES: u64 = 16;
+const LOOK_BYTES: u64 = 64;
+
+/// How many of `n` textures have their turn in `frame`: `n` in any `every`
+/// frames, spread evenly over them.
+fn turns(n: usize, every: u32, frame: u32) -> usize {
+    let (n, every) = (n as u64, u64::from(every.max(1)));
+    let f = u64::from(frame) % every;
+    (n * (f + 1) / every - n * f / every) as usize
+}
+
+/// A hash of up to [`LOOK_LINES`] lines spread evenly over `hull`, by `read`
+/// (false: not readable now, no answer). A few lines, not all of it: a read
+/// of the BAR costs about 1 us a line.
+fn look_at(hull: Range, read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<u64> {
+    let len = hull.end - hull.start;
+    let lines = (len / LOOK_BYTES).clamp(1, LOOK_LINES);
+    let step = (len / lines) & !(LOOK_BYTES - 1);
+    let mut hash = std::hash::DefaultHasher::new();
+    for i in 0..lines {
+        let mut line = [0u8; LOOK_BYTES as usize];
+        let line = &mut line[..len.min(LOOK_BYTES) as usize];
+        if !read(hull.start + i * step, line) {
+            return None;
+        }
+        hash.write(line);
+    }
+    Some(hash.finish())
+}
 
 /// `VICTORY_VK_CLASS_C_REFRESH` (on; `=0` off). Read once.
 pub(crate) fn on() -> bool {
@@ -135,6 +185,17 @@ pub(crate) fn interval(card: bool, cpu_interval: u32) -> u32 {
     }
 }
 
+/// What the audit thread's looks say of a texture's title bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bytes {
+    /// Not looked at yet.
+    Unknown,
+    /// The same at every look so far (their hash, [`look_at`]).
+    Still(u64),
+    /// Seen to change: the title keeps writing them.
+    Written,
+}
+
 /// A registered texture.
 struct Entry {
     /// Its source's hull.
@@ -147,6 +208,7 @@ struct Entry {
     /// says no ([`Refresh::set_named`]), and again from its next use stamp (a
     /// slot written since that answer).
     named: bool,
+    bytes: Bytes,
 }
 
 /// The registered textures and the counters (a field of `Textures`).
@@ -183,6 +245,7 @@ impl Refresh {
             last: 0,
             card,
             named: true,
+            bytes: Bytes::Unknown,
         };
         match g.insert(id, entry) {
             None => {
@@ -251,12 +314,42 @@ impl Refresh {
         }
     }
 
+    /// Looks at the bytes of the slot-named textures the card reads, those not
+    /// known to be written yet, through `read` (title address, destination;
+    /// false: not readable now). Not under the lock: the release hook takes it.
+    fn look(&self, read: &dyn Fn(u64, &mut [u8]) -> bool) {
+        let ask: Vec<(TextureId, Range)> = {
+            let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            g.iter()
+                .filter(|(_, e)| e.card && e.named && e.bytes != Bytes::Written)
+                .map(|(id, e)| (*id, e.hull))
+                .collect()
+        };
+        for (id, hull) in ask {
+            let big = hull.end - hull.start > LOOK_MAX;
+            let Some(now) = (if big { Some(0) } else { look_at(hull, read) }) else {
+                continue;
+            };
+            let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            // Not one registered again under the same id since.
+            if let Some(e) = g.get_mut(&id).filter(|e| e.hull == hull) {
+                e.bytes = match e.bytes {
+                    Bytes::Unknown => Bytes::Still(now),
+                    Bytes::Still(was) if was == now => Bytes::Still(now),
+                    _ => Bytes::Written,
+                };
+            }
+        }
+    }
+
     /// Once per `frame` (the first call in it; later calls return nothing):
-    /// the registered textures to re-upload in full: those a heap slot names
-    /// (`Entry::named`) and those used lately. `last_uses` gives each id's
-    /// last use frame (`None` for the whole answer: residency off, all count
-    /// as used); a texture refreshed less than its [`interval`] ago (one read
-    /// on the CPU: `cpu_interval` frames) waits.
+    /// the registered textures to re-upload in full. `last_uses` gives each
+    /// id's last use frame (`None` for the whole answer: residency off, all
+    /// count as used). Those used lately, and those a heap slot names
+    /// (`Entry::named`) that the title keeps writing (or may: not looked at
+    /// yet), unless refreshed less than their [`interval`] ago (one read on
+    /// the CPU: `cpu_interval` frames); then the [`turns`] of the others a
+    /// slot names, the longest waiting first.
     pub(crate) fn due(
         &self,
         frame: u32,
@@ -275,6 +368,9 @@ impl Refresh {
         let uses = last_uses(&ids);
         let by_slot = named_on();
         let mut out = Vec::new();
+        // Those that take turns, `(frames since the last refresh, id)`: read
+        // on the CPU, on the card.
+        let mut waiting: [Vec<(u32, TextureId)>; 2] = Default::default();
         for (k, id) in ids.iter().enumerate() {
             let stamped = match &uses {
                 None => true,
@@ -290,13 +386,29 @@ impl Refresh {
             if !stamped && !(by_slot && e.named) {
                 continue;
             }
-            if e.last != 0 && frame.wrapping_sub(e.last - 1) < interval(e.card, cpu_interval) {
-                continue;
+            let age = match e.last {
+                0 => u32::MAX,
+                l => frame.wrapping_sub(l - 1),
+            };
+            if !stamped && (!e.card || matches!(e.bytes, Bytes::Still(_))) {
+                waiting[usize::from(e.card)].push((age, *id));
+            } else if age >= interval(e.card, cpu_interval) {
+                e.last = tag;
+                out.push((*id, e.hull));
             }
-            e.last = tag;
-            self.bytes.fetch_add(e.hull.end - e.hull.start, Relaxed);
-            out.push((*id, e.hull));
         }
+        for (every, mut w) in [cpu_interval, SLOT_INTERVAL].into_iter().zip(waiting) {
+            let take = turns(w.len(), every, frame);
+            w.sort_unstable_by_key(|&(age, id)| (std::cmp::Reverse(age), id));
+            for (_, id) in w.into_iter().take(take) {
+                if let Some(e) = g.get_mut(&id) {
+                    e.last = tag;
+                    out.push((id, e.hull));
+                }
+            }
+        }
+        let bytes: u64 = out.iter().map(|(_, h)| h.end - h.start).sum();
+        self.bytes.fetch_add(bytes, Relaxed);
         self.marks.fetch_add(out.len() as u64, Relaxed);
         out
     }
@@ -311,6 +423,12 @@ impl Refresh {
         )
     }
 
+    /// Registered textures seen to be written by the title.
+    pub(crate) fn written_now(&self) -> usize {
+        let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        g.values().filter(|e| e.bytes == Bytes::Written).count()
+    }
+
     /// Registered textures read on the card now.
     pub(crate) fn on_card_now(&self) -> usize {
         self.card.load(Relaxed)
@@ -318,12 +436,13 @@ impl Refresh {
 }
 
 impl Textures {
-    /// Asks the card which registered textures a heap slot names, for the
-    /// release hook's [`Refresh::due`]. On the audit thread, between passes
-    /// (every 50-250 ms): the hook runs under the submitter's lock and takes
-    /// no lock of the reverse map for this. A card that does not know leaves
-    /// the entries as they were, and a thread that never asks leaves them
-    /// named: refreshed, never stale.
+    /// Asks the card which registered textures a heap slot names, and looks at
+    /// their bytes, for the release hook's [`Refresh::due`]. On the audit
+    /// thread, between passes (every 50-250 ms): the hook runs under the
+    /// submitter's lock, takes no lock of the reverse map for this and reads
+    /// no BAR. A card that does not know leaves the entries as they were, and
+    /// a thread that never asks leaves them named and not looked at:
+    /// refreshed every frame, never stale.
     pub(super) fn class_c_refresh_ask(&self, card: &dyn TexCard) {
         let (ids, keys): (Vec<TextureId>, Vec<(TexKey, u64)>) = self
             .class_c_refresh
@@ -339,6 +458,8 @@ impl Textures {
             self.class_c_refresh
                 .set_named(ids.into_iter().zip(slots.into_iter().map(|n| n != 0)));
         }
+        self.class_c_refresh
+            .look(&|at, line| card.read_title(at, line));
     }
 }
 
@@ -384,7 +505,7 @@ mod tests {
 
     /// vk-shadow-angle: a texture in a permanent bindless slot is named once
     /// and sampled from then on. Its stamp ages out; it is refreshed for as
-    /// long as a slot names it.
+    /// long as a slot names it (every frame: no look at its bytes yet).
     #[test]
     fn class_c_refresh_keeps_a_slot_named_texture_whatever_its_stamp() {
         let f = Refresh::default();
@@ -414,6 +535,125 @@ mod tests {
         );
         f.set_named([(bindless, false), (gone, true)]);
         assert_eq!(ids(f.due(frame + 2, 1, old)), [7]);
+    }
+
+    /// The title's bytes as the looks read them: `f` of the address.
+    fn title(f: impl Fn(u64) -> u8) -> impl Fn(u64, &mut [u8]) -> bool {
+        move |at, line| {
+            for (i, b) in line.iter_mut().enumerate() {
+                *b = f(at + i as u64);
+            }
+            true
+        }
+    }
+
+    /// Run 2653: of the slot-named textures with an old stamp, the ones the
+    /// title keeps writing are refreshed every frame, the others in turns.
+    #[test]
+    fn class_c_refresh_written_every_frame_still_in_turns() {
+        let f = Refresh::default();
+        let (depth, table, glyphs, tiled) =
+            (TextureId(1), TextureId(2), TextureId(3), TextureId(4));
+        f.register(depth, r(0x1_0000, 55_552), true);
+        f.register(table, r(0x3_0000, 256), true);
+        f.register(glyphs, r(0x10_0000, 4 << 20), true);
+        f.register(tiled, r(0x90_0000, 4096), false);
+        let old = |ids: &[TextureId]| Some(vec![Some(1); ids.len()]);
+        let count = |from: u32, id: TextureId| {
+            (from..from + SLOT_INTERVAL)
+                .flat_map(|frame| f.due(frame, CPU_INTERVAL, old))
+                .filter(|&(got, _)| got == id)
+                .count() as u32
+        };
+        let first = f.due(1000, CPU_INTERVAL, old);
+        assert!(first.len() >= 3, "not looked at: fresh rather than stale");
+        // Not readable: still not known (the big one is never read: turns).
+        f.look(&|_, _| false);
+        let got: Vec<TextureId> = (f.due(1001, CPU_INTERVAL, old).into_iter())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(got, [depth, table]);
+        // The first look: nothing seen to change yet. The big one is not read.
+        let within = |at: u64| assert!(at < 0x4_0000, "{at:#x} read");
+        f.look(&title(|at| {
+            within(at);
+            7
+        }));
+        for (id, from) in [(depth, 1200), (table, 1320), (glyphs, 1440), (tiled, 1560)] {
+            assert_eq!(count(from, id), 1, "{id:?}: once a round");
+        }
+        assert_eq!(f.written_now(), 0);
+        // The next: one of them changed, in one of its lines.
+        f.look(&title(|at| {
+            within(at);
+            if (0x1_8000..0x1_9000).contains(&at) {
+                8
+            } else {
+                7
+            }
+        }));
+        assert_eq!(f.written_now(), 1);
+        assert_eq!(count(1680, depth), SLOT_INTERVAL, "every frame");
+        assert_eq!(count(1800, table), 1);
+        // No change since, and no longer looked at: it stays written.
+        f.look(&title(|at| {
+            assert!(at >= 0x3_0000, "{at:#x} read");
+            7
+        }));
+        assert_eq!(count(1920, depth), SLOT_INTERVAL);
+        // Until no slot names it.
+        f.set_named([(depth, false)]);
+        assert_eq!(count(2040, depth), 0);
+    }
+
+    /// A look reads lines over the whole texture and no byte past it.
+    #[test]
+    fn class_c_refresh_looks_stay_inside_the_texture() {
+        for len in [1u64, 64, 100, 256, 512, 1024, 4096, 55_552, LOOK_MAX] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let hash = look_at(r(0x1000, len), &|at, line| {
+                seen.borrow_mut().push((at, at + line.len() as u64));
+                true
+            });
+            assert!(hash.is_some());
+            let seen = seen.into_inner();
+            assert!(seen.iter().all(|&(a, b)| a >= 0x1000 && b <= 0x1000 + len));
+            assert!(seen.windows(2).all(|w| w[0].1 <= w[1].0), "{len}: apart");
+            assert_eq!(seen.len() as u64, (len / 64).clamp(1, LOOK_LINES));
+        }
+        assert_eq!(look_at(r(0, 64), &|_, _| false), None);
+    }
+
+    /// Every one has its turn once a round, no more than its share in one
+    /// frame; those read on the CPU over `cpu_interval` frames.
+    #[test]
+    fn class_c_refresh_turns_are_even() {
+        for (n, every) in [(0, 120), (1, 120), (49, 120), (300, 120), (5, 1), (7, 0)] {
+            let took: Vec<usize> = (960..960 + every.max(1))
+                .map(|f| turns(n, every, f))
+                .collect();
+            assert_eq!(took.iter().sum::<usize>(), n, "{n} over {every}");
+            let most = n.div_ceil(every.max(1) as usize);
+            assert!(took.iter().all(|&k| k <= most), "{n} over {every}");
+        }
+        let f = Refresh::default();
+        for id in 0..81 {
+            f.register(TextureId(id), r(u64::from(id) * 64, 64), id < 49);
+        }
+        f.look(&title(|_| 0));
+        let old = |ids: &[TextureId]| Some(vec![None; ids.len()]);
+        let mut last: BTreeMap<TextureId, u32> = BTreeMap::new();
+        for frame in 960..960 + 4 * SLOT_INTERVAL {
+            let got = f.due(frame, 40, old);
+            assert!(got.len() <= 2, "frame {frame}: {}", got.len());
+            for (id, _) in got {
+                let every = if id.0 < 49 { SLOT_INTERVAL } else { 40 };
+                if let Some(l) = last.insert(id, frame) {
+                    assert!((every - 1..=every + 1).contains(&(frame - l)), "{id:?}");
+                }
+            }
+        }
+        assert_eq!(last.len(), 81, "every one had its turn");
     }
 
     #[test]

@@ -767,6 +767,13 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Reads title memory at `at` (`class_c_refresh`'s looks); false when a
+    /// page of it is not readable now. Default: not readable.
+    fn read_title(&self, at: u64, to: &mut [u8]) -> bool {
+        let _ = (at, to);
+        false
+    }
+
     /// The textures xmem's maps and unmaps touched since the last call
     /// (`Engine::take_presence_changed`).
     fn take_presence_changed(&self) -> Vec<TextureId> {
@@ -998,6 +1005,9 @@ impl TexCard for BackendTexCard {
     }
     fn slots_naming(&self, keys: &[(TexKey, u64)]) -> Vec<u32> {
         crate::vkdesc::slots_naming(keys)
+    }
+    fn read_title(&self, at: u64, to: &mut [u8]) -> bool {
+        crate::title_mem::read_into(at as *const u8, to)
     }
     fn take_presence_changed(&self) -> Vec<TextureId> {
         self.backend.engine.take_presence_changed()
@@ -5454,6 +5464,7 @@ impl Textures {
                 excluded,
                 now = due.len(),
                 on_card = self.class_c_refresh.on_card_now(),
+                written = self.class_c_refresh.written_now(),
                 card_interval = class_c_refresh::CARD_INTERVAL,
                 cpu_interval = interval,
                 bar_copy_subs = tex::BAR_COPY_SUBS.load(Relaxed),
