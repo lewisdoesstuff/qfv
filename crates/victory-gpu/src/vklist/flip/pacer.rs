@@ -10,6 +10,8 @@
 //! flip two frames back), nothing else is stalled. A frame that overran its
 //! slot moves the schedule: the one after it gets a whole interval, never a
 //! short one to catch up (a refresh-rate swing on a variable-rate display).
+//! That is while frames come near the cap: well behind it a short frame is
+//! the title catching up, and holding it would only cost frame rate.
 //!
 //! The wait is a hybrid: a sleep until [`SPIN`] before the deadline (the
 //! process already asks for 1 ms timers; [`begin_fine_timer`] asks once more
@@ -21,6 +23,10 @@
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use victory_vk::present_pace::Rate;
+
+use crate::frame::{EVEN_FAR, EVEN_NEAR};
 
 /// The sleep stops this long before the deadline; the clock is spun on from
 /// there.
@@ -68,6 +74,9 @@ pub(super) struct FramePacer {
     interval: Duration,
     /// When the frame being paced should end; `None` before the first.
     next: Option<Instant>,
+    /// Whether frames come near the cap, and the first one's time.
+    rate: Rate,
+    first: Option<Instant>,
 }
 
 impl FramePacer {
@@ -75,6 +84,8 @@ impl FramePacer {
         Self {
             interval: Duration::from_secs_f64(1.0 / fps.clamp(MIN_FPS, MAX_FPS)),
             next: None,
+            rate: Rate::new(EVEN_FAR, EVEN_NEAR),
+            first: None,
         }
     }
 
@@ -89,9 +100,16 @@ impl FramePacer {
     /// again from `now`, however little late it is: the rate is at most the
     /// cap, and no frame is shorter than the cap's to make up for another.
     ///
-    /// `even` false (`VICTORY_EVEN_TICKS=0`): a frame late by under an interval
-    /// keeps the old grid, and the next one has only what is left of it.
+    /// `even` false (`VICTORY_EVEN_TICKS=0`), or frames well behind the cap: one
+    /// late by under an interval keeps the old grid, and the next one has only
+    /// what is left of it.
     pub(super) fn deadline(&mut self, now: Instant, even: bool) -> Option<Instant> {
+        let since = now.saturating_duration_since(*self.first.get_or_insert(now));
+        let at = Duration::from_secs(1) + since;
+        let near = self
+            .rate
+            .reaches(at.as_nanos() as u64, self.interval.as_nanos() as u64);
+        let even = even && near;
         let slot = self.next.filter(|&slot| now < slot);
         let from = match self.next {
             Some(slot) if now < slot || (!even && now - slot <= self.interval) => slot,
@@ -330,6 +348,23 @@ mod tests {
         // A 200 ms hitch: the same.
         assert_eq!(p.deadline(t0 + ms(250), true), None);
         assert_eq!(p.deadline(t0 + ms(252), true), Some(t0 + ms(275)));
+    }
+
+    /// Well behind the cap, a short frame after a long one is the title
+    /// catching up: held to what is left of the slot, not to a whole one.
+    #[test]
+    fn frames_that_do_not_reach_the_cap_are_not_evened() {
+        let mut p = FramePacer::new(40.0); // 25 ms
+        let mut old = FramePacer::new(40.0);
+        let mut now = Instant::now();
+        for i in 0..400u64 {
+            now += Duration::from_millis(if i % 4 == 3 { 18 } else { 36 });
+            let (even, stands) = (p.deadline(now, true), old.deadline(now, false));
+            // The first frames still count as near.
+            if i >= 100 {
+                assert_eq!(even, stands, "frame {i}");
+            }
+        }
     }
 
     #[test]

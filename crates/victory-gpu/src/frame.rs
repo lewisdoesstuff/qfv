@@ -11,6 +11,9 @@
 //! frame left of it (25 ms, then 8: on a variable-rate display a swing
 //! from 40 to 120 Hz). What was lost is made up a twentieth of a tick at a
 //! time ([`Clock::pay`]), so the title still averages its rate.
+//! Only while its frames come near the rate ([`Clock::near`]): slower ones
+//! that are uneven run into each other, a short one after a long one is the
+//! title catching up, and holding it costs frame rate for nothing.
 //! `VICTORY_EVEN_TICKS=0`: the clock stands, the next frame is short.
 //!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
@@ -20,6 +23,8 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use victory_vk::present_pace::Rate;
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
@@ -40,13 +45,46 @@ struct Clock {
     /// How far late frames moved the clock that is not made up yet, under
     /// one interval.
     debt: Duration,
+    /// How the waits that ended come, by event kind (as [`LAST`]).
+    rates: [Rate; KINDS],
 }
+
+/// Event kinds told apart: origin, vblank, flip and later ones.
+const KINDS: usize = 3;
+
+/// Frames this many ticks apart on average (smoothed) are too slow for even
+/// ticks, and near enough again. Frames of 18 ms +- 5 on a 60 Hz clock: held
+/// to it they take 0.7 ms more each, with these bounds 0.05.
+pub(crate) const EVEN_FAR: f64 = 1.10;
+pub(crate) const EVEN_NEAR: f64 = 1.05;
 
 /// The most of a tick one frame is shorter by to make up for a late one: a
 /// twentieth, 60 to 63 Hz.
 const PAY_SHARE: u32 = 20;
 
 impl Clock {
+    fn new(interval: Duration, first: u64) -> Clock {
+        Clock {
+            start: Instant::now(),
+            interval,
+            first,
+            debt: Duration::ZERO,
+            rates: [const { Rate::new(EVEN_FAR, EVEN_NEAR) }; KINDS],
+        }
+    }
+
+    /// A wait for `kind` that is to end began at `now` (ns): whether the
+    /// frames come near the clock's rate, so that its ticks are to be even.
+    fn near(&mut self, kind: u32, now: u64) -> bool {
+        let interval = self.interval.as_nanos() as u64;
+        let near = self.rates[(kind as usize).min(KINDS - 1)].reaches(now, interval);
+        if !near {
+            // Nothing to make up at a rate the title does not reach.
+            self.debt = Duration::ZERO;
+        }
+        near
+    }
+
     /// The next tick after `elapsed` (since `start`) and after `last`, and
     /// how long until it.
     fn next(&self, elapsed: Duration, last: u64) -> (u64, Duration) {
@@ -146,12 +184,7 @@ pub(crate) extern "system" fn set_interval(
         .map(|t| t.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-        debt: Duration::ZERO,
-    });
+    *clock() = Some(Clock::new(interval, first));
     S_OK
 }
 
@@ -173,7 +206,7 @@ pub(crate) fn current() -> u64 {
 
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
-static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static LAST: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
 fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
@@ -185,19 +218,15 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// must not let the next one end on the same tick).
 fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: SIXTIETH,
-        first: 0,
-        debt: Duration::ZERO,
-    });
+    let c = clock.get_or_insert_with(|| Clock::new(SIXTIETH, 0));
     let elapsed = c.start.elapsed();
     let last = last(kind).load(Ordering::Relaxed);
     let (tick, wait) = c.next(elapsed, last);
     if limit < wait {
         return (tick, wait);
     }
-    let even = crate::toggled!("VICTORY_EVEN_TICKS", on);
+    let near = c.near(kind, victory_vk::pace::clock_ns());
+    let even = near && crate::toggled!("VICTORY_EVEN_TICKS", on);
     // A blocking wait for an event that has happened since the last wait
     // for it ended (a frame took longer than a tick) ends at once, on the
     // tick that passed: sleeping on to the next one cost 17 ms of every
@@ -343,27 +372,29 @@ mod tests {
     }
 
     /// The frames' lengths (ms) for `work` ms of each: the clock's rules on
-    /// made-up time.
-    fn lengths(interval_ms: f64, work: &[f64]) -> Vec<f64> {
+    /// made-up time (`even` false: those of `VICTORY_EVEN_TICKS=0`).
+    fn lengths(interval_ms: f64, work: &[f64], even: bool) -> Vec<f64> {
         let ms = |x: f64| Duration::from_secs_f64(x / 1e3);
         let epoch = Instant::now() + Duration::from_secs(1000);
-        let mut c = Clock {
-            start: epoch,
-            interval: ms(interval_ms),
-            first: 0,
-            debt: Duration::ZERO,
-        };
+        let mut c = Clock::new(ms(interval_ms), 0);
+        c.start = epoch;
         let (mut now, mut last, mut out) = (epoch, 0, Vec::new());
         for w in work {
             let begun = now;
             now += ms(*w);
             let elapsed = now.saturating_duration_since(c.start);
             let (tick, wait) = c.next(elapsed, last);
+            let at = Duration::from_secs(1) + now.saturating_duration_since(epoch);
+            let even = c.near(ORIGIN, at.as_nanos() as u64) && even;
             if tick > last + 1 {
-                c.late(elapsed, tick - 1);
+                if even {
+                    c.late(elapsed, tick - 1);
+                }
                 last = tick - 1;
             } else {
-                c.pay();
+                if even {
+                    c.pay();
+                }
                 now += wait;
                 last = tick;
             }
@@ -378,7 +409,7 @@ mod tests {
         let mut work = vec![10.0; 40];
         work[10] = 25.0;
         let tick = 50.0 / 3.0;
-        let got = lengths(tick, &work);
+        let got = lengths(tick, &work, true);
         assert!(
             got[1..10].iter().all(|l| (l - tick).abs() < 0.01),
             "{got:?}"
@@ -395,7 +426,7 @@ mod tests {
     #[test]
     fn frames_slower_than_the_tick_are_never_held() {
         let work: Vec<f64> = (0..50).map(|i| 21.0 + f64::from(i % 5)).collect();
-        let got = lengths(50.0 / 3.0, &work);
+        let got = lengths(50.0 / 3.0, &work, true);
         for (l, w) in got.iter().zip(&work) {
             assert!((l - w).abs() < 0.01, "{l} for {w}");
         }
@@ -406,9 +437,24 @@ mod tests {
     fn uneven_frames_around_the_tick_keep_its_rate() {
         let work: Vec<f64> = (0..600).map(|i| 11.0 + f64::from(i * 7 % 10)).collect();
         let tick = 50.0 / 3.0;
-        let got = lengths(tick, &work);
+        let got = lengths(tick, &work, true);
         let mean = got.iter().sum::<f64>() / got.len() as f64;
         assert!(mean < tick * 1.02, "{mean}");
         assert!(got[1..].iter().all(|&l| l > tick * 0.949));
+    }
+
+    /// Frames slower than the tick and uneven, some shorter than it: they
+    /// take no longer than on a clock that stands.
+    #[test]
+    fn uneven_frames_slower_than_the_tick_lose_nothing() {
+        let work: Vec<f64> = (0..4000).map(|i| 13.0 + f64::from(i * 7 % 27)).collect();
+        let tick = 50.0 / 3.0;
+        assert!(work.iter().any(|w| *w < tick));
+        let mean = |even| {
+            let got = lengths(tick, &work, even);
+            got[500..].iter().sum::<f64>() / 3500.0
+        };
+        let (stands, even) = (mean(false), mean(true));
+        assert!((even - stands).abs() < 0.02, "{even} against {stands}");
     }
 }

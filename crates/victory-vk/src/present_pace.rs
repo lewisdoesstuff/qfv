@@ -117,21 +117,24 @@ impl Pacer {
     }
 }
 
-/// Whether the title's flips are near enough the cap to be held: well behind
-/// it none has a turn to wait for, and they go out as they would without it.
+/// Whether frames come near enough an interval for its rules: well behind it
+/// none has a turn to wait for, and they go as they would without it.
 ///
-/// Loose on purpose. Each change from held to not and back breaks the
+/// A flip's hold has loose bounds on purpose ([`FAR`], [`NEAR`]). Each change from held to not and back breaks the
 /// schedule: with a bound of 4% a drive at the edge of its cap (run 2609, 29.3
 /// of 30 fps) changed 140 times in 41 s, and the step from one interval to the
 /// next was 17 ms there against 3.5 between held flips. With these bounds the
 /// flips of three such runs change 0, 2 and 11 times in five laps. A flip that
 /// is late is not held anyway.
 #[derive(Debug)]
-struct Rate {
+pub struct Rate {
     last: u64,
-    /// The interval the title flips at, in caps, smoothed.
+    /// The time from one frame to the next, in intervals, smoothed.
     slow: f64,
     near: bool,
+    /// Let go when `slow` is over the first, and take up again under the other.
+    far_at: f64,
+    near_at: f64,
 }
 
 /// Let go when flips come this many intervals apart, and take up again.
@@ -139,16 +142,18 @@ const FAR: f64 = 1.25;
 const NEAR: f64 = 1.15;
 
 impl Rate {
-    const fn new() -> Rate {
+    pub const fn new(far_at: f64, near_at: f64) -> Rate {
         Rate {
             last: 0,
             slow: 1.0,
             near: true,
+            far_at,
+            near_at,
         }
     }
 
-    /// A flip call at `at`: whether they come near `interval`.
-    fn reaches(&mut self, at: u64, interval: u64) -> bool {
+    /// A frame at `at` (ns): whether they come near `interval`.
+    pub fn reaches(&mut self, at: u64, interval: u64) -> bool {
         let dt = at.saturating_sub(self.last) as f64;
         self.last = at;
         if dt >= STOP {
@@ -159,13 +164,13 @@ impl Rate {
             let one = (dt / interval as f64).min(2.0);
             self.slow += (one - self.slow) / 32.0;
         }
-        self.near = self.slow < if self.near { FAR } else { NEAR };
+        self.near = self.slow < if self.near { self.far_at } else { self.near_at };
         self.near
     }
 }
 
 static PACER: Mutex<Pacer> = Mutex::new(Pacer::new());
-static RATE: Mutex<Rate> = Mutex::new(Rate::new());
+static RATE: Mutex<Rate> = Mutex::new(Rate::new(FAR, NEAR));
 /// The cap's interval, ns (0: none).
 static CAP: AtomicU64 = AtomicU64::new(0);
 /// 0 off, 1 on, 2 not said (the environment's).
@@ -335,7 +340,7 @@ mod tests {
     /// The hold is for a cap the frames come near.
     #[test]
     fn vk_cpu_present_pace_only_while_the_cap_is_near() {
-        let (mut rate, mut at) = (Rate::new(), 5_000_000_000u64);
+        let (mut rate, mut at) = (Rate::new(FAR, NEAR), 5_000_000_000u64);
         assert!(run(&mut rate, &mut at, CAP, 50));
         // The card falls well behind: let go within two seconds.
         assert!(!run(&mut rate, &mut at, 34_000_000, 50));
@@ -350,7 +355,7 @@ mod tests {
     /// Frames at the edge of the cap, some of them long: held throughout.
     #[test]
     fn vk_cpu_present_pace_does_not_flicker_at_the_edge_of_the_cap() {
-        let (mut rate, mut at) = (Rate::new(), 5_000_000_000u64);
+        let (mut rate, mut at) = (Rate::new(FAR, NEAR), 5_000_000_000u64);
         let mut r = Rng(3);
         for i in 0..5000 {
             // 21 to 33 ms for a cap of 25, and every 30th one 70.
