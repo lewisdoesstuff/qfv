@@ -179,14 +179,25 @@ pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
 /// [`slots_naming`] snapshots each shard's key map above this many keys.
 const SLOTS_NAMING_SNAPSHOT_MIN: usize = 2048;
 
+/// The image null into `slot`, which [`Rev::let_key_go`] lets go of; the title
+/// range the slot pinned goes to `unpin` (unpinned after the locks).
+fn null_named(b: Option<&Backend>, slot: u32, unordered: bool, unpin: &mut Vec<Range>) {
+    let Some(b) = b else { return };
+    if let Ok(Some(old)) = b.heap.write_null(slot, image_kind(unordered)) {
+        unpin.push(old);
+    }
+    b.views.slot_cleared(slot);
+}
+
 /// The texture of `key` was released (`Drop for Resource`, step 3 of
 /// [`crate::vk_tex::Textures::release`]): its slots leave the reverse map at
 /// once, so a texture made later under the same key (the resource object's
 /// address is reused) never adopts them, and a swap's `repoint` of the key
-/// finds nothing. Every dropped slot is ALSO nulled in `b.heap` and removed
+/// finds nothing. Every such slot is first nulled in `b.heap` and removed
 /// from `b.views`'s index while holding all reverse-map shards so a concurrent
 /// `copy_views` cannot copy a dying image's descriptor into another slot
-/// between `forget_key` and `tex::retire` (runs 1463-1465 `DEVICE_LOST`).
+/// between `forget_key` and `tex::retire` (runs 1463-1465 `DEVICE_LOST`), and
+/// no null lands on what the slot is given next ([`Rev::let_key_go`]).
 pub(crate) fn forget_key(key: TexKey) {
     // V4: the card's image entries of the key die first.
     arch_a::img::forget_key(key);
@@ -199,16 +210,9 @@ pub(crate) fn forget_key(key: TexKey) {
     let mut dropped = 0usize;
     let mut unpin = Vec::new();
     for rev in all_shards.iter_mut().flatten() {
-        let slots = rev.drop_key_slots(&key);
-        dropped += slots.len();
-        if let Some(b) = b {
-            for (slot, unordered) in slots {
-                if let Ok(Some(old)) = b.heap.write_null(slot, image_kind(unordered)) {
-                    unpin.push(old);
-                }
-                b.views.slot_cleared(slot);
-            }
-        }
+        dropped += rev.let_key_go(&key, |slot, unordered| {
+            null_named(b, slot, unordered, &mut unpin)
+        });
     }
     drop(all_shards);
     if let Some(b) = b {
@@ -252,22 +256,17 @@ pub(crate) fn forget_key_to(old: TexKey, new: TexKey, t: &std::sync::Arc<VkTextu
             .iter()
             .filter_map(|&s| rev.by_slot.named(&s).map(|n| (s, n)))
             .collect();
-        rev.drop_key_slots(&old);
+        // Each slot keeps its entry until it is written ([`Rev::let_key_go`]):
+        // `set` moves it from `old` to `new`, a null takes it out.
         let held = rev.hold(&new);
         let live = table.lookup(&new).is_some_and(|a| a.id() == t.id());
         for (slot, n) in named {
-            let Some(b) = b else {
+            let (Some(b), true) = (b, live) else {
+                null_named(b, slot, n.unordered, &mut unpin);
+                rev.remove(slot);
                 nulled += 1;
                 continue;
             };
-            if !live {
-                if let Ok(Some(o)) = b.heap.write_null(slot, image_kind(n.unordered)) {
-                    unpin.push(o);
-                }
-                b.views.slot_cleared(slot);
-                nulled += 1;
-                continue;
-            }
             let mut o = None;
             let mut kept = false;
             let filled = fill_young(
@@ -345,16 +344,9 @@ pub(super) fn prune_shard(shard: usize) {
     let mut dropped = 0;
     for (k, id) in dead {
         if rev.by_key.get(&k).is_some_and(|e| e.id == id) {
-            let slots = rev.drop_key_slots(&k);
-            dropped += slots.len();
-            if let Some(b) = b {
-                for (slot, unordered) in slots {
-                    if let Ok(Some(old)) = b.heap.write_null(slot, image_kind(unordered)) {
-                        unpin.push(old);
-                    }
-                    b.views.slot_cleared(slot);
-                }
-            }
+            dropped += rev.let_key_go(&k, |slot, unordered| {
+                null_named(b, slot, unordered, &mut unpin)
+            });
         }
     }
     rev.prune_at = (rev.by_slot.len() * 2).max(512);
