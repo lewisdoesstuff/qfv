@@ -2530,10 +2530,6 @@ impl Shared {
         let back_ns = crate::pace::clock_ns();
         crate::list::card_gap::host(crate::list::card_gap::Host::PresentKhr, t_khr);
         drop(lk);
-        if let Some(t) = timing {
-            t.poll(op.swapchain, crate::cadence::times);
-        }
-        drop(sc);
         crate::cadence::sent(crate::cadence::Sent {
             id: chain.as_ref().map_or(0, |c| c.id()),
             flip: op.flip_ns,
@@ -2543,6 +2539,12 @@ impl Shared {
             hold,
             paced: op.paced,
         });
+        // After `sent`: a held flip's times can be back already. The swapchain
+        // is still ours (`sc`).
+        if let Some(t) = timing {
+            t.poll(op.swapchain, crate::cadence::times);
+        }
+        drop(sc);
         if let Some(p) = &op.pace {
             let p = if meter.is_none() {
                 crate::fg::Pace { batch: 0, ..*p }

@@ -335,8 +335,8 @@ fn with(f: impl FnOnce(&mut Meter)) {
     f(g.get_or_insert_with(Meter::default));
 }
 
-/// A present returned from the driver (the present thread, with no lock of
-/// the submitter's held).
+/// A present returned from the driver (the present thread; under the
+/// `swapchain` lock, and before its times are asked for).
 pub(crate) fn sent(s: Sent) {
     with(|m| {
         if m.since == 0 {
