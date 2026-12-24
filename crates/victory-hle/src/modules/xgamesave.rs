@@ -8,7 +8,11 @@
 //! from the previous version), flushed to disk, and one directory rename
 //! commits it (`v<N>`); the highest committed version is the container.
 //! A crash leaves the old version or the new one, never a mix; leftovers
-//! are removed on sight. Deleting a container renames it away first.
+//! are removed on sight. A version that is damaged all the same (a manifest
+//! that does not name this container, or a blob that is gone) never counts
+//! as newer than a whole one below it. Deleting a container renames it away
+//! first. Every way the process ends first lets submitted saves finish
+//! ([`finish_saves`]).
 //!
 //! Names are exact: a version's `manifest` holds the container's name, its
 //! display name and the blob names (blob `i` is the file `i`), so case,
@@ -93,6 +97,10 @@ fn jobs() -> std::sync::MutexGuard<'static, (u64, u64)> {
 /// Queues `job` behind every save queued before it.
 fn queue_save(job: Job) {
     let saver = SAVER.get_or_init(|| {
+        // Registered at the first save, so after the loader's own exit
+        // function, which ends every other thread: this one runs first.
+        // SAFETY: registers a function with the host CRT's exit table.
+        unsafe { atexit(finish_at_exit) };
         let (tx, rx) = mpsc::channel::<Job>();
         let spawned = std::thread::Builder::new()
             .name("victory-saves".into())
@@ -119,6 +127,47 @@ fn queue_save(job: Job) {
         jobs().1 += 1;
         JOB_DONE.notify_all();
     }
+}
+
+unsafe extern "C" {
+    fn atexit(f: extern "C" fn()) -> i32;
+}
+
+extern "C" fn finish_at_exit() {
+    finish_saves(FINISH_WITHIN);
+}
+
+/// How long the end of the process waits for saves the title submitted. A
+/// save is done within milliseconds, unless a virus scanner holds its files.
+pub(crate) const FINISH_WITHIN: Duration = Duration::from_secs(10);
+
+/// Waits, for up to `limit`, until every submitted save is done, those
+/// submitted meanwhile included; whether they all are. Called before the
+/// process ends: the save worker ends with it, and the title counts a
+/// submitted save as written once its suspend routines have returned.
+pub(crate) fn finish_saves(limit: Duration) -> bool {
+    let counts = jobs();
+    let waiting = counts.0 - counts.1;
+    if waiting == 0 {
+        return true;
+    }
+    tracing::info!(
+        waiting,
+        "game save: finishing saves before the process ends"
+    );
+    let (counts, _) = JOB_DONE
+        .wait_timeout_while(counts, limit, |c| c.1 < c.0)
+        .unwrap_or_else(|e| e.into_inner());
+    let lost = counts.0 - counts.1;
+    drop(counts);
+    if lost > 0 {
+        tracing::error!(
+            lost,
+            ?limit,
+            "game save: not finished before the process ends"
+        );
+    }
+    lost == 0
 }
 
 /// Waits until every save queued before now is done, then takes the save
@@ -242,9 +291,18 @@ fn version_number(file: &str) -> Option<u64> {
     (n > 0 && format!("v{n}") == file).then_some(n)
 }
 
-/// The names in version folder `dir`: container, display, blobs; `None` if
-/// its manifest is missing or does not parse.
-fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
+/// What a version folder holds: its names, and whether every blob is there.
+struct Loaded {
+    name: String,
+    display: String,
+    blobs: Vec<String>,
+    whole: bool,
+}
+
+/// Version folder `dir`; `None` if its manifest is missing, does not parse,
+/// or is not one [`commit`] wrote for this container (a file of zero bytes
+/// parses as empty names).
+fn load(dir: &Path) -> std::io::Result<Option<Loaded>> {
     let bytes = match patiently(|| std::fs::read(dir.join(MANIFEST))) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -255,7 +313,34 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
     };
     let blobs = names.split_off(2);
     let [name, display] = <[String; 2]>::try_from(names).expect("two names, checked by the parser");
-    Ok(Some((name, display, blobs)))
+    if !belongs(dir, &name) || blobs.iter().any(String::is_empty) {
+        return Ok(None);
+    }
+    let mut whole = true;
+    for i in 0..blobs.len() {
+        match patiently(|| std::fs::metadata(dir.join(i.to_string()))) {
+            Ok(blob) => whole &= blob.is_file(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => whole = false,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(Loaded {
+        name,
+        display,
+        blobs,
+        whole,
+    }))
+}
+
+/// Whether version folder `dir` lies in the folder of container `name`
+/// (in any case: a copied backup may change it, and the hash tells apart
+/// names that differ only in case).
+fn belongs(dir: &Path, name: &str) -> bool {
+    let own = container_dir(Path::new(""), name);
+    dir.parent()
+        .and_then(Path::file_name)
+        .zip(own.file_name())
+        .is_some_and(|(is, own)| is.eq_ignore_ascii_case(own))
 }
 
 /// Removes a version folder that is garbage (unfinished, or replaced by a
@@ -320,10 +405,12 @@ fn patiently_for<T>(
     }
 }
 
-/// The container's newest readable committed version, if any. Removes what
+/// The container's newest whole committed version, if any. Removes what
 /// a crash left: unfinished versions, and versions older than that one.
-/// An unreadable newer folder (a stray, or a broken manifest) is neither
-/// taken nor removed, and never costs the version below it. Removals are
+/// A damaged newer folder (a stray, a broken manifest, a blob that is gone)
+/// is neither taken nor removed, and never costs the version below it. If
+/// no version is whole, the newest with a readable manifest is taken, for
+/// the blobs it still has, and nothing is removed. Removals are
 /// best-effort ([`remove_stale`]): the newest readable version is the
 /// container whatever is left below it.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
@@ -345,21 +432,33 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     if committed.is_empty() {
         return Ok(None);
     }
+    let mut partial = None;
     for (at, &number) in committed.iter().enumerate() {
         let version = dir.join(format!("v{number}"));
-        let Some((name, display, blobs)) = load(&version)? else {
+        let Some(loaded) = load(&version)? else {
+            tracing::warn!(dir = %version.display(), "game save: a version without a valid manifest");
             continue;
         };
+        let whole = loaded.whole;
+        let found = Version {
+            dir: version,
+            highest,
+            name: loaded.name,
+            display: loaded.display,
+            blobs: loaded.blobs,
+        };
+        if !whole {
+            tracing::warn!(dir = %found.dir.display(), "game save: a version with a blob missing");
+            partial.get_or_insert(found);
+            continue;
+        }
         for old in &committed[at + 1..] {
             remove_stale(&dir.join(format!("v{old}")));
         }
-        return Ok(Some(Version {
-            dir: version,
-            highest,
-            name,
-            display,
-            blobs,
-        }));
+        return Ok(Some(found));
+    }
+    if partial.is_some() {
+        return Ok(partial);
     }
     // Versions exist but none reads: keep them all, and refuse.
     Err(std::io::Error::new(
@@ -1359,6 +1458,127 @@ mod tests {
             }
             assert!(seen.0 > 0 && seen.1 > 1, "{op}: {seen:?}");
         }
+    }
+
+    /// Run by the exit test in a child process; does nothing otherwise.
+    #[cfg(windows)]
+    #[test]
+    fn exit_child() {
+        let (Ok(root), Ok(how)) = (
+            std::env::var("VICTORY_SAVE_CHILD"),
+            std::env::var("VICTORY_SAVE_EXIT"),
+        ) else {
+            return;
+        };
+        queue_save(Box::new(move || {
+            // As when a virus scanner holds the files for a moment.
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(update(Path::new(&root), "one", &[("a", Some("new"))]), S_OK);
+        }));
+        match how.as_str() {
+            "exit" => crate::modules::kernel::exit(0),
+            "end" => crate::modules::lifecycle::end(),
+            how => panic!("unknown exit {how}"),
+        }
+    }
+
+    /// A save still on its way to the disk when the process ends is there
+    /// at the next start, whichever way the title ends.
+    #[cfg(windows)]
+    #[test]
+    fn a_submitted_save_outlives_the_process() {
+        for how in ["exit", "end"] {
+            let dir = tempfile::tempdir().unwrap();
+            let done = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::xgamesave::tests::exit_child"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env("VICTORY_SAVE_CHILD", dir.path())
+                .env("VICTORY_SAVE_EXIT", how)
+                .status()
+                .unwrap();
+            assert!(done.success(), "{how}: {done}");
+            let saved = Some(("one".into(), vec![("a".into(), "new".into())]));
+            assert_eq!(state(dir.path()), saved, "{how}");
+        }
+    }
+
+    /// The wait at exit ends with the last save, or at its limit.
+    #[test]
+    fn the_wait_for_saves_is_bounded() {
+        let (go, wait) = mpsc::channel::<()>();
+        queue_save(Box::new(move || {
+            let _ = wait.recv();
+        }));
+        assert!(!finish_saves(Duration::from_millis(30)));
+        drop(go);
+        assert!(finish_saves(Duration::from_secs(60)));
+    }
+
+    /// A damaged newest version is passed over: the whole one below it
+    /// stays, is what the title reads, and what the next save builds on.
+    #[test]
+    fn a_damaged_version_never_costs_the_good_one() {
+        let damages: [(&str, fn(&Path)); 6] = [
+            ("zeros", |v| {
+                std::fs::write(v.join(MANIFEST), [0; 8]).unwrap();
+            }),
+            ("many zeros", |v| {
+                std::fs::write(v.join(MANIFEST), [0; 64]).unwrap();
+            }),
+            ("a zeroed end", |v| {
+                let mut bytes = manifest("Slot", "two", &[]);
+                bytes.extend([0; 8]);
+                std::fs::write(v.join(MANIFEST), bytes).unwrap();
+            }),
+            ("another container's", |v| {
+                let bytes = manifest("Other", "two", &["a", "b"]);
+                std::fs::write(v.join(MANIFEST), bytes).unwrap();
+            }),
+            ("no manifest", |v| {
+                std::fs::remove_file(v.join(MANIFEST)).unwrap();
+            }),
+            ("a blob gone", |v| {
+                std::fs::remove_file(v.join("1")).unwrap();
+            }),
+        ];
+        for (what, damage) in damages {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            let first = [("a", Some("old a")), ("b", Some("old b"))];
+            assert_eq!(update(root, "one", &first), S_OK);
+            let dir = container_dir(root, "Slot");
+            let blobs = [("a", Source::Data(b"new a")), ("b", Source::Data(b"new b"))];
+            commit(&dir, 2, "Slot", "two", &blobs).unwrap();
+            damage(&dir.join("v2"));
+
+            assert_eq!(state(root), old_state(), "{what}");
+            assert!(dir.join("v1").is_dir(), "{what}: the good version is gone");
+            let listed = containers(root);
+            assert_eq!(listed, [("Slot".into(), dir.clone())], "{what}");
+
+            assert_eq!(update(root, "three", &[("a", Some("third"))]), S_OK);
+            let third = vec![("a".into(), "third".into()), ("b".into(), "old b".into())];
+            assert_eq!(state(root), Some(("three".into(), third)), "{what}");
+            assert!(dir.join("v3").is_dir(), "{what}");
+        }
+    }
+
+    /// With no whole version at all the title still gets the blobs that are
+    /// there, and can save again.
+    #[test]
+    fn a_lone_version_with_a_blob_gone_still_serves_the_others() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let blobs = [("a", Some("one")), ("b", Some("two"))];
+        assert_eq!(update(root, "one", &blobs), S_OK);
+        std::fs::remove_file(container_dir(root, "Slot").join("v1").join("1")).unwrap();
+        let c = Provider { root: root.into() }.container("Slot");
+        let a = read(&c, Some(vec!["a".into()])).unwrap();
+        assert_eq!(a, [("a".into(), b"one".to_vec())]);
+        assert_eq!(read(&c, Some(vec!["b".into()])), Err(NO_ACCESS));
+        assert_eq!(update(root, "two", &[("b", Some("new"))]), S_OK);
+        let whole = vec![("a".into(), "one".into()), ("b".into(), "new".into())];
+        assert_eq!(state(root), Some(("two".into(), whole)));
     }
 
     /// A file of an older version held by another program (a virus scanner,
