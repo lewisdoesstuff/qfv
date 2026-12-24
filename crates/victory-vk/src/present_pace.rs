@@ -11,7 +11,7 @@
 //! meanwhile (`Swapchain::present_ahead`), so a held flip does not hold the
 //! card's next work.
 //!
-//! **Only with a cap, and only while frames reach it** ([`Rate`]). Without
+//! **Only with a cap, and only while frames come near it** ([`Rate`]). Without
 //! one, holding each flip for the average interval made the presents twice as
 //! even (the step from one interval to the next 3.2 -> 1.8 ms) and the picture
 //! no more so: 3.1 and 3.3 ms by the kernel's own flips, for 6 ms more from
@@ -116,35 +116,55 @@ impl Pacer {
     }
 }
 
-/// Whether the title's flips reach the cap: slower ones have no turn to be
-/// held for, and go out as they would without it.
+/// Whether the title's flips are near enough the cap to be held: well behind
+/// it none has a turn to wait for, and they go out as they would without it.
+///
+/// Loose on purpose. Each change from held to not and back breaks the
+/// schedule: with a bound of 4% a drive at the edge of its cap (run 2609, 29.3
+/// of 30 fps) changed 140 times in 41 s, and the step from one interval to the
+/// next was 17 ms there against 3.5 between held flips. With these bounds the
+/// flips of three such runs change 0, 2 and 11 times in five laps. A flip that
+/// is late is not held anyway.
 #[derive(Debug)]
 struct Rate {
     last: u64,
-    /// The interval the title flips at, ns, smoothed.
-    period: f64,
+    /// The interval the title flips at, in caps, smoothed.
+    slow: f64,
+    near: bool,
 }
 
+/// Let go when flips come this many intervals apart, and take up again.
+const FAR: f64 = 1.25;
+const NEAR: f64 = 1.15;
+
 impl Rate {
-    /// A flip call at `at`: whether they come at `interval` (within 4%).
+    const fn new() -> Rate {
+        Rate {
+            last: 0,
+            slow: 1.0,
+            near: true,
+        }
+    }
+
+    /// A flip call at `at`: whether they come near `interval`.
     fn reaches(&mut self, at: u64, interval: u64) -> bool {
         let dt = at.saturating_sub(self.last) as f64;
         self.last = at;
-        if dt >= STOP || self.period == 0.0 {
+        if dt >= STOP {
             // The first one, or a stop: as if at the cap.
-            self.period = interval as f64;
+            (self.slow, self.near) = (1.0, true);
         } else {
-            self.period += (dt - self.period) / 8.0;
+            // One long frame counts for two at most.
+            let one = (dt / interval as f64).min(2.0);
+            self.slow += (one - self.slow) / 32.0;
         }
-        self.period < 1.04 * interval as f64
+        self.near = self.slow < if self.near { FAR } else { NEAR };
+        self.near
     }
 }
 
 static PACER: Mutex<Pacer> = Mutex::new(Pacer::new());
-static RATE: Mutex<Rate> = Mutex::new(Rate {
-    last: 0,
-    period: 0.0,
-});
+static RATE: Mutex<Rate> = Mutex::new(Rate::new());
 /// The cap's interval, ns (0: none).
 static CAP: AtomicU64 = AtomicU64::new(0);
 /// 0 off, 1 on, 2 not said (the environment's).
@@ -304,28 +324,41 @@ mod tests {
         assert_eq!(p.due(t, CAP), t);
     }
 
-    /// The hold is for a cap the frames reach.
+    fn run(rate: &mut Rate, at: &mut u64, dt: u64, n: usize) -> bool {
+        (0..n).fold(false, |_, _| {
+            *at += dt;
+            rate.reaches(*at, CAP)
+        })
+    }
+
+    /// The hold is for a cap the frames come near.
     #[test]
-    fn vk_cpu_present_pace_only_while_the_cap_is_reached() {
-        fn run(rate: &mut Rate, at: &mut u64, dt: u64, n: usize) -> bool {
-            (0..n).fold(false, |_, _| {
-                *at += dt;
-                rate.reaches(*at, CAP)
-            })
-        }
-        let mut rate = Rate {
-            last: 0,
-            period: 0.0,
-        };
-        let mut at = 5_000_000_000u64;
+    fn vk_cpu_present_pace_only_while_the_cap_is_near() {
+        let (mut rate, mut at) = (Rate::new(), 5_000_000_000u64);
         assert!(run(&mut rate, &mut at, CAP, 50));
-        // The card falls behind: let go within a few frames.
-        assert!(!run(&mut rate, &mut at, 31_000_000, 4));
-        assert!(!run(&mut rate, &mut at, 31_000_000, 50));
+        // The card falls well behind: let go within two seconds.
+        assert!(!run(&mut rate, &mut at, 34_000_000, 50));
+        assert!(!run(&mut rate, &mut at, 34_000_000, 200));
         // And back at the cap.
-        assert!(run(&mut rate, &mut at, CAP, 30));
-        // One long frame is not falling behind for good.
-        run(&mut rate, &mut at, 40_000_000, 1);
-        assert!(run(&mut rate, &mut at, CAP, 12));
+        assert!(run(&mut rate, &mut at, CAP, 50));
+        // A stop: afresh.
+        assert!(!run(&mut rate, &mut at, 40_000_000, 100));
+        assert!(run(&mut rate, &mut at, 2_000_000_000, 1));
+    }
+
+    /// Frames at the edge of the cap, some of them long: held throughout.
+    #[test]
+    fn vk_cpu_present_pace_does_not_flicker_at_the_edge_of_the_cap() {
+        let (mut rate, mut at) = (Rate::new(), 5_000_000_000u64);
+        let mut r = Rng(3);
+        for i in 0..5000 {
+            // 21 to 33 ms for a cap of 25, and every 30th one 70.
+            let ms = if i % 30 == 29 {
+                70.0
+            } else {
+                21.0 + r.next() * 12.0
+            };
+            assert!(run(&mut rate, &mut at, (ms * MS) as u64, 1), "frame {i}");
+        }
     }
 }
