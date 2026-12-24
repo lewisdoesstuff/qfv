@@ -260,6 +260,7 @@ mod release_hook;
 mod residency;
 mod reup_hash;
 mod shrunk;
+mod slot_named;
 mod source_log;
 mod stale;
 mod swap;

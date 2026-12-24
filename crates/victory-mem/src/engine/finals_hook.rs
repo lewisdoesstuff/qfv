@@ -3,7 +3,7 @@
 //! guard table, the registry and the verifier.
 
 use super::{Engine, ProtectAs, Vp, locked};
-use crate::finals::{Buffer, Class, Ended, Final, Lock, NotFinal, Windows, notify};
+use crate::finals::{Buffer, Class, Ended, Final, Lock, NotFinal, Windows, note_unlock, notify};
 use crate::guard::unit_mask;
 use crate::{PhysPage, PhysRange, Range};
 
@@ -301,8 +301,12 @@ impl Engine {
     /// `tex_unlock(lock)` is about to run: the end of a write window. The
     /// locked part of the buffer is final with a new generation if the lock
     /// was a seen write lock (mode 2), its last opener, on a buffer (not a
-    /// texture) whose memory it owns from the heap.
+    /// texture) whose memory it owns from the heap. A texture's Unmap, which
+    /// follows on this thread, is told whether the lock was to read only.
     pub fn wcheap_unlocking(&self, lock: Lock) {
+        if lock.resource.is_some_and(|r| r.texture()) {
+            note_unlock((lock.mode == 1).then_some(lock.ptr));
+        }
         if !crate::finals::wcheap_on() || lock.mode == 1 {
             // A read lock never opened an entry: it must not close one.
             return;
@@ -619,6 +623,32 @@ mod tests {
             e.finals.ended_count(Class::WcHeap, Ended::BufferReleased),
             1
         );
+    }
+
+    /// A texture's Unmap learns whether the lock it ends was to read only.
+    #[test]
+    fn a_texture_unlock_tells_the_unmap_of_a_read_lock() {
+        use crate::finals::take_read_unlock;
+        let (e, _) = rig(&[]);
+        let texture = Buffer {
+            mem_flags: 0x980,
+            ..buf(va(6, 0), 0)
+        };
+        let lock = |mode, resource| Lock {
+            ptr: va(6, 256),
+            size: 64,
+            mode,
+            resource: Some(resource),
+        };
+        e.wcheap_unlocking(lock(1, texture));
+        assert_eq!(take_read_unlock(), Some(va(6, 256)));
+        assert_eq!(take_read_unlock(), None, "for one Unmap");
+        e.wcheap_unlocking(lock(1, buf(va(6, 0), 64)));
+        assert_eq!(take_read_unlock(), None, "a buffer has none");
+        // A write lock's unlock leaves nothing of a read lock before it.
+        e.wcheap_unlocking(lock(1, texture));
+        e.wcheap_unlocking(lock(2, texture));
+        assert_eq!(take_read_unlock(), None);
     }
 
     #[test]

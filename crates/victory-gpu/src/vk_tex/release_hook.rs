@@ -9,7 +9,7 @@ use super::*;
 impl Textures {
     /// `class_c_refresh`: the sampled class C textures used lately, once a
     /// frame (the first release hook call of it), each over its whole
-    /// source. Textures gone from the table leave the set here. One the card
+    /// source; and, at every call, those the title wrote and unmapped. Textures gone from the table leave the set here. One the card
     /// copies out of the BAR every frame (`CARD_INTERVAL`); one whose BAR is
     /// read on the CPU at most every `cpu_interval()` frames
     /// (`CPU_INTERVAL`, or `VICTORY_VK_CLASS_C_REFRESH_INTERVAL`).
@@ -39,6 +39,7 @@ impl Textures {
                 now = due.len(),
                 on_card = self.class_c_refresh.on_card_now(),
                 written = self.class_c_refresh.written_now(),
+                unmapped = self.class_c_refresh.told_marks.load(Relaxed),
                 card_interval = class_c_refresh::CARD_INTERVAL,
                 cpu_interval = interval,
                 bar_copy_subs = tex::BAR_COPY_SUBS.load(Relaxed),

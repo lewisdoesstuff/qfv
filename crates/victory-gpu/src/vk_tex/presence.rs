@@ -255,8 +255,9 @@ impl Textures {
                 // Only a level that *became* present is the title asking: a
                 // texture a pressure shrink left below what is still mapped
                 // (`after < held` with `after == before`) grows back when it
-                // is used, through the stamp gate, never because its pages
-                // were looked at again.
+                // is used, through the stamp gate (a slot that names it is a
+                // use: `slot_named`), never because its pages were looked at
+                // again.
                 if after < before && r.presence_set.insert(id) {
                     r.presence_grow.push(id);
                     self.counts.presence_grows_queued.fetch_add(1, Relaxed);

@@ -22,6 +22,10 @@
 //!   first, one shrink per texture ([`ResidencyPolicy::pick_evictions`]). A
 //!   texture with dropped levels grows back when it is named again
 //!   ([`ResidencyPolicy::to_grow_among`]).
+//! - **Slots:** the backend knows which textures a descriptor slot names, however
+//!   long ago it was written. It asks about those of
+//!   [`ResidencyPolicy::slot_questions`], stamps the short ones anew and says
+//!   which no eviction may take ([`ResidencyPolicy::set_slotted`]).
 //!
 //! Internal mutex; every method `&self`.
 //!
@@ -43,7 +47,7 @@
 //! that is already tracked starts it over (nothing present, nothing
 //! resident).
 
-use crate::fxhash::FxHashMap as HashMap;
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -160,6 +164,11 @@ struct Inner {
     /// `Tex` and its level vector per texture (two to three cache misses
     /// each, under the policy's lock).
     shrinkable: HashMap<TextureId, Shrink>,
+    /// The tracked textures that hold some levels but not the finest, kept in
+    /// step as `shrinkable` is: what may have to grow.
+    short: HashSet<TextureId>,
+    /// The textures no eviction takes, because a slot names them.
+    slotted: HashSet<TextureId>,
 }
 
 /// A shrinkable texture's figures for [`ResidencyPolicy::pick_evictions`],
@@ -200,6 +209,7 @@ fn set_resident_locked(g: &mut Inner, t: TextureId, first: Option<u32>) {
         textures,
         total,
         shrinkable,
+        short,
         ..
     } = g;
     let Some(tex) = textures.get_mut(&t) else {
@@ -211,6 +221,11 @@ fn set_resident_locked(g: &mut Inner, t: TextureId, first: Option<u32>) {
     tex.resident_first = first;
     tex.resident_bytes = bytes;
     sync_shrinkable(shrinkable, t, tex);
+    if first.is_some_and(|f| f > 0) {
+        short.insert(t);
+    } else {
+        short.remove(&t);
+    }
 }
 
 /// Slots of the lock-free use table for ids past [`dense::CAP`] (WP-M17's
@@ -348,8 +363,11 @@ impl ResidencyPolicy {
         if let Some(old) = g.textures.insert(t, tex) {
             g.total -= old.resident_bytes;
         }
-        // Nothing resident yet: not shrinkable.
+        // Nothing resident yet: not shrinkable, not short of a level. A slot
+        // that named the id named another texture.
         g.shrinkable.remove(&t);
+        g.short.remove(&t);
+        g.slotted.remove(&t);
     }
 
     /// Stops tracking `t` (destroyed).
@@ -359,6 +377,32 @@ impl ResidencyPolicy {
             g.total -= old.resident_bytes;
         }
         g.shrinkable.remove(&t);
+        g.short.remove(&t);
+        g.slotted.remove(&t);
+    }
+
+    /// The textures for which it matters whether a slot names them: those
+    /// that hold fewer levels than wanted and, with `shrinkable`, those an
+    /// eviction could take levels from. By id.
+    pub fn slot_questions(&self, shrinkable: bool) -> Vec<TextureId> {
+        let g = self.lock();
+        let short = g.short.iter().filter(|t| {
+            let tex = g.textures.get(t);
+            tex.is_some_and(|tex| tex.wanted() < tex.resident_first && tex.wanted().is_some())
+        });
+        let more = shrinkable.then(|| g.shrinkable.keys());
+        let mut ids: Vec<TextureId> = short.chain(more.into_iter().flatten()).copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// The textures [`Self::pick_evictions`] leaves alone from now on, in
+    /// place of the last call's: a slot names each, so it is in use whatever
+    /// its stamp says.
+    pub fn set_slotted(&self, ids: Vec<TextureId>) {
+        let ids = ids.into_iter().collect();
+        self.lock().slotted = ids;
     }
 
     /// The title's bytes of `level` are now present (mapped and written) or
@@ -598,7 +642,8 @@ impl ResidencyPolicy {
     }
 
     /// Picks drops that free at least `bytes` (or everything allowed):
-    /// textures not used within `min_age` frames of `now`; from each, its
+    /// textures not used within `min_age` frames of `now`, and not named by a
+    /// slot as far as [`Self::set_slotted`] was told; from each, its
     /// finest levels one at a time down to (not including) the tail. Does not
     /// change state: the backend calls `set_resident` as it carries each out.
     ///
@@ -629,6 +674,9 @@ impl ResidencyPolicy {
         let mut eligible: Vec<(u64, u64, std::cmp::Reverse<TextureId>)> =
             Vec::with_capacity(g.shrinkable.len());
         for (&id, s) in &g.shrinkable {
+            if g.slotted.contains(&id) {
+                continue;
+            }
             let age = if let Some(last_used) = self.last_use_with(id, s.slow) {
                 let age = now.wrapping_sub(last_used);
                 if age < min_age || age > i32::MAX as u32 {
@@ -692,6 +740,60 @@ mod tests {
     /// every one of them is a candidate.
     fn grow(p: &ResidencyPolicy, since: u32, limit: usize) -> Vec<(TextureId, u32)> {
         p.to_grow_among(since, limit, &[T, U])
+    }
+
+    /// A texture a slot names is no eviction's, however old its stamp, until
+    /// the next answer, a new texture under its id or its end.
+    #[test]
+    fn what_a_slot_names_is_not_evicted() {
+        let p = ResidencyPolicy::new();
+        for t in [T, U] {
+            tracked(&p, t);
+            p.set_resident(t, Some(0));
+        }
+        p.stamp(&[T, U], 1);
+        let picked = || {
+            let all = p.pick_evictions(1000, 120, u64::MAX);
+            let mut ids: Vec<_> = all.into_iter().map(|e| e.texture).collect();
+            ids.dedup();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(picked(), [T, U]);
+        p.set_slotted(vec![T]);
+        assert_eq!(picked(), [U]);
+        p.set_slotted(vec![U]);
+        assert_eq!(picked(), [T]);
+        p.forget(U);
+        tracked(&p, U);
+        p.set_resident(U, Some(0));
+        assert_eq!(picked(), [T, U]);
+    }
+
+    /// What the backend asks its slots about: what is short of levels the
+    /// title has, and what could be shrunk.
+    #[test]
+    fn slot_questions_name_the_short_and_the_shrinkable() {
+        let p = ResidencyPolicy::new();
+        let ids = [1, 2, 3, 4, 5].map(TextureId);
+        let [whole, short, partly, tail, gone] = ids;
+        for t in ids {
+            tracked(&p, t);
+            p.set_present_levels(t, &[true; 5]);
+        }
+        p.set_resident(whole, Some(0));
+        p.set_resident(short, Some(1));
+        // The title has only the tail of this one: nothing to grow into.
+        p.set_present_levels(tail, &[false, false, false, true, true]);
+        p.set_resident(tail, Some(3));
+        p.set_resident(partly, Some(3));
+        p.set_resident(gone, Some(2));
+        p.forget(gone);
+        assert_eq!(p.slot_questions(false), [short, partly]);
+        assert_eq!(p.slot_questions(true), [whole, short, partly]);
+        p.set_resident(partly, Some(0));
+        p.set_resident(short, None);
+        assert_eq!(p.slot_questions(false), []);
     }
 
     /// [`ResidencyPolicy::set_present_levels`] is `target`, `set_present`
