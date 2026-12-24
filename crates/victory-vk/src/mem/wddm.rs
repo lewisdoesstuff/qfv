@@ -38,14 +38,15 @@
 //!
 //! The existing reclaim then makes the room, and VidMm brings the memory back
 //! by itself once there is some (runs 2586, 2590, 2597: within 6-20 s; not
-//! with 0.1-0.35 GB free). Runs 2606 and 2610, as 2600: the kept mips dropped
-//! and ~220 MB given up in 10 s, all back after 14 and 11 s.
+//! with 0.1-0.35 GB free). Runs 2606, 2610 and 2655, as 2600: the kept mips
+//! dropped and 170-220 MB given up in 10 s, all back after 14, 11 and 38 s.
 //!
 //! **What it can't do.** More than can be given up stays demoted (3.5 GB held:
 //! ~155 ms a frame, ~200 without this; runs 2644, 2641). And image memory
 //! given up stays on the card for `desc::tic_hold`'s 30 s, which is there
 //! against device losses and is left alone: ~0.5 GB of the kept mips' (2600,
-//! 2606, 2610, 2644).
+//! 2606, 2610, 2644, 2655). Where what goes at once is too little, that is how
+//! long a spill lasts: 2600 and 2655 were over as the 30 s were.
 //!
 //! **Tried and dropped: moving the demoted blocks ourselves** (made again on
 //! the card, copied, rebound). It was no faster in run 2603 than the figures
