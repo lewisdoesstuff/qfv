@@ -173,6 +173,13 @@ pub(super) fn convert(
                 return Err(format!("{stage:?} does not convert: {e}"));
             }
         };
+        if let Some(why) = victory_shader::ssa::take_refusal() {
+            let left = victory_shader::ssa::counts().1;
+            if left <= 25 {
+                let program = blake3::Hash::from_bytes(key.0).to_hex();
+                tracing::warn!(?stage, left, entry = %&program[..16], %why, "vk: a shader goes without the SSA passes");
+            }
+        }
         let ok = DIRECT_SPIRV_OK.fetch_add(1, Ordering::Relaxed) + 1;
         if ok == 1 || ok.is_multiple_of(200) {
             tracing::info!(direct_ok = ok, "vk: direct SPIR-V progress");

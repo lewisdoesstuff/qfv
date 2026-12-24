@@ -757,8 +757,10 @@ pub fn warm_vk(
     } else {
         String::new()
     };
+    // (what this warm translated; a shader the cache had says nothing)
+    let (through, left) = victory_shader::ssa::counts();
     Ok(format!(
-        "records {} (broken {}), asked: compute {} graphics {} created {}, refused {}, failed {}; {} already cached; shader libraries primed {} ({} already cached), {} shared, {} failed; {} threads; {} MB on disk; {:.1} s{stopped}\nvk time      {}",
+        "records {} (broken {}), asked: compute {} graphics {} created {}, refused {}, failed {}; {} already cached; shader libraries primed {} ({} already cached), {} shared, {} failed; {} threads; {} MB on disk; {:.1} s{stopped}\nvk ssa       {through} shaders translated through the SSA passes, {left} left without them\nvk time      {}",
         r.records,
         r.broken,
         r.compute,

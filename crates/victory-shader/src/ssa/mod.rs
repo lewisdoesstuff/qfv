@@ -21,6 +21,8 @@
 //! it, word for word; `-name,-name` turns single passes off ([`passes::Pass`]). Part of the SPIR-V
 //! cache's key ([`settings_key`]).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 #[cfg(test)]
 mod build;
 #[cfg(test)]
@@ -123,6 +125,30 @@ pub fn settings_key() -> String {
     key
 }
 
+/// Shaders that came through the passes since the start, and those left as the emitter made them
+/// because something was wrong ([`optimize`]). None count while the passes are off.
+static THROUGH: AtomicU64 = AtomicU64::new(0);
+static LEFT: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Why this thread's last shader was left as it was, until it is asked for.
+    static REFUSED: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
+/// Shaders that came through the passes since the start, and those left as they were.
+pub fn counts() -> (u64, u64) {
+    (
+        THROUGH.load(Ordering::Relaxed),
+        LEFT.load(Ordering::Relaxed),
+    )
+}
+
+/// Why the last shader this thread translated goes without the passes, if it does. The host asks
+/// after each translation and logs it: such a shader is right, only slower, so nothing else tells.
+pub fn take_refusal() -> Option<String> {
+    REFUSED.take()
+}
+
 /// Optimizes a shader as [`crate::emit_spirv`] wrote it. `marks` say what its instructions were
 /// made for ([`read::read_marked`]); `wave_size` is the subgroup size its pipeline requires.
 ///
@@ -143,12 +169,14 @@ pub fn optimize(words: Vec<u32>, marks: &[(usize, u32)], wave_size: Option<u32>)
             .unwrap_or_else(|_| Err("a pass panicked".into()))
     };
     match new {
-        Ok(new) => new,
+        Ok(new) => {
+            THROUGH.fetch_add(1, Ordering::Relaxed);
+            new
+        }
         Err(e) => {
             debug_assert!(false, "the SSA form: {e}");
-            #[cfg(feature = "diagnostics")]
-            eprintln!("victory-shader: a shader goes without the SSA passes: {e}");
-            let _ = e;
+            LEFT.fetch_add(1, Ordering::Relaxed);
+            REFUSED.set(Some(e));
             words
         }
     }
@@ -204,7 +232,12 @@ mod tests {
         // (an instruction of no meaning after the capabilities)
         let mut strange = words;
         strange.splice(7..7, [1 << 16 | 9999]);
+        take_refusal();
+        let left = counts().1;
         assert_eq!(optimize(strange.clone(), &[], Some(32)), strange);
+        // (and says so, once)
+        assert!(counts().1 > left);
+        assert!(take_refusal().is_some() && take_refusal().is_none());
     }
 
     #[test]
