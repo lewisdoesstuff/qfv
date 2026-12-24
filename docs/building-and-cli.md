@@ -101,6 +101,7 @@ Common switches:
 | `VICTORY_VK_VVL=1` | Khronos Vulkan validation layer (`VICTORY_VK_VVL_SYNC=1` and `VICTORY_VK_VVL_GPUAV=1` add extra checks) |
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | Stop translated shader loops after `n` iterations per lane |
 | `VICTORY_SHADER_RECONVERGE=0` | Do not ask the driver to keep a pixel's helper lanes in loops that wait for the first lane |
+| `VICTORY_SHADER_RAY_GUARD=0` | Give ray queries rays that Vulkan has no meaning for (not a number, or between two ends the wrong way round) as they are; without it they miss |
 | `VICTORY_WAVE_IDLE_LOOPS=0` | Let a console wave without a live lane into loops that only scalars end, where a wave64 program is run as two host waves |
 | `VICTORY_SHADER_SSA_IR=0` | Leave shaders as the SPIR-V emitter writes them, without the optimizing passes; `=-need,-hoist` turns single passes off (`flow`, `choose`, `number`, `need`, `retype`, `hoist`, `dead`). Works in release builds too; the shader cache keeps both apart |
 | `VICTORY_WAVE_LDS_SYNC=0` | Leave out the waits between the lanes of a console wave around thread-group memory, in groups that fit in one wave |

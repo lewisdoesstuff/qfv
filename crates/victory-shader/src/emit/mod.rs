@@ -141,6 +141,8 @@ mod quad_tests;
 #[cfg(test)]
 mod raw_cbv_tests;
 #[cfg(test)]
+mod ray_guard_tests;
+#[cfg(test)]
 mod rayquery_tests;
 mod readers;
 mod record_map;

@@ -19,16 +19,16 @@ const HOST: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
 );
 
 /// Everything made for one program or run, destroyed with it.
-struct Made<'d> {
+pub(super) struct Made<'d> {
     dev: &'d Device,
-    buffers: Vec<Buf>,
+    pub(super) buffers: Vec<Buf>,
     images: Vec<(vk::Image, vk::DeviceMemory)>,
     views: Vec<vk::ImageView>,
     samplers: Vec<vk::Sampler>,
     modules: Vec<vk::ShaderModule>,
     sets: Vec<vk::DescriptorSetLayout>,
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
 }
 
 impl Drop for Made<'_> {
@@ -75,7 +75,7 @@ struct Shape {
 }
 
 impl<'d> Made<'d> {
-    fn new(dev: &'d Device) -> Made<'d> {
+    pub(super) fn new(dev: &'d Device) -> Made<'d> {
         Made {
             dev,
             buffers: Vec::new(),
@@ -90,7 +90,7 @@ impl<'d> Made<'d> {
     }
 
     /// A mapped buffer of `size` bytes holding `words`, then zeros.
-    fn buffer(
+    pub(super) fn buffer(
         &mut self,
         size: usize,
         usage: vk::BufferUsageFlags,
@@ -171,7 +171,7 @@ impl<'d> Made<'d> {
     }
 
     /// The pipeline layout of `sets` and a push block of `push` bytes.
-    fn layout(&mut self, sets: &[vk::DescriptorType], push: u32) -> Result<(), String> {
+    pub(super) fn layout(&mut self, sets: &[vk::DescriptorType], push: u32) -> Result<(), String> {
         let d = &self.dev.device;
         for &ty in sets {
             let list = [
@@ -212,6 +212,31 @@ impl<'d> Made<'d> {
         let m = unsafe { self.dev.device.create_shader_module(&info, None) }.map_err(text)?;
         self.modules.push(m);
         Ok(m)
+    }
+
+    /// The compute pipeline of `words`, over the layout made before.
+    pub(super) fn compute(
+        &mut self,
+        words: &[u32],
+        flags: vk::PipelineCreateFlags,
+    ) -> Result<(), String> {
+        let mut robust = robustness(false);
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(self.module(words)?)
+            .name(c"main")
+            .with_robustness(&mut robust);
+        let info = [vk::ComputePipelineCreateInfo::default()
+            .flags(flags)
+            .stage(stage)
+            .layout(self.layout)];
+        // SAFETY: valid create info.
+        let p = unsafe {
+            let none = vk::PipelineCache::null();
+            self.dev.device.create_compute_pipelines(none, &info, None)
+        };
+        self.pipeline = p.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0];
+        Ok(())
     }
 }
 
@@ -288,22 +313,7 @@ impl Sampled {
         let mut made = Made::new(dev);
         let sets = [vk::DescriptorType::MUTABLE_EXT, vk::DescriptorType::SAMPLER];
         made.layout(&sets, root.push_bytes())?;
-        let mut robust = robustness(false);
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(made.module(words)?)
-            .name(c"main")
-            .with_robustness(&mut robust);
-        let info = [vk::ComputePipelineCreateInfo::default()
-            .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
-            .stage(stage)
-            .layout(made.layout)];
-        // SAFETY: valid create info.
-        let p = unsafe {
-            dev.device
-                .create_compute_pipelines(vk::PipelineCache::null(), &info, None)
-        };
-        made.pipeline = p.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0];
+        made.compute(words, vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)?;
         let push = root.push_bytes() as usize;
         Ok(Sampled { made, push })
     }

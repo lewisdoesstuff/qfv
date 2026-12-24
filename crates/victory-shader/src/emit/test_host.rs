@@ -3,12 +3,16 @@
 //! A suite lowers a program as the translator does and keeps its [`HostShader`]. The host finds
 //! the module that program was written from ([`module`]: `Shader::finish` leaves each one here,
 //! in tests only), has the direct emitter write its SPIR-V, as the game's backend does, and
-//! runs that. What the kit has no way to run (samplers, cubes, draws) is in [`vulkan`].
+//! runs that. What the kit has no way to run (samplers, cubes, draws) is in [`vulkan`], and ray
+//! queries in [`rays`].
 //!
 //! Card tests run only through a GPU lock (`VICTORY_GPU_LOCK=1`), one at a time: a [`Host`] is
 //! a turn on the card.
 
+mod rays;
 mod vulkan;
+
+pub use rays::Triangles;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -376,6 +380,20 @@ impl Host {
                 ..Default::default()
             },
         )
+    }
+
+    /// Runs a compute program with a ray query: see [`rays::trace`].
+    pub fn trace(
+        &self,
+        cs: &HostShader,
+        there: Triangles,
+        rays: &[u32],
+        words: usize,
+    ) -> Option<Vec<u32>> {
+        let out = rays::trace(&self.kit.dev, cs, there, rays, words);
+        let out = out.unwrap_or_else(|e| panic!("trace: {e}"));
+        self.checked();
+        out
     }
 
     /// The float controls the card has, as the backend tells the emitter

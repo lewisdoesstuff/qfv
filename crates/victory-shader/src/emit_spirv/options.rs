@@ -100,6 +100,9 @@ pub fn options_key() -> String {
     if reconverge() {
         k.push_str(" reconverge=1");
     }
+    if ray_guard() {
+        k.push_str(" ray-guard=1");
+    }
     // The passes over the finished program (`crate::ssa`): on by default; `=0` keeps every key.
     k.push_str(&crate::ssa::settings_key());
     k
@@ -209,6 +212,24 @@ pub fn reconverge() -> bool {
         && *ON.get_or_init(|| {
             std::env::var("VICTORY_SHADER_RECONVERGE").map_or(true, |v| v.trim() != "0")
         })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`ray_guard`], for its thread only.
+    pub(crate) static TEST_RAY_GUARD: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a ray that Vulkan has no meaning for (not finite, or between two ends the wrong way
+/// round) is made one that misses (`rayquery::guard`): on unless `VICTORY_SHADER_RAY_GUARD=0`.
+pub fn ray_guard() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAY_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SHADER_RAY_GUARD").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether native f16 may be on for some program (the switch, or any override).
