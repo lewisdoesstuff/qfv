@@ -1,7 +1,7 @@
 //! The card tests' device, title memory, heaps and the calls a title makes.
 
 use super::*;
-pub(super) use crate::test_card::{backend, in_vk, title, vvl_clean};
+pub(super) use crate::test_card::{backend, in_vk, in_vk_with, title, vvl_clean};
 
 // ---- through the vtables, on the card ----
 
@@ -166,6 +166,13 @@ const SPARE: u32 = 5000;
 #[track_caller]
 pub(super) fn shows(b: &Backend, slot: u32, (at, len): (u64, u64)) {
     let kind = kind_at(slot).expect("a slot that was written");
+    shows_buffer(b, slot, kind, (at, len));
+}
+
+/// [`shows`] for a slot whose `kind` the host does not know: one the card
+/// decodes.
+#[track_caller]
+pub(super) fn shows_buffer(b: &Backend, slot: u32, kind: NullKind, (at, len): (u64, u64)) {
     let address = b
         .resolve(&mut b.addr(), at, Some(len))
         .expect("title memory")

@@ -47,12 +47,96 @@ const SYNC_GRAIN: usize = 8;
 pub(super) static SYNC_PAGE_SPLIT: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Records [`look_again`] found written over behind their page's sync
+/// (since the last report).
+#[cfg(windows)]
+pub(super) static OVERTAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How often [`look_again`] reads a page before the next sync takes it.
+#[cfg(windows)]
+const LOOKS: usize = 4;
+
+/// Whether the ring's sync reads `p` again anyway: our own stores and the
+/// title's builders mark a ring page after its bytes.
+#[cfg(windows)]
+fn in_ring(p: &SyncPage) -> bool {
+    crate::vram_home::vk_ring_bounds().is_some_and(|(start, end)| p.from >= start && p.to <= end)
+}
+
+/// The second look at page `p`, whose records the heaps now show as `synced`
+/// (its bytes, frozen before they were written one by one).
+///
+/// Title threads make views meanwhile. A `Create*View` stores its record past
+/// the CPU watch, so nothing marks the page, and writes its descriptor at once:
+/// if that came between the freezing and the slot's write here, the older
+/// record has won, and nothing would look at the page again. So every record
+/// that is another one now is written once more, whatever its slot says it saw
+/// last, until a look finds the bytes that were written. The title stores a
+/// record before its descriptor: one this look still misses gets its
+/// descriptor after everything written here.
+#[cfg(windows)]
+fn look_again(p: &SyncPage, mut synced: Vec<u8>) {
+    // SAFETY: as in `sync_pages`, whose caller holds the heap list.
+    let heap = unsafe { &*(p.at as *const Heap) };
+    let mut now = vec![0u8; synced.len()];
+    for _ in 0..LOOKS {
+        // What was written here is out before the bytes are read.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if !read_heap_bytes(p.from, &mut now) {
+            break;
+        }
+        let slots = changed_slots(p.from, p.to, p.start as usize, p.step, heap.desc.count);
+        let mut n = 0;
+        for (index, words) in overtaken(&synced, &now, p, slots) {
+            crate::vkdesc::mirror_words(heap, index, words);
+            n += 1;
+        }
+        if n == 0 {
+            return;
+        }
+        OVERTAKEN.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        crate::vkdesc::bindless::mirror_page(p.from, &now);
+        std::mem::swap(&mut synced, &mut now);
+    }
+    // Unreadable now, or written faster than read: the next sync's.
+    keep_for_retry(p.at, p.from, p.to);
+}
+
+/// The `slots` of `p` whose record differs between `was` and `is` (the bytes
+/// of `p`), with the words it has in `is`. As in the sync, a record cut by the
+/// page's ends is the other page's.
+#[cfg(windows)]
+pub(super) fn overtaken<'a>(
+    was: &'a [u8],
+    is: &'a [u8],
+    p: &SyncPage,
+    slots: std::ops::Range<u64>,
+) -> impl Iterator<Item = (u32, [u32; 3])> + 'a {
+    let (start, step, from) = (p.start, p.step, p.from);
+    slots.filter_map(move |index| {
+        let off = ((start + index * step) as usize).checked_sub(from)?;
+        let at = off..off + step as usize;
+        let words = |bytes: &[u8]| -> Option<[u32; 3]> {
+            let (words, _) = bytes.get(at.clone())?.as_chunks::<4>();
+            Some(std::array::from_fn(|i| u32::from_le_bytes(words[i])))
+        };
+        let is = words(is)?;
+        (words(was)? != is).then_some((index as u32, is))
+    })
+}
+
+/// Runs between the reading of a page and the writing of its records, once
+/// (what a title thread does then).
+#[cfg(test)]
+pub(crate) static MEANWHILE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
 /// The records of `pages` handed to [`crate::vkdesc::sync_page_fast`].
 #[cfg(windows)]
 pub(super) fn sync_pages(pages: &[SyncPage]) {
     // vk-desc-micro-opt: one write-combined batch over the run's pages
     // (`VICTORY_VK_DESC_WC_RUN`), settled when this returns.
-    let _wc_run = crate::vkdesc::wc_run();
+    let wc_run = crate::vkdesc::wc_run();
     // Wave 31 (`VICTORY_VK_W31_DESC_OPT`): the page buffer is this thread's,
     // kept from call to call, not 4 KiB zeroed on the stack each call (WPR
     // 2160: ~5% of the page sync's time was that `memset`, its lines cold).
@@ -78,6 +162,8 @@ pub(super) fn sync_pages(pages: &[SyncPage]) {
     let (mut read_ns, mut unch_ns, mut chg_ns, mut unch_n, mut chg_n) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut mirrored = false;
+    // The pages to look at again ([`look_again`]), as they were read.
+    let mut again: Vec<(&SyncPage, Vec<u8>)> = Vec::new();
     for p in pages {
         // SAFETY: registered heaps are live (removed when dropped); the
         // caller holds the list's read lock until every page is done.
@@ -105,6 +191,13 @@ pub(super) fn sync_pages(pages: &[SyncPage]) {
             // card-claimed page: claimed=432 in runs 1133/1134).
             keep_for_retry(p.at, from, to);
             continue;
+        }
+        if !in_ring(p) {
+            again.push((p, page_bytes.to_vec()));
+        }
+        #[cfg(test)]
+        if let Some(f) = MEANWHILE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            f();
         }
         // T3.1: `t251`'s copy of the view heap gets the bytes just read
         // (nothing with the switch off or the heap in the ring's VRAM).
@@ -211,6 +304,11 @@ pub(super) fn sync_pages(pages: &[SyncPage]) {
     // Wave 31: the buffer back for this thread's next run.
     if kept.is_some() {
         let _ = SYNC_BUF.try_with(|c| c.set(kept));
+    }
+    // The run's batched stores land first: a second look is at what is out.
+    drop(wc_run);
+    for (p, synced) in again {
+        look_again(p, synced);
     }
 }
 

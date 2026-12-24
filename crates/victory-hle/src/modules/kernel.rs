@@ -262,6 +262,7 @@ pub extern "C" fn exit(code: i32) -> ! {
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title aborts");
+    super::xgamesave::finish_saves(super::xgamesave::FINISH_WITHIN);
     host::abort()
 }
 
@@ -269,12 +270,14 @@ pub extern "C" fn abort() -> ! {
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title calls terminate");
+    super::xgamesave::finish_saves(super::xgamesave::FINISH_WITHIN);
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     tracing::error!(from = %host::callers(), "title passed an invalid parameter");
+    super::xgamesave::finish_saves(super::xgamesave::FINISH_WITHIN);
     host::abort()
 }
 
@@ -307,6 +310,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
+        super::xgamesave::finish_saves(super::xgamesave::FINISH_WITHIN);
     }
     host::terminate_process(process, code)
 }

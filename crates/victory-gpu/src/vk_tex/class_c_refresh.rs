@@ -46,6 +46,12 @@
 //! [`SLOT_INTERVAL`] frames ([`turns`]). A big one (the glyph cache) is not
 //! looked at and always takes turns: drawing text from it stamps it.
 //!
+//! **The title says when it has written one**: it maps a texture for the CPU
+//! and unmaps it again (`ID3D12Resource::Unmap`, [`title_wrote`]). A texture
+//! whose bytes it unmapped is refreshed at the next release that uses it,
+//! whatever its turn, its [`interval`] or what the looks say. The looks and
+//! the turns stay for writes nobody announces.
+//!
 //! How the upload re-reads one decides how often: a LINEAR texture (the
 //! glyph cache) whose bytes lie in a placed BAR arena is copied on the card
 //! (`victory_vk::tex`'s class C branch: a `vkCmdCopyBuffer` out of the
@@ -68,7 +74,7 @@
 use std::collections::BTreeMap;
 use std::hash::Hasher as _;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use victory_mem::{Range, TextureId};
 
@@ -185,6 +191,14 @@ pub(crate) fn interval(card: bool, cpu_interval: u32) -> u32 {
     }
 }
 
+/// The title unmapped a texture resource over `at`, having written it
+/// (`ID3D12Resource::Unmap`, on the title's thread): the textures made from
+/// those bytes are stale. By address, since the title's views go through
+/// other resource objects over the same memory.
+pub(crate) fn title_wrote(at: Range) {
+    super::global().class_c_refresh.wrote(at);
+}
+
 /// What the audit thread's looks say of a texture's title bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Bytes {
@@ -209,6 +223,8 @@ struct Entry {
     /// slot written since that answer).
     named: bool,
     bytes: Bytes,
+    /// The title unmapped its bytes since its last refresh ([`title_wrote`]).
+    wrote: bool,
 }
 
 /// The registered textures and the counters (a field of `Textures`).
@@ -221,6 +237,11 @@ pub(crate) struct Refresh {
     n: AtomicUsize,
     /// The frame [`Refresh::due`] last ran for, + 1 (0: never).
     ran: AtomicU32,
+    /// An entry was marked ([`Refresh::wrote`]) since [`Refresh::due`] last
+    /// looked.
+    told: AtomicBool,
+    /// Entries [`Refresh::wrote`] marked (all time).
+    pub(crate) told_marks: AtomicU64,
     pub(crate) marks: AtomicU64,
     pub(crate) bytes: AtomicU64,
     pub(crate) excluded: AtomicU64,
@@ -245,6 +266,7 @@ impl Refresh {
             card,
             named: true,
             bytes: Bytes::Unknown,
+            wrote: false,
         };
         match g.insert(id, entry) {
             Some(old) if old.card => {
@@ -289,6 +311,33 @@ impl Refresh {
         if self.remove(&mut g, id) {
             self.excluded.fetch_add(1, Relaxed);
         }
+    }
+
+    /// The title wrote its memory `at` and unmapped it: every registered
+    /// texture with bytes there is refreshed when next used.
+    pub(crate) fn wrote(&self, at: Range) {
+        if self.n.load(Relaxed) == 0 {
+            return;
+        }
+        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let mut marked = 0;
+        for e in g.values_mut() {
+            if e.hull.intersect(&at).is_some() {
+                e.wrote = true;
+                marked += 1;
+            }
+        }
+        if marked > 0 {
+            self.told_marks.fetch_add(marked, Relaxed);
+            self.told.store(true, Relaxed);
+        }
+    }
+
+    /// Whether `id` waits for a refresh the title's Unmap asked for.
+    #[cfg(test)]
+    pub(crate) fn is_told(&self, id: TextureId) -> bool {
+        let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(&id).is_some_and(|e| e.wrote)
     }
 
     /// The registered textures.
@@ -338,14 +387,16 @@ impl Refresh {
         }
     }
 
-    /// Once per `frame` (the first call in it; later calls return nothing):
-    /// the registered textures to re-upload in full. `last_uses` gives each
+    /// Once per `frame` (the first call in it): the registered textures to
+    /// re-upload in full. Later calls return only those in use that the title
+    /// has said it wrote since ([`Refresh::wrote`]). `last_uses` gives each
     /// id's last use frame (`None` for the whole answer: residency off, all
     /// count as used). Those used lately, and those a heap slot names
     /// (`Entry::named`) that the title keeps writing (or may: not looked at
     /// yet), unless refreshed less than their [`interval`] ago (one read on
     /// the CPU: `cpu_interval` frames); then the [`turns`] of the others a
-    /// slot names, the longest waiting first.
+    /// slot names, the longest waiting first. One the title said it wrote is
+    /// due as soon as it is in use, and keeps its mark until then.
     pub(crate) fn due(
         &self,
         frame: u32,
@@ -356,11 +407,17 @@ impl Refresh {
             return Vec::new();
         }
         let tag = frame.wrapping_add(1);
-        if self.ran.swap(tag, Relaxed) == tag {
+        let first = self.ran.swap(tag, Relaxed) != tag;
+        let told = self.told.swap(false, Relaxed);
+        if !first && !told {
             return Vec::new();
         }
         let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        let ids: Vec<TextureId> = g.keys().copied().collect();
+        let ids: Vec<TextureId> = g
+            .iter()
+            .filter(|(_, e)| first || e.wrote)
+            .map(|(&id, _)| id)
+            .collect();
         let uses = last_uses(&ids);
         let by_slot = named_on();
         let mut out = Vec::new();
@@ -386,7 +443,10 @@ impl Refresh {
                 0 => u32::MAX,
                 l => frame.wrapping_sub(l - 1),
             };
-            if !stamped && (!e.card || matches!(e.bytes, Bytes::Still(_))) {
+            if std::mem::take(&mut e.wrote) {
+                e.last = tag;
+                out.push((*id, e.hull));
+            } else if !stamped && (!e.card || matches!(e.bytes, Bytes::Still(_))) {
                 waiting[usize::from(e.card)].push((age, *id));
             } else if age >= interval(e.card, cpu_interval) {
                 e.last = tag;
@@ -600,6 +660,55 @@ mod tests {
         // Until no slot names it.
         f.set_named([(depth, false)]);
         assert_eq!(count(2040, depth), 0);
+    }
+
+    /// What the title unmapped is due at the next release that uses it: also
+    /// in a frame whose turns were given out, for one that takes turns, for one
+    /// too big to be looked at and for one read on the CPU. Once.
+    #[test]
+    fn class_c_refresh_takes_what_the_title_unmapped_at_once() {
+        let f = Refresh::default();
+        let (still, big, tiled, other) = (TextureId(1), TextureId(2), TextureId(3), TextureId(4));
+        f.register(still, r(0x1_0000, 0x1000), true);
+        f.register(big, r(0x10_0000, 4 << 20), true);
+        f.register(tiled, r(0x90_0000, 0x1000), false);
+        f.register(other, r(0xa0_0000, 0x1000), true);
+        f.look(&title(|_| 7));
+        let old = |ids: &[TextureId]| Some(vec![Some(1); ids.len()]);
+        let ids = |v: Vec<(TextureId, Range)>| v.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        // Everything has had a refresh, so a turn now is one of the round's.
+        for frame in 1000..1000 + SLOT_INTERVAL {
+            f.due(frame, CPU_INTERVAL, old);
+        }
+        let mut taken = [0; 5];
+        for frame in 1120..1120 + SLOT_INTERVAL {
+            assert!(f.due(frame, CPU_INTERVAL, old).len() <= 2);
+            // The title writes after the frame's first release: the first
+            // byte, the last one, all of it and past both ends.
+            f.wrote(r(0x1_0000, 1));
+            f.wrote(r(0x10_0000 + (4 << 20) - 1, 64));
+            f.wrote(r(0x8f_0000, 0x2_0000));
+            // Memory beside them.
+            f.wrote(r(0x1_1000, 0x1000));
+            for id in ids(f.due(frame, CPU_INTERVAL, old)) {
+                taken[id.0 as usize] += 1;
+            }
+            assert!(f.due(frame, CPU_INTERVAL, old).is_empty(), "taken once");
+        }
+        assert_eq!(taken, [0, SLOT_INTERVAL, SLOT_INTERVAL, SLOT_INTERVAL, 0]);
+
+        // Written while no slot names it: due once one does.
+        f.set_named([(still, false)]);
+        f.wrote(r(0x1_0000, 0x1000));
+        assert!(!ids(f.due(2000, CPU_INTERVAL, old)).contains(&still));
+        assert!(f.is_told(still));
+        f.set_named([(still, true)]);
+        assert!(ids(f.due(2001, CPU_INTERVAL, old)).contains(&still));
+        assert!(!f.is_told(still));
+        // One the card wrote is out of the set: its bytes are not title bytes.
+        f.exclude(still);
+        f.wrote(r(0x1_0000, 0x1000));
+        assert!(!ids(f.due(2002, CPU_INTERVAL, old)).contains(&still));
     }
 
     /// A look reads lines over the whole texture and no byte past it.

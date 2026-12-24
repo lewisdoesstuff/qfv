@@ -282,6 +282,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
     match lock(&CONTEXTS).take() {
         Some(arrays) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
+            lock(&CARRIED).clear();
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -307,17 +308,24 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //    9: read block (0-4).
 // Titles read back only the write block, "writable" and the read block,
 // and take whatever lies between read and write.
-// shortcut: each enabled context decodes from a cold state and the overlap
-// buffer is ignored (titles copy it between consecutive contexts of one
-// voice); keep decoder state there if a title's seams turn out audible.
+//
+// A frame's first half is mixed with the second half of the frame before. The
+// hardware keeps that half in the overlap buffer (512 bytes) between frames,
+// and a title carries it from wave to wave: a sound queued in pieces has a
+// context for each, and when one is played out the title copies its overlap
+// buffer into the next one's, disables it and enables the next. A sound that
+// starts has a zeroed buffer. Our decoder keeps more than would fit, so the
+// buffer holds a name for it ([`name_overlap`]): the voice whose buffer names
+// a disabled one goes on with that one's decoder ([`CARRIED`]).
 
 use victory_formats::xma;
 
 /// The XMA decoder's volume, for sizing its cost (reaudit 12-01): since the
 /// last line, frames decoded (mono, stereo), samples out per channel, and
 /// microseconds decoding. A line about every 5 s: "xma decoder per second".
-static XMA_COUNTS: [std::sync::atomic::AtomicU64; 5] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Then CPU cycles, and voices that went on from another ([`CARRIED`]).
+static XMA_COUNTS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// `cycles`: the decoder thread's CPU cycles in the decode (Wave 20B).
 fn xma_count(channels: usize, samples: usize, took: std::time::Duration, cycles: u64) {
@@ -335,15 +343,16 @@ fn xma_count(channels: usize, samples: usize, took: std::time::Duration, cycles:
     }
     *since = Some(std::time::Instant::now());
     drop(since);
-    let c = [0, 1, 2, 3, 4].map(|i| XMA_COUNTS[i].swap(0, Relaxed) as f64 / secs);
+    let c = [0, 1, 2, 3, 4, 5].map(|i| XMA_COUNTS[i].swap(0, Relaxed) as f64 / secs);
     tracing::info!(
-        "xma decoder per second (VICTORY_XMA_TABLES={}): {:.0} frames ({:.0} mono, {:.0} stereo), {:.2} s of audio decoded (channel-seconds at 48 kHz), {:.1} ms decoding",
+        "xma decoder per second (VICTORY_XMA_TABLES={}): {:.0} frames ({:.0} mono, {:.0} stereo), {:.2} s of audio decoded (channel-seconds at 48 kHz), {:.1} ms decoding, {:.1} voices going on from another",
         u8::from(victory_gpu::xma_tables()),
         c[0] + c[1],
         c[0],
         c[1],
         c[2] / 48_000.0,
-        c[3] / 1000.0
+        c[3] / 1000.0,
+        c[5]
     );
     let s = XMA_CACHE.take_stats();
     let all = (s.hits + s.misses).max(1) as f64;
@@ -378,7 +387,44 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
+/// Bytes of a context's overlap buffer.
+const OVERLAP_BYTES: usize = 0x200;
+
+/// What a disabled voice leaves for the one that goes on from it.
+struct Carried {
+    name: u64,
+    /// The context's sample rate field.
+    rate: u32,
+    decoder: xma::Decoder,
+    follow: chain::Follow,
+}
+
+/// The voices disabled last. The title enables the next wave's context in its
+/// next update, so few are ever waited for.
+static CARRIED: Mutex<VecDeque<Carried>> = Mutex::new(VecDeque::new());
+const CARRIED_MOST: usize = 64;
+
+/// The name in an overlap buffer, if one of ours: a title's buffer holds zeros
+/// or a copy of one of these.
+fn overlap_name(buffer: &[u8]) -> Option<u64> {
+    let word = |i: usize| buffer.get(i * 8..i * 8 + 8)?.try_into().ok();
+    let [mark, name, check] = [word(0)?, word(1)?, word(2)?].map(u64::from_le_bytes);
+    (mark == OVERLAP_MARK && check == !name).then_some(name)
+}
+
+/// Puts `name` into an overlap buffer.
+fn name_overlap(buffer: &mut [u8], name: u64) {
+    let words = [OVERLAP_MARK, name, !name];
+    for (to, w) in buffer.chunks_exact_mut(8).zip(words) {
+        to.copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+const OVERLAP_MARK: u64 = u64::from_le_bytes(*b"overlap:");
+
 struct Voice {
+    /// In its overlap buffer: what the title copies to the next wave's.
+    name: u64,
     decoder: Option<xma::Decoder>,
     /// The decoder's place in the decode cache (Wave 20B, [`chain`]).
     follow: chain::Follow,
@@ -481,9 +527,32 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        static NAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let name = NAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut before = None;
+        if let Some(overlap) = heap_bytes(context.get(8), OVERLAP_BYTES) {
+            before = overlap_name(overlap).and_then(|n| {
+                let mut carried = lock(&CARRIED);
+                let at = carried.iter().rposition(|c| c.name == n)?;
+                carried.remove(at)
+            });
+            name_overlap(overlap, name);
+        }
+        // Another format has nothing to mix with this one's frames.
+        let before = before.filter(|c| {
+            c.rate == context.field(1, 27, 2) && c.decoder.channels() == context.channels()
+        });
+        if before.is_some() {
+            XMA_COUNTS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let (decoder, follow) = before.map_or_else(
+            || (None, chain::Follow::default()),
+            |c| (Some(c.decoder), c.follow),
+        );
         *slot = Some(Voice {
-            decoder: None,
-            follow: chain::Follow::default(),
+            name,
+            decoder,
+            follow,
             pcm: VecDeque::new(),
             frame: Vec::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
@@ -527,6 +596,18 @@ impl Xma {
             input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        if let Some(decoder) = voice.decoder {
+            let mut carried = lock(&CARRIED);
+            if carried.len() >= CARRIED_MOST {
+                carried.pop_front();
+            }
+            carried.push_back(Carried {
+                name: voice.name,
+                rate: context.field(1, 27, 2),
+                decoder,
+                follow: voice.follow,
+            });
+        }
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -629,7 +710,8 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let valid = context.field(0, 20, 2);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
-            // Out of input: the overlap tail, then nothing.
+            // Out of input: the overlap tail, then nothing. (The decoder keeps
+            // it: the next wave may go on from here.)
             if let Some(decoder) = &mut voice.decoder {
                 let mut tail = Vec::new();
                 // The overlap is the decoder's: it catches up on what the
@@ -638,9 +720,8 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
                     tail.clear();
                     let _ = decoder.decode(owed, bits as usize, &mut tail);
                 });
-                voice.follow.chain = None;
                 tail.clear();
-                decoder.flush(&mut tail);
+                decoder.tail(&mut tail);
                 voice.pcm.extend(tail);
             }
             voice.ended = true;
@@ -1243,7 +1324,7 @@ mod tests {
                 break;
             }
         }
-        // Six frames and the flushed tail: 3,328 samples, 26 blocks.
+        // Six frames and the tail: 3,328 samples, 26 blocks.
         let produced = |x: &Xma| lock(&x.voices[1]).as_ref().map(|v| v.trace.produced);
         assert_eq!(produced(&xma()), Some(26 * SAMPLES_PER_BLOCK));
         assert_eq!(context.field(0, 20, 2), 0, "input used up");
@@ -1261,6 +1342,149 @@ mod tests {
         (m.release)(acp);
         ApuFree(input);
         ApuFree(output);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    /// The bits of a mono frame that decodes to something loud up to its very
+    /// end, found by trying (the same ones in every run).
+    fn loud_frame(seed: &mut u64) -> Vec<u8> {
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        const BITS: usize = 1200;
+        loop {
+            let mut bits: Vec<u8> = (0..BITS).map(|_| (next() >> 40) as u8 & 1).collect();
+            for (i, b) in bits[..15].iter_mut().enumerate() {
+                *b = (BITS >> (14 - i)) as u8 & 1;
+            }
+            // Fixed layout, one 512-sample subframe; no trim.
+            bits[15..17].copy_from_slice(&[1, 0]);
+            bits[25] = 0;
+            let mut decoder = xma::Decoder::new(1, 48_000);
+            let (mut pcm, mut tail) = (Vec::new(), Vec::new());
+            if decoder.decode(&packed(&bits), BITS, &mut pcm).is_err() {
+                continue;
+            }
+            decoder.tail(&mut tail);
+            let loud = |s: &[i16]| {
+                s.iter().filter(|s| s.unsigned_abs() > 500).count() > 60
+                    && s.iter().all(|s| s.unsigned_abs() < 20_000)
+            };
+            if loud(&pcm) && loud(&tail) {
+                return bits;
+            }
+        }
+    }
+
+    fn packed(bits: &[u8]) -> Vec<u8> {
+        bits.chunks(8)
+            .map(|c| {
+                c.iter()
+                    .enumerate()
+                    .fold(0, |b, (i, bit)| b | bit << (7 - i))
+            })
+            .collect()
+    }
+
+    /// A sound queued in two pieces, a context each, comes out as it does whole:
+    /// the title copies the first one's overlap buffer into the second one's.
+    /// Without the copy the second starts from silence.
+    #[test]
+    fn a_sound_in_pieces_sounds_as_it_does_whole() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut seed = 0x2545_f491_4f6c_dd1d;
+        let frames: Vec<Vec<u8>> = (0..4).map(|_| loud_frame(&mut seed)).collect();
+        // One packet: its header (frames, the first at bit 0), the frames, ones.
+        let packet = |frames: &[Vec<u8>]| {
+            let header = (frames.len() as u32) << 26;
+            let mut bits: Vec<u8> = (0..32).map(|i| (header >> (31 - i)) as u8 & 1).collect();
+            bits.extend(frames.iter().flatten());
+            bits.resize(xma::PACKET_BYTES * 8, 1);
+            packed(&bits)
+        };
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 2, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let contexts = request.arrays[4].cast::<u32>();
+        const RING: usize = 23;
+        let alloc = |bytes: usize| {
+            let (mut p, mut apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut p, &mut apu, bytes as u32, 0x800, 1), S_OK);
+            (p.cast::<u8>(), apu)
+        };
+        let memory = [0, 1].map(|_| {
+            [
+                alloc(xma::PACKET_BYTES),
+                alloc(RING * BLOCK_BYTES),
+                alloc(OVERLAP_BYTES),
+            ]
+        });
+        // A wave as the title sets one up: a cold overlap buffer.
+        let set_up = |i: usize, frames: &[Vec<u8>]| {
+            let [input, ring, overlap] = memory[i];
+            let bytes = packet(frames);
+            // SAFETY: as much as was allocated.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), input.0, bytes.len());
+                overlap.0.write_bytes(0, OVERLAP_BYTES);
+            }
+            let context = Context(contexts.wrapping_add(i * 16));
+            (0..16).for_each(|w| context.set(w, 0));
+            context.set(0, 1 | 1 << 20 | (RING as u32) << 22);
+            context.set(1, 1 << 31 | 3 << 27);
+            context.set(2, 32);
+            context.set(5, input.1);
+            context.set(7, ring.1);
+            context.set(8, overlap.1);
+        };
+        // Its samples: `n` whole frames, without the tail after them.
+        let play = |i: usize, n: usize| {
+            xma().enable(i as u32);
+            xma().pump();
+            let ring = memory[i][1].0.cast::<i16>();
+            // SAFETY: the ring, which has room for all of the wave.
+            unsafe { std::slice::from_raw_parts(ring, n * xma::FRAME_SAMPLES) }.to_vec()
+        };
+        // Three times: decoded, kept, and from the cache of decoded frames.
+        for round in 0..3 {
+            set_up(0, &frames);
+            let whole = play(0, 4);
+            xma().disable(0);
+
+            set_up(0, &frames[..2]);
+            set_up(1, &frames[2..]);
+            let mut joined = play(0, 2);
+            // SAFETY: both overlap buffers.
+            unsafe { std::ptr::copy_nonoverlapping(memory[0][2].0, memory[1][2].0, OVERLAP_BYTES) };
+            xma().disable(0);
+            joined.extend(play(1, 2));
+            xma().disable(1);
+            assert!(whole == joined, "round {round}: not the same samples");
+
+            // A new sound does not go on from the last one.
+            set_up(1, &frames[2..]);
+            let cold = play(1, 2);
+            xma().disable(1);
+            let (mut decoder, mut alone) = (xma::Decoder::new(1, 48_000), Vec::new());
+            for f in &frames[2..] {
+                decoder.decode(&packed(f), f.len(), &mut alone).unwrap();
+            }
+            assert!(cold == alone, "round {round}: not from silence");
+            let join = 2 * xma::FRAME_SAMPLES;
+            let heard = (whole[join..].iter().zip(&cold))
+                .filter(|(a, b)| a.abs_diff(**b) > 200)
+                .count();
+            assert!(heard > 60, "round {round}: the join is not heard: {heard}");
+        }
+        for (p, _) in memory.into_iter().flatten() {
+            ApuFree(p.cast());
+        }
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
     }
 

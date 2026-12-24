@@ -269,6 +269,23 @@ pub struct Lock {
     pub resource: Option<Buffer>,
 }
 
+thread_local! {
+    /// The pointer of the texture lock this thread is giving back, if the
+    /// lock was to read only.
+    static READ_UNLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// `tex_unlock` of a texture is about to run on this thread, and its Unmap
+/// with it; `read`: the locked pointer, if the lock was to read only.
+pub fn note_unlock(read: Option<u64>) {
+    READ_UNLOCK.set(read);
+}
+
+/// The pointer [`note_unlock`] left for this thread's next Unmap, once.
+pub fn take_read_unlock() -> Option<u64> {
+    READ_UNLOCK.take()
+}
+
 /// A title-stated final range: title addresses `[start, end)` (a streamed
 /// chunk at its window-A address, as the pager names it).
 #[derive(Clone, Debug, PartialEq, Eq)]

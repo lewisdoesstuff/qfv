@@ -130,7 +130,7 @@ pub(crate) struct Textures {
     pub(super) retire: retire::Retire,
     /// Sampled class C textures re-uploaded from the card once a frame while
     /// in use (`vk_tex/class_c_refresh.rs`: the UI glyph cache).
-    pub(super) class_c_refresh: class_c_refresh::Refresh,
+    pub(crate) class_c_refresh: class_c_refresh::Refresh,
     /// vk-tex-sup-reup-opt: superseded at creation (`vk_tex/eager_super.rs`).
     pub(super) eager: eager_super::Index,
     /// vk-fix-slot-audit: alias-private moves whose new image's views were

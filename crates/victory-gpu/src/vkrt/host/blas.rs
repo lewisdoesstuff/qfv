@@ -197,8 +197,9 @@ impl VkRtManager {
                     let into = dest
                         .filter(|e| e.shape == shape && !e.aliased && !taken.contains(&b.dest_va))
                         .map(|e| e.accel.clone());
-                    if into.is_some() {
+                    if let Some(owned) = &into {
                         taken.push(b.dest_va);
+                        owned.built_again();
                     }
                     Plan {
                         shape,
@@ -338,9 +339,9 @@ impl VkRtManager {
                     compact_cands[idx..end].iter().map(|(_, _, h)| *h).collect();
                 match rt::record_compact_size_queries(&self.b.dev, cb, &pool, scratch, &handles) {
                     Ok(Some((ptr, n))) if n > 0 => {
-                        let items: Vec<(u64, Arc<Owned>)> = compact_cands[idx..idx + n]
+                        let items: Vec<Candidate> = compact_cands[idx..idx + n]
                             .iter()
-                            .map(|(va, o, _)| (*va, o.clone()))
+                            .map(|(va, o, _)| Candidate::new(*va, o.clone()))
                             .collect();
                         rt10(R_COMPACT_QUERIED, n as u64);
                         cq.push((pool, ptr, items));

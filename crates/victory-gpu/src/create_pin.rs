@@ -48,11 +48,11 @@
 //! view hashes there), no lock. Class B creates, overwrites of such a
 //! handle, CPU-to-CPU copies of one: a shard's lock, a map entry, a pin.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use victory_mem::{GpuEpoch, Range};
+use victory_mem::Range;
 use victory_vk::backend::Backend;
 
 use crate::descriptor::View;
@@ -451,60 +451,25 @@ pub(crate) fn slot_freed(va: u64, len: u64) {
 
 // ---- late unpins --------------------------------------------------------------
 
-struct Late {
-    range: Range,
-    /// The frame clock at the overwrite.
-    frame: u64,
-    /// What was submitted once the frame clock passed `frame` by the
-    /// deferral: the card must reach it.
-    epoch: Option<GpuEpoch>,
-}
-
-static LATE: Mutex<VecDeque<Late>> = Mutex::new(VecDeque::new());
-static LATE_N: AtomicUsize = AtomicUsize::new(0);
+static LATE: crate::late::Queue<Range> = crate::late::Queue::new();
 
 fn defer_unpin(range: Range) {
-    let frame = crate::frame::current();
-    lock(&LATE).push_back(Late {
-        range,
-        frame,
-        epoch: None,
-    });
-    LATE_N.fetch_add(1, Release);
+    LATE.push(range, crate::frame::current());
 }
 
 /// Unpins what waited long enough (the sync's start, and the 10 s line's
 /// thread): one load when nothing waits; never blocks on another tick.
 pub(crate) fn tick() {
-    if LATE_N.load(Acquire) == 0 {
+    if LATE.len() == 0 {
         return;
     }
     let Some(b) = backend() else { return };
-    let Ok(mut q) = LATE.try_lock() else { return };
-    let now = crate::frame::current();
-    let wait = defer_frames();
-    let mut submitted: Option<GpuEpoch> = None;
-    for e in q.iter_mut() {
-        if now < e.frame.saturating_add(wait) {
-            break;
-        }
-        if e.epoch.is_none() {
-            e.epoch = Some(*submitted.get_or_insert_with(|| b.submit.handle().submitted()));
-        }
-    }
-    let done = b.submit.retire().done();
-    let mut ready: Vec<Range> = Vec::new();
-    while let Some(e) = q.front() {
-        match e.epoch {
-            Some(ep) if ep.passed(&done) => {
-                ready.push(e.range);
-                q.pop_front();
-            }
-            _ => break,
-        }
-    }
-    LATE_N.fetch_sub(ready.len(), Release);
-    drop(q);
+    let ready = LATE.take_done(
+        crate::frame::current(),
+        defer_frames(),
+        || b.submit.handle().submitted(),
+        || b.submit.retire().done(),
+    );
     for r in &ready {
         b.engine.unpin(*r);
     }
@@ -576,7 +541,7 @@ fn log_line() {
         take(&PINS),
         take(&UNPINS),
         take(&SAME_PAGES),
-        LATE_N.load(Relaxed),
+        LATE.len(),
         take(&SKIPPED),
         take(&VERIFY_CHECKED),
         unpinned,
@@ -660,17 +625,8 @@ mod tests {
         // What this test's handles left to unpin later, taken out again (no
         // engine ever pinned it).
         let late = || -> Vec<u64> {
-            let mut q = lock(&LATE);
-            let before = q.len();
-            let mut mine = Vec::new();
-            q.retain(|l| {
-                let ours = l.range.start >= BASE && l.range.end <= BASE + (1 << 40);
-                if ours {
-                    mine.push(l.range.start);
-                }
-                !ours
-            });
-            LATE_N.fetch_sub(before - q.len(), Release);
+            let ours = |r: &Range| r.start >= BASE && r.end <= BASE + (1 << 40);
+            let mut mine: Vec<u64> = LATE.take_if(ours).iter().map(|r| r.start).collect();
             mine.sort_unstable();
             mine
         };

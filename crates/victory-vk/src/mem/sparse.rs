@@ -801,7 +801,7 @@ fn allocate(
 const ZERO_PAGE: &str = "vkAllocateMemory (zero page)";
 
 /// Bytes in use on `heap` (`VK_EXT_memory_budget`), if the card reports it.
-fn heap_usage(dev: &Device, heap: u32) -> Option<u64> {
+pub(super) fn heap_usage(dev: &Device, heap: u32) -> Option<u64> {
     if !dev.has("VK_EXT_memory_budget") {
         return None;
     }

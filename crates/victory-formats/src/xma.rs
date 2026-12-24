@@ -832,15 +832,15 @@ impl Decoder {
         result
     }
 
-    /// The overlap left after the last frame, then silence: half a frame of
-    /// samples per channel.
-    pub fn flush(&mut self, out: &mut Vec<i16>) {
+    /// The overlap left after the last frame, as it is with nothing after it:
+    /// half a frame of samples per channel. The decoder keeps it for the next
+    /// frame.
+    pub fn tail(&self, out: &mut Vec<i16>) {
         for i in 0..FRAME_SAMPLES / 2 {
             for c in 0..self.channels {
                 out.push(to_i16(self.ch[c].out[i]));
             }
         }
-        self.reset();
     }
 
     fn frame(&mut self, b: &mut Bits, len: usize) -> Result<(), Error> {

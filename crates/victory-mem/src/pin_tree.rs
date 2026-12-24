@@ -26,16 +26,20 @@
 //! (`put_buffer_core`, the copy path), so with per-page counters a page in
 //! both never reads 0. With nodes, B may hold the page at level `j` and A at
 //! level `k`: a reader that reads level `j` before B's add and level `k`
-//! after A's take could see neither. A reader therefore reads the levels
-//! ascending and, only if every one read 0, again descending. For one
-//! B-then-A pair the second pass cannot miss both: if `j < k` the first
-//! pass read `k` after A's take, so B's add happened before (same thread,
-//! `AcqRel`) and the second pass's read of `j` comes after it; if `j > k`
-//! the first pass already reads `j` after `k`. Readers are cold (`map`,
-//! reclaim, the census), so the extra pass costs nothing that matters. Even
-//! a missed pin is the race a fresh pin already has with reclaim: the pin
-//! names its pages after counting, and reclaim copies card-owned pages back
-//! first, so the page is backed again at the next submission.
+//! after A's take could see neither. Reading the levels a second time in the
+//! other order only covers one such move: with two between the reads (the
+//! slot goes on to C at a level read already) both passes miss.
+//!
+//! So a node's word holds its count and, above it, how many unpins it has had
+//! ([`GEN`]), both changed by the one add an unpin makes. A reader that finds
+//! every level at 0 reads them all again. If no word changed, no pin of the
+//! page came or went between the two reads of any level, so there was a moment
+//! at which none of them held it: a pin seen by neither read would have been
+//! ended before, by an unpin that changes the word for good, and the pin made
+//! before *that* unpin likewise, back to one that is still there. If a word
+//! changed, the reader starts over with what it read last. Readers are cold
+//! (`map`, reclaim, the census), so the second read costs nothing that
+//! matters.
 
 use crate::page::ZeroedArray;
 use crate::sync::atomic::{AtomicU32, Ordering};
@@ -45,6 +49,17 @@ use std::sync::atomic::AtomicU64 as StdU64;
 /// `2^(LEVELS - 1)` pages (32 MiB). A longer range takes one top node per
 /// 32 MiB.
 pub(crate) const LEVELS: usize = 10;
+
+/// Bits of a node's word that hold its count: room for a pin by each of the
+/// heap's 1.2M slots, and more.
+const COUNT_BITS: u32 = 23;
+const COUNT: u32 = (1 << COUNT_BITS) - 1;
+/// One unpin, in the bits above the count (they wrap: what matters is that a
+/// word read twice within one look is another one after an unpin).
+const GEN: u32 = 1 << COUNT_BITS;
+/// How often [`PinLevels::pinned`] starts over before it takes a page that
+/// pins come to and leave that fast as pinned.
+const LOOKS: usize = 64;
 
 /// Calls `f(level, node)` for each node of the aligned power-of-two tiling
 /// of pages `[i0, i1)`, in page order: at each position the largest node
@@ -92,13 +107,14 @@ impl PinLevels {
     pub(crate) fn pin(&self, pins: &[AtomicU32], i0: usize, i1: usize) -> u64 {
         let mut nodes = 0;
         tile(i0, i1, |k, idx| {
-            self.node(pins, k, idx).fetch_add(1, Ordering::AcqRel);
+            let was = self.node(pins, k, idx).fetch_add(1, Ordering::AcqRel);
+            debug_assert!(was & COUNT < COUNT, "a node's count is full");
             nodes += 1;
         });
         nodes
     }
 
-    /// -1 on each node of `[i0, i1)`. Returns the nodes counted and the
+    /// -1 on each node of `[i0, i1)`, and one more unpin. Returns the nodes counted and the
     /// first page of a node that was already 0 (a caller bug: that node is
     /// put back to 0 and stays there, as the per-page counters saturate).
     #[inline]
@@ -107,7 +123,7 @@ impl PinLevels {
         let mut under = None;
         tile(i0, i1, |k, idx| {
             let c = self.node(pins, k, idx);
-            if c.fetch_sub(1, Ordering::AcqRel) == 0 {
+            if c.fetch_add(GEN - 1, Ordering::AcqRel) & COUNT == 0 {
                 c.fetch_add(1, Ordering::AcqRel);
                 under.get_or_insert(idx << k);
             }
@@ -116,14 +132,43 @@ impl PinLevels {
         (nodes, under)
     }
 
-    /// Whether page `i` is pinned: some node holding it counts above 0.
-    /// Two passes, ascending then descending (see the module doc).
+    /// Whether page `i` is pinned: some node holding it counts above 0. Never
+    /// "no" for a page that some pin held all the while (see the module doc).
     #[inline]
     pub(crate) fn pinned(&self, pins: &[AtomicU32], i: usize) -> bool {
-        (0..LEVELS).any(|k| self.node(pins, k, i >> k).load(Ordering::Acquire) > 0)
-            || (0..LEVELS)
-                .rev()
-                .any(|k| self.node(pins, k, i >> k).load(Ordering::Acquire) > 0)
+        self.pinned_with(pins, i, || {})
+    }
+
+    /// [`Self::pinned`]; `between` runs before each word is read (what other
+    /// threads do then, in a test).
+    #[inline]
+    pub(crate) fn pinned_with(
+        &self,
+        pins: &[AtomicU32],
+        i: usize,
+        mut between: impl FnMut(),
+    ) -> bool {
+        // Every level's word, or `None` at the first that counts.
+        let mut read = || -> Option<[u32; LEVELS]> {
+            let mut words = [0; LEVELS];
+            for (k, w) in words.iter_mut().enumerate() {
+                between();
+                *w = self.node(pins, k, i >> k).load(Ordering::Acquire);
+                if *w & COUNT > 0 {
+                    return None;
+                }
+            }
+            Some(words)
+        };
+        let Some(mut last) = read() else { return true };
+        for _ in 0..LOOKS {
+            match read() {
+                None => return true,
+                Some(now) if now == last => return false,
+                Some(now) => last = now,
+            }
+        }
+        true
     }
 
     /// Pages of `0..n` that are pinned (cold: a walk of the nonzero nodes
@@ -140,7 +185,7 @@ impl PinLevels {
         if lo >= n {
             return 0;
         }
-        if self.node(pins, k, idx).load(Ordering::Relaxed) > 0 {
+        if self.node(pins, k, idx).load(Ordering::Relaxed) & COUNT > 0 {
             return (((idx + 1) << k).min(n) - lo) as u64;
         }
         if k == 0 {

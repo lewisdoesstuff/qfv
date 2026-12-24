@@ -498,6 +498,19 @@ impl Asm {
     }
 }
 
+/// What an instance record keeps of its dword 13: the shader table offset (24
+/// bits) and, of the eight flag bits above it, the four that Vulkan's
+/// `VkGeometryInstanceFlagsKHR` defines without an extension (culling off,
+/// facing flipped, opaque, not opaque: D3D12's, bit for bit). The title sets
+/// two more (0xC0) that mean something to the console's builder only; a set
+/// bit without a meaning is invalid in Vulkan.
+pub const FLAGS_KEPT: u32 = 0x00FF_FFFF
+    | (vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw()
+        | vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING.as_raw()
+        | vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE.as_raw()
+        | vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE.as_raw())
+        << 24;
+
 /// The remap program, as SPIR-V 1.6 words (`vulkan1.3`, compute, local size
 /// 64). The GLSL it stands for (`GL_EXT_buffer_reference`, int64):
 ///
@@ -517,7 +530,8 @@ impl Asm {
 ///     if (i >= p.count) return;
 ///     Words src = Words(p.src_va + uint64_t(i) * 64ul);
 ///     Words dst = Words(p.dst_va + uint64_t(i) * 64ul);
-///     for (uint k = 0; k < 14; k++) if (k != 12) dst.w[k] = src.w[k];   // unrolled
+///     for (uint k = 0; k < 12; k++) dst.w[k] = src.w[k];   // unrolled
+///     dst.w[13] = src.w[13] & FLAGS_KEPT;
 ///     uint w12 = src.w[12];
 ///     uint lo = src.w[14], hi = src.w[15];
 ///     uint h = hash(lo, hi);
@@ -646,13 +660,16 @@ pub fn program() -> Vec<u32> {
     let dp = a.lop(OP_I_ADD, u64t, dst_va, off);
     let sbase = a.op(OP_CONVERT_U_TO_PTR, psb_words, &[sp]);
     let dbase = a.op(OP_CONVERT_U_TO_PTR, psb_words, &[dp]);
-    // Dwords 0..14 verbatim, except 12 (stored last: its mask may be cleared).
-    for k in 0..14 {
-        if k != 12 {
-            let v = a.load_word(sbase, k);
-            a.store_word(dbase, k, v);
-        }
+    // Dwords 0..14 verbatim, except the flags in 13 (Vulkan's only) and 12
+    // (stored last: its mask may be cleared).
+    for k in 0..12 {
+        let v = a.load_word(sbase, k);
+        a.store_word(dbase, k, v);
     }
+    let w13 = a.load_word(sbase, 13);
+    let c_flags = a.c32(FLAGS_KEPT);
+    let w13_out = a.iop(OP_BITWISE_AND, w13, c_flags);
+    a.store_word(dbase, 13, w13_out);
     let w12 = a.load_word(sbase, 12);
     let lo = a.load_word(sbase, 14);
     let hi = a.load_word(sbase, 15);
@@ -1286,6 +1303,31 @@ mod tests {
         assert_eq!(size_of::<Push>(), 40);
     }
 
+    /// The console's flags lose the bits Vulkan does not define, and only
+    /// those; the shader table offset stays.
+    #[test]
+    fn vk_cpu_remap_keeps_only_vulkans_instance_flags() {
+        assert_eq!(0xC1AB_CDEF & FLAGS_KEPT, 0x01AB_CDEF);
+        assert_eq!(FLAGS_KEPT, 0x0FFF_FFFF);
+        // The program's mask is this one, and dword 13 is not among the
+        // dwords it copies as they are.
+        let w = program();
+        let mut at = 5;
+        let mut kept = None;
+        let mut masked = false;
+        while at < w.len() {
+            let n = (w[at] >> 16) as usize;
+            let o = &w[at + 1..at + n];
+            match w[at] & 0xffff {
+                OP_CONSTANT if o[2..] == [FLAGS_KEPT] => kept = Some(o[1]),
+                OP_BITWISE_AND => masked |= kept.is_some_and(|k| o[2..].contains(&k)),
+                _ => {}
+            }
+            at += n;
+        }
+        assert!(masked);
+    }
+
     // -- the card ---------------------------------------------------------
 
     #[repr(C)]
@@ -1315,8 +1357,14 @@ mod tests {
             *w = f.to_bits();
         }
         r[12] = (100 + i) | (0xff << 24);
-        // contribution i, TRIANGLE_FACING_CULL_DISABLE
-        r[13] = i | (0x01 << 24);
+        // contribution i; TRIANGLE_FACING_CULL_DISABLE, with the console's two
+        // bits, on most; every other combination once in the filler.
+        let flags = if i.is_multiple_of(2) || i < 4 {
+            0xC1
+        } else {
+            i
+        };
+        r[13] = i | (flags << 24);
         r[14] = blas_console as u32;
         r[15] = (blas_console >> 32) as u32;
         r
@@ -1530,7 +1578,11 @@ mod tests {
             let got = &dw[i as usize * 16..(i as usize + 1) * 16];
             let want = &records[i as usize];
             assert_eq!(&got[..12], &want[..12], "instance {i}: transform");
-            assert_eq!(got[13], want[13], "instance {i}: sbt offset and flags");
+            assert_eq!(
+                got[13],
+                want[13] & 0x0FFF_FFFF,
+                "instance {i}: sbt offset, and only Vulkan's flags"
+            );
             let host_va = u64::from(got[14]) | u64::from(got[15]) << 32;
             if mapped(i) {
                 assert_eq!(got[12], want[12], "instance {i}: custom index and mask");

@@ -1668,7 +1668,28 @@ fn map_watch(this: This, r: &Resource, sub: u32, out: *mut *mut u8) {
         "map watch: the title Maps a texture (mode 1 = a read lock; VICTORY_MAP_WATCH)"
     );
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+/// Memory is always mapped, so there is nothing to undo; but the title has
+/// now written what it mapped. A texture's image is a copy of that memory: it
+/// is made again from it (`class_c_refresh`; guarded memory tells of its
+/// writes itself). The written range is no help: with one memory the console
+/// ignores it. A lock the title took only to read is not a write.
+extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let read = victory_mem::finals::take_read_unlock();
+        let Some(size) = footprint(&r.desc).map(|f| f.size) else {
+            return;
+        };
+        let at = victory_mem::Range::new(r.data() as u64, size);
+        if !read.is_some_and(|p| at.contains(p)) {
+            crate::vk_tex::class_c_refresh::title_wrote(at);
+        }
+    }
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -1942,6 +1963,69 @@ mod tests {
         assert_eq!((r[0], s[0]), (16, 128));
         let (_, _, _, t) = footprints(&texture(64, 64, 71, 1), 1, 1);
         assert_eq!(t, u64::MAX, "no second subresource");
+    }
+
+    /// The title maps a texture, writes it and unmaps it: the image made from
+    /// those bytes is refreshed. Not after a lock that only read, nor for a
+    /// buffer or a texture elsewhere.
+    #[cfg(windows)]
+    #[test]
+    fn unmap_tells_of_the_texture_the_title_wrote() {
+        use victory_mem::{Range, TextureId};
+        type At = extern "system" fn(
+            This,
+            u64,
+            *const ResourceDesc,
+            u32,
+            *const c_void,
+            *const Iid,
+            *mut This,
+        ) -> HRESULT;
+        type Unmap = extern "system" fn(This, u32, *const c_void);
+        let (device, null) = (crate::device::device(), std::ptr::null());
+        let memory = vec![0u8; 0x4_0000];
+        let base = (memory.as_ptr() as u64).next_multiple_of(0x1_0000);
+        let at = |address: u64, desc: ResourceDesc| {
+            let mut r: This = std::ptr::null();
+            let create = slot::<At>(device, 0x428);
+            let iid = &RESOURCE_IIDS[0];
+            assert_eq!(
+                create(device, address, &desc, u32::MAX, null, iid, &mut r),
+                S_OK
+            );
+            r
+        };
+        let plain = |side: u64| ResourceDesc {
+            layout: 1,
+            ..texture(side, side as u32, 41, 1)
+        };
+        let written = at(base, plain(64));
+        let elsewhere = at(base + 0x2_0000, plain(64));
+        let over = at(base, buffer(0x1000));
+        // The image of a view the title made through another object over the
+        // same memory.
+        let id = TextureId(0xffff_fff1);
+        let refresh = &crate::vk_tex::global().class_c_refresh;
+        refresh.register(id, Range::new(base, 64 * 4), true);
+        let map_unmap = |r: This| {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(slot::<Map>(r, 0x40)(r, 0, null, &mut out), S_OK);
+            slot::<Unmap>(r, 0x48)(r, 0, null);
+        };
+        map_unmap(elsewhere);
+        map_unmap(over);
+        assert!(!refresh.is_told(id));
+        victory_mem::finals::note_unlock(Some(base));
+        map_unmap(written);
+        assert!(!refresh.is_told(id), "a read lock's unmap");
+        // A read lock elsewhere hides no write, and it hides one unmap only.
+        victory_mem::finals::note_unlock(Some(base + 0x2_0000));
+        map_unmap(written);
+        assert!(refresh.is_told(id));
+        refresh.forget(id);
+        for r in [written, elsewhere, over] {
+            slot::<Release>(r, 0x10)(r);
+        }
     }
 
     /// With the known "none" (`VICTORY_ALIAS_QUICK`): a view placed where no

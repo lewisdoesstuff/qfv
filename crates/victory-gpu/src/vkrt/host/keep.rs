@@ -23,7 +23,7 @@ pub(crate) struct RtKeep {
     pub(super) remap_stats: Mutex<Vec<usize>>,
     /// Pending compacted-size query results written into `self.scratch`
     /// by `rt::record_compact_size_queries`, harvested in `Drop`.
-    pub(super) compact_queries: Mutex<Vec<(rt::CompactQueryPool, usize, Vec<(u64, Arc<Owned>)>)>>,
+    pub(super) compact_queries: Mutex<Vec<(rt::CompactQueryPool, usize, Vec<Candidate>)>>,
     /// The kept decoded blocks this recording's builds read
     /// (`decode::DecodeCache`).
     pub(super) decoded: Mutex<Vec<Arc<DecodedBlock>>>,

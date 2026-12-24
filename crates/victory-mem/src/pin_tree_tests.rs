@@ -3,10 +3,10 @@
 //! that stays pinned as unpinned while a slot moves from one range to
 //! another.
 
-use crate::pin_tree::{LEVELS, tile};
+use crate::pin_tree::{LEVELS, PinLevels, tile};
 use crate::{PAGE, PageTable, Range};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const A: u64 = 1 << 34;
 
@@ -153,6 +153,59 @@ fn a_map_at_a_pinned_page_names_it_with_the_tree() {
 fn an_unpin_below_zero_panics_in_debug_with_the_tree() {
     let t = PageTable::with_pin_tree(Range::new(A, 64 * PAGE), true);
     t.unpin(Range::new(A, 8 * PAGE));
+}
+
+/// The worst that a slot can do to a reader: before each word the reader reads
+/// it moves on, the new pin first, to the level the reader will come to last.
+/// Two passes over the levels, in whatever order, see none of these pins.
+#[test]
+fn a_reader_outrun_by_moves_never_reads_unpinned() {
+    // Page 512 of a table whose level 0 is `pins`; the node of level `k` at it
+    // is a range of its own.
+    const P: usize = 512;
+    let node = |k: usize| (P, P + (1 << k));
+    for moves in 0..200 {
+        let levels = PinLevels::new(1024);
+        let pins: Vec<AtomicU32> = (0..1024).map(|_| AtomicU32::new(0)).collect();
+        let (lo, hi) = node(LEVELS - 1);
+        levels.pin(&pins, lo, hi);
+        // `at` is the level it is pinned at, `next` the one read next.
+        let (mut at, mut next, mut made) = (LEVELS - 1, 0, 0);
+        let pinned = levels.pinned_with(&pins, P, || {
+            if next == at && made < moves {
+                let to = (next + LEVELS - 1) % LEVELS;
+                let ((a, b), (c, d)) = (node(to), node(at));
+                levels.pin(&pins, a, b);
+                levels.unpin(&pins, c, d);
+                (at, made) = (to, made + 1);
+            }
+            next = (next + 1) % LEVELS;
+        });
+        assert!(pinned, "{moves} moves");
+        assert_eq!(levels.count_pinned(&pins, 1024), 1 << at);
+        let (a, b) = node(at);
+        levels.unpin(&pins, a, b);
+        assert!(!levels.pinned(&pins, P), "none left");
+        assert_eq!(levels.count_pinned(&pins, 1024), 0);
+    }
+}
+
+/// The unpins a node has had never show as a count, also once they wrap.
+#[test]
+fn a_nodes_unpins_wrap_without_a_trace_in_its_count() {
+    let levels = PinLevels::new(8);
+    let pins: Vec<AtomicU32> = (0..8).map(|_| AtomicU32::new(0)).collect();
+    levels.pin(&pins, 3, 4);
+    for _ in 0..2000 {
+        levels.pin(&pins, 3, 4);
+        assert_eq!(levels.unpin(&pins, 3, 4), (1, None));
+        assert!(levels.pinned(&pins, 3));
+        // One too many is put back and says so.
+        assert_eq!(levels.unpin(&pins, 5, 6), (1, Some(5)));
+        assert!(!levels.pinned(&pins, 5));
+    }
+    assert_eq!(levels.unpin(&pins, 3, 4), (1, None));
+    assert_eq!(levels.count_pinned(&pins, 8), 0);
 }
 
 /// A slot moves between ranges that all hold page `P`, pinning the new

@@ -43,6 +43,15 @@
 //! array (none in a sane run) keeps its link in the slot, as before. A freed
 //! slot keeps its last record (no link over its tag), and Push tells the
 //! create-time pins (`crate::create_pin`) that its handles let go.
+//!
+//! **A freed slot rests** ([`resting_on`]). The title's list is last in,
+//! first out: the next view it makes gets the slot it freed last, while lists
+//! in flight or being recorded can still name that slot by its number and
+//! would read the new view. So Push puts the slot aside, and it goes on the
+//! list once no list from before can read it ([`crate::late`]: [`REST_FRAMES`]
+//! frames, then the card). Push returns the head as it is. The title does not
+//! look for an empty list everywhere: with the list empty Pop takes the
+//! slots that rested longest, and no more than a quarter of all slots rest.
 
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
@@ -51,6 +60,14 @@ const NAME: &str = "VICTORY_OPT_DESC_FREELIST";
 
 /// The build the sites are for (its BLAKE3, hexadecimal).
 pub const BUILD_1_0_2_1: &str = crate::fence_wait::BUILD_1_0_2_1;
+
+/// Whether a freed slot rests (on unless `0` / `off`).
+const REST: &str = "VICTORY_DESC_FREELIST_REST";
+/// Frames a freed slot rests before the card is asked: those whose lists may
+/// be recorded when it is freed.
+const REST_FRAMES: u64 = 3;
+/// Slots Pop takes from the resting ones when the list is empty.
+const EARLY: usize = 64;
 
 /// Image offsets of 1.0.2.1.
 const INIT_RVA: usize = 0x555_e340;
@@ -121,11 +138,21 @@ pub struct Replace {
 
 /// The switch: on unless `0` / `off`.
 pub fn wanted() -> bool {
-    std::env::var_os(NAME).is_none_or(|v| {
+    on_unless_off(NAME)
+}
+
+fn on_unless_off(name: &str) -> bool {
+    std::env::var_os(name).is_none_or(|v| {
         let v = v.to_string_lossy();
         let v = v.trim();
         v != "0" && !v.eq_ignore_ascii_case("off")
     })
+}
+
+/// [`REST`], read once.
+fn resting_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off(REST))
 }
 
 /// The three replacements for the build of this hash (the full 64-digit
@@ -192,6 +219,7 @@ pub fn installed() {
         .spawn(|| {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(10));
+                tick();
                 tracing::info!("{}", line());
             }
         });
@@ -209,13 +237,16 @@ pub fn said(why: &str) {
 pub fn line() -> String {
     let take = |c: &AtomicU64| c.swap(0, Relaxed);
     format!(
-        "desc freelist (10 s): init_n={} links={} pushes={} pops={} empty={} in_slot={}",
+        "desc freelist (10 s): init_n={} links={} pushes={} pops={} empty={} in_slot={} \
+         resting={} early={}",
         INIT_N.load(Relaxed),
         LINKS_LEN.load(Relaxed),
         take(&PUSHES),
         take(&POPS),
         take(&EMPTY),
         take(&IN_SLOT),
+        RESTING.len(),
+        take(&EARLY_N),
     )
 }
 
@@ -233,6 +264,12 @@ static POPS: AtomicU64 = AtomicU64::new(0);
 static EMPTY: AtomicU64 = AtomicU64::new(0);
 /// Pushes and pops whose slot lay outside the links (its link in the slot).
 static IN_SLOT: AtomicU64 = AtomicU64::new(0);
+
+/// The slots Push put aside, by index (all inside the links).
+static RESTING: crate::late::Queue<u32> = crate::late::Queue::new();
+/// Slots that went on the list before their time (none left, or too many
+/// resting).
+static EARLY_N: AtomicU64 = AtomicU64::new(0);
 
 /// The low half of the head: a slot index, `u32::MAX` for none.
 const LO: u64 = 0xffff_ffff;
@@ -327,29 +364,78 @@ extern "system" fn push_hook(slot: u64) -> u64 {
     // `div` as the title's (64-bit, its low half kept); a zero stride
     // faulted there and is a zero index here.
     let idx = slot.wrapping_sub(base).checked_div(stride).unwrap_or(0) as u32;
-    let links = links();
-    let link = links.get(idx as usize);
-    if link.is_none() {
-        IN_SLOT.fetch_add(1, Relaxed);
-    }
+    PUSHES.fetch_add(1, Relaxed);
+    let inside = (idx as usize) < links().len();
+    let head = if inside && resting_on() {
+        // The title frees slots on its streaming thread, below the job threads,
+        // whose view creations take the same lock.
+        let _up = victory_mem::ceiling::raise();
+        if RESTING.push(idx, crate::frame::current()) > links().len() / 4 {
+            give_back_early(1);
+        }
+        word(G_HEAD).load(Relaxed)
+    } else {
+        if !inside {
+            IN_SLOT.fetch_add(1, Relaxed);
+        }
+        put(&[idx], slot)
+    };
+    // The slot's handles hold no Class B pin from now (late).
+    crate::create_pin::slot_freed(slot, stride);
+    head
+}
+
+/// Puts slots `idx` on the list, the last one on top (one outside the links,
+/// at address `slot`, comes alone). Returns the head it replaced.
+fn put(idx: &[u32], slot: u64) -> u64 {
     let head = word(G_HEAD);
     let mut cur = head.load(Relaxed);
+    let (Some(&bottom), Some(&top)) = (idx.first(), idx.last()) else {
+        return cur;
+    };
+    let links = links();
+    for pair in idx.windows(2) {
+        links[pair[1] as usize].store(pair[0], Relaxed);
+    }
     loop {
-        match link {
+        match links.get(bottom as usize) {
             Some(l) => l.store(cur as u32, Relaxed),
             // SAFETY: the title's own store, at the slot it passed.
             None => unsafe { (slot as *mut u32).write_volatile(cur as u32) },
         }
-        let new = ((cur & !LO) | u64::from(idx)).wrapping_add(TAG);
+        let new = ((cur & !LO) | u64::from(top)).wrapping_add(TAG);
         match head.compare_exchange(cur, new, SeqCst, SeqCst) {
-            Ok(_) => break,
+            Ok(_) => return cur,
             Err(now) => cur = now,
         }
     }
-    PUSHES.fetch_add(1, Relaxed);
-    // The slot's handles hold no Class B pin from now (late).
-    crate::create_pin::slot_freed(slot, stride);
-    cur
+}
+
+/// The slots that have rested go on the list (the descriptor sync's start, at
+/// every submission; one load when none rests).
+pub(crate) fn tick() {
+    if RESTING.len() == 0 {
+        return;
+    }
+    let Some(b) = crate::backend::vk_if_made() else {
+        return;
+    };
+    let _up = victory_mem::ceiling::raise();
+    let rested = RESTING.take_done(
+        crate::frame::current(),
+        REST_FRAMES,
+        || b.submit.handle().submitted(),
+        || b.submit.retire().done(),
+    );
+    put(&rested, 0);
+}
+
+/// The `n` slots that rested longest go on the list now. Whether there was one.
+fn give_back_early(n: usize) -> bool {
+    let early = RESTING.take_oldest(n);
+    put(&early, 0);
+    EARLY_N.fetch_add(early.len() as u64, Relaxed);
+    !early.is_empty()
 }
 
 /// Pop (`rcx = qword *out`).
@@ -364,6 +450,10 @@ extern "system" fn pop_hook(out: *mut u64) -> u64 {
     loop {
         let idx = cur as u32;
         if idx == u32::MAX {
+            if RESTING.len() != 0 && give_back_early(EARLY) {
+                cur = head.load(Acquire);
+                continue;
+            }
             // SAFETY: the title's out pointer.
             unsafe { out.write(0) };
             EMPTY.fetch_add(1, Relaxed);
@@ -435,9 +525,9 @@ mod tests {
         assert_eq!(pop_hook(&mut out), 2);
         assert_eq!(out, slot(2));
         assert_eq!(word(G_HEAD).load(SeqCst), 3);
-        // Push 1: head = 1 with the tag up one; its link is the old head;
-        // rax is the head replaced.
-        assert_eq!(push_hook(slot(1)), 3);
+        // Push 1 without a rest: head = 1 with the tag up one; its link is the
+        // old head; rax is the head replaced.
+        assert_eq!(put(&[1], slot(1)), 3);
         assert_eq!(word(G_HEAD).load(SeqCst), TAG | 1);
         assert_eq!(links()[1].load(SeqCst), 3);
         // Nothing was written into the slots.
@@ -464,6 +554,48 @@ mod tests {
         assert_eq!(pop_hook(&mut out), (2 * TAG) | N as u64);
         assert_eq!(out, slot(N as u64));
         assert_eq!(IN_SLOT.load(SeqCst), 2);
+
+        // A freed slot rests: the list and its head stay as they are, and the
+        // next pop gets another slot although this one was freed last. All
+        // five are out; 2 and 4 go back without a rest first.
+        let head = put(&[2, 4], 0);
+        assert_eq!(head, (2 * TAG) | LO);
+        assert_eq!(word(G_HEAD).load(SeqCst), (3 * TAG) | 4);
+        let give = |now, epoch| {
+            let e = || victory_mem::GpuEpoch([epoch; 3]);
+            let rested = RESTING.take_done(now, REST_FRAMES, e, e);
+            put(&rested, 0);
+            rested
+        };
+        assert_eq!(push_hook(slot(0)), (3 * TAG) | 4);
+        assert_eq!(word(G_HEAD).load(SeqCst), (3 * TAG) | 4);
+        assert_eq!(links()[0].load(SeqCst), 1, "no link of its own yet");
+        assert_eq!(pop_hook(&mut out), (3 * TAG) | 4);
+        assert_eq!(out, slot(4));
+        // Rested, it is on top. (Far ahead of the frame clock it was put
+        // aside with, which other tests may move.)
+        assert_eq!(give(0, 9), []);
+        assert_eq!(give(u64::MAX, 9), [0]);
+        assert_eq!(pop_hook(&mut out), 4 * TAG);
+        assert_eq!(out, slot(0));
+        assert_eq!(pop_hook(&mut out), (4 * TAG) | 2);
+        assert_eq!(out, slot(2));
+        // Empty with a slot resting: that one, before its time, not "none".
+        push_hook(slot(3));
+        assert_eq!(EARLY_N.load(SeqCst), 0);
+        pop_hook(&mut out);
+        assert_eq!(out, slot(3));
+        assert_eq!(EARLY_N.load(SeqCst), 1);
+        // More than a quarter of the slots resting: the oldest goes back.
+        push_hook(slot(1));
+        push_hook(slot(2));
+        assert_eq!((RESTING.len(), EARLY_N.load(SeqCst)), (1, 2));
+        pop_hook(&mut out);
+        assert_eq!(out, slot(1));
+        pop_hook(&mut out);
+        assert_eq!(out, slot(2));
+        pop_hook(&mut out);
+        assert_eq!(out, 0, "none left");
     }
 
     #[test]

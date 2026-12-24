@@ -25,6 +25,8 @@ pub(in crate::vkrt) struct Owned {
     /// rebuilt in place (`tlas_inplace_on`) swaps in the set of its
     /// newest build ([`Owned::swap_refs`]).
     pub(super) refs: Mutex<Option<Arc<RefSnap>>>,
+    /// How often it was built again in place ([`Owned::built_again`]).
+    builds: AtomicU64,
     pub(super) b: &'static Backend,
 }
 
@@ -42,6 +44,7 @@ impl Owned {
         Arc::new(Owned {
             accel: Some(accel),
             refs: Mutex::new(refs),
+            builds: AtomicU64::new(0),
             b,
         })
     }
@@ -57,6 +60,12 @@ impl Owned {
             .replace(refs)
     }
 
+    /// A build into this same structure is about to be recorded: what was
+    /// read of its contents before (its compacted size) is no longer true.
+    pub(super) fn built_again(&self) {
+        self.builds.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(super) fn accel(&self) -> Option<&Accel> {
         self.accel.as_ref()
     }
@@ -67,6 +76,42 @@ impl Owned {
 
     pub(in crate::vkrt) fn size(&self) -> u64 {
         self.accel.as_ref().map_or(0, |a| a.size)
+    }
+}
+
+/// A static BLAS whose compacted size the card was asked for.
+#[derive(Clone)]
+pub(super) struct Candidate {
+    pub(super) va: u64,
+    pub(super) src: Arc<Owned>,
+    /// [`Owned`]'s builds when it was asked: the size is that build's.
+    build: u64,
+}
+
+impl Candidate {
+    pub(super) fn new(va: u64, src: Arc<Owned>) -> Candidate {
+        let build = src.builds.load(Ordering::Acquire);
+        Candidate { va, src, build }
+    }
+
+    /// Whether the structure still is as it was built when it was asked: a
+    /// copy with an older build's size could write past the end of its
+    /// destination.
+    pub(super) fn same_build(&self) -> bool {
+        self.src.builds.load(Ordering::Acquire) == self.build
+    }
+
+    /// Whether it may be compacted: `map` still has it at its address, static
+    /// and no other address's, as it was built then.
+    pub(super) fn stands(&self, map: &BTreeMap<u64, Entry>) -> bool {
+        map.get(&self.va).is_some_and(|e| {
+            e.kind == AsKind::Blas
+                && !e.updatable
+                && !e.aliased
+                && Arc::ptr_eq(&e.accel, &self.src)
+                && self.src.accel().is_some()
+                && self.same_build()
+        })
     }
 }
 

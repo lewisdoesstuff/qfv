@@ -605,6 +605,9 @@ mod vkdesc;
 // (`VICTORY_VK_CREATE_TIME_PIN`, on unless `=0`/`off`), not per slot write.
 #[cfg(windows)]
 mod create_pin;
+// What waits until no list can read it any more (create_pin's ranges,
+// desc_freelist's slots).
+mod late;
 // P5: the vk side of the title's command lists (a recording per list,
 // Execute's hand-over to the submitter).
 #[cfg(windows)]

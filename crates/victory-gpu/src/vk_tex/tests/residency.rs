@@ -711,6 +711,73 @@ fn a_candidate_that_is_not_fresh_or_has_nothing_to_gain_is_dropped() {
     assert_eq!(t.residency_step(BIG).grows, 1);
 }
 
+/// The levels a pressure shrink took from a texture in a slot written once,
+/// long ago, come back when there is room, however many steps had none; those
+/// of a texture no slot names stay gone until it is named.
+#[test]
+fn a_shrunk_texture_in_a_slot_written_once_grows_back() {
+    let (t, card) = setup();
+    let slotted = partial(&t, &card, 1, 2);
+    let loose = partial(&t, &card, 2, 2);
+    card.policy
+        .stamp(&[slotted.texture_id(), loose.texture_id()], 1);
+    // The clock goes on by a texture used every frame.
+    let busy = partial(&t, &card, 3, 0);
+    let named = |n| Some([(key(n), 1)].into());
+    for frame in [1000, 2000, 3000] {
+        used(&t, &card, &busy, frame);
+        assert_eq!(t.residency_step(BIG), StepReport::default());
+    }
+    // Not known which: nothing changes.
+    *card.named_slots.lock().unwrap() = None;
+    t.slot_named_ask(&*card, true);
+    assert_eq!(t.grow_candidates(), 0);
+    // Asked while the card has no room. When it has some, what the last answer
+    // said is old again; the next answer says it anew.
+    *card.named_slots.lock().unwrap() = named(1);
+    card.room.store(0, Relaxed);
+    t.slot_named_ask(&*card, true);
+    assert_eq!(t.residency_step(BIG).grows, 0);
+    assert_eq!(t.grow_candidates(), 1);
+    used(&t, &card, &busy, 4000);
+    card.room.store(u64::MAX, Relaxed);
+    assert_eq!(t.residency_step(BIG).grows, 0);
+    t.slot_named_ask(&*card, false);
+    assert_eq!(t.residency_step(BIG).grows, 1);
+    let grown: Vec<_> = begins(&card).iter().map(|b| (b.0, b.1, b.2)).collect();
+    assert_eq!(grown, [(slotted.texture_id(), 2, 0)]);
+    *card.reached_to.lock().unwrap() = e(10);
+    assert_eq!(t.residency_step(BIG).finished, 1);
+    assert_eq!((slotted.first_level(), loose.first_level()), (0, 2));
+    // Whole again: no question about it, no work.
+    t.slot_named_ask(&*card, false);
+    assert_eq!(t.residency_step(BIG), StepReport::default());
+}
+
+/// While the streamed textures are handles, pressure takes nothing from a
+/// texture a slot names, however old its stamp; once the slot is gone it does.
+#[test]
+fn pressure_spares_a_texture_in_a_slot_written_once() {
+    let (t, card) = setup();
+    let slotted = partial(&t, &card, 1, 0);
+    let loose = partial(&t, &card, 2, 0);
+    card.policy
+        .stamp(&[slotted.texture_id(), loose.texture_id()], 1);
+    let busy = partial(&t, &card, 3, 0);
+    used(&t, &card, &busy, 5000);
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    t.slot_named_ask(&*card, true);
+    card.pressure.store(100 * LEVEL0, Relaxed);
+    assert_eq!(t.residency_step(BIG).shrinks, 1);
+    assert!(begins(&card).iter().all(|b| b.0 == loose.texture_id()));
+    // A slot written over: it is as cold as its stamp says.
+    *card.named_slots.lock().unwrap() = Some(Default::default());
+    t.slot_named_ask(&*card, true);
+    card.clock_ms.fetch_add(10_000, Relaxed);
+    assert_eq!(t.residency_step(BIG).shrinks, 1);
+    assert_eq!(begins(&card)[1].0, slotted.texture_id());
+}
+
 #[test]
 fn a_failed_phase_one_leaves_the_texture_as_it_was() {
     let (t, card) = setup();

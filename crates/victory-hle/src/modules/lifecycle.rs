@@ -361,11 +361,13 @@ pub(crate) fn write_pgo_profile() {
     tracing::info!(written, "PGO profile written (victory_pgo)");
 }
 
-fn end() {
+pub(super) fn end() {
     // Mouse look's cursor clip does not outlive the title.
     super::gameinput::release_mouse();
     // A PlayStation pad read over HID would rumble on until switched off.
     super::gameinput::stop_rumble();
+    // The save the title wrote when it was suspended may still be queued.
+    super::xgamesave::finish_saves(super::xgamesave::FINISH_WITHIN);
     // WP-M21: under vk, the host-memory and texture-source lines once more.
     #[cfg(windows)]
     victory_gpu::log_vk_memory_at_exit();
