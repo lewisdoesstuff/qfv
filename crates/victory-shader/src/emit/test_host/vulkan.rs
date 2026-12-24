@@ -379,6 +379,15 @@ impl Sampled {
                     },
                     t,
                 ),
+                View::TextureLevels(w, h, levels, t) => (
+                    Shape {
+                        w,
+                        h,
+                        levels,
+                        faces: 1,
+                    },
+                    t,
+                ),
                 View::CubeLevels(n, levels, t) => (
                     Shape {
                         w: n,

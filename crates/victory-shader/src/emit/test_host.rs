@@ -214,6 +214,8 @@ pub enum Stride {
 pub enum View<'a> {
     /// An RGBA32F texture (width, height, texels row by row).
     Texture(u32, u32, &'a [[f32; 4]]),
+    /// An RGBA32F texture with mips (width, height, levels, texels level by level, largest first).
+    TextureLevels(u32, u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube with mips (face size, levels, texels face by face, +x -x +y -y +z -z,
     /// each face's levels largest first).
     CubeLevels(u32, u32, &'a [[f32; 4]]),
@@ -238,7 +240,7 @@ impl<'a> View<'a> {
     fn kits(self) -> Option<TestView<'a>> {
         Some(match self {
             View::Texture(w, h, texels) => TestView::Texture(w, h, texels),
-            View::CubeLevels(..) => return None,
+            View::CubeLevels(..) | View::TextureLevels(..) => return None,
             View::RawUav(n) => TestView::RawUav(n),
             View::RawUavPart(total, view) => TestView::RawUavPart { total, view },
             View::HalfUintUav(elements) => TestView::TypedUav {

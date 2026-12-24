@@ -2,8 +2,10 @@
 //! `SQ_IMG_SAMP_WORD0-3` layout) as a D3D12 static sampler.
 //!
 //! Word 0: address modes x, y, z (bits 0-8, 3 each), log2 of the maximum
-//! anisotropy (9-11), comparison function (12-14), reduction (29-30: 0
-//! filtering, 1 minimum, 2 maximum). Word 1: minimum and maximum LOD
+//! anisotropy (9-11), comparison function (12-14), whether a point's
+//! coordinates are cut rather than rounded (27: no host sampler says so, the
+//! code moves them, `lower/point_round.rs`), reduction (29-30: 0 filtering,
+//! 1 minimum, 2 maximum). Word 1: minimum and maximum LOD
 //! (0-11, 12-23, unsigned 4.8). Word 2: LOD bias (0-13, signed 5.8),
 //! magnification and minification filters (20-21, 22-23: point, linear,
 //! anisotropic point, anisotropic linear), mip filter (26-27: none, point,

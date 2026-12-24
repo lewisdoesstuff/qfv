@@ -137,6 +137,9 @@ pub(super) const TRANSLATION_SWITCHES: &[&str] = &[
     // Upstream #1477 and #1337 (`sampler.rs`), off unless `=1`.
     "VICTORY_SAMPLER_CMP_SLOTS",
     "VICTORY_ANISO_POINT_MIP",
+    // Point samples round their coordinates as the console does (`lower/point_round.rs`): on
+    // unless `=0`.
+    "VICTORY_SHADER_POINT_ROUND",
     // Vice-Tay 3c83a339 (`lower/dpp_rev.rs`), off unless `=1`.
     "VICTORY_SMINMAX_SCC",
     // Implicit sample levels in compute from thread quads (`lower/memory_ops.rs`), off unless `=1`.

@@ -51,6 +51,7 @@ mod mesh_counts;
 mod wide_loads;
 // Renderer port 5 (`VICTORY_PORT_CBV=1`): tables' constant buffers read as raw bytes.
 mod memory_ops;
+pub(super) mod point_round;
 pub(crate) mod raw_cbv;
 
 /// 16-bit halves moved as bits (`VICTORY_HALVES_AS_BITS`), after fxceless 58de9bf4.

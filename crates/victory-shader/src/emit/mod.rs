@@ -135,6 +135,8 @@ mod pair_turns_tests;
 pub(crate) mod kept;
 pub(crate) mod overrides;
 mod own_bits;
+#[cfg(test)]
+mod point_round_tests;
 mod quad_helpers;
 #[cfg(test)]
 mod quad_tests;
