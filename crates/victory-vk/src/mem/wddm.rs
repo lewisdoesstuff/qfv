@@ -48,6 +48,9 @@
 //! 2606, 2610, 2644, 2655). Where what goes at once is too little, that is how
 //! long a spill lasts: 2600 and 2655 were over as the 30 s were.
 //!
+//! The title's own streaming can load less, and is told so by
+//! `VICTORY_HOOK_VRAM_BUDGET` ([`on_reading`]).
+//!
 //! **Tried and dropped: moving the demoted blocks ourselves** (made again on
 //! the card, copied, rebound). It was no faster in run 2603 than the figures
 //! alone in 2606, and with no room to be had each block it brought back
@@ -236,6 +239,16 @@ pub fn short() -> bool {
     figures().is_some_and(|f| on() && f.short())
 }
 
+/// Told of each reading, `None` when there was no figure.
+static LISTENER: std::sync::OnceLock<fn(Option<Figures>)> = std::sync::OnceLock::new();
+
+/// Sets the one listener of the readings (victory-loader's budget for the
+/// title's streaming), called from the watch's thread every [`POLL_MS`].
+/// Before the title runs.
+pub fn on_reading(listener: fn(Option<Figures>)) {
+    let _ = LISTENER.set(listener);
+}
+
 /// Demotions seen (from none) and polls with memory demoted, all time.
 static SPILLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -410,7 +423,11 @@ impl Worker {
 
     fn tick(&mut self) {
         self.spike_tick();
-        let Some(f) = self.read() else { return };
+        let f = self.read();
+        if let Some(listener) = LISTENER.get() {
+            listener(f);
+        }
+        let Some(f) = f else { return };
         if f.demoted > 0 {
             SPILLS[1].fetch_add(1, Relaxed);
             if let Some((_, most)) = &mut self.since {

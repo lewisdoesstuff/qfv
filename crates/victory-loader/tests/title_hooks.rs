@@ -69,6 +69,10 @@ fn the_hooks_go_in_and_the_hooked_code_runs() {
             "cars:0.75,parked:0.75,people:0.75",
         );
         std::env::set_var("VICTORY_PATCH_SERIES_S_LOD", "1");
+        // Run by `title_fixes.rs`; here they only have to go in beside the rest.
+        std::env::set_var("VICTORY_TITLE_FIXES", "1");
+        std::env::set_var("VICTORY_HOOK_VRAM_BUDGET", "1");
+        std::env::set_var("VICTORY_LOG_BLOCK_ARENA", "1");
     }
     let prepared = prepare(&std::fs::read(path).unwrap()).unwrap();
     let hash = prepared.original_hash.to_hex();

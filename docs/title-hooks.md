@@ -53,6 +53,48 @@ still go down is only known after a run with `=log`.
 for 60 frames a second: AI runs in slices at 20 or 10 Hz instead of 25, and its
 intervals grow once a frame takes longer than 16.7 ms rather than 33.
 
+### Memory: a card that is full
+
+| Switch | What changes |
+|---|---|
+| `VICTORY_HOOK_VRAM_BUDGET` | While Windows says that the card is full, the title keeps fewer streamed textures. Nothing changes while there is room. **Meant to become default-on** once a spike test on Windows shows that textures do not come and go |
+| `VICTORY_LOG_BLOCK_ARENA` | Changes nothing. A line every 10 s says how much of the title's 2.2 GB arena of blocks is in use, and the peak. A probe: it stays off |
+
+The title streams textures into a pool of a fixed size, 6.1 GB on a Series X.
+It knows nothing of other programs, the driver or QFV's own images, so the card
+can be full while the pool is not. Windows then moves card memory to the PC's
+memory and frames take three times as long. The hook puts a cap on the pool:
+
+- The cap is set to what is in use when less than 192 MB of room is left for
+  half a second.
+- It is lowered by what is missing when memory of ours has been off the card for
+  two seconds. The next cut waits 35 s, since QFV holds freed images for 30.
+- It rises by 128 MB a second once 768 MB of room have been there for five
+  seconds. Between 192 and 768 MB nothing moves.
+- It is never under half the pool, and it does not count while the title waits
+  for a load.
+
+The title gives textures back only when it wants to load others, so a cut has no
+effect while the view stands still. The figures of the card come from the spill
+watch, which runs on NVIDIA cards (`VICTORY_VK_SPILL_RECOVERY=1` starts it on
+others).
+
+### Fixes: crashes and hangs of the title's own
+
+`VICTORY_TITLE_FIXES=1` turns on all of them. A fix's own switch wins over that
+(`=0` leaves it out). They keep the picture and the game as they are, and **all
+six are meant to become default-on**: name them in `ON` in
+`title_hooks/fixes/mod.rs`. `VICTORY_TITLE_FIXES=0` then turns them all off.
+
+| Switch | Fault | Change |
+|---|---|---|
+| `VICTORY_FIX_MIXER_LOCK` | With no output to fill, the audio mixer returns with its lock held, and the next thread waits for ever | That way out unlocks too |
+| `VICTORY_FIX_COMP_NULL` | Two functions read a component that may not be there (a crash in the main menu) | A missing one reads as zeros |
+| `VICTORY_FIX_FRAME_POOL_INIT` | A thread that comes before the frame pools are set up traps. Another project counted about one start in 22 | It waits, then reads the pool again |
+| `VICTORY_FIX_REFLECT_DOUBLE_FREE` | With reflections at full size, a change of resolution or quality level frees six objects twice | Shared pointers are cleared first |
+| `VICTORY_FIX_RANGE_LOCK` | Two job threads can resize the same range at once, which breaks the allocator's list (a hang or a crash) | One lock around the whole step |
+| `VICTORY_FIX_ELEMENT_POOL` | A full pool of elements traps | It answers "none", as for an unknown element |
+
 ## How a hook works
 
 The code is in `crates/victory-loader/src/title_hooks/`.
@@ -84,14 +126,15 @@ in `dry_run.rs`, and run the dry run.
 
 ## Checking against the title
 
-Both checks read the user's own file, skip when `VICTORY_TITLE_EXE` is not set,
+These checks read the user's own file, skip when `VICTORY_TITLE_EXE` is not set,
 and print offsets only.
 
 ```sh
 # On any host: every edit against the whole image.
 VICTORY_TITLE_EXE=<exe> cargo test --release -p victory-loader --lib dry_run -- --nocapture
-# On Windows (or wine): the loader's own path, then hooked title code on several threads.
-VICTORY_TITLE_EXE=<exe> cargo test -p victory-loader --test title_hooks
+# On Windows (or wine): the loader's own path, then hooked title code on several threads,
+# and each fault made on purpose with its fix in.
+VICTORY_TITLE_EXE=<exe> cargo test -p victory-loader --test title_hooks --test title_fixes
 ```
 
 The dry run proves for each edit that its place is unique, that it begins and
@@ -118,3 +161,19 @@ iced-x86 over all 26.7 million instructions of the title.
    constants on the card.
 4. **Tiers**: run once with `VICTORY_HOOK_SETTINGS_TIER=log` for each console
    mode, then try the parts that are above `low`.
+5. **The streaming budget**: a diagnostics or release build with
+   `VICTORY_HOOK_VRAM_BUDGET=1 VICTORY_VK_SPIKE_TEST=120:3584:240h`, driving
+   through the city from the second minute on, for ten minutes. (The test takes
+   3.5 GB of card memory for four minutes.) Once more without the hook. In the
+   log's `title hook vram-budget` line `turned_back` must be 0: it counts how
+   often the cap went down again after it had gone up. `cuts` should be 1 to 3,
+   and `withheld_mb` back at 0 about a minute after the spike. In the picture,
+   textures get softer once and sharp again once. `vk spill: over` should come
+   sooner than without the hook.
+6. **The arena**: `VICTORY_LOG_BLOCK_ARENA=1`, three minutes of driving. If
+   `never_used_mb` stays at 500 or more, binding that memory on demand is worth
+   building.
+7. **The fixes**: `VICTORY_TITLE_FIXES=1`. Thirty starts to the main menu, an
+   hour of play, and with reflections at full size five changes of the
+   resolution. The 10 s lines of `frame-pool-init`, `comp-null` and
+   `reflect-double-free` say how often each fault was met.

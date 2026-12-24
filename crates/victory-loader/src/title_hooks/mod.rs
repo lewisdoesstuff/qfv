@@ -13,6 +13,8 @@
 //! |---|---|
 //! | [`Class::Parity`] | same picture, same game: a candidate for default-on |
 //! | [`Class::Tier`] | gives up something visible for speed: opt-in only |
+//! | [`Class::Fix`] | mends a crash or a hang of the title's own ([`fixes`]) |
+//! | [`Class::Probe`] | changes nothing, writes a figure to the log |
 //!
 //! `VICTORY_TITLE_HOOKS=parity` asks for every parity hook at once; a hook's
 //! own switch (`=0`, `=1` or its value) wins over that.
@@ -27,7 +29,9 @@ pub mod insn;
 pub mod plan;
 
 mod audio_zero;
+mod block_arena;
 mod ctx_clear;
+pub mod fixes;
 mod insertq;
 mod job_wake;
 pub mod lock_barge;
@@ -38,6 +42,7 @@ mod series_s_lod;
 mod settings_tier;
 pub mod stream_try;
 mod visual_tier;
+pub mod vram_budget;
 pub mod wave_shadow;
 
 #[cfg(test)]
@@ -59,6 +64,10 @@ pub enum Class {
     Parity,
     /// Less detail, density or rate, for speed.
     Tier,
+    /// A fault of the title's own, mended ([`fixes`]).
+    Fix,
+    /// A figure for the log; the title is not changed.
+    Probe,
 }
 
 /// One hook.
@@ -90,6 +99,14 @@ pub const HOOKS: &[&Hook] = &[
     &visual_tier::HOOK,
     &population::HOOK,
     &series_s_lod::HOOK,
+    &vram_budget::HOOK,
+    &block_arena::HOOK,
+    &fixes::mixer_lock::HOOK,
+    &fixes::comp_null::HOOK,
+    &fixes::frame_pool::HOOK,
+    &fixes::reflect_free::HOOK,
+    &fixes::range_lock::HOOK,
+    &fixes::element_pool::HOOK,
 ];
 
 /// The switch for a whole class.
@@ -113,6 +130,9 @@ fn is_on(v: &str) -> bool {
 pub fn asked(hook: &Hook, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     if let Some(v) = env(hook.switch) {
         return (!is_off(&v)).then_some(v);
+    }
+    if fixes::by_default(hook, env) {
+        return Some("1".to_owned());
     }
     let group = env(GROUP)?;
     (hook.class == Class::Parity && group.trim().eq_ignore_ascii_case("parity"))
@@ -452,9 +472,8 @@ mod tests {
     #[test]
     fn every_hook_has_its_own_name_and_switch() {
         for (i, a) in HOOKS.iter().enumerate() {
-            assert!(
-                a.switch.starts_with("VICTORY_HOOK_") || a.switch.starts_with("VICTORY_PATCH_")
-            );
+            let kinds = ["HOOK_", "PATCH_", "FIX_", "LOG_"].map(|k| format!("VICTORY_{k}"));
+            assert!(kinds.iter().any(|k| a.switch.starts_with(k)));
             assert!(!a.what.is_empty());
             for b in &HOOKS[i + 1..] {
                 assert!(a.name != b.name && a.switch != b.switch);
