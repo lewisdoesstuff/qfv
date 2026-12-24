@@ -11,13 +11,20 @@
 //! **Why it lasts.** The budget is not the line. Memory the driver keeps for
 //! itself (~320 MB in the house: its figure and Vulkan's differ by that) is
 //! in no usage figure, so the card can be full with usage under the budget,
-//! and what waits for "at the budget" (the texture burst, the kept mips'
-//! peak trim, the quarantine's early release) never begins. Run 2600 makes
-//! that state on purpose (1.9 GB no figure counts, [`hidden`]): 80-91 ms for
-//! 39 s with 10 MB given up, while ~1 GB of kept mips nothing draws stayed on
-//! the card. The playtest of 12-23 fits it (four minutes at 85-134 ms from a
-//! cutscene on, for 28 before; usage at or over the budget in 2 of 3,764
-//! readings), but its log has no figure for the card's room to prove it.
+//! and what waits for "at the budget" (the texture burst, the kept mips' last
+//! trim, the quarantine's early release) need not begin. Runs 2600 and 2652
+//! make that state on purpose (1.9 GB no figure counts, [`hidden`]): ~0.5 GB
+//! was off the card for 39 s and for all of 98. In 2652 (and 2641) the ~1 GB
+//! of kept mips, which nothing draws, stayed throughout.
+//!
+//! How slow it is depends on which blocks went: 80-91 ms a frame in 2600,
+//! 26-28 in 2652, 24-25 before.
+//!
+//! The playtest of 12-23 (85-134 ms for four minutes from a cutscene on, 28
+//! before) fits this: usage at or over the budget in 2 of 3,764 readings. But
+//! its log has no figure for the card's room, and its kept mips were gone by
+//! then (~60 MB): live textures were over what fit. There the memory leaked
+//! by `list::clamp_pool` counts for more than this module.
 //!
 //! **What this does** (`VICTORY_VK_SPILL_RECOVERY`, on; `=0` off). A thread
 //! of its own reads `D3DKMTQueryStatistics` ([`crate::platform::wddm_residency`])
@@ -31,7 +38,14 @@
 //!
 //! The existing reclaim then makes the room, and VidMm brings the memory back
 //! by itself once there is some (runs 2586, 2590, 2597: within 6-20 s; not
-//! with 0.1-0.35 GB free). Run 2606, as 2600: all back 14 s after the start.
+//! with 0.1-0.35 GB free). Runs 2606 and 2610, as 2600: the kept mips dropped
+//! and ~220 MB given up in 10 s, all back after 14 and 11 s.
+//!
+//! **What it can't do.** More than can be given up stays demoted (3.5 GB held:
+//! ~155 ms a frame, ~200 without this; runs 2644, 2641). And image memory
+//! given up stays on the card for `desc::tic_hold`'s 30 s, which is there
+//! against device losses and is left alone: ~0.5 GB of the kept mips' (2600,
+//! 2606, 2610, 2644).
 //!
 //! **Tried and dropped: moving the demoted blocks ourselves** (made again on
 //! the card, copied, rebound). It was no faster in run 2603 than the figures
