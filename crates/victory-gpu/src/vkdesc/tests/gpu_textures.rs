@@ -303,9 +303,12 @@ fn gpu_vk_a_copy_racing_a_retire_never_keeps_the_dying_image() {
         let to = if unfixed { 20 } else { 21 };
         // The image's retire (`tex::retire_image`), between its take and
         // its nulls.
-        let (slots, tomb) =
-            b.views
-                .forget_image_held(image, b.submit.retire(), b.submit.handle().submitted());
+        let (slots, tomb) = b.views.forget_image_held(
+            image,
+            b.submit.retire(),
+            b.submit.handle().submitted(),
+            &mut |_, _| {},
+        );
         assert_eq!(slots, vec![(10, NullKind::SampledImage)]);
         // The title copies slot 10, still holding the descriptor, to `to`.
         copy_simple(1, heap.handle(to), heap.handle(10), 0);
@@ -336,9 +339,12 @@ fn gpu_vk_a_copy_racing_a_retire_never_keeps_the_dying_image() {
     let bytes = b.views.image_descriptors(image)[0];
     b.views.note_slot(image, 30, NullKind::SampledImage);
     let gen0 = b.views.take_gen();
-    let (slots, tomb) =
-        b.views
-            .forget_image_held(image, b.submit.retire(), b.submit.handle().submitted());
+    let (slots, tomb) = b.views.forget_image_held(
+        image,
+        b.submit.retire(),
+        b.submit.handle().submitted(),
+        &mut |_, _| {},
+    );
     // (The sync may have decoded slot 20's copied record again since: it
     // names the texture, so 20 is the image's too.)
     let slots: Vec<u32> = slots.into_iter().map(|(s, _)| s).collect();

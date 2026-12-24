@@ -358,9 +358,12 @@ pub(super) fn flush_prelude(b: &'static Backend) {
 /// `forget_image_held` as `tex::retire` calls it, for the slots it names
 /// (sorted). The image lives on, so its tombstone is lifted at once.
 pub(super) fn index_of(b: &Backend, image: vk::Image) -> Vec<(u32, NullKind)> {
-    let (mut slots, tomb) =
-        b.views
-            .forget_image_held(image, b.submit.retire(), b.submit.handle().submitted());
+    let (mut slots, tomb) = b.views.forget_image_held(
+        image,
+        b.submit.retire(),
+        b.submit.handle().submitted(),
+        &mut |_, _| {},
+    );
     tomb.lift();
     slots.sort_by_key(|&(s, _)| s);
     slots
