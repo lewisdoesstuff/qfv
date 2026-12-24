@@ -101,6 +101,7 @@ Common switches:
 | `VICTORY_VK_VVL=1` | Khronos Vulkan validation layer (`VICTORY_VK_VVL_SYNC=1` and `VICTORY_VK_VVL_GPUAV=1` add extra checks) |
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | Stop translated shader loops after `n` iterations per lane |
 | `VICTORY_SHADER_SSA_IR=0` | Leave shaders as the SPIR-V emitter writes them, without the optimizing passes; `=-need,-hoist` turns single passes off (`flow`, `choose`, `number`, `need`, `retype`, `hoist`, `dead`). Works in release builds too; the shader cache keeps both apart |
+| `VICTORY_WAVE_LDS_SYNC=0` | Leave out the waits between the lanes of a console wave around thread-group memory, in groups that fit in one wave |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | Record audio output |
 | `VICTORY_XMA_DUMP=<dir>` | Save the first 32 XMA voices' context and input |
 | `VICTORY_BENCH=<route file>` | Scripted benchmark route with per-segment frame statistics |

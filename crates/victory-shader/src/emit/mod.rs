@@ -164,6 +164,8 @@ mod waterfall_tests;
 mod wave;
 #[cfg(test)]
 mod wave64_tests;
+#[cfg(test)]
+mod wave_lds_tests;
 
 mod depth_test;
 mod program;

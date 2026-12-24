@@ -84,6 +84,7 @@ pub(super) const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_WAVE_WIDE",
     "VICTORY_WAVE_DEEP_SKIPS",
     "VICTORY_WAVE_SELECTIVE_SKIPS",
+    "VICTORY_WAVE_LDS_SYNC",
     "VICTORY_WAVE_PAIRS",
     // Wave 10C (`lower/exchange.rs`, `bitcode/barriers.rs`): on unless `=0`.
     "VICTORY_WAVE_EXCHANGE_OPT",

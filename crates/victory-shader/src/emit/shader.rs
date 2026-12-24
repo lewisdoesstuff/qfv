@@ -1145,9 +1145,7 @@ impl Shader {
             self.m.trim_guards();
         }
         self.m.optimise(passes);
-        if self.prune_barriers {
-            self.m.prune_barriers();
-        }
+        self.m.prune_barriers(self.prune_barriers);
         #[cfg(test)]
         {
             super::bitcode::interp::capture(&self.m);

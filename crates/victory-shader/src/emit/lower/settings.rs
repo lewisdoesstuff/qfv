@@ -29,6 +29,13 @@ pub(super) fn meeting_mode() -> u32 {
     }
 }
 
+/// Whether the lanes of a group of one wave wait for each other around its LDS accesses
+/// ([`super::regions::WaveLds`]): `VICTORY_WAVE_LDS_SYNC` unset or not `0`.
+pub(super) fn wave_lds_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WAVE_LDS_SYNC").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

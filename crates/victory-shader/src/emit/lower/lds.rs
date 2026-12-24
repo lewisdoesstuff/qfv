@@ -5,6 +5,12 @@ use super::*;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 pub(super) const GS_ALLOC_REQ: u16 = 9;
 
+/// Whether `i` reads or writes LDS.
+pub(super) fn is_lds(i: &Inst) -> bool {
+    matches!(i.fields, Fields::Ds { .. })
+        && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+}
+
 impl Lower<'_> {
     /// LDS (thread-group shared memory) and `ds_swizzle`.
     pub(super) fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -432,6 +438,18 @@ impl Lower<'_> {
         let qd = self.s.m.bin(c, Bin::Or, data, quiet);
         let sd = snan(self, data);
         self.s.m.select(c, sd, qd, r)
+    }
+
+    /// The lanes of the wave that run IR block `b` wait for each other ([`WaveLds`]): what any
+    /// of them wrote to LDS before is there for all.
+    pub(super) fn lanes_wait(&mut self, b: usize) {
+        use crate::emit::bitcode::barriers::{SYNC_WAVE, SYNC_WAVE_PART};
+        let all = self.wave_lds.as_ref().is_some_and(|w| w.all[b]);
+        let mode = if all { SYNC_WAVE } else { SYNC_WAVE_PART };
+        let mode = self.s.m.i32(mode as u32);
+        let void = self.s.t.void;
+        self.s
+            .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
     /// The two host waves of a console wave meet (a group barrier with a shared-memory

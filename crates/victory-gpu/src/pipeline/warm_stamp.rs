@@ -171,6 +171,7 @@ pub const RAW_SWITCHES: &[&str] = &[
 /// string: `VICTORY_WAVE_SELECTIVE_SKIPS=1` stays in the launcher's profile.)
 pub const ON_UNLESS_ZERO: &[&str] = &[
     "VICTORY_WAVE_SELECTIVE_SKIPS",
+    "VICTORY_WAVE_LDS_SYNC",
     "VICTORY_WAVE_EXCHANGE_OPT",
     "VICTORY_DPP_REV_SRC1",
     "VICTORY_HALF_STRADDLE",

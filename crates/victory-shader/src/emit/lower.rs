@@ -106,19 +106,20 @@ mod values;
 mod wave_sections;
 
 use inputs::{half_outputs, input_packs, packed_half};
-use lds::GS_ALLOC_REQ;
+use lds::{GS_ALLOC_REQ, is_lds};
 pub(super) use regions::{
     LANE_MASK, MASK_ELSEWHERE, PARTED_SYNC, all_lane_blocks, branches_around, lane_branches,
     needs_every_lane, reads_mask_as_data, wave_local, writes_uavs,
 };
 use regions::{
-    MaskData, branch_regions, lane_constant_masks, lane_uniform, lds_meetings, regions_where,
+    MaskData, WaveLds, branch_regions, lane_constant_masks, lane_uniform, lds_meetings,
+    regions_where,
 };
 use sampler_choice::constant_samplers;
 pub(crate) use settings::host_float;
 use settings::{
     FIRST_HALF_PAIRS, LOCAL_ANY, LOCAL_WAVES, PAIRS, f16_nearest_on, meeting_mode, need,
-    own_bits_on,
+    own_bits_on, wave_lds_on,
 };
 #[cfg(test)]
 pub(super) use settings::{LAST_BARRIERS, TEST_F16_NEAREST, TEST_HOST_WAVE};
@@ -349,6 +350,9 @@ struct Lower<'a> {
     fence_only: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
+    /// A program whose group is one wave, here as on the console: where its lanes wait for each
+    /// other around their LDS accesses.
+    wave_lds: Option<WaveLds>,
     /// Cached [`all_lane_blocks`] for `self.x.st` (computed at most once per lowering).
     all_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
@@ -874,6 +878,44 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let accesses = |b: usize| {
+            let insts = p.blocks[b].insts.iter().enumerate();
+            insts
+                .filter(|&(k, _)| !rq_ref.is_eliminated(b, k))
+                .any(|(_, i)| is_lds(i))
+        };
+        let shared = (0..p.blocks.len()).any(accesses);
+        let console_wave = if x.native.wave64 { 64 } else { 32 };
+        // LDS in a group of one wave, on the console and here ([`WaveLds`]).
+        let mut one_wave = false;
+        match &x.native.io {
+            StageIo::Cs(cs) => {
+                let group = cs.threads.iter().product::<u32>();
+                // (a pair's thread runs two lanes)
+                let host = if paired { Some(64) } else { s.wave_size };
+                one_wave = group <= console_wave && host.is_some_and(|w| group <= w);
+            }
+            // (a mesh stage names no wave size: every host's has 32 lanes at least)
+            StageIo::Ms(ms) if ms.threads <= console_wave => {
+                one_wave = ms.threads <= 32;
+                // Two host waves: group barriers, as for compute above.
+                if !one_wave
+                    && shared
+                    && host_max_wave() == 32
+                    && let Some(all) = all_lane_blocks(x.st)
+                {
+                    let split = (0..p.blocks.len()).any(|b| accesses(b) && !all[b]);
+                    let meet = split.then(|| lds_meetings(p, x.st, &all));
+                    if meet != Some(None) {
+                        lds_meet = meet.flatten().map(|m| (all, m));
+                        split_lds = true;
+                        s.prune_barriers = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let wave_lds = (one_wave && shared && wave_lds_on()).then(|| WaveLds::new(x.st, accesses));
         Lower {
             s,
             x,
@@ -944,6 +986,7 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             split_lds,
+            wave_lds,
             all_blocks: std::cell::OnceCell::new(),
             lds_meet,
             group_all: sync_at,
@@ -1114,6 +1157,9 @@ impl<'a> Lower<'a> {
             if self.paired {
                 self.in_other(|l| l.block_phis(b));
             }
+            if self.wave_lds.as_ref().is_some_and(|w| w.meet[b].0) {
+                self.lanes_wait(b);
+            }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
@@ -1135,6 +1181,9 @@ impl<'a> Lower<'a> {
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
+            }
+            if self.wave_lds.as_ref().is_some_and(|w| w.meet[b].1) {
+                self.lanes_wait(b);
             }
             self.tail[b] = Some(self.cur);
             match self.turns_after(b) {
@@ -1263,11 +1312,11 @@ impl<'a> Lower<'a> {
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
                     || name.contains("permute"));
-        if self.split_lds
-            && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
-        {
+        // (a pair's two lanes go one after the other: they wait once)
+        if self.wave_lds.is_some() && self.half == 0 && is_lds(inst) {
+            self.lanes_wait(b);
+        }
+        if self.split_lds && is_lds(inst) && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
             self.note_sync(b);

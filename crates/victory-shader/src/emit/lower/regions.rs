@@ -706,6 +706,59 @@ pub(super) fn lds_meetings(
     Some(meet)
 }
 
+/// The LDS accesses of a program whose group is one wave, where the console compiler leaves out
+/// the title's barriers: the lanes run in step, so whatever one wrote is there for the next
+/// access of any. A host wave's lanes may each be somewhere else (independent thread
+/// scheduling on NVIDIA; SPIR-V promises no order at all), so they wait for each other: before
+/// each access, before a block's exit where lanes part and some go on to accesses, and where
+/// they meet again. The clean-up drops the waits that order nothing
+/// ([`Module::prune_barriers`]).
+///
+/// [`Module::prune_barriers`]: crate::emit::bitcode::Module::prune_barriers
+pub(super) struct WaveLds {
+    /// Per IR block: whether every lane runs it.
+    pub(super) all: Vec<bool>,
+    /// Per IR block: whether the lanes wait at its start and before its exit.
+    pub(super) meet: Vec<(bool, bool)>,
+}
+
+impl WaveLds {
+    /// `at` says of an IR block whether it accesses LDS.
+    pub(super) fn new(st: &Structured, at: impl Fn(usize) -> bool) -> WaveLds {
+        let n = st.exits.len();
+        let mut meet = vec![(false, false); n];
+        let Some(regions) = lane_regions(st) else {
+            // (an indirect exit is not followed: nothing is known to be every lane's)
+            return WaveLds {
+                all: vec![false; n],
+                meet,
+            };
+        };
+        let mut all = vec![true; n];
+        for (b, region) in &regions {
+            let blocks = || (0..n).filter(|&x| region[x]);
+            blocks().for_each(|x| all[x] = false);
+            if !blocks().any(&at) {
+                continue;
+            }
+            meet[*b].1 = true;
+            for x in blocks() {
+                let next = match st.exits[x] {
+                    LaneExit::Jump(t) => [Some(t), None],
+                    LaneExit::Branch {
+                        taken, not_taken, ..
+                    } => [Some(taken), Some(not_taken)],
+                    LaneExit::End | LaneExit::Indirect => [None, None],
+                };
+                for t in next.into_iter().flatten().filter(|&t| !region[t]) {
+                    meet[t].0 = true;
+                }
+            }
+        }
+        WaveLds { all, meet }
+    }
+}
+
 /// Masks held as numbers or constant lane sets in guards or lane branches: the lane tests its
 /// own bit by its console lane.
 pub(super) fn lane_constant_masks(st: &Structured) -> bool {
