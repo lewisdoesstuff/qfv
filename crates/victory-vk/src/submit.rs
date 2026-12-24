@@ -1487,12 +1487,6 @@ struct State {
     /// timeline; every value up to it is in Vulkan's hands (or the FIFO).
     ring_tx: u64,
     ring_waited: [u64; 3],
-    /// The transfer value of the last sparse-pool block move
-    /// ([`SubmitHandle::move_sparse_blocks`]; 0: none yet), and per queue the
-    /// value its submissions have waited on: from that value on the moved
-    /// pages show their new memory, before it their old one.
-    move_tx: u64,
-    move_waited: [u64; 3],
     /// Pump hold (`submit_hold`): the deadline of the hold in progress (no
     /// pump has run since it began; the watcher pumps only after it), and
     /// when the oldest flush job whose work it holds was pushed.
@@ -1532,15 +1526,6 @@ impl PrepPoint {
 }
 
 impl State {
-    /// The transfer value queue `qi`'s next submission still has to wait on
-    /// for the last sparse-pool block move, if any; marks it waited.
-    fn move_need(&mut self, qi: usize) -> Option<u64> {
-        (qi != crate::submit_core::TRANSFER && self.move_tx > self.move_waited[qi]).then(|| {
-            self.move_waited[qi] = self.move_tx;
-            self.move_tx
-        })
-    }
-
     /// H17a: the next value of queue `qi`'s prelude timeline. Its own
     /// semaphore, so the queue's title timeline keeps exactly one value per
     /// item (values reserved at `execute`, consecutive: pacing, `Known::at`,
@@ -3638,12 +3623,6 @@ impl Shared {
                         }
                     }
                 }
-                // Behind the last sparse-pool block move (once per value; a
-                // value Vulkan has or the FIFO ahead of this batch).
-                if let Some(v) = st.move_need(qi) {
-                    given(st, crate::submit_core::TRANSFER, v);
-                    w.push(sem(self.tl[crate::submit_core::TRANSFER].semaphore, v));
-                }
                 // Bug B: behind every other queue's last prelude that wrote
                 // memory (once per value; a value Vulkan has, so no cycle).
                 if prep_wait() {
@@ -5367,13 +5346,6 @@ impl SubmitHandle {
             waits.push(sem(rt.semaphore, st.ring_tx));
             RING_TX_DIAG[5].fetch_add(1, Ordering::Relaxed);
         }
-        // As a batch: an item on a title queue goes behind the last
-        // sparse-pool block move (on transfer it waits for the previous
-        // transfer value anyway).
-        if let Some(v) = st.move_need(qi) {
-            given(&st, crate::submit_core::TRANSFER, v);
-            waits.push(sem(sh.tl[crate::submit_core::TRANSFER].semaphore, v));
-        }
         debug_assert_eq!(lane.queue, sh.lane(qi, copy_ok).queue);
         if fifo {
             // As the ring DMA (`submit_or_queue`): every wait names a value
@@ -5431,134 +5403,6 @@ impl SubmitHandle {
             _ => QueueKind::Transfer,
         };
         Ok((ran_q, value, e))
-    }
-
-    /// Moves blocks of the sparse pool to new memory (`mem::wddm`: blocks
-    /// WDDM demoted, made again on the card), in two transfer-timeline
-    /// operations under one hold of the submitter's lock:
-    ///
-    /// 1. `record`'s copies of the old memory to the new, once every
-    ///    submission handed out so far has run (all that may read or write
-    ///    the old memory: `sparse::sparse_narrow_wait_on` lists them);
-    /// 2. the binds that show the new memory at every pool page of those
-    ///    blocks ([`SparsePool::move_blocks`]), behind the copies.
-    ///
-    /// Every later submission, on any queue, waits for the second: nothing
-    /// writes the old memory once it is copied, nothing reads the new before
-    /// it is whole, and no address changes. The card drains for the copies;
-    /// the host waits for nothing. Returns the epoch after which nothing
-    /// uses the old memory (or what `record` names), or `None` when the pool
-    /// refused (nothing was submitted).
-    ///
-    /// [`SparsePool::move_blocks`]: crate::mem::sparse::SparsePool::move_blocks
-    pub fn move_sparse_blocks(
-        &self,
-        pool: &Mutex<crate::mem::sparse::SparsePool>,
-        moves: &[crate::mem::sparse::BlockMove],
-        record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
-    ) -> Result<Option<GpuEpoch>> {
-        use crate::submit_core::TRANSFER;
-        let sh = &*self.sh;
-        let d = &sh.dev.device;
-        let mut st = lock(&sh.st);
-        sh.fold_qsub_failed(&mut st);
-        sh.check(&st)?;
-        let mut pool = lock(pool);
-        // A release leaves no bind queued, and it runs under `st` whole.
-        if moves.is_empty() || pool.pending() {
-            return Ok(None);
-        }
-        let lane = sh.lane(TRANSFER, true);
-        let mut sc = sh.scratch_on(lane.family)?;
-        let cb = sc.next(d)?;
-        record(d, cb);
-        end(d, cb)?;
-        let (copy, bind) = {
-            let mut r = lock(&sh.reserved_now);
-            let v = (st.core.transfer_value(), st.core.transfer_value());
-            r[TRANSFER] = st.core.reserved(TRANSFER);
-            v
-        };
-        let waits = (0..3)
-            .map(|q| (q, if q == TRANSFER { copy.prev } else { st.sent[q] }))
-            .filter(|&(_, v)| v > 0)
-            .map(|(q, v)| {
-                given(&st, q, v);
-                sem(sh.tl[q].semaphore, v)
-            })
-            .collect();
-        let slot = crate::mem::release::TransferSlot {
-            queue: sh.queues.transfer,
-            semaphore: sh.tl[TRANSFER].semaphore,
-            value: bind.value,
-            prev: bind.prev,
-            readers: [(sh.tl[0].semaphore, 0), (sh.tl[1].semaphore, 0)],
-            done: sh.done_now(),
-        };
-        let call = pool.move_blocks(moves, &slot);
-        debug_assert!(call.is_some(), "a held block changed its memory");
-        let sent = (|| -> Result<()> {
-            let info = QsubInfo {
-                waits,
-                cbs: vec![vk::CommandBufferSubmitInfo::default().command_buffer(cb)],
-                signals: vec![sem(sh.tl[TRANSFER].semaphore, copy.value)],
-            };
-            sh.submit_or_queue(lane, vec![info], "vkQueueSubmit2 (sparse move)", false)?;
-            let call = call.ok_or_else(|| Error::Other("sparse move refused".into()))?;
-            match &sh.qsub {
-                Some(q) => {
-                    let seq = q.push(QsubJob::Bind(call));
-                    sh.qsub_transfer_seq.fetch_max(seq, Ordering::Relaxed);
-                    Ok(())
-                }
-                None => call.call(&sh.dev),
-            }
-        })();
-        if let Err(e) = sent {
-            // Values are reserved that will never signal: fail for good.
-            st.failed.get_or_insert_with(|| e.to_string());
-            return Err(e);
-        }
-        drop(pool);
-        st.sent[TRANSFER] = bind.value;
-        st.move_tx = bind.value;
-        let e = epoch_with(&st, TRANSFER, bind.value);
-        sh.retire_scratch(sc, e);
-        st.kick = true;
-        sh.cv.notify_all();
-        Ok(Some(e))
-    }
-
-    /// Tests: the binds queued in `pool`, flushed as the first of a release
-    /// would be, and waited for.
-    #[cfg(test)]
-    pub(crate) fn flush_pool_for_test(&self, pool: &Mutex<crate::mem::sparse::SparsePool>) {
-        use crate::submit_core::TRANSFER;
-        let sh = &*self.sh;
-        let mut st = lock(&sh.st);
-        sh.qsub_drain(crate::submit_qsub::DS_ITEM);
-        let t = st.core.transfer_value();
-        lock(&sh.reserved_now)[TRANSFER] = t.value;
-        let slot = crate::mem::release::TransferSlot {
-            queue: sh.queues.transfer,
-            semaphore: sh.tl[TRANSFER].semaphore,
-            value: t.value,
-            prev: t.prev,
-            readers: [(sh.tl[0].semaphore, 0), (sh.tl[1].semaphore, 0)],
-            done: [0; 2],
-        };
-        lock(pool).flush(&sh.dev, &slot).unwrap();
-        st.sent[TRANSFER] = t.value;
-        drop(st);
-        assert!(
-            self.wait_queue(QueueKind::Transfer, t.value, 10_000_000_000)
-                .unwrap()
-        );
-    }
-
-    /// The retire queue (closures run once an epoch has passed).
-    pub fn retire_after(&self, epoch: GpuEpoch, f: Box<dyn FnOnce() + Send>) {
-        self.sh.retire.after(epoch, f);
     }
 
     /// Blocks until `queue`'s timeline reaches `value` (`Ok(false)` on timeout).
@@ -5663,7 +5507,7 @@ impl SubmitHandle {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::list::ValueWrite;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -5960,19 +5804,19 @@ pub(crate) mod tests {
 
     /// The submitter over the kit's device, with no memory half. Title
     /// addresses in these tests are host pointers into `vals` (read as such).
-    pub(crate) struct Rig {
-        pub(crate) s: Submitter,
-        pub(crate) h: SubmitHandle,
+    struct Rig {
+        s: Submitter,
+        h: SubmitHandle,
         arenas: Arc<CmdArenaPool>,
         writer: Arc<ValueWriter>,
         slab: Arc<FenceSlab>,
-        pub(crate) vals: crate::device::Buf,
+        vals: crate::device::Buf,
         /// The submitter's creation prelude (H17a: a zero fill there is a
         /// prelude that wrote memory).
         prelude: Arc<Prelude>,
     }
 
-    pub(crate) fn rig(k: &'static crate::testkit::Kit) -> Rig {
+    fn rig(k: &'static crate::testkit::Kit) -> Rig {
         rig_with(k, None, None)
     }
 
@@ -6051,7 +5895,7 @@ pub(crate) mod tests {
             unsafe { std::ptr::write_volatile((self.vals.mapped as *mut u32).add(i), v) };
         }
 
-        pub(crate) fn get(&self, i: usize) -> u32 {
+        fn get(&self, i: usize) -> u32 {
             // SAFETY: as `set`.
             unsafe { std::ptr::read_volatile((self.vals.mapped as *const u32).add(i)) }
         }
@@ -6059,7 +5903,7 @@ pub(crate) mod tests {
         /// A list of segments: each its wait, its value writes (recorded as
         /// the recorder does: one store between full barriers), and `extra`
         /// recorded before them.
-        pub(crate) fn list(
+        fn list(
             &self,
             dev: &Device,
             segs: Vec<(
@@ -6073,7 +5917,7 @@ pub(crate) mod tests {
 
         /// [`Rig::list`] for execution on `queue` (Wave 17B: from that
         /// queue's family, `CmdArenaPool::for_queue`).
-        pub(crate) fn list_on(
+        fn list_on(
             &self,
             dev: &Device,
             queue: QueueKind,
@@ -6156,7 +6000,7 @@ pub(crate) mod tests {
             }
         }
 
-        pub(crate) fn end(self, dev: &Device) {
+        fn end(self, dev: &Device) {
             self.arenas_back();
             self.s.destroy(dev);
             drop(self.h);

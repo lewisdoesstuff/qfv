@@ -104,7 +104,7 @@ fn block_pages_for_default(v: Option<&str>, default_mb: u64) -> u32 {
 }
 
 /// A block's size in bytes.
-pub(crate) fn block_bytes() -> u64 {
+fn block_bytes() -> u64 {
     u64::from(block_pages()) * PAGE
 }
 
@@ -163,8 +163,6 @@ pub struct SparsePool {
     /// H30: the pages the pruned batch remaps (pool offset, the backing it
     /// moves off), as [`SparsePool::prune`] judged them.
     remapped: Vec<(u64, Backing)>,
-    /// [`SparsePool::hold_blocks`]: no block is freed while it is set.
-    held: bool,
 }
 
 /// H30 (`VICTORY_VK_SPARSE_NARROW_WAIT`, on by default; `=0` / `off` the old
@@ -802,27 +800,6 @@ fn allocate(
 /// The zero page's allocation, by its call's name.
 const ZERO_PAGE: &str = "vkAllocateMemory (zero page)";
 
-/// Memory for one block of the pool (type [`SparsePool::block_type`]), made
-/// with no lock of the pool held: [`SparsePool::move_blocks`] puts it in.
-pub(crate) fn alloc_block(dev: &Device, memory_type: u32) -> Result<vk::DeviceMemory> {
-    allocate(
-        dev,
-        memory_type,
-        block_bytes(),
-        "vkAllocateMemory (sparse block, moved)",
-    )
-}
-
-/// One block of the pool moved to new memory of its size (`mem::wddm`: a
-/// block WDDM demoted to the PC's memory is made again on the card): the
-/// same block index, so every backing in it stays what it was.
-#[derive(Clone, Copy, Debug)]
-pub struct BlockMove {
-    pub block: u32,
-    pub old: vk::DeviceMemory,
-    pub new: vk::DeviceMemory,
-}
-
 /// Bytes in use on `heap` (`VK_EXT_memory_budget`), if the card reports it.
 fn heap_usage(dev: &Device, heap: u32) -> Option<u64> {
     if !dev.has("VK_EXT_memory_budget") {
@@ -1083,7 +1060,6 @@ impl SparsePool {
             remap: false,
             stamps: Stamps::new(),
             remapped: Vec::new(),
-            held: false,
         };
         // From here `pool` owns the handles: an error path destroys it.
         if pretouch_wanted(
@@ -1456,66 +1432,6 @@ impl SparsePool {
         RemapWaits { wait, full }
     }
 
-    /// The live blocks: index and memory. `hold`: none of them is freed until
-    /// [`release_blocks`](Self::release_blocks) (their memory is read and
-    /// moved meanwhile, `mem::wddm`); a block emptied in between is freed by
-    /// the first reclaim after.
-    pub fn hold_blocks(&mut self) -> Vec<(u32, vk::DeviceMemory)> {
-        self.held = true;
-        self.blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| b.map(|m| (i as u32, m)))
-            .collect()
-    }
-
-    /// Ends [`hold_blocks`](Self::hold_blocks).
-    pub fn release_blocks(&mut self) {
-        self.held = false;
-    }
-
-    /// The memory type of a block ([`alloc_block`]).
-    pub(crate) fn block_type(&self) -> u32 {
-        self.memory_type
-    }
-
-    /// Puts each block of `moves` on its new memory: from here on a bind to
-    /// one of its backings names the new memory, and every pool page that
-    /// shows one of them is bound to it in the returned call (one bind a
-    /// page run; the transfer timeline's previous value is all it waits for:
-    /// the caller put the copy of the bytes there, behind every reader and
-    /// writer of the old memory). Under the submitter's lock, held since
-    /// before that copy was handed to the card, with no bind queued
-    /// ([`pending`](Self::pending)); every later submission waits for the
-    /// call's value. The caller frees the old memory once it has passed.
-    ///
-    /// A move whose block isn't on `old` any more is refused as a whole
-    /// (`None`; blocks are held, so that is a caller's bug).
-    pub fn move_blocks(&mut self, moves: &[BlockMove], slot: &TransferSlot) -> Option<BindCall> {
-        if self.pending()
-            || !moves
-                .iter()
-                .all(|m| self.blocks.get(m.block as usize).copied().flatten() == Some(m.old))
-        {
-            return None;
-        }
-        for m in moves {
-            self.blocks[m.block as usize] = Some(m.new);
-            for page in 0..block_pages() {
-                let b = Backing {
-                    block: m.block,
-                    page,
-                };
-                for &off in self.bound.by.get(&b).map_or(&[][..], Vec::as_slice) {
-                    self.queue.set(off, m.new, u64::from(page) * PAGE);
-                }
-            }
-        }
-        // Not a remap to wait for the readers of: the copy did.
-        self.remap = false;
-        Some(self.prepare_flush(slot, None))
-    }
-
     /// (bytes of device memory the pool holds in live blocks, of those the
     /// bytes in backings free to hand out): WP-M23's card-budget line.
     pub fn bytes(&self) -> (u64, u64) {
@@ -1559,9 +1475,6 @@ impl SparsePool {
         cushion: usize,
     ) -> u64 {
         self.reclaim(backings);
-        if self.held {
-            return 0;
-        }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| {
             std::env::var("VICTORY_VK_SPARSE_FREE_BLOCKS").map_or(true, |v| v.trim() != "0")
@@ -1861,7 +1774,6 @@ mod tests {
             remap: false,
             stamps: Stamps::new(),
             remapped: Vec::new(),
-            held: false,
         };
         assert_eq!(pool.bytes(), (3 * block_bytes(), 5 * PAGE));
         std::mem::forget(pool); // no handles to destroy: nothing was made
@@ -1888,7 +1800,6 @@ mod tests {
             remap: false,
             stamps: Stamps::new(),
             remapped: Vec::new(),
-            held: false,
         };
         for page in [9, 3, 7, 4, 5, 8] {
             pool.push_free(Backing { block: 1, page });
@@ -2360,7 +2271,6 @@ mod tests {
             remap: false,
             stamps: Stamps::new(),
             remapped: Vec::new(),
-            held: false,
         }
     }
 

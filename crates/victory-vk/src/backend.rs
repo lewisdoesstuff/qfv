@@ -585,7 +585,6 @@ impl Backend {
         );
         let spill_watch = crate::mem::wddm::Watch::start(
             crate::submit::DevRef::Shared(dev.clone()),
-            &sparse,
             submit.handle(),
         );
         Ok(Backend {
