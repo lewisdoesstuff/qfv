@@ -48,36 +48,61 @@ intervals grow once a frame takes longer than 16.7 ms rather than 33.
 
 ### Memory: a card that is full
 
+`VICTORY_HOOK_VRAM_BUDGET` is **on by default** (`=0` leaves it out), the other
+is off.
+
 | Switch | What changes |
 |---|---|
-| `VICTORY_HOOK_VRAM_BUDGET` | While Windows says that the card is full, the title keeps fewer streamed textures. Nothing changes while there is room. **Meant to become default-on** once a spike test on Windows shows that textures do not come and go |
-| `VICTORY_LOG_BLOCK_ARENA` | Changes nothing. A line every 10 s says how much of the title's 2.2 GB arena of blocks is in use, and the peak. A probe: it stays off |
+| `VICTORY_HOOK_VRAM_BUDGET` | While card memory stays spilled into the PC's memory, the title keeps fewer streamed textures. Nothing changes otherwise |
+| `VICTORY_LOG_BLOCK_ARENA` | Changes nothing. A line every 10 s says how much of the title's 2.2 GB arena of blocks is in use, and the peak |
 
 The title streams textures into a pool of a fixed size, 6.1 GB on a Series X.
 It knows nothing of other programs, the driver or QFV's own images, so the card
 can be full while the pool is not. Windows then moves card memory to the PC's
-memory and frames take three times as long. The hook puts a cap on the pool:
+memory and frames take several times as long. The hook puts a cap on the pool:
 
-- The cap is set to what is in use when less than 192 MB of room is left for
-  half a second.
-- It is lowered by what is missing when memory of ours has been off the card for
-  two seconds. The next cut waits 35 s, since QFV holds freed images for 30.
-- It rises by 128 MB a second once 768 MB of room have been there for five
-  seconds. Between 192 and 768 MB nothing moves.
-- It is never under half the pool, and it does not count while the title waits
-  for a load.
+- It is set when 384 MB or more of ours have been off the card for ten seconds,
+  to what is in use less what is missing. QFV gives up what nothing draws
+  first, and that ends most small spills.
+- All cuts together take at most a quarter of what was in use. A further cut
+  waits 35 s, since QFV holds freed images for 30.
+- It rises by 128 MB a second once the card holds as much of ours as before the
+  cut, or 768 MB of room have been there for five seconds. Failing both, it
+  rises after five minutes without such a spill, and the wait doubles each time
+  that this was too early.
+- It does not count while the title waits for a load.
 
 The title gives textures back only when it wants to load others, so a cut has no
 effect while the view stands still. The figures of the card come from the spill
 watch, which runs on NVIDIA cards (`VICTORY_VK_SPILL_RECOVERY=1` starts it on
 others).
 
+Measured with card memory taken away on purpose (5600X, RTX 5070 Ti, 4K; one run
+each way):
+
+| | With | Without |
+|---|---|---|
+| Opening cutscene, 2.5 GB taken: its heaviest 30 s | 44 ms a frame | 98 ms |
+| Lighter parts of it | 21-40 ms | 20-64 ms, some 2-5 ms faster than with it |
+| City drive, 3.5 GB taken: from 40 s after on | 177 ms, 1.3 GB off the card | 311 ms, 2.4 GB |
+| Cap gone after the memory came back | 33 and 35 s | |
+
+While the cap holds, some surfaces can be soft: a road was in one of four frames
+in the city, nothing was seen in the cutscene. Without anything taken away, the
+cutscene did not spill and the hook did nothing. A limit of a quarter of the pool
+was tried and dropped: 132 ms in the city, but roads lost their markings.
+
+The arena's peak was 1,835 of 2,199 MB in a drive and 1,832 at the house, so at
+most 366 MB could be won by binding it on demand. That was not thought worth
+building.
+
 ### Fixes: crashes and hangs of the title's own
 
-`VICTORY_TITLE_FIXES=1` turns on all of them. A fix's own switch wins over that
-(`=0` leaves it out). They keep the picture and the game as they are, and **all
-six are meant to become default-on**: name them in `ON` in
-`title_hooks/fixes/mod.rs`. `VICTORY_TITLE_FIXES=0` then turns them all off.
+These are **on by default**. `VICTORY_TITLE_FIXES=0` leaves them all out, and a
+fix's own switch (`=0`, `=1`) wins over that. They keep the picture and the game
+as they are: no change of either, nor of the frame time, was seen at the house
+and in a drive. None of the faults came up there, so that they are mended rests
+on `tests/title_fixes.rs`, which makes each of them in the title's own code.
 
 | Switch | Fault | Change |
 |---|---|---|

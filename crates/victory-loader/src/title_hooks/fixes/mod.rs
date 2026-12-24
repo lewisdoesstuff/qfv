@@ -29,8 +29,10 @@ use super::{Class, Hook, is_off};
 /// The switch for all fixes.
 const GROUP: &str = "VICTORY_TITLE_FIXES";
 
-/// The names of hooks that are on without a switch.
+/// The names of hooks that are on without a switch: the fixes, and the
+/// streaming budget, which does nothing until card memory stays spilled.
 const ON: &[&str] = &[
+    "vram-budget",
     "mixer-lock",
     "comp-null",
     "frame-pool-init",

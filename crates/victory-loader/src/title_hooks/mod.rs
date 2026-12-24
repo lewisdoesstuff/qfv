@@ -10,8 +10,8 @@
 //! | Class | Meaning |
 //! |---|---|
 //! | [`Class::Parity`] | same picture, same game: on by default, measured on a real PC |
-//! | [`Class::Tier`] | gives up something visible for speed: opt-in only |
-//! | [`Class::Fix`] | mends a crash or a hang of the title's own ([`fixes`]) |
+//! | [`Class::Tier`] | gives up something visible for speed: opt-in only, but for [`vram_budget`] |
+//! | [`Class::Fix`] | mends a crash or a hang of the title's own ([`fixes`]): on by default |
 //! | [`Class::Probe`] | changes nothing, writes a figure to the log |
 //!
 //! `VICTORY_TITLE_HOOKS=0` leaves every parity hook out; a hook's own switch
