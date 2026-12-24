@@ -9,7 +9,7 @@
 //! when no lane wants them (`CS_ShadowRenderTiledCascades`: 161 skips down to 34 branches,
 //! all 137 fetches run by every wave). Here the lowering names the blocks where the two host
 //! waves must meet (`lower::take_needs`), the skips whose regions hold them are left out (an
-//! outer one with an inner one), and so on until it translates, as [`super::widen`] does
+//! outer one with an inner one), and so on until it translates, as `super::program::widen` does
 //! with wave-wide branches. The other skips stay. If that does not translate, the caller
 //! takes the deep form as before.
 
@@ -39,15 +39,21 @@ pub(super) fn around(regions: &[(usize, Vec<bool>)], out: &[usize], needs: &[usi
 }
 
 /// `p` translated with only the skips around its cross-lane code left out, and those skips.
-/// `None` if it does not come to a translation for host waves (the deep form is next).
+/// `None` if it does not come to a translation for host waves (the deep form is next), or if it
+/// sends lanes into more loops they may never leave than `p` has (`traps`,
+/// [`structure::Structured::traps`]).
 pub(super) fn emit(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
+    traps: usize,
     why: bool,
 ) -> Option<(HostShader, Option<u32>, Vec<usize>)> {
     let (r, out) = select(p, why, |q| {
-        let st = structure::structure(q).ok()?;
+        let st = structure::structure_stripped(q).ok()?;
+        if st.traps() > traps {
+            return None;
+        }
         let io = io::raise(q, native).ok()?;
         let res = resource::track(q, &native.layout, native.stage, Some(&st)).ok()?;
         Some(emit_program(c, native, q, &st, &io, &res))

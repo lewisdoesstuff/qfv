@@ -59,7 +59,7 @@ impl SourceClass {
         SourceClass::NoSource,
     ];
 
-    /// Index into the counters' per-class arrays (the order of [`ALL`]).
+    /// Index into the counters' per-class arrays (the order of [`SourceClass::ALL`]).
     pub(crate) fn index(self) -> usize {
         self as usize
     }

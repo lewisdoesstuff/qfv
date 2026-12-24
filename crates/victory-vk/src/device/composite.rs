@@ -1283,6 +1283,8 @@ mod tests {
             value: 0,
             color_space: crate::hdr::COLOR_SPACE_SDR,
             pace: None,
+            flip_ns: 0,
+            paced: false,
         };
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -1636,6 +1638,8 @@ mod tests {
                 value: 0,
                 color_space: crate::hdr::COLOR_SPACE_HDR10,
                 pace: None,
+                flip_ns: 0,
+                paced: false,
             };
             dev.once(|cb| crate::device::present::record_flip(d, cb, &op))
                 .unwrap();
@@ -1835,6 +1839,8 @@ mod tests {
                         crate::hdr::COLOR_SPACE_SDR
                     },
                     pace: None,
+                    flip_ns: 0,
+                    paced: false,
                 };
                 dev.once(|cb| crate::device::present::record_flip(d, cb, &op))
                     .unwrap();

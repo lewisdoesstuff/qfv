@@ -1,9 +1,8 @@
-//! Merged geometry stages on a host GPU (from upstream PR #1924: wbkepler's
+//! Merged geometry stages on the card (from upstream PR #1924: wbkepler's
 //! test, with molodayamama's batched-write case).
 
-use super::bitcode::{Attr, Term};
 use super::container::SigElement;
-use super::shader::Shader;
+use super::test_host::{Draw, Host, white};
 use super::{emit, structure};
 use crate::dxbc::{Container, FourCC};
 use crate::native::{GsIo, HwStage, NativeProgram, StageIo, VsInput};
@@ -13,8 +12,8 @@ use crate::{io, resource};
 /// vertex shader, the geometry program after it. The export program
 /// writes its position (a vertex attribute) to the vertex ring; the
 /// geometry program reads its triangle's three from there, writes each
-/// to its output ring and emits it. Both validate, and the pipeline
-/// draws the triangle the vertex buffer holds.
+/// to its output ring and emits it. The pipeline draws the triangle the
+/// vertex buffer holds.
 #[test]
 fn gpu_merged_geometry_stages_draw_their_triangle() {
     // Export: lanes with work from s3[7:0]; the ring slot from the
@@ -175,31 +174,6 @@ fn gpu_merged_geometry_stages_draw_their_triangle() {
     let batched_gs = geometry(&batched_words);
     assert_eq!((es.stage, gs.stage), (HwStage::Es, HwStage::Gs));
     assert!(es.user_data.is_empty() && gs.user_data.is_empty());
-    // A pixel shader writing ones.
-    let ps = {
-        let mut s = Shader::new(true);
-        let b = s.entry;
-        for col in 0..4 {
-            let one = s.m.f32(1f32.to_bits());
-            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), one];
-            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
-        }
-        let mut target = element("SV_Target", 16);
-        target.usage = 0xF;
-        s.outputs = vec![target];
-        s.m.terminate(b, Term::Ret);
-        s.finish()
-    };
-    if let Ok(mut v) =
-        super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
-    {
-        for c in [&es.dxil, &gs.dxil, &batched_gs.dxil, &ps] {
-            v.validate(&mut c.clone()).unwrap();
-        }
-    }
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     // The lower left half of the target.
     #[rustfmt::skip]
     let vertices = [
@@ -207,42 +181,18 @@ fn gpu_merged_geometry_stages_draw_their_triangle() {
         -1.0, 1.0, 0.5, 1.0,
         1.0, -1.0, 0.5, 1.0,
     ];
-    for warp in [false, true] {
-        let Ok(host) = super::host::Host::new(warp) else {
+    let Some(host) = Host::new() else { return };
+    let ps = white();
+    let draw = |gs| host.draw(&[&es, gs, &ps], &Draw::Triangle(&vertices), (32, 32));
+    let (texels, batched_texels) = (draw(&gs), draw(&batched_gs));
+    for (i, t) in texels.iter().enumerate() {
+        let (x, y) = ((i % 32) as f32, (i / 32) as f32);
+        let (u, v) = ((x + 0.5) / 16.0 - 1.0, 1.0 - (y + 0.5) / 16.0);
+        if (u + v).abs() < 0.1 {
             continue;
-        };
-        let root = host.root_signature_for(&[]).unwrap();
-        let pso = host
-            .pipeline_with_gs(&root, &es.dxil, Some(&gs.dxil), &ps)
-            .unwrap();
-        let draw = super::host::Draw {
-            roots: Vec::new(),
-            textures: &[],
-            samplers: &[],
-            vertices: &vertices,
-            stride: 16,
-            size: (32, 32),
-            mesh_groups: 0,
-        };
-        let texels = host.draw(&root, &pso, &draw).unwrap();
-        let batched_pso = host
-            .pipeline_with_gs(&root, &es.dxil, Some(&batched_gs.dxil), &ps)
-            .unwrap();
-        let batched_texels = host.draw(&root, &batched_pso, &draw).unwrap();
-        eprintln!(
-            "warp {warp}: interleaved {} lit pixels, batched {} lit pixels",
-            texels.iter().filter(|&&t| t == [1.0; 4]).count(),
-            batched_texels.iter().filter(|&&t| t == [1.0; 4]).count()
-        );
-        for (i, t) in texels.iter().enumerate() {
-            let (x, y) = ((i % 32) as f32, (i / 32) as f32);
-            let (u, v) = ((x + 0.5) / 16.0 - 1.0, 1.0 - (y + 0.5) / 16.0);
-            if (u + v).abs() < 0.1 {
-                continue;
-            }
-            let want = if u + v < 0.0 { [1.0; 4] } else { [0.0; 4] };
-            assert_eq!(*t, want, "warp {warp} pixel ({x}, {y})");
         }
-        assert_eq!(batched_texels, texels, "warp {warp}, batched GS coverage");
+        let want = if u + v < 0.0 { [1.0; 4] } else { [0.0; 4] };
+        assert_eq!(*t, want, "pixel ({x}, {y})");
     }
+    assert_eq!(batched_texels, texels, "batched GS coverage");
 }

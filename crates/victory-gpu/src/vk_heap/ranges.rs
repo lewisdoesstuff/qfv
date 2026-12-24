@@ -289,12 +289,13 @@ impl SourceRanges {
             return 0;
         };
         let mut g = self.lock();
+        // Through the guard once: `ordered` is read while `heat` is written.
+        let g = &mut *g;
         let lo = from.saturating_sub(g.max_len[slot]);
-        let ids: Vec<u64> = g.ordered[slot]
+        let ids = g.ordered[slot]
             .range((res, lo, 0)..(res, to, 0))
             .filter(|(_, v)| v.0 > from)
-            .map(|(k, _)| k.2)
-            .collect();
+            .map(|(k, _)| k.2);
         let mut woke = 0;
         for id in ids {
             let e = g.heat.entry(id).or_insert(0);

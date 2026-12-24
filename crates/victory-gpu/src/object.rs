@@ -154,7 +154,7 @@ pub(crate) fn hand_out<T>(
 /// With a trace asked for, `this` calls through the traced copy of its
 /// table (`crate::trace`); nothing otherwise.
 pub(crate) fn traced(this: This) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if crate::trace::on() {
         // SAFETY: `this` is one of our objects.
         let o = unsafe { &*this };
@@ -163,7 +163,7 @@ pub(crate) fn traced(this: This) {
             o.functions.store(t.cast_mut(), Ordering::Relaxed);
         }
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let _ = this;
 }
 

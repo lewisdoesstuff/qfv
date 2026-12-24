@@ -34,7 +34,6 @@ use std::time::Instant;
 use vkp::P;
 
 /// victory-vk's totals (all zero without the vk backend).
-#[cfg(feature = "vk")]
 mod vkp {
     pub(super) use victory_vk::pace::{
         COUNT, P, set_flip_times, snapshot, take_flip_times, take_shown,
@@ -42,53 +41,6 @@ mod vkp {
 
     pub(super) fn card_idle_ns() -> u64 {
         victory_vk::submit::card_idle_ns()
-    }
-}
-
-#[cfg(not(feature = "vk"))]
-#[allow(dead_code)]
-mod vkp {
-    /// `victory_vk::pace::P`'s names.
-    #[derive(Clone, Copy)]
-    #[repr(usize)]
-    pub(super) enum P {
-        FlipN2WaitNs,
-        FlipHandoffNs,
-        FlipAcquireNs,
-        FlipNs,
-        Flips,
-        FlipsSkipped,
-        PresKhrNs,
-        PresKhrCalls,
-        PresentGateNs,
-        QsubLockNs,
-        QsubCallNs,
-        ReleaseHookNs,
-        PipeOnFrameNs,
-        PipeDestroyed,
-        PipeEvicted,
-        PipeRecreated,
-        MemReclaimNs,
-        MemReclaims,
-        SubmitPaceNs,
-        SubmitPaces,
-        Count,
-    }
-
-    pub(super) const COUNT: usize = P::Count as usize;
-
-    pub(super) fn snapshot() -> [u64; COUNT] {
-        [0; COUNT]
-    }
-
-    pub(super) fn set_flip_times(_: bool) {}
-
-    pub(super) fn take_flip_times(_: &mut Vec<u64>) {}
-
-    pub(super) fn take_shown(_: &mut Vec<u64>) {}
-
-    pub(super) fn card_idle_ns() -> u64 {
-        0
     }
 }
 
@@ -284,12 +236,9 @@ struct Snap {
 fn snap() -> Snap {
     let (tu, tk) = crate::framelog::thread_times();
     let (pu, pk) = crate::framelog::process_times();
-    #[cfg(feature = "vk")]
     let pipe = crate::vkq::pipe_stats().map_or([0; 4], |s| {
         [s.wait_ns, s.done_wait_ns, s.drain_ns, s.worker_ns]
     });
-    #[cfg(not(feature = "vk"))]
-    let pipe = [0; 4];
     Snap {
         at: Instant::now(),
         vk: vkp::snapshot(),

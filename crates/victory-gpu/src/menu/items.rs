@@ -4,6 +4,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 
+use victory_vk::backend::Mode;
+
 use super::persist;
 
 /// The four top-level tabs shown as slanted parallelograms.
@@ -84,7 +86,7 @@ pub(crate) enum ItemId {
     DlssScale,
     // Display
     FpsLimit,
-    Vsync,
+    PresentMode,
     DisplayMode,
     HdrPaperWhite,
     StatsLevel,
@@ -268,6 +270,18 @@ const RR_PRESETS: [(u32, &str, &str); 4] = [
     (crate::streamline::abi::rr_preset::E, "e", "Preset E"),
     (crate::streamline::abi::rr_preset::F, "f", "Preset F"),
 ];
+
+/// The present mode's label and what it does (the launcher's words).
+fn present_mode_words(mode: Mode) -> (&'static str, &'static str) {
+    match mode {
+        Mode::Fifo => ("VSync (FIFO)", "Shows every frame in order. No tearing."),
+        Mode::Mailbox => (
+            "Mailbox",
+            "Shows the newest frame and drops older ones. No tearing.",
+        ),
+        Mode::Immediate => ("Immediate", "Shows each frame at once. Can tear."),
+    }
+}
 
 const FPS_CAPS: [(u32, &str, &str); 8] = [
     (0, "uncapped", "Uncapped"),
@@ -454,34 +468,27 @@ pub(crate) fn rows_for(tab: Tab, cached: &CachedSettings) -> Vec<RowView> {
                 .map_or("Default", |(_, _, l)| *l);
 
             let (fg_avail, fg_text) = {
-                #[cfg(feature = "vk")]
-                {
-                    if !crate::streamline::fg::ready() {
-                        (
-                            Availability::Unavailable,
-                            if sr_ready {
-                                "Unavailable".to_owned()
-                            } else {
-                                "Needs DLSS at launch".to_owned()
-                            },
-                        )
-                    } else if hdr10 {
-                        (Availability::Unavailable, "Off (HDR10)".to_owned())
-                    } else {
-                        let m = crate::streamline::fg::current_multiplier();
-                        let t = match m {
-                            0 => "Off (1x)",
-                            2 => "2x",
-                            3 => "3x",
-                            4 => "4x",
-                            _ => "Off (1x)",
-                        };
-                        (Availability::Live, t.to_owned())
-                    }
-                }
-                #[cfg(not(feature = "vk"))]
-                {
-                    (Availability::Unavailable, "Unavailable".to_owned())
+                if !crate::streamline::fg::ready() {
+                    (
+                        Availability::Unavailable,
+                        if sr_ready {
+                            "Unavailable".to_owned()
+                        } else {
+                            "Needs DLSS at launch".to_owned()
+                        },
+                    )
+                } else if hdr10 {
+                    (Availability::Unavailable, "Off (HDR10)".to_owned())
+                } else {
+                    let m = crate::streamline::fg::current_multiplier();
+                    let t = match m {
+                        0 => "Off (1x)",
+                        2 => "2x",
+                        3 => "3x",
+                        4 => "4x",
+                        _ => "Off (1x)",
+                    };
+                    (Availability::Live, t.to_owned())
                 }
             };
 
@@ -583,7 +590,8 @@ pub(crate) fn rows_for(tab: Tab, cached: &CachedSettings) -> Vec<RowView> {
                 .find(|(f, _, _)| *f == cur_fps)
                 .map(|(_, _, l)| (*l).to_owned())
                 .unwrap_or_else(|| format!("{cur_fps} FPS"));
-            let vsync = crate::backend::vk_if_made().is_some_and(|b| b.vsync());
+            let mode =
+                crate::backend::vk_if_made().map_or_else(Mode::from_env, |b| b.present_mode());
             let paper = victory_vk::hdr::paper_white();
             let paper_frac = ((paper - 80.0) / (500.0 - 80.0)).clamp(0.0, 1.0);
             let stats_lvl = crate::stats::level().min(3) as usize;
@@ -599,12 +607,12 @@ pub(crate) fn rows_for(tab: Tab, cached: &CachedSettings) -> Vec<RowView> {
                     control: ControlView::Stepper { text: fps_label },
                 },
                 RowView {
-                    id: ItemId::Vsync,
-                    label: "VSync",
-                    description: "Synchronize swapchain presentation to vertical blank live (remakes swapchain).",
+                    id: ItemId::PresentMode,
+                    label: "Present Mode",
+                    description: present_mode_words(mode).1,
                     availability: Availability::Live,
                     control: ControlView::Stepper {
-                        text: if vsync { "On" } else { "Off" }.into(),
+                        text: present_mode_words(mode).0.into(),
                     },
                 },
                 RowView {
@@ -1055,43 +1063,38 @@ pub(crate) fn adjust(
             Some(format!("RR preset: {label}"))
         }
         ItemId::DlssFg => {
-            #[cfg(feature = "vk")]
-            {
-                let hdr10 = crate::backend::vk_if_made().is_some_and(|b| b.is_hdr10());
-                if !crate::streamline::fg::ready() || hdr10 {
-                    return Some(if hdr10 {
-                        "Frame Gen unavailable in HDR10".into()
-                    } else {
-                        "Frame Gen needs DLSS at launch".into()
-                    });
-                }
-                let max_m = crate::streamline::fg::max_multiplier();
-                let mut opts: Vec<u32> = vec![0, 2];
-                if max_m >= 3 {
-                    opts.push(3);
-                }
-                if max_m >= 4 {
-                    opts.push(4);
-                }
-                let cur = crate::streamline::fg::current_multiplier();
-                let idx = opts.iter().position(|&m| m == cur).unwrap_or(0);
-                let next = opts[step_wrap(idx, opts.len(), delta)];
-                crate::streamline::fg::set_live_multiplier(next);
-                let toml_v = match next {
-                    2 => "\"x2\"",
-                    3 => "\"x3\"",
-                    4 => "\"x4\"",
-                    _ => "\"off\"",
-                };
-                let _ = persist::save_launcher_key(None, "dlss_fg", toml_v);
-                Some(if next == 0 {
-                    "Frame Generation off".into()
+            let hdr10 = crate::backend::vk_if_made().is_some_and(|b| b.is_hdr10());
+            if !crate::streamline::fg::ready() || hdr10 {
+                return Some(if hdr10 {
+                    "Frame Gen unavailable in HDR10".into()
                 } else {
-                    format!("Frame Generation {next}x")
-                })
+                    "Frame Gen needs DLSS at launch".into()
+                });
             }
-            #[cfg(not(feature = "vk"))]
-            None
+            let max_m = crate::streamline::fg::max_multiplier();
+            let mut opts: Vec<u32> = vec![0, 2];
+            if max_m >= 3 {
+                opts.push(3);
+            }
+            if max_m >= 4 {
+                opts.push(4);
+            }
+            let cur = crate::streamline::fg::current_multiplier();
+            let idx = opts.iter().position(|&m| m == cur).unwrap_or(0);
+            let next = opts[step_wrap(idx, opts.len(), delta)];
+            crate::streamline::fg::set_live_multiplier(next);
+            let toml_v = match next {
+                2 => "\"x2\"",
+                3 => "\"x3\"",
+                4 => "\"x4\"",
+                _ => "\"off\"",
+            };
+            let _ = persist::save_launcher_key(None, "dlss_fg", toml_v);
+            Some(if next == 0 {
+                "Frame Generation off".into()
+            } else {
+                format!("Frame Generation {next}x")
+            })
         }
         ItemId::DlssScale => {
             cached.dlss_scale_idx = step_wrap(cached.dlss_scale_idx, DLSS_SCALES.len(), delta);
@@ -1110,12 +1113,14 @@ pub(crate) fn adjust(
             }
             Some(format!("Frame cap: {label}"))
         }
-        ItemId::Vsync => {
+        ItemId::PresentMode => {
             let b = crate::backend::vk_if_made()?;
-            let next = !b.vsync();
-            b.set_vsync(next);
-            let _ = persist::save_launcher_key(None, "vsync", if next { "true" } else { "false" });
-            Some(if next { "VSync on" } else { "VSync off" }.into())
+            let now = b.present_mode();
+            let idx = Mode::ALL.iter().position(|m| *m == now).unwrap_or(0);
+            let next = Mode::ALL[step_wrap(idx, Mode::ALL.len(), delta)];
+            b.set_present_mode(next);
+            let _ = persist::save_present_mode(next.name());
+            Some(format!("Present mode: {}", present_mode_words(next).0))
         }
         ItemId::DisplayMode => {
             if let Some(hwnd) = crate::vklist::flip::flip_hwnd() {
@@ -1574,7 +1579,6 @@ pub(crate) fn header_telemetry(extent: (u32, u32)) -> String {
     parts.push(res);
     let hdr10 = crate::backend::vk_if_made().is_some_and(|b| b.is_hdr10());
     parts.push(if hdr10 { "HDR10" } else { "SDR" }.to_owned());
-    #[cfg(feature = "vk")]
     if crate::streamline::fg::ready() && !hdr10 {
         let m = crate::streamline::fg::current_multiplier();
         if m >= 2 {

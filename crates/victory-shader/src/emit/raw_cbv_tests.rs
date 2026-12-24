@@ -1,10 +1,10 @@
 //! Renderer port 5 (`VICTORY_PORT_CBV=1`, `lower/raw_cbv.rs`): a table's constant buffer read
 //! as raw bytes through a raw view in its slot gives the dwords the constant buffer read gives
-//! through a constant buffer view, on WARP and on the hardware adapter.
+//! through a constant buffer view.
 
-use super::host::{Dispatch, Host, Root, Stride, View};
 use super::shader::CONSTANTS_RAW_HERE;
-use super::{HostShader, lower, validator};
+use super::test_host::{Dispatch, Host, Stride, View, check_spirv};
+use super::{HostShader, lower};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -100,7 +100,7 @@ pub(super) fn program() -> NativeProgram {
     }
 }
 
-/// `native` lowered with `VICTORY_PORT_CBV` mode `mode` (0 off, 1 raw, 2 aligned), validated by `dxil.dll` when present.
+/// `native` lowered with `VICTORY_PORT_CBV` mode `mode` (0 off, 1 raw, 2 aligned).
 pub(super) fn lowered(native: &NativeProgram, mode: u8) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
@@ -135,18 +135,12 @@ pub(super) fn lowered(native: &NativeProgram, mode: u8) -> HostShader {
         record_srvs: Vec::new(),
         half_views: Vec::new(),
     };
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+    check_spirv(&shader);
     shader
 }
 
 #[test]
 fn gpu_table_constant_buffers_read_as_raw_bytes_give_what_they_did() {
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let native = program();
     let (before, after) = (lowered(&native, 0), lowered(&native, 1));
     assert_ne!(
@@ -160,42 +154,20 @@ fn gpu_table_constant_buffers_read_as_raw_bytes_give_what_they_did() {
     for (dwords, _, offset) in LOADS {
         want.extend((0..dwords).map(|k| data[(offset / 4 + k) as usize]));
     }
-    let mut ran = Vec::new();
-    for (label, warp) in [("warp", true), ("hardware", false)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
+    let Some(host) = Host::new() else { return };
+    for (raw, shader) in [(false, &before), (true, &after)] {
+        let constants = if raw {
+            View::Buffer {
+                data: &data,
+                stride: Stride::Raw,
+            }
+        } else {
+            View::Cbv(&data)
         };
-        for (raw, shader) in [(false, &before), (true, &after)] {
-            let (root, pso) = host
-                .compute_pipeline(shader)
-                .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
-            let ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
-            let constants = if raw {
-                View::Buffer {
-                    data: &data,
-                    stride: Stride::Raw,
-                }
-            } else {
-                View::Cbv(&data)
-            };
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
-                        roots: vec![(0, Root::Constants(ud))],
-                        views: &[View::RawUav(want.len() as u32), constants],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-            assert_eq!(out[0], want, "{label}: raw {raw}");
-        }
-        ran.push(label);
+        let views = [View::RawUav(want.len() as u32), constants];
+        let out = host.run(&host.compute_pipeline(shader), &[], &views);
+        assert_eq!(out[0], want, "raw {raw}");
     }
-    assert!(!ran.is_empty(), "no SM 6.6 device");
 }
 
 /// `VICTORY_PORT_CBV=aligned`: the constant buffer view starts rows early (the host's on 256
@@ -203,9 +175,6 @@ fn gpu_table_constant_buffers_read_as_raw_bytes_give_what_they_did() {
 /// slot, and reads the dwords it read without the switch from a view at their own place.
 #[test]
 fn gpu_aligned_constant_buffers_read_from_rows_early_give_what_they_did() {
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let native = program();
     let (before, after) = (lowered(&native, 0), lowered(&native, 2));
     assert!(
@@ -220,49 +189,25 @@ fn gpu_aligned_constant_buffers_read_from_rows_early_give_what_they_did() {
     for (dwords, _, offset) in LOADS {
         want.extend((0..dwords).map(|k| data[(offset / 4 + k) as usize]));
     }
-    let mut ran = Vec::new();
-    for (label, warp) in [("warp", true), ("hardware", false)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        // Rows early 0 (without the switch), then every row offset 0-15 with it.
-        let cases = std::iter::once((&before, 0u32)).chain((0..16).map(|e| (&after, e)));
-        for (shader, early) in cases {
-            let mut view: Vec<u32> = (0..4 * early).map(|i| 0xdead_0000 | i).collect();
-            view.extend(&data);
-            let (root, pso) = host
-                .compute_pipeline(shader)
-                .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
-            let ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
-            let mut roots = vec![(0, Root::Constants(ud))];
-            if !std::ptr::eq(shader, &before) {
-                // Slot 1 holds the constant buffer.
-                roots.push((
-                    1,
-                    Root::View {
-                        srv: true,
-                        data: vec![0, early, 0, 0],
-                    },
-                ));
-            }
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
-                        roots,
-                        views: &[View::RawUav(want.len() as u32), View::Cbv(&view)],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-            assert_eq!(out[0], want, "{label}: rows early {early}");
-        }
-        ran.push(label);
+    let Some(host) = Host::new() else { return };
+    // Rows early 0 (without the switch), then every row offset 0-15 with it.
+    let cases = std::iter::once((&before, 0u32)).chain((0..16).map(|e| (&after, e)));
+    for (shader, early) in cases {
+        let mut view: Vec<u32> = (0..4 * early).map(|i| 0xdead_0000 | i).collect();
+        view.extend(&data);
+        // Slot 1 holds the constant buffer.
+        let rows = [vec![0, early, 0, 0]];
+        let out = host.dispatch(
+            &host.compute_pipeline(shader),
+            &Dispatch {
+                user_data: &[],
+                root_views: &rows[..shader.root_srvs.len()],
+                views: &[View::RawUav(want.len() as u32), View::Cbv(&view)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(out[0], want, "rows early {early}");
     }
-    assert!(!ran.is_empty(), "no SM 6.6 device");
 }
 
 /// The other ways a constant buffer is read: `s_buffer_load` at an offset in an SGPR (`soffset`,
@@ -313,13 +258,9 @@ fn program_dynamic() -> NativeProgram {
 }
 
 /// `VICTORY_PORT_CBV=aligned` on the other read forms ([`program_dynamic`]): at every row offset
-/// 0-15 the reads give what they gave without the switch from a view at the bytes' own place,
-/// on WARP and on the hardware adapter.
+/// 0-15 the reads give what they gave without the switch from a view at the bytes' own place.
 #[test]
 fn gpu_aligned_constant_buffers_read_every_way_at_every_row_offset() {
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let native = program_dynamic();
     let (before, after) = (lowered(&native, 0), lowered(&native, 2));
     assert!(after.root_srvs.contains(&super::SLOT_CBV_ROWS));
@@ -339,50 +280,29 @@ fn gpu_aligned_constant_buffers_read_every_way_at_every_row_offset() {
     .iter()
     .map(|&b| data[(b / 4) as usize])
     .collect();
-    let mut ran = Vec::new();
-    for (label, warp) in [("warp", true), ("hardware", false)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        let cases = std::iter::once((&before, 0u32)).chain((0..16).map(|e| (&after, e)));
-        for (shader, early) in cases {
-            let mut view: Vec<u32> = (0..4 * early).map(|i| 0xbeef_0000 | i).collect();
-            view.extend(&data);
-            let (root, pso) = host
-                .compute_pipeline(shader)
-                .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
-            let mut ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
-            for u in &shader.user_data {
-                if u.root == RootType::Constants && u.dword == 0 {
-                    ud[u.index as usize] = soffset;
-                }
+    let Some(host) = Host::new() else { return };
+    // Rows early 0 (without the switch), then every row offset 0-15 with it.
+    let cases = std::iter::once((&before, 0u32)).chain((0..16).map(|e| (&after, e)));
+    for (shader, early) in cases {
+        let mut view: Vec<u32> = (0..4 * early).map(|i| 0xbeef_0000 | i).collect();
+        view.extend(&data);
+        let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+        for u in &shader.user_data {
+            if u.root == RootType::Constants && u.dword == 0 {
+                ud[u.index as usize] = soffset;
             }
-            let mut roots = vec![(0, Root::Constants(ud))];
-            if !std::ptr::eq(shader, &before) {
-                roots.push((
-                    1,
-                    Root::View {
-                        srv: true,
-                        data: vec![0, early, 0, 0],
-                    },
-                ));
-            }
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
-                        roots,
-                        views: &[View::RawUav(want.len() as u32), View::Cbv(&view)],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-            assert_eq!(out[0], want, "{label}: rows early {early}");
         }
-        ran.push(label);
+        // Slot 1 holds the constant buffer.
+        let rows = [vec![0, early, 0, 0]];
+        let out = host.dispatch(
+            &host.compute_pipeline(shader),
+            &Dispatch {
+                user_data: &ud,
+                root_views: &rows[..shader.root_srvs.len()],
+                views: &[View::RawUav(want.len() as u32), View::Cbv(&view)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(out[0], want, "rows early {early}");
     }
-    assert!(!ran.is_empty(), "no SM 6.6 device");
 }

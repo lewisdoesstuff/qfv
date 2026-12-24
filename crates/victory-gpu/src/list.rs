@@ -115,17 +115,19 @@ struct List {
     uploads: std::sync::Mutex<Vec<Upload>>,
     /// The list's recording (`crate::vklist`, P5); none when there is no
     /// Vulkan backend.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     vk: Option<std::sync::Mutex<crate::vklist::Side>>,
 }
 
 /// The vk recording of list `this` (locked), when it has one: every list
 /// method begins with this.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn vk_side<'a>(this: This) -> Option<std::sync::MutexGuard<'a, crate::vklist::Side>> {
     if this.is_null() {
         return None;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::profile::seen(crate::profile::Seen::Record);
     // SAFETY: the title passes one of our lists, alive for the call.
     let list = unsafe { &*this.cast::<List>() };
     list.vk
@@ -136,7 +138,7 @@ pub(crate) fn vk_side<'a>(this: This) -> Option<std::sync::MutexGuard<'a, crate:
 /// Whether `this`, a pointer a title module handed us as a command list
 /// (FidelityFX's dispatch), is one of our lists: its table is a list table
 /// or the traced copy of one.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn is_list(this: This) -> bool {
     if this.is_null() {
         return false;
@@ -163,7 +165,7 @@ pub(crate) struct Upload {
 
 impl Drop for Upload {
     fn drop(&mut self) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(at) = self.heap {
             crate::vk_heap::free(at);
         }
@@ -253,10 +255,10 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         vk: crate::vklist::new_side(pipeline, kind).map(std::sync::Mutex::new),
     });
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let _ = pipeline;
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -286,11 +288,11 @@ extern "system" fn list_type(this: This) -> u32 {
 pub(crate) extern "system" fn close(this: This) -> HRESULT {
     // Under vk the recording is finished (P5); a failure stays on the list
     // and its Execute skips it.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.close();
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let _ = this;
     S_OK
 }
@@ -305,14 +307,14 @@ pub(crate) extern "system" fn reset(this: This, allocator: This, pipeline: This)
     // Under vk the old recording is dropped (its arena goes back) and a new
     // one begins (P5); the upload memory of the old one goes as it does
     // below.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.reset(pipeline);
         // SAFETY: the title passes one of our lists.
         let uploads = unsafe { &(*this.cast::<List>()).uploads };
         uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let _ = (this, pipeline);
     S_OK
 }
@@ -346,7 +348,7 @@ impl Barrier {
 
 /// Returns the console's barrier "actions" (none).
 pub(crate) extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         if !barriers.is_null() {
             // SAFETY: the title passes `count` barriers.
@@ -369,14 +371,14 @@ pub(crate) extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.copy_buffer_region(dst, dst_offset, src, src_offset, len);
     }
 }
 
 pub(crate) extern "system" fn copy_resource(this: This, dst: This, src: This) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.copy_resource(dst, src);
     }
@@ -385,7 +387,7 @@ pub(crate) extern "system" fn copy_resource(this: This, dst: This, src: This) {
 /// `CopyResourceX`: `flags` (`D3D12XBOX_COPY_FLAGS`) matter for a
 /// resummarize of a depth texture onto itself (`vklist::held_clear`).
 pub(crate) extern "system" fn copy_resource_x(this: This, dst: This, src: This, flags: u32) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.copy_resource_x(dst, src, flags);
         return;
@@ -416,7 +418,7 @@ pub(crate) extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         // SAFETY: the title passes both locations (null is tolerated) and a
         // box or null.
@@ -454,7 +456,7 @@ pub(crate) extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.resolve_subresource(dst, dst_sub, src, src_sub, format);
     }
@@ -474,7 +476,7 @@ pub(crate) struct Rect {
 ///
 /// # Safety
 /// `rects` is null or points to `count` rectangles, alive for `'a`.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 unsafe fn rect_slice<'a>(rects: *const Rect, count: u32) -> &'a [windows::Win32::Foundation::RECT] {
     if rects.is_null() || count == 0 {
         return &[];
@@ -490,7 +492,7 @@ pub(crate) extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         // SAFETY: the title passes four floats (null is tolerated) and
         // `count` rectangles, laid out as `RECT`s.
@@ -510,7 +512,7 @@ pub(crate) extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         // SAFETY: the title passes `count` rectangles, laid out as `RECT`s.
         let rects = unsafe { rect_slice(rects, count) };
@@ -521,7 +523,7 @@ pub(crate) extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 pub(crate) extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.copy_memory(dst, src, len);
     }
@@ -544,18 +546,17 @@ pub(crate) extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _fl
     }
 }
 
-/// `EndQuery`: [`query_mark`] on the D3D12 path; under vk it ends the query
-/// (an occlusion one) or writes the timestamp (P7).
+/// `EndQuery`: ends the query (an occlusion one) or writes the timestamp (P7).
 pub(crate) extern "system" fn query_end(this: This, heap: This, kind: u32, index: u32) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.query_end(heap, kind, index);
     }
 }
 
-/// `BeginQuery`: as [`query_mark`], counted by type (diagnostics).
+/// `BeginQuery`: [`query_end`] ends it.
 pub(crate) extern "system" fn query_begin(this: This, heap: This, kind: u32, index: u32) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.query_begin(heap, kind, index);
     }
@@ -577,7 +578,7 @@ pub(crate) extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.resolve_queries(_heap, kind, _first, count, buffer, offset);
     }
@@ -595,26 +596,24 @@ pub(crate) static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 pub(crate) extern "system" fn set_pipeline(this: This, pipeline: This) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         crate::pipeline::bound(pipeline);
         side.set_pipeline(pipeline);
     }
 }
 
-/// Pipeline syncs, `SyncBottomOfPipeX` / `SyncTopOfPipeX`: waits for
-/// earlier work and cache flushes `(flags, control, address, size)`. The
-/// title orders work with them as well as with barriers (main 12-12: the
-/// exposure histogram's clear and fill have only a `CS_PARTIAL_FLUSH`
-/// between them), so under vk each is a barrier
-/// (`victory_vk::list::Recorder::console_sync`). The D3D12 path still
-/// records nothing for them.
+/// Pipeline syncs, `SyncBottomOfPipeX` / `SyncTopOfPipeX`: waits for earlier
+/// work and cache flushes `(flags, control, address, size)`. The title orders
+/// work with them as well as with barriers (main 12-12: the exposure
+/// histogram's clear and fill have only a `CS_PARTIAL_FLUSH` between them), so
+/// each is a barrier (`victory_vk::list::Recorder::console_sync`).
 extern "system" fn sync(this: This, flags: u32, _control: u32, _address: u64, _size: u64) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.console_sync(flags);
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let _ = (this, flags);
 }
 
@@ -640,7 +639,7 @@ pub(crate) extern "system" fn allocate_upload(this: This, size: u64, alignment: 
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if crate::vk_tex::active() {
         crate::vk_tex::note_allocate_upload(size);
         // The title heap's memory, below 2^40 and homed (WP-M18); zero as
@@ -702,7 +701,7 @@ pub(crate) mod state {
     }
 
     pub(crate) extern "system" fn topology(this: This, topology: u32) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_topology(topology);
         }
@@ -712,56 +711,56 @@ pub(crate) mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_viewports(items(viewports, count));
         }
     }
     pub(crate) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_scissors(items(rects, count));
         }
     }
     pub(crate) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             // SAFETY: the title passes four floats or null.
             side.set_blend_factor(unsafe { factor.as_ref() });
         }
     }
     pub(crate) extern "system" fn stencil_ref(this: This, reference: u32) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_stencil_ref(reference);
         }
     }
     pub(crate) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_depth_bounds(min, max);
         }
     }
     pub(crate) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_heaps(items(heaps, count));
         }
     }
     pub(crate) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_table(true, slot, handle);
         }
     }
     pub(crate) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_table(false, slot, handle);
         }
     }
     pub(crate) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_constants(true, slot, &[value], offset);
         }
@@ -772,7 +771,7 @@ pub(crate) mod state {
         value: u32,
         offset: u32,
     ) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_constants(false, slot, &[value], offset);
         }
@@ -784,7 +783,7 @@ pub(crate) mod state {
         values: *const u32,
         offset: u32,
     ) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_constants(true, slot, items(values, count), offset);
         }
@@ -796,26 +795,26 @@ pub(crate) mod state {
         values: *const u32,
         offset: u32,
     ) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_constants(false, slot, items(values, count), offset);
         }
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(crate) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_view(true, slot, address);
         }
     }
     pub(crate) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             side.set_view(false, slot, address);
         }
     }
     pub(crate) extern "system" fn index_buffer(this: This, view: *const IndexView) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             // SAFETY: the title passes a view or null.
             side.set_index_buffer(unsafe { view.as_ref() });
@@ -827,7 +826,7 @@ pub(crate) mod state {
         count: u32,
         views: *const VertexView,
     ) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             if views.is_null() {
                 side.clear_vertex_buffers(start, count);
@@ -836,8 +835,14 @@ pub(crate) mod state {
             }
         }
     }
+    /// The bytes of a render target view in its heap.
+    const TARGET_VIEW: u64 = 128;
+    /// The most render targets a set has (D3D12's limit; a set takes no more
+    /// of a longer list).
+    const MOST_TARGETS: usize = 8;
+
     /// `(count, handles, one range, depth)`: with one range, the handles
-    /// follow the first at the render target view size (128 bytes).
+    /// follow the first at the render target view size.
     pub(crate) extern "system" fn targets(
         this: This,
         count: u32,
@@ -845,18 +850,19 @@ pub(crate) mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
-            let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
-                // SAFETY: the title passes the first handle.
-                let first = unsafe { *handles };
-                (0..u64::from(count)).map(|i| first + 128 * i).collect()
-            } else {
-                items(handles, count).to_vec()
-            };
             // SAFETY: the title passes a handle or null.
             let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-            side.set_targets(&handles, depth);
+            if one_range != 0 && !handles.is_null() {
+                // SAFETY: the title passes the first handle.
+                let first = unsafe { *handles };
+                let range: [u64; MOST_TARGETS] =
+                    std::array::from_fn(|i| first.wrapping_add(TARGET_VIEW * i as u64));
+                side.set_targets(&range[..(count as usize).min(MOST_TARGETS)], depth);
+            } else {
+                side.set_targets(items(handles, count), depth);
+            }
         }
     }
     pub(crate) extern "system" fn draw(
@@ -866,7 +872,7 @@ pub(crate) mod state {
         first: u32,
         first_instance: u32,
     ) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             super::count_draw();
             side.draw(crate::vklist::Draw::Plain {
@@ -878,7 +884,7 @@ pub(crate) mod state {
         }
     }
     pub(crate) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             super::count_dispatch();
             side.dispatch(x, y, z);
@@ -886,7 +892,7 @@ pub(crate) mod state {
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6).
     pub(crate) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             super::count_draw();
             side.draw(crate::vklist::Draw::Mesh { x, y, z });
@@ -902,7 +908,7 @@ pub(crate) mod state {
         indirect: u64,
         _payload: u64,
     ) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             super::count_draw();
             if indirect != 0 {
@@ -920,7 +926,7 @@ pub(crate) mod state {
         base: i32,
         first_instance: u32,
     ) {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         if let Some(mut side) = super::vk_side(this) {
             super::count_draw();
             side.draw(crate::vklist::Draw::Indexed {
@@ -1021,18 +1027,13 @@ pub(crate) extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         count_draw();
         side.execute_indirect(signature, max, arguments, offset, count, count_offset);
     }
 }
 
-/// Indirect executions dropped since the last call.
-pub(crate) fn take_indirect() -> u64 {
-    INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
-}
-static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     std::thread_local! {
         static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1059,7 +1060,7 @@ pub(crate) extern "system" fn wait_value(
     comparison: u32,
     reference: u64,
 ) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.wait_value(address, comparison, reference, false);
     }
@@ -1070,7 +1071,7 @@ pub(crate) extern "system" fn wait_value64(
     comparison: u32,
     reference: u64,
 ) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.wait_value(address, comparison, reference, true);
     }
@@ -1082,7 +1083,7 @@ pub(crate) extern "system" fn wait_value64(
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 pub(crate) extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.barrier_groups(count, groups);
     }
@@ -1098,7 +1099,7 @@ pub(crate) extern "system" fn write32(
     _flush: u32,
     _flags: u32,
 ) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.write32(address, value);
     }
@@ -1110,7 +1111,7 @@ pub(crate) extern "system" fn write64(
     _flush: u32,
     flags: u32,
 ) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.write64(address, value, flags);
     }
@@ -1241,8 +1242,35 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    /// Every method of the older layout is in its slot, no slot is named
+    /// twice, and a newer list has the same methods two slots later from
+    /// 0x1d8 on, with the newer ones in slots none of them took.
+    #[test]
+    fn a_list_has_each_method_in_its_slot_in_both_layouts() {
+        let all: Vec<(usize, *const ())> = METHODS.iter().chain(&MORE_METHODS).copied().collect();
+        let slots: std::collections::HashSet<usize> = all.iter().map(|m| m.0).collect();
+        assert_eq!(slots.len(), all.len(), "a slot named twice");
+        let (old, new) = (list_table(false), list_table(true));
+        for &(slot, method) in &all {
+            assert_eq!(old[slot], method, "slot {:#x}", slot * 8);
+            let later = if slot * 8 < 0x1d8 { slot } else { slot + 2 };
+            assert_eq!(new[later], method, "newer slot {:#x}", later * 8);
+            assert!(NEWER_METHODS.iter().all(|m| m.0 != later));
+        }
+        for (slot, method) in NEWER_METHODS {
+            assert_eq!(new[slot], method, "newer slot {:#x}", slot * 8);
+        }
+        // Everything else says it is missing rather than being null.
+        assert!(old.iter().chain(&new).all(|f| !f.is_null()));
+    }
+
     #[test]
     fn gpu_every_inline_command_falls_back_to_the_table() {
+        if !crate::test_card::in_vk() {
+            return;
+        }
+        // A list made with no backend has no Vulkan side to reset.
+        crate::test_card::backend();
         let null = std::ptr::null();
         let mut allocator = null;
         assert_eq!(

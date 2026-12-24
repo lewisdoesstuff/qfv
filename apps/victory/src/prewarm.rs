@@ -62,9 +62,6 @@ pub fn mode(get: &dyn Fn(&str) -> Option<String>) -> Mode {
     if set("VICTORY_BENCH") {
         return Mode::Off;
     }
-    if get("VICTORY_BACKEND").is_some_and(|b| !b.trim().eq_ignore_ascii_case("vk")) {
-        return Mode::Off;
-    }
     match get("VICTORY_PREWARM").map(|v| v.trim().to_ascii_lowercase()) {
         Some(v) if ["0", "off", "false", "no"].contains(&v.as_str()) => Mode::Off,
         Some(v) if v == "full" => Mode::Full,
@@ -534,7 +531,6 @@ mod tests {
             ])),
             Mode::Off
         );
-        assert_eq!(mode(&env(&[("VICTORY_BACKEND", "d3d12")])), Mode::Off);
         // A scripted run: off unless asked.
         assert_eq!(mode(&env(&[("VICTORY_KEYS", "6:Enter")])), Mode::Off);
         assert_eq!(

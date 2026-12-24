@@ -21,10 +21,20 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
+use super::barriers::{SYNC_WAVE, SYNC_WAVE_PART};
 use super::opt::Effect;
 use super::{Bin, Cast, Const, Module, Op, Rmw, Term, TypeDef, V, pred};
 
 const LANES: usize = 32;
+
+/// See [`Wave::lanes_wait`].
+#[derive(PartialEq, Eq)]
+enum Wait {
+    None,
+    /// Those that are there: once no lane can run on, the ones furthest behind go.
+    Part,
+    All,
+}
 
 /// How a run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +65,9 @@ thread_local! {
     pub(crate) static LAST: RefCell<Vec<WaveRun>> = const { RefCell::new(Vec::new()) };
     /// Whether a run is of all host waves of a thread group, not of one.
     pub(crate) static WHOLE_GROUP: Cell<bool> = const { Cell::new(false) };
+    /// Whether the lanes of such a group's waves run one after the other all the same, as one
+    /// wave's do ([`Wave::lanes_wait`]).
+    pub(crate) static APART: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether a group run two console lanes to a host thread (`pairs`) wrote what it writes with
@@ -261,7 +274,7 @@ struct Lane {
 enum Stop {
     /// At this instruction, which all lanes take together, with its arguments.
     Meets(u32, Vec<u64>),
-    /// Before an access of shared memory ([`Lane::turn`]).
+    /// Before an access of shared memory, or a wait of some lanes ([`Lane::turn`]).
     Shared,
     Returned,
     Steps,
@@ -276,6 +289,8 @@ struct Wave<'a> {
     parts: HashMap<u64, [u64; 4]>,
     /// The threads of the group, where all its waves run.
     group: Option<[u32; 3]>,
+    /// The lanes take shared memory in step.
+    in_step: bool,
     /// Per block its place in the program (loops before what follows them).
     place: Vec<usize>,
 }
@@ -357,6 +372,7 @@ pub(crate) fn run(m: &Module, seed: u64, steps: u64, group: Option<[u32; 3]>) ->
         shared: BTreeMap::new(),
         parts: HashMap::new(),
         group,
+        in_step: group.is_some() && !APART.get(),
         place: places(m),
     };
     let mut lanes: Vec<Lane> = (0..LANES * waves)
@@ -505,7 +521,14 @@ impl Wave<'_> {
                 }
             }
             if self.name(i).starts_with("dx.op.barrier") {
-                return Ok(Some(i));
+                if args[0][1] & SYNC_WAVE as u64 != SYNC_WAVE as u64 {
+                    return Ok(Some(i));
+                }
+                for l in lanes.iter_mut() {
+                    l.met += 1;
+                    l.at += 1;
+                }
+                continue;
             }
             let results = self.meet(i, &args).map_err(Ended::Parted)?;
             for (l, r) in lanes.iter_mut().zip(results) {
@@ -513,6 +536,18 @@ impl Wave<'_> {
                 l.met += 1;
                 l.at += 1;
             }
+        }
+    }
+
+    /// How lanes take a barrier of `mode` ([`super::barriers`]). In step, as a whole group's do,
+    /// those of a wave have nothing to wait for. One wave alone runs lane after lane, each as far
+    /// as nothing holds it: what one lane wrote to shared memory is there for another only behind
+    /// a wait, which so has to be where the console's order needs it.
+    fn lanes_wait(&self, mode: u64) -> Wait {
+        match mode as i64 {
+            SYNC_WAVE_PART if !self.in_step => Wait::Part,
+            m if m & SYNC_WAVE == SYNC_WAVE && self.in_step => Wait::None,
+            _ => Wait::All,
         }
     }
 
@@ -541,11 +576,16 @@ impl Wave<'_> {
                 if l.left == 0 {
                     return Stop::Steps;
                 }
-                let shared = matches!(
-                    m.insts[i as usize].op,
-                    Op::Load(_) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)
-                );
-                if shared && self.group.is_some() && !std::mem::take(&mut l.turn) {
+                let in_turn = match &m.insts[i as usize].op {
+                    Op::Load(_) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                        self.in_step
+                    }
+                    Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.barrier" => {
+                        self.lanes_wait(self.eval(l, args[1])) == Wait::Part
+                    }
+                    _ => false,
+                };
+                if in_turn && !std::mem::take(&mut l.turn) {
                     return Stop::Shared;
                 }
                 l.left -= 1;
@@ -684,6 +724,9 @@ impl Wave<'_> {
                     return Ok(group * [x, y, z][c as usize] + own);
                 }
                 let effect = self.effects[*f as usize];
+                if name.starts_with("dx.op.barrier") && self.lanes_wait(a[1]) != Wait::All {
+                    return Ok(0);
+                }
                 if effect == Effect::Lanes || name.starts_with("dx.op.barrier") {
                     return Err(a);
                 }

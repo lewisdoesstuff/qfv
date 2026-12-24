@@ -561,6 +561,8 @@ pub struct SpirvWriter {
     in_prologue: bool,
     /// Function body instructions (starting with the entry block's `OpLabel`).
     fn_body: Vec<u32>,
+    /// Where in `fn_body` the instructions made for a console instruction begin.
+    marks: Vec<(usize, u32)>,
 
     // Deduplication caches
     ty_void: Option<u32>,
@@ -609,6 +611,7 @@ impl SpirvWriter {
             fn_prologue: Vec::new(),
             in_prologue: false,
             fn_body: Vec::new(),
+            marks: Vec::new(),
             ty_void: None,
             ty_bool: None,
             ty_int: HashMap::new(),
@@ -1177,6 +1180,13 @@ impl SpirvWriter {
         emit_raw(&mut self.fn_body, spv::OP_LABEL, &[label_id]);
     }
 
+    /// What the instructions that follow are made for (`ssa::Origin`), until told otherwise.
+    pub fn made_for(&mut self, origin: u32) {
+        if self.marks.last().map_or(0, |m| m.1) != origin {
+            self.marks.push((self.fn_body.len(), origin));
+        }
+    }
+
     /// Current word length of `fn_body`, for two-pass `OpPhi` operand patching.
     pub fn fn_body_len(&self) -> usize {
         self.fn_body.len()
@@ -1188,7 +1198,13 @@ impl SpirvWriter {
     }
 
     /// Assembles the complete SPIR-V 1.6 word stream.
-    pub fn finish(mut self) -> Vec<u32> {
+    pub fn finish(self) -> Vec<u32> {
+        self.finish_marked().0
+    }
+
+    /// [`SpirvWriter::finish`], and where in the words what was made for what begins
+    /// ([`SpirvWriter::made_for`]).
+    pub fn finish_marked(mut self) -> (Vec<u32>, Vec<(usize, u32)>) {
         let void_ty = self.ty_void();
         let fn_ty = self.ty_fn(void_ty, &[]);
 
@@ -1260,6 +1276,9 @@ impl SpirvWriter {
             out.extend_from_slice(&self.fn_body[..2]);
             out.extend_from_slice(&self.fn_vars);
             out.extend_from_slice(&self.fn_prologue);
+            for m in &mut self.marks {
+                m.0 = out.len() + m.0.saturating_sub(2);
+            }
             out.extend_from_slice(&self.fn_body[2..]);
         } else {
             let entry_label = self.next_id;
@@ -1267,11 +1286,14 @@ impl SpirvWriter {
             emit_raw(&mut out, spv::OP_LABEL, &[entry_label]);
             out.extend_from_slice(&self.fn_vars);
             out.extend_from_slice(&self.fn_prologue);
+            for m in &mut self.marks {
+                m.0 += out.len();
+            }
             out.extend_from_slice(&self.fn_body);
         }
 
         emit_raw(&mut out, spv::OP_FUNCTION_END, &[]);
-        out
+        (out, self.marks)
     }
 }
 

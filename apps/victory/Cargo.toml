@@ -12,7 +12,7 @@ victory-core.workspace = true
 victory-pe.workspace = true
 victory-loader.workspace = true
 victory-hle.workspace = true
-victory-shader = { workspace = true, features = ["host"] }
+victory-shader.workspace = true
 victory-game.workspace = true
 victory-gpu.workspace = true
 anyhow.workspace = true
@@ -26,11 +26,12 @@ walkdir.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 
 [features]
-default = ["mimalloc", "vk"]
-# The Vulkan backend (VICTORY_BACKEND=vk). On by default.
-vk = ["victory-gpu/vk"]
+default = ["mimalloc"]
+# Accepted for build scripts that still pass it: Vulkan is the only host
+# backend and always built.
+vk = []
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
-# the host debug layer, scripted keys). Off in a plain release build.
+# the Vulkan validation layer, scripted keys). Off in a plain release build.
 diagnostics = [
     "victory-core/diagnostics",
     "victory-hle/diagnostics",

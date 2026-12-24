@@ -1,5 +1,5 @@
 //! The level a cube sample with explicit gradients reads (`image_sample_d`,
-//! `image_sample_d_cl` on a cube), run on the host GPU and WARP.
+//! `image_sample_d_cl` on a cube), run on the card.
 //!
 //! The console's cube face coordinates run over one unit of the face (s
 //! and t in [1, 2]), and the gradients are changes of those. The level is
@@ -11,10 +11,8 @@
 //! filters linearly between levels, so the red channel each lane reads is
 //! the level the hardware took.
 
-use windows::Win32::Graphics::Direct3D12::*;
-
-use super::host::{Dispatch, Host, Root, View};
-use super::{HostShader, lower, validator};
+use super::test_host::{Dispatch, Host, Sampler, View, check_spirv};
+use super::{HostShader, lower};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -138,18 +136,13 @@ fn build(words: &[u32]) -> HostShader {
         record_srvs: Vec::new(),
         half_views: Vec::new(),
     };
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone())
-            .expect("DXIL validation failed");
-    } else {
-        eprintln!("no dxil.dll; validation skipped");
-    }
+    check_spirv(&shader);
     shader
 }
 
-/// The level each of the 32 lanes read, per device that ran (hardware,
-/// WARP; each skipped without a device).
-fn levels_read(shader: &HostShader) -> Vec<(&'static str, Vec<f32>)> {
+/// The level each of the 32 lanes read; `None` without the GPU lock.
+fn levels_read(shader: &HostShader) -> Option<Vec<f32>> {
+    let host = Host::new()?;
     // Level k of every face holds k in red.
     let texels: Vec<[f32; 4]> = (0..6)
         .flat_map(|_| {
@@ -165,55 +158,26 @@ fn levels_read(shader: &HostShader) -> Vec<(&'static str, Vec<f32>)> {
         View::Texture(1, 1, &filler),
         View::RawUav(32),
     ];
-    // Point within a level, linear between levels: the level shows as is.
-    let sampler = D3D12_SAMPLER_DESC {
-        Filter: D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR,
-        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        MaxAnisotropy: 1,
-        MaxLOD: f32::MAX,
-        ..Default::default()
-    };
-    let samplers = [sampler];
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut out = Vec::new();
-    for (label, warp) in [("hardware", false), ("warp", true)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        let (root, pso) = host
-            .compute_pipeline(shader)
-            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
-        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-        let words = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
-                    views: &views,
-                    samplers: &samplers,
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-        out.push((label, words[0].iter().map(|&w| f32::from_bits(w)).collect()));
-    }
-    out
+    let out = host.dispatch(
+        &host.compute_pipeline(shader),
+        &Dispatch {
+            views: &views,
+            // The level shows as is.
+            samplers: &[Sampler::LinearMips],
+            ..Default::default()
+        },
+    );
+    Some(out[0].iter().map(|&w| f32::from_bits(w)).collect())
 }
 
 /// Each lane's level against `want`, within the hardware's level precision
-/// (D3D: at least 6 fraction bits; 1/32 here).
-fn check(label: &str, read: &[f32], want: impl Fn(usize) -> f32) {
+/// (1/32 here).
+fn check(read: &[f32], want: impl Fn(usize) -> f32) {
     for (lane, &got) in read.iter().enumerate() {
         let want = want(lane);
         assert!(
             (got - want).abs() <= 1.0 / 32.0,
-            "{label}: lane {lane} read level {got}, want {want} (all: {read:?})"
+            "lane {lane} read level {got}, want {want} (all: {read:?})"
         );
     }
 }
@@ -221,17 +185,17 @@ fn check(label: &str, read: &[f32], want: impl Fn(usize) -> f32) {
 #[test]
 fn gpu_a_cube_sample_with_gradients_reads_log2_of_their_length_in_texels() {
     let shader = build(&program(false));
-    for (label, read) in levels_read(&shader) {
+    if let Some(read) = levels_read(&shader) {
         // log2(2^(l/8) / 16 * 16) = l / 8; the factor 1/ln 2 the lowering
         // once applied made it 1.44 * l / 8.
-        check(label, &read, |lane| lane as f32 / 8.0);
+        check(&read, |lane| lane as f32 / 8.0);
     }
 }
 
 #[test]
 fn gpu_a_cube_sample_with_gradients_keeps_its_minimum_level() {
     let shader = build(&program(true));
-    for (label, read) in levels_read(&shader) {
-        check(label, &read, |lane| (lane as f32 / 8.0).max(2.0));
+    if let Some(read) = levels_read(&shader) {
+        check(&read, |lane| (lane as f32 / 8.0).max(2.0));
     }
 }

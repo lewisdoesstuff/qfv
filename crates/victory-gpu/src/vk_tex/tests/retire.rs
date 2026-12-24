@@ -134,6 +134,171 @@ fn a_texture_named_while_unlinked_is_relinked() {
     );
 }
 
+/// A stale superseded texture (`go_stale` dropped its mark), unlinked by a
+/// pass.
+fn stale_in_limbo() -> (Arc<Textures>, Arc<FakeCard>, Arc<VkTexture>, Arc<VkTexture>) {
+    let (t, card, old, new) = superseded_pair();
+    t.stale_on.store(true, Relaxed);
+    dirty_one(&t, &old, 0);
+    assert!(old.is_stale());
+    t.retire_pass(&*card, vec![old.clone()]);
+    assert!(t.by_id(old.texture_id()).is_none(), "in limbo");
+    (t, card, old, new)
+}
+
+/// What a stale texture is once a slot names it: live, guarded again, every
+/// subresource queued, and uploaded by the next release.
+fn assert_live_again(t: &Textures, card: &FakeCard, old: &VkTexture) {
+    assert!(!old.is_stale(), "live");
+    assert!(!old.superseded_unslotted.load(Relaxed), "a slot names it");
+    assert!(rearms_of(card, old.texture_id()) >= 1, "guarded again");
+    assert_eq!(pending_of(t), vec![(old.texture_id().0, vec![0, 1])]);
+    let c = t.counters();
+    assert_eq!((c.went_stale, c.named_stale, c.stale_now), (1, 1, 0));
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploaded(card, old.texture_id()), vec![vec![0, 1]]);
+    // A later store to it is uploaded as any live texture's.
+    dirty_one(t, old, 1);
+    assert_eq!(uploaded(card, old.texture_id()), vec![vec![0, 1], vec![1]]);
+    assert_eq!(
+        card.violations.load(Relaxed),
+        0,
+        "no card call under a lock"
+    );
+}
+
+/// A stale texture's slot is written while it is in limbo: `on_named` finds
+/// nothing under its id, and the slot stays, so no second naming comes. The
+/// relink must make it live, or it shows its old image for good.
+#[test]
+fn a_stale_texture_named_while_unlinked_comes_back_live() {
+    let (t, card, old, _new) = stale_in_limbo();
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    t.on_named_with(key(1), old.id());
+    t.retire_pass(&*card, Vec::new());
+    assert_eq!(t.retire_counts()[1], 1, "relinked");
+    assert!(Arc::ptr_eq(&t.lookup(&key(1)).unwrap(), &old));
+    assert_live_again(&t, &card, &old);
+}
+
+/// The naming looked the stale texture up before the pass unlinked it, and
+/// goes on after: nothing can be queued (it is in no table), so it must not
+/// be taken for live either. The relink revives it.
+#[test]
+fn a_naming_overtaken_by_the_unlink_leaves_the_texture_to_the_relink() {
+    let (t, card, old, _new) = stale_in_limbo();
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    t.named(&old);
+    assert!(old.is_stale(), "in no table: still stale");
+    assert!(
+        pending_of(&t).is_empty(),
+        "nothing queued for an id not found"
+    );
+    assert_eq!(t.counters().stale_now, 1);
+    t.retire_pass(&*card, Vec::new());
+    assert_live_again(&t, &card, &old);
+}
+
+/// A stale texture that nothing named in limbo goes: it is not made live,
+/// and leaves the gauge.
+#[test]
+fn a_stale_texture_no_slot_names_in_limbo_goes_and_leaves_the_gauge() {
+    let (t, card, old, _new) = stale_in_limbo();
+    t.retire_pass(&*card, Vec::new());
+    let c = t.retire_counts();
+    assert_eq!((c[1], c[6]), (0, 1), "relinked, ready: {c:?}");
+    assert_eq!(rearms_of(&card, old.texture_id()), 0);
+    t.retire_drops(8);
+    assert!(lock(&t.table).limbo.is_empty());
+    let c = t.counters();
+    assert_eq!((c.went_stale, c.named_stale, c.stale_now), (1, 0, 0));
+}
+
+/// The title writes to a texture while it is in limbo, then a slot names it.
+/// The release finds no texture for the mark; with nothing kept of it the
+/// relink put the texture back with its old bytes, and with the written page
+/// open, so that no later store was seen either.
+#[test]
+fn a_texture_written_while_unlinked_shows_the_new_bytes_once_named() {
+    let (t, card, old, _new) = superseded_pair();
+    t.stale_on.store(true, Relaxed);
+    t.retire_pass(&*card, vec![old.clone()]);
+    assert!(!old.is_stale());
+    dirty_one(&t, &old, 1);
+    assert!(old.is_stale(), "marked in limbo");
+    assert!(uploaded(&card, old.texture_id()).is_empty());
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    t.on_named_with(key(1), old.id());
+    t.retire_pass(&*card, Vec::new());
+    assert_eq!(t.retire_counts()[1], 1, "relinked");
+    assert!(lock(&t.table).limbo.is_empty());
+    assert_live_again(&t, &card, &old);
+}
+
+/// The hook found the texture in limbo just before the relink, and marks it
+/// stale just after: it is live again at once, not stale in the tables.
+#[test]
+fn a_mark_overtaken_by_the_relink_is_not_lost() {
+    let (t, card, old, _new) = superseded_pair();
+    t.stale_on.store(true, Relaxed);
+    t.retire_pass(&*card, vec![old.clone()]);
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    t.retire_pass(&*card, Vec::new());
+    assert!(t.by_id(old.texture_id()).is_some(), "put back");
+    // What `missed` held when it looked, before the relink.
+    lock(&t.table)
+        .limbo
+        .insert(old.texture_id(), Arc::downgrade(&old));
+    t.missed(&*card, old.texture_id());
+    assert_live_again(&t, &card, &old);
+}
+
+/// A texture released by the title, or never made, has no work to keep.
+#[test]
+fn a_mark_of_a_texture_that_went_keeps_nothing() {
+    let (t, card, old, _new) = superseded_pair();
+    t.stale_on.store(true, Relaxed);
+    let id = old.texture_id();
+    t.retire_pass(&*card, vec![old.clone()]);
+    t.retire_pass(&*card, Vec::new());
+    t.retire_drops(8);
+    t.missed(&*card, id);
+    t.missed(&*card, TextureId(9_999));
+    assert!(!old.is_stale());
+    let c = t.counters();
+    assert_eq!((c.went_stale, c.stale_now), (0, 0));
+}
+
+/// One that waits to be dropped may still be asked about, and go stale: it
+/// leaves the gauge when it goes.
+#[test]
+fn a_texture_stale_while_it_waits_to_be_dropped_leaves_the_gauge() {
+    let (t, card, old, _new) = superseded_pair();
+    t.stale_on.store(true, Relaxed);
+    t.retire_pass(&*card, vec![old.clone()]);
+    t.retire_pass(&*card, Vec::new());
+    assert!(t.go_stale(&*card, &old, &Default::default(), &[], false));
+    assert_eq!(t.counters().stale_now, 1);
+    t.retire_drops(8);
+    assert_eq!(t.counters().stale_now, 0);
+}
+
+/// The other half of a missed naming: a superseded texture held at its
+/// coarsest level may grow again once a slot names it, in limbo too.
+#[test]
+fn a_texture_held_small_and_named_while_unlinked_may_grow_again() {
+    let (t, card, old, _new) = superseded_pair();
+    old.held_small.store(true, Relaxed);
+    t.retire_pass(&*card, vec![old.clone()]);
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    t.on_named_with(key(1), old.id());
+    assert!(old.held_small.load(Relaxed), "not found in limbo");
+    t.retire_pass(&*card, Vec::new());
+    assert!(!old.held_small.load(Relaxed));
+    assert_eq!(t.counters().super_named, 1);
+    assert!(lock(&t.resid).recompute.contains(&old.texture_id()));
+}
+
 /// A slot named it between the two passes and a fresh texture of the key was
 /// made meanwhile: the key's slots are re-pointed at the fresh one and the old
 /// one goes.
@@ -260,4 +425,39 @@ fn the_lean_audit_keeps_the_superseded_figures() {
     assert_eq!(lean.live, full.live);
     assert_eq!(lean.same_shape.clusters, 0);
     assert_eq!(full.same_shape.clusters, 2);
+}
+
+/// vk-shadow-angle: a class C texture in a permanent bindless slot, its use
+/// stamp long aged out: the audit thread's tick asks the reverse map, and
+/// the release hook refreshes what a slot names. With no answer from the
+/// card, everything registered stays refreshed.
+#[test]
+fn class_c_refresh_follows_the_slots_the_audit_thread_finds() {
+    let (t, card) = setup();
+    let (a, b) = (make(&t, 1), make(&t, 2));
+    for x in [&a, &b] {
+        t.class_c_refresh
+            .register(x.texture_id(), Range::new(addr(1), 64), true);
+    }
+    // Both named once, at frame 1.
+    let due = |frame: u32| -> Vec<TextureId> {
+        t.class_c_refresh
+            .due(frame, 1, |ids| Some(vec![Some(1); ids.len()]))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    };
+    let both = vec![a.texture_id(), b.texture_id()];
+    *card.named_slots.lock().unwrap() = None;
+    t.retire_tick();
+    assert_eq!(due(1000), both, "not known: fresh rather than stale");
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    t.retire_tick();
+    assert_eq!(due(1001), vec![a.texture_id()], "the one a slot names");
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1), (key(2), 3)].into());
+    t.retire_tick();
+    assert_eq!(due(1002), both);
+    *card.named_slots.lock().unwrap() = Some(Default::default());
+    t.retire_tick();
+    assert!(due(1003).is_empty(), "no slot, an old stamp: not in use");
 }

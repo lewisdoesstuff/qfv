@@ -30,8 +30,6 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_ARENA_KEEP_EMPTY", "0"),
     ("VICTORY_VK_PIPE_EVICT_FRAMES", "18000"),
     ("VICTORY_VK_FETCH_BATCH", "1"),
-    ("VICTORY_CLWB_RECORD", "0"),
-    ("VICTORY_CLWB_DIRTY", "0"),
     ("VICTORY_VK_ECL_COALESCE_MAX", "8"),
     ("VICTORY_VK_ECL_COALESCE_MAX_LISTS", "128"),
     ("VICTORY_VK_ECL_COALESCE_AGE_US", "2000"),
@@ -148,11 +146,8 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     // HDR10 output: auto (the default) follows the Windows desktop's HDR
     // mode. The warm gets it too, so its device matches the game's.
     set(&mut env, "VICTORY_HDR", s.hdr.env());
-    // Unset unless chosen: the engine's own defaults are no vertical sync,
-    // no cap and generic HID pads read.
-    if s.vsync {
-        set(&mut env, "VICTORY_VSYNC", "1");
-    }
+    // Unset unless chosen: the engine's own defaults are no cap and generic
+    // HID pads read.
     if let Some(fps) = s.fps_limit.fps() {
         set(&mut env, "VICTORY_FPS_LIMIT", fps.to_string());
     }
@@ -475,7 +470,6 @@ mod tests {
             "VICTORY_DLSS",
             "VICTORY_DLSS_MODE",
             "VICTORY_DLSS_PRESET",
-            "VICTORY_VSYNC",
             "VICTORY_FPS_LIMIT",
             "VICTORY_GENERIC_PADS",
         ] {
@@ -630,6 +624,7 @@ mod tests {
         assert_eq!(game_args(&Settings::default())[4], "series-x");
     }
 
+    /// Set only when chosen. `VICTORY_VSYNC` never is: the present mode says it.
     const NEW_SWITCHES: [&str; 6] = [
         "VICTORY_DLSS",
         "VICTORY_DLSS_MODE",
@@ -778,15 +773,25 @@ mod tests {
     }
 
     #[test]
-    fn vsync_the_cap_and_the_generic_pads() {
+    fn the_present_mode_the_cap_and_the_generic_pads() {
+        for m in PresentMode::ALL {
+            let s = Settings {
+                present: m,
+                ..Settings::default()
+            };
+            let env = environment(&s, 12);
+            assert_eq!(get(&env, "VICTORY_VK_PRESENT_MODE"), Some(m.env()));
+            assert_eq!(get(&env, "VICTORY_VSYNC"), None);
+        }
         let s = Settings {
-            vsync: true,
+            present: PresentMode::Fifo,
             fps_limit: FpsLimit::Fps60,
             generic_hid_pads: false,
             ..Settings::default()
         };
         let env = environment(&s, 12);
-        assert_eq!(get(&env, "VICTORY_VSYNC"), Some("1"));
+        assert_eq!(get(&env, "VICTORY_VK_PRESENT_MODE"), Some("fifo"));
+        assert_eq!(get(&env, "VICTORY_VSYNC"), None);
         assert_eq!(get(&env, "VICTORY_FPS_LIMIT"), Some("60"));
         assert_eq!(get(&env, "VICTORY_GENERIC_PADS"), Some("0"));
         assert_eq!(get(&env, "VICTORY_DLSS"), None);

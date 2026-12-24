@@ -1,64 +1,30 @@
-//! Diagnostics: where a frame's milliseconds go (`VICTORY_FRAME_BUDGET=1`).
+//! Diagnostics: where a frame's processor time goes (`VICTORY_FRAME_BUDGET=1`).
 //!
-//! Four measurements, logged together every five seconds (lines starting
-//! "frame budget"), all per presented frame:
+//! Logged every five seconds (lines starting "frame budget"), per presented
+//! frame:
 //!
-//! 1. **Spans**: timers around the steps of ours that the frame line lumps
-//!    together (the submission's preparing, its settles, the present; on
-//!    the recording threads binding, descriptor tables, pipeline lookups,
-//!    barriers, device-removed notes), each with its count and time, and
-//!    the title's list calls by the line of `list.rs` they came through.
-//! 2. **A sampler**: a thread of ours suspends each thread that ran since
-//!    its last look (`VICTORY_FRAME_BUDGET_HZ` times a second, 500 by
-//!    default), reads its registers, walks its stack and resumes it. Each
-//!    sample says whose code ran (the title's images, ours, the graphics
-//!    driver, the D3D12 runtime, the system) and on whose behalf (the first
-//!    frame that is ours or the title's), the span the thread was in, and
-//!    our functions on the stack. With each thread's processor time that
-//!    makes milliseconds: how much of the frame is the title's own work.
-//! 3. **The card's busy time**: a thread of ours waits for every value our
-//!    queue's fence is signalled to, in order, so each submission's time on
-//!    the card is known (from when it was sent or the one before finished,
-//!    to when it finished).
-//! 4. **A timeline** (`VICTORY_FRAME_BUDGET_DIR=<folder>`): the spans of at
-//!    least 20 microseconds, the title's list calls in bursts, the card's
-//!    busy stretches and the presents, as Chrome trace files (chrome://tracing,
-//!    Perfetto) of the last three seconds, written every twenty seconds.
+//! - **A sampler**: a thread of ours suspends each thread that ran since its
+//!   last look (`VICTORY_FRAME_BUDGET_HZ` times a second, 500 by default;
+//!   `0`: no sampling), reads its registers, walks its stack and resumes it.
+//!   Each sample says whose code ran (the title's images, ours, the graphics
+//!   driver, the runtime, the system) and on whose behalf (the first frame
+//!   that is ours or the title's), and our functions on the stack. With each
+//!   thread's processor time that makes milliseconds: how much of the frame
+//!   is the title's own work.
+//! - **The presents** (`VICTORY_FRAME_BUDGET_DIR=<folder>`): as Chrome trace
+//!   files (chrome://tracing, Perfetto) of the last three seconds, written
+//!   every twenty seconds.
 //!
 //! What it costs is measured too (the sampler's own processor time and the
-//! time threads stood suspended); the switch off costs one test per span.
+//! time threads stood suspended).
+//!
+//! (The timers around steps, the list calls by line and the card's busy time
+//! that it also had were the D3D12 host's, and went with it.)
 
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
-
-/// The steps timed (span kinds). The order is the report's.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u16)]
-pub(crate) enum K {
-    // Inside `watch::guard` (inplace, after cpath's 635: ~74 us a call).
-    GuardAll = 1,
-    GuardLock,
-    GuardClean,
-    GuardWalk,
-    GuardProtect,
-    GuardAliases,
-    Kinds,
-}
-
-const KINDS: usize = K::Kinds as usize;
-
-const NAMES: [&str; KINDS] = [
-    "-",
-    "guards: all of an asking (watch::guard)",
-    "guards: waiting for the guards' lock",
-    "guards: the range's clean blocks listed",
-    "guards: the walk over the range's blocks (protect included)",
-    "guards: made read-only again (VirtualProtect)",
-    "guards: aliases of the blocks taken",
-];
 
 /// Whether the measurement is on (`VICTORY_FRAME_BUDGET`, not `0`).
 pub(crate) fn on() -> bool {
@@ -88,183 +54,16 @@ fn thread_id() -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Spans and the tag each thread is in.
+// The presents.
 
-/// Count and nanoseconds by kind, since the last report.
-static SPANS: [[AtomicU64; 2]; KINDS] = [const { [const { AtomicU64::new(0) }; 2] }; KINDS];
-
-/// Threads' tags for the sampler: thread id and the span (or list call
-/// line, with the top bit) the thread is in now.
-const SLOTS: usize = 1024;
-static SLOT_THREAD: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
-static SLOT_TAG: [AtomicU16; SLOTS] = [const { AtomicU16::new(0) }; SLOTS];
-static SLOTS_USED: AtomicUsize = AtomicUsize::new(0);
-
-thread_local! {
-    static SLOT: Cell<usize> = const { Cell::new(usize::MAX) };
-}
-
-fn slot() -> usize {
-    SLOT.with(|s| {
-        if s.get() == usize::MAX {
-            let i = SLOTS_USED.fetch_add(1, Relaxed);
-            if i < SLOTS {
-                SLOT_THREAD[i].store(thread_id(), Relaxed);
-            }
-            s.set(i);
-        }
-        s.get()
-    })
-}
-
-/// A timed step; ends when dropped.
-pub(crate) struct Span {
-    kind: u16,
-    prev: u16,
-    slot: usize,
-    started: Instant,
-}
-
-/// Times `kind` until the guard is dropped (nothing with the switch off).
-#[inline]
-pub(crate) fn span(kind: K) -> Option<Span> {
-    if !on() {
-        return None;
-    }
-    Some(begin(kind as u16))
-}
-
-fn begin(tag: u16) -> Span {
-    let slot = slot();
-    let prev = if slot < SLOTS {
-        SLOT_TAG[slot].swap(tag, Relaxed)
-    } else {
-        0
-    };
-    Span {
-        kind: tag,
-        prev,
-        slot,
-        started: Instant::now(),
-    }
-}
-
-impl Drop for Span {
-    fn drop(&mut self) {
-        let ended = Instant::now();
-        let ns = (ended - self.started).as_nanos() as u64;
-        if self.slot < SLOTS {
-            SLOT_TAG[self.slot].store(self.prev, Relaxed);
-        }
-        if self.kind & LINE_TAG != 0 {
-            list_call_ended(self.kind & !LINE_TAG, self.started, ns);
-            return;
-        }
-        let k = usize::from(self.kind).min(KINDS - 1);
-        SPANS[k][0].fetch_add(1, Relaxed);
-        SPANS[k][1].fetch_add(ns, Relaxed);
-        if ns >= 20_000 && trace_on() {
-            push(Ev {
-                thread: thread_id(),
-                kind: self.kind,
-                at: (self.started - epoch()).as_micros() as u64,
-                us: (ns / 1000) as u32,
-            });
-        }
-    }
-}
-
-/// The tag bit of a list call (its `list.rs` line below it).
-const LINE_TAG: u16 = 0x8000;
-
-/// List-call time by line (nanoseconds, calls), all threads, since the
-/// last report.
-static LINES: Mutex<Option<HashMap<u16, (u64, u64)>>> = Mutex::new(None);
-
-thread_local! {
-    /// This thread's list calls not yet added to [`LINES`], and the
-    /// nanoseconds in them.
-    static UNSENT: RefCell<(Vec<(u16, u64, u64)>, u64)> = const { RefCell::new((Vec::new(), 0)) };
-    /// The burst of list calls under way on this thread (for the
-    /// timeline): its start and end, microseconds, and calls.
-    static BURST: Cell<(u64, u64, u32)> = const { Cell::new((0, 0, 0)) };
-}
-
-fn list_call_ended(line: u16, started: Instant, ns: u64) {
-    UNSENT.with(|u| {
-        let mut u = u.borrow_mut();
-        match u.0.iter_mut().find(|e| e.0 == line) {
-            Some(e) => (e.1, e.2) = (e.1 + ns, e.2 + 1),
-            None => u.0.push((line, ns, 1)),
-        }
-        u.1 += ns;
-        if u.1 >= 2_000_000 {
-            let mut all = LINES.lock().unwrap_or_else(|e| e.into_inner());
-            let all = all.get_or_insert_with(HashMap::new);
-            for (line, ns, n) in u.0.drain(..) {
-                let e = all.entry(line).or_insert((0, 0));
-                (e.0, e.1) = (e.0 + ns, e.1 + n);
-            }
-            u.1 = 0;
-        }
-    });
-    if !trace_on() {
-        return;
-    }
-    // Calls closer than 30 microseconds apart are one burst.
-    let at = (started - epoch()).as_micros() as u64;
-    let end = at + ns / 1000;
-    BURST.with(|b| {
-        let (from, to, n) = b.get();
-        if n > 0 && at <= to + 30 {
-            b.set((from, end.max(to), n + 1));
-            return;
-        }
-        if n > 0 {
-            push(Ev {
-                thread: thread_id(),
-                kind: BURST_KIND,
-                at: from,
-                us: (to - from) as u32,
-            });
-        }
-        b.set((at, end, 1));
-    });
-}
-
-// ---------------------------------------------------------------------------
-// The card's busy time (each fence value of our queue, in order).
-
-/// Microseconds the card was busy by [`G`], submissions by [`G`], and the
-/// microseconds from a send to the card starting it (queued behind
-/// earlier work) summed.
-static CARD: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-
-thread_local! {
-    /// The next submission on this thread is our present's copy.
-    static OWN_NEXT: Cell<bool> = const { Cell::new(false) };
-}
-
-// ---------------------------------------------------------------------------
-// The timeline.
-
+/// A present: the thread that made it, and when ([`now_us`]).
 #[derive(Clone, Copy)]
 struct Ev {
     thread: u32,
-    kind: u16,
     at: u64,
-    us: u32,
 }
 
-/// Event kinds beside the spans: a burst of list calls, a present, the
-/// card busy with each [`G`].
-const BURST_KIND: u16 = 200;
-const PRESENT_KIND: u16 = 201;
-const CARD_KIND: u16 = 210;
-/// The timeline's thread for the card.
-const CARD_THREAD: u32 = 1;
-
-const RING: usize = 1 << 19;
+const RING: usize = 1 << 12;
 
 struct Ring {
     events: Vec<Ev>,
@@ -309,25 +108,12 @@ pub(crate) fn presented() {
     if trace_on() {
         push(Ev {
             thread: thread_id(),
-            kind: PRESENT_KIND,
             at: now_us(),
-            us: 0,
         });
     }
 }
 
-fn kind_name(kind: u16) -> String {
-    match kind {
-        BURST_KIND => "list calls".into(),
-        PRESENT_KIND => "present".into(),
-        k if k >= CARD_KIND => ["card: title lists", "card: present copy", "card: sync"]
-            [usize::from(k - CARD_KIND).min(2)]
-        .into(),
-        k => NAMES[usize::from(k).min(KINDS - 1)].into(),
-    }
-}
-
-/// Writes the last three seconds of the timeline as a Chrome trace file in
+/// Writes the presents of the last three seconds as a Chrome trace file in
 /// the trace folder, keeping the newest four files.
 fn write_trace(names: &HashMap<u32, String>) {
     let Some(dir) = trace_dir() else { return };
@@ -350,11 +136,7 @@ fn write_trace(names: &HashMap<u32, String>) {
     threads.sort_unstable();
     threads.dedup();
     for t in &threads {
-        let name = if *t == CARD_THREAD {
-            "the card (our queue)".to_owned()
-        } else {
-            names.get(t).cloned().unwrap_or_default()
-        };
+        let name = names.get(t).cloned().unwrap_or_default();
         let _ = writeln!(
             text,
             "{{\"ph\":\"M\",\"pid\":1,\"tid\":{t},\"name\":\"thread_name\",\"args\":{{\"name\":\"{} {}\"}}}},",
@@ -363,22 +145,11 @@ fn write_trace(names: &HashMap<u32, String>) {
         );
     }
     for e in &events {
-        if e.kind == PRESENT_KIND {
-            let _ = writeln!(
-                text,
-                "{{\"ph\":\"i\",\"s\":\"g\",\"pid\":1,\"tid\":{},\"ts\":{},\"name\":\"present\"}},",
-                e.thread, e.at
-            );
-        } else {
-            let _ = writeln!(
-                text,
-                "{{\"ph\":\"X\",\"pid\":1,\"tid\":{},\"ts\":{},\"dur\":{},\"name\":\"{}\"}},",
-                e.thread,
-                e.at,
-                e.us.max(1),
-                kind_name(e.kind)
-            );
-        }
+        let _ = writeln!(
+            text,
+            "{{\"ph\":\"i\",\"s\":\"g\",\"pid\":1,\"tid\":{},\"ts\":{},\"name\":\"present\"}},",
+            e.thread, e.at
+        );
     }
     text.push_str(
         "{\"ph\":\"M\",\"pid\":1,\"name\":\"process_name\",\"args\":{\"name\":\"victory\"}}\n]}\n",
@@ -715,9 +486,6 @@ struct Tally {
     /// The function running when it is not ours (system, driver, runtime,
     /// title), by whose behalf: what the title's "system" time is.
     leaf: HashMap<(u64, u8), u32>,
-    /// Samples by the tag of the thread (span or list call line), by
-    /// thread kind: the submitting thread, recording threads, others.
-    tags: HashMap<u16, u32>,
     /// Samples taken, and the microseconds threads stood suspended.
     taken: u64,
     suspended_us: u64,
@@ -885,7 +653,6 @@ fn sample(
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT_FULL_AMD64, GetThreadContext};
     use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
     use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
-    let used = SLOTS_USED.load(Relaxed).min(SLOTS);
     for t in threads.iter_mut().filter(|t| t.alive) {
         let mut cycles = 0u64;
         // SAFETY: an open thread handle.
@@ -981,10 +748,6 @@ fn sample(
         {
             tally.title_self.entry(f).or_insert([0; CLASSES])[leaf] += 1;
         }
-        let tag = (0..used)
-            .find(|&i| SLOT_THREAD[i].load(Relaxed) == t.id)
-            .map_or(0, |i| SLOT_TAG[i].load(Relaxed));
-        *tally.tags.entry(tag).or_insert(0) += 1;
     }
 }
 
@@ -1108,7 +871,7 @@ fn sampler() {
         .unwrap_or(500)
         .min(5000);
     // `VICTORY_FRAME_BUDGET_HZ=0`: no sampling (it suspends threads and
-    // walks their stacks); the spans, the card and the timeline stay.
+    // walks their stacks); the threads' times and the presents stay.
     let sampling = hz > 0;
     let tick = std::time::Duration::from_micros(1_000_000 / hz.max(10));
     let me = thread_id();
@@ -1199,16 +962,6 @@ fn times_of_current() -> (u64, u64) {
     times_of(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() })
 }
 
-fn tag_name(tag: u16) -> String {
-    if tag & LINE_TAG != 0 {
-        format!("list call (list.rs:{})", tag & !LINE_TAG)
-    } else if tag == 0 {
-        "no span".into()
-    } else {
-        NAMES[usize::from(tag).min(KINDS - 1)].into()
-    }
-}
-
 fn report(
     threads: &mut [Thread],
     modules: &mut Modules,
@@ -1222,58 +975,13 @@ fn report(
     let frames = FRAMES.swap(0, Relaxed).max(1) as f64;
     let ms_frame = wall.as_secs_f64() * 1e3 / frames;
     let per = |us: u64| us as f64 / 1e3 / frames;
-    // 1. Spans.
-    let mut spans: Vec<(usize, u64, u64)> = (1..KINDS)
-        .map(|k| {
-            (
-                k,
-                SPANS[k][0].swap(0, Relaxed),
-                SPANS[k][1].swap(0, Relaxed),
-            )
-        })
-        .filter(|s| s.1 > 0)
-        .collect();
-    spans.sort_by_key(|s| std::cmp::Reverse(s.2));
-    let text: Vec<String> = spans
-        .iter()
-        .map(|&(k, n, ns)| {
-            format!(
-                "{} {:.2} ms in {:.0}",
-                NAMES[k],
-                ns as f64 / 1e6 / frames,
-                n as f64 / frames
-            )
-        })
-        .collect();
     tracing::info!(
-        "frame budget: {frames:.0} frames, {ms_frame:.1} ms/frame; the process ran {:.1} ms user + {:.1} ms kernel a frame ({:.2} cores busy); spans per frame: {}",
+        "frame budget: {frames:.0} frames, {ms_frame:.1} ms/frame; the process ran {:.1} ms user + {:.1} ms kernel a frame ({:.2} cores busy)",
         per(spent.0),
         per(spent.1),
         (spent.0 + spent.1) as f64 / 1e3 / (wall.as_secs_f64() * 1e3),
-        text.join("; ")
     );
-    // List calls by line.
-    let lines = LINES.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut lines: Vec<(u16, (u64, u64))> = lines.into_iter().flatten().collect();
-    lines.sort_by_key(|l| std::cmp::Reverse(l.1.0));
-    let all: u64 = lines.iter().map(|l| l.1.0).sum();
-    let text: Vec<String> = lines
-        .iter()
-        .take(30)
-        .map(|(line, (ns, n))| {
-            format!(
-                "list.rs:{line} {:.2} ms in {:.0}",
-                *ns as f64 / 1e6 / frames,
-                *n as f64 / frames
-            )
-        })
-        .collect();
-    tracing::info!(
-        "frame budget, list calls by place: {:.1} ms a frame in all; {}",
-        all as f64 / 1e6 / frames,
-        text.join(", ")
-    );
-    // 2. Threads: processor time, and of it by whose code (samples).
+    // Threads: processor time, and of it by whose code (samples).
     let mut by_class = [[0f64; CLASSES]; CLASSES];
     threads.sort_by_key(|t| std::cmp::Reverse(t.ran));
     let us_of = |cycles: u64| cycles as f64 / cycles_per_us.max(1.0);
@@ -1347,7 +1055,7 @@ fn report(
     for line in lines {
         tracing::info!("frame budget, thread: {line}");
     }
-    // 3. Our functions and the title's.
+    // Our functions and the title's.
     let taken = tally.taken.max(1) as f64;
     let ms_of = |s: f64| s / taken * busy / 1e3 / frames;
     let mut ours: Vec<(u64, [u32; CLASSES])> = tally.ours_self.into_iter().collect();
@@ -1417,27 +1125,6 @@ fn report(
             CLASS_NAMES[usize::from(owner)]
         );
     }
-    let mut tags: Vec<(u16, u32)> = tally.tags.into_iter().collect();
-    tags.sort_by_key(|t| std::cmp::Reverse(t.1));
-    let text: Vec<String> = tags
-        .iter()
-        .take(30)
-        .map(|(tag, n)| format!("{} {:.1} ms", tag_name(*tag), ms_of(f64::from(*n))))
-        .collect();
-    tracing::info!("frame budget, samples by span: {}", text.join("; "));
-    // 4. The card.
-    let card: Vec<u64> = CARD.iter().map(|c| c.swap(0, Relaxed)).collect();
-    tracing::info!(
-        "frame budget, the card per frame: busy {:.1} ms with the title's lists ({:.1} submissions), {:.1} ms with present copies ({:.1}), {:.1} ms with submissions waited for at once ({:.1}); busy in all {:.1} of {ms_frame:.1} ms; sends waited {:.1} ms behind earlier work",
-        per(card[0]),
-        card[3] as f64 / frames,
-        per(card[1]),
-        card[4] as f64 / frames,
-        per(card[2]),
-        card[5] as f64 / frames,
-        per(card[0] + card[1] + card[2]),
-        per(card[6]),
-    );
     tracing::info!(
         "frame budget, its own cost per frame: the sampler {:.1} ms of processor time, {} samples ({:.0} a frame), threads stood suspended {:.2} ms in all",
         per(sampler_us),
@@ -1451,8 +1138,7 @@ fn report(
 mod tests {
     use super::*;
 
-    /// The timeline file: spans, a card stretch and presents, as Chrome
-    /// trace events (`analyze_trace.py` reads it).
+    /// The trace file: the presents, as Chrome trace events.
     #[test]
     fn writes_a_trace_of_the_last_seconds() {
         let dir = std::env::temp_dir().join(format!("victory-budget-{}", std::process::id()));
@@ -1461,36 +1147,10 @@ mod tests {
         assert!(trace_on());
         let now = now_us() + 10_000;
         let me = thread_id();
-        for (i, f) in [0u64, 100_000, 200_000].iter().enumerate() {
+        for f in [0u64, 100_000, 200_000] {
             push(Ev {
                 thread: me,
-                kind: PRESENT_KIND,
                 at: now + f,
-                us: 0,
-            });
-            push(Ev {
-                thread: me,
-                kind: K::GuardAll as u16,
-                at: now + f + 1_000,
-                us: 40_000,
-            });
-            push(Ev {
-                thread: me,
-                kind: K::GuardLock as u16,
-                at: now + f + 20_000,
-                us: 15_000,
-            });
-            push(Ev {
-                thread: CARD_THREAD,
-                kind: CARD_KIND,
-                at: now + f + 30_000,
-                us: 30_000,
-            });
-            push(Ev {
-                thread: 77,
-                kind: BURST_KIND,
-                at: now + f + 5_000,
-                us: 9_000 + i as u32,
             });
         }
         write_trace(&HashMap::from([(me, "submit".to_owned())]));
@@ -1501,11 +1161,11 @@ mod tests {
             .unwrap()
             .path();
         let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.matches("\"name\":\"present\"").count(), 3, "{text}");
         assert!(
-            text.contains("\"name\":\"guards: waiting for the guards' lock\""),
+            text.contains(&format!("\"name\":\"{me} submit\"")),
             "{text}"
         );
-        assert!(text.contains("\"ph\":\"i\""));
         eprintln!("trace: {}", file.display());
     }
 

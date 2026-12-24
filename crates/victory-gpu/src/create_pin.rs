@@ -44,7 +44,7 @@
 //! logs the first) that are not: `verify_unpinned` must stay 0.
 //!
 //! **Cost.** Creates that are no Class B view: the plan of the view and one
-//! relaxed counter load ([`BLOOM`]: no handle that could hold a Class B
+//! relaxed counter load ([`bloom_of`]: no handle that could hold a Class B
 //! view hashes there), no lock. Class B creates, overwrites of such a
 //! handle, CPU-to-CPU copies of one: a shard's lock, a map entry, a pin.
 
@@ -56,6 +56,7 @@ use victory_mem::{GpuEpoch, Range};
 use victory_vk::backend::Backend;
 
 use crate::descriptor::View;
+use crate::sharded::Sharded;
 use crate::vkdesc::Plan;
 
 /// The switch.
@@ -136,8 +137,8 @@ fn defer_frames() -> u64 {
 static PINS: AtomicU64 = AtomicU64::new(0);
 static UNPINS: AtomicU64 = AtomicU64::new(0);
 static SAME_PAGES: AtomicU64 = AtomicU64::new(0);
-static CREATES_B: AtomicU64 = AtomicU64::new(0);
-static CREATES_NOT_B: AtomicU64 = AtomicU64::new(0);
+static CREATES_B: Sharded = Sharded::new();
+static CREATES_NOT_B: Sharded = Sharded::new();
 static COPIES_B: AtomicU64 = AtomicU64::new(0);
 static HEAP_DROPS: AtomicU64 = AtomicU64::new(0);
 static FREED: AtomicU64 = AtomicU64::new(0);
@@ -325,9 +326,9 @@ pub(crate) fn created(handle: u64, view: &View) {
     let t = table();
     let new = class_b_range(b, view);
     if new.is_some() {
-        CREATES_B.fetch_add(1, Relaxed);
+        CREATES_B.add(1);
     } else {
-        CREATES_NOT_B.fetch_add(1, Relaxed);
+        CREATES_NOT_B.add(1);
     }
     set(b, t, handle, new);
 }
@@ -340,7 +341,7 @@ pub(crate) fn created_placed(handle: u64, unordered: bool, resource: &[u32; 14],
         return;
     }
     if resource[0] != BUFFER {
-        CREATES_NOT_B.fetch_add(1, Relaxed);
+        CREATES_NOT_B.add(1);
         let t = table();
         if may_hold(t, handle)
             && let Some(b) = backend()
@@ -361,16 +362,7 @@ pub(crate) fn copied(dst: u64, src: u64, count: u32, step: u64) {
     }
     let t = table();
     let mut b = None;
-    // The bytes move as `memmove` does: a destination above an overlapping
-    // source is filled from its end, so no source entry is read after its
-    // own handle took another's.
-    let backwards = dst > src && dst < src.saturating_add(u64::from(count) * step);
-    for k in 0..u64::from(count) {
-        let i = if backwards {
-            u64::from(count) - 1 - k
-        } else {
-            k
-        };
+    for i in copy_order(dst, src, count, step) {
         let (from, to) = (src + i * step, dst + i * step);
         let got = if may_hold(t, from) {
             lock(&t.shards[shard_of(from)]).get(&from).copied()
@@ -388,6 +380,15 @@ pub(crate) fn copied(dst: u64, src: u64, count: u32, step: u64) {
         }
         set(b, t, to, got);
     }
+}
+
+/// The order in which [`copied`] takes a copy's slots. The bytes move as
+/// `memmove` does: a destination above an overlapping source is filled from
+/// its end, so no source entry is read after its own handle took another's.
+fn copy_order(dst: u64, src: u64, count: u32, step: u64) -> impl Iterator<Item = u64> {
+    let count = u64::from(count);
+    let backwards = dst > src && dst < src.saturating_add(count * step);
+    (0..count).map(move |k| if backwards { count - 1 - k } else { k })
 }
 
 /// Every handle in `[start, end)` lets go of its range (late).
@@ -579,8 +580,8 @@ fn log_line() {
         take(&SKIPPED),
         take(&VERIFY_CHECKED),
         unpinned,
-        take(&CREATES_B),
-        take(&CREATES_NOT_B),
+        CREATES_B.take(),
+        CREATES_NOT_B.take(),
         take(&COPIES_B),
         take(&HEAP_DROPS),
         take(&FREED),
@@ -613,5 +614,96 @@ mod tests {
         assert_ne!(shard_of(h), shard_of(h + 4096));
         assert_eq!(shard_of(h), shard_of(h + 32));
         assert!(bloom_of(u64::MAX) < 1 << BLOOM_BITS);
+    }
+
+    /// Handle entries taken one at a time in [`copy_order`] end up where
+    /// `memmove` puts the records, whatever the two runs share.
+    #[test]
+    fn copied_entries_follow_the_bytes_of_an_overlapping_copy() {
+        const STEP: u64 = 32;
+        const BASE: u64 = 0x10_0000;
+        for count in [0usize, 1, 2, 3, 7, 16] {
+            for src in 0..24usize {
+                for dst in 0..24usize {
+                    let mut bytes: Vec<u32> = (0..48).collect();
+                    let mut entries = bytes.clone();
+                    bytes.copy_within(src..src + count, dst);
+                    let (d, s) = (BASE + dst as u64 * STEP, BASE + src as u64 * STEP);
+                    for i in copy_order(d, s, count as u32, STEP) {
+                        entries[dst + i as usize] = entries[src + i as usize];
+                    }
+                    assert_eq!(entries, bytes, "{count} from {src} to {dst}");
+                }
+            }
+        }
+    }
+
+    /// The handles of a range, and no other, let go of what they hold: each
+    /// range goes to the late unpins once, and the counters that say "holds
+    /// nothing" without a lock follow.
+    #[test]
+    fn dropping_a_range_lets_go_of_its_handles_only() {
+        // Handles no other test uses, over more pages than there are shards.
+        const BASE: u64 = 0x6b00_0000_0000;
+        const PAGE: u64 = 1 << SHARD_SHIFT;
+        let t = table();
+        let hold = |handle: u64, range: Range| {
+            assert!(
+                lock(&t.shards[shard_of(handle)])
+                    .insert(handle, range)
+                    .is_none()
+            );
+            t.bloom[bloom_of(handle)].fetch_add(1, AcqRel);
+            LIVE.fetch_add(1, Relaxed);
+        };
+        let held = |handle: u64| lock(&t.shards[shard_of(handle)]).contains_key(&handle);
+        // What this test's handles left to unpin later, taken out again (no
+        // engine ever pinned it).
+        let late = || -> Vec<u64> {
+            let mut q = lock(&LATE);
+            let before = q.len();
+            let mut mine = Vec::new();
+            q.retain(|l| {
+                let ours = l.range.start >= BASE && l.range.end <= BASE + (1 << 40);
+                if ours {
+                    mine.push(l.range.start);
+                }
+                !ours
+            });
+            LATE_N.fetch_sub(before - q.len(), Release);
+            mine.sort_unstable();
+            mine
+        };
+        for (from, to, pages) in [
+            (0, PAGE, 3),
+            (PAGE - 32, PAGE + 32, 3),
+            (32, 32, 2),
+            (PAGE / 2, (SHARDS as u64 + 2) * PAGE, SHARDS as u64 + 4),
+        ] {
+            let handles: Vec<u64> = (0..pages)
+                .flat_map(|p| [0, 32, PAGE / 2, PAGE - 32].map(|o| BASE + p * PAGE + o))
+                .collect();
+            for &h in &handles {
+                hold(h, Range::new(h, 64));
+                assert!(may_hold(t, h));
+            }
+            let (from, to) = (BASE + from, BASE + to);
+            let gone: Vec<u64> = handles
+                .iter()
+                .copied()
+                .filter(|h| (from..to).contains(h))
+                .collect();
+            assert_eq!(drop_range(from, to), gone.len());
+            for &h in &handles {
+                assert_eq!(held(h), !gone.contains(&h), "{h:#x}");
+                assert!(!held(h) || may_hold(t, h));
+            }
+            assert_eq!(late(), gone, "each once");
+            // Nothing left to let go of there.
+            assert_eq!(drop_range(from, to), 0);
+            drop_range(BASE, BASE + pages * PAGE);
+            assert!(handles.iter().all(|&h| !held(h)));
+            assert_eq!(late().len(), handles.len() - gone.len());
+        }
     }
 }

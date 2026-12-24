@@ -1,12 +1,9 @@
 //! End-to-end tests of waterfall loops over per-lane descriptors: the
-//! synthetic GFX10 programs of `resource::tests` lowered to DXIL, validated
-//! by `dxil.dll` when present, and run on the host GPU and WARP, each lane
-//! reading the resource its own descriptor names.
+//! synthetic GFX10 programs of `resource::tests` lowered and run on the card,
+//! each lane reading the resource its own descriptor names.
 
-use windows::Win32::Graphics::Direct3D12::*;
-
-use super::host::{Dispatch, Host, Root, Stride, View};
-use super::{HostShader, lower, validator};
+use super::test_host::{Dispatch, Host, Sampler, Stride, View, check_spirv};
+use super::{HostShader, lower};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -94,72 +91,33 @@ fn build_with(words: &[u32], buffers: bool, handles: u32) -> HostShader {
         record_srvs: Vec::new(),
         half_views: lowered.half_views,
     };
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone())
-            .expect("DXIL validation failed");
-    } else {
-        eprintln!("no dxil.dll; validation skipped");
-    }
+    check_spirv(&shader);
     shader
 }
 
-/// Runs `shader` with `views` at heap indices 0.. (the UAV last) on the
-/// hardware GPU and on WARP (each skipped without a device) and returns,
-/// per one that ran, the UAV's 32 dwords.
-fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
-    // Two alike: programs whose lanes pick their own sampler take entry 0 or 1.
-    let point = D3D12_SAMPLER_DESC {
-        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
-        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        MaxAnisotropy: 1,
-        MaxLOD: f32::MAX,
-        ..Default::default()
-    };
-    let samplers = [point, point];
-    let mut out = Vec::new();
-    // One GPU test at a time, with the VALU tests: in parallel on the
-    // hardware adapter and WARP the test process sometimes died of an
-    // access violation (7 of 24 runs of these four tests).
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    for (label, warp) in [("hardware", false), ("warp", true)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        let (root, pso) = match host.compute_pipeline(shader) {
-            Ok(p) => p,
-            Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
-        };
-        // Both tables start at heap index 0.
-        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-        for u in &shader.user_data {
-            assert_eq!(u.root, RootType::Table, "{u:?}");
-            ud[u.index as usize] = 0;
-        }
-        let words = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
-                    views,
-                    samplers: &samplers,
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-        out.push((label, words[0].clone()));
+/// Runs `shader` on the card with `views` at heap indices 0.. (the UAV last) and returns the
+/// UAV's 32 dwords; `None` without the GPU lock.
+fn run(shader: &HostShader, views: &[View]) -> Option<Vec<u32>> {
+    let host = Host::new()?;
+    // Both tables start at heap index 0.
+    for u in &shader.user_data {
+        assert_eq!(u.root, RootType::Table, "{u:?}");
     }
-    out
+    let out = host.dispatch(
+        &host.compute_pipeline(shader),
+        &Dispatch {
+            views,
+            // Two alike: programs whose lanes pick their own sampler take entry 0 or 1.
+            samplers: &[Sampler::Point; 2],
+            ..Default::default()
+        },
+    );
+    out.into_iter().next()
 }
 
 /// The red channel each lane sampled from two 1x1 textures, red 1.0 at
 /// heap index 0 and 2.0 at 1.
-fn sampled(shader: &HostShader) -> Vec<(&'static str, Vec<f32>)> {
+fn sampled(shader: &HostShader) -> Option<Vec<f32>> {
     let first = [[1.0f32, 0.0, 0.0, 1.0]];
     let second = [[2.0f32, 0.0, 0.0, 1.0]];
     let views = [
@@ -167,20 +125,18 @@ fn sampled(shader: &HostShader) -> Vec<(&'static str, Vec<f32>)> {
         View::Texture(1, 1, &second),
         View::RawUav(32),
     ];
-    run(shader, &views)
-        .into_iter()
-        .map(|(label, words)| (label, words.into_iter().map(f32::from_bits).collect()))
-        .collect()
+    let red = run(shader, &views)?;
+    Some(red.into_iter().map(f32::from_bits).collect())
 }
 
 #[test]
 fn gpu_lanes_sample_the_texture_their_if_else_arm_chose() {
     use crate::resource::tests::WATERFALL_JOINED_WAVE32;
     let shader = build(WATERFALL_JOINED_WAVE32, false);
-    for (label, red) in sampled(&shader) {
+    if let Some(red) = sampled(&shader) {
         // Lanes below 16 took the first texture, the others the second.
         let want: Vec<f32> = (0..32).map(|l| if l < 16 { 1.0 } else { 2.0 }).collect();
-        assert_eq!(red, want, "{label}");
+        assert_eq!(red, want);
     }
 }
 
@@ -188,7 +144,7 @@ fn gpu_lanes_sample_the_texture_their_if_else_arm_chose() {
 fn gpu_lanes_sample_the_texture_their_arm_loaded_or_picked() {
     use crate::resource::tests::WATERFALL_JOINED_MIXED_WAVE32;
     let shader = build(WATERFALL_JOINED_MIXED_WAVE32, false);
-    for (label, red) in sampled(&shader) {
+    if let Some(red) = sampled(&shader) {
         // Lanes below 16 loaded entry (lane & 1); of the others, lanes
         // below 24 picked the first, the rest the second.
         let want: Vec<f32> = (0..32)
@@ -198,7 +154,7 @@ fn gpu_lanes_sample_the_texture_their_arm_loaded_or_picked() {
                 _ => 2.0,
             })
             .collect();
-        assert_eq!(red, want, "{label}");
+        assert_eq!(red, want);
     }
 }
 
@@ -219,7 +175,7 @@ fn gpu_lanes_load_from_the_buffer_their_nested_arms_chose() {
         },
         View::RawUav(32),
     ];
-    for (label, got) in run(&shader, &views) {
+    if let Some(got) = run(&shader, &views) {
         // Dword `lane` of the first buffer below 16, of the second from 16
         // to 23; lanes from 24 on load and store nothing.
         let want: Vec<u32> = (0..32)
@@ -229,7 +185,7 @@ fn gpu_lanes_load_from_the_buffer_their_nested_arms_chose() {
                 _ => 0,
             })
             .collect();
-        assert_eq!(got, want, "{label}");
+        assert_eq!(got, want);
     }
 }
 
@@ -237,12 +193,10 @@ fn gpu_lanes_load_from_the_buffer_their_nested_arms_chose() {
 fn gpu_lanes_sample_the_entry_their_offset_names_in_the_console_waterfall() {
     use crate::resource::tests::WATERFALL_INDEXED_WAVE32;
     let shader = build(WATERFALL_INDEXED_WAVE32, false);
-    let results = sampled(&shader);
-    assert!(!results.is_empty());
-    for (label, red) in results {
+    if let Some(red) = sampled(&shader) {
         // Even lanes hold entry 0's offset, odd lanes entry 1's.
         let want: Vec<f32> = (0..32).map(|l| [1.0, 2.0][l & 1]).collect();
-        assert_eq!(red, want, "{label}");
+        assert_eq!(red, want);
     }
 }
 
@@ -250,13 +204,11 @@ fn gpu_lanes_sample_the_entry_their_offset_names_in_the_console_waterfall() {
 fn gpu_lanes_sample_with_their_own_image_and_sampler_in_the_consoles_nested_waterfalls() {
     use crate::resource::tests::WATERFALL_NESTED_WAVE32;
     let shader = build_with(WATERFALL_NESTED_WAVE32, false, 2);
-    let results = sampled(&shader);
-    assert!(!results.is_empty());
-    for (label, red) in results {
+    if let Some(red) = sampled(&shader) {
         // Even lanes hold image entry 0's offset, odd lanes entry 1's (the
         // two samplers are alike).
         let want: Vec<f32> = (0..32).map(|l| [1.0, 2.0][l & 1]).collect();
-        assert_eq!(red, want, "{label}");
+        assert_eq!(red, want);
     }
 }
 
@@ -267,10 +219,8 @@ fn gpu_lanes_sample_their_own_texture_in_a_waterfall_narrowed_by_v_cmpx() {
     let want: Vec<f32> = (0..32).map(|l| if l < 16 { 1.0 } else { 2.0 }).collect();
     for folded in [false, true] {
         let shader = build(&cmpx_waterfall(false, folded), false);
-        let results = sampled(&shader);
-        assert!(!results.is_empty());
-        for (label, red) in results {
-            assert_eq!(red, want, "{label}, folded {folded}");
+        if let Some(red) = sampled(&shader) {
+            assert_eq!(red, want, "folded {folded}");
         }
     }
 }

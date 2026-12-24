@@ -547,15 +547,15 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
     )
 }
 
-// Kernel reads into title memory. The GPU side leaves blocks of title GPU
-// buffers read-only to see the title's next write, and the kernel's writes
+// Kernel reads into title memory. The memory engine leaves pages of title
+// GPU memory read-only to see the title's next write, and the kernel's writes
 // fail there instead of faulting into its handler; the title's
 // synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
 // destinations and retry a failed `ReadFile` forever. So the destination
-// is opened first. A block guarded again before the kernel writes it (the
-// guard over all the views of a page protects other views from other
-// threads) fails that `ReadFile`, and the title's retry opens it again;
-// `fread` has no such retry and reads beside instead (see there).
+// is opened first, and held open until the read is done. Should a page be
+// guarded all the same when the kernel writes it, that `ReadFile` fails and
+// the title's retry opens it again; `fread` has no such retry and reads
+// beside instead (see there).
 
 pub extern "system" fn ReadFile(
     file: *mut c_void,

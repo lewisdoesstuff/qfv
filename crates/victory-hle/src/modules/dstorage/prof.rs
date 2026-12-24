@@ -25,7 +25,7 @@ pub(crate) enum Phase {
     /// A copy of a buffer into the destination (a raw read read beside, or
     /// a buffer into physical pages).
     Copy,
-    /// `kernel_will_write` (opens the guarded blocks).
+    /// `kernel_will_write` (the vk engine opens the guarded units).
     PlainOpen,
     /// `title_memory_written` and the kernel write's end (`Writing` drop).
     PlainDone,
@@ -36,8 +36,6 @@ pub(crate) enum Phase {
     PageMap,
     PageCommit,
     PageUnmap,
-    /// `title_pages_written` (the view's drop).
-    PageViewNotify,
     /// `pages_written` (where the pages show; `title_memory_written` there).
     PageNotify,
     /// Sleeping between tries of a physical-page write.
@@ -45,24 +43,17 @@ pub(crate) enum Phase {
     /// A batch of page writes told at once (`VICTORY_VK_DS_BATCH_NOTIFY`,
     /// `xmem::Written::notify`), on whichever thread flushes it.
     BatchNotify,
-    /// Lock waits, inside the phases above: the page-table lock (xmem), the
-    /// GPU side's guards and shown-views locks.
+    /// A lock wait, inside the phases above: the page-table lock (xmem).
     PhysicalLock,
-    GuardsLock,
-    ShownLock,
     /// Outside the workers, any thread: waits for the GPU side's remapping lock
-    /// in a change of mapping (`xmem::physical_for_remapping`), and the page
-    /// table held by a write through our view (`xmem::write_alias`, the
-    /// copy-back).
+    /// in a change of mapping (`xmem::Changing`).
     RemapWait,
-    AliasHold,
     /// The title's mapping calls and the GPU's page-mapping copies, whole
     /// (bytes: pages mapped or unmapped), any thread; inside them the wait
     /// for the page table, the kernel's mapping work (`VirtualFree`,
     /// `MapViewOfFile3`, commit, `UnmapViewOfFile2`), the GPU side's
-    /// notices (`title_memory_remapped`, `title_memory_view`), and what
-    /// stays of a view an unmap cut, mapped again (its kernel and notice
-    /// time also in those two).
+    /// notice (`title_memory_remapped`), and what stays of a view an unmap
+    /// cut, mapped again (its kernel and notice time also in those two).
     MapPhysCall,
     ScatterCall,
     AliasCall,
@@ -80,7 +71,7 @@ pub(crate) enum Phase {
     MapCommitSkipped,
 }
 
-pub(crate) const PHASES: usize = 35;
+pub(crate) const PHASES: usize = 31;
 
 const NAMES: [&str; PHASES] = [
     "read",
@@ -97,15 +88,11 @@ const NAMES: [&str; PHASES] = [
     "page_map",
     "page_commit",
     "page_unmap",
-    "page_view_notify",
     "page_notify",
     "retry_sleep",
     "batch_notify",
     "lock_physical",
-    "lock_guards",
-    "lock_shown",
     "remap_wait",
-    "alias_hold",
     "map_call",
     "scatter_call",
     "alias_call",
@@ -304,7 +291,6 @@ pub(crate) fn info_line(elapsed: Duration) -> String {
         w(&[
             Phase::PlainOpen,
             Phase::PlainDone,
-            Phase::PageViewNotify,
             Phase::PageNotify,
             Phase::BatchNotify,
         ]),

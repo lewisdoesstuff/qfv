@@ -3,7 +3,7 @@
 ## Safety, asset policy, and licensing
 
 - **Asset policy ([docs/asset-policy.md](docs/asset-policy.md)):** Never commit proprietary game assets, decrypted files, executable bytes or strings, screenshots, or unscrubbed run logs. Install the repo hook (`cargo xtask install-hooks`) and never bypass it (`--no-verify`).
-- **512 KiB file size limit:** `cargo xtask policy` rejects files over 512 KiB. Large files such as `crates/victory-shader/src/emit/lower.rs` and `crates/victory-gpu/src/host.rs` are close to the limit; put new code in submodules rather than growing them further.
+- **512 KiB file size limit:** `cargo xtask policy` rejects files over 512 KiB. In `crates/victory-gpu` and `crates/victory-shader` no file is over about 100 KiB: keep it so, and put new code in submodules.
 - **Licensing ([LICENSE](LICENSE)):** This repository is licensed under **GPL-3.0-or-later**. Audit third-party code before porting (build scripts, dependencies, process, network, and file-system APIs), never port auto-updaters or background fetchers, only use GPL-3.0-compatible sources (GPL-3.0, GPL-2.0-or-later, LGPL, MIT, BSD, Apache-2.0; never GPL-2.0-only or unlicensed), and cite the source repository and commit hash in both the commit message and [CREDITS.md](CREDITS.md).
 - **Scrub shared logs:** Before sharing a run log outside your machine, strip usernames, machine names, local paths, and title-specific identifiers.
 

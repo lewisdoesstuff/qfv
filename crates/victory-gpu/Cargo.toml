@@ -1,6 +1,6 @@
 [package]
 name = "victory-gpu"
-description = "D3D12.X command streams and GPU memory, translated onto host D3D12."
+description = "The title's D3D12.X command streams, descriptors and GPU memory, run on Vulkan."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,22 +20,21 @@ victory-decode.workspace = true
 victory-pipeline.workspace = true
 victory-shader.workspace = true
 victory-shader-abi.workspace = true
-victory-vk = { workspace = true, optional = true }
+victory-vk.workspace = true
 # vk_tex builds victory-vk's `tex::TextureDesc` (ash types); victory-vk
 # doesn't re-export ash.
-ash = { workspace = true, optional = true }
-# S6: `on_vk_engine` names victory-mem's Engine with or without `vk`.
+ash.workspace = true
 victory-mem.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 
 [features]
-default = ["vk"]
-# The Vulkan backend (VICTORY_BACKEND=vk). On by default so plain `cargo`
-# builds and tests include Vulkan; pass `--no-default-features` for D3D12-only.
-vk = ["dep:victory-vk", "dep:ash"]
-# Debugging switches (frame capture, the host debug layer, per-draw data).
+default = []
+# Vulkan is the only host backend and always built. The name is still accepted
+# so that build scripts which pass it keep working; it switches nothing.
+vk = []
+# Debugging switches (frame capture, stack dumps, per-draw data).
 diagnostics = []
 # The Rust side allocates through mimalloc (per-thread caches) instead of the
 # process heap it shares with the title and the drivers; VICTORY_ALLOC=system
@@ -48,8 +47,6 @@ workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Wdk_System_Threading", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_EventLog", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows = { workspace = true, features = [
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",

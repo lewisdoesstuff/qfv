@@ -6,15 +6,14 @@
 //! unpacks them itself, in the same workgroups as the lanes, and hands back
 //! the BC blocks (Phase 2b).
 //!
-//! The decoder is made on first use once the vk backend exists (never
-//! making the backend), for the one table set dstorage parses. A batch runs
-//! on the device's background queue (`Queues::background`) and signals the
-//! decoder's own timeline: never through the submitter (`run_item_ex`),
-//! whose items share the title's compute or transfer queue and timeline, so
-//! a batch of ~10-25 ms there held up the title's compute work and the
-//! sparse binds chained behind it, and raced the alias binds on the
-//! transfer queue (run 1603's hang). Without the `vk` feature, under D3D12,
-//! without a fourth queue in the family, or once the card failed a batch,
+//! The decoder is made on first use once the vk backend exists (never making
+//! the backend), for the one table set dstorage parses. A batch runs on the
+//! device's background queue (`Queues::background`) and signals the decoder's
+//! own timeline: never through the submitter (`run_item_ex`), whose items share
+//! the title's compute or transfer queue and timeline, so a batch of ~10-25 ms
+//! there held up the title's compute work and the sparse binds chained behind
+//! it, and raced the alias binds on the transfer queue (run 1603's hang).
+//! Without a fourth queue in the family, or once the card failed a batch,
 //! nothing is taken and dstorage decodes on the CPU.
 //!
 //! # GPU BCPack v2 (T2.5): lanes, no decoder lock
@@ -68,7 +67,7 @@ pub const DEFAULT_LANES: usize = 4;
 
 /// `VICTORY_VK_GPU_BCPACK_LANES`'s value: lanes, 1 to 16 (default
 /// [`DEFAULT_LANES`]).
-#[cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn lanes_from(v: Option<&str>) -> usize {
     v.and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| (1..=16).contains(n))
@@ -78,7 +77,7 @@ pub(crate) fn lanes_from(v: Option<&str>) -> usize {
 /// The slab's bytes: `VICTORY_VK_GPU_BCPACK_SLAB_MB` (MiB), else 128 MiB
 /// with more than one lane and `one` with one; never less than `one` (a
 /// lane's output).
-#[cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn slab_from(v: Option<&str>, lanes: usize, one: u64) -> u64 {
     let asked = v
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -144,11 +143,11 @@ impl BcpackSlot {
 /// `VICTORY_VK_GPU_BCPACK_DIRECT=1` under the vk backend's build: the
 /// batches keep their blocks in the slab for the texture uploads.
 pub fn bcpack_gpu_direct() -> bool {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         victory_vk::produced::direct_on()
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         false
     }
@@ -158,11 +157,11 @@ pub fn bcpack_gpu_direct() -> bool {
 /// a request may complete at its batch's submit, its destination held by
 /// the slab until something needs title memory.
 pub fn bcpack_gpu_early() -> bool {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         victory_vk::produced::early_live()
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         false
     }
@@ -171,11 +170,11 @@ pub fn bcpack_gpu_early() -> bool {
 /// `VICTORY_VK_DS_RAW_VRAM=1` and live: uncompressed reads go to the slab
 /// ([`bcpack_gpu_raw_submit`]) and complete early.
 pub fn bcpack_gpu_raw_vram() -> bool {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         victory_vk::produced::raw_vram_live()
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         false
     }
@@ -195,11 +194,11 @@ static TITLE_WRITER: std::sync::OnceLock<fn(usize, &[u8]) -> bool> = std::sync::
 /// the slab. `false` if the slot is stale or the length differs (the
 /// upload reads title memory, as before).
 pub fn bcpack_produced(guest_va: usize, len: usize, slot: BcpackSlot) -> bool {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         imp::produced(guest_va, len, slot, false)
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         let _ = (guest_va, len, slot);
         false
@@ -213,7 +212,7 @@ pub fn bcpack_produced(guest_va: usize, len: usize, slot: BcpackSlot) -> bool {
 /// `false`: not kept (off, not allowed, or a stale slot): the caller
 /// writes title memory itself, as without.
 pub fn bcpack_produced_early(guest_va: usize, len: usize, slot: BcpackSlot, bc: u8) -> bool {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         let shape = victory_vk::produced::Shape {
             format: u32::from(bc),
@@ -224,7 +223,7 @@ pub fn bcpack_produced_early(guest_va: usize, len: usize, slot: BcpackSlot, bc: 
             && victory_vk::produced::census_allowlist().contains(&shape)
             && imp::produced(guest_va, len, slot, true)
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         let _ = (guest_va, len, slot, bc);
         false
@@ -234,7 +233,7 @@ pub fn bcpack_produced_early(guest_va: usize, len: usize, slot: BcpackSlot, bc: 
 /// `VICTORY_DS_READ_CENSUS`: a DirectStorage write of a destination of BC
 /// format `bc` (0: none) and `len` bytes at `guest_va`.
 pub fn bcpack_census_note_write(guest_va: usize, len: usize, bc: u8) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if victory_vk::produced::census_on() {
         victory_vk::produced::census().note_write(
             guest_va as u64,
@@ -246,14 +245,14 @@ pub fn bcpack_census_note_write(guest_va: usize, len: usize, bc: u8) {
             },
         );
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     let _ = (guest_va, len, bc);
 }
 
 /// `VICTORY_DS_READ_CENSUS`: the census written to its file, and its
 /// figures for the 10 s line (empty when off).
 pub fn bcpack_census_save() -> String {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     if victory_vk::produced::census_on()
         && let Some((writes, reads, stray, allowed)) = victory_vk::produced::census_save()
     {
@@ -270,7 +269,7 @@ pub fn bcpack_census_save() -> String {
 /// MB), lookups missed; claims that waited for leases, and were given up;
 /// early entries and their copy-backs.
 pub fn bcpack_produced_line() -> String {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         let mut line = imp::pool_line();
         if bcpack_gpu_direct() {
@@ -297,7 +296,7 @@ pub fn bcpack_produced_line() -> String {
         }
         line
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         String::new()
     }
@@ -308,11 +307,11 @@ pub fn bcpack_produced_line() -> String {
 /// the decoder made, and the stream fits a batch alone. Never blocks on a
 /// running batch.
 pub fn bcpack_gpu_takes(tables: &'static Tables, bc: u8, src_len: usize, dest_len: usize) -> bool {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         imp::takes(tables, bc, src_len, dest_len)
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         let _ = (tables, bc, src_len, dest_len);
         false
@@ -322,11 +321,11 @@ pub fn bcpack_gpu_takes(tables: &'static Tables, bc: u8, src_len: usize, dest_le
 /// The stream bytes a lane's batch holds (0: no decoder yet): the
 /// batcher sends a batch once it has gathered most of this.
 pub fn bcpack_gpu_lane_input_bytes() -> usize {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         imp::lane_input_bytes()
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         0
     }
@@ -363,9 +362,9 @@ pub fn bcpack_gpu_lanes_slots(
 /// [`BcpackInFlight::finish`] (on any thread) waits for them and hands
 /// back each stream's result, in the order given.
 pub struct BcpackInFlight {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     inner: imp::InFlight,
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     _none: (),
 }
 
@@ -373,11 +372,11 @@ impl BcpackInFlight {
     /// Each stream's result: its blocks or records with its slot (`None`:
     /// decode it on the CPU). Blocks until the card is done.
     pub fn finish(self) -> Vec<Option<(Vec<u8>, Option<BcpackSlot>)>> {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         {
             self.inner.finish()
         }
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         {
             let _ = self._none;
             Vec::new()
@@ -388,11 +387,11 @@ impl BcpackInFlight {
     /// blocks; `None` for a stream that goes to the CPU), for early
     /// completion: valid at once, its bytes ready at its `ready` value.
     pub fn slots(&self) -> Vec<Option<BcpackSlot>> {
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         {
             self.inner.slots()
         }
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         {
             Vec::new()
         }
@@ -407,11 +406,11 @@ pub fn bcpack_gpu_submit(
     streams: &[BcpackStream],
     blocks: bool,
 ) -> Option<BcpackInFlight> {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         imp::submit(tables, streams, blocks).map(|inner| BcpackInFlight { inner })
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         let _ = (tables, streams, blocks);
         None
@@ -422,11 +421,11 @@ pub fn bcpack_gpu_submit(
 /// a slot ([`BcpackInFlight::slots`]) for [`bcpack_produced_early`].
 /// `None` if the card or the room is not there.
 pub fn bcpack_gpu_raw_submit(bytes: &[u8]) -> Option<BcpackInFlight> {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         imp::raw_submit(bytes).map(|inner| BcpackInFlight { inner })
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         let _ = bytes;
         None
@@ -435,13 +434,13 @@ pub fn bcpack_gpu_raw_submit(bytes: &[u8]) -> Option<BcpackInFlight> {
 
 /// The ring's next batch start (`VICTORY_VK_GPU_BCPACK_DIRECT`): after
 /// `end`, aligned, or the slab's start when that is past `size`.
-#[cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn next_cursor(end: u64, size: u64) -> u64 {
     let at = end.next_multiple_of(256);
     if at >= size { 0 } else { at }
 }
 
-#[cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
@@ -450,14 +449,14 @@ fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
 /// of batches submitted and not yet finished, oldest first, with their
 /// timeline values.
 #[derive(Debug)]
-#[cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct Ring {
     pub(crate) cursor: u64,
     size: u64,
     inflight: std::collections::VecDeque<(u64, u64, u64)>,
 }
 
-#[cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Ring {
     pub(crate) fn new(size: u64) -> Ring {
         Ring {
@@ -498,14 +497,14 @@ impl Ring {
 
 /// A pool of `T` (lanes): taken by one thread at a time, given back by
 /// any; a take blocks while none is free.
-#[cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct Pool<T> {
     free: std::sync::Mutex<Vec<T>>,
     freed: std::sync::Condvar,
     total: usize,
 }
 
-#[cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 impl<T> Pool<T> {
     pub(crate) fn new(items: Vec<T>) -> Pool<T> {
         Pool {
@@ -734,7 +733,7 @@ mod tests {
 
     #[test]
     fn without_the_card_nothing_is_produced() {
-        #[cfg(not(all(windows, feature = "vk")))]
+        #[cfg(not(windows))]
         {
             assert!(!bcpack_gpu_direct());
             assert!(!bcpack_gpu_early());
@@ -752,7 +751,7 @@ mod tests {
     }
 }
 
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 mod imp {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock, PoisonError};

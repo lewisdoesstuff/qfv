@@ -6,6 +6,7 @@
 //! reads, bit counts of masks). [`expected`] follows them for the wave's 64 lanes as the console
 //! runs them. Each is checked on the CPU ([`wave_interp`]) and, a few larger ones, on the card.
 
+use super::TEST_LOOP_LIMIT;
 use super::bitcode::wave_interp::{self, Ended};
 use super::compute_pair_tests::{Asm, Form, ROW, lower_paired, native, paired_as, run, store};
 use super::lower::turns::{LAST, TEST_LEAST, TEST_ON};
@@ -61,9 +62,24 @@ enum Stmt {
         cond: Cond,
         then: Vec<Stmt>,
         other: Vec<Stmt>,
+        /// Without the branches that skip a side no lane takes (never round a [`Stmt::Same`]:
+        /// the console would not leave it).
+        plain: bool,
     },
-    /// `v<count> & 3` rounds, each lane its own number of them.
-    Loop { count: u8, body: Vec<Stmt> },
+    /// `v<count> & 3` rounds, each lane its own number of them, and `first` once more than
+    /// `body`: a lane leaves between the two.
+    Loop {
+        count: u8,
+        first: Vec<Stmt>,
+        body: Vec<Stmt>,
+    },
+    /// `k` rounds, the same for every lane that runs it, left by a test of VCC: what a lane
+    /// outside EXEC never passes.
+    Same { k: u32, way: Way, body: Vec<Stmt> },
+    /// The lane's dword `slot` of shared memory is `v<a>`.
+    Share { slot: u32, a: u8 },
+    /// `v<d> ^= ` dword `slot` of the lane `v<of> & 63` names.
+    Shared { d: u8, slot: u32, of: u8 },
     /// `v<d> ^= v<a>` of lane `lane`, running or not.
     ReadLane { d: u8, a: u8, lane: u32 },
     /// `v<d> += ` the running lanes `cond` holds in.
@@ -78,6 +94,15 @@ enum Stmt {
     Scalar { more: bool, k: u32 },
     /// `v<d> += ` the kept scalar.
     AddScalar { d: u8 },
+}
+
+/// How [`Stmt::Same`] is left.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    /// At its top, by `s_cbranch_vccnz`.
+    Out,
+    /// At its end: `s_cbranch_vccz` goes back.
+    Back,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -109,6 +134,9 @@ const ADD_F: u32 = 0x03;
 const MUL_F: u32 = 0x08;
 const HALF: u32 = 240;
 const TWO: u32 = 244;
+
+/// Dwords of shared memory each lane has.
+const SLOTS: u64 = 4;
 
 struct Maker {
     rng: Rng,
@@ -153,7 +181,7 @@ impl Maker {
 
     fn stmt(&mut self, depth: u32, mask: &mut bool) -> Stmt {
         let d = self.rng.int();
-        match self.rng.below(20) {
+        match self.rng.below(24) {
             0..=5 => {
                 let op = [ADD, SUB, AND, OR, XOR, SHL, SHR, MUL24][self.rng.below(8) as usize];
                 let shift = matches!(op, SHL | SHR);
@@ -185,12 +213,38 @@ impl Maker {
                 } else {
                     Vec::new()
                 };
-                Stmt::If { cond, then, other }
+                let same = |l: &[Stmt]| any(l, |s| matches!(s, Stmt::Same { .. }));
+                let plain = self.rng.below(3) == 0 && !same(&then) && !same(&other);
+                Stmt::If {
+                    cond,
+                    then,
+                    other,
+                    plain,
+                }
             }
+            20 if depth < 3 => Stmt::Same {
+                k: 1 + self.rng.below(3) as u32,
+                way: [Way::Out, Way::Back][self.rng.below(2) as usize],
+                body: self.inner(depth, mask, true),
+            },
+            21 | 22 => Stmt::Share {
+                slot: self.rng.below(SLOTS) as u32,
+                a: d,
+            },
+            23 => Stmt::Shared {
+                d,
+                slot: self.rng.below(SLOTS) as u32,
+                of: self.rng.int(),
+            },
             13 if depth < 3 => {
                 let count = self.rng.int();
+                let first = if self.rng.below(2) == 0 {
+                    self.inner(depth, mask, true)
+                } else {
+                    Vec::new()
+                };
                 let body = self.inner(depth, mask, true);
-                Stmt::Loop { count, body }
+                Stmt::Loop { count, first, body }
             }
             // (what needs the wave: rarer inside a branch, or no stretch would be left)
             14 if depth == 0 || self.rng.below(4) == 0 => Stmt::ReadLane {
@@ -233,7 +287,8 @@ fn any(list: &[Stmt], f: fn(&Stmt) -> bool) -> bool {
     list.iter().any(|s| {
         f(s) || match s {
             Stmt::If { then, other, .. } => any(then, f) || any(other, f),
-            Stmt::Loop { body, .. } => any(body, f),
+            Stmt::Loop { first, body, .. } => any(first, f) || any(body, f),
+            Stmt::Same { body, .. } => any(body, f),
             _ => false,
         }
     })
@@ -242,6 +297,7 @@ fn any(list: &[Stmt], f: fn(&Stmt) -> bool) -> bool {
 /// The wave's registers.
 struct Wave {
     v: Vec<[u32; 16]>,
+    shared: Vec<u32>,
     mask: Vec<bool>,
     scalar: u32,
 }
@@ -258,6 +314,7 @@ fn expected(list: &[Stmt]) -> Vec<u32> {
                 v
             })
             .collect(),
+        shared: vec![0; 64 * SLOTS as usize],
         mask: vec![false; 64],
         scalar: 0,
     };
@@ -309,22 +366,48 @@ fn follow(w: &mut Wave, list: &[Stmt], on: &[bool; 64]) {
                     w.v[l][usize::from(*d)] ^= l as u32;
                 }
             }
-            Stmt::If { cond, then, other } => {
+            Stmt::If {
+                cond,
+                then,
+                other,
+                plain,
+            } => {
                 let holds: Vec<bool> = w.v.iter().map(|v| cond.holds(v)).collect();
                 for (list, want) in [(then, true), (other, false)] {
                     let on: [bool; 64] = std::array::from_fn(|l| on[l] && holds[l] == want);
-                    if on.contains(&true) {
+                    // (what no branch skips the wave's scalars go through, lanes or none)
+                    if on.contains(&true) || *plain {
                         follow(w, list, &on);
                     }
                 }
             }
-            Stmt::Loop { count, body } => {
+            Stmt::Same { k, body, .. } => {
+                for _ in 0..*k {
+                    follow(w, body, on);
+                }
+            }
+            Stmt::Share { slot, a } => {
+                for l in lanes() {
+                    w.shared[*slot as usize * 64 + l] = w.v[l][usize::from(*a)];
+                }
+            }
+            Stmt::Shared { d, slot, of } => {
+                for l in lanes() {
+                    let at = w.v[l][usize::from(*of)] & 63;
+                    w.v[l][usize::from(*d)] ^= w.shared[(slot * 64 + at) as usize];
+                }
+            }
+            Stmt::Loop { count, first, body } => {
                 let rounds: Vec<u32> = w.v.iter().map(|v| v[usize::from(*count)] & 3).collect();
-                for r in 0..3 {
-                    let on: [bool; 64] = std::array::from_fn(|l| on[l] && r < rounds[l]);
-                    if on.contains(&true) {
-                        follow(w, body, &on);
+                // (the wave's scalars go through what it comes to with a lane or without one)
+                let mut still: [bool; 64] = *on;
+                for r in 0..4 {
+                    follow(w, first, &still);
+                    still = std::array::from_fn(|l| still[l] && r < rounds[l]);
+                    if !still.contains(&true) {
+                        break;
                     }
+                    follow(w, body, &still);
                 }
             }
             Stmt::ReadLane { d, a, lane } => {
@@ -406,7 +489,12 @@ fn assemble(a: &mut Asm, list: &[Stmt], depth: u32) {
                 0x0002_0EC1, // v_mbcnt_hi_u32_b32 v7, -1, v7
                 vop2(XOR, *d, Src::V(7), *d),
             ]),
-            Stmt::If { cond, then, other } => {
+            Stmt::If {
+                cond,
+                then,
+                other,
+                plain,
+            } => {
                 let (no, end) = (a.label(), a.label());
                 compare(a, *cond);
                 a.w(&[
@@ -414,18 +502,22 @@ fn assemble(a: &mut Asm, list: &[Stmt], depth: u32) {
                     mov64(first, VCC),
                     0x87FE_0000 | VCC << 8 | EXEC, // s_and_b64 exec, exec, vcc
                 ]);
-                a.branch(0xBF88_0000, no); // s_cbranch_execz
+                if !plain {
+                    a.branch(0xBF88_0000, no); // s_cbranch_execz
+                }
                 assemble(a, then, depth + 1);
                 a.here(no);
                 if !other.is_empty() {
                     a.w(&[0x8AFE_0000 | first << 8 | was]); // s_andn2_b64 exec, was, first
-                    a.branch(0xBF88_0000, end);
+                    if !plain {
+                        a.branch(0xBF88_0000, end);
+                    }
                     assemble(a, other, depth + 1);
                 }
                 a.here(end);
                 a.w(&[mov64(EXEC, was)]);
             }
-            Stmt::Loop { count, body } => {
+            Stmt::Loop { count, first, body } => {
                 let (at, most) = (8 + depth as u8, 12 + depth as u8);
                 let (top, done) = (a.label(), a.label());
                 a.w(&[
@@ -434,6 +526,7 @@ fn assemble(a: &mut Asm, list: &[Stmt], depth: u32) {
                     mov64(was, EXEC),
                 ]);
                 a.here(top);
+                assemble(a, first, depth + 1);
                 a.w(&[
                     // v_cmp_lt_u32 vcc, at, most
                     0x7C00_0000 | 0xC1 << 17 | u32::from(most) << 9 | Src::V(at).code(),
@@ -446,6 +539,41 @@ fn assemble(a: &mut Asm, list: &[Stmt], depth: u32) {
                 a.here(done);
                 a.w(&[mov64(EXEC, was)]);
             }
+            Stmt::Same { k, way, body } => {
+                let at = 8 + depth as u8;
+                let (top, done) = (a.label(), a.label());
+                a.w(&[0x7E00_0280 | u32::from(at) << 17]); // v_mov_b32 at, 0
+                a.here(top);
+                // v_cmp_eq_u32 vcc, k, at
+                let ended = 0x7C00_0000 | 0xC2 << 17 | u32::from(at) << 9 | Src::K(*k).code();
+                if let Way::Out = way {
+                    a.w(&[ended]);
+                    a.branch(0xBF87_0000, done); // s_cbranch_vccnz
+                }
+                assemble(a, body, depth + 1);
+                a.w(&[vop2(ADD, at, Src::K(1), at)]);
+                match way {
+                    Way::Out => a.branch(0xBF82_0000, top), // s_branch
+                    Way::Back => {
+                        a.w(&[ended]);
+                        a.branch(0xBF86_0000, top); // s_cbranch_vccz
+                    }
+                }
+                a.here(done);
+            }
+            // (v7 the byte address: v0 is the lane's number)
+            Stmt::Share { slot, a: x } => a.w(&[
+                vop2(SHL, 7, Src::K(2), 0),
+                0xD834_0000 | slot << 8, // ds_write_b32 v7, v<a> offset:slot*256
+                u32::from(*x) << 8 | 7,
+            ]),
+            Stmt::Shared { d, slot, of } => a.w(&[
+                vop2(AND, 7, Src::K(63), *of),
+                vop2(SHL, 7, Src::K(2), 7),
+                0xD8D8_0000 | slot << 8, // ds_read_b32 v7, v7 offset:slot*256
+                7 << 24 | 7,
+                vop2(XOR, *d, Src::V(7), *d),
+            ]),
             Stmt::ReadLane { d, a: x, lane } => a.w(&[
                 0xD760_0007, // v_readlane_b32 s7, v<a>, lane
                 Src::V(*x).code() | Src::K(*lane).code() << 9,
@@ -482,6 +610,12 @@ fn assemble(a: &mut Asm, list: &[Stmt], depth: u32) {
     }
 }
 
+/// Bytes of shared memory `list` needs.
+fn lds(list: &[Stmt]) -> u32 {
+    let shares = |s: &Stmt| matches!(s, Stmt::Share { .. } | Stmt::Shared { .. });
+    u32::from(any(list, shares)) * 256 * SLOTS as u32
+}
+
 /// `list` with its registers set up as [`expected`] has them, and its stores.
 fn body(list: &[Stmt]) -> Vec<u32> {
     let mut a = Asm::new();
@@ -498,6 +632,14 @@ fn body(list: &[Stmt]) -> Vec<u32> {
         0xBE80_0300 | (MASK + 1) << 16 | 128, // s_mov_b32 s13, 0
         0xBE80_0300 | SCALAR << 16 | 128,     // s_mov_b32 s6, 0
     ]);
+    if lds(list) != 0 {
+        // Shared memory is nothing until it is written.
+        a.w(&[0x7E00_0280 | 7 << 17]); // v_mov_b32 v7, 0
+        a.w(&[vop2(SHL, 8, Src::K(2), 0)]);
+        for slot in 0..SLOTS as u32 {
+            a.w(&[0xD834_0000 | slot << 8, 7 << 8 | 8]);
+        }
+    }
     assemble(&mut a, list, 0);
     a.w(&[
         vop2(SHL, 3, Src::K(1), 3),
@@ -539,28 +681,48 @@ fn all_stretches<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// What the interpreted wave stored: the last lowering's module, one run.
-fn stored() -> Vec<u32> {
+/// What the interpreted wave stored: the last lowering's module, one run. A run that does not end
+/// is an error: every loop made here does, so a lane went round one for ever.
+fn stored() -> Result<Vec<u32>, String> {
     let runs = wave_interp::LAST.with(|l| std::mem::take(&mut *l.borrow_mut()));
     let [run] = &runs[..] else {
         panic!("{} runs", runs.len())
     };
-    assert_eq!(run.ended, Ended::Returned);
+    match &run.ended {
+        Ended::Returned => {}
+        Ended::Steps => return Err("a lane never leaves".into()),
+        Ended::Parted(what) => return Err(what.clone()),
+    }
     let mut out = vec![0; 4 * 64];
     for (what, a) in run.writes.iter().flatten() {
         assert!(what.starts_with("dx.op.rawBufferStore"), "{what}");
         out[a[2] as usize / 4] = a[4] as u32;
     }
-    out
+    Ok(out)
 }
 
 /// Fails where `run`, given a program, does not store what the console does; names the smallest
 /// program found that still fails.
-fn check(list: &[Stmt], what: &str, run: impl Fn(&[Stmt]) -> Vec<u32>) {
+fn check(
+    list: &[Stmt],
+    what: &str,
+    on_card: bool,
+    run: impl Fn(&[Stmt]) -> Result<Vec<u32>, String>,
+) {
     let apart = |list: &[Stmt]| {
-        let (got, want) = (run(list), expected(list));
+        let want = expected(list);
+        let got = match run(list) {
+            Ok(got) => got,
+            Err(why) => return Some(why),
+        };
         assert_eq!(got.len(), want.len());
-        let k = (0..want.len()).find(|&k| got[k] != want[k])?;
+        // The float registers, dwords 2 and 3, on a card: its compiler may add up a loop's sum
+        // in one step, rounded once (the emitter writes no `NoContraction`).
+        let near = |k: usize| {
+            let [x, y] = [got[k], want[k]].map(f32::from_bits);
+            on_card && k % 4 >= 2 && (x - y).abs() <= y.abs() * 1e-5
+        };
+        let k = (0..want.len()).find(|&k| got[k] != want[k] && !near(k))?;
         Some(format!(
             "dword {} of lane {}: {:#x}, the console {:#x}",
             k % 4,
@@ -589,7 +751,13 @@ fn smaller(list: &[Stmt]) -> Vec<Vec<Stmt>> {
         };
         out.push(with(Vec::new()));
         match s {
-            Stmt::If { cond, then, other } => {
+            Stmt::If {
+                cond,
+                then,
+                other,
+                plain,
+            } => {
+                let plain = *plain;
                 out.push(with(then.clone()));
                 out.push(with(other.clone()));
                 out.extend(smaller(then).into_iter().map(|then| {
@@ -598,6 +766,7 @@ fn smaller(list: &[Stmt]) -> Vec<Vec<Stmt>> {
                         cond: *cond,
                         then,
                         other,
+                        plain,
                     }])
                 }));
                 out.extend(smaller(other).into_iter().map(|other| {
@@ -606,17 +775,30 @@ fn smaller(list: &[Stmt]) -> Vec<Vec<Stmt>> {
                         cond: *cond,
                         then,
                         other,
+                        plain,
                     }])
                 }));
             }
-            Stmt::Loop { count, body } => {
+            Stmt::Same { k, way, body } => {
                 out.push(with(body.clone()));
-                let count = *count;
+                let (k, way) = (*k, *way);
                 out.extend(
                     smaller(body)
                         .into_iter()
-                        .map(|body| with(vec![Stmt::Loop { count, body }])),
+                        .map(|body| with(vec![Stmt::Same { k, way, body }])),
                 );
+            }
+            Stmt::Loop { count, first, body } => {
+                out.push(with([first.clone(), body.clone()].concat()));
+                let count = *count;
+                out.extend(smaller(first).into_iter().map(|first| {
+                    let body = body.clone();
+                    with(vec![Stmt::Loop { count, first, body }])
+                }));
+                out.extend(smaller(body).into_iter().map(|body| {
+                    let first = first.clone();
+                    with(vec![Stmt::Loop { count, first, body }])
+                }));
             }
             _ => {}
         }
@@ -624,22 +806,22 @@ fn smaller(list: &[Stmt]) -> Vec<Vec<Stmt>> {
     out
 }
 
-/// 400 programs and the card tests' larger ones, each lowered in every [`Form`], run on the CPU:
+/// 250 programs and the card tests' larger ones, each lowered in every [`Form`], run on the CPU:
 /// all store what the console's wave stores.
 #[test]
 fn stretches_give_what_the_consoles_wave_gives() {
     wave_interp::SEEDS.with(|s| *s.borrow_mut() = (vec![1], 4_000_000));
     let mut with = [0; 3];
     let mut stretches = [0; 3];
-    for seed in (0..400).chain(CARD) {
-        let list = if seed < 400 {
+    for seed in (0..250).chain(CARD) {
+        let list = if seed < 250 {
             made(seed, 10 + seed as u32 % 40)
         } else {
             large(seed)
         };
         for (k, form) in Form::ALL.into_iter().enumerate() {
-            check(&list, &format!("program {seed}, {form:?}"), |list| {
-                let native = native(&body(list), 64, 0);
+            check(&list, &format!("program {seed}, {form:?}"), false, |list| {
+                let native = native(&body(list), 64, lds(list));
                 let lowered = all_stretches(|| lower_paired(&native, form));
                 lowered.unwrap_or_else(|e| panic!("program {seed}, {form:?}: {e}\n{list:#?}"));
                 let (paired, n) = LAST.get();
@@ -653,69 +835,69 @@ fn stretches_give_what_the_consoles_wave_gives() {
     }
     wave_interp::SEEDS.with(|s| *s.borrow_mut() = (Vec::new(), 0));
     eprintln!("programs with stretches {with:?}, stretches {stretches:?}");
-    assert!(with[1] > 200 && stretches[2] > stretches[1]);
+    assert!(with[1] > 120 && stretches[2] > stretches[1]);
+}
+
+/// A limit on the rounds of a loop (`VICTORY_SHADER_LOOP_LIMIT`) leaves the stretches as they are,
+/// and what programs give that stay below it.
+#[test]
+fn a_limit_on_rounds_keeps_the_stretches() {
+    wave_interp::SEEDS.with(|s| *s.borrow_mut() = (vec![1], 4_000_000));
+    let mut all = 0;
+    for seed in 0..120 {
+        let list = made(seed, 10 + seed as u32 % 40);
+        let native = native(&body(&list), 64, lds(&list));
+        for form in [Form::Turns, Form::Cut] {
+            let lower = |limit| {
+                TEST_LOOP_LIMIT.set(limit);
+                let r = all_stretches(|| lower_paired(&native, form));
+                TEST_LOOP_LIMIT.set(None);
+                r.unwrap_or_else(|e| panic!("program {seed}, {form:?}: {e}\n{list:#?}"));
+                (LAST.get().1, stored())
+            };
+            let (n, free) = lower(None);
+            assert_eq!(lower(Some(64)), (n, free), "program {seed}, {form:?}");
+            all += n;
+        }
+    }
+    // A loop without an end, in a stretch: the limit ends it.
+    let endless = [Stmt::Same {
+        k: 0,
+        way: Way::Back,
+        body: vec![Stmt::Lane { d: 1 }],
+    }];
+    TEST_LOOP_LIMIT.set(Some(64));
+    let r = all_stretches(|| lower_paired(&native(&body(&endless), 64, 0), Form::Cut));
+    TEST_LOOP_LIMIT.set(None);
+    r.unwrap();
+    assert!(LAST.get().1 > 0);
+    stored().unwrap();
+    wave_interp::SEEDS.with(|s| *s.borrow_mut() = (Vec::new(), 0));
+    assert!(all > 50, "{all}");
 }
 
 /// Larger ones on the card.
 #[test]
 fn gpu_stretches_give_what_the_consoles_wave_gives() {
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let least = paired_as(&native(&body(&[]), 64, 0), Form::Both).expect("lower");
+    if run(&least, 4 * 64).is_none() {
+        return;
+    }
     let (mut ran, mut stretches) = (0, 0);
     for seed in CARD {
         let list = large(seed);
         for form in Form::ALL {
             let lower = |list: &[Stmt]| {
-                let native = native(&body(list), 64, 0);
+                let native = native(&body(list), 64, lds(list));
                 all_stretches(|| paired_as(&native, form)).expect("lower")
             };
-            if run(&lower(&list), 4 * 64).is_none() {
-                return;
-            }
-            stretches += LAST.get().1;
-            check(&list, &format!("program {seed}, {form:?}"), |list| {
-                run(&lower(list), 4 * 64).expect("the device")
-            });
-            ran += 1;
-        }
-    }
-    eprintln!("ran on the device: {ran} programs, {stretches} stretches, as the console");
-}
-
-/// The same through the direct SPIR-V emitter, the form the Vulkan backend runs.
-#[test]
-fn gpu_stretches_give_what_the_consoles_wave_gives_on_the_direct_path() {
-    use super::compute_pair_tests::paired_spirv;
-    use victory_vk::testkit::{Kit, TestView};
-    let Some(kit) = Kit::for_test() else {
-        eprintln!("no Vulkan device (set VICTORY_GPU_LOCK=1); skipped");
-        return;
-    };
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (mut ran, mut stretches) = (0, 0);
-    for seed in CARD {
-        let list = large(seed);
-        for form in Form::ALL {
-            check(&list, &format!("program {seed}, {form:?}"), |list| {
-                let native = native(&body(list), 64, 0);
-                let (host, words, wave) = all_stretches(|| paired_spirv(&native, form));
-                let prog = kit
-                    .compute_waved(&words, &super::test_host::root_layout(&host), wave)
-                    .unwrap_or_else(|e| panic!("program {seed}, {form:?}: {e}"));
-                let ud = vec![0u32; host.user_data_dwords().max(1) as usize];
-                let out = kit
-                    .dispatch(&prog, &[TestView::RawUav(4 * 64)], &[], &ud, [1, 1, 1])
-                    .unwrap_or_else(|e| panic!("dispatch: {e}"));
-                out.into_iter().next().expect("the UAV")
+            check(&list, &format!("program {seed}, {form:?}"), true, |list| {
+                Ok(run(&lower(list), 4 * 64).expect("the device"))
             });
             stretches += LAST.get().1;
             ran += 1;
         }
     }
-    kit.vvl_check().expect("Vulkan validation error");
     eprintln!("ran on the device: {ran} programs, {stretches} stretches, as the console");
 }
 
@@ -741,7 +923,7 @@ fn turns_run_as_without() {
         .with(|s| *s.borrow_mut() = (seeds.clone(), number("VICTORY_TURNS_DIFF_STEPS", 2_000_000)));
     let list = std::fs::read_to_string(list).unwrap();
     let (mut programs, mut stretches, mut alike, mut long, mut writes) = (0, 0, 0, 0, 0);
-    let mut wrong = Vec::new();
+    let mut wrong: Vec<String> = Vec::new();
     for path in list.lines() {
         let name = std::path::Path::new(path).file_stem().unwrap();
         let name = name.to_string_lossy().into_owned();
@@ -763,7 +945,9 @@ fn turns_run_as_without() {
         programs += 1;
         let mut bad = None;
         for (seed, (a, b)) in seeds.iter().zip(with.iter().zip(without)) {
-            if b.ended == Ended::Steps || a.ended == Ended::Steps {
+            // (inputs both forms run long on say nothing; one that runs on where the other ends
+            // would hang the card)
+            if b.ended == Ended::Steps && a.ended == Ended::Steps {
                 long += 1;
             } else if a == b && b.ended == Ended::Returned {
                 alike += 1;

@@ -150,6 +150,11 @@ fn load_alignments(words: &[u32]) -> Vec<u32> {
 /// - `[9]` heap CBV row 4, component 1 (a constant row; the CBV's last row);
 /// - `[10]` root CBV row 2, component 2; `[11]` 0.
 fn h19_program(layout: &SpirvLayout) -> Vec<u32> {
+    compile(&mut h19_shader(true), layout)
+}
+
+/// [`h19_program`], its words put in the heap's buffer 2 or in root UAV 1.
+fn h19_shader(heap: bool) -> Shader {
     let mut s = Shader::new(false);
     s.threads = Some([THREADS as u32, 1, 1]);
     let e = s.entry;
@@ -218,8 +223,12 @@ fn h19_program(layout: &SpirvLayout) -> Vec<u32> {
     );
     let rc2 = s.m.extract(e, rcc, 2);
     // out[12 t ..]
-    let out_slot = s.m.i32(2);
-    let out = s.heap_handle(e, out_slot, false, false, (11 | 0x1000, 0));
+    let out = if heap {
+        let slot = s.m.i32(2);
+        s.heap_handle(e, slot, false, false, (11 | 0x1000, 0))
+    } else {
+        s.root_uav_handle(1)
+    };
     let c48 = s.m.i32(OUT_WORDS as u32 * 4);
     let base = s.m.bin(e, Bin::Mul, tid, c48);
     let quads = [
@@ -240,7 +249,7 @@ fn h19_program(layout: &SpirvLayout) -> Vec<u32> {
         );
     }
     s.m.terminate(e, Term::Ret);
-    compile(&mut s, layout)
+    s
 }
 
 /// The program's layout: root CBV 0, heap CBVs as storage buffers, H19's two switches.
@@ -265,13 +274,12 @@ fn h19_heap_cbv_rows_are_one_uvec4_load_from_a_second_binding_0_variable() {
     assert_eq!(b_off.vars.len(), 1, "{b_off:?}");
     assert!(!b_off.vars[0].1);
     // On: the same `u32[]` one (the raw view) and a `uvec4[]` one, both set 0 binding 0;
-    // the second `NonWritable`, not `Aliased`, its array of stride 16.
+    // the second not `Aliased`, its array of stride 16.
     let b_on = binding0(&on);
     assert_eq!(b_on.vars.len(), 2, "{b_on:?}");
     let (scalar, v4): (Vec<_>, Vec<_>) = b_on.vars.iter().partition(|v| !v.1);
     assert_eq!((scalar.len(), v4.len()), (1, 1), "{b_on:?}");
     assert!(scalar[0].2.contains(&DEC_ALIASED));
-    assert!(v4[0].2.contains(&DEC_NON_WRITABLE), "{b_on:?}");
     assert!(!v4[0].2.contains(&DEC_ALIASED), "{b_on:?}");
     assert_eq!(b_on.v4_strides, vec![16]);
     // No branch added: the same blocks, selections and conditional branches.
@@ -290,6 +298,26 @@ fn h19_heap_cbv_rows_are_one_uvec4_load_from_a_second_binding_0_variable() {
         on.len(),
         off.len()
     );
+}
+
+/// The `uvec4[]` view is `NonWritable`, but not where the program writes buffers of the heap and
+/// reads them through the `u32[]` view: there the card's compiler would take those reads for
+/// reads of memory nothing writes (`resources::without_read_only_heap`).
+#[test]
+fn h19_the_uvec4_view_is_read_only_where_no_read_can_meet_a_write() {
+    let mut layout = layout(true, true);
+    layout.root_views.push((1, SpirvRootViewKind::Uav));
+    for heap in [true, false] {
+        let before = compile(&mut h19_shader(heap), &layout);
+        let after = super::emit_shader(&mut h19_shader(heap), &layout).unwrap();
+        for words in [before, after] {
+            spirv_val(&words);
+            let b = binding0(&words);
+            let v4: Vec<_> = b.vars.iter().filter(|v| v.1).collect();
+            assert_eq!(v4.len(), 1);
+            assert_eq!(v4[0].2.contains(&DEC_NON_WRITABLE), !heap, "{b:?}");
+        }
+    }
 }
 
 #[test]

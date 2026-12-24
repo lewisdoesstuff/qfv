@@ -5,7 +5,7 @@
 //!   and structured views, dictionary entries, zero and foreign records,
 //!   misaligned, homeless, straddling, unbound and zero-length views) is the
 //!   CPU's descriptor and strides entry bit for bit (the Rust model of
-//!   `vkdesc.rs` `sync_page_fast`'s plain paths: `model_resolve`, the
+//!   `vkdesc/sync_page.rs`'s plain paths: `model_resolve`, the
 //!   heap's packing, the storage null);
 //! * an unchanged record is skipped, a changed one rewritten, a merged run
 //!   keeps its earlier records, a masked slot is left alone, and the CPU's
@@ -407,7 +407,7 @@ impl Rig {
     }
 }
 
-/// One staging of `[lo, hi)` of [`GROUP`], as `vkdesc_arch_a::stage` does
+/// One staging of `[lo, hi)` of [`GROUP`], as `vkdesc::arch_a::stage` does
 /// it: records copied, the card's lanes claimed (seeded with their kind)
 /// where the CPU still has them, the others masked (given back if the card
 /// had them).

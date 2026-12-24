@@ -1,23 +1,32 @@
-//! The flip's frame-rate cap (`VICTORY_FPS_LIMIT`, alias `VICTORY_MAX_FPS`)
-//! and the `VICTORY_VSYNC` switch's parser.
+//! The title's side of the frame-rate cap (`VICTORY_FPS_LIMIT`, alias
+//! `VICTORY_MAX_FPS`): its frames **start** evenly. That they are **shown**
+//! evenly is `victory_vk::present_pace`'s work, which gets the cap from here:
+//! the card takes a different time over each.
 //!
 //! The cap is off unless asked for, and then costs one atomic load per
 //! present ([`pace`]). It paces on the thread that presents, right after
 //! `Backend::present` returned a queued flip: the title's recording threads
 //! feel it only through the usual back-pressure (the present waits for the
 //! flip two frames back), nothing else is stalled. A frame that overran its
-//! slot by more than a whole interval restarts the schedule instead of
-//! running a burst to catch up.
+//! slot moves the schedule: the one after it gets a whole interval, never a
+//! short one to catch up (a refresh-rate swing on a variable-rate display).
+//! That is while frames come near the cap: well behind it a short frame is
+//! the title catching up, and holding it would only cost frame rate.
 //!
 //! The wait is a hybrid: a sleep until [`SPIN`] before the deadline (the
 //! process already asks for 1 ms timers; [`begin_fine_timer`] asks once more
 //! if the cap is on), then a spin on the clock for the rest, so the frame
 //! ends within a few microseconds of its slot instead of a timer tick.
 //!
-//! `VICTORY_BENCH` always wins: a benchmark is never capped.
+//! `VICTORY_BENCH` wins: a benchmark is not capped, unless it is one of the
+//! cap (`VICTORY_BENCH_CAP=1`).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use victory_vk::present_pace::Rate;
+
+use crate::frame::{EVEN_FAR, EVEN_NEAR};
 
 /// The sleep stops this long before the deadline; the clock is spun on from
 /// there.
@@ -26,18 +35,6 @@ const SPIN: Duration = Duration::from_micros(1500);
 /// a typo.
 const MIN_FPS: f64 = 1.0;
 const MAX_FPS: f64 = 1000.0;
-
-/// `VICTORY_VSYNC` (read once by the caller): `1`, `true`, `on` or `yes`
-/// wait for the display's vertical blank; anything else, and unset, do not
-/// (the default as it always was).
-pub(super) fn vsync_from(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        let v = v.trim();
-        ["1", "true", "on", "yes"]
-            .iter()
-            .any(|on| v.eq_ignore_ascii_case(on))
-    })
-}
 
 /// A cap in frames per second from an environment value: `None` for unset,
 /// `0`, a number out of range, or text.
@@ -77,6 +74,9 @@ pub(super) struct FramePacer {
     interval: Duration,
     /// When the frame being paced should end; `None` before the first.
     next: Option<Instant>,
+    /// Whether frames come near the cap, and the first one's time.
+    rate: Rate,
+    first: Option<Instant>,
 }
 
 impl FramePacer {
@@ -84,6 +84,8 @@ impl FramePacer {
         Self {
             interval: Duration::from_secs_f64(1.0 / fps.clamp(MIN_FPS, MAX_FPS)),
             next: None,
+            rate: Rate::new(EVEN_FAR, EVEN_NEAR),
+            first: None,
         }
     }
 
@@ -94,25 +96,27 @@ impl FramePacer {
     /// A frame's present returned at `now`: the instant to wait for, if its
     /// slot has not ended yet, and the schedule moved on.
     ///
-    /// The first frame is never held. A frame that ends late by under an
-    /// interval keeps the grid (the next one is shorter, to catch up); one
-    /// that is later than that restarts it from `now`, so a hitch is not
-    /// followed by a burst.
-    pub(super) fn deadline(&mut self, now: Instant) -> Option<Instant> {
-        let Some(slot) = self.next else {
-            self.next = Some(now + self.interval);
-            return None;
+    /// The first frame is never held. One that ends late starts the schedule
+    /// again from `now`, however little late it is: the rate is at most the
+    /// cap, and no frame is shorter than the cap's to make up for another.
+    ///
+    /// `even` false (`VICTORY_EVEN_TICKS=0`), or frames well behind the cap: one
+    /// late by under an interval keeps the old grid, and the next one has only
+    /// what is left of it.
+    pub(super) fn deadline(&mut self, now: Instant, even: bool) -> Option<Instant> {
+        let since = now.saturating_duration_since(*self.first.get_or_insert(now));
+        let at = Duration::from_secs(1) + since;
+        let near = self
+            .rate
+            .reaches(at.as_nanos() as u64, self.interval.as_nanos() as u64);
+        let even = even && near;
+        let slot = self.next.filter(|&slot| now < slot);
+        let from = match self.next {
+            Some(slot) if now < slot || (!even && now - slot <= self.interval) => slot,
+            _ => now,
         };
-        if now < slot {
-            self.next = Some(slot + self.interval);
-            Some(slot)
-        } else if now - slot > self.interval {
-            self.next = Some(now + self.interval);
-            None
-        } else {
-            self.next = Some(slot + self.interval);
-            None
-        }
+        self.next = Some(from + self.interval);
+        slot
     }
 }
 
@@ -161,7 +165,9 @@ static LIVE_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 fn ensure_init() {
     PACER_INIT.call_once(|| {
         let var = |k: &str| std::env::var(k).ok();
-        let bench = std::env::var_os("VICTORY_BENCH").is_some();
+        // `VICTORY_BENCH_CAP=1`: a bench of the cap itself.
+        let bench = std::env::var_os("VICTORY_BENCH").is_some()
+            && !var("VICTORY_BENCH_CAP").is_some_and(|v| v.trim() == "1");
         match choose(
             var("VICTORY_FPS_LIMIT").as_deref(),
             var("VICTORY_MAX_FPS").as_deref(),
@@ -185,6 +191,7 @@ fn ensure_init() {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 *PACER.lock().unwrap_or_else(|e| e.into_inner()) = Some(FramePacer::new(fps));
+                victory_vk::present_pace::set_cap(Some(fps));
             }
         }
     });
@@ -202,6 +209,7 @@ pub(crate) fn set_fps_limit(fps: u32) {
     if fps == 0 {
         LIVE_FPS.store(0, std::sync::atomic::Ordering::Relaxed);
         *PACER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        victory_vk::present_pace::set_cap(None);
         tracing::info!("vk: live frame rate cap disabled (unlimited)");
     } else {
         let clamped = fps.clamp(1, 1000);
@@ -209,6 +217,7 @@ pub(crate) fn set_fps_limit(fps: u32) {
         LIVE_FPS.store(clamped, std::sync::atomic::Ordering::Relaxed);
         *PACER.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(FramePacer::new(f64::from(clamped)));
+        victory_vk::present_pace::set_cap(Some(f64::from(clamped)));
         tracing::info!(fps = clamped, "vk: live frame rate cap set");
     }
 }
@@ -220,10 +229,11 @@ pub(super) fn pace() {
     if LIVE_FPS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         return;
     }
+    let even = crate::toggled!("VICTORY_EVEN_TICKS", on);
     // The schedule moves under the lock; the wait is outside it.
     let deadline = {
         let mut g = PACER.lock().unwrap_or_else(|e| e.into_inner());
-        g.as_mut().and_then(|p| p.deadline(Instant::now()))
+        g.as_mut().and_then(|p| p.deadline(Instant::now(), even))
     };
     if let Some(deadline) = deadline {
         wait_until(deadline);
@@ -233,17 +243,6 @@ pub(super) fn pace() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn vsync_is_off_unless_asked_for() {
-        assert!(!vsync_from(None));
-        for off in ["", "0", "false", "off", "no", "garbage", " 0 "] {
-            assert!(!vsync_from(Some(off)), "{off:?}");
-        }
-        for on in ["1", "true", "TRUE", "on", "On", " 1 ", "yes"] {
-            assert!(vsync_from(Some(on)), "{on:?}");
-        }
-    }
 
     #[test]
     fn caps_parse_and_bad_ones_are_off() {
@@ -315,29 +314,57 @@ mod tests {
     fn the_first_frame_is_not_held_and_the_next_waits_out_its_slot() {
         let t0 = Instant::now();
         let mut p = FramePacer::new(40.0);
-        assert_eq!(p.deadline(t0), None);
+        assert_eq!(p.deadline(t0, true), None);
         // A quick frame waits for the slot that began at the first return.
         let quick = t0 + Duration::from_millis(5);
-        assert_eq!(p.deadline(quick), Some(t0 + Duration::from_millis(25)));
+        assert_eq!(
+            p.deadline(quick, true),
+            Some(t0 + Duration::from_millis(25))
+        );
         // And the one after, from the grid, not from when the wait ended.
         let after = t0 + Duration::from_millis(26);
-        assert_eq!(p.deadline(after), Some(t0 + Duration::from_millis(50)));
+        assert_eq!(
+            p.deadline(after, true),
+            Some(t0 + Duration::from_millis(50))
+        );
     }
 
     #[test]
-    fn a_small_overrun_keeps_the_grid_and_a_big_one_restarts_it() {
+    fn a_late_frame_is_never_followed_by_a_short_one() {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let mut p = FramePacer::new(40.0); // 25 ms
-        assert_eq!(p.deadline(t0), None);
-        // 10 ms late (under an interval): no wait; the grid stays, so the
-        // next frame (slot 50 ms) is held to it.
-        assert_eq!(p.deadline(t0 + ms(35)), None);
-        assert_eq!(p.deadline(t0 + ms(40)), Some(t0 + ms(50)));
-        // A 200 ms hitch (more than an interval late): no catch-up burst;
-        // the schedule starts again from where it ended.
-        assert_eq!(p.deadline(t0 + ms(250)), None);
-        assert_eq!(p.deadline(t0 + ms(252)), Some(t0 + ms(275)));
+        assert_eq!(p.deadline(t0, true), None);
+        // 10 ms late: no wait, and the next frame gets a whole interval from
+        // there, not the 15 ms left of the old grid.
+        assert_eq!(p.deadline(t0 + ms(35), true), None);
+        assert_eq!(p.deadline(t0 + ms(40), true), Some(t0 + ms(60)));
+        assert_eq!(p.deadline(t0 + ms(61), true), Some(t0 + ms(85)));
+        // The switch off: 10 ms late leaves the next frame 15.
+        let mut old = FramePacer::new(40.0);
+        assert_eq!(old.deadline(t0, false), None);
+        assert_eq!(old.deadline(t0 + ms(35), false), None);
+        assert_eq!(old.deadline(t0 + ms(40), false), Some(t0 + ms(50)));
+        // A 200 ms hitch: the same.
+        assert_eq!(p.deadline(t0 + ms(250), true), None);
+        assert_eq!(p.deadline(t0 + ms(252), true), Some(t0 + ms(275)));
+    }
+
+    /// Well behind the cap, a short frame after a long one is the title
+    /// catching up: held to what is left of the slot, not to a whole one.
+    #[test]
+    fn frames_that_do_not_reach_the_cap_are_not_evened() {
+        let mut p = FramePacer::new(40.0); // 25 ms
+        let mut old = FramePacer::new(40.0);
+        let mut now = Instant::now();
+        for i in 0..400u64 {
+            now += Duration::from_millis(if i % 4 == 3 { 18 } else { 36 });
+            let (even, stands) = (p.deadline(now, true), old.deadline(now, false));
+            // The first frames still count as near.
+            if i >= 100 {
+                assert_eq!(even, stands, "frame {i}");
+            }
+        }
     }
 
     #[test]

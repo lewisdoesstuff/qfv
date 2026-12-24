@@ -346,7 +346,7 @@ pub fn switch_on(v: Option<&str>) -> bool {
 }
 
 /// `VICTORY_VK_GPU_DESC_XLAT_VERIFY=<n>` (default off): the shadow oracle
-/// (victory-gpu `vkdesc_arch_a`), for one slot in `n`. `1` checks them all, at
+/// (victory-gpu `vkdesc::arch_a`), for one slot in `n`. `1` checks them all, at
 /// a frame every few seconds (the heap's memory is uncached); a few hundred
 /// keep the game's own timing.
 pub fn verify_requested() -> bool {

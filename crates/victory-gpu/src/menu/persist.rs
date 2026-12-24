@@ -202,6 +202,43 @@ pub(crate) fn patch_toml(
     out
 }
 
+/// Drops the root's `key` line, if there is one.
+fn drop_toml_key(text: &str, key: &str) -> String {
+    let mut root = true;
+    text.split_inclusive('\n')
+        .filter(|line| {
+            let line = line.trim();
+            root &= !line.starts_with('[');
+            !(root && line.split_once('=').is_some_and(|(k, _)| k.trim() == key))
+        })
+        .collect()
+}
+
+/// `text` with present mode `name`. The older `vsync` key goes: `true`, it
+/// would win over the mode at the launcher's next start.
+fn with_present_mode(text: &str, name: &str) -> String {
+    patch_toml(
+        &drop_toml_key(text, "vsync"),
+        None,
+        "present",
+        &format!("\"{name}\""),
+    )
+}
+
+/// Saves the present mode to `victory-launcher.toml` beside `victory.exe`.
+pub(crate) fn save_present_mode(name: &str) -> Result<bool, String> {
+    let Some(path) = launcher_toml_path() else {
+        return Ok(false);
+    };
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let new = with_present_mode(&old, name);
+    if new == old {
+        return Ok(false);
+    }
+    write_atomically(&path, new.as_bytes())?;
+    Ok(true)
+}
+
 /// Applies one `(section, key, value_literal)` update to `victory-launcher.toml`
 /// if it lives beside `victory.exe`.
 pub(crate) fn save_launcher_key(
@@ -381,11 +418,10 @@ mod tests {
 
     #[test]
     fn toml_patch_preserves_comments_and_sections() {
-        let src =
-            "# launcher config\ndlss = true\nvsync = false\n\n[graphics]\nmotion_blur = true\n";
-        let out = patch_toml(src, None, "vsync", "true");
+        let src = "# launcher config\ndlss = true\nfps_overlay = false\n\n[graphics]\nmotion_blur = true\n";
+        let out = patch_toml(src, None, "fps_overlay", "true");
         assert!(out.contains("# launcher config"));
-        assert!(out.contains("vsync = true"));
+        assert!(out.contains("fps_overlay = true"));
         let out2 = patch_toml(&out, Some("graphics"), "motion_blur", "false");
         assert!(out2.contains("motion_blur = false"));
         let out3 = patch_toml(&out2, Some("graphics"), "lod_scale", "0.75");
@@ -394,6 +430,22 @@ mod tests {
             read_toml_raw(&out3, Some("graphics"), "lod_scale").as_deref(),
             Some("0.75")
         );
+    }
+
+    #[test]
+    fn the_present_mode_replaces_the_older_vsync_key() {
+        let src =
+            "# mine\npresent = \"fifo\"\nvsync = true\ndlss = true\n\n[graphics]\nvsync = 1\n";
+        let out = with_present_mode(src, "immediate");
+        assert_eq!(
+            out,
+            "# mine\npresent = \"immediate\"\ndlss = true\n\n[graphics]\nvsync = 1\n"
+        );
+        // Again, and on a file with neither key.
+        assert_eq!(with_present_mode(&out, "immediate"), out);
+        let out = with_present_mode("dlss = true\r\n", "mailbox");
+        assert_eq!(out, "dlss = true\r\npresent = \"mailbox\"\r\n");
+        assert_eq!(with_present_mode("", "fifo"), "present = \"fifo\"\n");
     }
 
     #[test]

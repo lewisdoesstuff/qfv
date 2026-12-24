@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -70,7 +71,7 @@ pub(crate) struct Shader {
     resolves_light: OnceLock<bool>,
     /// Wave 38: an `ST_DS_…` program, whose indirect mesh records are X
     /// only ([`Shader::is_st_ds`]); looked for on first asking.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     is_st_ds: OnceLock<bool>,
     /// Lifted hardware ray-query TLAS root SRVs `(tlas_root_slot, table_root_slot, table_dword)`.
     #[cfg(windows)]
@@ -79,26 +80,25 @@ pub(crate) struct Shader {
     /// the translation at every bind, found once ([`Shader::vk_facts`]),
     /// with the translation it was found for (a diagnostics build can
     /// translate again).
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     vk_facts: OnceLock<(usize, crate::vklist::StageFacts)>,
     /// `VICTORY_VK_DXIL_DROP`: what is kept of the translation's DXIL when
     /// its bytes were let go ([`Shader::dxil_kept`]).
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     dxil_kept: OnceLock<DxilKept>,
 }
 
 /// What the vk side needs of a translation's host DXIL
 /// (`VICTORY_VK_DXIL_DROP`, on by default; `=0` keeps the bytes).
 ///
-/// The D3D12 host is gone, and nothing compiles the DXIL container the
-/// translation still carries: under vk its bytes only key the SPIR-V
-/// translation cache, give a vertex stage its input registers, and are the
-/// input of the rare rectangle-list geometry stage. A heap profile of a 4K
-/// city drive (12-19) had 655 MB of translations live, a container each. So
-/// the bytes are let go once these are taken from them, and the rectangle
-/// stage reads the translation from the shader cache again
+/// Nothing compiles the DXIL container the translation carries: its bytes only
+/// key the SPIR-V translation cache, give a vertex stage its input registers,
+/// and are the input of the rare rectangle-list geometry stage. A heap profile
+/// of a 4K city drive (12-19) had 655 MB of translations live, a container
+/// each. So the bytes are let go once these are taken from them, and the
+/// rectangle stage reads the translation from the shader cache again
 /// ([`Shader::dxil_bytes`]).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) struct DxilKept {
     /// The translation-cache key's program part: keys made from it are the
     /// keys the bytes gave (`victory_vk::shader::cache::Key::of_program`).
@@ -113,7 +113,7 @@ pub(crate) struct DxilKept {
 /// `VICTORY_VK_DXIL_DROP`. Not in a diagnostics build (it can translate a
 /// shader again, `crate::reload`, and the kept part would be the old one's)
 /// and not in tests (their SPIR-V fixtures are found by the DXIL bytes).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn dxil_drop() -> bool {
     cfg!(not(any(test, feature = "diagnostics"))) && crate::toggled!("VICTORY_VK_DXIL_DROP", on)
 }
@@ -148,13 +148,13 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: slot::Slot::new(),
                 #[cfg(windows)]
                 resolves_light: OnceLock::new(),
-                #[cfg(all(windows, feature = "vk"))]
+                #[cfg(windows)]
                 is_st_ds: OnceLock::new(),
-                #[cfg(all(windows, feature = "vk"))]
+                #[cfg(windows)]
                 dxil_kept: OnceLock::new(),
                 #[cfg(windows)]
                 tlas_srvs: OnceLock::new(),
-                #[cfg(all(windows, feature = "vk"))]
+                #[cfg(windows)]
                 vk_facts: OnceLock::new(),
             })
         })
@@ -214,7 +214,6 @@ impl Shader {
     /// them as `(X, 0, 0, 0)`, so they need the clamp's Y = Z = 1. Its name
     /// in the container, or the hash of one of the six
     /// `ST_DS_TerrainTransform` shaders of Objective 2 (runs 2323/2326).
-    #[cfg(feature = "vk")]
     pub(crate) fn is_st_ds(&self) -> bool {
         *self
             .is_st_ds
@@ -225,13 +224,13 @@ impl Shader {
 /// The 16-digit hash prefixes ([`Shader::hash`]) of the six
 /// `ST_DS_TerrainTransform` shaders (Objective 2, `VICTORY_VK_SKIP_PROGRAMS`
 /// in run 2323).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const ST_DS_TERRAIN_HASHES: [&str; 6] = [
     "b9ed861b", "1fa95eef", "56a84ca7", "795eb95b", "4e373e75", "08455ef9",
 ];
 
 /// [`Shader::is_st_ds`] of a shader with `hash` and `container`.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn is_st_ds_of(hash: &str, container: &[u8]) -> bool {
     container.windows(6).any(|w| w == b"ST_DS_")
         || ST_DS_TERRAIN_HASHES.iter().any(|h| hash.starts_with(h))
@@ -241,11 +240,11 @@ fn is_st_ds_of(hash: &str, container: &[u8]) -> bool {
 /// The mirror's mesh program (`MS_VS_MirrorReflection…`): its culling pass
 /// writes the indirect mesh records as `(X, 0, 0)` too, so without the
 /// clamp's Y = Z = 1 the mirror draws nothing (black mirrors).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 const MIRROR_MS: &[u8] = b"MS_VS_MirrorReflection";
 
 /// Whether `container` names the mirror's mesh program ([`MIRROR_MS`]).
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn is_mirror_ms_of(container: &[u8]) -> bool {
     container.windows(MIRROR_MS.len()).any(|w| w == MIRROR_MS)
 }
@@ -254,7 +253,7 @@ fn is_mirror_ms_of(container: &[u8]) -> bool {
 /// get the clamp, as before): `MS_VS_MirrorReflection` pipelines' indirect
 /// mesh calls go through the Y = Z = 1 clamp. Read at each pipeline's first
 /// asking.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 fn mirror_yz_on() -> bool {
     crate::toggled!("VICTORY_VK_MESH_YZ_MIRROR", on)
 }
@@ -262,7 +261,7 @@ fn mirror_yz_on() -> bool {
 /// Wave 38: whether title pipeline `this` has an `ST_DS_…` stage
 /// ([`Shader::is_st_ds`]): its indirect mesh calls go through the clamp
 /// (Y = Z = 1). Found once per pipeline.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub(crate) fn mesh_yz_fix(this: This) -> bool {
     if this.is_null() {
         return false;
@@ -279,7 +278,7 @@ impl Shader {
     /// without a translation, or when the translation is no longer the one
     /// they were found for (diagnostics' translate-again): the caller then
     /// reads the translation as before.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     pub(crate) fn vk_facts(&self) -> Option<&crate::vklist::StageFacts> {
         let t = self.translated()?;
         let key = Arc::as_ptr(t) as usize;
@@ -292,14 +291,12 @@ impl Shader {
     /// What is kept of the translation's DXIL when its bytes were let go
     /// (`VICTORY_VK_DXIL_DROP`); `None` while `translated().host.dxil` has
     /// them.
-    #[cfg(feature = "vk")]
     pub(crate) fn dxil_kept(&self) -> Option<&DxilKept> {
         self.dxil_kept.get()
     }
 
     /// The translation's DXIL container: the translation's own bytes, or
     /// (`VICTORY_VK_DXIL_DROP`) read from the shader cache again.
-    #[cfg(feature = "vk")]
     pub(crate) fn dxil_bytes(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
         let t = self.translated().ok_or("the shader does not translate")?;
         if self.dxil_kept().is_none() {
@@ -313,14 +310,12 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Arc<Translated>> {
         self.translated
             .get_or_init(|| {
-                #[cfg(feature = "vk")]
                 let (t, _) = (
                     victory_vk::shader::times::Began::now(),
                     victory_shader::phase::take(),
                 );
                 #[allow(unused_mut)]
                 let mut done = translate(&self.container);
-                #[cfg(feature = "vk")]
                 victory_vk::shader::times::note(
                     victory_vk::shader::times::Work::Translate,
                     t,
@@ -369,22 +364,21 @@ impl Shader {
                 }
                 // `VICTORY_VK_DXIL_DROP`: the container's bytes go, what the
                 // vk side reads of them stays ([`DxilKept`]).
-                #[cfg(feature = "vk")]
+
+                if let Ok(t) = &mut done
+                    && dxil_drop()
+                    && !t.host.dxil.is_empty()
                 {
-                    if let Ok(t) = &mut done
-                        && dxil_drop()
-                        && !t.host.dxil.is_empty()
-                    {
-                        let kept = DxilKept {
-                            program: victory_vk::shader::cache::KeyProgram::new(&t.host.dxil),
-                            inputs: crate::vkpipe::signature_inputs(&t.host.dxil),
-                            len: t.host.dxil.len(),
-                        };
-                        if self.dxil_kept.set(kept).is_ok() {
-                            t.host.dxil = Vec::new();
-                        }
+                    let kept = DxilKept {
+                        program: victory_vk::shader::cache::KeyProgram::new(&t.host.dxil),
+                        inputs: crate::vkpipe::signature_inputs(&t.host.dxil),
+                        len: t.host.dxil.len(),
+                    };
+                    if self.dxil_kept.set(kept).is_ok() {
+                        t.host.dxil = Vec::new();
                     }
                 }
+
                 done.ok().map(Arc::new)
             })
             .as_ref()
@@ -476,16 +470,14 @@ struct Pipeline {
     builder: bool,
     /// Wave 38: it has an `ST_DS_…` stage ([`mesh_yz_fix`]); found on
     /// first asking.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     yz_fix: OnceLock<bool>,
     /// Its translated stages and compile-pool tickets (`vkpipe`).
-    #[cfg(feature = "vk")]
     vk: Option<crate::vkpipe::VkPso>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
 /// The vk side of the title's pipeline `this` (`None`: not made under vk).
-#[cfg(feature = "vk")]
 #[cfg_attr(not(test), allow(dead_code))] // P5's recorder is its caller
 pub(crate) fn vk_of<'a>(this: This) -> Option<&'a crate::vkpipe::VkPso> {
     if this.is_null() {
@@ -498,7 +490,6 @@ pub(crate) fn vk_of<'a>(this: This) -> Option<&'a crate::vkpipe::VkPso> {
 /// has (vertex, pixel, geometry, or the one compute shader). Their
 /// translations carry each stage's user-data map, which the vk recorder
 /// (`vklist`) fills per draw and dispatch; `VkPso` holds only the layouts.
-#[cfg(feature = "vk")]
 pub(crate) fn shaders_of<'a>(this: This) -> &'a [Arc<Shader>] {
     if this.is_null() {
         return &[];
@@ -509,7 +500,7 @@ pub(crate) fn shaders_of<'a>(this: This) -> &'a [Arc<Shader>] {
 /// Tests: the translation of a shader the title would pass as `bytes` of
 /// `stage`, as if it had been made (a pipeline created from the same bytes
 /// takes it, without a console container to translate).
-#[cfg(all(test, windows, feature = "vk"))]
+#[cfg(all(test, windows))]
 pub(crate) fn prime_translation(stage: &'static str, bytes: &[u8], t: Translated) {
     let _ = shader(stage, bytes)
         .translated
@@ -531,7 +522,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // Read first: every bind of every list comes here, and only the first one
+    // of a pipeline has anything to write.
+    if p.bound.load(Relaxed) || p.bound.swap(true, Relaxed) {
         return;
     }
     let frame = crate::frame::current();
@@ -555,13 +548,12 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    #[cfg(feature = "vk")] vk_state: Option<victory_decode::pso::PsoState>,
+    vk_state: Option<victory_decode::pso::PsoState>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     // Under vk: translated at create, compute pipelines asked for at once.
-    #[cfg(feature = "vk")]
     let vk = crate::vkpipe::make(&shaders, vk_state);
     #[cfg(windows)]
     let builder = of_builder(&shaders);
@@ -570,9 +562,8 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         builder,
-        #[cfg(all(windows, feature = "vk"))]
+        #[cfg(windows)]
         yz_fix: OnceLock::new(),
-        #[cfg(feature = "vk")]
         vk,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -594,12 +585,8 @@ pub(crate) extern "system" fn create_graphics(
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
     hand_out(
-        shaders,
-        // The plain description carries no state.
-        #[cfg(feature = "vk")]
-        None,
-        iid,
-        out,
+        shaders, // The plain description carries no state.
+        None, iid, out,
     )
 }
 
@@ -616,7 +603,6 @@ pub(crate) extern "system" fn create_compute(
     };
     hand_out(
         copy("compute", &desc.stage).into_iter().collect(),
-        #[cfg(feature = "vk")]
         None,
         iid,
         out,
@@ -710,17 +696,10 @@ pub(crate) extern "system" fn create_stream(
         at += size;
     }
     // The stream's state, read by victory-decode.
-    #[cfg(feature = "vk")]
     // SAFETY: the stream the title passes, `size` bytes of subobjects.
     let vk_state = crate::vkpipe::wanted()
         .then(|| unsafe { crate::vkpipe::read_stream(desc.stream, desc.size) });
-    hand_out(
-        shaders,
-        #[cfg(feature = "vk")]
-        vk_state,
-        iid,
-        out,
-    )
+    hand_out(shaders, vk_state, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -751,9 +730,9 @@ mod slot;
 pub mod vk_cover;
 #[cfg(windows)]
 pub mod vk_list;
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub mod vk_warm;
-/// What the pipeline blob was warmed for (`victory warm --status`).
+// What the pipeline blob was warmed for (`victory warm --status`).
 #[cfg(windows)]
 pub mod warm_stamp;
 
@@ -769,95 +748,52 @@ pub fn warm_vk(
     progress: &dyn Fn(usize, usize, usize),
     ctl: &WarmControl,
 ) -> std::io::Result<String> {
-    #[cfg(feature = "vk")]
-    {
-        let r = vk_warm::run(text, progress, ctl)?;
-        let stopped = if r.stopped {
-            format!(
-                "; stopped early at {}/{} (what was made is kept)",
-                r.made, r.records
-            )
-        } else {
-            String::new()
-        };
-        Ok(format!(
-            "records {} (broken {}), asked: compute {} graphics {} created {}, refused {}, failed {}; {} already cached; shader libraries primed {} ({} already cached), {} shared, {} failed; {} threads; {} MB on disk; {:.1} s{stopped}\nvk time      {}",
-            r.records,
-            r.broken,
-            r.compute,
-            r.graphics,
-            r.created,
-            r.refused,
-            r.failed,
-            r.cached,
-            r.primed,
-            r.prime_hits,
-            r.prime_seen,
-            r.prime_failed,
-            r.threads,
-            r.blob_bytes >> 20,
-            r.elapsed.as_secs_f64(),
-            r.times
-        ))
-    }
-    #[cfg(not(feature = "vk"))]
-    {
-        let _ = (text, progress, ctl);
-        Err(std::io::Error::other(
-            "this build has no vk backend (--features victory-gpu/vk)",
-        ))
-    }
+    let r = vk_warm::run(text, progress, ctl)?;
+    let stopped = if r.stopped {
+        format!(
+            "; stopped early at {}/{} (what was made is kept)",
+            r.made, r.records
+        )
+    } else {
+        String::new()
+    };
+    // (what this warm translated; a shader the cache had says nothing)
+    let (through, left) = victory_shader::ssa::counts();
+    Ok(format!(
+        "records {} (broken {}), asked: compute {} graphics {} created {}, refused {}, failed {}; {} already cached; shader libraries primed {} ({} already cached), {} shared, {} failed; {} threads; {} MB on disk; {:.1} s{stopped}\nvk ssa       {through} shaders translated through the SSA passes, {left} left without them\nvk time      {}",
+        r.records,
+        r.broken,
+        r.compute,
+        r.graphics,
+        r.created,
+        r.refused,
+        r.failed,
+        r.cached,
+        r.primed,
+        r.prime_hits,
+        r.prime_seen,
+        r.prime_failed,
+        r.threads,
+        r.blob_bytes >> 20,
+        r.elapsed.as_secs_f64(),
+        r.times
+    ))
 }
 
 /// Makes the vk backend now (a command that translates shaders offline
 /// calls it, so the translator's host settings, the card's wave size, are
 /// what a run's are and its translations are keyed the same). Needs
-/// `VICTORY_BACKEND=vk` and the pipeline folder set first.
+/// the pipeline folder set first.
 #[cfg(windows)]
 pub fn init_vk_host() -> Result<(), String> {
-    #[cfg(feature = "vk")]
-    {
-        crate::backend::vk()
-            .map(|_| ())
-            .ok_or_else(|| "no vk backend (VICTORY_BACKEND=vk, and a card that makes it)".into())
-    }
-    #[cfg(not(feature = "vk"))]
-    {
-        Err("this build has no vk backend (--features victory-gpu/vk)".into())
-    }
+    crate::backend::vk()
+        .map(|_| ())
+        .ok_or_else(|| "no Vulkan backend: no card here makes it".into())
 }
 
 /// What a caller can say to a warm ([`warm_vk`]) and hear from it.
-#[cfg(all(windows, feature = "vk"))]
+#[cfg(windows)]
 pub use vk_warm::{Control as WarmControl, Journal as WarmJournal, Made as WarmMade};
-
-/// Stand-ins for a build without `vk`: [`warm_vk`] refuses it anyway.
-#[cfg(all(windows, not(feature = "vk")))]
-pub struct WarmControl<'a> {
-    pub stop: &'a dyn Fn() -> bool,
-    pub core: usize,
-    pub made: &'a dyn Fn(WarmMade),
-    pub journal: Option<&'a (dyn Fn(WarmJournal) + Sync)>,
-}
-#[cfg(all(windows, not(feature = "vk")))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WarmJournal {
-    At {
-        worker: usize,
-        record: Option<usize>,
-    },
-    Saved(usize),
-}
-#[cfg(all(windows, not(feature = "vk")))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WarmMade {
-    pub made: usize,
-    pub total: usize,
-    pub core_made: usize,
-    pub core: usize,
-    pub core_ready: bool,
-    pub saved_blob: Option<usize>,
-}
 
 #[cfg(test)]
 mod tests {
@@ -874,7 +810,7 @@ mod tests {
 
     // Wave 38: `ST_DS_…` programs by name in the container (terrain, cascade shadows, any other),
     // or by the six terrain hashes; nothing else.
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     #[test]
     fn vk_cpu_st_ds_programs_are_found_by_name_or_terrain_hash() {
         let other = "0123456789abcdef";

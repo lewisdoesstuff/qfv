@@ -68,7 +68,7 @@
 //! after it was handed out) and names the five most frequent unfed
 //! `(va + len @ pool_off / off4k x count)`.
 
-#![cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 

@@ -6,14 +6,43 @@
 //! is not one. So the reasons spell it `sixteen-bit`.
 
 /// The sources whose `Err("...")` reasons name sixteen-bit operations.
-const SOURCES: [(&str, &str); 4] = [
-    ("emit/lower.rs", include_str!("lower.rs")),
+const SOURCES: [(&str, &str); 9] = [
+    ("emit/lower/exports.rs", include_str!("lower/exports.rs")),
+    ("emit/lower/inputs.rs", include_str!("lower/inputs.rs")),
+    ("emit/lower/interp.rs", include_str!("lower/interp.rs")),
+    ("emit/lower/valu.rs", include_str!("lower/valu.rs")),
+    ("emit/lower/valu16.rs", include_str!("lower/valu16.rs")),
+    (
+        "emit/lower/wave_sections.rs",
+        include_str!("lower/wave_sections.rs"),
+    ),
     ("emit/lower/geometry.rs", include_str!("lower/geometry.rs")),
     (
         "emit/lower/memory_ops.rs",
         include_str!("lower/memory_ops.rs"),
     ),
     ("emit/intersect.rs", include_str!("intersect.rs")),
+];
+
+/// The rest of the lowering: no reason there names a sixteen-bit operation today, and none
+/// may do so in the kit's words.
+const OTHER_SOURCES: [(&str, &str); 13] = [
+    ("emit/lower.rs", include_str!("lower.rs")),
+    ("emit/lower/arith.rs", include_str!("lower/arith.rs")),
+    ("emit/lower/compare.rs", include_str!("lower/compare.rs")),
+    (
+        "emit/lower/cross_lane.rs",
+        include_str!("lower/cross_lane.rs"),
+    ),
+    ("emit/lower/flow.rs", include_str!("lower/flow.rs")),
+    ("emit/lower/handles.rs", include_str!("lower/handles.rs")),
+    ("emit/lower/integer.rs", include_str!("lower/integer.rs")),
+    ("emit/lower/lds.rs", include_str!("lower/lds.rs")),
+    ("emit/lower/regions.rs", include_str!("lower/regions.rs")),
+    ("emit/lower/scalar.rs", include_str!("lower/scalar.rs")),
+    ("emit/lower/settings.rs", include_str!("lower/settings.rs")),
+    ("emit/lower/smem.rs", include_str!("lower/smem.rs")),
+    ("emit/lower/values.rs", include_str!("lower/values.rs")),
 ];
 
 /// The words a log line must not hold, as the kit's patterns would find them
@@ -76,7 +105,7 @@ fn the_kits_words_are_found() {
 #[test]
 fn no_reason_names_sixteen_bit_in_the_kits_words() {
     let mut found = Vec::new();
-    for (name, text) in SOURCES {
+    for (name, text) in SOURCES.into_iter().chain(OTHER_SOURCES) {
         for (n, line) in text.lines().enumerate() {
             let line = code(line);
             // Only what is in a string reaches a log.

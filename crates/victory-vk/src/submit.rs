@@ -92,7 +92,7 @@ use crate::error::{Error, Result};
 use crate::list::{CmdArenaPool, Recorded, ValueWait, ValueWriter};
 use crate::mem::release::{MemRelease, Prepared, TransferSlot};
 use crate::submit_core::{Batch, Cond, Core, SegMeta, Work};
-/// B1 (`VICTORY_VK_ECL_COALESCE=1`): the decision half of parking the
+/// B1: the decision half of parking the
 /// title's `ExecuteCommandLists` calls; the glue is `victory-gpu`'s `vkq`.
 pub use crate::submit_core::{
     CoalesceConfig, CoalesceFlush, CoalesceStats, EclCoalesce, FlushReason, SignalPark,
@@ -2457,6 +2457,15 @@ impl Shared {
         if let Some(m) = &meter {
             info.p_next = std::ptr::from_ref(m).cast();
         }
+        // When it reaches the screen (`present_timing`). Not for a metered
+        // present: the driver spaces those itself, and `FG_STATS` counts them.
+        let timing = self.dev.present_timing.as_ref();
+        let mut chain = timing
+            .filter(|_| meter.is_none())
+            .and_then(|t| t.chain(op.swapchain));
+        if let Some(c) = chain.as_mut() {
+            info.p_next = c.link(info.p_next);
+        }
         // SAFETY: `queue` is either under `gfx_queue` or the dedicated
         // `present` queue owned exclusively by the `vk-present` thread; the
         // swapchain and the semaphore are live (`Backend::present` re-makes or
@@ -2476,9 +2485,11 @@ impl Shared {
         // before this flip reached the thread (the `vk-qsub` FIFO keeps it
         // behind its submission), so the wait ends by itself; it is bounded
         // anyway (`PRESENT_GATE_NS`, then the present goes as before).
-        if (present_gate() || present_wait_before_khr()) && op.value != 0 {
+        let mut ready_ns = 0;
+        if (op.paced || present_gate() || present_wait_before_khr()) && op.value != 0 {
             let t_gate = std::time::Instant::now();
             let _ = self.tl[qi].wait(&self.dev, op.value, PRESENT_GATE_NS)?;
+            ready_ns = crate::pace::clock_ns();
             crate::list::card_gap::host(crate::list::card_gap::Host::PresentGate, t_gate);
             PRES_WAIT_TL_NS.fetch_add(t_gate.elapsed().as_nanos() as u64, Ordering::Relaxed);
             crate::pace::add_since(crate::pace::P::PresentGateNs, t_gate);
@@ -2492,6 +2503,13 @@ impl Shared {
             Some(_) => {}
             None => crate::fg::unpaced(),
         }
+        // The other flips' turn (`present_pace`), no lock held.
+        let hold = if op.paced && ready_ns != 0 {
+            crate::present_pace::hold(ready_ns)
+        } else {
+            crate::present_pace::unpaced();
+            0
+        };
         let sent_last = self.tl[qi].completed(&self.dev).unwrap_or(0);
         note_ahead(
             &PRES_AHEAD,
@@ -2506,10 +2524,26 @@ impl Shared {
         add_swapchain_lock_ns(t_sc.elapsed().as_nanos() as u64);
         let lk = locked.then(|| self.lock_present());
         let t_khr = std::time::Instant::now();
+        let call_ns = crate::pace::clock_ns();
         // SAFETY: see above; `op.swapchain` is used under `swapchain`.
         let res = unsafe { fns.queue_present(queue, &info) };
+        let back_ns = crate::pace::clock_ns();
         crate::list::card_gap::host(crate::list::card_gap::Host::PresentKhr, t_khr);
         drop(lk);
+        crate::cadence::sent(crate::cadence::Sent {
+            id: chain.as_ref().map_or(0, |c| c.id()),
+            flip: op.flip_ns,
+            ready: ready_ns,
+            call: call_ns,
+            back: back_ns,
+            hold,
+            paced: op.paced,
+        });
+        // After `sent`: a held flip's times can be back already. The swapchain
+        // is still ours (`sc`).
+        if let Some(t) = timing {
+            t.poll(op.swapchain, crate::cadence::times);
+        }
         drop(sc);
         if let Some(p) = &op.pace {
             let p = if meter.is_none() {

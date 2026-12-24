@@ -215,7 +215,7 @@ pub(crate) fn while_valid<R>(ticket: &Ticket, write: impl FnOnce() -> R) -> Opti
     while_valid_each([ticket], |valid| valid[0].then(write))
 }
 
-/// [`while_valid`] over several tickets at once (a list's landings under
+/// `while_valid` over several tickets at once (a list's landings under
 /// vk): `write` runs with both locks held once and is told which tickets
 /// are still valid (it writes only for those).
 pub(crate) fn while_valid_each<'a, R>(
@@ -302,7 +302,7 @@ mod tests {
         set_test_kinds(None);
     }
 
-    /// A landing of the vk path ([`while_valid`]) runs only while the
+    /// A landing of the vk path (`while_valid`) runs only while the
     /// allocation is the ticket's: not after the texture's release, a new
     /// texture over its memory or a remap of it.
     #[test]

@@ -283,7 +283,7 @@ impl FrameRing {
         self.last_since(out, 0)
     }
 
-    /// As [`FrameRing::last`], of the frames noted after the `since`th only
+    /// The newest frames, as many as `out` holds, of those noted after the `since`th only
     /// (the count [`FrameRing::count`] gave then).
     pub(crate) fn last_since(&self, out: &mut [u32], since: u64) -> usize {
         let head = self.head.load(Acquire);
@@ -296,7 +296,7 @@ impl FrameRing {
     }
 }
 
-/// What the snapshot holds (each a number; see [`lines`] for how each reads).
+/// What the snapshot holds, each a number.
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(crate) enum F {
@@ -652,7 +652,6 @@ fn sample(source: &Source, history: &mut History) {
     let epoch = *EPOCH.get_or_init(std::time::Instant::now);
     let (user, kernel) = crate::framelog::process_times();
     // Under vk the card's idle time is counted by the submitter's watcher.
-    #[cfg(feature = "vk")]
     crate::frame_line::vk_card_idle_sync();
     let point = Point {
         at_us: epoch.elapsed().as_micros() as u64,
@@ -765,7 +764,6 @@ fn sample(source: &Source, history: &mut History) {
 /// Microseconds the card executed work of ours since the start, from GPU
 /// timestamps (vk `submit_busy`); `None` where that count does not run.
 fn card_exec_us() -> Option<u64> {
-    #[cfg(feature = "vk")]
     if victory_vk::submit_busy::active() {
         return Some(victory_vk::submit_busy::card_exec_ns() / 1000);
     }
@@ -788,11 +786,11 @@ pub(crate) fn hitches(lengths: &[u32], window_us: u64) -> (u32, u32) {
 
 /// Compute dispatches the title has recorded (vk; 0 without it).
 fn dispatches_total() -> u64 {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         crate::vklist::dispatches()
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         0
     }
@@ -801,11 +799,11 @@ fn dispatches_total() -> u64 {
 /// Bytes of streamed texture levels the engine has had read into our memory
 /// (vk with the engine hooks; 0 without).
 fn tex_bytes_total() -> u64 {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         crate::vk_tex::mips::read_bytes_total()
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         0
     }
@@ -814,11 +812,11 @@ fn tex_bytes_total() -> u64 {
 /// Pipeline compile jobs queued or being made (`last` when the pool's lock is
 /// busy just now), and jobs finished so far (vk; zeros without it).
 fn compile_load(last: usize) -> (usize, u64) {
-    #[cfg(all(windows, feature = "vk"))]
+    #[cfg(windows)]
     {
         crate::vkpipe::compile_load(last)
     }
-    #[cfg(not(all(windows, feature = "vk")))]
+    #[cfg(not(windows))]
     {
         let _ = last;
         (0, 0)
@@ -831,8 +829,8 @@ fn compile_load(last: usize) -> (usize, u64) {
 /// use of the heaps that are not device-local, as D3D12's non-local
 /// segment is. Also what the bench's memory maxima read.
 pub(crate) fn video_memory() -> [u64; 4] {
-    #[cfg(all(windows, feature = "vk"))]
-    if crate::backend::selected() == crate::backend::Backend::Vk {
+    #[cfg(windows)]
+    if crate::backend::on() {
         let (used, budget, shared) = crate::vklist::flip::vram_bytes();
         return [budget, used, 0, shared];
     }

@@ -27,14 +27,12 @@ pub enum Phase {
     CleanUp,
     /// The module written as a DXIL container.
     Dxil,
-    /// DXC's passes over that container, and the validator.
-    DxilOpt,
     /// The module written as SPIR-V.
     Spirv,
 }
 
 /// How many [`Phase`]s there are.
-pub const PHASES: usize = 11;
+pub const PHASES: usize = 10;
 
 /// The phases' names, by number.
 pub const NAMES: [&str; PHASES] = [
@@ -47,7 +45,6 @@ pub const NAMES: [&str; PHASES] = [
     "lower",
     "clean-up",
     "dxil",
-    "dxil-opt",
     "spirv",
 ];
 

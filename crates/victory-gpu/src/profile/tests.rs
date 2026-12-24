@@ -573,6 +573,55 @@ fn a_tree_keeps_each_call_site_once() {
     assert_eq!(tree.place(&[3, 2, 1], true, false), a);
 }
 
+/// The roles the hooks give: a thread is followed as submitting or as
+/// recording once it has done so often enough.
+#[test]
+fn serial_threads_are_followed_by_what_they_were_seen_doing() {
+    STATE.store(ON, Relaxed);
+    let stop = Arc::new(AtomicBool::new(false));
+    // A thread that does `submits` submissions and `calls` list calls, then
+    // waits: its id once it has done them.
+    let does = |submits: u64, calls: u64| {
+        let stop = stop.clone();
+        let (said, hears) = mpsc::channel();
+        let running = std::thread::spawn(move || {
+            (0..submits).for_each(|_| seen(Seen::Submit));
+            (0..calls).for_each(|_| seen(Seen::Record));
+            // SAFETY: a plain query.
+            said.send(unsafe { GetCurrentThreadId() }).unwrap();
+            profile_test_sleeps(&stop);
+        });
+        (hears.recv().unwrap(), running)
+    };
+    // One that submits is a submitting thread whatever it records; one that
+    // did either only now and then is neither.
+    let (submits, a) = does(SUBMITS, LIST_CALLS);
+    let (records, b) = does(1, LIST_CALLS);
+    let (neither, c) = does(SUBMITS - 1, LIST_CALLS - 1);
+    let mut settings = config(1000);
+    settings.busy = 0;
+    let mut sampler = Sampler::new(settings);
+    sampler.rescan();
+    let role_of = |id: u32| sampler.threads.iter().find(|t| t.id == id).map(|t| t.role);
+    assert_eq!(role_of(submits), Some(Role::Submit));
+    assert_eq!(role_of(records), Some(Role::Record));
+    assert_eq!(role_of(neither), None);
+    // A thread that ends is no longer looked at, and its place is free.
+    stop.store(true, Relaxed);
+    for running in [a, b, c] {
+        running.join().unwrap();
+    }
+    sampler.rescan();
+    sampler.rescan();
+    let ours = |t: &Thread| t.id == submits || t.id == records;
+    assert!(sampler.threads.iter().all(|t| !ours(t) || !t.alive));
+    assert!(KNOWN_THREADS.iter().all(|k| {
+        let id = k.thread.load(Relaxed);
+        id != submits && id != records
+    }));
+    STATE.store(OFF, Relaxed);
+}
+
 /// The sampler's own thread, as the game runs it: it finds a worker by
 /// its name and a busy thread by its work, and writes the report and the
 /// stacks file when its time is up.

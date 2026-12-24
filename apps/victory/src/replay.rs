@@ -1,5 +1,5 @@
 //! `victory replay <file.vtrace>`: runs a capture's frames again in a loop
-//! on the vk backend, without the game (`victory_gpu::trace`).
+//! without the game (`victory_gpu::trace`).
 
 use std::path::Path;
 
@@ -10,11 +10,6 @@ pub fn run(trace: &Path, loops: u32, warm: u32, headless: bool) -> Result<()> {
     use victory_hle::modules::xmem::trace as xt;
     if std::env::var_os("VICTORY_TRACE_OUT").is_some() {
         anyhow::bail!("unset VICTORY_TRACE_OUT: a replay does not capture");
-    }
-    if std::env::var("VICTORY_BACKEND").as_deref() != Ok("vk") {
-        anyhow::bail!(
-            "set VICTORY_BACKEND=vk (traces are captured and replayed on the vk backend)"
-        );
     }
     // The caches, as `victory run` sets them (shaders, pipelines, and the
     // shader containers the trace names by hash).
