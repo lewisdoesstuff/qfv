@@ -279,9 +279,11 @@ fn gpu_vk_copied_descriptors_follow_their_sources() {
 // watch, not the untracked warning; the ranges the watch reports are read
 // after the take and their records mirrored; a range outside the heap is
 // cut to it. On the old code the heap was untracked and nothing mirrored.
+// The counters are the host's own, so the card decodes no records here (it
+// does by default where the CPU maps the view heap in card memory: ReBAR).
 #[test]
 fn gpu_vk_a_heap_the_kernel_cannot_watch_is_synced_from_the_engines_cpu_watch() {
-    if !in_vk() {
+    if !in_vk_with(&[("VICTORY_VK_GPU_DESC_XLAT", "0")]) {
         return;
     }
     let b = backend();
@@ -348,6 +350,46 @@ fn gpu_vk_a_heap_the_kernel_cannot_watch_is_synced_from_the_engines_cpu_watch() 
     let before = counts();
     crate::descriptor::sync_heaps();
     assert_eq!(since(before).raw_slots, 0);
+
+    drop((views, cpu));
+    victory_vk::platform::host_free(mem);
+    vvl_clean();
+}
+
+// The same second look where the card decodes the records: the sync's older
+// record and the view the title made meanwhile are both staged for the card,
+// and the slot shows the newer one once the batch has run.
+#[test]
+fn gpu_vk_a_view_made_during_the_sync_is_the_one_the_card_decodes_last() {
+    if !in_vk_with(&[("VICTORY_VK_GPU_DESC_XLAT", "force")]) {
+        return;
+    }
+    let b = backend();
+    let mem = victory_vk::platform::host_alloc(MIB, false).expect("heap memory");
+    let views = make_heap(0, 256, true, Some(mem.ptr as usize));
+    let cpu = make_heap(0, 16, false, None);
+    let data = (title() + 0x60000) as u64;
+    let slot_at = views.handle(50) as u64;
+    let write_and_tell = |at: u64| {
+        create_cbv(cpu.handle(0), at, 256);
+        write_raw(views.handle(50), record_at(cpu.handle(0)));
+        let page = Range::new(slot_at & !0xfff, 0x1000);
+        INJECTED_CPU_WRITES.lock().unwrap().push(page);
+    };
+    let owned = || arch_a::gpu_owned(b, 50);
+    write_and_tell(data);
+    run_an_empty_list();
+    assert!(owned(), "the card decodes this slot");
+    shows_buffer(b, 50, NullKind::Uniform, (data, 256));
+
+    let (fifty, newer) = (views.handle(50), data + 0x1000);
+    *crate::descriptor::MEANWHILE.lock().unwrap() =
+        Some(Box::new(move || create_cbv(fifty, newer, 256)));
+    write_and_tell(data + 0x2000);
+    run_an_empty_list();
+    assert!(crate::descriptor::MEANWHILE.lock().unwrap().is_none());
+    assert!(owned());
+    shows_buffer(b, 50, NullKind::Uniform, (newer, 256));
 
     drop((views, cpu));
     victory_vk::platform::host_free(mem);
