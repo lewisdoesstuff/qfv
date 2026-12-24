@@ -22,7 +22,9 @@ frame over all threads; 12 are 1 ms of a frame on a 5600X.
 
 ### Tiers: less detail for speed
 
-These are off by default.
+These are off by default. All of them together went in and ran through one short
+drive. An earlier run with them lost the device, with the signature of a fault
+that also happens without them. What they gain has not been measured.
 
 | Switch | Example | What changes |
 |---|---|---|
