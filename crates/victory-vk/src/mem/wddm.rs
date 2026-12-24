@@ -347,19 +347,46 @@ impl Pace {
     }
 }
 
-/// `VICTORY_VK_SPIKE_TEST=<start s>:<MB>:<hold s>[,...]` (tests; off): card
+/// The spike test's memory that no usage figure of ours counts (0 without the
+/// test): it stands for the driver's own, and makes the playtest's state of
+/// 12-23, a full card with usage under the budget.
+pub(super) fn hidden() -> u64 {
+    HIDDEN.load(Relaxed)
+}
+
+static HIDDEN: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_VK_SPIKE_TEST=<start s>:<MB>:<hold s>[h][,...]` (tests; off): card
 /// memory of the highest priority taken `start` seconds after the backend
 /// was made and given back `hold` seconds later: a cutscene's spike, at
 /// will. Several may overlap (one that goes soon and one that stays leave
 /// the card with little room). With the recovery off the watch still runs then, and only says what
 /// it sees.
-fn spikes(v: &str) -> Vec<(u64, u64, u64)> {
+///
+/// With an `h` the memory is [`hidden`].
+fn spikes(v: &str) -> Vec<Spike> {
     v.split(',')
         .filter_map(|s| {
+            let s = s.trim();
+            let (s, hidden) = s.strip_suffix('h').map_or((s, false), |s| (s, true));
             let mut n = s.split(':').map(|x| x.trim().parse::<u64>().ok());
-            Some((n.next()??, n.next()??, n.next()??))
+            Some(Spike {
+                start: n.next()??,
+                mb: n.next()??,
+                hold: n.next()??,
+                hidden,
+            })
         })
         .collect()
+}
+
+/// One spike of the test: seconds and MB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Spike {
+    start: u64,
+    mb: u64,
+    hold: u64,
+    hidden: bool,
 }
 
 /// The watch thread; stopped and joined when dropped (before the submitter
@@ -441,10 +468,10 @@ struct Worker {
     pace: Pace,
     /// When the demotion in progress was first seen, and its most bytes.
     since: Option<(Instant, u64)>,
-    spikes: Vec<(u64, u64, u64)>,
+    spikes: Vec<Spike>,
     /// The spike test's memory, each with when it goes (seconds since
-    /// `began`).
-    held: Vec<(u64, Vec<crate::device::Buf>)>,
+    /// `began`) and its [`hidden`] bytes.
+    held: Vec<(u64, u64, Vec<crate::device::Buf>)>,
     began: Instant,
 }
 
@@ -781,9 +808,14 @@ impl Worker {
         while let Some(i) = self
             .spikes
             .iter()
-            .position(|&(start, _, hold)| (start..start + hold).contains(&at))
+            .position(|s| (s.start..s.start + s.hold).contains(&at))
         {
-            let (start, mb, hold) = self.spikes.remove(i);
+            let Spike {
+                start,
+                mb,
+                hold,
+                hidden,
+            } = self.spikes.remove(i);
             let mut held = Vec::new();
             for _ in 0..mb.div_ceil(64) {
                 match self.dev.buffer(
@@ -798,6 +830,7 @@ impl Worker {
             tracing::warn!(
                 mb = held.len() * 64,
                 hold_s = hold,
+                hidden,
                 "vk spike test: card memory taken (VICTORY_VK_SPIKE_TEST)"
             );
             let r = self.submit.run_item(
@@ -814,13 +847,20 @@ impl Worker {
             if let Ok(e) = r {
                 let _ = self.submit.wait_epoch(e, WAIT_NS);
             }
-            self.held.push((start + hold, held));
+            let bytes = if hidden {
+                held.len() as u64 * 64 * MB
+            } else {
+                0
+            };
+            HIDDEN.fetch_add(bytes, Relaxed);
+            self.held.push((start + hold, bytes, held));
         }
     }
 
     /// Gives back the spikes whose time is up at `at` seconds.
     fn spike_end(&mut self, at: u64) {
-        for (_, held) in self.held.extract_if(.., |h| at >= h.0) {
+        for (_, bytes, held) in self.held.extract_if(.., |h| at >= h.0) {
+            HIDDEN.fetch_sub(bytes, Relaxed);
             tracing::warn!(
                 mb = held.len() * 64,
                 "vk spike test: card memory given back"
@@ -1332,8 +1372,18 @@ pub(super) mod tests {
 
     #[test]
     fn vk_cpu_spill_spike_test_switch() {
-        assert_eq!(spikes("120:2048:20"), vec![(120, 2048, 20)]);
-        assert_eq!(spikes("1:2:3, 4:5:6"), vec![(1, 2, 3), (4, 5, 6)]);
+        let s = |start, mb, hold, hidden| Spike {
+            start,
+            mb,
+            hold,
+            hidden,
+        };
+        assert_eq!(spikes("120:2048:20"), vec![s(120, 2048, 20, false)]);
+        assert_eq!(
+            spikes("1:2:3, 4:5:6h"),
+            vec![s(1, 2, 3, false), s(4, 5, 6, true)]
+        );
+        assert_eq!(hidden(), 0);
         assert!(spikes("").is_empty());
         assert!(spikes("5:x:1").is_empty());
     }

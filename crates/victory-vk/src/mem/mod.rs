@@ -320,6 +320,7 @@ pub(crate) fn usage(dev: &Device) -> victory_mem::Budget {
             out.host_usage += mb.heap_usage[i];
         }
     }
+    out.device_usage = out.device_usage.saturating_sub(wddm::hidden());
     out
 }
 
@@ -476,6 +477,7 @@ pub fn budget_fast(dev: &Device) -> victory_mem::Budget {
             out.device_usage += mb.heap_usage[i];
         }
     }
+    out.device_usage = out.device_usage.saturating_sub(wddm::hidden());
     let os = OS_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
     if os > 0 {
         out.device_budget = if out.device_budget == 0 {
