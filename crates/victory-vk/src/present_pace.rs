@@ -7,9 +7,9 @@
 //! the flip before it plus the cap's interval. Flips are shown a little after
 //! they are ready, the *goal* below, so that one a few ms late still makes
 //! its turn. The goal follows how late frames come, and no flip is held longer
-//! than [`HOLD_MOST`]. The title runs one flip ahead meanwhile
-//! (`Swapchain::present_ahead`), so a held flip does not hold the card's next
-//! work.
+//! than half the interval ([`hold_most`]). The title runs one flip ahead
+//! meanwhile (`Swapchain::present_ahead`), so a held flip does not hold the
+//! card's next work.
 //!
 //! **Only with a cap, and only while frames reach it** ([`Rate`]). Without
 //! one, holding each flip for the average interval made the presents twice as
@@ -42,10 +42,19 @@ const GOAL_STEP: f64 = MS;
 const GOAL_START: f64 = 2.0 * MS;
 const GOAL_LEAST: f64 = 0.3 * MS;
 const GOAL_MOST: f64 = 3.0 * MS;
-/// The longest a flip is held.
-pub const HOLD_MOST: u64 = 6_000_000;
 /// Frames this far apart are a stop (loading, a menu), not a pace.
 const STOP: f64 = 250.0 * MS;
+
+/// The longest a flip is held, of a cap's `interval`: half of it.
+///
+/// The title's flips come anywhere in their slots: in a drive at 30 fps two in
+/// five came over 5% early (run 2598), and with 6 ms at most many went out
+/// early still. Replayed, the mean step from one interval to the next is 7.7 ms
+/// unheld, 4.6 with 6 ms, 2.8 with half the interval (9.7 ms held on average);
+/// at the house 0.4 and 0.2 (4.2 and 5.2 ms held).
+pub fn hold_most(interval: u64) -> u64 {
+    interval / 2
+}
 
 /// The schedule of the flips. Times are ns on one clock.
 #[derive(Debug)]
@@ -73,7 +82,7 @@ impl Pacer {
     }
 
     /// A flip is ready at `ready`: when it is due (never sooner than that,
-    /// never more than [`HOLD_MOST`] later), `interval` after the last.
+    /// never more than [`hold_most`] later), `interval` after the last.
     pub fn due(&mut self, ready: u64, interval: u64) -> u64 {
         let (now, step) = (ready as f64, interval as f64);
         if self.due == 0.0 || !(0.0..STOP).contains(&(now - self.ready)) {
@@ -92,7 +101,7 @@ impl Pacer {
             now
         } else {
             self.goal -= GOAL_STEP * MISSES;
-            turn.min(now + HOLD_MOST as f64)
+            turn.min(now + hold_most(interval) as f64)
         };
         self.goal = self
             .goal
@@ -261,7 +270,7 @@ mod tests {
         assert!(is.step_p90 < 0.06 && is.step_mean < 0.03, "{is}");
         assert!(of(&ready).step_mean > 0.6);
         for (r, s) in ready.iter().zip(&sent) {
-            assert!(s >= r && s - r <= HOLD_MOST, "held {} ns", s - r);
+            assert!(s >= r && s - r <= hold_most(CAP), "held {} ns", s - r);
         }
     }
 
@@ -289,7 +298,7 @@ mod tests {
         // One the card had queued behind it: spread out, but not held past
         // the limit.
         t += 5_000_000;
-        assert_eq!(p.due(t, CAP), t + HOLD_MOST);
+        assert_eq!(p.due(t, CAP), t + hold_most(CAP));
         // A stop: a fresh start.
         t += 3_000_000_000;
         assert_eq!(p.due(t, CAP), t);
