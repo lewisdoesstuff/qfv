@@ -172,9 +172,9 @@ pub fn run(o: Options) -> Result<()> {
     run_vk(&o, &cfg, &dir)
 }
 
-/// The shipped graphics PSO book in `presets/shaders/` beside the exe:
-/// used by `--all-graphics` (and library priming) when the cache does not
-/// have its own recorded `vk-created.txt` yet.
+/// The shipped graphics PSO book in `presets/shaders/` beside the exe: read by
+/// `--all-graphics` (and library priming) beside the cache's own recorded
+/// `vk-created.txt`, which holds only what this PC's runs created.
 pub const SHIPPED_BOOK: &str = "pso-book-vk.txt.gz";
 
 /// The shipped graphics PSO book beside `exe_dir` (`presets/shaders/`,
@@ -190,8 +190,7 @@ pub fn shipped_book(exe_dir: &Path) -> Option<PathBuf> {
 /// The lists to read: the `--list`s, else the runs' record. With
 /// `--all-compute` the record and the list of what the game dispatched too,
 /// where there are such (it needs neither). Then, with `--all-graphics`, the
-/// PSO book (the cache's recorded `vk-created.txt`, or the shipped book beside
-/// the exe) when there is one.
+/// PSO books ([`books_for`]) there are.
 #[cfg(test)]
 fn list_files(o: &Options, dir: &Path) -> Vec<PathBuf> {
     list_files_in(o, dir, None)
@@ -211,7 +210,7 @@ fn list_files_in(o: &Options, dir: &Path, exe_dir: Option<&Path>) -> Vec<PathBuf
         add(ours(vk_list::USED_FILE));
     }
     if o.all_graphics {
-        add(book_for(dir, exe_dir));
+        books_for(dir, exe_dir).into_iter().for_each(&mut add);
     }
     if o.lists.is_empty() && !o.all_compute {
         // Named even where it is missing: the warm says so.
@@ -226,14 +225,30 @@ fn book_path(dir: &Path) -> PathBuf {
         .join(victory_gpu::pipeline::vk_list::CREATED_FILE)
 }
 
-/// The PSO book to read: the cache's own non-empty `vk-created.txt` first,
-/// else the shipped book beside `exe_dir`, else the cache path.
-fn book_for(dir: &Path, exe_dir: Option<&Path>) -> PathBuf {
+/// The PSO books to read: the cache's own `vk-created.txt`, then the shipped
+/// book beside `exe_dir`, each where it is and not empty (the queue takes a
+/// record of both once). The cache path if there is neither.
+///
+/// Both, not the first there is: a short run records a short book, and with
+/// that one alone a warm of "everything" left most of the game out.
+fn books_for(dir: &Path, exe_dir: Option<&Path>) -> Vec<PathBuf> {
     let recorded = book_path(dir);
-    if std::fs::metadata(&recorded).is_ok_and(|m| m.is_file() && m.len() > 0) {
-        return recorded;
+    let own = std::fs::metadata(&recorded).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let mut books: Vec<PathBuf> = own.then(|| recorded.clone()).into_iter().collect();
+    books.extend(exe_dir.and_then(shipped_book));
+    if books.is_empty() {
+        books.push(recorded);
     }
-    exe_dir.and_then(shipped_book).unwrap_or(recorded)
+    books
+}
+
+/// The text of every one of `books` that reads, one after the other.
+fn read_books(books: &[PathBuf]) -> Option<String> {
+    let texts: Vec<String> = books
+        .iter()
+        .filter_map(|b| victory_gpu::pipeline::vk_list::read(b).ok())
+        .collect();
+    (!texts.is_empty()).then(|| texts.join("\n"))
 }
 
 fn file_name(p: &Path) -> String {
@@ -255,7 +270,7 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    let book = book_for(dir, exe_dir.as_deref());
+    let books = books_for(dir, exe_dir.as_deref());
     let mut stock = vk_list::Stock::new(&containers);
     let mut lists = Vec::new();
     let mut wanted = std::collections::BTreeSet::new();
@@ -277,7 +292,7 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
         // (whose records are all in the core as they are) has a core.
         let used = vk_list::proves_use(&text);
         let named = |name: &str| same_dir(&file, &dir.join("vk").join(name));
-        let is_book = same_dir(&file, &book) || named(vk_list::CREATED_FILE);
+        let is_book = books.iter().any(|b| same_dir(&file, b)) || named(vk_list::CREATED_FILE);
         let core = if is_book || named(vk_list::USED_FILE) {
             0
         } else {
@@ -341,7 +356,7 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     }
     // A child's list is a queue already.
     if !o.journal && std::env::var("VICTORY_VK_WARM_PRIME").map_or(true, |v| v.trim() != "0") {
-        q.plan_libraries(&|| vk_list::read(&book).ok(), &bad);
+        q.plan_libraries(&|| read_books(&books), &bad);
     }
     if q.bad > 0 {
         say!(
@@ -896,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn all_graphics_falls_back_to_shipped_pso_book() {
+    fn all_graphics_reads_the_recorded_and_the_shipped_pso_book() {
         let cache = test_dir("book-cache");
         let exe = test_dir("book-exe");
         let vk = cache.path().join("vk");
@@ -917,18 +932,67 @@ mod tests {
             vec![shipped.clone()]
         );
 
-        // Once the cache records its own non-empty vk-created.txt, it wins.
+        // An empty record adds nothing; one of a short run comes first and
+        // hides nothing of the shipped book.
         let recorded = vk.join("vk-created.txt");
         std::fs::write(&recorded, b"").unwrap();
         assert_eq!(
             list_files_in(&options(true, true, &[]), cache.path(), Some(exe.path())),
-            vec![shipped]
+            vec![shipped.clone()]
         );
         std::fs::write(&recorded, b"p\tvertex:fedcba9876543210\n").unwrap();
         assert_eq!(
             list_files_in(&options(true, true, &[]), cache.path(), Some(exe.path())),
+            vec![recorded.clone(), shipped.clone()]
+        );
+        // Without a shipped book, or `--all-graphics`, as ever.
+        assert_eq!(
+            list_files_in(&options(true, true, &[]), cache.path(), None),
             vec![recorded]
         );
+        assert!(
+            list_files_in(&options(true, false, &[]), cache.path(), Some(exe.path())).is_empty()
+        );
+    }
+
+    /// The queue of a short recorded book and the shipped one: every record of
+    /// both, each once.
+    #[test]
+    fn a_short_recorded_book_and_the_shipped_one_make_one_queue() {
+        use victory_gpu::pipeline::vk_list;
+        let cache = test_dir("books-cache");
+        let exe = test_dir("books-exe");
+        let vk = cache.path().join("vk");
+        let presets = exe.path().join("presets").join("shaders");
+        std::fs::create_dir_all(&vk).unwrap();
+        std::fs::create_dir_all(&presets).unwrap();
+        let p = |n: u32| format!("p\tvertex:{n:016x},pixel:{n:016x}\t00");
+        let text = |ns: &[u32]| ns.iter().map(|&n| p(n) + "\n").collect::<String>();
+        // (The unpacked name; no newline at its end.)
+        let shipped = presets.join(SHIPPED_BOOK.trim_end_matches(".gz"));
+        std::fs::write(shipped, text(&[1, 2, 3, 4]).trim_end()).unwrap();
+        std::fs::write(vk.join(vk_list::CREATED_FILE), text(&[9, 3])).unwrap();
+
+        let books = books_for(cache.path(), Some(exe.path()));
+        let lists: Vec<queue::List> = books
+            .iter()
+            .map(|b| queue::List {
+                name: file_name(b),
+                records: vk_list::records(&vk_list::read(b).unwrap())
+                    .map(str::to_owned)
+                    .collect(),
+                core: 0,
+                used: false,
+            })
+            .collect();
+        let none = std::collections::HashSet::new();
+        let q = queue::build(&lists, &Default::default(), true, &none, None, &|_| 0);
+        assert_eq!(q.records, [9, 3, 1, 2, 4].map(p));
+        assert_eq!((q.core, q.repeats), (0, 1));
+        // The libraries' source has both too.
+        let both = read_books(&books).unwrap();
+        assert_eq!(vk_list::records(&both).count(), 6);
+        assert_eq!(read_books(&[vk.join("none.txt")]), None);
     }
 
     #[test]

@@ -1884,7 +1884,7 @@ impl CompilePool {
             } else {
                 format!("vk-pipeline-{i}")
             };
-            let spawned = std::thread::Builder::new().name(name).spawn(move || {
+            let spawned = compile_thread(name).spawn(move || {
                 // Wave 35: background shader compilers at BELOW_NORMAL (-1) like D3D12
                 // so they don't starve render/sync threads; urgent worker at ABOVE_NORMAL (+1).
                 // W39-2: a general worker is raised while it runs a
@@ -2447,6 +2447,18 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// Compile jobs finished so far ([`FINISHED`]).
 pub fn jobs_finished() -> u64 {
     FINISHED.load(Ordering::Relaxed)
+}
+
+/// The stack of a thread that compiles pipelines. The driver's compiler runs on
+/// it and recurses with the shader's nesting, how deep is not ours to know; an
+/// overflow of Rust's default 2 MiB ends the process without a word. Address
+/// space only: a page is committed when the stack first reaches it.
+const COMPILE_STACK: usize = 64 << 20;
+
+fn compile_thread(name: String) -> std::thread::Builder {
+    std::thread::Builder::new()
+        .name(name)
+        .stack_size(COMPILE_STACK)
 }
 
 fn worker(sh: Arc<Shared>, urgent_only: bool) {
@@ -4069,6 +4081,25 @@ mod hurry_tests {
 
     // W39-2 (run 2339: 1,423 evictions mid-cutscene at 1200): the code
     // default is the launcher's 18000; the variable still sets it.
+    /// A compile thread has room for a compiler that recurses far past the
+    /// default 2 MiB.
+    #[test]
+    fn vk_cpu_a_compile_thread_has_a_deep_stack() {
+        fn deep(levels: usize) -> usize {
+            let frame = std::hint::black_box([levels as u8; 4096]);
+            if levels == 0 {
+                return 0;
+            }
+            deep(levels - 1) + usize::from(frame[levels % 4096] == levels as u8)
+        }
+        // 16 MiB of frames at the least (a debug build's are larger).
+        const LEVELS: usize = (16 << 20) / 4096;
+        let thread = compile_thread("vk-pipeline-test".into())
+            .spawn(|| deep(LEVELS))
+            .unwrap();
+        assert_eq!(thread.join().unwrap(), LEVELS);
+    }
+
     #[test]
     fn vk_cpu_evict_frames_default_is_18000() {
         assert_eq!(EVICT_FRAMES_DEFAULT, 18_000);
