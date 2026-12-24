@@ -22,6 +22,26 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+/// Told of each texture that has landed whole, before anybody reads it: its
+/// title address and its bytes in the title's layout.
+static ON_LANDED: OnceLock<fn(usize, &[u8])> = OnceLock::new();
+
+/// Sets the one listener of landings (victory-loader's wave heights). Before
+/// the title runs.
+pub fn on_landed(listener: fn(usize, &[u8])) {
+    let _ = ON_LANDED.set(listener);
+}
+
+/// The texture at `at`, `len` bytes, landed from `tiled` in these `runs`.
+pub(crate) fn landed(at: u64, len: u64, tiled: &[u8], runs: &[(usize, usize)]) {
+    if let Some(listener) = ON_LANDED.get()
+        && let Some(bytes) = tiled.get(..len as usize)
+        && runs == [(0, bytes.len())]
+    {
+        listener(at as usize, bytes);
+    }
+}
+
 /// The kinds copied back: (width, height, format).
 fn kinds() -> &'static [(u64, u32, u32)] {
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
@@ -227,6 +247,26 @@ pub(crate) fn remapped(at: usize, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The listener hears of a texture that landed whole, and of no other.
+    #[test]
+    fn a_landing_is_told_only_when_it_is_whole() {
+        static HEARD: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+        // An address no other test lands at.
+        const AT: usize = 0x7E57_0000;
+        on_landed(|at, bytes| {
+            if at == AT {
+                HEARD.lock().unwrap().push((at, bytes.len()));
+            }
+        });
+        // The buffer is longer than the texture: it is used again and again.
+        let tiled = [0u8; 100];
+        landed(AT as u64, 64, &tiled, &[(0, 64)]);
+        landed(AT as u64, 64, &tiled, &[(0, 32), (48, 16)]);
+        landed(AT as u64, 64, &tiled, &[(0, 32)]);
+        landed(AT as u64, 128, &tiled, &[(0, 128)]);
+        assert_eq!(*HEARD.lock().unwrap(), [(AT, 64)]);
+    }
 
     /// `VICTORY_TEXTURE_BACK`: unset is the water's four outside tests, `1`
     /// the same, `0` none, a list its kinds (malformed entries dropped).

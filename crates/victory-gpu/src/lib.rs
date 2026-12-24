@@ -618,6 +618,7 @@ mod vk_root_cbv_stats;
 #[cfg(windows)]
 mod texback;
 #[cfg(windows)]
+pub use texback::on_landed as on_texture_landed;
 mod vk_texback;
 // The title's pipeline states as Vulkan pipelines (`vkpipe::graphics` is what
 // the recorder asks).
