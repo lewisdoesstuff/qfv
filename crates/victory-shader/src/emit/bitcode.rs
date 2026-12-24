@@ -240,6 +240,10 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// What instructions made now are made for, and what those so far were: the byte offset of a
+    /// console instruction plus one, or 0 (the translation's own). See [`Module::origin`].
+    pub(crate) making_for: u32,
+    origins: Vec<u32>,
     /// Joins whose loops are to stay whole ([`Module::whole_loop`]).
     whole: std::collections::HashSet<u32>,
 }
@@ -486,9 +490,22 @@ impl Module {
         }
     }
 
+    fn note_origin(&mut self, i: u32) {
+        if self.making_for != 0 {
+            self.origins.resize(i as usize, 0);
+            self.origins.push(self.making_for);
+        }
+    }
+
+    /// The console instruction that instruction `i` was made for: its byte offset plus one, or 0.
+    pub(crate) fn origin(&self, i: u32) -> u32 {
+        self.origins.get(i as usize).copied().unwrap_or(0)
+    }
+
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
+        self.note_origin(i);
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -552,6 +569,7 @@ impl Module {
             ty,
             op: Op::Phi(Vec::new()),
         });
+        self.note_origin(i);
         self.blocks[block].phis.push(i);
         V::Inst(i)
     }

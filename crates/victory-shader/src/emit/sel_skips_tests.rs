@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use super::sel_skips;
-use super::validator;
+use super::test_host::check_spirv;
 use super::wave64_tests::{lowered, native};
 use crate::{ir, structure};
 
@@ -57,12 +57,9 @@ fn run(body: &[u32]) -> (ir::Program, Vec<usize>, usize, usize) {
     })
     .expect("a selective form translates");
     let q = ir::without_skips_at(&p, &out).expect("a skip left out");
-    // still a structured program, and DXIL the validator takes (when it is present)
+    // still a structured program, with valid SPIR-V
     structure::structure(&q).expect("structure");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.0.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+    check_spirv(&shader.0);
     let deep = ir::without_skips(&p, true).expect("the deep form");
     (p, out, execz_blocks(&q).len(), execz_blocks(&deep).len())
 }

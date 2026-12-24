@@ -13,17 +13,17 @@ use crate::emit::bitcode::{Attr, Bin, Term};
 use crate::emit::shader::{SLOT_RECORDS, SLOT_STRIDES, Shader, VT_DESC_BASE, VT_DESC_END};
 
 /// The vk host's null slot (`victory_vk::desc::NULL_VIEW_SLOT`).
-const NULL: u32 = 1_245_184;
+pub(super) const NULL: u32 = 1_245_184;
 
 const OP_CONSTANT: u32 = 43;
 const OP_EXT_INST: u32 = 12;
 const OP_ATOMIC_I_ADD: u32 = 234;
 
 /// The switches in this thread while it lives.
-struct Switches;
+pub(super) struct Switches;
 
 impl Switches {
-    fn set(views: bool, verify: bool) -> Self {
+    pub(super) fn set(views: bool, verify: bool) -> Self {
         TEST_VIEWS.with(|c| c.set(views));
         TEST_VERIFY.with(|c| c.set(verify));
         Switches
@@ -62,7 +62,7 @@ fn has_constant(words: &[u32], v: u32) -> bool {
 }
 
 /// GLSL.std.450 `UMin`s whose second operand is the constant `limit`.
-fn umins_to(words: &[u32], limit: u32) -> usize {
+pub(super) fn umins_to(words: &[u32], limit: u32) -> usize {
     let all = insts(words);
     let ids: Vec<u32> = all
         .iter()
@@ -132,7 +132,8 @@ fn program(views: bool, verify: bool, limit: u32) -> Vec<u32> {
         view_heap_limit: limit,
         ..SpirvLayout::default()
     };
-    let words = emit_shader(&mut s, &layout).unwrap_or_else(|e| panic!("emit_shader: {e}"));
+    let words = crate::ssa::before_passes(|| emit_shader(&mut s, &layout))
+        .unwrap_or_else(|e| panic!("emit_shader: {e}"));
     validate_spirv_structure(&words).unwrap_or_else(|e| panic!("invalid SPIR-V: {e}"));
     words
 }

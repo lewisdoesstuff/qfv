@@ -17,6 +17,12 @@
 //! together stays exact (a pair whose only barrier was one dropped earlier is in the epochs of
 //! the next one checked).
 //!
+//! **Wave barriers** ([`SYNC_WAVE`], always judged so, whatever the switch) stand before the LDS
+//! accesses of a program whose group is one wave (`WaveLds` in `lower/regions.rs`). One in code
+//! every lane runs orders all accesses, as a group barrier does. One in a lane branch
+//! ([`SYNC_WAVE_PART`]) orders only those of the lanes that are there: it ends no other barrier's
+//! epoch, but for the part of its own block next to it, which the same lanes run.
+//!
 //! Barriers with a UAV fence (the title's, in a program that writes UAVs) or without the wait
 //! are never dropped; they still end an epoch when they wait and fence shared memory.
 //! Pointers whose array is not known (a join or select of pointers) conflict with every
@@ -29,6 +35,11 @@ use super::{Const, Module, Op, V, successors};
 
 /// The barrier mode the pass drops: wait for the group, shared-memory fence, nothing else.
 pub(crate) const SYNC_SHARED: i64 = 1 | 8;
+/// The mode of a wave barrier that every lane comes to: the subgroup waits, with the
+/// shared-memory fence.
+pub(crate) const SYNC_WAVE: i64 = 16 | 8;
+/// The mode of one in code only some lanes run: those wait for each other.
+pub(crate) const SYNC_WAVE_PART: i64 = 32 | SYNC_WAVE;
 
 #[cfg(test)]
 thread_local! {
@@ -47,8 +58,11 @@ enum Space {
 enum Event {
     /// An access: its array, its element where that is a constant, whether it writes.
     Access(Space, Option<i64>, bool),
-    /// A barrier that orders shared memory (by instruction), droppable or not.
+    /// A barrier that orders shared memory (by instruction), droppable or not, for the whole
+    /// group.
     Stop(u32),
+    /// One for the lanes that are there ([`SYNC_WAVE_PART`]).
+    Part(u32),
 }
 
 /// The accesses of one array in an epoch: (read, written) at elements not known, at each
@@ -246,9 +260,9 @@ impl Module {
         Some((Space::Unknown, None))
     }
 
-    /// Drops the group barriers that order no shared-memory access (see the module doc), and
-    /// gives how many it dropped.
-    pub(crate) fn prune_barriers(&mut self) -> usize {
+    /// Drops the wave barriers, and with `group` the group barriers, that order no
+    /// shared-memory access (see the module doc), and gives how many it dropped.
+    pub(crate) fn prune_barriers(&mut self, group: bool) -> usize {
         let n = self.blocks.len();
         if n == 0 {
             return 0;
@@ -288,13 +302,18 @@ impl Module {
                     }
                     continue;
                 }
-                match self.barrier_mode(i) {
-                    Some(SYNC_SHARED) => {
-                        candidates.push((b, events[b].len()));
-                        events[b].push(Event::Stop(i));
-                    }
+                let mode = self.barrier_mode(i);
+                if mode == Some(SYNC_SHARED) && group
+                    || matches!(mode, Some(SYNC_WAVE | SYNC_WAVE_PART))
+                {
+                    candidates.push((b, events[b].len()));
+                }
+                match mode {
+                    Some(SYNC_WAVE_PART) => events[b].push(Event::Part(i)),
                     // a wait with the shared-memory fence orders too; a fence alone does not
-                    Some(m) if m >= 0 && m & 9 == 9 => events[b].push(Event::Stop(i)),
+                    Some(m) if m == SYNC_WAVE || m >= 0 && m & 9 == 9 => {
+                        events[b].push(Event::Stop(i))
+                    }
                     _ => {}
                 }
             }
@@ -309,10 +328,14 @@ impl Module {
             }
         }
         let mut dropped: HashSet<u32> = HashSet::new();
-        let live =
-            |e: &Event, dropped: &HashSet<u32>| matches!(e, Event::Stop(i) if !dropped.contains(i));
+        // (`beside`: in the candidate's own block, with nothing but that block between)
+        let live = |e: &Event, beside: bool, dropped: &HashSet<u32>| match e {
+            Event::Stop(i) => !dropped.contains(i),
+            Event::Part(i) => beside && !dropped.contains(i),
+            Event::Access(..) => false,
+        };
         for &(b, k) in &candidates {
-            let Event::Stop(me) = events[b][k] else {
+            let (Event::Stop(me) | Event::Part(me)) = events[b][k] else {
                 continue;
             };
             // after: from the barrier on, until a barrier
@@ -321,8 +344,9 @@ impl Module {
             let mut seen = vec![false; n];
             while let Some((x, from)) = todo.pop() {
                 let mut stopped = false;
+                let beside = (x, from) == (b, k + 1);
                 for e in &events[x][from..] {
-                    if live(e, &dropped) {
+                    if live(e, beside, &dropped) {
                         stopped = true;
                         break;
                     }
@@ -347,10 +371,12 @@ impl Module {
             let mut before = Epoch::default();
             let mut todo: Vec<(usize, usize)> = vec![(b, k)];
             let mut seen = vec![false; n];
+            let mut beside = true;
             while let Some((x, to)) = todo.pop() {
                 let mut stopped = false;
+                let beside = std::mem::take(&mut beside);
                 for e in events[x][..to].iter().rev() {
-                    if live(e, &dropped) {
+                    if live(e, beside, &dropped) {
                         stopped = true;
                         break;
                     }
@@ -488,7 +514,7 @@ mod tests {
         k.put(b, x1, 4, d);
         k.m.terminate(b, Term::Ret);
         assert_eq!(k.barriers(), 6);
-        assert_eq!(k.m.prune_barriers(), 3);
+        assert_eq!(k.m.prune_barriers(true), 3);
         // each exchange keeps the barrier between its write and its reads
         let kinds: Vec<&str> = k.m.blocks[b]
             .body
@@ -515,7 +541,7 @@ mod tests {
         k.put(b, x0, 4, c);
         k.m.terminate(b, Term::Ret);
         // the last barrier orders the second exchange's reads before the store after it
-        assert_eq!(k.m.prune_barriers(), 0);
+        assert_eq!(k.m.prune_barriers(true), 0);
         assert_eq!(k.barriers(), 4);
     }
 
@@ -535,7 +561,7 @@ mod tests {
         k.m.terminate(head, Term::CondBr(more, head, exit));
         k.m.set_phi(i, vec![(zero, entry), (s, head)]);
         k.m.terminate(exit, Term::Ret);
-        assert_eq!(k.m.prune_barriers(), 0);
+        assert_eq!(k.m.prune_barriers(true), 0);
         assert_eq!(k.barriers(), 2);
     }
 
@@ -554,7 +580,7 @@ mod tests {
         k.m.terminate(head, Term::CondBr(more, head, exit));
         k.m.set_phi(i, vec![(zero, entry), (s, head)]);
         k.m.terminate(exit, Term::Ret);
-        assert_eq!(k.m.prune_barriers(), 2);
+        assert_eq!(k.m.prune_barriers(true), 2);
         assert_eq!(k.barriers(), 2);
     }
 
@@ -575,7 +601,7 @@ mod tests {
         k.put(join, x1, 4, d);
         k.m.terminate(join, Term::Ret);
         let before = k.barriers();
-        let n = k.m.prune_barriers();
+        let n = k.m.prune_barriers(true);
         // the middle exchange's last barrier goes (its reads of x1 meet the write to x1
         // only after the third exchange's first barrier); the first exchange's stays
         assert_eq!((before, n), (6, 2), "{n}");
@@ -607,7 +633,7 @@ mod tests {
         k.m.terminate(b, Term::Ret);
         assert_eq!(k.barriers(), 7);
         // kept: before the second store of element 2, before the read
-        assert_eq!(k.m.prune_barriers(), 5);
+        assert_eq!(k.m.prune_barriers(true), 5);
         let kinds: String = k.m.blocks[b]
             .body
             .iter()
@@ -646,7 +672,7 @@ mod tests {
         k.m.terminate(at, Term::Ret);
         // the first has nothing before it, the second orders two other elements; the third
         // orders two stores of element 10
-        assert_eq!(k.m.prune_barriers(), 2);
+        assert_eq!(k.m.prune_barriers(true), 2);
         assert_eq!(k.barriers(), 1);
     }
 
@@ -662,7 +688,7 @@ mod tests {
         k.sync(b, 11);
         k.get(b, x0, 2);
         k.m.terminate(b, Term::Ret);
-        assert_eq!(k.m.prune_barriers(), 1);
+        assert_eq!(k.m.prune_barriers(true), 1);
         assert_eq!(k.barriers(), 1);
 
         let mut k = kit();
@@ -678,6 +704,6 @@ mod tests {
         k.sync(b, 9);
         k.get(b, x1, 3);
         k.m.terminate(b, Term::Ret);
-        assert_eq!(k.m.prune_barriers(), 0);
+        assert_eq!(k.m.prune_barriers(true), 0);
     }
 }

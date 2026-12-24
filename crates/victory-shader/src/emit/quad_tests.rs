@@ -1,11 +1,11 @@
 //! A pixel shader's reads within its quad reach helper lanes
 //! (`quad_helpers.rs`): a derivative taken by hand across the quad, at a
-//! triangle's edge, is the same as inside it. Drawn on WARP.
+//! triangle's edge, is the same as inside it.
 
 use super::bitcode::{Attr, Term};
 use super::container::SigElement;
-use super::host::{Draw, Host};
 use super::shader::Shader;
+use super::test_host::{Draw, Host, bare, calls};
 use super::*;
 use crate::native::StageIo;
 
@@ -115,53 +115,23 @@ fn pass_through_vs() -> HostShader {
         vs.op(b, "storeOutput.f32", Attr::NoUnwind, vs.t.void, 5, &args);
     }
     vs.m.terminate(b, Term::Ret);
-    HostShader {
-        stage: HwStage::Vs,
-        dxil: vs.finish(),
-        user_data: Vec::new(),
-        samplers: Vec::new(),
-        static_samplers: Vec::new(),
-        root_cbvs: Vec::new(),
-        root_srvs: Vec::new(),
-        root_uavs: Vec::new(),
-        root_indexed_views: Vec::new(),
-        record_srvs: Vec::new(),
-        half_views: Vec::new(),
-    }
+    bare(HwStage::Vs, vs)
 }
 
-/// Draws the program on WARP over a triangle whose long edge crosses quads
+/// Draws the program over a triangle whose long edge crosses quads
 /// diagonally, with the switch `on`; the covered texels and, of them, the
 /// ones whose derivative is not 1.
 fn draw(host: &Host, vs: &HostShader, how: How, on: bool) -> (usize, Vec<String>) {
     let was = quad_helpers::TEST.replace(Some(on));
     let ps = translate(&program(how));
     quad_helpers::TEST.set(was);
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut ps.dxil.clone()).unwrap();
-    }
-    let (root, pso) = host.pipeline(vs, &ps).unwrap();
     let vertices = [
         -1.0, -1.0, 0.5, 1.0, //
         -1.0, 1.0, 0.5, 1.0, //
         1.0, -1.0, 0.5, 1.0f32,
     ];
     let size = 16u32;
-    let texels = host
-        .draw(
-            &root,
-            &pso,
-            &Draw {
-                roots: Vec::new(),
-                textures: &[],
-                samplers: &[],
-                vertices: &vertices,
-                stride: 16,
-                size: (size, size),
-                mesh_groups: 0,
-            },
-        )
-        .unwrap();
+    let texels = host.draw(&[vs, &ps], &Draw::Triangle(&vertices), (size, size));
     let mut covered = 0;
     let mut wrong = Vec::new();
     for (i, t) in texels.iter().enumerate() {
@@ -179,13 +149,6 @@ fn draw(host: &Host, vs: &HostShader, how: How, on: bool) -> (usize, Vec<String>
     (covered, wrong)
 }
 
-/// The ops a translation calls, as disassembly text; `None` without
-/// `dxcompiler.dll`.
-fn text(shader: &HostShader) -> Option<String> {
-    let mut dxc = dxc::Dxc::load(dxc::Dxc::default_path().as_deref()).ok()?;
-    dxc.disassemble(&shader.dxil).ok()
-}
-
 /// With the switch, a pixel shader's quad permutations read through quad
 /// operations; without it, through wave reads, as before.
 #[test]
@@ -196,53 +159,26 @@ fn a_pixel_shaders_quad_reads_are_quad_operations() {
         quad_helpers::TEST.set(Some(false));
         let off = translate(&program(how));
         quad_helpers::TEST.set(was);
-        let (Some(on), Some(off)) = (text(&on), text(&off)) else {
-            eprintln!("no dxcompiler.dll; skipped");
-            return;
-        };
-        assert!(
-            on.contains("quadReadLaneAt") && !on.contains("waveReadLaneAt"),
-            "{how:?}: {on}"
-        );
-        assert!(
-            off.contains("waveReadLaneAt") && !off.contains("quadReadLaneAt"),
-            "{how:?}: {off}"
-        );
+        let [on, off] =
+            [&on, &off].map(|s| ["quadReadLaneAt", "waveReadLaneAt"].map(|op| calls(s, op).len()));
+        assert!(on[0] > 0 && on[1] == 0, "{how:?}: {on:?}");
+        assert!(off[1] > 0 && off[0] == 0, "{how:?}: {off:?}");
     }
 }
 
-/// Drawn, the derivative is 1 in every pixel, at the edge too, on WARP and
-/// on the host's GPU. (WARP's wave reads give helper lanes' values, so it
-/// cannot tell the two ways apart; AMD's give 0.)
+/// Drawn, the derivative is 1 in every pixel, at the edge too.
 #[test]
 fn gpu_a_quads_derivative_at_a_triangles_edge_reads_its_helper_lanes() {
     let vs = pass_through_vs();
-    for warp in [true, false] {
-        let device = if warp { "WARP" } else { "host GPU" };
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no {device}; skipped");
-            continue;
-        };
-        for how in HOWS {
-            let what = format!("{how:?}");
-            let (covered, wrong) = draw(&host, &vs, how, true);
-            assert!(
-                covered > 100,
-                "{device}, {what}: only {covered} texels drawn"
-            );
-            assert!(
-                wrong.is_empty(),
-                "{device}, {what}: {}",
-                wrong.join(
-                    "
-"
-                )
-            );
-            let (_, before) = draw(&host, &vs, how, false);
-            eprintln!(
-                "{device}, {what}: {} of {covered} texels wrong through wave reads",
-                before.len()
-            );
-        }
+    let Some(host) = Host::new() else { return };
+    for how in HOWS {
+        let (covered, wrong) = draw(&host, &vs, how, true);
+        assert!(covered > 100, "{how:?}: only {covered} texels drawn");
+        assert!(wrong.is_empty(), "{how:?}: {}", wrong.join("\n"));
+        let (_, before) = draw(&host, &vs, how, false);
+        eprintln!(
+            "{how:?}: {} of {covered} texels wrong through wave reads",
+            before.len()
+        );
     }
 }

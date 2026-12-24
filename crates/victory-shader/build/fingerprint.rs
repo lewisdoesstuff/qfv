@@ -27,11 +27,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// This crate's features that do not change what is emitted: `host` adds
-/// D3D12 pipeline checks (`emit::host`), and `diagnostics` only lets
-/// `VICTORY_SHADER_LOOP_LIMIT` be read, and the loop limit is in the
-/// cache's run-time part of the key anyway.
-pub const NEUTRAL_FEATURES: &[&str] = &["HOST", "DIAGNOSTICS"];
+/// This crate's features that do not change what is emitted: `diagnostics`
+/// only lets `VICTORY_SHADER_LOOP_LIMIT` be read, and the loop limit is in
+/// the cache's run-time part of the key anyway.
+pub const NEUTRAL_FEATURES: &[&str] = &["DIAGNOSTICS"];
 
 /// One input: a label (what it is) and its bytes.
 pub type Part = (String, Vec<u8>);

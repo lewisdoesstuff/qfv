@@ -41,23 +41,15 @@ const VERTICES: u32 = 6;
 /// output components).
 const MAX_SCALARS: u32 = 1024;
 
-/// The geometry shader (a DXIL container) for rectangle lists drawn with
-/// the translated vertex shader `vs` and, if the pipeline has one, the
-/// translated pixel shader `ps` (both as [`super::HostShader::dxil`]). Its
-/// inputs and outputs are the vertex shader's outputs, register for
-/// register, so it links with both. A pixel shader that declares a
-/// primitive id gets the rectangle's number, which the host leaves to the
-/// geometry stage when there is one.
-pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
-    let (outputs, wanted) = signatures(vs, ps)?;
-    build(outputs, &wanted)
-}
-
-/// [`rect_list_gs`] as SPIR-V 1.6 words for the Vulkan backend (and the
-/// stage's required wave size, none for a geometry shader): the same
-/// program, handed to the direct emitter ([`crate::emit_spirv`]) as it is
-/// built, with no DXIL container in between. `layout` is the stage's
-/// binding model (it has no resources, only its place in the push block).
+/// The geometry shader for rectangle lists drawn with the translated vertex
+/// shader `vs` and, if the pipeline has one, the translated pixel shader `ps`
+/// (both as [`super::HostShader::dxil`]), as SPIR-V 1.6 words, and the
+/// stage's required wave size (none for a geometry shader). Its inputs and
+/// outputs are the vertex shader's outputs, register for register, so it
+/// links with both. A pixel shader that declares a primitive id gets the
+/// rectangle's number, which the host leaves to the geometry stage when there
+/// is one. `layout` is the stage's binding model (it has no resources, only
+/// its place in the push block).
 pub fn rect_list_gs_spirv(
     vs: &[u8],
     ps: Option<&[u8]>,
@@ -88,14 +80,8 @@ fn signatures(
     Ok((outputs, wanted))
 }
 
-/// [`rect_list_gs`] from the vertex shader's outputs and the pixel
-/// shader's inputs.
-fn build(outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
-    build_shader(outputs, ps_inputs).map(Shader::finish)
-}
-
-/// [`build`] to SPIR-V, as `lower` hands a cleaned-up program to the direct
-/// emitter.
+/// [`rect_list_gs_spirv`] from the vertex shader's outputs and the pixel shader's
+/// inputs, as `lower` hands a cleaned-up program to the direct emitter.
 fn spirv(
     outputs: Vec<SigElement>,
     ps_inputs: &[SigElement],
@@ -331,7 +317,9 @@ fn not(s: &mut Shader, a: V) -> V {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_host::{Draw, Host, bare};
     use super::*;
+    use crate::native::HwStage;
 
     fn element(name: &str, index: u32, kind: u8, comp: u8, row: u32, cols: u8) -> SigElement {
         SigElement {
@@ -359,12 +347,11 @@ mod tests {
 
     /// The stage is a geometry shader of triangles in and six strip
     /// vertices out, with the vertex shader's outputs on both sides and
-    /// the primitive id the pixel shader declares; the validator, where
-    /// there is one, accepts it.
+    /// the primitive id the pixel shader declares.
     #[test]
     fn the_rectangle_stage_is_a_geometry_shader() {
         let wanted = [element("SV_PrimitiveID", 0, 10, 5, 3, 1)];
-        let gs = build(outputs(), &wanted).unwrap();
+        let gs = build_shader(outputs(), &wanted).unwrap().finish();
         let c = Container::parse(&gs).unwrap();
         // Program version: geometry (2), shader model 6.6.
         assert_eq!(c.part(FourCC::DXIL).unwrap().data[..4], [0x66, 0, 2, 0]);
@@ -382,14 +369,6 @@ mod tests {
             assert_eq!((i.col, i.cols, i.comp), (o.col, o.cols, o.comp));
         }
         assert_eq!((outs[3].kind, outs[3].row), (10, Some(3)));
-        #[cfg(windows)]
-        if let Ok(mut v) = super::super::validator::Validator::load(
-            super::super::validator::Validator::default_path().as_deref(),
-        ) {
-            v.validate(&mut gs.clone()).unwrap();
-            let plain = build(outputs(), &[]).unwrap();
-            v.validate(&mut plain.clone()).unwrap();
-        }
     }
 
     /// The Vulkan route (stage 1 of the dxil-spirv removal): the same stage as
@@ -433,17 +412,16 @@ mod tests {
     /// vertex output has, more components than six vertices may carry.
     #[test]
     fn rectangle_stages_that_cannot_be_made_are_refused() {
-        assert!(build(outputs()[1..].to_vec(), &[]).is_err());
+        assert!(build_shader(outputs()[1..].to_vec(), &[]).is_err());
         let taken = [element("SV_PrimitiveID", 0, 10, 5, 1, 1)];
-        assert!(build(outputs(), &taken).is_err());
+        assert!(build_shader(outputs(), &taken).is_err());
         let mut many = vec![element("SV_Position", 0, 3, 9, 0, 4)];
         many.extend((1..=43).map(|row| element("TEXCOORD", row - 1, 0, 9, row, 4)));
-        assert!(build(many, &[]).is_err());
+        assert!(build_shader(many, &[]).is_err());
     }
 
     /// A vertex shader that passes a position and a float4 through, and a
     /// pixel shader that writes the float4.
-    #[cfg(windows)]
     fn pass_through() -> (super::super::HostShader, super::super::HostShader) {
         let position = SigElement {
             interp: 4,
@@ -492,23 +470,7 @@ mod tests {
             }
             s.m.terminate(b, Term::Ret);
         }
-        let host = |stage, s: Shader| super::super::HostShader {
-            stage,
-            dxil: s.finish(),
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            record_srvs: Vec::new(),
-            half_views: Vec::new(),
-        };
-        (
-            host(crate::native::HwStage::Vs, vs),
-            host(crate::native::HwStage::Ps, ps),
-        )
+        (bare(HwStage::Vs, vs), bare(HwStage::Ps, ps))
     }
 
     /// Three corners of the whole target, the corner between the other two
@@ -517,22 +479,11 @@ mod tests {
     /// is drawn and the interpolant continues into the fourth corner's
     /// half; without it part of the target is not drawn.
     #[test]
-    #[cfg(windows)]
     fn gpu_rectangles_are_drawn_whole() {
-        use super::super::host::{Draw, Host};
-        let Ok(host) = Host::new(false) else {
-            eprintln!("no SM 6.6 device; skipped");
-            return;
-        };
+        let Some(host) = Host::new() else { return };
         let (vs, ps) = pass_through();
-        if let Ok(mut v) = super::super::validator::Validator::load(
-            super::super::validator::Validator::default_path().as_deref(),
-        ) {
-            v.validate(&mut vs.dxil.clone()).unwrap();
-            v.validate(&mut ps.dxil.clone()).unwrap();
-        }
-        let gs = rect_list_gs(&vs.dxil, Some(&ps.dxil[..])).unwrap();
-        let root = host.root_signature(&vs, &ps).unwrap();
+        let (outputs, wanted) = signatures(&vs.dxil, Some(&ps.dxil[..])).unwrap();
+        let gs = bare(HwStage::Gs, build_shader(outputs, &wanted).unwrap());
         // Position (z 0.5, w 1) and an interpolant that is the position.
         let vertex = |(x, y): (f32, f32)| [x, y, 0.5, 1.0, x, y, 0.0, 1.0];
         for (name, corners) in [
@@ -541,22 +492,8 @@ mod tests {
             ("corner third", [(-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]),
         ] {
             let vertices = corners.map(vertex).concat();
-            let draw = |gs: Option<&[u8]>| {
-                let pso = host
-                    .pipeline_with_gs(&root, &vs.dxil, gs, &ps.dxil)
-                    .unwrap();
-                let d = Draw {
-                    roots: Vec::new(),
-                    textures: &[],
-                    samplers: &[],
-                    vertices: &vertices,
-                    stride: 32,
-                    size: (8, 8),
-                    mesh_groups: 0,
-                };
-                host.draw(&root, &pso, &d).unwrap()
-            };
-            let whole = draw(Some(&gs[..]));
+            let triangle = Draw::Triangle(&vertices);
+            let whole = host.draw(&[&vs, &gs, &ps], &triangle, (8, 8));
             for (i, texel) in whole.iter().enumerate() {
                 let (x, y) = ((i % 8) as f32, (i / 8) as f32);
                 let want = [(x + 0.5) / 4.0 - 1.0, 1.0 - (y + 0.5) / 4.0, 0.0, 1.0];
@@ -565,7 +502,7 @@ mod tests {
                     "{name}: texel {i} is {texel:?}, not {want:?}"
                 );
             }
-            let half = draw(None);
+            let half = host.draw(&[&vs, &ps], &triangle, (8, 8));
             let missing = half.iter().zip(&whole).filter(|(a, b)| a != b).count();
             assert!(
                 missing >= 24,
@@ -578,19 +515,7 @@ mod tests {
         // `v0 + v2 - v1` = (1, 0). Every texel inside the diamond is drawn,
         // the right half (the fourth corner's) included.
         let vertices = [(0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)].map(vertex).concat();
-        let pso = host
-            .pipeline_with_gs(&root, &vs.dxil, Some(&gs[..]), &ps.dxil)
-            .unwrap();
-        let d = Draw {
-            roots: Vec::new(),
-            textures: &[],
-            samplers: &[],
-            vertices: &vertices,
-            stride: 32,
-            size: (8, 8),
-            mesh_groups: 0,
-        };
-        let turned = host.draw(&root, &pso, &d).unwrap();
+        let turned = host.draw(&[&vs, &gs, &ps], &Draw::Triangle(&vertices), (8, 8));
         let mut right = 0;
         for (i, texel) in turned.iter().enumerate() {
             let (x, y) = ((i % 8) as f32, (i / 8) as f32);

@@ -867,11 +867,10 @@ dependencies = [
 name = "victory-shader"
 version = "0.2.0"
 dependencies = [
+ "ash",
  "blake3",
  "thiserror",
  "victory-vk",
- "windows",
- "windows-sys",
  "zlib-rs",
 ]
 

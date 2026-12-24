@@ -132,7 +132,7 @@ pub(super) fn buffer_plan_as(
         }
     };
     // Match D3D12 `descriptor::host::view_stride`: non-zero stride tells
-    // `lower.rs` (`slot_stride`, e.g. `BatchCullMeshlets`) that this heap slot
+    // `lower/handles.rs` (`slot_stride`, e.g. `BatchCullMeshlets`) that this heap slot
     // holds a buffer view (raw = 1, typed = element bytes) rather than a CBV (0).
     let stride = if bv.stride > 0 {
         bv.stride

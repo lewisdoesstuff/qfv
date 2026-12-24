@@ -428,7 +428,9 @@ mod tests {
         // the graphics queue from title threads, racing the submitter's
         // vkQueueSubmit2 (external sync). `place_on` goes through run_item.
         use crate::list::{CmdArenaPool, ValueWriter};
-        use crate::submit::{DevRef, FenceSlab, QueueKind, SubmitDeps, Submitter};
+        #[cfg(windows)]
+        use crate::submit::QueueKind;
+        use crate::submit::{DevRef, FenceSlab, SubmitDeps, Submitter};
         use std::sync::Arc;
         let Some(k) = Kit::for_test() else { return };
         let d = &k.dev;
