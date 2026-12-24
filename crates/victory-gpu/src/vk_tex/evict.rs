@@ -34,12 +34,10 @@ pub(crate) const BURST_BEGIN_CAP: usize = 24;
 pub(crate) const BURST_STEP_ITEMS: usize = 64;
 pub(crate) const BURST_STEP_MS: u64 = 3;
 
-/// The card's fill in per mille of its budget (0 without a figure).
+/// The card's fill in per mille of its budget (0 without a figure; 1000 at
+/// the least while the card itself is as good as full).
 pub(super) fn fill_pm(b: &victory_mem::Budget) -> u64 {
-    b.device_usage
-        .saturating_mul(1000)
-        .checked_div(b.device_budget)
-        .unwrap_or(0)
+    victory_vk::mem::fill_permille(b)
 }
 
 /// #5: whether this step runs the burst, at fill `fill`.

@@ -14,13 +14,37 @@ pub fn priority(site: Site) -> Option<f32> {
     // 325-335 without).
     Some(match site {
         Site::Sparse => 0.25,
-        Site::Images | Site::Scratch => 0.75,
+        Site::Images => 0.75,
+        // The upscaler's and the frame generator's images, the E5 targets'
+        // twins and what every flip or release reads: written and read every
+        // frame, a few hundred MB in all. They had no priority at all until
+        // 12-23, which is 0.5: under every cold texture of the arena.
+        Site::Scratch => 0.90,
         // Keep RT BLAS/TLAS slabs, RT build scratch, and descriptor buffers
         // above cold image arenas (0.75) so WDDM never demotes active RT
         // structures over PCIe near the VRAM budget.
         Site::Buffer => 0.90,
         Site::Bar => 1.0,
     })
+}
+
+/// `ai` with `site`'s priority, for an allocation made outside the counted
+/// allocators (`prio` is the caller's, alive for the call). Every device-local
+/// `vkAllocateMemory` needs one: without it WDDM takes 0.5, and demotes the
+/// memory before anything the arena holds.
+pub fn with_priority<'a>(
+    dev: &crate::device::Device,
+    ai: ash::vk::MemoryAllocateInfo<'a>,
+    prio: &'a mut ash::vk::MemoryPriorityAllocateInfoEXT<'a>,
+    site: Site,
+) -> ash::vk::MemoryAllocateInfo<'a> {
+    match priority(site).filter(|_| dev.feats.priority.memory_priority != 0) {
+        Some(p) => {
+            prio.priority = p;
+            ai.push_next(prio)
+        }
+        None => ai,
+    }
 }
 
 /// Who made the memory.
@@ -681,6 +705,18 @@ pub unsafe extern "system" fn driver_report(
 #[cfg(test)]
 mod sys_tests {
     use super::*;
+
+    /// What WDDM demotes first: title memory it can be given back, then the
+    /// arena's textures, and what every frame uses last.
+    #[test]
+    fn vk_cpu_priorities_put_every_frames_memory_over_cold_textures() {
+        let p = |s| priority(s).unwrap();
+        assert!(p(Site::Sparse) < p(Site::Images));
+        for hot in [Site::Scratch, Site::Buffer, Site::Bar] {
+            assert!(p(hot) > p(Site::Images), "{hot:?}");
+            assert!(p(hot) > 0.5, "{hot:?}: no better than none");
+        }
+    }
 
     #[test]
     fn vk_cpu_sys_report_orders_sites_by_bytes() {

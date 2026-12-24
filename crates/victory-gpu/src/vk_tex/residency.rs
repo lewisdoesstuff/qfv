@@ -159,7 +159,7 @@ impl Textures {
         let fill = {
             let b = card.reading().budget;
             if b.device_budget > 0 {
-                victory_vk::mem::image_arena::note_fill(b.device_usage, b.device_budget);
+                victory_vk::mem::image_arena::note_fill(&b);
             }
             fill_pm(&b)
         };

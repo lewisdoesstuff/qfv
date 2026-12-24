@@ -1381,6 +1381,10 @@ fn create(
     ty: vk::AccelerationStructureTypeKHR,
     size: u64,
 ) -> Result<Accel> {
+    #[cfg(test)]
+    if refused(size) {
+        return Err(Error::Exhausted("card memory (a test's refusal)"));
+    }
     let (buffer, offset, store) = if accel_slab_enabled() && size <= ACCEL_SLAB_MAX_ALLOC {
         accel_slab_pool()
             .lock()
@@ -2114,6 +2118,80 @@ pub fn build_blas_jobs_with(
             made: p.made,
         })
         .collect())
+}
+
+/// Lone jobs that may fail one after another before the rest of a batch is
+/// given up: then the card is out of memory, not one structure too big.
+const LOST_IN_A_ROW: usize = 8;
+
+/// [`build_blas_jobs_with`] for as many of `jobs` as can be built: a batch
+/// that fails (its scratch or a structure's storage can't be had) is recorded
+/// in halves, and those in halves, with a build barrier between the parts.
+/// One result a job, in order (`None`: not built, nothing recorded for it),
+/// and the first failure, if there was one.
+///
+/// Failing whole, one refused allocation used to cost up to a few hundred
+/// structures, which nothing built again (12-23).
+///
+/// A part may refit from a structure an earlier part rebuilt (in one call
+/// that would race, and is a full build): it is of the same shape, and the
+/// barrier is between them.
+pub fn build_blas_jobs_each(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    jobs: &[BlasJob<'_>],
+    opts: JobOpts,
+) -> (Vec<Option<BlasOut>>, Option<Error>) {
+    let mut out: Vec<Option<BlasOut>> = jobs.iter().map(|_| None).collect();
+    let mut first = None;
+    let (mut recorded, mut lost) = (false, 0);
+    let mut parts = vec![(0, jobs.len())];
+    while let Some((start, end)) = parts.pop() {
+        if start == end || lost >= LOST_IN_A_ROW {
+            continue;
+        }
+        if recorded {
+            barrier(dev, cb);
+        }
+        match build_blas_jobs_with(dev, cb, scratch, &jobs[start..end], opts) {
+            Ok(outs) => {
+                (recorded, lost) = (true, 0);
+                for (i, o) in (start..end).zip(outs) {
+                    out[i] = Some(o);
+                }
+            }
+            Err(e) => {
+                first.get_or_insert(e);
+                if end - start == 1 {
+                    lost += 1;
+                } else {
+                    // The first half next (a later job may refit from it).
+                    let mid = start + (end - start) / 2;
+                    parts.push((mid, end));
+                    parts.push((start, mid));
+                }
+            }
+        }
+    }
+    (out, first)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Tests: on this thread, storage for a structure of more than this many
+    /// bytes is refused; and the next so many requests are.
+    static REFUSE: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((u64::MAX, 0)) };
+}
+
+/// Tests: whether [`create`] is refused now ([`REFUSE`]).
+#[cfg(test)]
+fn refused(size: u64) -> bool {
+    REFUSE.with(|r| {
+        let (over, next) = r.get();
+        r.set((over, next.saturating_sub(1)));
+        size > over || next > 0
+    })
 }
 
 fn build_blas_flags(
@@ -3864,6 +3942,123 @@ mod tests {
         dev.free(&upload);
         dev.free(&out_a);
         dev.free(&out_b);
+        k.vvl_check().unwrap();
+    }
+
+    /// [`build_blas_jobs_each`]: the storage of one big structure of 21 is
+    /// refused for good: the other 20 are built and hold (each is refit after,
+    /// which needs a whole structure). A passing refusal loses nothing, and
+    /// with every one refused the batch is given up after a few tries.
+    #[test]
+    fn vk_gpu_blas_jobs_each_loses_only_what_cannot_be_built() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        if !supported(dev) {
+            eprintln!("SKIPPED: no ray query on this card");
+            return;
+        }
+        const BIG: u32 = 4096;
+        let vb = dev
+            .buffer(
+                u64::from(BIG) * 36,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                    | vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .unwrap();
+        for (i, w) in vb.words().iter_mut().enumerate() {
+            *w = ((i * 7919 % 1000) as f32).to_bits();
+        }
+        let geometry = |triangles: u32| {
+            [Geometry {
+                vertices: vb.address,
+                vertex_stride: 12,
+                vertex_format: vk::Format::R32G32B32_SFLOAT,
+                max_vertex: triangles * 3 - 1,
+                indices: None,
+                triangles,
+                opaque: true,
+                no_duplicate_any_hit: false,
+                transform: None,
+            }]
+        };
+        let (small, big) = (geometry(1), geometry(BIG));
+        let job = |g| BlasJob {
+            geometry: g,
+            updatable: true,
+            into: None,
+            update_from: None,
+        };
+        let mut jobs: Vec<BlasJob<'_>> = (0..21).map(|_| job(&small)).collect();
+        jobs[13] = job(&big);
+        // Runs `f` in a command buffer of its own, with refusals `r`.
+        let run = |r: (u64, u32), jobs: &[BlasJob<'_>]| {
+            let mut scratch = BuildScratch::new(dev);
+            let mut got = None;
+            dev.once(|cb| {
+                REFUSE.with(|c| c.set(r));
+                got = Some(build_blas_jobs_each(
+                    dev,
+                    cb,
+                    &mut scratch,
+                    jobs,
+                    JobOpts::default(),
+                ));
+                REFUSE.with(|c| c.set((u64::MAX, 0)));
+            })
+            .unwrap();
+            scratch.destroy(dev);
+            got.unwrap()
+        };
+        let made = |outs: Vec<Option<BlasOut>>| -> Vec<Option<Accel>> {
+            outs.into_iter().map(|o| o.and_then(|o| o.made)).collect()
+        };
+        // The one call fails whole.
+        let mut scratch = BuildScratch::new(dev);
+        dev.once(|cb| {
+            REFUSE.with(|c| c.set((64 << 10, 0)));
+            assert!(
+                build_blas_jobs_with(dev, cb, &mut scratch, &jobs, JobOpts::default()).is_err()
+            );
+            REFUSE.with(|c| c.set((u64::MAX, 0)));
+        })
+        .unwrap();
+        scratch.destroy(dev);
+
+        let (outs, e) = run((64 << 10, 0), &jobs);
+        assert!(e.is_some());
+        let blas = made(outs);
+        let none: Vec<usize> = (0..21).filter(|&i| blas[i].is_none()).collect();
+        assert_eq!(none, [13], "only the big one");
+        let refits: Vec<BlasJob<'_>> = blas
+            .iter()
+            .flatten()
+            .map(|a| BlasJob {
+                into: Some(a),
+                update_from: Some(a),
+                ..job(&small)
+            })
+            .collect();
+        let (outs, e) = run((u64::MAX, 0), &refits);
+        assert!(e.is_none());
+        assert!(outs.iter().all(|o| o.as_ref().is_some_and(|o| o.refit)));
+        drop(refits);
+
+        // A refusal that passes: all of them, in parts.
+        let (outs, e) = run((u64::MAX, 1), &jobs);
+        assert!(e.is_some());
+        let all = made(outs);
+        assert!(all.iter().all(Option::is_some));
+
+        // Nothing to be had: given up, with nothing made.
+        let (outs, e) = run((0, 0), &jobs);
+        assert!(e.is_some() && outs.iter().all(Option::is_none));
+        let (outs, e) = run((u64::MAX, 0), &[]);
+        assert!(e.is_none() && outs.is_empty());
+        for a in blas.into_iter().chain(all).flatten() {
+            destroy(dev, a);
+        }
+        dev.free(&vb);
         k.vvl_check().unwrap();
     }
 

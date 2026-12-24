@@ -252,19 +252,24 @@ impl VkRtManager {
         let opts = rt::JobOpts {
             cache_sizes: sizes_cache_on(),
         };
-        let outs = match rt::build_blas_jobs_with(&self.b.dev, cb, scratch, &jobs, opts) {
-            Ok(a) => a,
-            Err(e) => {
-                SKIP_WHY[W_BLAS_ERR].fetch_add(n_jobs as u64, Ordering::Relaxed);
-                tracing::warn!(error = %e, n = n_jobs, "vk RT: a BLAS batch build failed");
-                for _ in 0..n_jobs {
-                    count(S_SKIPPED, "a structure build was skipped");
-                }
-                return 0;
-            }
-        };
+        let (outs, failed) = rt::build_blas_jobs_each(&self.b.dev, cb, scratch, &jobs, opts);
         drop(jobs);
-        let built = outs.len();
+        let built = outs.iter().flatten().count();
+        if let Some(e) = failed {
+            let lost = n_jobs - built;
+            SKIP_WHY[W_BLAS_ERR].fetch_add(lost as u64, Ordering::Relaxed);
+            tracing::warn!(
+                error = %e,
+                n = n_jobs,
+                lost,
+                "vk RT: a BLAS batch did not fit and was built in parts; the lost ones are built when an instance names them"
+            );
+            for _ in 0..lost {
+                count(S_SKIPPED, "a structure build was skipped");
+            }
+        }
+        // The title's builds that could not be made, with their shapes.
+        let mut lost: Vec<(&OwnedBuild, u64)> = Vec::new();
         let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
         let to_build = ready_builds
             .into_iter()
@@ -275,7 +280,10 @@ impl VkRtManager {
         const COMPACT_MIN_BYTES: u64 = 16 * 1024;
         let do_compact = rt::compact_on();
         for (out, ((b, named), p)) in outs.into_iter().zip(to_build) {
-            let BlasOut { made, refit } = out;
+            let Some(BlasOut { made, refit }) = out else {
+                lost.push((b, p.shape));
+                continue;
+            };
             let content = p.content.unwrap_or(0);
             let size = match (made, p.into) {
                 (Some(accel), _) => {
@@ -343,6 +351,49 @@ impl VkRtManager {
             }
         }
         self.insert_blas_entries(new_entries, rebuilt);
+        // A rebuild that failed stays evicted (`rebuild_wanted`).
+        if !rebuilt {
+            self.keep_lost(&lost);
+        }
         built
+    }
+
+    /// The title's BLAS builds that could not be made, by their shapes:
+    /// kept as evicted ones are, masked with their recipes, so that an
+    /// instance naming one has it built then. A structure of the same
+    /// shape the title refits goes on standing at its address: it is a
+    /// frame old, and the next refit makes it good.
+    fn keep_lost(&self, lost: &[(&OwnedBuild, u64)]) {
+        if lost.is_empty() || !super::super::recipes::rebuild_on() {
+            return;
+        }
+        let mut olds = Vec::new();
+        {
+            let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            let mut ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+            let mut masked = Vec::new();
+            for &(b, shape) in lost {
+                let stands = map
+                    .get(&b.dest_va)
+                    .is_some_and(|e| e.kind == AsKind::Blas && e.updatable && e.shape == shape);
+                let Some(recipe) = super::super::recipes::recipe_of(b).filter(|_| !stands) else {
+                    continue;
+                };
+                olds.extend(map.remove(&b.dest_va));
+                ev.evict(b.dest_va, recipe);
+                masked.push(b.dest_va);
+            }
+            drop(ev);
+            if !masked.is_empty() {
+                let new_gen = self.blas_gen.fetch_add(1, Ordering::Release) + 1;
+                self.remap_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_blas_removals(new_gen, masked.into_iter());
+            }
+        }
+        for e in olds {
+            self.defer_old(Some(e));
+        }
     }
 }

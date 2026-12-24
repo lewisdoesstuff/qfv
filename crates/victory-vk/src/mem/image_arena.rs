@@ -406,11 +406,8 @@ fn quarantine_reuse_on() -> bool {
 
 /// The card's fill now (`usage` of `budget` bytes), for #3. The residency
 /// feed and [`idle_tick`] call it.
-pub fn note_fill(usage: u64, budget: u64) {
-    let pm = usage
-        .saturating_mul(1000)
-        .checked_div(budget)
-        .map_or(0, |v| v.min(u64::from(u32::MAX)) as u32);
+pub fn note_fill(b: &victory_mem::Budget) {
+    let pm = super::fill_permille(b).min(u64::from(u32::MAX)) as u32;
     stats::FILL_PM.store(pm, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -583,7 +580,7 @@ pub fn idle_tick() {
         return;
     };
     let b = super::budget_fast(&dev);
-    note_fill(b.device_usage, b.device_budget);
+    note_fill(&b);
     // #3: without W35 the idle tick only judges the quarantine under
     // pressure (W35 off was no tick at all before).
     if !w35 && stats::FILL_PM.load(Relaxed) < PRESSURE_FILL_PM {

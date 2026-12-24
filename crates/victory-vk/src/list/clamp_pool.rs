@@ -32,8 +32,17 @@
 //! - **Reclaim at the fence.** The chunks go back when the arena does
 //!   (`CmdArenaPool::give_back`: the card finished the last execution of the
 //!   arena's list, or it was never submitted), as the set-2 ring's do.
-//! - **Overflow.** A slot over a chunk, a table over a chunk, or a full
-//!   buffer: the arena's own ring or table, as before (counted).
+//! - **Wide tables (12-23).** A table over a table chunk takes one of the
+//!   [`WIDE_CHUNK`]s behind them. It used to be the arena's own buffer, kept
+//!   for the arena's life: a 4 h session had 7,122 of them, and one after
+//!   another 720 arenas came to hold one, 9 MB in 720 of the process's
+//!   ~2,800 allocations. That put the image arena at its soft allocation cap
+//!   for good, so textures that would have had memory of their own shared
+//!   32 MiB blocks (`capped` 0 -> 18,818), which streaming then left up to
+//!   0.5 GB of holes in: no short run shows any of it.
+//! - **Overflow.** A slot over a chunk, a table over a wide chunk, or a full
+//!   buffer: the arena's own ring or table (counted); the table goes at the
+//!   arena's next checkout.
 //!
 //! The CPU only writes the table chunks (the rows, at `finish`), never reads
 //! them; the ring is written by the clamp program on the card only.
@@ -49,6 +58,9 @@ use super::rv_ring::ChunkAlloc;
 pub const RING_CHUNK: u64 = 16 << 10;
 /// Bytes of a table chunk (the old smallest table, `TABLE_MIN`).
 pub const TABLE_CHUNK: u64 = 4 << 10;
+
+/// Bytes of a wide table chunk (1,638 rows).
+pub const WIDE_CHUNK: u64 = 64 << 10;
 
 /// Slots that did not fit a chunk, or found the ring full: own rings made.
 pub static OVERFLOW_RINGS: AtomicU64 = AtomicU64::new(0);
@@ -125,16 +137,28 @@ impl Cursor {
 pub struct ClampPool {
     ring: crate::device::Buf,
     pub ring_alloc: ChunkAlloc,
+    /// The table chunks, then the wide ones from `wide_at`.
     table: crate::device::Buf,
-    pub table_alloc: ChunkAlloc,
+    table_alloc: ChunkAlloc,
+    wide_alloc: ChunkAlloc,
+    wide_at: u64,
+}
+
+/// A table's place in the pool, the recording's until [`ClampPool::free_table`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableChunk {
+    Small(u32),
+    Wide(u32),
 }
 
 impl ClampPool {
     pub fn new(dev: &crate::device::Device) -> Result<ClampPool, String> {
-        let (default_ring, default_table) = if crate::mem::tight_vram() {
-            (4, 1)
+        // The wide chunks: 32, or 8 (a list's table; 4 K lists are rarely
+        // all wide, and the title has some tens in flight).
+        let (default_ring, default_table, wide_bytes) = if crate::mem::tight_vram() {
+            (4, 1, 8 * WIDE_CHUNK)
         } else {
-            (32, 8)
+            (32, 8, 32 * WIDE_CHUNK)
         };
         let (ring_bytes, table_bytes) = sizes_with_defaults(
             std::env::var("VICTORY_VK_CLAMP_POOL_MB").ok().as_deref(),
@@ -151,12 +175,14 @@ impl ClampPool {
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
         crate::vram::sys_site(ring.memory, "clamp_pool_ring");
+        // Table chunks are smaller, so the wide ones start aligned to theirs.
+        let wide_at = table_bytes.next_multiple_of(WIDE_CHUNK);
         let table = match dev
-            .shader_input(table_bytes, "clamp_pool_table")
+            .shader_input(wide_at + wide_bytes, "clamp_pool_table")
             .map_or_else(
                 || {
                     dev.buffer(
-                        table_bytes,
+                        wide_at + wide_bytes,
                         vk::BufferUsageFlags::STORAGE_BUFFER,
                         vk::MemoryPropertyFlags::HOST_VISIBLE
                             | vk::MemoryPropertyFlags::HOST_COHERENT,
@@ -179,11 +205,14 @@ impl ClampPool {
         tracing::info!(
             ring_mb = ring_bytes >> 20,
             table_mb = table_bytes >> 20,
+            wide_tables = wide_bytes / WIDE_CHUNK,
             "vk: clamp pool (Wave D): one ring and one table buffer for every arena"
         );
         Ok(ClampPool {
             ring_alloc: ChunkAlloc::new(ring_bytes, RING_CHUNK),
             table_alloc: ChunkAlloc::new(table_bytes, TABLE_CHUNK),
+            wide_alloc: ChunkAlloc::new(wide_bytes, WIDE_CHUNK),
+            wide_at,
             ring,
             table,
         })
@@ -195,16 +224,47 @@ impl ClampPool {
         (self.ring.buffer, off, self.ring.address + off)
     }
 
-    /// Table chunk `id` as words (write-only use) and its device address.
+    /// A chunk for a table of `need` bytes, of the smaller kind it fits;
+    /// `None` when it fits neither or none is free.
+    pub fn alloc_table(&self, need: u64) -> Option<TableChunk> {
+        if need <= TABLE_CHUNK {
+            self.table_alloc.alloc().map(TableChunk::Small)
+        } else if need <= WIDE_CHUNK {
+            self.wide_alloc.alloc().map(TableChunk::Wide)
+        } else {
+            None
+        }
+    }
+
+    pub fn free_table(&self, c: TableChunk) {
+        match c {
+            TableChunk::Small(id) => self.table_alloc.free(&[id]),
+            TableChunk::Wide(id) => self.wide_alloc.free(&[id]),
+        }
+    }
+
+    /// Whether `c` holds a table of `need` bytes.
+    pub fn holds(c: TableChunk, need: u64) -> bool {
+        need <= match c {
+            TableChunk::Small(_) => TABLE_CHUNK,
+            TableChunk::Wide(_) => WIDE_CHUNK,
+        }
+    }
+
+    /// Table chunk `c` as words (write-only use) and its device address.
     #[allow(clippy::mut_from_ref)]
-    pub fn table_chunk(&self, id: u32) -> (&mut [u32], vk::DeviceAddress) {
-        let off = self.table_alloc.offset(id);
-        // SAFETY: `id < chunks`, so `[off, off + TABLE_CHUNK)` lies in the
-        // mapping; the chunk is the caller's alone until it frees it.
+    pub fn table_chunk(&self, c: TableChunk) -> (&mut [u32], vk::DeviceAddress) {
+        let (off, len) = match c {
+            TableChunk::Small(id) => (self.table_alloc.offset(id), TABLE_CHUNK),
+            TableChunk::Wide(id) => (self.wide_at + self.wide_alloc.offset(id), WIDE_CHUNK),
+        };
+        // SAFETY: the id is below its allocator's chunk count, so `[off, off
+        // + len)` lies in the mapping; the chunk is the caller's alone until
+        // it frees it.
         let words = unsafe {
             std::slice::from_raw_parts_mut(
                 self.table.mapped.add(off as usize).cast::<u32>(),
-                (TABLE_CHUNK / 4) as usize,
+                (len / 4) as usize,
             )
         };
         (words, self.table.address + off)
@@ -268,13 +328,16 @@ pub fn report() -> String {
     let v = POOLS.lock().unwrap_or_else(|e| e.into_inner());
     for p in v.iter().filter_map(std::sync::Weak::upgrade) {
         s.push_str(&format!(
-            " ring={}/{} peak={} table={}/{} peak={}",
+            " ring={}/{} peak={} table={}/{} peak={} wide={}/{} peak={}",
             p.ring_alloc.live(),
             p.ring_alloc.chunks(),
             p.ring_alloc.take_peak(),
             p.table_alloc.live(),
             p.table_alloc.chunks(),
             p.table_alloc.take_peak(),
+            p.wide_alloc.live(),
+            p.wide_alloc.chunks(),
+            p.wide_alloc.take_peak(),
         ));
     }
     s
@@ -314,6 +377,52 @@ mod tests {
             "a whole chunk fits a fresh one"
         );
         assert_eq!(c.fit(u64::MAX), None, "no overflow on a huge request");
+    }
+
+    /// Small and wide tables lie apart in the one buffer, a table over a
+    /// chunk no longer needs a buffer of its own, and only one over a wide
+    /// chunk (or a full pool) does.
+    #[test]
+    fn vk_gpu_clamp_tables_over_a_chunk_take_a_wide_one() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let p = ClampPool::new(&k.dev).unwrap();
+        let small = p.alloc_table(TABLE_CHUNK).unwrap();
+        let wide = p.alloc_table(TABLE_CHUNK + 1).unwrap();
+        let wide2 = p.alloc_table(WIDE_CHUNK).unwrap();
+        assert_eq!(small, TableChunk::Small(0));
+        assert_eq!((wide, wide2), (TableChunk::Wide(0), TableChunk::Wide(1)));
+        assert_eq!(p.alloc_table(WIDE_CHUNK + 1), None);
+        assert!(ClampPool::holds(small, TABLE_CHUNK) && !ClampPool::holds(small, TABLE_CHUNK + 1));
+        assert!(ClampPool::holds(wide, WIDE_CHUNK) && !ClampPool::holds(wide, WIDE_CHUNK + 1));
+        let mut spans = Vec::new();
+        for (c, len) in [
+            (small, TABLE_CHUNK),
+            (wide, WIDE_CHUNK),
+            (wide2, WIDE_CHUNK),
+        ] {
+            let (words, at) = p.table_chunk(c);
+            assert_eq!(words.len() as u64 * 4, len);
+            words.fill(7);
+            assert_eq!(at % 16, 0);
+            spans.push((at, at + len));
+        }
+        spans.sort_unstable();
+        assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "{spans:x?}");
+        // Every wide chunk out: the next such table is the arena's own.
+        let mut held = vec![wide, wide2];
+        while let Some(c) = p.alloc_table(WIDE_CHUNK) {
+            held.push(c);
+        }
+        assert_eq!(held.len() as u32, p.wide_alloc.chunks());
+        assert!(p.alloc_table(16).is_some(), "small ones are not used up");
+        let (_, last) = p.table_chunk(*held.last().unwrap());
+        assert!(last + WIDE_CHUNK <= p.table.address + p.table.size);
+        p.free_table(wide);
+        assert_eq!(p.alloc_table(WIDE_CHUNK), Some(wide));
+        p.destroy(&k.dev);
+        k.vvl_check().unwrap();
     }
 
     #[test]
