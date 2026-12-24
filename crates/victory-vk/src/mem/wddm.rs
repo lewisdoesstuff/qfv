@@ -122,30 +122,39 @@ pub struct Figures {
 /// driver's own memory (50 MB with nothing running, 316-338 in the game).
 #[derive(Debug, Default)]
 pub struct Books {
-    /// The most the card's figure was over Vulkan's: the driver's own.
-    own: i64,
+    /// The most the card's figure was over Vulkan's at a quiet reading: the
+    /// driver's own. `None` before the first one.
+    own: Option<i64>,
+    /// Vulkan's device usage at the reading before.
+    last: Option<u64>,
 }
 
 impl Books {
     /// [`Figures`] from WDDM's `r` and Vulkan's usage read just before and
     /// just after it (the device-local heaps', the others').
     ///
-    /// What was demoted shows in both figures; the smaller difference
-    /// counts. So neither a system-memory allocation Vulkan doesn't know of
-    /// (DLSS's) nor card memory the driver gives up is taken for one.
+    /// What is elsewhere beyond Vulkan's host usage is what was demoted, as
+    /// long as the card's figure fell too: else it is system memory Vulkan
+    /// doesn't know of (DLSS's). The card's figure says only yes or no. It
+    /// can't be learnt while memory is being made (an allocation joins
+    /// WDDM's books at its first use, Vulkan's at once), and taken for the
+    /// amount it told 462 MB of the 672 demoted, so 160 MB stayed behind.
     pub fn judge(&mut self, r: &WddmResidency, before: (u64, u64), after: (u64, u64)) -> Figures {
         let (device, host) = after;
         let own = r.local as i64 - device as i64;
-        // Not learnt from while memory comes and goes between the reads.
-        if before.0.abs_diff(device) < 16 * MB {
-            self.own = self.own.max(own);
+        let over = r.elsewhere.saturating_sub(host.max(before.1));
+        let quiet = |was: u64| was.abs_diff(device) < 16 * MB;
+        if quiet(before.0) && self.last.is_some_and(quiet) {
+            self.own = match self.own {
+                Some(o) => Some(o.max(own)),
+                // Never first from a reading with something elsewhere: it
+                // would make that the normal state.
+                None => (over < DEMOTED_MIN).then_some(own),
+            };
         }
-        let gone = (self.own - own).max(0) as u64;
-        let over = r
-            .elsewhere
-            .saturating_sub(host.max(before.1))
-            .min(gone + 16 * MB);
-        let demoted = if over >= DEMOTED_MIN { over } else { 0 };
+        self.last = Some(device);
+        let fell = self.own.is_none_or(|o| o - own >= DEMOTED_MIN as i64 / 2);
+        let demoted = if over >= DEMOTED_MIN && fell { over } else { 0 };
         let room = r
             .segment_limit
             .saturating_sub(SEGMENT_SPARE)
@@ -875,6 +884,16 @@ pub(super) mod tests {
         p
     }
 
+    /// The blocks of `pool` the card reads slowly now.
+    pub(crate) fn slow_now(k: &'static Kit, r: &Rig, pool: &Arc<Mutex<SparsePool>>) -> Vec<usize> {
+        let w = Worker::new(DevRef::Static(&k.dev), pool.clone(), r.h.clone(), [0; 8]);
+        let blocks = pool.lock().unwrap().hold_blocks();
+        let memory: Vec<_> = blocks.iter().map(|b| b.1).collect();
+        let speeds = w.look(&memory).unwrap();
+        pool.lock().unwrap().release_blocks();
+        slow_blocks(&speeds, usize::MAX)
+    }
+
     fn alias(i: u32) -> u64 {
         (8 << 30) + (100_000 - u64::from(i)) * PAGE
     }
@@ -1120,10 +1139,10 @@ pub(super) mod tests {
             b.judge(&r, (device * MB, host * MB), (device * MB, host * MB))
         };
         let mut b = Books::default();
-        assert_eq!(
-            same(&mut b, wddm(14_000, 13_300, 2_342), 13_000, 2_346).demoted,
-            0
-        );
+        for _ in 0..2 {
+            let f = same(&mut b, wddm(14_000, 13_300, 2_342), 13_000, 2_346);
+            assert_eq!(f.demoted, 0);
+        }
         // A few MB of difference between the two books is no demotion.
         assert_eq!(
             same(&mut b, wddm(14_000, 13_270, 2_373), 13_000, 2_346).demoted,
@@ -1144,13 +1163,40 @@ pub(super) mod tests {
             same(&mut b, wddm(14_000, 13_100, 2_546), 13_000, 2_346).demoted,
             200 * MB
         );
-        // Usage read while a level load frees 500 MB: nothing is learnt.
+        // Usage read while a level load frees 500 MB, and the first reading
+        // after it: nothing is learnt.
         let r = wddm(14_000, 13_300, 2_342);
         b.judge(&r, (13_000 * MB, 0), (12_500 * MB, 0));
-        assert_eq!(b.own, 300 * MB as i64);
-        // More driver memory is.
+        same(&mut b, wddm(14_000, 13_400, 2_342), 13_000, 2_346);
+        assert_eq!(b.own, Some(300 * MB as i64));
+        // More driver memory is, once it is quiet.
         same(&mut b, wddm(14_100, 13_340, 2_342), 13_000, 2_346);
-        assert_eq!(b.own, 340 * MB as i64);
+        assert_eq!(b.own, Some(340 * MB as i64));
+    }
+
+    /// The 5070 Ti on 12-24: a watch started while memory was being made
+    /// knew nothing of the driver's own yet. All of what is elsewhere counts.
+    #[test]
+    fn vk_cpu_spill_the_whole_amount_counts_whatever_was_learnt() {
+        let mut b = Books::default();
+        // Usage climbs 128 MB a reading, WDDM's figure behind it.
+        for i in 0..6u64 {
+            let u = ((14_500 + i * 128) * MB, 47 * MB);
+            let f = b.judge(&wddm(15_200 + i * 100, 14_400 + i * 100, 47), u, u);
+            assert_eq!(f.demoted, 0);
+        }
+        assert_eq!(b.own, None);
+        let u = (15_800 * MB, 47 * MB);
+        let r = wddm(15_893, 15_436, 47 + 672);
+        assert_eq!(b.judge(&r, u, u).demoted, 672 * MB);
+        // Quiet from here on: a spill is never learnt as the normal state.
+        for _ in 0..3 {
+            assert_eq!(b.judge(&r, u, u).demoted, 672 * MB);
+        }
+        assert_eq!(b.own, None);
+        // Learnt too low (by 150 MB): still the whole of it.
+        b.own = Some(-150 * MB as i64);
+        assert_eq!(b.judge(&r, u, u).demoted, 672 * MB);
     }
 
     #[test]

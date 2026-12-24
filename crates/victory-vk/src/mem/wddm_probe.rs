@@ -470,6 +470,10 @@ fn vk_gpu_spill_watch_brings_the_pool_back() {
     let after = avg(20);
     eprintln!("after: {after:.1} ms; {}", report());
     drop(watch);
+    // Not by the watch's own figures: every block of the pool read on the
+    // card, none of them over the bus.
+    let left = super::wddm::tests::slow_now(k, &r, &pool);
+    eprintln!("blocks still read over the bus: {}", left.len());
     // Every word of the pool is what was written before the spike.
     let host = dev
         .buffer(
@@ -506,6 +510,7 @@ fn vk_gpu_spill_watch_brings_the_pool_back() {
         .unwrap()
         .destroy(dev);
     assert!(back.is_some(), "not back in 20 s");
+    assert!(left.is_empty(), "{} blocks left behind", left.len());
     assert!(
         after < healthy * 1.3 + 1.0,
         "{after:.1} ms after, {healthy:.1} before"
