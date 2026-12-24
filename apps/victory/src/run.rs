@@ -609,6 +609,22 @@ pub fn run(
         // SAFETY: as above; the build, its functions and the sites' bytes
         // are checked before anything is written.
         unsafe { victory_loader::mapdata_guard::install_asked(image.base(), size, hash.as_str()) };
+        // Hooks in the title's own calls, for speed (docs/title-hooks.md;
+        // those that keep the picture are on, VICTORY_TITLE_HOOKS=0 leaves
+        // them out; those that lower detail need their own switch).
+        // SAFETY: as above; the build, and every place's bytes, are checked
+        // before anything is written.
+        unsafe {
+            victory_loader::title_hooks::install_asked(
+                image.base(),
+                size,
+                hash.as_str(),
+                victory_gpu::ab_switched,
+            )
+        };
+        if victory_loader::title_hooks::wave_shadow::wanted() {
+            victory_gpu::on_texture_landed(victory_loader::title_hooks::wave_shadow::landed);
+        }
         // Wave D: the title's lock and job-queue pop spin politely
         // (VICTORY_TITLE_SPINFIX, on; tequila 6995186). Last, after every
         // other patch: each site is checked by its functions' hashes.

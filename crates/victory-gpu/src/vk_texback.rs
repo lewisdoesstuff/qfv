@@ -653,7 +653,8 @@ impl Backs {
         let engine = &*self.engine;
         let store = |back: &Back, step: &Step, buf: &[u8]| -> Outcome {
             let r = match step {
-                Step::Tiled(runs) => victory_vk::tex::store_tiled(&back.snap, buf, runs),
+                Step::Tiled(runs) => victory_vk::tex::store_tiled(&back.snap, buf, runs)
+                    .inspect(|()| crate::texback::landed(back.at, back.len, buf, runs)),
                 Step::Direct => back
                     .reads
                     .iter()

@@ -159,43 +159,16 @@ fn end_process() {
 /// process fails fast) and which run no title code (no title image uses
 /// that pool).
 fn end_other_threads(keep: &[u32]) {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
+    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION,
-        THREAD_TERMINATE, TerminateThread,
+        OpenThread, THREAD_QUERY_INFORMATION, THREAD_TERMINATE, TerminateThread,
     };
-    // SAFETY: plain queries of the calling process and thread.
-    let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
     let mut ended = std::collections::HashSet::new();
-    loop {
-        // SAFETY: a snapshot of every thread, walked with a sized entry.
-        let others: Vec<u32> = unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot == INVALID_HANDLE_VALUE {
-                break;
-            }
-            let mut entry = THREADENTRY32 {
-                dwSize: size_of::<THREADENTRY32>() as u32,
-                ..std::mem::zeroed()
-            };
-            let mut ids = Vec::new();
-            let mut more = Thread32First(snapshot, &mut entry) != 0;
-            while more {
-                if entry.th32OwnerProcessID == process
-                    && entry.th32ThreadID != me
-                    && !keep.contains(&entry.th32ThreadID)
-                {
-                    ids.push(entry.th32ThreadID);
-                }
-                more = Thread32Next(snapshot, &mut entry) != 0;
-            }
-            CloseHandle(snapshot);
-            ids
-        };
-        let new: Vec<u32> = others.into_iter().filter(|id| ended.insert(*id)).collect();
+    while let Some(others) = other_threads() {
+        let new: Vec<u32> = others
+            .into_iter()
+            .filter(|id| !keep.contains(id) && ended.insert(*id))
+            .collect();
         if new.is_empty() {
             break;
         }
@@ -209,6 +182,100 @@ fn end_other_threads(keep: &[u32]) {
                     }
                     CloseHandle(thread);
                 }
+            }
+        }
+    }
+}
+
+/// The ids of every thread of the process but this one. `None`: Windows gave
+/// no list.
+fn other_threads() -> Option<Vec<u32>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+    // SAFETY: plain queries, then a snapshot walked with a sized entry.
+    unsafe {
+        let (process, me) = (GetCurrentProcessId(), GetCurrentThreadId());
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..std::mem::zeroed()
+        };
+        let mut ids = Vec::new();
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
+                ids.push(entry.th32ThreadID);
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        Some(ids)
+    }
+}
+
+/// Runs `f` with the address of the environment block of every thread there
+/// is, each held still meanwhile (it cannot end then). `f` must not take a
+/// lock or memory: a thread that is held may have the heap's lock.
+pub(crate) fn each_environment(f: impl Fn(usize)) -> Result<(), &'static str> {
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadBasicInformation};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, ResumeThread, SuspendThread, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    };
+    /// `THREAD_BASIC_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Basic {
+        exit_status: usize,
+        environment: usize,
+        process: usize,
+        thread: usize,
+        affinity: usize,
+        priorities: [i32; 2],
+    }
+    let own: usize;
+    // SAFETY: `gs:[30h]` is this thread's environment block.
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x30]", out(reg) own,
+            options(nostack, readonly, preserves_flags));
+    }
+    f(own);
+    let mut done = std::collections::HashSet::new();
+    loop {
+        let others = other_threads().ok_or("Windows gave no list of threads")?;
+        let new: Vec<u32> = others.into_iter().filter(|id| done.insert(*id)).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        for id in new {
+            // SAFETY: a thread of this process, held while its block is used
+            // and let go again.
+            unsafe {
+                let thread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME, 0, id);
+                if thread.is_null() {
+                    continue; // It has ended.
+                }
+                if SuspendThread(thread) != u32::MAX {
+                    let mut basic = Basic::default();
+                    let status = NtQueryInformationThread(
+                        thread,
+                        ThreadBasicInformation,
+                        (&raw mut basic).cast(),
+                        size_of::<Basic>() as u32,
+                        std::ptr::null_mut(),
+                    );
+                    if status == 0 && basic.environment != 0 {
+                        f(basic.environment);
+                    }
+                    ResumeThread(thread);
+                }
+                CloseHandle(thread);
             }
         }
     }
@@ -240,6 +307,9 @@ static ON_THREAD: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = on_
 unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void) {
     if reason != DLL_THREAD_ATTACH && reason != DLL_THREAD_DETACH {
         return;
+    }
+    if reason == DLL_THREAD_ATTACH {
+        crate::tls::inline::this_thread();
     }
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process
