@@ -2,6 +2,33 @@
 //! committed hit's getters, and the attribute loads answered from them.
 
 use super::*;
+use crate::emit::bitcode::Tag;
+
+/// `VICTORY_SHADER_LOOP_LIMIT` for a lifted query's own loop, which the lowering's counters do not
+/// see (it is none of the program's blocks): `more`, whether the query goes on, for the first
+/// `limit` rounds and no longer. The lane then goes on after the loop, with the hit it has by then.
+/// `header` asks the query to proceed; it is come to from `from`, and again from `back` (the header
+/// itself where the loop is one block).
+pub(in crate::emit) fn query_rounds(
+    s: &mut Shader,
+    header: usize,
+    (from, back): (usize, usize),
+    more: V,
+    limit: u32,
+) -> V {
+    let i32t = s.t.i32;
+    let rounds = s.m.phi(header, i32t);
+    let (zero, one) = (s.m.i32(0), s.m.i32(1));
+    let next = s.m.bin(header, Bin::Add, rounds, one);
+    s.m.set_phi(rounds, vec![(zero, from), (next, back)]);
+    // (a header above a body is come to once more than the body is gone through)
+    let last = s.m.i32(limit - u32::from(back == header));
+    let go = s.m.cmp(header, pred::IULT, rounds, last);
+    for v in [rounds, next, go] {
+        s.m.tag(v, Tag::Counter);
+    }
+    s.m.bin(header, Bin::And, more, go)
+}
 
 // ---------------------------------------------------------------------------
 // DXIL `RayQuery` Emission inside `Lower`
@@ -229,12 +256,20 @@ impl<'a> Lower<'a> {
             acc_phis.push(self.s.m.phi(proceed_hdr, i32t));
         }
 
-        let has_more = self.s.ray_query_proceed(proceed_hdr, rq);
+        let mut has_more = self.s.ray_query_proceed(proceed_hdr, rq);
+        let mut limited = |s: &mut Shader, back: usize| {
+            let limit = crate::emit::loop_limit();
+            if limit != 0 {
+                has_more = query_rounds(s, proceed_hdr, (trace_c, back), has_more, limit);
+            }
+            has_more
+        };
 
         if let Some(cb) = &q.callback {
             let cb_check = self.s.m.new_block();
             let cb_body = self.s.m.new_block();
             let cb_latch = self.s.m.new_block();
+            let has_more = limited(&mut self.s, cb_latch);
             self.s
                 .m
                 .terminate(proceed_hdr, Term::CondBr(has_more, cb_check, done_blk));
@@ -562,6 +597,7 @@ impl<'a> Lower<'a> {
             self.s.m.terminate(cb_latch, Term::Br(proceed_hdr));
         } else {
             // Opaque-only: trivial `while (rayQuery_Proceed(rq)) {}` loop.
+            let has_more = limited(&mut self.s, proceed_hdr);
             self.s
                 .m
                 .terminate(proceed_hdr, Term::CondBr(has_more, proceed_hdr, done_blk));

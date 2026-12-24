@@ -1098,8 +1098,9 @@ impl<'a> Lower<'a> {
         }
         // Optional loop-header iteration counters (only when
         // `VICTORY_SHADER_LOOP_LIMIT` is non-zero). Not emitted for lifted
-        // ray queries (no longer loops) nor blocks inside them (a callback's
-        // own loops get their counters in `emit_ray_query`).
+        // ray queries (their loop counts in `rayquery::query_rounds`) nor
+        // blocks inside them (a callback's own loops get their counters in
+        // `emit_ray_query`).
         if super::loop_limit() != 0 {
             for &b in &order {
                 if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {

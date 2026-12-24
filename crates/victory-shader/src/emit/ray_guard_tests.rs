@@ -12,8 +12,8 @@ const RAY: usize = 8;
 const ANSWER: usize = 3;
 
 /// A thread for each ray, that asks which triangle is nearest, without committing to those that are
-/// not opaque.
-fn program() -> Shader {
+/// not opaque, in `limit` rounds of the query's loop (0: as many as it takes).
+fn program(limit: u32) -> Shader {
     let mut s = Shader::new(false);
     s.threads = Some([64, 1, 1]);
     let e = s.entry;
@@ -45,7 +45,10 @@ fn program() -> Shader {
     // (counted without a counter a pass would share: from one of the ray's numbers and back)
     let start = s.m.cast(e, Cast::Bitcast, ray[0], i32t);
     let n = s.m.phi(head, i32t);
-    let more = s.ray_query_proceed(head, rq);
+    let mut more = s.ray_query_proceed(head, rq);
+    if limit != 0 {
+        more = lower::rayquery::query_rounds(&mut s, head, (e, body), more, limit);
+    }
     s.m.terminate(head, Term::CondBr(more, body, done));
     let next = s.m.bin(body, Bin::Add, n, one);
     s.m.terminate(body, Term::Br(head));
@@ -67,19 +70,28 @@ fn program() -> Shader {
     s
 }
 
-fn finished() -> HostShader {
+fn finished(limit: u32) -> HostShader {
     HostShader {
         root_srvs: vec![1, SLOT_TLAS_BASE],
         root_uavs: vec![0],
-        ..test_host::bare(HwStage::Cs, program())
+        ..test_host::bare(HwStage::Cs, program(limit))
     }
 }
 
 /// (status, T, rounds) of each ray.
 fn ask(host: &Host, there: Triangles, rays: &[[f32; RAY]]) -> Option<Vec<(u32, f32, u32)>> {
+    ask_limited(host, there, rays, 0)
+}
+
+fn ask_limited(
+    host: &Host,
+    there: Triangles,
+    rays: &[[f32; RAY]],
+    limit: u32,
+) -> Option<Vec<(u32, f32, u32)>> {
     let mut words = rays.as_flattened().iter().map(|x| x.to_bits());
     let words: Vec<u32> = (0..64 * RAY).map(|_| words.next().unwrap_or(0)).collect();
-    let out = host.trace(&finished(), there, &words, 64 * ANSWER)?;
+    let out = host.trace(&finished(limit), there, &words, 64 * ANSWER)?;
     let answers = out.chunks_exact(ANSWER).take(rays.len());
     Some(
         answers
@@ -108,7 +120,7 @@ fn the_guard_is_part_of_a_query_unless_it_is_off() {
     };
     let size = |on: bool| {
         TEST_RAY_GUARD.set(Some(on));
-        let shader = finished();
+        let shader = finished(0);
         check_spirv(&shader);
         let (words, _) = test_host::spirv(&shader, &test_host::root_layout(&shader)).unwrap();
         TEST_RAY_GUARD.set(None);
@@ -164,4 +176,23 @@ fn gpu_a_ray_without_a_meaning_misses() {
     let mut point = UP;
     (point[3], point[7]) = (1.0, 1.0);
     assert_eq!(ask(&host, ONE, &[point]).unwrap()[0].0, 0);
+}
+
+/// Sixteen triangles that nobody commits to: the query's loop goes round for each, or as often as
+/// `VICTORY_SHADER_LOOP_LIMIT` allows.
+#[test]
+fn gpu_a_ray_querys_loop_ends_at_a_limit_that_is_set() {
+    assert_eq!(loop_limit(), 0, "none unless it is set");
+    check_spirv(&finished(5));
+    let Some(host) = Host::new() else { return };
+    let there = Triangles {
+        count: 16,
+        opaque: false,
+    };
+    for (limit, rounds) in [(0, 16), (1, 1), (5, 5), (16, 16), (100, 16)] {
+        let Some(out) = ask_limited(&host, there, &[UP], limit) else {
+            return;
+        };
+        assert_eq!((out[0].0, out[0].2), (0, rounds), "limit {limit}");
+    }
 }
