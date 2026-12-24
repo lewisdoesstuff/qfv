@@ -1420,6 +1420,8 @@ struct Shared {
     retire_fast: Mutex<Vec<(u64, vk::Pipeline)>>,
     /// When the frames were, for the eviction's ages.
     clock: Mutex<FrameClock>,
+    /// Whether the last sweep's frames were the world's (for the log).
+    in_world: AtomicBool,
     /// Running totals for logging (`fast_destroyed`, `libs_destroyed`, `evicted`, `mono_hits`).
     trimmed_fast: AtomicU64,
     trimmed_libs: AtomicU64,
@@ -1854,6 +1856,7 @@ impl CompilePool {
             frame: AtomicU64::new(0),
             retire_fast: Mutex::new(Vec::new()),
             clock: Mutex::default(),
+            in_world: AtomicBool::new(false),
             trimmed_fast: AtomicU64::new(0),
             trimmed_libs: AtomicU64::new(0),
             evicted_total: AtomicU64::new(0),
@@ -2187,8 +2190,9 @@ impl CompilePool {
         // disables). Evicted handles go into `retire_fast` and are destroyed
         // `retire_frames` later; if needed again, `get()` recreates them from
         // `VkPipelineCache`. A pipeline must also have gone unused for
-        // [`EVICT_S_DEFAULT`] seconds (`VICTORY_VK_PIPE_EVICT_S`): menus run
-        // at 1,000 fps. Only a card out of memory goes by frames alone.
+        // [`EVICT_S_DEFAULT`] seconds (`VICTORY_VK_PIPE_EVICT_S`), and both
+        // ages count play only ([`FrameClock`]): a menu evicts nothing,
+        // however long. Only a card out of memory goes by frames alone.
         static EVICT_FRAMES_ENV: OnceLock<Option<String>> = OnceLock::new();
         let evict_frames = evict_frames_with_default(
             EVICT_FRAMES_ENV
@@ -2225,14 +2229,16 @@ impl CompilePool {
             });
             let now = Instant::now();
             let mut clock = lock(&sh.clock);
-            clock.mark(frame, now, used_time);
             let short = frames_alone(crate::mem::tight_vram(), crate::mem::vram_pressure());
             let age = |frames, time| EvictAge {
                 frames,
                 time: if short { Duration::ZERO } else { time },
             };
-            let used_age = age(evict_frames, used_time);
-            let unused_age = age(evict_unused_frames, unused_time);
+            // By the play up to the last sweep; this one's frames are
+            // counted below, once it has seen what they asked for.
+            let used_before = clock.cutoff(age(evict_frames, used_time));
+            let unused_before = clock.cutoff(age(evict_unused_frames, unused_time));
+            let (mut used, since) = (0u64, clock.last_frame());
             let count = sh.next.load(Ordering::Relaxed) as usize;
             let mut to_retire = Vec::new();
             for chunk_idx in 0..count.div_ceil(CHUNK) {
@@ -2248,12 +2254,13 @@ impl CompilePool {
                         continue;
                     }
                     let last = slot.last_used.load(Ordering::Relaxed);
-                    let age = if slot.asked.load(Ordering::Relaxed) {
-                        used_age
+                    let before = if slot.asked.load(Ordering::Relaxed) {
+                        used += u64::from(last > since);
+                        used_before
                     } else {
-                        unused_age
+                        unused_before
                     };
-                    if clock.old(last, frame, now, age) {
+                    if before.is_some_and(|b| last < b) {
                         let old_raw = slot.live_opt.swap(0, Ordering::AcqRel);
                         if old_raw != 0 {
                             slot.waited.clear();
@@ -2262,6 +2269,21 @@ impl CompilePool {
                         }
                     }
                 }
+            }
+            let longest = EvictAge {
+                frames: evict_frames,
+                time: used_time,
+            };
+            let world = clock.sweep(frame, now, used, longest);
+            if sh.in_world.swap(world, Ordering::Relaxed) != world {
+                tracing::info!(
+                    frame,
+                    world,
+                    used,
+                    played_s = clock.played().as_secs(),
+                    "vk: the pipelines' age clock {}",
+                    if world { "runs" } else { "stands still" }
+                );
             }
             if !to_retire.is_empty() {
                 newly_evicted = to_retire.len() as u64;

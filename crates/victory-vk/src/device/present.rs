@@ -27,6 +27,69 @@ use crate::platform::{self, Window};
 /// Frames in flight (R13): one `acquired` semaphore each.
 const FRAMES: usize = 2;
 
+/// How finished flips reach the display: the one choice behind the
+/// launcher's and the in-game menu's Present Mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Every flip in order, each on a refresh of the display: vertical sync.
+    Fifo,
+    /// The newest finished flip on each refresh, older ones dropped.
+    Mailbox,
+    /// At once, tearing: what D3D12's `Present(0, 0)` does, and the default.
+    #[default]
+    Immediate,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Fifo, Mode::Mailbox, Mode::Immediate];
+
+    /// `VICTORY_VK_PRESENT_MODE=fifo|mailbox|immediate`; the older
+    /// `VICTORY_VSYNC=1` is another name for `fifo` and wins over it.
+    pub fn from_env() -> Mode {
+        let var = |k: &str| std::env::var(k).ok();
+        Mode::of(
+            var("VICTORY_VSYNC").as_deref(),
+            var("VICTORY_VK_PRESENT_MODE").as_deref(),
+        )
+    }
+
+    fn of(vsync: Option<&str>, mode: Option<&str>) -> Mode {
+        let is = |v: &str, words: &[&str]| words.iter().any(|w| v.trim().eq_ignore_ascii_case(w));
+        if vsync.is_some_and(|v| is(v, &["1", "true", "on", "yes"])) {
+            return Mode::Fifo;
+        }
+        Mode::ALL
+            .into_iter()
+            .find(|m| mode.is_some_and(|v| is(v, &[m.name()])))
+            .unwrap_or_default()
+    }
+
+    /// Its value in `VICTORY_VK_PRESENT_MODE` and in the launcher's file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Fifo => "fifo",
+            Mode::Mailbox => "mailbox",
+            Mode::Immediate => "immediate",
+        }
+    }
+
+    /// What the surface gives for it: itself, else the nearest it has
+    /// (`FIFO` is always there).
+    fn pick(self, modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
+        use vk::PresentModeKHR as P;
+        let order: &[P] = match self {
+            Mode::Fifo => &[],
+            Mode::Mailbox => &[P::MAILBOX],
+            Mode::Immediate => &[P::IMMEDIATE, P::MAILBOX],
+        };
+        order
+            .iter()
+            .copied()
+            .find(|m| modes.contains(m))
+            .unwrap_or(P::FIFO)
+    }
+}
+
 /// A host-visible RGBA8 staging buffer copied into a persistent menu `vk::Image`
 /// (`GENERAL` layout) right before [`PresentOp::menu`] composites it onto the
 /// swapchain image. Only present on frames where the menu redrew.
@@ -85,6 +148,10 @@ pub struct PresentOp {
     /// DLSS Frame Generation (`crate::fg`): how this present is paced
     /// (CPU spacing or present metering); `None` for every other flip.
     pub pace: Option<crate::fg::Pace>,
+    /// When the title's flip call began ([`crate::pace::clock_ns`]).
+    pub flip_ns: u64,
+    /// Held on the present thread for its turn ([`crate::present_pace`]).
+    pub paced: bool,
 }
 
 /// Shapes (width / height) this close are the same shape: 16:9 sold as such
@@ -640,8 +707,8 @@ pub struct Swapchain {
     /// The surface's `minImageCount` when the swapchain was made (H26:
     /// how many images the title may hold acquired, [`Swapchain::present_ahead`]).
     min_images: u32,
-    /// Whether vsync was asked for (kept so a re-made swapchain matches).
-    vsync: bool,
+    /// The present mode asked for (kept so a re-made swapchain matches).
+    mode: Mode,
     /// Wave B: the swapchain is HDR10 (ST.2084 PQ over BT.2020, a 10-bit
     /// format); else SDR (B8G8R8A8 sRGB).
     pub hdr10: bool,
@@ -659,18 +726,18 @@ pub struct Swapchain {
 impl Swapchain {
     /// The surface (made here from `window`) and its swapchain. Images are
     /// usable as `TRANSFER_DST` (the flip blits into them) and
-    /// `COLOR_ATTACHMENT`; `FIFO` with `vsync`, else `IMMEDIATE` or
-    /// `MAILBOX` when the surface has them. `Unsupported` where presenting
+    /// `COLOR_ATTACHMENT`; presented as `mode` says, as near as the surface
+    /// can. `Unsupported` where presenting
     /// isn't (Linux, or a family that can't present to the surface).
     pub fn new(
         dev: &Device,
         window: Window,
         extent: vk::Extent2D,
-        vsync: bool,
+        mode: Mode,
     ) -> Result<Swapchain> {
         // The surface is made first; on any later failure it goes again.
         let surface = platform::create_surface(&dev.entry, &dev.instance, window)?;
-        match Swapchain::setup(dev, surface, extent, vsync) {
+        match Swapchain::setup(dev, surface, extent, mode) {
             Ok(sc) => Ok(sc),
             Err(e) => {
                 // SAFETY: the surface was made above, and nothing else holds it.
@@ -718,16 +785,17 @@ impl Swapchain {
         would != self.hdr10
     }
 
-    /// Asks for vsync (`FIFO`) or immediate/mailbox at the next (re-)make.
-    /// Returns whether a re-make is due.
-    pub fn want_vsync(&mut self, want: bool) -> bool {
-        let changed = self.vsync != want;
-        self.vsync = want;
+    /// Asks for present mode `want` at the next (re-)make. Returns whether a
+    /// re-make is due.
+    pub fn want_mode(&mut self, want: Mode) -> bool {
+        let changed = self.mode != want;
+        self.mode = want;
         changed
     }
 
-    pub fn is_vsync(&self) -> bool {
-        self.vsync
+    /// The present mode asked for.
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
     /// H26: how many flips the title may leave un-presented (handed to the
@@ -736,6 +804,12 @@ impl Swapchain {
     /// work: [`present_ahead_for`] of this swapchain.
     pub fn present_ahead(&self) -> u64 {
         present_ahead_for(self.images.len() as u32, self.min_images)
+    }
+
+    /// Whether `acquires` images may be acquired for one title frame
+    /// ([`acquire_sems`]).
+    pub fn has_sems_for(&self, acquires: u32) -> bool {
+        self.acquired.len() >= FRAMES * acquires as usize
     }
 
     /// DLSS Frame Generation: [`Swapchain::present_ahead`] without its cap
@@ -797,6 +871,9 @@ impl Swapchain {
     pub fn destroy_idle(self, dev: &Device) {
         free_sems(dev, &self.render_done);
         free_sems(dev, &self.acquired);
+        if let Some(t) = &dev.present_timing {
+            t.end(self.swapchain);
+        }
         // SAFETY: idle (the caller); these handles are ours and freed only
         // here, the swapchain before its surface.
         unsafe {
@@ -848,6 +925,9 @@ impl Swapchain {
         let _ = unsafe { dev.device.queue_wait_idle(dev.queue) };
         free_sems(dev, &self.render_done);
         free_sems(dev, &self.acquired);
+        if let Some(t) = &dev.present_timing {
+            t.end(self.swapchain);
+        }
         // SAFETY: as above; these handles are ours and freed only here.
         unsafe {
             swapchain::Device::new(&dev.instance, &dev.device)
@@ -864,7 +944,7 @@ impl Swapchain {
         dev: &Device,
         surface: vk::SurfaceKHR,
         extent: vk::Extent2D,
-        vsync: bool,
+        mode: Mode,
     ) -> Result<Swapchain> {
         let loader = surface::Instance::new(&dev.entry, &dev.instance);
         // SAFETY: the physical device and the surface are live; a plain query.
@@ -880,16 +960,13 @@ impl Swapchain {
             dev,
             surface,
             extent,
-            vsync,
+            mode,
             vk::SwapchainKHR::null(),
             false,
             None,
         )?;
         let render_done = sems(dev, made.images.len())?;
-        // DLSS Frame Generation: `1 + extra` acquires per title frame, so as
-        // many more semaphores (one handed out was last waited two title
-        // frames ago, which the N-2 pacing has seen pass).
-        let acquired = sems(dev, FRAMES * (1 + crate::fg::extra_presents() as usize))?;
+        let acquired = sems(dev, acquire_sems(crate::fg::extra_presents()))?;
         Ok(Swapchain {
             render_done,
             acquired,
@@ -900,7 +977,7 @@ impl Swapchain {
             extent: made.extent,
             next: 0,
             min_images: made.min_images,
-            vsync,
+            mode,
             hdr10: made.hdr10,
             want_hdr10: false,
             hdr10_capable: made.hdr10_capable,
@@ -918,7 +995,7 @@ impl Swapchain {
             dev,
             self.surface,
             want,
-            self.vsync,
+            self.mode,
             old,
             self.want_hdr10,
             self.levels,
@@ -930,6 +1007,15 @@ impl Swapchain {
             let new = sems(dev, made.images.len())?;
             free_sems(dev, &self.render_done);
             self.render_done = new;
+        }
+        // Frame generation went on, off or to another multiple: as many
+        // acquires per title frame as that takes.
+        let n = acquire_sems(crate::fg::extra_presents());
+        if n != self.acquired.len() {
+            let new = sems(dev, n)?;
+            free_sems(dev, &self.acquired);
+            self.acquired = new;
+            self.next = 0;
         }
         self.swapchain = made.swapchain;
         self.images = made.images;
@@ -958,6 +1044,15 @@ impl Swapchain {
         };
         self.remake(dev, want, true)
     }
+}
+
+/// The `acquired` semaphores for `extra` generated presents per title frame:
+/// one for each of `1 + extra` acquires, for the frames in flight. One
+/// handed out again was last waited on two title frames ago, which the
+/// flip's pacing (frame N-2) has seen pass; with fewer, an acquire would name
+/// one whose signal or wait is still pending.
+fn acquire_sems(extra: u32) -> usize {
+    FRAMES * (1 + extra as usize)
 }
 
 /// One swapchain and what it was made with.
@@ -1009,7 +1104,7 @@ fn make(
     dev: &Device,
     surface: vk::SurfaceKHR,
     want: vk::Extent2D,
-    vsync: bool,
+    asked: Mode,
     old: vk::SwapchainKHR,
     hdr10: bool,
     levels: Option<crate::hdr::HdrLevels>,
@@ -1029,7 +1124,7 @@ fn make(
     let hdr10_capable = dev.swapchain_colorspace && hdr10_format(&formats).is_some();
     let format = pick_format(&formats, hdr10 && hdr10_capable)?;
     let is_hdr10 = format.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT;
-    let mode = pick_mode(&modes, vsync);
+    let mode = asked.pick(&modes);
     let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
     if !caps.supported_usage_flags.contains(usage) {
         return Err(Error::Unsupported(
@@ -1055,7 +1150,18 @@ fn make(
         caps.max_image_count,
     );
     let extent = pick_extent(&caps, want);
+    // Its flips' times on the screen, where the card and the surface have
+    // them (`present_timing`).
+    let timing = dev
+        .present_timing
+        .as_ref()
+        .and_then(|t| Some((t, t.swapchain_flags(dev.pdev, surface)?)));
     let info = vk::SwapchainCreateInfoKHR::default()
+        .flags(
+            timing
+                .as_ref()
+                .map_or(vk::SwapchainCreateFlagsKHR::empty(), |(_, (f, _))| *f),
+        )
         .surface(surface)
         .min_image_count(count)
         .image_format(format.format)
@@ -1076,9 +1182,12 @@ fn make(
     // SAFETY: `swapchain` was just made and is live.
     let images = unsafe { loader.get_swapchain_images(swapchain) }
         .map_err(|r| Error::vk("vkGetSwapchainImagesKHR", r))?;
+    if let Some((t, (_, stages))) = &timing {
+        t.begin(swapchain, *stages);
+    }
     // r1w (main, run 1148's flicker): what the swapchain is.
     eprintln!(
-        "victory-vk: swapchain made: {} images (asked {count}; the surface's min {} max {}; flip run-ahead {}), {:?} {:?}, {:?}, extent {}x{} (asked {}x{}), vsync {vsync}",
+        "victory-vk: swapchain made: {} images (asked {count}; the surface's min {} max {}; flip run-ahead {}), {:?} {:?}, {:?}, extent {}x{} (asked {}x{}), present mode asked {}",
         images.len(),
         caps.min_image_count,
         caps.max_image_count,
@@ -1090,6 +1199,7 @@ fn make(
         extent.height,
         want.width,
         want.height,
+        asked.name(),
     );
     // Wave B: an HDR10 swapchain gets the display's levels as its metadata
     // (BT.2020 primaries, D65; `VICTORY_HDR_METADATA=0` leaves it out).
@@ -1194,32 +1304,6 @@ fn pick_format(formats: &[vk::SurfaceFormatKHR], hdr10: bool) -> Result<vk::Surf
                 .copied()
         })
         .ok_or(Error::Unsupported("no B8G8R8A8 swapchain format"))
-}
-
-/// FIFO with vsync; else IMMEDIATE (matching D3D12 `Present(0, 0)`) or MAILBOX
-/// when the surface has them. `VICTORY_VK_PRESENT_MODE=immediate|mailbox|fifo`
-/// overrides the choice when `!vsync`.
-fn pick_mode(modes: &[vk::PresentModeKHR], vsync: bool) -> vk::PresentModeKHR {
-    if vsync {
-        return vk::PresentModeKHR::FIFO;
-    }
-    if let Ok(pref) = std::env::var("VICTORY_VK_PRESENT_MODE") {
-        let want = match pref.trim().to_ascii_lowercase().as_str() {
-            "mailbox" => Some(vk::PresentModeKHR::MAILBOX),
-            "fifo" => Some(vk::PresentModeKHR::FIFO),
-            "immediate" => Some(vk::PresentModeKHR::IMMEDIATE),
-            _ => None,
-        };
-        if let Some(m) = want
-            && modes.contains(&m)
-        {
-            return m;
-        }
-    }
-    [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]
-        .into_iter()
-        .find(|m| modes.contains(m))
-        .unwrap_or(vk::PresentModeKHR::FIFO)
 }
 
 fn sems(dev: &Device, n: usize) -> Result<Vec<vk::Semaphore>> {
@@ -1405,6 +1489,44 @@ mod tests {
         assert_eq!(covered(100, 16, &all), [(0, 16, 0)]);
     }
 
+    #[test]
+    fn vk_cpu_present_acquire_semaphores_cover_the_generated_presents() {
+        assert_eq!(acquire_sems(0), 2);
+        assert_eq!(acquire_sems(1), 4);
+        assert_eq!(acquire_sems(3), 8);
+    }
+
+    /// One choice from two switches: the older `VICTORY_VSYNC` is FIFO.
+    #[test]
+    fn vk_cpu_present_mode_from_the_two_switches() {
+        assert_eq!(Mode::of(None, None), Mode::Immediate);
+        for m in Mode::ALL {
+            assert_eq!(Mode::of(None, Some(m.name())), m);
+            assert_eq!(Mode::of(Some("0"), Some(m.name())), m);
+            for on in ["1", "true", "TRUE", "on", "On", " 1 ", "yes"] {
+                assert_eq!(Mode::of(Some(on), Some(m.name())), Mode::Fifo, "{on:?}");
+            }
+        }
+        for off in ["", "0", "false", "off", "no", "garbage", " 0 "] {
+            assert_eq!(Mode::of(Some(off), None), Mode::Immediate, "{off:?}");
+        }
+        assert_eq!(Mode::of(None, Some(" FIFO ")), Mode::Fifo);
+        assert_eq!(Mode::of(None, Some("vsync?")), Mode::Immediate);
+    }
+
+    /// A mode the surface lacks: the nearest it has; mailbox never tears.
+    #[test]
+    fn vk_cpu_present_mode_falls_back_to_what_the_surface_has() {
+        use vk::PresentModeKHR as P;
+        let all = [P::FIFO, P::MAILBOX, P::IMMEDIATE];
+        assert_eq!(Mode::Fifo.pick(&all), P::FIFO);
+        assert_eq!(Mode::Mailbox.pick(&all), P::MAILBOX);
+        assert_eq!(Mode::Immediate.pick(&all), P::IMMEDIATE);
+        assert_eq!(Mode::Mailbox.pick(&[P::IMMEDIATE, P::FIFO]), P::FIFO);
+        assert_eq!(Mode::Immediate.pick(&[P::MAILBOX, P::FIFO]), P::MAILBOX);
+        assert_eq!(Mode::Immediate.pick(&[P::FIFO]), P::FIFO);
+    }
+
     // H26: the run-ahead keeps every acquire within the images the spec
     // lets the title hold (`ahead + 2 <= images - min`), and the default
     // count leaves room for a run-ahead of one.
@@ -1496,7 +1618,7 @@ mod tests {
             extent: ext(1920, 1080),
             next: 0,
             min_images: 2,
-            vsync: false,
+            mode: Mode::Immediate,
             hdr10: false,
             want_hdr10: false,
             hdr10_capable: true,
@@ -1575,7 +1697,7 @@ mod tests {
                 hinstance: 1,
             };
             assert!(matches!(
-                Swapchain::new(dev, w, size, false),
+                Swapchain::new(dev, w, size, Mode::Immediate),
                 Err(crate::error::Error::Unsupported(_))
             ));
         }
@@ -1611,7 +1733,7 @@ mod tests {
                 hwnd: hwnd as isize,
                 hinstance: inst as isize,
             };
-            let mut sc = Swapchain::new(dev, w, size, false).unwrap();
+            let mut sc = Swapchain::new(dev, w, size, Mode::Immediate).unwrap();
             assert!(sc.images.len() >= 2);
             assert_eq!(sc.render_done.len(), sc.images.len());
             assert!(!sc.acquired.is_empty());

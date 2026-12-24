@@ -142,9 +142,15 @@ fn make(dev: &Device) -> Result<Flusher> {
             "no device-local type for the header flush image",
         ));
     };
-    let ai = vk::MemoryAllocateInfo::default()
-        .allocation_size(req.size)
-        .memory_type_index(ty);
+    let mut prio = vk::MemoryPriorityAllocateInfoEXT::default();
+    let ai = crate::vram::with_priority(
+        dev,
+        vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(ty),
+        &mut prio,
+        crate::vram::Site::Scratch,
+    );
     // SAFETY: valid allocate info; freed by `unregister`.
     let memory = match unsafe { d.allocate_memory(&ai, None) } {
         Ok(m) => m,

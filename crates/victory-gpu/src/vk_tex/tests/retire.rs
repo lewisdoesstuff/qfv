@@ -426,3 +426,38 @@ fn the_lean_audit_keeps_the_superseded_figures() {
     assert_eq!(lean.same_shape.clusters, 0);
     assert_eq!(full.same_shape.clusters, 2);
 }
+
+/// vk-shadow-angle: a class C texture in a permanent bindless slot, its use
+/// stamp long aged out: the audit thread's tick asks the reverse map, and
+/// the release hook refreshes what a slot names. With no answer from the
+/// card, everything registered stays refreshed.
+#[test]
+fn class_c_refresh_follows_the_slots_the_audit_thread_finds() {
+    let (t, card) = setup();
+    let (a, b) = (make(&t, 1), make(&t, 2));
+    for x in [&a, &b] {
+        t.class_c_refresh
+            .register(x.texture_id(), Range::new(addr(1), 64), true);
+    }
+    // Both named once, at frame 1.
+    let due = |frame: u32| -> Vec<TextureId> {
+        t.class_c_refresh
+            .due(frame, 1, |ids| Some(vec![Some(1); ids.len()]))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    };
+    let both = vec![a.texture_id(), b.texture_id()];
+    *card.named_slots.lock().unwrap() = None;
+    t.retire_tick();
+    assert_eq!(due(1000), both, "not known: fresh rather than stale");
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    t.retire_tick();
+    assert_eq!(due(1001), vec![a.texture_id()], "the one a slot names");
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1), (key(2), 3)].into());
+    t.retire_tick();
+    assert_eq!(due(1002), both);
+    *card.named_slots.lock().unwrap() = Some(Default::default());
+    t.retire_tick();
+    assert!(due(1003).is_empty(), "no slot, an old stamp: not in use");
+}

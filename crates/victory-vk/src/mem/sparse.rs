@@ -767,10 +767,17 @@ fn allocate(
     size: u64,
     what: &'static str,
 ) -> Result<vk::DeviceMemory> {
+    let site = if what == ZERO_PAGE {
+        // Every unbacked page of the pool reads it: never the first thing
+        // WDDM demotes, as a block of (often cold) title memory is.
+        crate::vram::Site::Buffer
+    } else {
+        crate::vram::Site::Sparse
+    };
     let mut flags =
         vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
     let mut prio = vk::MemoryPriorityAllocateInfoEXT::default()
-        .priority(crate::vram::priority(crate::vram::Site::Sparse).unwrap_or(0.5));
+        .priority(crate::vram::priority(site).unwrap_or(0.5));
     let mut ai = vk::MemoryAllocateInfo::default()
         .allocation_size(size)
         .memory_type_index(memory_type)
@@ -789,6 +796,9 @@ fn allocate(
     );
     Ok(m)
 }
+
+/// The zero page's allocation, by its call's name.
+const ZERO_PAGE: &str = "vkAllocateMemory (zero page)";
 
 /// Bytes in use on `heap` (`VK_EXT_memory_budget`), if the card reports it.
 fn heap_usage(dev: &Device, heap: u32) -> Option<u64> {
@@ -1003,7 +1013,7 @@ impl SparsePool {
         };
 
         // The zero page: one allocation, zeroed on the card.
-        let zero = match allocate(dev, memory_type, zero_span, "vkAllocateMemory (zero page)") {
+        let zero = match allocate(dev, memory_type, zero_span, ZERO_PAGE) {
             Ok(m) => m,
             Err(e) => {
                 // SAFETY: our buffer, never bound.
