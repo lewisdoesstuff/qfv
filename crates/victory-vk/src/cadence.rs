@@ -9,7 +9,12 @@
 //!
 //! Three series, each present once:
 //! - **shown**: first pixel out, from `VK_EXT_present_timing`
-//!   ([`crate::present_timing`]); empty without it.
+//!   ([`crate::present_timing`]); empty without it. The driver (621.40)
+//!   gives none for up to one present in ten (`unshown`), though every one is
+//!   shown (the kernel's flips, run 2583), and may then give the next times to
+//!   the wrong presents. So only intervals between two presents in a row with
+//!   times count: within 0.5 ms of the kernel's steps (run 2589), a little on
+//!   the even side, as the lost ones are the uneven ones.
 //! - **sent**: `vkQueuePresentKHR` returned.
 //! - **ready**: the card was done with the picture.
 //!
@@ -153,6 +158,8 @@ struct Meter {
     since: u64,
     pending: VecDeque<Sent>,
     shown: Series,
+    /// The id of the last present whose times came back.
+    last_shown: u64,
     sent: Series,
     ready: Series,
     /// Flip call to first pixel out, ms.
@@ -160,6 +167,8 @@ struct Meter {
     hold_ns: u64,
     held: u64,
     paced: u64,
+    /// Presents the driver gave no first-pixel time for.
+    unshown: u64,
 }
 
 static METER: Mutex<Option<Meter>> = Mutex::new(None);
@@ -251,9 +260,17 @@ impl Meter {
         let Some(s) = self.pending.remove(i) else {
             return;
         };
+        if t.out == 0 || t.id != self.last_shown + 1 {
+            // One is missing: no interval across it.
+            self.shown.last = 0;
+        }
         self.shown.push(t.out);
+        self.last_shown = t.id;
+        self.unshown += u64::from(t.out == 0);
+        // The driver's time for it is when the present's queue work ended:
+        // after the hold, on a held flip. The host's is the card's own.
         self.ready
-            .push(if t.ready != 0 { t.ready } else { s.ready });
+            .push(if s.ready != 0 { s.ready } else { t.ready });
         if t.out > s.flip && s.flip != 0 && t.out - s.flip < GAP_NS {
             self.latency.push((t.out - s.flip) as f64 / 1e6);
         }
@@ -274,6 +291,7 @@ impl Meter {
             flip_to_shown_ms = %format_args!(
                 "p50={:.1}/p99={:.1}", at(&self.latency, 0.5), at(&self.latency, 0.99)
             ),
+            unshown = self.unshown,
             paced = self.paced,
             held = self.held,
             hold_ms = %format_args!("{:.1}", self.hold_ns as f64 / 1e6),
@@ -281,7 +299,7 @@ impl Meter {
             "vk present cadence (10 s; ms; step = |dt - the dt before| mean/p50/p90/p99)"
         );
         self.latency.clear();
-        (self.hold_ns, self.held, self.paced) = (0, 0, 0);
+        (self.hold_ns, self.held, self.paced, self.unshown) = (0, 0, 0, 0);
         self.since = now;
     }
 }
@@ -382,12 +400,12 @@ mod tests {
         assert_eq!(s.dts, vec![16.0, 16.0, 16.0]);
     }
 
-    /// The shown time is matched to its present by id, also when some never
-    /// come back.
+    /// The shown time is matched to its present by id; no interval counts
+    /// across one that never came back or has no time.
     #[test]
     fn vk_cpu_cadence_matches_times_by_id() {
         let mut m = Meter::default();
-        for id in 1..=4u64 {
+        for id in 1..=6u64 {
             m.sent(Sent {
                 id,
                 flip: id * 10_000_000,
@@ -395,22 +413,27 @@ mod tests {
                 ..Sent::default()
             });
         }
-        for id in [1u64, 2, 4] {
+        for id in [1u64, 2, 4, 5, 6] {
             m.times(Times {
                 id,
                 ready: 0,
-                out: id * 10_000_000 + 5_000_000,
+                out: if id == 5 {
+                    0
+                } else {
+                    id * 10_000_000 + 5_000_000
+                },
             });
         }
-        assert_eq!(m.latency, vec![5.0, 5.0, 5.0]);
-        assert_eq!(m.shown.dts, vec![10.0, 20.0]);
-        assert_eq!(m.pending.len(), 1);
+        assert_eq!(m.latency, vec![5.0; 4]);
+        // 1 to 2 only: 3 never came back and 5 has no time.
+        assert_eq!(m.shown.dts, vec![10.0]);
+        assert_eq!((m.unshown, m.pending.len()), (1, 1));
         // One nobody sent: ignored.
         m.times(Times {
             id: 99,
             ready: 1,
             out: 1,
         });
-        assert_eq!(m.shown.dts.len(), 2);
+        assert_eq!(m.shown.dts.len(), 1);
     }
 }

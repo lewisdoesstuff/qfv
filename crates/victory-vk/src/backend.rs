@@ -934,11 +934,11 @@ impl Backend {
         // so the run-ahead is the swapchain's spare images, uncapped, and no
         // flip is skipped (the generated ones are paced on the thread).
         //
-        // A flip held for its turn (`present_pace`) needs the run-ahead too,
-        // or the hold would hold the title.
+        // A flip held for its turn (`present_pace`: a cap) needs the run-ahead
+        // too, or the hold would hold the title.
         let fg = opts.pace.is_some();
         let paced =
-            !fg && self.dev.queues.present.is_some() && crate::present_pace::wanted(f.sc.synced);
+            !fg && self.dev.queues.present.is_some() && crate::present_pace::wanted(flip_ns);
         let skip = crate::submit::present_skip() && !fg;
         let limit = if skip { PRESENT_SKIP_NS } else { FLIP_WAIT_NS };
         let ahead = if fg {

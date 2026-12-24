@@ -1003,7 +1003,7 @@ fn meter_present() {
         crate::toggled!("VICTORY_VK_PRESENT_WAIT_BEFORE_KHR")
             || victory_vk::submit::present_wait_before_khr_env(),
     );
-    // Finished flips are held for an even turn (on; `=0` off).
+    // With a cap, finished flips are held for an even turn (on; `=0` off).
     victory_vk::present_pace::set_on(crate::toggled!("VICTORY_VK_PRESENT_PACE", on));
     victory_vk::mem::cardbase::set_stock(crate::toggled!("VICTORY_VK_CARD_BASE_STOCK", on));
     let Some(hwnd) = attached_window() else {

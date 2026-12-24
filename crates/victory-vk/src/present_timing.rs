@@ -254,10 +254,7 @@ pub(crate) fn extensions(
 
 /// The two features to chain into the device's creation.
 pub(crate) fn features() -> (Id2Features, TimingFeatures) {
-    let mut timing = TimingFeatures::new(true);
-    // Only the probe (`present_probe`) names target times.
-    timing.at_relative_time = u32::from(cfg!(test));
-    (Id2Features::new(true), timing)
+    (Id2Features::new(true), TimingFeatures::new(true))
 }
 
 /// A present's times (ns, on one clock of the swapchain's; 0: not given).
@@ -309,15 +306,6 @@ impl Chain {
     /// The present's id.
     pub(crate) fn id(&self) -> u64 {
         self.id
-    }
-
-    /// Asks the driver to show it no sooner than `ns` after the present
-    /// before it (the probe's; the pacing is ours).
-    #[cfg(all(test, windows))]
-    pub(crate) fn at_least_after_last(&mut self, ns: u64) {
-        // `VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT`.
-        self.timing.flags = 1;
-        self.timing.target_time = ns;
     }
 
     /// Links the chain (in place: it must not move until the present has

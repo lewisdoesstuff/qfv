@@ -88,9 +88,16 @@ impl FramePacer {
     /// The first frame is never held. One that ends late starts the schedule
     /// again from `now`, however little late it is: the rate is at most the
     /// cap, and no frame is shorter than the cap's to make up for another.
-    pub(super) fn deadline(&mut self, now: Instant) -> Option<Instant> {
+    ///
+    /// `even` false (`VICTORY_EVEN_TICKS=0`): a frame late by under an interval
+    /// keeps the old grid, and the next one has only what is left of it.
+    pub(super) fn deadline(&mut self, now: Instant, even: bool) -> Option<Instant> {
         let slot = self.next.filter(|&slot| now < slot);
-        self.next = Some(slot.unwrap_or(now) + self.interval);
+        let from = match self.next {
+            Some(slot) if now < slot || (!even && now - slot <= self.interval) => slot,
+            _ => now,
+        };
+        self.next = Some(from + self.interval);
         slot
     }
 }
@@ -204,10 +211,11 @@ pub(super) fn pace() {
     if LIVE_FPS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         return;
     }
+    let even = crate::toggled!("VICTORY_EVEN_TICKS", on);
     // The schedule moves under the lock; the wait is outside it.
     let deadline = {
         let mut g = PACER.lock().unwrap_or_else(|e| e.into_inner());
-        g.as_mut().and_then(|p| p.deadline(Instant::now()))
+        g.as_mut().and_then(|p| p.deadline(Instant::now(), even))
     };
     if let Some(deadline) = deadline {
         wait_until(deadline);
@@ -288,13 +296,19 @@ mod tests {
     fn the_first_frame_is_not_held_and_the_next_waits_out_its_slot() {
         let t0 = Instant::now();
         let mut p = FramePacer::new(40.0);
-        assert_eq!(p.deadline(t0), None);
+        assert_eq!(p.deadline(t0, true), None);
         // A quick frame waits for the slot that began at the first return.
         let quick = t0 + Duration::from_millis(5);
-        assert_eq!(p.deadline(quick), Some(t0 + Duration::from_millis(25)));
+        assert_eq!(
+            p.deadline(quick, true),
+            Some(t0 + Duration::from_millis(25))
+        );
         // And the one after, from the grid, not from when the wait ended.
         let after = t0 + Duration::from_millis(26);
-        assert_eq!(p.deadline(after), Some(t0 + Duration::from_millis(50)));
+        assert_eq!(
+            p.deadline(after, true),
+            Some(t0 + Duration::from_millis(50))
+        );
     }
 
     #[test]
@@ -302,15 +316,20 @@ mod tests {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let mut p = FramePacer::new(40.0); // 25 ms
-        assert_eq!(p.deadline(t0), None);
+        assert_eq!(p.deadline(t0, true), None);
         // 10 ms late: no wait, and the next frame gets a whole interval from
         // there, not the 15 ms left of the old grid.
-        assert_eq!(p.deadline(t0 + ms(35)), None);
-        assert_eq!(p.deadline(t0 + ms(40)), Some(t0 + ms(60)));
-        assert_eq!(p.deadline(t0 + ms(61)), Some(t0 + ms(85)));
+        assert_eq!(p.deadline(t0 + ms(35), true), None);
+        assert_eq!(p.deadline(t0 + ms(40), true), Some(t0 + ms(60)));
+        assert_eq!(p.deadline(t0 + ms(61), true), Some(t0 + ms(85)));
+        // The switch off: 10 ms late leaves the next frame 15.
+        let mut old = FramePacer::new(40.0);
+        assert_eq!(old.deadline(t0, false), None);
+        assert_eq!(old.deadline(t0 + ms(35), false), None);
+        assert_eq!(old.deadline(t0 + ms(40), false), Some(t0 + ms(50)));
         // A 200 ms hitch: the same.
-        assert_eq!(p.deadline(t0 + ms(250)), None);
-        assert_eq!(p.deadline(t0 + ms(252)), Some(t0 + ms(275)));
+        assert_eq!(p.deadline(t0 + ms(250), true), None);
+        assert_eq!(p.deadline(t0 + ms(252), true), Some(t0 + ms(275)));
     }
 
     #[test]

@@ -709,8 +709,6 @@ pub struct Swapchain {
     min_images: u32,
     /// The present mode asked for (kept so a re-made swapchain matches).
     mode: Mode,
-    /// The mode it has waits for the display's refresh (not `IMMEDIATE`).
-    pub(crate) synced: bool,
     /// Wave B: the swapchain is HDR10 (ST.2084 PQ over BT.2020, a 10-bit
     /// format); else SDR (B8G8R8A8 sRGB).
     pub hdr10: bool,
@@ -980,7 +978,6 @@ impl Swapchain {
             next: 0,
             min_images: made.min_images,
             mode,
-            synced: made.synced,
             hdr10: made.hdr10,
             want_hdr10: false,
             hdr10_capable: made.hdr10_capable,
@@ -1025,7 +1022,6 @@ impl Swapchain {
         self.format = made.format;
         self.extent = made.extent;
         self.min_images = made.min_images;
-        self.synced = made.synced;
         self.hdr10 = made.hdr10;
         self.hdr10_capable = made.hdr10_capable;
         Ok(())
@@ -1066,8 +1062,6 @@ struct Made {
     format: vk::Format,
     extent: vk::Extent2D,
     min_images: u32,
-    /// Its mode waits for the display's refresh.
-    synced: bool,
     /// HDR10 (ST.2084) colour space.
     hdr10: bool,
     /// The surface has an HDR10 format.
@@ -1237,7 +1231,6 @@ fn make(
         format: format.format,
         extent,
         min_images: caps.min_image_count,
-        synced: mode != vk::PresentModeKHR::IMMEDIATE,
         hdr10: is_hdr10,
         hdr10_capable,
     })
@@ -1626,7 +1619,6 @@ mod tests {
             next: 0,
             min_images: 2,
             mode: Mode::Immediate,
-            synced: false,
             hdr10: false,
             want_hdr10: false,
             hdr10_capable: true,
