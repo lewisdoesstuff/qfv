@@ -14,10 +14,8 @@
 //! | `VICTORY_FIX_RANGE_LOCK` | [`range_lock`]: two threads resize the same range |
 //! | `VICTORY_FIX_ELEMENT_POOL` | [`element_pool`]: a full pool traps |
 //!
-//! [`GROUP`]`=1` asks for all of them, and a fix's own switch wins over that.
-//! They are off without either until they have run in the game on Windows.
-//! **To turn one on for everybody, name it in [`ON`]**: `=0` then turns it
-//! off, and so does the group's `=0`.
+//! All are on ([`ON`]). A fix's own switch (`=0`) leaves it out, and
+//! [`GROUP`]`=0` leaves out all that have no switch of their own set.
 
 pub mod comp_null;
 pub mod element_pool;
@@ -32,7 +30,14 @@ use super::{Class, Hook, is_off};
 const GROUP: &str = "VICTORY_TITLE_FIXES";
 
 /// The names of hooks that are on without a switch.
-const ON: &[&str] = &[];
+const ON: &[&str] = &[
+    "mixer-lock",
+    "comp-null",
+    "frame-pool-init",
+    "reflect-double-free",
+    "range-lock",
+    "element-pool",
+];
 
 /// Whether `hook` is on though its own switch is not set.
 pub(super) fn by_default(hook: &Hook, env: &dyn Fn(&str) -> Option<String>) -> bool {

@@ -41,9 +41,11 @@
 //! the spill, neither may ever come, so there time does it ([`PATIENCE`]).
 //! It takes twice as long after each time that this turned out too early.
 //!
-//! **How low.** Never under a quarter of the pool. In the city the title uses
-//! half of it (3.1 of 6.2 GB), so with half as the least there was nothing to
-//! give back (run 2698).
+//! **How low.** A quarter of what was in use, all cuts together ([`KEPT`]). In
+//! the city the title uses half of its pool (3.1 of 6.2 GB): with half the
+//! pool as the least there was nothing to give back (run 2698), and with a
+//! quarter of the pool roads lost their markings and houses their detail, and
+//! it took two minutes to come back (run 2703).
 //!
 //! **While the title waits for a load** ([`LOADING`]) nothing is added. It
 //! waits for as long as it takes, so it must get what it asks for. It also
@@ -110,6 +112,8 @@ const PATIENCE: u32 = 5 * 60 * 4;
 /// How long what the title gave up may take to leave the card: QFV's hold of
 /// 30 s and some more.
 const SETTLE_MS: u64 = 35_000;
+/// The least cap: this much of four parts of what was in use at the first cut.
+const KEPT: u64 = 3;
 /// How much the cap rises with a reading.
 const RISE: u64 = 32 * MB;
 /// A smaller shortage is not worth a cut.
@@ -165,6 +169,8 @@ struct Cut {
     coming: u64,
     /// All that was cut since the cap was set.
     all: u64,
+    /// The least that the cap may be.
+    least: u64,
     /// [`Reading::capacity`] then.
     capacity: u64,
 }
@@ -189,8 +195,8 @@ impl Budget {
         if self.spilled >= SPILLED_FOR
             && let Some(by) = self.missing(now, used, r)
         {
-            let least = size / 4;
-            let in_use = used.clamp(least, size);
+            let in_use = used.min(size);
+            let least = self.cut.map_or(in_use / 4 * KEPT, |c| c.least);
             let from = self.cap.map_or(in_use, |c| c.min(in_use));
             let to = from.saturating_sub(by).max(least);
             if to < from {
@@ -199,6 +205,7 @@ impl Budget {
                     at: now,
                     coming: self.coming(now) + (from - to),
                     all: self.cut.map_or(0, |c| c.all) + (from - to),
+                    least,
                     capacity: r.capacity,
                 });
                 self.cap = Some(to);
@@ -402,7 +409,6 @@ mod tests {
     use std::collections::VecDeque;
 
     const SIZE: u64 = 6_236 * MB;
-    const LEAST: u64 = SIZE / 4;
 
     /// A reading of a card that holds 15,000 MB of ours, and one of any.
     fn r(demoted: u64, room: u64) -> Option<Reading> {
@@ -480,9 +486,9 @@ mod tests {
         assert_eq!(did, [Did::Cut(692 * MB)]);
         assert_eq!(b.cap, Some((5_000 - 692) * MB));
         // Done as asked, but the card is still as full: what the first cut
-        // was for is due now, and a second one follows.
+        // was for is due now, and a second one follows, as far as it may.
         let did = steps(&mut b, 50_000, 100, 4_308, r(500, 0));
-        assert_eq!(did, [Did::Cut(692 * MB)]);
+        assert_eq!(did, [Did::Cut(558 * MB)]);
         // Less left than is worth it.
         let mut b = Budget::default();
         steps(&mut b, 0, 100, 5_000, r(500, 0));
@@ -507,18 +513,19 @@ mod tests {
     }
 
     #[test]
-    fn the_cap_never_goes_under_a_quarter_of_the_pool() {
+    fn three_quarters_of_what_was_in_use_stay_whatever_is_missing() {
         let mut b = Budget::default();
         let mut used = 5_000;
         for i in 0..20 {
             steps(&mut b, i * 60_000, 200, used, r(4_000, 0));
             used = b.cap.unwrap() / MB;
         }
-        assert_eq!(b.cap, Some(LEAST));
-        // Under that already: nothing to cut.
-        let mut b = Budget::default();
-        assert_eq!(steps(&mut b, 0, 400, 1_000, r(4_000, 0)), []);
+        assert_eq!(b.cap, Some(3_750 * MB));
+        // The next cap, after this one ended, counts anew.
+        steps(&mut b, 2_000_000, 400, 3_000, r(0, 5_000));
         assert_eq!(b.cap, None);
+        steps(&mut b, 3_000_000, 200, 3_000, r(4_000, 0));
+        assert_eq!(b.cap, Some(2_250 * MB));
     }
 
     /// Run 2698: after the spike the card is as full as before, with ours.
@@ -526,14 +533,14 @@ mod tests {
     fn a_card_that_holds_again_what_it_lost_ends_the_cap_without_room() {
         let mut b = Budget::default();
         let did = steps(&mut b, 0, 400, 3_000, on(2_136, 256, 11_496));
-        assert_eq!((did.len(), b.cap), (1, Some(LEAST)));
+        assert_eq!((did.len(), b.cap), (1, Some(2_250 * MB)));
         // Some of it back is not enough to refill what was cut.
-        assert_eq!(steps(&mut b, 100_000, 400, 1_600, on(0, 300, 13_000)), []);
+        assert_eq!(steps(&mut b, 100_000, 400, 2_250, on(0, 300, 12_400)), []);
         let up = steps(&mut b, 200_000, 400, 3_000, on(0, 300, 15_020));
         assert_eq!(up.last(), Some(&Did::Ended));
         assert_eq!((b.cap, b.withheld(SIZE)), (None, 0));
         // 128 MB a second, five seconds after.
-        assert_eq!(up.len() as u64, (SIZE - LEAST).div_ceil(RISE));
+        assert_eq!(up.len() as u64, (SIZE - 2_250 * MB).div_ceil(RISE));
     }
 
     #[test]
