@@ -93,6 +93,20 @@ pub fn on() -> bool {
     *ON.get_or_init(|| wanted() != Some(false))
 }
 
+/// `VICTORY_VK_SPILL_MOVES` (on; `=0` / `off`: the capacity and [`short`]
+/// alone, no block is moved): which half of the recovery does the work.
+fn moves_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_SPILL_MOVES")
+                .as_deref()
+                .map(str::trim),
+            Ok("0" | "off")
+        )
+    })
+}
+
 /// What the switch says, if anything.
 fn wanted() -> Option<bool> {
     match std::env::var("VICTORY_VK_SPILL_RECOVERY")
@@ -550,7 +564,7 @@ impl Worker {
             Step::Wait(true) => {
                 STATS[S_NO_ROOM].fetch_add(1, Relaxed);
             }
-            Step::Recover(_) if !on() => {}
+            Step::Recover(_) if !on() || !moves_on() => {}
             Step::Recover(fits) => {
                 let t = Instant::now();
                 let (moved, good) = match self.recover(&f, fits) {
