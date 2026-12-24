@@ -116,9 +116,17 @@ pub fn emit(
         };
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
+        // (Not where that sends lanes into a loop they may never leave.)
         let form = |p: Option<ir::Program>| {
             p.and_then(|p| {
-                let st = structure::structure(&p).ok()?;
+                let was = st.traps();
+                let st = structure::structure_stripped(&p).ok()?;
+                if st.traps() > was {
+                    if why {
+                        eprintln!("WAVE64-RETRY a form refused: loops no lane outside EXEC leaves");
+                    }
+                    return None;
+                }
                 let io = io::raise(&p, native).ok()?;
                 let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
                 Some((p, st, io, res))
@@ -178,7 +186,7 @@ pub fn emit(
                 // leaves them all out, as before).
                 if deep_on && sel_skips::on() {
                     lower::take_needs();
-                    if let Some((shader, _, _)) = sel_skips::emit(c, native, p, why) {
+                    if let Some((shader, _, _)) = sel_skips::emit(c, native, p, st.traps(), why) {
                         return Ok(shader);
                     }
                     lower::take_needs();
@@ -206,7 +214,7 @@ pub fn emit(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why);
+                        let again = widen(c, native, base, !std::ptr::eq(base, p), why);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -321,7 +329,13 @@ pub fn emit(
                     || what == lower::MASK_ELSEWHERE && !native.wave64)
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(
+                c,
+                native,
+                p,
+                false,
+                std::env::var_os("VICTORY_WAVE_WHY").is_some(),
+            );
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -429,7 +443,7 @@ fn lanes_part_only(
     own: impl Fn(usize) -> bool,
 ) -> Result<structure::Structured, ShaderError> {
     loop {
-        let st = structure::structure_wide(p, wide)?;
+        let st = structure::structure_wide(p, wide, |_| false)?;
         let more: Vec<usize> = lower::lane_branches(&st)
             .into_iter()
             .filter(|b| !wide.contains(b) && !own(*b))
@@ -486,11 +500,14 @@ pub(super) fn turns_form(
 /// (`lower::take_needs`), the branches whose regions hold them are widened, and so on until
 /// it translates or a branch cannot be widened. Only where a thread group is one console
 /// wave: with several, the waves of a group would decide differently and a barrier inside
-/// such a branch would wait for threads that never come.
+/// such a branch would wait for threads that never come. `stripped`: `p` has skips left out, so a
+/// wave without a lane in EXEC comes to loops the console kept it from; refused where it would
+/// not leave one.
 fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
+    stripped: bool,
     why: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
@@ -512,7 +529,13 @@ fn widen(
     let mut wide = std::collections::HashSet::new();
     let io = io::raise(p, native)?;
     loop {
-        let st = structure::structure_wide(p, &wide)?;
+        let st = structure::structure_wide(p, &wide, |_| stripped)?;
+        if stripped && st.traps() > 0 {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "a loop a wave without a lane in EXEC does not leave",
+            });
+        }
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);

@@ -147,6 +147,10 @@ impl Lower<'_> {
     /// A forward edge into loop header `to` (from DXIL block `via`) starts
     /// its count at 0.
     pub(super) fn enter_loop(&mut self, _from: usize, to: usize, via: usize) {
+        if self.turn.is_some_and(|k| self.x.st.turns[k].to == to) {
+            // (the end of a turn, not yet the block that goes by this number)
+            return;
+        }
         if let Some((_, incoming)) = self.counters.get_mut(&to) {
             let z = self.s.m.i32(0);
             incoming.push((z, via));

@@ -109,7 +109,7 @@ fn lowered_on(
     wide: &HashSet<usize>,
     host_wave: u32,
 ) -> Result<HostShader, ShaderError> {
-    let st = structure::structure_wide(p, wide).expect("structure");
+    let st = structure::structure_wide(p, wide, |_| false).expect("structure");
     let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(p, native).expect("io::raise");
     let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
@@ -373,7 +373,7 @@ fn a_wave_or_inside(skip: u32, name: &str) {
     assert_eq!(st.wave_any[branch], Some(false));
     // wave-wide, every lane runs the reduction (EXEC stays a guard on what it does there)
     let wide = HashSet::from([branch]);
-    let st = structure::structure_wide(&p, &wide).expect("structure");
+    let st = structure::structure_wide(&p, &wide, |_| false).expect("structure");
     let inside = match p.blocks[branch].exit {
         ir::Exit::Branch { not_taken, .. } => not_taken,
         _ => unreachable!(),
@@ -693,7 +693,7 @@ fn a_sampler_set_in_a_skipped_region_is_traced_with_branches_taken_wave_wide() {
     // Every per-lane branch taken wave-wide, as two console lanes per host thread take them.
     let mut wide = HashSet::new();
     let st = loop {
-        let st = structure::structure_wide(&p, &wide).expect("structure_wide");
+        let st = structure::structure_wide(&p, &wide, |_| false).expect("structure_wide");
         let more: Vec<usize> = lower::lane_branches(&st)
             .into_iter()
             .filter(|b| !wide.contains(b))

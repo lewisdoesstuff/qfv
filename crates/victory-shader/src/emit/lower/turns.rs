@@ -137,7 +137,7 @@ fn per_lane(i: &Inst) -> bool {
 /// a block. `own` are the first-lane reads that are the lane's own value
 /// ([`crate::resource::Waterfall::reads`]).
 pub(in crate::emit) fn find(p: &Program, st: &Structured, own: &[Value]) -> Vec<Turn> {
-    if super::super::loop_limit() != 0 || st.exits.contains(&LaneExit::Indirect) {
+    if st.exits.contains(&LaneExit::Indirect) {
         return Vec::new();
     }
     let n = p.blocks.len();
@@ -274,7 +274,15 @@ pub(in crate::emit) fn keep(p: &Program, st: &Structured, own: &[Value], turns: 
     let facts = Facts::new(p, st, &own);
     turns.retain(|t| {
         let mut inside = (0..p.blocks.len()).filter(|&b| t.blocks[b]);
-        !inside.any(|b| facts.together(b, &t.blocks)) && facts.scalars_are_the_waves(t)
+        // The wave takes a lane outside EXEC in; the lane has to find its own way out. A test of
+        // what a lane's register holds is one if another lane may have written it, not where the
+        // lane reads its own.
+        let trap = |loops: &[usize]| loops.iter().any(|&h| t.blocks[h]);
+        let mut insts = inside.clone().flat_map(|b| &p.blocks[b].insts);
+        let reads_own = insts.any(|i| i.writes.first().is_some_and(|w| own.contains(&w.1)));
+        !(trap(&st.stuck) || reads_own && trap(&st.needs_a_lane))
+            && !inside.any(|b| facts.together(b, &t.blocks))
+            && facts.scalars_are_the_waves(t)
     });
 }
 
@@ -1042,6 +1050,8 @@ impl Lower<'_> {
         m.terminate(entry, Term::Br(header));
         m.terminate(latch, Term::CondBr(turn, exit, header));
         m.terminate(exit, Term::Br(after));
+        // (the block after may be a loop's header: its rounds are counted from here)
+        self.enter_loop(from, to, exit);
         // The condition as one bit of each half.
         let when = match self.x.st.exits[from] {
             LaneExit::Branch { when, .. } => Some(when),
