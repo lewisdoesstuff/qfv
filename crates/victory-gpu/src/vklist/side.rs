@@ -49,6 +49,9 @@ pub(crate) struct Side {
     pub(super) heaps: [usize; 2],
     /// Why the recording failed, set by a call and kept for Close.
     pub(super) failed: Option<String>,
+    /// The title's mask of samples for each pixel of a quad: sixteen bits a
+    /// pixel ([`Side::set_quad_mask`]).
+    pub(super) quad_mask: u64,
     /// The title's topology (0: none set yet).
     pub(super) topology: u32,
     /// The index buffer view and the vertex buffer views the title set.
@@ -140,6 +143,8 @@ pub(crate) struct Side {
     /// Wave 12B: this recording's graphics and compute pipelines
     /// ([`PipeCache`]; with `opt`).
     pub(super) gfx_pipes: PipeCache<GfxKey>,
+    /// Their forms that leave pixels of a quad out, once made.
+    pub(super) fade_pipes: PipeCache<GfxKey>,
     /// Wave H14d: 1-entry fast path for consecutive draws using the same
     /// `(pipeline, targets_gen, ia_rects)` without constructing/hashing `GfxKey`.
     pub(super) targets_gen: u64,
@@ -221,6 +226,8 @@ pub(super) struct Pending {
     /// kept (their roots had not changed).
     pub(super) binds: u64,
     pub(super) kept: u64,
+    /// The quad mask's counts ([`C::QuadMasks`] and those after it).
+    pub(super) quads: [u64; QUAD_COUNTS],
     /// H23: the split's sums and counts ([`REC_SPLIT`], indices `SP_*`),
     /// added to the shared ones once a recording.
     pub(super) split: [u64; SP_N],
@@ -239,6 +246,7 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         pipeline: pipeline as usize,
         heaps: [0; 2],
         failed: None,
+        quad_mask: u64::MAX,
         topology: 0,
         index: IndexView::default(),
         vertex: [VertexView::default(); 32],
@@ -272,6 +280,7 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         time_tick: 0,
         opt: false,
         gfx_pipes: PipeCache::new(),
+        fade_pipes: PipeCache::new(),
         targets_gen: 0,
         last_gfx_fast: None,
         cmp_pipes: PipeCache::new(),

@@ -71,7 +71,7 @@ fn program(clamp: bool) -> Vec<u32> {
 
 /// Lowers `words` as a compute program with the views table at s0 (the
 /// cube at entry 0, a raw UAV at entry 2) and the samplers table at s1.
-fn build(words: &[u32]) -> HostShader {
+pub(super) fn build(words: &[u32]) -> HostShader {
     let table = |user_data: u8| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,

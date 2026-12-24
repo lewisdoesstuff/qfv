@@ -18,6 +18,8 @@
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 
+pub(crate) mod idle_loops;
+
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):
@@ -636,41 +638,44 @@ pub(crate) fn thread_edges(
 /// only when no lane of the wave is left; scalar code has no effects. The
 /// body is then code every lane runs, which a console wave run as two host
 /// waves needs for the barriers of its exchanges and LDS accesses.
-/// `None` if the program has no such branch.
+/// `None` if the program has no such branch, or only ones that keep a wave without a lane out of a
+/// loop it would not leave ([`idle_loops`]).
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b]
-                .insts
-                .iter()
-                .all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
+    let loops = idle_loops::Loops::new(p);
+    let at: Vec<usize> = (0..p.blocks.len())
+        .filter(|&b| {
+            is_early_out(p, b).is_some_and(|after| !loops.need(p, b, &all_after(p, after)))
+        })
+        .collect();
+    without_skips_at(p, &at)
+}
+
+/// Where the program goes on past block `b`, if `b` ends with an `s_cbranch_execz` to a block that
+/// only ends the program.
+fn is_early_out(p: &Program, b: usize) -> Option<usize> {
+    let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+        return None;
     };
-    let mut blocks = p.blocks.clone();
-    let mut any = false;
-    for block in &mut blocks {
-        let Exit::Branch { taken, not_taken } = block.exit else {
-            continue;
-        };
-        if ends(taken)
-            && block
-                .insts
-                .last()
-                .is_some_and(|i| i.name() == "s_cbranch_execz")
-        {
-            block.insts.pop();
-            block.exit = Exit::Jump(not_taken);
-            any = true;
+    let end = &p.blocks[taken];
+    let early = p.blocks[b].insts.last()?.name() == "s_cbranch_execz"
+        && end.exit == Exit::End
+        && end
+            .insts
+            .iter()
+            .all(|i| matches!(i.fields, Fields::Sopp { .. }));
+    early.then_some(not_taken)
+}
+
+/// Block `b` and those it leads to.
+fn all_after(p: &Program, b: usize) -> Vec<bool> {
+    let mut inside = vec![false; p.blocks.len()];
+    let mut stack = vec![b];
+    while let Some(x) = stack.pop() {
+        if !std::mem::replace(&mut inside[x], true) {
+            stack.extend(p.blocks[x].exit.successors());
         }
     }
-    if !any {
-        return None;
-    }
-    for block in &mut blocks {
-        block.phis.clear();
-    }
-    link(&mut blocks);
-    split_irreducible(&mut blocks).ok()?;
-    Some(rename(blocks, p.wave64, p.vgprs))
+    inside
 }
 
 /// As [`without_early_outs`], and also without the branches that only skip a
@@ -692,6 +697,9 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
 /// the join may have other ways in (an inner branch that ends together with an outer one).
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
+///
+/// Scalar code has no effects, but it takes its time: a skip stays that keeps a wave without a lane
+/// out of a loop it would not leave ([`idle_loops`]).
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let at: Vec<usize> = skip_regions(p, deep).into_iter().map(|(b, _)| b).collect();
     without_skips_at(p, &at)
@@ -704,13 +712,6 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
 /// rest still branch around code no lane runs (texture fetches above all).
 pub(crate) fn skip_regions(p: &Program, deep: bool) -> Vec<(usize, Vec<bool>)> {
     let n = p.blocks.len();
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b]
-                .insts
-                .iter()
-                .all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
     let mut copy: std::collections::HashMap<Value, Value> = Default::default();
@@ -829,6 +830,7 @@ pub(crate) fn skip_regions(p: &Program, deep: bool) -> Vec<(usize, Vec<bool>)> {
         }
         Some(inside)
     };
+    let loops = idle_loops::Loops::new(p);
     let mut out = Vec::new();
     for b in 0..n {
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
@@ -841,17 +843,13 @@ pub(crate) fn skip_regions(p: &Program, deep: bool) -> Vec<(usize, Vec<bool>)> {
         {
             continue;
         }
-        if ends(taken) {
-            // an early-out: what it leaves out is everything after it
-            let mut inside = vec![false; n];
-            let mut stack = vec![not_taken];
-            while let Some(x) = stack.pop() {
-                if !std::mem::replace(&mut inside[x], true) {
-                    stack.extend(p.blocks[x].exit.successors());
-                }
-            }
-            out.push((b, inside));
-        } else if let Some(inside) = skipped(b, taken, not_taken) {
+        // (an early-out leaves out everything after it)
+        let inside = if is_early_out(p, b).is_some() {
+            Some(all_after(p, not_taken))
+        } else {
+            skipped(b, taken, not_taken)
+        };
+        if let Some(inside) = inside.filter(|inside| !loops.need(p, b, inside)) {
             out.push((b, inside));
         }
     }

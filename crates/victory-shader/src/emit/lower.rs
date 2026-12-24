@@ -51,6 +51,7 @@ mod mesh_counts;
 mod wide_loads;
 // Renderer port 5 (`VICTORY_PORT_CBV=1`): tables' constant buffers read as raw bytes.
 mod memory_ops;
+pub(super) mod point_round;
 pub(crate) mod raw_cbv;
 
 /// 16-bit halves moved as bits (`VICTORY_HALVES_AS_BITS`), after fxceless 58de9bf4.
@@ -1098,8 +1099,9 @@ impl<'a> Lower<'a> {
         }
         // Optional loop-header iteration counters (only when
         // `VICTORY_SHADER_LOOP_LIMIT` is non-zero). Not emitted for lifted
-        // ray queries (no longer loops) nor blocks inside them (a callback's
-        // own loops get their counters in `emit_ray_query`).
+        // ray queries (their loop counts in `rayquery::query_rounds`) nor
+        // blocks inside them (a callback's own loops get their counters in
+        // `emit_ray_query`).
         if super::loop_limit() != 0 {
             for &b in &order {
                 if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {

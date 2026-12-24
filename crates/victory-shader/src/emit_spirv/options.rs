@@ -97,6 +97,12 @@ pub fn options_key() -> String {
     if module_float_controls() != 0 {
         k.push_str(&format!(" fctrl={}", module_float_controls()));
     }
+    if reconverge() {
+        k.push_str(" reconverge=1");
+    }
+    if ray_guard() {
+        k.push_str(" ray-guard=1");
+    }
     // The passes over the finished program (`crate::ssa`): on by default; `=0` keeps every key.
     k.push_str(&crate::ssa::settings_key());
     k
@@ -170,6 +176,60 @@ pub fn module_float_controls() -> u32 {
     } else {
         0
     }
+}
+
+static DEVICE_RECONVERGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the host's device has `VK_KHR_shader_maximal_reconvergence` on.
+pub fn set_reconverge(on: bool) {
+    DEVICE_RECONVERGE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`reconverge`], for its thread only.
+    pub(crate) static TEST_RECONVERGE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a pixel program with a loop that asks other lanes something declares
+/// `MaximallyReconvergesKHR` (where the device has it; `VICTORY_SHADER_RECONVERGE=0`: never).
+///
+/// The console's pixel loops go round until a lane reads its own value from the first one, helper
+/// lanes with the rest: they keep the quad whole for the texture reads inside. Vulkan lets a driver
+/// count helper lanes as inactive in subgroup operations, and what an inactive lane reads is
+/// undefined, so it may never leave. This mode is the promise that they take part. (To let a helper
+/// lane read its own value instead would end its loop in the first round, and the live lanes would
+/// lose their derivatives in the later ones.) NVIDIA's driver (595) counts them in with or without
+/// it and makes the same code of both.
+pub fn reconverge() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RECONVERGE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    DEVICE_RECONVERGE.load(std::sync::atomic::Ordering::Relaxed)
+        && *ON.get_or_init(|| {
+            std::env::var("VICTORY_SHADER_RECONVERGE").map_or(true, |v| v.trim() != "0")
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`ray_guard`], for its thread only.
+    pub(crate) static TEST_RAY_GUARD: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a ray that Vulkan has no meaning for (not finite, or between two ends the wrong way
+/// round) is made one that misses (`rayquery::guard`): on unless `VICTORY_SHADER_RAY_GUARD=0`.
+pub fn ray_guard() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAY_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SHADER_RAY_GUARD").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether native f16 may be on for some program (the switch, or any override).
