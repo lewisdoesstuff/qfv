@@ -19,6 +19,8 @@ use super::*;
 
 mod blas;
 mod compact;
+#[cfg(test)]
+mod compact_tests;
 mod entries;
 mod evict;
 mod geometry;
@@ -91,8 +93,8 @@ pub(super) struct VkRtManager {
     /// Reusable query pools for static BLAS compacted-size queries.
     compact_pools: Mutex<Vec<rt::CompactQueryPool>>,
     /// Completed static BLASes queued for asynchronous `COMPACT` copy:
-    /// `(console_va, uncompacted_owned, compacted_size)`.
-    compact_queue: Mutex<std::collections::VecDeque<(u64, Arc<Owned>, u64)>>,
+    /// each with its compacted size.
+    compact_queue: Mutex<std::collections::VecDeque<(Candidate, u64)>>,
     /// Frame index of the last `drain_compact_batch` execution (used to
     /// coalesce small trickle compactions into batches so `blas_gen` and
     /// `remap_cache` are not churned every frame).

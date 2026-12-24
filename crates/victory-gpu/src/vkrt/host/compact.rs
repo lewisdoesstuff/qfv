@@ -79,7 +79,7 @@ impl VkRtManager {
     /// compaction in subsequent `execute_op` calls.
     pub(super) fn harvest_compact_queries(
         &self,
-        queries: Vec<(rt::CompactQueryPool, usize, Vec<(u64, Arc<Owned>)>)>,
+        queries: Vec<(rt::CompactQueryPool, usize, Vec<Candidate>)>,
     ) {
         const MAX_PENDING: usize = 4096;
         const MIN_SAVED_BYTES: u64 = 4096;
@@ -91,13 +91,14 @@ impl VkRtManager {
                 // record time and completed before `RtKeep::drop`.
                 let sizes =
                     unsafe { std::slice::from_raw_parts(ptr_usize as *const u64, items.len()) };
-                for ((va, owned), &compacted) in items.into_iter().zip(sizes) {
-                    let raw = owned.size();
-                    if compacted > 0
+                for (cand, &compacted) in items.into_iter().zip(sizes) {
+                    let raw = cand.src.size();
+                    if cand.same_build()
+                        && compacted > 0
                         && compacted < raw.saturating_sub(MIN_SAVED_BYTES)
                         && compacted * 8 < raw * 7
                     {
-                        ready.push((va, owned, compacted));
+                        ready.push((cand, compacted));
                     }
                 }
             }
@@ -146,21 +147,12 @@ impl VkRtManager {
         if cands.is_empty() {
             return;
         }
-        let mut live: Vec<(u64, Arc<Owned>, u64)> = Vec::with_capacity(cands.len());
+        let mut live: Vec<(Candidate, u64)> = Vec::with_capacity(cands.len());
         {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-            for (va, src, compacted_size) in cands {
-                if live.iter().any(|(v, _, _)| *v == va) {
-                    continue;
-                }
-                if let Some(e) = map.get(&va)
-                    && e.kind == AsKind::Blas
-                    && !e.updatable
-                    && !e.aliased
-                    && Arc::ptr_eq(&e.accel, &src)
-                    && src.accel().is_some()
-                {
-                    live.push((va, src, compacted_size));
+            for (cand, compacted_size) in cands {
+                if cand.stands(&map) && !live.iter().any(|(c, _)| c.va == cand.va) {
+                    live.push((cand, compacted_size));
                 }
             }
         }
@@ -169,7 +161,7 @@ impl VkRtManager {
         }
         let pairs: Vec<(&rt::Accel, u64)> = live
             .iter()
-            .filter_map(|(_, src, sz)| src.accel().map(|a| (a, *sz)))
+            .filter_map(|(c, sz)| c.src.accel().map(|a| (a, *sz)))
             .collect();
         if pairs.len() != live.len() {
             return;
@@ -181,8 +173,8 @@ impl VkRtManager {
         let new_owned: Vec<Arc<Owned>> = dests.into_iter().map(|a| Owned::new(self.b, a)).collect();
         {
             let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
-            for ((_, src, _), dst) in live.iter().zip(&new_owned) {
-                held.push(src.clone());
+            for ((c, _), dst) in live.iter().zip(&new_owned) {
+                held.push(c.src.clone());
                 held.push(dst.clone());
             }
         }
@@ -192,16 +184,13 @@ impl VkRtManager {
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             let mut deltas = Vec::with_capacity(live.len());
-            for ((va, src, _), dst) in live.into_iter().zip(new_owned) {
-                if let Some(e) = map.get_mut(&va)
-                    && e.kind == AsKind::Blas
-                    && !e.updatable
-                    && !e.aliased
-                    && Arc::ptr_eq(&e.accel, &src)
+            for ((c, _), dst) in live.into_iter().zip(new_owned) {
+                if c.stands(&map)
+                    && let Some(e) = map.get_mut(&c.va)
                 {
-                    let saved = src.size().saturating_sub(dst.size());
+                    let saved = c.src.size().saturating_sub(dst.size());
                     let old = std::mem::replace(&mut e.accel, dst.clone());
-                    deltas.push((va, dst.address(), dst));
+                    deltas.push((c.va, dst.address(), dst));
                     olds.push(old);
                     done_n += 1;
                     saved_b += saved;
@@ -270,7 +259,7 @@ impl VkRtManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|(_, o, _)| Arc::as_ptr(o))
+            .map(|(c, _)| Arc::as_ptr(&c.src))
             .collect();
         let mut live: Vec<(u64, Arc<Owned>)> = Vec::new();
         {
