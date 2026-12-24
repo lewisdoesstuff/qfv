@@ -808,6 +808,12 @@ impl Swapchain {
         present_ahead_for(self.images.len() as u32, self.min_images)
     }
 
+    /// Whether `acquires` images may be acquired for one title frame
+    /// ([`acquire_sems`]).
+    pub fn has_sems_for(&self, acquires: u32) -> bool {
+        self.acquired.len() >= FRAMES * acquires as usize
+    }
+
     /// DLSS Frame Generation: [`Swapchain::present_ahead`] without its cap
     /// of 2 (`M + 1` flips of one title frame go to the present thread in a
     /// row; [`image_count`] made `extra` more images for them).
@@ -962,10 +968,7 @@ impl Swapchain {
             None,
         )?;
         let render_done = sems(dev, made.images.len())?;
-        // DLSS Frame Generation: `1 + extra` acquires per title frame, so as
-        // many more semaphores (one handed out was last waited two title
-        // frames ago, which the N-2 pacing has seen pass).
-        let acquired = sems(dev, FRAMES * (1 + crate::fg::extra_presents() as usize))?;
+        let acquired = sems(dev, acquire_sems(crate::fg::extra_presents()))?;
         Ok(Swapchain {
             render_done,
             acquired,
@@ -1008,6 +1011,15 @@ impl Swapchain {
             free_sems(dev, &self.render_done);
             self.render_done = new;
         }
+        // Frame generation went on, off or to another multiple: as many
+        // acquires per title frame as that takes.
+        let n = acquire_sems(crate::fg::extra_presents());
+        if n != self.acquired.len() {
+            let new = sems(dev, n)?;
+            free_sems(dev, &self.acquired);
+            self.acquired = new;
+            self.next = 0;
+        }
         self.swapchain = made.swapchain;
         self.images = made.images;
         self.format = made.format;
@@ -1036,6 +1048,15 @@ impl Swapchain {
         };
         self.remake(dev, want, true)
     }
+}
+
+/// The `acquired` semaphores for `extra` generated presents per title frame:
+/// one for each of `1 + extra` acquires, for the frames in flight. One
+/// handed out again was last waited on two title frames ago, which the
+/// flip's pacing (frame N-2) has seen pass; with fewer, an acquire would name
+/// one whose signal or wait is still pending.
+fn acquire_sems(extra: u32) -> usize {
+    FRAMES * (1 + extra as usize)
 }
 
 /// One swapchain and what it was made with.
@@ -1473,6 +1494,13 @@ mod tests {
         // Twice the cut rows plus one is the least that is cut.
         assert_eq!(covered(100, 17, &all).len(), MAX_BANDS);
         assert_eq!(covered(100, 16, &all), [(0, 16, 0)]);
+    }
+
+    #[test]
+    fn vk_cpu_present_acquire_semaphores_cover_the_generated_presents() {
+        assert_eq!(acquire_sems(0), 2);
+        assert_eq!(acquire_sems(1), 4);
+        assert_eq!(acquire_sems(3), 8);
     }
 
     /// One choice from two switches: the older `VICTORY_VSYNC` is FIFO.

@@ -34,6 +34,8 @@ use ash::vk;
 pub const EXT: &str = "VK_EXT_present_timing";
 pub const ID2_EXT: &str = "VK_KHR_present_id2";
 const CALIBRATED_EXT: &str = "VK_KHR_calibrated_timestamps";
+/// The device extensions it takes.
+pub const EXTENSIONS: &[&str] = &[ID2_EXT, CALIBRATED_EXT, EXT];
 
 const ST_FEATURES: i32 = 1_000_208_000;
 const ST_TIME_DOMAINS: i32 = 1_000_208_002;
@@ -231,8 +233,7 @@ pub(crate) fn extensions(
     has: &dyn Fn(&str) -> bool,
     surface_caps2: bool,
 ) -> &'static [&'static str] {
-    const ALL: &[&str] = &[ID2_EXT, CALIBRATED_EXT, EXT];
-    if !asked() || !surface_caps2 || !ALL.iter().all(|n| has(n)) {
+    if !asked() || !surface_caps2 || !EXTENSIONS.iter().all(|n| has(n)) {
         return &[];
     }
     let mut id2 = Id2Features::new(false);
@@ -245,7 +246,7 @@ pub(crate) fn extensions(
     // SAFETY: a feature query with a chain that lives through the call.
     unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
     if timing.present_timing != 0 && id2.present_id2 != 0 {
-        ALL
+        EXTENSIONS
     } else {
         &[]
     }

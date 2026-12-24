@@ -254,6 +254,51 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
 
     f.vvl_check()
         .unwrap_or_else(|e| panic!("after the flip after the remake: {e}"));
+    // Frame generation on, changed and off while flipping, as the in-game
+    // menu does it: the acquire semaphores follow (two title frames' worth of
+    // `1 + generated`), also when a title frame brings generated flips before
+    // the re-make was asked for (`asked` false). Reused too soon, one is
+    // acquired into while its wait is pending: VVL says so.
+    let sems = || {
+        let g = b.flip.lock().unwrap();
+        g.as_ref().unwrap().acquire_semaphores()
+    };
+    assert_eq!(sems(), 2);
+    let mut n = flips0 + 8;
+    let mut frame = 200;
+    for (asked, gens) in [(true, 3u32), (true, 1), (true, 0), (false, 3), (true, 0)] {
+        if asked {
+            crate::fg::set_extra_presents(gens);
+            b.request_swapchain_remake();
+        }
+        for _ in 0..8 {
+            let pace = crate::fg::Pace {
+                interval_ns: 500_000,
+                ..Default::default()
+            };
+            let (real, queued) = b
+                .present_fg(
+                    frame,
+                    (0..gens).map(|_| (src(), None)).collect(),
+                    src(),
+                    None,
+                    pace,
+                )
+                .unwrap();
+            let Presented::Queued(e) = real else {
+                panic!("frame {frame} ({gens} generated) skipped: {real:?}");
+            };
+            assert_eq!(queued, gens, "frame {frame}: every generated flip queued");
+            last = e;
+            frame += 1;
+            n += u64::from(gens) + 1;
+        }
+        assert_eq!(sems(), 2 * (1 + gens as usize), "{gens} generated");
+        assert!(flipped(last));
+        assert_eq!(presented(n), n, "{gens} generated: every flip presented");
+        f.vvl_check()
+            .unwrap_or_else(|e| panic!("{gens} generated (asked {asked}): {e}"));
+    }
     b.fences.give_back(slot, e, b.submit.retire());
     b.detach_window().unwrap();
     // SAFETY: detach idled the device; the image and memory are ours.

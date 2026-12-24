@@ -923,8 +923,9 @@ impl Device {
             }
         }
         // When flips reach the screen (`present_timing`): the surface is
-        // asked through this one.
+        // asked through this one. Only where there can be a window.
         let surface_caps2 = surface
+            && !crate::platform::surface_extensions().is_empty()
             && inst_have.contains(
                 ash::khr::get_surface_capabilities2::NAME
                     .to_string_lossy()
@@ -1973,12 +1974,23 @@ mod tests {
             d.enabled
         );
         eprintln!("features the card has, left off: {:?}", d.dropped_features);
+        // Outside the frozen set: the descriptor heap, and the flips' times
+        // where there can be a window.
+        let timed = crate::present_timing::EXTENSIONS;
         for n in &d.enabled {
             assert!(
-                super::WANTED.contains(&n.as_str()) || n == "VK_EXT_descriptor_heap",
+                super::WANTED.contains(&n.as_str())
+                    || n == "VK_EXT_descriptor_heap"
+                    || (cfg!(windows) && timed.contains(&n.as_str())),
                 "{n}"
             );
         }
+        let on = |n: &&str| d.enabled.iter().any(|e| e == n);
+        assert_eq!(
+            d.present_timing.is_some(),
+            timed.iter().all(on),
+            "the flips' times are loaded where their extensions are on"
+        );
         assert_eq!(d.feats.v12.timeline_semaphore, 1);
         assert_eq!(d.feats.v12.buffer_device_address, 1);
         // D3: robustBufferAccess2 is on, and with it core robustBufferAccess

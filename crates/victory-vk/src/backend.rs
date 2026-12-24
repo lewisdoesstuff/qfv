@@ -138,6 +138,12 @@ impl Flip {
         self.sc.format
     }
 
+    /// How many acquire semaphores the swapchain has.
+    #[cfg(all(test, windows))]
+    pub(crate) fn acquire_semaphores(&self) -> usize {
+        self.sc.acquired.len()
+    }
+
     /// H26: the flip's run-ahead this swapchain allows
     /// (`Swapchain::present_ahead`).
     pub fn present_ahead(&self) -> u64 {
@@ -957,6 +963,14 @@ impl Backend {
             return Ok(Presented::Skipped("the previous present did not return"));
         }
         if self.submit.take_stale() {
+            f.stale = true;
+        }
+        // Frame generation went on live, or to a higher multiple, and this
+        // title frame has more flips than the swapchain has semaphores for
+        // (the switch is seen here before the re-make it asks for).
+        let group = opts.pace.map_or(1, |p| p.left);
+        if !f.sc.has_sems_for(group) {
+            crate::fg::set_extra_presents(group.saturating_sub(1));
             f.stale = true;
         }
         // The in-game menu's present mode.

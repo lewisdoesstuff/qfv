@@ -8,8 +8,8 @@
 //! `Backend::present` returned a queued flip: the title's recording threads
 //! feel it only through the usual back-pressure (the present waits for the
 //! flip two frames back), nothing else is stalled. A frame that overran its
-//! slot by more than a whole interval restarts the schedule instead of
-//! running a burst to catch up.
+//! slot moves the schedule: the one after it gets a whole interval, never a
+//! short one to catch up (a refresh-rate swing on a variable-rate display).
 //!
 //! The wait is a hybrid: a sleep until [`SPIN`] before the deadline (the
 //! process already asks for 1 ms timers; [`begin_fine_timer`] asks once more
@@ -85,25 +85,13 @@ impl FramePacer {
     /// A frame's present returned at `now`: the instant to wait for, if its
     /// slot has not ended yet, and the schedule moved on.
     ///
-    /// The first frame is never held. A frame that ends late by under an
-    /// interval keeps the grid (the next one is shorter, to catch up); one
-    /// that is later than that restarts it from `now`, so a hitch is not
-    /// followed by a burst.
+    /// The first frame is never held. One that ends late starts the schedule
+    /// again from `now`, however little late it is: the rate is at most the
+    /// cap, and no frame is shorter than the cap's to make up for another.
     pub(super) fn deadline(&mut self, now: Instant) -> Option<Instant> {
-        let Some(slot) = self.next else {
-            self.next = Some(now + self.interval);
-            return None;
-        };
-        if now < slot {
-            self.next = Some(slot + self.interval);
-            Some(slot)
-        } else if now - slot > self.interval {
-            self.next = Some(now + self.interval);
-            None
-        } else {
-            self.next = Some(slot + self.interval);
-            None
-        }
+        let slot = self.next.filter(|&slot| now < slot);
+        self.next = Some(slot.unwrap_or(now) + self.interval);
+        slot
     }
 }
 
@@ -310,17 +298,17 @@ mod tests {
     }
 
     #[test]
-    fn a_small_overrun_keeps_the_grid_and_a_big_one_restarts_it() {
+    fn a_late_frame_is_never_followed_by_a_short_one() {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let mut p = FramePacer::new(40.0); // 25 ms
         assert_eq!(p.deadline(t0), None);
-        // 10 ms late (under an interval): no wait; the grid stays, so the
-        // next frame (slot 50 ms) is held to it.
+        // 10 ms late: no wait, and the next frame gets a whole interval from
+        // there, not the 15 ms left of the old grid.
         assert_eq!(p.deadline(t0 + ms(35)), None);
-        assert_eq!(p.deadline(t0 + ms(40)), Some(t0 + ms(50)));
-        // A 200 ms hitch (more than an interval late): no catch-up burst;
-        // the schedule starts again from where it ended.
+        assert_eq!(p.deadline(t0 + ms(40)), Some(t0 + ms(60)));
+        assert_eq!(p.deadline(t0 + ms(61)), Some(t0 + ms(85)));
+        // A 200 ms hitch: the same.
         assert_eq!(p.deadline(t0 + ms(250)), None);
         assert_eq!(p.deadline(t0 + ms(252)), Some(t0 + ms(275)));
     }
