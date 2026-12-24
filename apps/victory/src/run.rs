@@ -631,6 +631,7 @@ pub fn run(
                 reading(f.map(|f| Reading {
                     demoted: f.demoted,
                     room: f.room,
+                    capacity: f.capacity,
                 }));
             });
         }

@@ -383,12 +383,13 @@ fn the_streaming_hears_of_a_full_card(t: Title) {
     let full = vram_budget::Reading {
         demoted: 500 * MB,
         room: 0,
+        capacity: 13_000 * MB,
     };
-    for _ in 0..4 {
+    for _ in 0..39 {
         vram_budget::reading(Some(full));
     }
-    assert_eq!(all(), [6_000; 3], "held at what is in use");
-    for _ in 0..40 {
+    assert_eq!(all(), [5_000; 3], "left to QFV for ten seconds");
+    for _ in 0..20 {
         vram_budget::reading(Some(full));
     }
     // 500 + 192 MB are missing: the pass that gives back is told so, the
@@ -401,10 +402,12 @@ fn the_streaming_hears_of_a_full_card(t: Title) {
     assert_eq!(all(), [5_000; 3]);
     t.set(LOADING, 0u8);
     assert_eq!(ask(evicts), 6_692);
-    // Room again: back to the title's own size in steps.
+    // The card holds as much as before: back to the title's own size in steps,
+    // though there is little room.
     let empty = vram_budget::Reading {
         demoted: 0,
-        room: 3_000 * MB,
+        room: 300 * MB,
+        capacity: 15_000 * MB,
     };
     for _ in 0..19 {
         vram_budget::reading(Some(empty));
