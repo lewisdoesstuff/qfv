@@ -41,7 +41,7 @@
 //!   changes. The sparse pool has the lowest priority of all our card memory
 //!   (`vram::priority`), so it is what a spike demotes.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -70,14 +70,21 @@ const KEEP_ROOM: u64 = 64 * MB;
 /// Blocks one move takes at the most (128 MB: ~6 ms of bus time while the
 /// card waits, once in a frame or two that take 100 ms for being spilled).
 const MOVE_BLOCKS: usize = 32;
+/// Blocks the first move of a try takes (64 MB): whether it brings anything
+/// back is known only afterwards ([`worked`]).
+const TRY_BLOCKS: usize = 16;
 /// Bytes read of each block to tell where it is (the first ones; a block is
 /// 2 MB at the least). A quarter of it took the 3070 Ti 5 us from its own
 /// memory and 12 from the PC's; this keeps the two well apart.
 const LOOK: u64 = MB;
 /// The longest a card item of ours is waited for.
 const WAIT_NS: u64 = 2_000_000_000;
-/// The longest pause between two tries that brought nothing back.
-const MAX_PAUSE_MS: u64 = 8_000;
+/// The pauses after tries that brought nothing back: the first, doubled
+/// each time up to the longest.
+const PAUSE_MS: u64 = 1_000;
+const MAX_PAUSE_MS: u64 = 16_000;
+/// Usage falling by this much since such a try is reason for the next one.
+const FREED: u64 = 64 * MB;
 
 /// `VICTORY_VK_SPILL_RECOVERY` (on; `=0` / `off`: no capacity, no
 /// recovery, as v0.2.0).
@@ -110,6 +117,8 @@ pub struct Figures {
     pub capacity: u64,
     /// The other processes' bytes on the card.
     pub others: u64,
+    /// The device usage itself.
+    pub usage: u64,
 }
 
 /// WDDM's books against Vulkan's, over time.
@@ -164,12 +173,13 @@ impl Books {
             room,
             capacity: device.saturating_sub(demoted) + room,
             others: r.segment_resident.saturating_sub(r.local),
+            usage: device,
         }
     }
 }
 
 /// The last reading: when (pace ms + 1; 0: none), and its [`Figures`].
-static LAST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static LAST: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// A reading older than this is not believed.
 const STALE_MS: u64 = 2_000;
 
@@ -180,7 +190,7 @@ fn now_ms() -> u64 {
 fn publish(f: &Figures) {
     for (a, v) in LAST[1..]
         .iter()
-        .zip([f.demoted, f.room, f.capacity, f.others])
+        .zip([f.demoted, f.room, f.capacity, f.others, f.usage])
     {
         a.store(v, Relaxed);
     }
@@ -195,6 +205,7 @@ pub fn figures() -> Option<Figures> {
         room: LAST[2].load(Relaxed),
         capacity: LAST[3].load(Relaxed),
         others: LAST[4].load(Relaxed),
+        usage: LAST[5].load(Relaxed),
     })
 }
 
@@ -213,8 +224,8 @@ pub fn short() -> bool {
 /// Counters for the 10 s line, all time: demotions seen (from none), polls
 /// with memory demoted, reads of the pool's blocks, blocks found slow,
 /// blocks moved, microseconds in the moves, tries without room, tries that
-/// failed.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// failed, tries that brought nothing back.
+static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 const S_SPILLS: usize = 0;
 const S_POLLS: usize = 1;
 const S_LOOKS: usize = 2;
@@ -223,15 +234,16 @@ const S_MOVED: usize = 4;
 const S_MOVE_US: usize = 5;
 const S_NO_ROOM: usize = 6;
 const S_FAILED: usize = 7;
+const S_FUTILE: usize = 8;
 
 /// `demoted_mb=… room_mb=… …` for the allocator line; `off` without figures.
 pub fn report() -> String {
     let Some(f) = figures() else {
         return "off".into();
     };
-    let s: [u64; 8] = std::array::from_fn(|i| STATS[i].load(Relaxed));
+    let s: [u64; 9] = std::array::from_fn(|i| STATS[i].load(Relaxed));
     format!(
-        "on={} demoted_mb={} room_mb={} capacity_mb={} others_mb={} spills={} spilled_polls={} looks={} slow_blocks={} moved_blocks={} move_ms={:.1} no_room={} failed={}",
+        "on={} demoted_mb={} room_mb={} capacity_mb={} others_mb={} spills={} spilled_polls={} looks={} slow_blocks={} moved_blocks={} move_ms={:.1} no_room={} failed={} futile={}",
         u8::from(on()),
         f.demoted >> 20,
         f.room >> 20,
@@ -245,6 +257,7 @@ pub fn report() -> String {
         s[S_MOVE_US] as f64 / 1e3,
         s[S_NO_ROOM],
         s[S_FAILED],
+        s[S_FUTILE],
     )
 }
 
@@ -267,14 +280,28 @@ pub fn slow_blocks(speeds: &[f32], most: usize) -> Vec<usize> {
     slow
 }
 
+/// Whether moving `moved` bytes of demoted blocks was worth it: at least
+/// half of them left the PC's memory (`before` and `after`: what was demoted).
+///
+/// With the card full a move brings nothing back, whatever the figures say
+/// of room (VidMm leaves 130-350 MB it doesn't use): the new blocks push
+/// others of the pool out. Run 2594 moved 1,125 blocks in 16 s that way, with
+/// 1.1 GB demoted all along and frames of 134-282 ms for 85 without.
+pub fn worked(moved: u64, before: u64, after: u64) -> bool {
+    moved > 0 && before.saturating_sub(after) >= moved / 2
+}
+
 /// When recovery tries next: after two readings in a row with memory
-/// demoted, then at once for as long as tries bring memory back, and after
-/// one that doesn't at twice the pause of the last such try.
+/// demoted, then at once for as long as tries bring memory back
+/// ([`worked`]). After one that doesn't, at twice the pause of the last such
+/// try, or once [`FREED`] bytes of usage have gone since.
 #[derive(Debug, Default)]
 pub struct Pace {
     seen: u32,
     pause_ms: u64,
     next_ms: u64,
+    /// The usage at the last try that brought nothing back.
+    futile_at: Option<u64>,
 }
 
 /// What the watch does with a reading.
@@ -296,7 +323,8 @@ impl Pace {
             return Step::Clear(was);
         }
         self.seen = self.seen.saturating_add(1);
-        if self.seen < 2 || now_ms < self.next_ms {
+        let freed = self.futile_at.is_some_and(|u| f.usage + FREED <= u);
+        if self.seen < 2 || (now_ms < self.next_ms && !freed) {
             return Step::Wait(false);
         }
         // A move makes the new blocks before it frees the old ones.
@@ -307,13 +335,14 @@ impl Pace {
         Step::Recover(fits)
     }
 
-    /// A try brought `moved` blocks back.
-    pub fn tried(&mut self, moved: usize, now_ms: u64) {
-        self.pause_ms = if moved > 0 {
+    /// A try is over, with `usage` now; `good`: it brought memory back.
+    pub fn tried(&mut self, good: bool, usage: u64, now_ms: u64) {
+        self.pause_ms = if good {
             0
         } else {
-            (self.pause_ms * 2).clamp(500, MAX_PAUSE_MS)
+            (self.pause_ms * 2).clamp(PAUSE_MS, MAX_PAUSE_MS)
         };
+        self.futile_at = (!good).then_some(usage);
         self.next_ms = now_ms + self.pause_ms;
     }
 }
@@ -497,18 +526,22 @@ impl Worker {
             Step::Recover(_) if !on() => {}
             Step::Recover(fits) => {
                 let t = Instant::now();
-                let moved = match self.recover(&f, fits) {
-                    Ok(n) => n,
+                let (moved, good) = match self.recover(&f, fits) {
+                    Ok(r) => r,
                     Err(e) => {
                         STATS[S_FAILED].fetch_add(1, Relaxed);
                         tracing::warn!(error = %e, "vk spill: a recovery failed");
-                        0
+                        (0, false)
                     }
                 };
-                self.pace.tried(moved, now_ms());
+                if !good {
+                    STATS[S_FUTILE].fetch_add(1, Relaxed);
+                }
                 let after = self.read().unwrap_or_default();
+                self.pace.tried(good, after.usage, now_ms());
                 tracing::info!(
                     moved_blocks = moved,
+                    good,
                     ms = t.elapsed().as_secs_f64() * 1e3,
                     demoted_before_mb = f.demoted >> 20,
                     demoted_mb = after.demoted >> 20,
@@ -519,10 +552,11 @@ impl Worker {
         }
     }
 
-    /// Finds the pool's demoted blocks and moves them, `fits` bytes to begin
-    /// with and then as many as there is room for; the blocks moved. The
-    /// pool frees no block meanwhile.
-    fn recover(&mut self, f: &Figures, fits: u64) -> Result<usize> {
+    /// Finds the pool's demoted blocks and moves them, a few to begin with
+    /// and then more for as long as that brings memory back and there is room;
+    /// the blocks moved, and whether the last ones came back. The pool frees
+    /// no block meanwhile.
+    fn recover(&mut self, f: &Figures, fits: u64) -> Result<(usize, bool)> {
         let (blocks, ty) = {
             let mut p = self.lock_pool();
             (p.hold_blocks(), p.block_type())
@@ -536,9 +570,9 @@ impl Worker {
         &mut self,
         blocks: &[(u32, vk::DeviceMemory)],
         ty: u32,
-        demoted: u64,
+        mut demoted: u64,
         mut fits: u64,
-    ) -> Result<usize> {
+    ) -> Result<(usize, bool)> {
         let memory: Vec<vk::DeviceMemory> = blocks.iter().map(|b| b.1).collect();
         let speeds = self.look(&memory)?;
         STATS[S_LOOKS].fetch_add(1, Relaxed);
@@ -547,38 +581,50 @@ impl Worker {
         let want = (demoted / block_bytes()) as usize;
         let slow = slow_blocks(&speeds, want + want / 2 + 8);
         STATS[S_SLOW].fetch_add(slow.len() as u64, Relaxed);
-        let mut moved = 0;
+        let (mut moved, mut good) = (0, false);
         while moved < slow.len() {
             let n = (slow.len() - moved)
-                .min(MOVE_BLOCKS)
+                .min(if moved == 0 { TRY_BLOCKS } else { MOVE_BLOCKS })
                 .min((fits / block_bytes()) as usize);
             let from: Vec<_> = slow[moved..moved + n].iter().map(|&i| blocks[i]).collect();
             let t = Instant::now();
-            let Some((n, epoch)) = self.move_part(&from, ty)? else {
+            let Some((n, epoch, freed)) = self.move_part(&from, ty)? else {
                 break;
             };
-            // One part at a time: the title's work goes in between.
+            // One part at a time: the title's work goes in between. Then
+            // until the old memory is freed (the retire queue's thread),
+            // which is when it leaves the figures.
             self.submit.wait_epoch(epoch, WAIT_NS)?;
+            let until = Instant::now() + Duration::from_millis(250);
+            while !freed.load(Relaxed) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             STATS[S_MOVE_US].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
             moved += n;
-            // The room may have gone to the title meanwhile.
-            let Some(f) = self.read().filter(|f| f.demoted > 0) else {
+            let Some(f) = self.read() else { break };
+            // The last few blocks are under what the figures can tell
+            // ([`DEMOTED_MIN`]), but each was timed: they go too.
+            good = demoted == 0 || worked(n as u64 * block_bytes(), demoted, f.demoted);
+            if !good {
                 break;
-            };
-            fits = f.room.saturating_sub(KEEP_ROOM);
+            }
+            // The room may have gone to the title meanwhile.
+            (demoted, fits) = (f.demoted, f.room.saturating_sub(KEEP_ROOM));
         }
-        Ok(moved)
+        Ok((moved, good))
     }
 
-    /// Moves `from` (block, memory) to new memory: how many went, and the
-    /// epoch at which they have (the old memory is freed there). `None`:
-    /// none could (or `from` is empty).
+    /// Moves `from` (block, memory) to new memory: how many went, the epoch
+    /// at which they have, and what is set once the old memory is freed after
+    /// it. `None`: none could (or `from` is empty).
     fn move_part(
         &self,
         from: &[(u32, vk::DeviceMemory)],
         ty: u32,
-    ) -> Result<Option<(usize, victory_mem::GpuEpoch)>> {
+    ) -> Result<Option<(usize, victory_mem::GpuEpoch, Arc<AtomicBool>)>> {
+        let freed = Arc::new(AtomicBool::new(false));
         let mut m = Moving {
+            freed: freed.clone(),
             dev: self.dev.clone(),
             moves: Vec::new(),
             buffers: Vec::new(),
@@ -619,7 +665,7 @@ impl Worker {
         let n = m.moves.len();
         STATS[S_MOVED].fetch_add(n as u64, Relaxed);
         self.submit.retire_after(epoch, Box::new(move || drop(m)));
-        Ok(Some((n, epoch)))
+        Ok(Some((n, epoch, freed)))
     }
 
     /// A transfer buffer over the first `size` bytes of `memory`.
@@ -797,6 +843,7 @@ struct Moving {
     moves: Vec<BlockMove>,
     buffers: Vec<vk::Buffer>,
     moved: bool,
+    freed: Arc<AtomicBool>,
 }
 
 // SAFETY: Vulkan handles, used by one thread at a time.
@@ -818,6 +865,7 @@ impl Drop for Moving {
                 d.free_memory(gone, None);
             }
         }
+        self.freed.store(true, Relaxed);
     }
 }
 
@@ -985,7 +1033,7 @@ pub(super) mod tests {
                 } else {
                     &blocks[one..=one]
                 };
-                let (n, epoch) = w.move_part(from, ty).unwrap().unwrap();
+                let (n, epoch, _) = w.move_part(from, ty).unwrap().unwrap();
                 assert_eq!(n, from.len());
                 pool.lock().unwrap().release_blocks();
                 moves += n;
@@ -1231,12 +1279,12 @@ pub(super) mod tests {
         assert_eq!(p.step(&f(200, 500), 250), Step::Wait(false), "seen once");
         assert_eq!(p.step(&f(200, 60), 500), Step::Wait(true), "no room");
         assert_eq!(p.step(&f(200, 500), 750), Step::Recover(436 * MB));
-        p.tried(40, 760);
+        p.tried(true, 0, 760);
         assert_eq!(p.step(&f(40, 500), 1000), Step::Recover(436 * MB), "again");
         // Tries that bring nothing back come further and further apart.
         let mut at = 1000;
-        for pause in [500, 1000, 2000, 4000, 8000, 8000] {
-            p.tried(0, at);
+        for pause in [1000, 2000, 4000, 8000, 16000, 16000] {
+            p.tried(false, 0, at);
             assert_eq!(p.step(&f(40, 500), at + pause - 1), Step::Wait(false));
             at += pause;
             assert_eq!(p.step(&f(40, 500), at), Step::Recover(436 * MB));
@@ -1246,6 +1294,40 @@ pub(super) mod tests {
         // The next spill starts over.
         assert_eq!(p.step(&f(64, 500), at + 750), Step::Wait(false));
         assert!(matches!(p.step(&f(64, 500), at + 1000), Step::Recover(_)));
+    }
+
+    /// Run 2594's first case: 1.1 GB demoted with ~150 MB of room that no
+    /// move can use. Moving counts for nothing, only what came back does; and
+    /// memory given up in the meantime is worth a try before the pause ends.
+    #[test]
+    fn vk_cpu_spill_a_try_is_judged_by_what_came_back() {
+        assert!(!worked(64 * MB, 1_168 * MB, 1_160 * MB), "8 of 64 MB");
+        assert!(!worked(64 * MB, 1_100 * MB, 1_140 * MB), "more than before");
+        assert!(worked(64 * MB, 444 * MB, 380 * MB));
+        assert!(worked(64 * MB, 48 * MB, 0), "the rest of it");
+        assert!(!worked(0, 100 * MB, 0), "nothing was moved");
+
+        let f = |usage: u64| Figures {
+            demoted: 1_160 * MB,
+            room: 152 * MB,
+            usage: usage * MB,
+            ..Default::default()
+        };
+        let mut p = Pace::default();
+        p.step(&f(16_236), 0);
+        assert!(matches!(p.step(&f(16_236), 250), Step::Recover(_)));
+        // 19 s with nothing freed: a handful of tries, not one after another.
+        let mut tries = 0;
+        for at in (250..19_000).step_by(250) {
+            if matches!(p.step(&f(16_236), at), Step::Recover(_)) {
+                tries += 1;
+                p.tried(false, 16_236 * MB, at);
+            }
+        }
+        assert_eq!(tries, 5, "at 0.25, 1.25, 3.25, 7.25 and 15.25 s");
+        // 60 MB gone is not enough, 64 is.
+        assert_eq!(p.step(&f(16_176), 19_000), Step::Wait(false));
+        assert!(matches!(p.step(&f(16_172), 19_250), Step::Recover(_)));
     }
 
     #[test]
