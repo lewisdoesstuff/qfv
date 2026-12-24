@@ -15,22 +15,26 @@
 //! loop from them may never end, and the device is lost.
 //!
 //! The hook looks at the flag again right before the copy. **Set:** another
-//! thread has finished the table, and the copy is left out. The thread goes on
-//! as one that came a little later would have, which finds the flag set and
-//! writes nothing. **Clear:** the copy is made as before. This thread's
-//! constants were visible (`mfence`) before the flag was read, so before the
-//! other thread sets it and before that thread's list is released: the release
-//! takes them along.
+//! thread has finished the table, and the copy is left out, as the title leaves
+//! it out for a thread that comes a little later. **Clear:** the copy is made
+//! as before. This thread's constants were visible (`mfence`) before the flag
+//! was read, so before the other thread sets it and before that thread's list
+//! is released: the release takes them along.
 //!
-//! Some tables also get a block of constants, by a second call right after the
-//! copy. It writes nothing but the table, and is treated the same.
+//! **The block of constants is not touched.** Some tables also get one, by a
+//! second call right after the copy. The title unbinds the block before the
+//! copy, so the copy makes the block's slot null and the second call has to
+//! fill it, whatever the flag says by then. A hook that looked at the flag there
+//! too left the null in a table that was in use, and a shader hung on the
+//! zeros.
 //!
 //! `VICTORY_FIX_SHARED_TABLE_RACE=0` leaves the title as it is, and `=count`
 //! counts the tables written twice but still writes them. The log has a line
 //! every 10 s.
 //!
-//! What stays open: a constant that the copy itself uploads (the callbacks of
-//! this build queue none by any direct call) and the block's own upload happen
+//! What stays open, as without the hook: a thread that is already in its copy
+//! when another finishes the table goes on to write it, and a table's block is
+//! written even if the copy was left out. The block's constants are uploaded
 //! after the look at the flag.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -49,8 +53,6 @@ pub static HOOK: Hook = Hook {
 
 /// `copy(rcx context, rdx table)`: the bound views into the table.
 const COPY: usize = 0x4FD_29E0;
-/// `block(rcx context, rdx table, r8 0)`: the block of constants.
-const BLOCK: usize = 0x4E3_10F0;
 
 /// One of the two builders (graphics, compute). In both, `r15` is the table's
 /// number and `r12` the flags' address from before the first look to after the
@@ -59,7 +61,6 @@ struct Builder {
     /// `mov al, [r15+r12] ; test al, 1`.
     look: usize,
     copy: (usize, [u8; 5]),
-    block: (usize, [u8; 5]),
     /// `mov byte [r15+r12], 1`.
     built: usize,
 }
@@ -71,13 +72,11 @@ const BUILDERS: [Builder; 2] = [
     Builder {
         look: 0x4D_589F,
         copy: (0x4D_5A17, [0xE8, 0xC4, 0xCF, 0xAF, 0x04]),
-        block: (0x4D_5A4E, [0xE8, 0x9D, 0xB6, 0x95, 0x04]),
         built: 0x4D_5A79,
     },
     Builder {
         look: 0x10_284F,
         copy: (0x10_29D2, [0xE8, 0x09, 0x00, 0xED, 0x04]),
-        block: (0x10_2A06, [0xE8, 0xE5, 0xE6, 0xD2, 0x04]),
         built: 0x10_2A31,
     },
 ];
@@ -88,18 +87,17 @@ const TABLES: usize = 64;
 const WATCHED: usize = 0x3C;
 
 /// Per table: how often it was finished when a thread was about to copy into
-/// it, and to write its block.
+/// it.
 static COPIES: [AtomicU64; TABLES] = [const { AtomicU64::new(0) }; TABLES];
-static BLOCKS: [AtomicU64; TABLES] = [const { AtomicU64::new(0) }; TABLES];
 /// What the installed stubs do with one, for the log.
 static COUNT_ONLY: AtomicBool = AtomicBool::new(false);
 
-/// A stub in place of the call of `$original`. It changes `rax`, `r10` and the
+/// A stub in place of the call of [`COPY`]. It changes `rax`, `r10` and the
 /// flags, which neither the callee reads nor the caller after it (the callee
 /// may change them too), and leaves the arguments and the stack alone. `$met`
 /// is what it does once a finished table is counted: return, or go on.
 macro_rules! stub {
-    ($name:ident, $original:ident, $seen:ident, $met:literal) => {
+    ($name:ident, $met:literal) => {
         #[unsafe(naked)]
         extern "win64" fn $name() {
             core::arch::naked_asm!(
@@ -113,37 +111,34 @@ macro_rules! stub {
                 $met,
                 "2:",
                 "mov rax, qword ptr [rip + {base}]",
-                "add rax, {original}",
+                "add rax, {copy}",
                 "jmp rax",
                 last = const TABLES - 1,
-                seen = sym $seen,
+                seen = sym COPIES,
                 base = sym BASE,
-                original = const $original,
+                copy = const COPY,
             )
         }
     };
 }
 
-stub!(copy_once, COPY, COPIES, "ret");
-stub!(copy_counted, COPY, COPIES, "");
-stub!(block_once, BLOCK, BLOCKS, "ret");
-stub!(block_counted, BLOCK, BLOCKS, "");
+stub!(copy_once, "ret");
+stub!(copy_counted, "");
 
 fn plan(d: &mut Draft, value: &str) -> Result<String, Refused> {
     let count = value.trim().eq_ignore_ascii_case("count");
     if !count && !is_on(value) {
         return Err(Refused::Value(format!("{value}: expected 1, 0 or count")));
     }
-    let (copy, block) = if count {
-        (copy_counted as *const (), block_counted as *const ())
+    let copy = if count {
+        copy_counted as *const ()
     } else {
-        (copy_once as *const (), block_once as *const ())
+        copy_once as *const ()
     };
     for b in &BUILDERS {
         d.relies_on("shared table's flag", b.look, &LOOK)?;
         d.relies_on("shared table's flag set", b.built, &BUILT)?;
         d.retarget("shared table's views", b.copy.0, b.copy.1, copy as usize)?;
-        d.retarget("shared table's block", b.block.0, b.block.1, block as usize)?;
     }
     COUNT_ONLY.store(count, Relaxed);
     Ok(if count {
@@ -159,13 +154,12 @@ fn report() -> String {
     } else {
         "left alone"
     };
-    let of = |seen: &[AtomicU64; TABLES]| seen.each_ref().map(|n| n.load(Relaxed));
-    line(what, &of(&COPIES), &of(&BLOCKS))
+    line(what, &COPIES.each_ref().map(|n| n.load(Relaxed)))
 }
 
 /// Totals since the start, the watched table by itself, then the others that
 /// were met, most often first.
-fn line(what: &str, copies: &[u64; TABLES], blocks: &[u64; TABLES]) -> String {
+fn line(what: &str, copies: &[u64; TABLES]) -> String {
     let mut others: Vec<(usize, u64)> = copies
         .iter()
         .copied()
@@ -174,10 +168,9 @@ fn line(what: &str, copies: &[u64; TABLES], blocks: &[u64; TABLES]) -> String {
         .collect();
     others.sort_by_key(|&(id, n)| (std::cmp::Reverse(n), id));
     let mut s = format!(
-        "{} finished tables {what}, {} of them table {WATCHED:#x}; {} blocks",
+        "{} finished tables {what}, {} of them table {WATCHED:#x}",
         copies.iter().sum::<u64>(),
         copies[WATCHED],
-        blocks.iter().sum::<u64>(),
     );
     if !others.is_empty() {
         let first: Vec<String> = others
@@ -200,30 +193,28 @@ mod tests {
     use std::sync::{Mutex, MutexGuard};
 
     #[test]
-    fn the_calls_go_to_the_copy_and_the_block() {
+    fn the_calls_go_to_the_copy() {
         for b in &BUILDERS {
-            for ((at, code), to) in [(b.copy, COPY), (b.block, BLOCK)] {
-                let i = insn::decode(&code).unwrap();
-                assert_eq!(i.target(&code, at as u64), Some(to as u64));
-                assert!((b.look..b.built).contains(&at));
-            }
+            let (at, code) = b.copy;
+            let i = insn::decode(&code).unwrap();
+            assert_eq!(i.target(&code, at as u64), Some(COPY as u64));
+            assert!((b.look..b.built).contains(&at));
         }
     }
 
     #[test]
     fn the_line_names_the_watched_table_and_the_busiest() {
         let mut copies = [0; TABLES];
-        let blocks = [0; TABLES];
         assert_eq!(
-            line("left alone", &copies, &blocks),
-            "0 finished tables left alone, 0 of them table 0x3c; 0 blocks"
+            line("left alone", &copies),
+            "0 finished tables left alone, 0 of them table 0x3c"
         );
         copies[WATCHED] = 2;
         copies[1] = 1;
         copies[9] = 5;
         assert_eq!(
-            line("left alone", &copies, &blocks),
-            "8 finished tables left alone, 2 of them table 0x3c; 0 blocks; \
+            line("left alone", &copies),
+            "8 finished tables left alone, 2 of them table 0x3c; \
              other tables 0x9: 5, 0x1: 1"
         );
     }
@@ -324,27 +315,16 @@ mod tests {
     /// register that a callee keeps changes either way.
     #[test]
     fn serial_a_stub_calls_through_until_the_flag_is_set() {
-        type Stub = (
-            extern "win64" fn(),
-            usize,
-            &'static [AtomicU64; TABLES],
-            bool,
-        );
-        let stubs: [Stub; 4] = [
-            (copy_once, COPY, &COPIES, false),
-            (copy_counted, COPY, &COPIES, true),
-            (block_once, BLOCK, &BLOCKS, false),
-            (block_counted, BLOCK, &BLOCKS, true),
-        ];
-        for (stub, original, seen, counts_only) in stubs {
-            let _one = title_with(original);
+        let _one = title_with(COPY);
+        let stubs: [(extern "win64" fn(), bool); 2] = [(copy_once, false), (copy_counted, true)];
+        for (stub, counts_only) in stubs {
             // Bits other than the first mean nothing.
             for (flag, id) in [(0u8, 0x3Cu64), (1, 0x3C), (0xFE, 5), (0xFF, 61)] {
                 let mut flags = [0u8; 62];
                 // Its neighbours say the opposite.
                 flags.fill(!flag);
                 flags[id as usize] = flag;
-                let before = seen[id as usize].load(Relaxed);
+                let before = COPIES[id as usize].load(Relaxed);
                 CALLED.lock().unwrap().clear();
                 let [kept, after] = call(stub, id, flags.as_ptr());
                 assert_eq!(kept, after, "flag {flag:#x}");
@@ -356,7 +336,7 @@ mod tests {
                     // The return address, and below it the caller's stack.
                     assert_eq!(calls, [[0xC0, 0xD0, 0x80, 0x90, kept[8] - 8]]);
                 }
-                let met = seen[id as usize].load(Relaxed) - before;
+                let met = COPIES[id as usize].load(Relaxed) - before;
                 assert_eq!(met, u64::from(set), "flag {flag:#x}");
                 assert_eq!(flags[id as usize], flag, "the flag is only read");
             }
