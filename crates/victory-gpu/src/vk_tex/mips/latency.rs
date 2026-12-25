@@ -12,6 +12,12 @@
 //!   the card's epoch, the views' gate) and the finish.
 //! - `ask_to_shown`: the two together (what the picture waits).
 //!
+//! - `ask_to_swapped`: the same ask to the title's own swap-in
+//!   ([`super::front`]), which moves the view to the new levels: only then
+//!   are they seen. It waits for every read the title issued up to then, and
+//!   for the pass of its streaming thread and its render thread (12-25: 200
+//!   to 900 ms where the others said 50).
+//!
 //! and the worker's rounds: how many, jobs a round (the round takes at most
 //! 128; `capped` rounds hit that), and the most handles left waiting after a
 //! round was taken. `VICTORY_VK_MIPS_LATENCY=0` turns the line off (two clock
@@ -96,6 +102,7 @@ fn percentile(counts: &[u64], n: u64, pct: u64) -> String {
 static ASK_COMPLETE: Hist = Hist::new();
 static COMPLETE_SHOWN: Hist = Hist::new();
 static ASK_SHOWN: Hist = Hist::new();
+static ASK_SWAPPED: Hist = Hist::new();
 
 static ROUNDS: AtomicU64 = AtomicU64::new(0);
 static JOBS: AtomicU64 = AtomicU64::new(0);
@@ -113,6 +120,11 @@ pub(super) fn note(asked: Instant, completed: Instant) {
     ASK_COMPLETE.add(us(asked, completed));
     COMPLETE_SHOWN.add(us(completed, now));
     ASK_SHOWN.add(us(asked, now));
+}
+
+/// The title swapped in levels it asked for at `asked`.
+pub(super) fn swapped(asked: Instant) {
+    ASK_SWAPPED.add(asked.elapsed().as_micros() as u64);
 }
 
 /// A round of `jobs` was taken (`cap`: the most a round takes) with `left`
@@ -137,10 +149,11 @@ pub(super) fn line() -> String {
     let jobs = JOBS.swap(0, Relaxed);
     format!(
         "mips promotion latency (10 s; n mean/p50/p90/max ms): ask_to_complete={} complete_to_shown={} \
-         ask_to_shown={} rounds={rounds} jobs_a_round={:.1} jobs_max={} capped={} left_max={} {} {}",
+         ask_to_shown={} ask_to_swapped={} rounds={rounds} jobs_a_round={:.1} jobs_max={} capped={} left_max={} {} {}",
         ASK_COMPLETE.take(),
         COMPLETE_SHOWN.take(),
         ASK_SHOWN.take(),
+        ASK_SWAPPED.take(),
         if rounds == 0 {
             0.0
         } else {

@@ -1,7 +1,36 @@
 //! In place of the title's residency functions: levels requested, committed,
 //! dropped, released and swapped in.
 
+use std::time::Instant;
+
 use super::*;
+
+/// When the title's jobs asked for more levels of a texture, by its texinfo,
+/// until they are swapped in ([`layer::latency`]).
+static ASKED: Mutex<Option<HashMap<usize, Instant>>> = Mutex::new(None);
+
+/// A job asks for more levels of `texinfo` than it has.
+fn asked(texinfo: usize) {
+    if layer::latency::on() {
+        ASKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_default()
+            .insert(texinfo, Instant::now());
+    }
+}
+
+/// `texinfo`'s job is swapped in.
+fn swapped(texinfo: usize) {
+    let at = ASKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|m| m.remove(&texinfo));
+    if let Some(at) = at {
+        layer::latency::swapped(at);
+    }
+}
 
 /// In place of `tex_mip_residency_update_q(job) -> issued seq` 0x140122CE0,
 /// with `tex_mip_drop_levels_q`, `tex_mip_commit_levels_q` and
@@ -149,6 +178,7 @@ pub(super) extern "system" fn residency_update(job: u64) -> u64 {
                         );
                         entry.set_memory(handle);
                     }
+                    asked(texinfo);
                     // 0x14012306D (in place -> in place: the memory as it is).
                     commit_levels(t, entry.texinfo(), entry);
                 }
@@ -525,6 +555,7 @@ pub(super) extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
     let _t = layer::timed(layer::Spot::swap_in);
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
     swap_levels(at(), texinfo, entry);
+    swapped(texinfo);
     0
 }
 
