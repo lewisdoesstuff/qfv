@@ -44,6 +44,7 @@ impl Textures {
                 cpu_interval = interval,
                 bar_copy_subs = tex::BAR_COPY_SUBS.load(Relaxed),
                 bar_copy_mb = tex::BAR_COPY_BYTES.load(Relaxed) >> 20,
+                bar_direct_subs = tex::BAR_DIRECT_SUBS.load(Relaxed),
                 card_detile_subs = victory_vk::vram::CLASS_C_CARD_SUBS.load(Relaxed),
                 cpu_read_mb = victory_vk::vram::CLASS_C_CPU_BYTES.load(Relaxed) >> 20,
                 "vk class C sampled textures refreshed from the card (VICTORY_VK_CLASS_C_REFRESH; totals)"

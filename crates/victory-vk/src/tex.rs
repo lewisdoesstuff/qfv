@@ -1708,10 +1708,11 @@ impl Job {
     }
 }
 
-/// A job whose LINEAR class C rows are copied on the card (`vkCmdCopyBuffer`
-/// from the BAR arena's buffer into the job's `staged` piece, tight rows),
-/// with no CPU read of the BAR: the UI glyph cache's refresh (`victory-gpu`'s
-/// `vk_tex/class_c_refresh.rs`).
+/// A job whose LINEAR class C rows are copied on the card, with no CPU read of
+/// the BAR: the UI glyph cache's refresh (`victory-gpu`'s
+/// `vk_tex/class_c_refresh.rs`). Straight from the BAR arena's buffer into the
+/// image where the image copy can take the rows as they lie (`texels`); else
+/// into the job's `staged` piece first (`vkCmdCopyBuffer`, tight rows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BarCopy {
     /// The arena's buffer.
@@ -1720,11 +1721,41 @@ struct BarCopy {
     first: u64,
     /// Bytes from one row to the next there.
     pitch: u64,
+    /// The same in texels, for a copy out of the arena into the image.
+    texels: Option<u32>,
 }
 
-/// Subresources and bytes [`BarCopy`] jobs copied on the card.
+/// Subresources and bytes [`BarCopy`] jobs copied on the card, and the
+/// subresources among them that went straight into their images.
 pub static BAR_COPY_SUBS: AtomicU64 = AtomicU64::new(0);
 pub static BAR_COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static BAR_DIRECT_SUBS: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_VK_CLASS_C_DIRECT` (on; `=0` off): [`BarCopy::texels`]. A piece in
+/// between took a copy region a row where the rows are not tight: about 45 of
+/// the House's mips a frame, 0.3 ms of the graphics queue (run 2774).
+fn class_c_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_CLASS_C_DIRECT").as_deref() != Ok("0"))
+}
+
+/// The buffer row length (texels) with which an image copy reads rows `pitch`
+/// bytes apart from `first`, when Vulkan lets it: whole blocks, at least the
+/// image's width, from an offset that is a multiple of the block and of 4.
+fn direct_texels(layout: &formats::Layout, sub: &Sub, first: u64, pitch: u64) -> Option<u32> {
+    let block_bytes = u64::from(layout.desc.element_bytes);
+    if block_bytes == 0
+        || !pitch.is_multiple_of(block_bytes)
+        || !first.is_multiple_of(block_bytes)
+        || !first.is_multiple_of(4)
+    {
+        return None;
+    }
+    let texels = u32::try_from(pitch / block_bytes)
+        .ok()?
+        .checked_mul(layout.desc.block)?;
+    (texels >= sub.extent.width).then_some(texels)
+}
 
 /// The [`BarCopy`] of `job` (a subresource of a LINEAR class C source at
 /// `address`), when its rows lie whole in one placed BAR arena.
@@ -1748,6 +1779,7 @@ fn bar_copy(layout: &formats::Layout, address: u64, sub: &Sub) -> Option<BarCopy
         buffer,
         first: at,
         pitch,
+        texels: direct_texels(layout, sub, at, pitch).filter(|_| class_c_direct()),
     })
 }
 
@@ -3399,17 +3431,24 @@ pub fn emit_uploads(
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)];
         // SAFETY: recording into `cb`.
         unsafe {
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before))
         };
         // LINEAR class C rows out of the BAR arena into their pieces
-        // ([`BarCopy`]), before the image copies read the pieces.
+        // ([`BarCopy`]), before the image copies read the pieces. Those the
+        // image copies take from the arena themselves need none.
         let mut bar_subs = 0u64;
         for p in batch {
             for ((job, s), b) in p.jobs.iter().zip(&p.staged).zip(&p.bar) {
                 let Some(b) = b else { continue };
+                if b.texels.is_some() {
+                    BAR_DIRECT_SUBS.fetch_add(1, Ordering::Relaxed);
+                    BAR_COPY_SUBS.fetch_add(1, Ordering::Relaxed);
+                    BAR_COPY_BYTES.fetch_add(job.sub.row_bytes * job.sub.rows, Ordering::Relaxed);
+                    continue;
+                }
                 let regions = bar_regions(b, job.sub.row_bytes, job.sub.rows, s.offset);
                 // SAFETY: recording into `cb` outside a pass; the arena's
                 // buffer lives as long as the process (`vram::bar_home_add`),
@@ -3445,16 +3484,27 @@ pub fn emit_uploads(
                 tickets.extend(p.staged.iter().map(|s| s.ticket));
                 continue;
             }
+            // Where job `x`'s bytes are: its piece, or the BAR arena.
+            let arena = |x: usize| {
+                let b = p.bar.get(x)?.as_ref()?;
+                Some((b, b.texels?))
+            };
+            let buffer_of = |x: usize| arena(x).map_or(p.staged[x].buffer, |(b, _)| b.buffer);
+            let region_of = |x: usize| match arena(x) {
+                Some((b, texels)) => p.jobs[x]
+                    .sub
+                    .region(b.first, aspect)
+                    .buffer_row_length(texels),
+                None => p.jobs[x].region(p.staged[x].offset, aspect),
+            };
             let mut k = 0;
             while k < p.staged.len() {
-                let buffer = p.staged[k].buffer;
+                let buffer = buffer_of(k);
                 let mut j = k;
-                while j < p.staged.len() && p.staged[j].buffer == buffer {
+                while j < p.staged.len() && buffer_of(j) == buffer {
                     j += 1;
                 }
-                let regions: Vec<_> = (k..j)
-                    .map(|x| p.jobs[x].region(p.staged[x].offset, aspect))
-                    .collect();
+                let regions: Vec<_> = (k..j).map(region_of).collect();
                 let info = vk::CopyBufferToImageInfo2::default()
                     .src_buffer(buffer)
                     .dst_image(p.image)
@@ -3462,7 +3512,8 @@ pub fn emit_uploads(
                     .regions(&regions);
                 // SAFETY: `cb` is recording outside a pass (the caller's
                 // contract); the slab and the image are alive until the submission
-                // that carries the tickets has run.
+                // that carries the tickets has run, the arena's buffer as long
+                // as the process (`vram::bar_home_add`).
                 unsafe { d.cmd_copy_buffer_to_image2(cb, &info) };
                 k = j;
             }
@@ -5675,6 +5726,113 @@ mod tests {
         rig.release(&tickets);
         read_back_and_compare(&rig, dev, &t, &s);
         rig.end(dev, vec![t]);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_cpu_an_image_copy_takes_padded_rows_only_where_it_may() {
+        let s = subject(formats::Swizzle::LINEAR, 33, 17, 1, 1);
+        let layout = &s.layout;
+        let sub = Sub {
+            layer: 0,
+            mip: 0,
+            image_mip: 0,
+            extent: s.desc.extent,
+            range: Range::new(0, layout.size),
+            row_bytes: 33 * 4,
+            rows: 17,
+            depth: 1,
+        };
+        let take = |first, pitch| direct_texels(layout, &sub, first, pitch);
+        assert_eq!(take(0, 256), Some(64));
+        assert_eq!(take(1024, 33 * 4), Some(33), "tight rows");
+        assert_eq!(take(0, 258), None, "not whole texels");
+        assert_eq!(take(2, 256), None, "not on a texel");
+        assert_eq!(take(0, 128), None, "narrower than the image");
+    }
+
+    #[test]
+    fn vk_gpu_class_c_rows_go_straight_from_the_arena_into_the_image() {
+        // Card memory seen through the BAR, bound to one buffer: a LINEAR
+        // texture in it whose rows are padded, with mips and layers. It
+        // uploads by either way with the title's bytes in the image, and with
+        // no copy region a row where the image copy can take the rows.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let mut rig = Rig::new(dev, "classc-direct", 4 << 20, 2);
+        let s = subject(formats::Swizzle::LINEAR, 33, 17, 4, 2);
+        let src0 = s.desc.source.clone().unwrap();
+        let size = s.layout.size as usize;
+        let len = (size as u64).next_multiple_of(PAGE);
+        use vk::MemoryPropertyFlags as P;
+        let room = 3 * len;
+        let arena = dev
+            .buffer(
+                room,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                P::DEVICE_LOCAL | P::HOST_VISIBLE | P::HOST_COHERENT,
+            )
+            .unwrap();
+        let at = arena.mapped as u64;
+        crate::vram::bar_home_add(at, room, arena.address, arena.buffer);
+        let home = |class| Home {
+            class,
+            kind: Kind::PcCached,
+            arena: ArenaId(2),
+            offset: 0,
+        };
+        let count = src0.subresources.len() as u32;
+        let all: Vec<u32> = (0..count).collect();
+        let mut textures = Vec::new();
+        // Two bytes further on, no image copy may read the rows: by the piece.
+        for (n, (first, direct)) in [(0u64, true), (len + 2, false)].into_iter().enumerate() {
+            // The rows read back into a class A copy of the source.
+            let mut back = TitleMem::new(len as usize, PAGE as usize);
+            let engine = Engine::new(Range::new(back.address(), len));
+            engine.edit_ranges(|t| {
+                t.insert(Range::new(at, room), home(Class::CardArena))
+                    .unwrap();
+                t.insert(Range::new(back.address(), len), home(Class::InPlace))
+                    .unwrap()
+            });
+            engine.set_page_bytes(Box::new(FakeBytes(rig.fake.clone())));
+            rig.engine = engine;
+            let source = |address| Source {
+                address,
+                ..src0.clone()
+            };
+            assert!(first + size as u64 <= room);
+            // SAFETY: inside the mapped arena; nothing reads it yet.
+            unsafe {
+                arena
+                    .mapped
+                    .add(first as usize)
+                    .copy_from_nonoverlapping(s.mem.bytes().as_ptr(), size);
+            }
+            let desc = TextureDesc {
+                source: Some(source(at + first)),
+                ..s.desc.clone()
+            };
+            let t = rig.create(dev, n as u32 + 1, &desc);
+            rig.flush_prelude(dev);
+            let before = BAR_DIRECT_SUBS.load(Ordering::Relaxed);
+            let (rest, tickets) = rig.upload(dev, &t, &all);
+            assert!(rest.is_empty(), "case {n}: got {rest:?} back");
+            rig.release(&tickets);
+            let went = BAR_DIRECT_SUBS.load(Ordering::Relaxed) - before;
+            if direct && class_c_direct() {
+                assert!(went >= u64::from(count), "case {n}: {went} of {count}");
+            }
+            read_back_into(&rig, dev, &t, source(back.address()));
+            // Nothing is between the rows, here and there.
+            let (want, got) = (&s.mem.bytes()[..size], &back.bytes_mut()[..size]);
+            let bad = want.iter().zip(got).position(|(a, b)| a != b);
+            assert_eq!(bad, None, "case {n}: the first byte that differs");
+            textures.push(t);
+        }
+        crate::vram::bar_home_remove(at);
+        rig.end(dev, textures);
+        dev.free(&arena);
         k.vvl_check().unwrap();
     }
 
