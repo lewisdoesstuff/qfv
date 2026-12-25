@@ -44,6 +44,11 @@ pub(crate) struct GraphicsPso {
     pub(super) tickets: Mutex<HashMap<Bound, Ticket>>,
     /// H23: the last pair of `tickets` handed out, read with no lock.
     pub(super) recent: RecentTicket,
+    /// The form of each set that leaves pixels of a quad out ([`faded`]).
+    pub(super) faded: Mutex<HashMap<Bound, Asked>>,
+    /// Whether a stage before the pixels writes memory, once asked
+    /// ([`VkPso::writes_before_pixels`]).
+    pub(super) writes: OnceLock<Arc<OnceLock<bool>>>,
     /// Requests made of the compile pool (tickets are cached, not asked twice).
     pub(super) asks: AtomicU64,
     /// The title's shaders, for `victory warm --vk`'s records.

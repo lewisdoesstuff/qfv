@@ -12,23 +12,23 @@ use super::{Dispatch, Draw, HostShader, HwStage, Sampler, View, module, root_lay
 
 /// Descriptors of each heap here.
 const HEAP: u32 = 64;
-const COLOR: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
+pub(super) const COLOR: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
 const HOST: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
     vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
         | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
 );
 
 /// Everything made for one program or run, destroyed with it.
-struct Made<'d> {
+pub(super) struct Made<'d> {
     dev: &'d Device,
-    buffers: Vec<Buf>,
+    pub(super) buffers: Vec<Buf>,
     images: Vec<(vk::Image, vk::DeviceMemory)>,
     views: Vec<vk::ImageView>,
     samplers: Vec<vk::Sampler>,
     modules: Vec<vk::ShaderModule>,
     sets: Vec<vk::DescriptorSetLayout>,
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
 }
 
 impl Drop for Made<'_> {
@@ -61,21 +61,21 @@ impl Drop for Made<'_> {
     }
 }
 
-fn text(e: vk::Result) -> String {
+pub(super) fn text(e: vk::Result) -> String {
     e.to_string()
 }
 
 /// An image's shape: `faces` 6 for a cube.
 #[derive(Clone, Copy)]
-struct Shape {
-    w: u32,
-    h: u32,
-    levels: u32,
-    faces: u32,
+pub(super) struct Shape {
+    pub(super) w: u32,
+    pub(super) h: u32,
+    pub(super) levels: u32,
+    pub(super) faces: u32,
 }
 
 impl<'d> Made<'d> {
-    fn new(dev: &'d Device) -> Made<'d> {
+    pub(super) fn new(dev: &'d Device) -> Made<'d> {
         Made {
             dev,
             buffers: Vec::new(),
@@ -90,7 +90,7 @@ impl<'d> Made<'d> {
     }
 
     /// A mapped buffer of `size` bytes holding `words`, then zeros.
-    fn buffer(
+    pub(super) fn buffer(
         &mut self,
         size: usize,
         usage: vk::BufferUsageFlags,
@@ -103,10 +103,19 @@ impl<'d> Made<'d> {
         Ok(self.buffers.len() - 1)
     }
 
-    fn image(
+    pub(super) fn image(
         &mut self,
         s: Shape,
         usage: vk::ImageUsageFlags,
+    ) -> Result<(vk::Image, vk::ImageView), String> {
+        self.image_of(s, usage, COLOR)
+    }
+
+    pub(super) fn image_of(
+        &mut self,
+        s: Shape,
+        usage: vk::ImageUsageFlags,
+        format: vk::Format,
     ) -> Result<(vk::Image, vk::ImageView), String> {
         let d = &self.dev.device;
         let (flags, ty) = if s.faces == 6 {
@@ -120,7 +129,7 @@ impl<'d> Made<'d> {
         let info = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(vk::ImageType::TYPE_2D)
-            .format(COLOR)
+            .format(format)
             .extent(extent(s.w, s.h))
             .mip_levels(s.levels)
             .array_layers(s.faces)
@@ -145,8 +154,14 @@ impl<'d> Made<'d> {
         let info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(ty)
-            .format(COLOR)
-            .subresource_range(whole());
+            .format(format)
+            .subresource_range(whole(
+                if usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT) {
+                    vk::ImageAspectFlags::DEPTH
+                } else {
+                    vk::ImageAspectFlags::COLOR
+                },
+            ));
         // SAFETY: valid create info.
         let view = unsafe { d.create_image_view(&info, None) }.map_err(text)?;
         self.views.push(view);
@@ -171,7 +186,7 @@ impl<'d> Made<'d> {
     }
 
     /// The pipeline layout of `sets` and a push block of `push` bytes.
-    fn layout(&mut self, sets: &[vk::DescriptorType], push: u32) -> Result<(), String> {
+    pub(super) fn layout(&mut self, sets: &[vk::DescriptorType], push: u32) -> Result<(), String> {
         let d = &self.dev.device;
         for &ty in sets {
             let list = [
@@ -206,16 +221,41 @@ impl<'d> Made<'d> {
         Ok(())
     }
 
-    fn module(&mut self, words: &[u32]) -> Result<vk::ShaderModule, String> {
+    pub(super) fn module(&mut self, words: &[u32]) -> Result<vk::ShaderModule, String> {
         let info = vk::ShaderModuleCreateInfo::default().code(words);
         // SAFETY: valid SPIR-V.
         let m = unsafe { self.dev.device.create_shader_module(&info, None) }.map_err(text)?;
         self.modules.push(m);
         Ok(m)
     }
+
+    /// The compute pipeline of `words`, over the layout made before.
+    pub(super) fn compute(
+        &mut self,
+        words: &[u32],
+        flags: vk::PipelineCreateFlags,
+    ) -> Result<(), String> {
+        let mut robust = robustness(false);
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(self.module(words)?)
+            .name(c"main")
+            .with_robustness(&mut robust);
+        let info = [vk::ComputePipelineCreateInfo::default()
+            .flags(flags)
+            .stage(stage)
+            .layout(self.layout)];
+        // SAFETY: valid create info.
+        let p = unsafe {
+            let none = vk::PipelineCache::null();
+            self.dev.device.create_compute_pipelines(none, &info, None)
+        };
+        self.pipeline = p.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0];
+        Ok(())
+    }
 }
 
-fn extent(width: u32, height: u32) -> vk::Extent3D {
+pub(super) fn extent(width: u32, height: u32) -> vk::Extent3D {
     vk::Extent3D {
         width,
         height,
@@ -223,9 +263,9 @@ fn extent(width: u32, height: u32) -> vk::Extent3D {
     }
 }
 
-fn whole() -> vk::ImageSubresourceRange {
+fn whole(aspect_mask: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange {
-        aspect_mask: vk::ImageAspectFlags::COLOR,
+        aspect_mask,
         base_mip_level: 0,
         level_count: vk::REMAINING_MIP_LEVELS,
         base_array_layer: 0,
@@ -234,7 +274,7 @@ fn whole() -> vk::ImageSubresourceRange {
 }
 
 /// The copy between a buffer at byte `offset` and level `level` of layer `layer`, `w` x `h`.
-fn region(offset: u64, level: u32, layer: u32, w: u32, h: u32) -> vk::BufferImageCopy {
+pub(super) fn region(offset: u64, level: u32, layer: u32, w: u32, h: u32) -> vk::BufferImageCopy {
     vk::BufferImageCopy::default()
         .buffer_offset(offset)
         .image_subresource(vk::ImageSubresourceLayers {
@@ -247,10 +287,11 @@ fn region(offset: u64, level: u32, layer: u32, w: u32, h: u32) -> vk::BufferImag
 }
 
 /// Everything before, then `image` from layout `from` to `to`, then everything after.
-fn moved(
+pub(super) fn moved(
     dev: &Device,
     cb: vk::CommandBuffer,
     image: vk::Image,
+    aspect: vk::ImageAspectFlags,
     from: vk::ImageLayout,
     to: vk::ImageLayout,
 ) {
@@ -263,7 +304,7 @@ fn moved(
         .old_layout(from)
         .new_layout(to)
         .image(image)
-        .subresource_range(whole())];
+        .subresource_range(whole(aspect))];
     let info = vk::DependencyInfo::default().image_memory_barriers(&barrier);
     // SAFETY: recording command buffer.
     unsafe { dev.device.cmd_pipeline_barrier2(cb, &info) };
@@ -288,22 +329,7 @@ impl Sampled {
         let mut made = Made::new(dev);
         let sets = [vk::DescriptorType::MUTABLE_EXT, vk::DescriptorType::SAMPLER];
         made.layout(&sets, root.push_bytes())?;
-        let mut robust = robustness(false);
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(made.module(words)?)
-            .name(c"main")
-            .with_robustness(&mut robust);
-        let info = [vk::ComputePipelineCreateInfo::default()
-            .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
-            .stage(stage)
-            .layout(made.layout)];
-        // SAFETY: valid create info.
-        let p = unsafe {
-            dev.device
-                .create_compute_pipelines(vk::PipelineCache::null(), &info, None)
-        };
-        made.pipeline = p.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0];
+        made.compute(words, vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)?;
         let push = root.push_bytes() as usize;
         Ok(Sampled { made, push })
     }
@@ -369,6 +395,15 @@ impl Sampled {
                     },
                     t,
                 ),
+                View::TextureLevels(w, h, levels, t) => (
+                    Shape {
+                        w,
+                        h,
+                        levels,
+                        faces: 1,
+                    },
+                    t,
+                ),
                 View::CubeLevels(n, levels, t) => (
                     Shape {
                         w: n,
@@ -420,7 +455,14 @@ impl Sampled {
         dev.once(|cb| {
             use vk::ImageLayout as L;
             for (image, from, regions) in &uploads {
-                moved(dev, cb, *image, L::UNDEFINED, L::TRANSFER_DST_OPTIMAL);
+                moved(
+                    dev,
+                    cb,
+                    *image,
+                    vk::ImageAspectFlags::COLOR,
+                    L::UNDEFINED,
+                    L::TRANSFER_DST_OPTIMAL,
+                );
                 // SAFETY: recording; ours.
                 unsafe {
                     dev.device.cmd_copy_buffer_to_image(
@@ -432,7 +474,14 @@ impl Sampled {
                     )
                 };
                 let read = L::SHADER_READ_ONLY_OPTIMAL;
-                moved(dev, cb, *image, L::TRANSFER_DST_OPTIMAL, read);
+                moved(
+                    dev,
+                    cb,
+                    *image,
+                    vk::ImageAspectFlags::COLOR,
+                    L::TRANSFER_DST_OPTIMAL,
+                    read,
+                );
             }
             let bind = [0, 1].map(|k| {
                 vk::DescriptorBufferBindingInfoEXT::default()
@@ -601,7 +650,8 @@ pub(super) fn draw(
     dev.once(|cb| {
         use vk::ImageLayout as L;
         let target = L::COLOR_ATTACHMENT_OPTIMAL;
-        moved(dev, cb, image, L::UNDEFINED, target);
+        let color = vk::ImageAspectFlags::COLOR;
+        moved(dev, cb, image, color, L::UNDEFINED, target);
         let attachment = [vk::RenderingAttachmentInfo::default()
             .image_view(view)
             .image_layout(target)
@@ -631,7 +681,7 @@ pub(super) fn draw(
             }
             card.cmd_end_rendering(cb);
         }
-        moved(dev, cb, image, target, L::TRANSFER_SRC_OPTIMAL);
+        moved(dev, cb, image, color, target, L::TRANSFER_SRC_OPTIMAL);
         // SAFETY: recording; ours.
         unsafe {
             card.cmd_copy_image_to_buffer(

@@ -820,6 +820,14 @@ pub(crate) const PRIV_CAPPED: usize = 2;
 /// Since the start, their title footprints made on the pool and left off it
 /// are counted either way, in total ([`HDR_BYTES`]) and per format
 /// ([`HDR_FORMAT_BYTES`]), so a run says what each format costs.
+///
+/// The reads of texels no ray wrote look to be the title's own: some of its
+/// programs filter such a target without the test for them that others make.
+/// The translator can't put the test in, since a program that leaves it out
+/// looks the same as one that has no need of it, and only a list of the
+/// title's programs would tell them apart. So the stale bytes are kept away
+/// here.
+///
 /// Whether `VICTORY_VK_ALIAS_EXCLUDE_HDR` leaves float HDR format `dxgi` off the pool.
 pub(crate) fn exclude_hdr_format(dxgi: u32) -> bool {
     hdr_index(dxgi).is_some_and(|i| exclude_hdr_mask() & (1 << i) != 0)

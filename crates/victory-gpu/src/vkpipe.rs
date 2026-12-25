@@ -20,6 +20,8 @@
 //!   [`graphics`] at the draw with the bound formats and gets a ticket, one
 //!   per distinct key, cached on the PSO.
 //!
+//!   A draw that leaves pixels out asks [`faded`] for another form first.
+//!
 //! [`key_of`] is the pure part: the title's [`PsoState`] and the bound
 //! formats to a `GraphicsKey`.
 //!
@@ -51,6 +53,7 @@ use victory_vk::shader::times::{self, Work};
 use crate::pipeline::{Shader, Translated};
 
 mod bound;
+mod fade;
 mod key;
 mod make;
 mod passes;
@@ -60,6 +63,7 @@ mod stream;
 mod translate;
 
 pub(crate) use bound::*;
+pub(crate) use fade::*;
 pub(crate) use key::*;
 pub(crate) use make::*;
 use passes::*;

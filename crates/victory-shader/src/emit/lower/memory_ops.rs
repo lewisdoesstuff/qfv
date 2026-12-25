@@ -424,6 +424,22 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
+            // A point's texel as the console finds it (`point_round.rs`): a sample at a named level
+            // (one without derivatives reads level 0, or the bias as the level, below).
+            if kind != 5
+                && (matches!(op, 62 | 65) || matches!(op, 60 | 61) && !self.quad_lod())
+                && self.rounds_points(ss)
+            {
+                let lod = match name {
+                    "image_sample_l" => Some(addr_packed(self, coord_base, coords)?),
+                    "image_sample_b" | "image_sample_b_cl" => {
+                        Some(addr_packed(self, usize::from(offset_word), 0)?)
+                    }
+                    _ => None,
+                };
+                let lod = lod.map(|x| to_float(self, x));
+                self.round_point(h, &mut cs[..spatial], lod);
+            }
             let offsets = if kind == 5 {
                 0
             } else {

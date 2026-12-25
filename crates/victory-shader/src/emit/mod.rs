@@ -113,6 +113,10 @@ pub mod group_base;
 #[cfg(test)]
 mod group_base_tests;
 #[cfg(test)]
+mod helper_loop_tests;
+#[cfg(test)]
+mod idle_loop_tests;
+#[cfg(test)]
 mod intersect_tests;
 #[cfg(test)]
 mod left_loop_tests;
@@ -131,11 +135,17 @@ mod pair_turns_tests;
 pub(crate) mod kept;
 pub(crate) mod overrides;
 mod own_bits;
+#[cfg(test)]
+mod point_round_tests;
+#[cfg(test)]
+mod quad_fade_tests;
 mod quad_helpers;
 #[cfg(test)]
 mod quad_tests;
 #[cfg(test)]
 mod raw_cbv_tests;
+#[cfg(test)]
+mod ray_guard_tests;
 #[cfg(test)]
 mod rayquery_tests;
 mod readers;

@@ -101,6 +101,11 @@ impl Side {
         if p.kept != 0 {
             count(C::StageKept, p.kept);
         }
+        for (c, &n) in QUAD_C.iter().zip(&p.quads) {
+            if n != 0 {
+                count(*c, n);
+            }
+        }
         // H23: the split's sums, once a recording.
         for (c, &n) in REC_SPLIT.iter().zip(&p.split) {
             if n != 0 {

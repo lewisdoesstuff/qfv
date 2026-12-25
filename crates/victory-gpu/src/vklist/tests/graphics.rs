@@ -241,6 +241,13 @@ pub(super) fn two_triangles(l: This, under: [u32; 4], over: [u32; 4]) {
     }
 }
 
+/// Draws a triangle over all of the bound target in `colour`.
+pub(super) fn full_triangle(l: This, colour: [u32; 4]) {
+    graphics_constants(l, 0, &[0]);
+    graphics_constants(l, 1, &colour);
+    draw(l, 3);
+}
+
 /// The 64 x 64 texels of `resource`'s vk texture, read back by a copy once the card is
 /// idle (the images rest in GENERAL).
 pub(super) fn read_back(b: &Backend, resource: This) -> Vec<u8> {

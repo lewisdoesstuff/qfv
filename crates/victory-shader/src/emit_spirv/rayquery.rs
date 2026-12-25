@@ -2,7 +2,8 @@
 //!
 //! - `allocateRayQuery` makes one `Function`-scope `OpTypeRayQueryKHR` variable per call
 //!   (the handle is symbolic, like resource handles: `EmitCtx::ray_queries`);
-//! - `TraceRayInline` is `OpRayQueryInitializeKHR` on the TLAS its handle names;
+//! - `TraceRayInline` is `OpRayQueryInitializeKHR` on the TLAS its handle names, of a ray that
+//!   Vulkan has a meaning for ([`guard`]);
 //! - `Proceed`, `Abort`, `CommitNonOpaqueTriangleHit` and every `Candidate*` / `Committed*`
 //!   getter map to the matching `OpRayQuery*KHR` (candidate = intersection 0, committed = 1).
 //!
@@ -20,7 +21,7 @@
 //! (they fail with "unsupported dx.op"), and `GeometryIndex` (213), which is not a ray query op.
 
 use super::writer::spv;
-use super::{EmitCtx, HEAP_SET, HandleKind, SpirvRootViewKind};
+use super::{EmitCtx, HEAP_SET, HandleKind, SpirvRootViewKind, options};
 use crate::emit::bitcode::V;
 
 /// `dxil::ResourceKind::RTAccelerationStructure` (low byte of `annotateHandle` props word 0).
@@ -325,28 +326,64 @@ fn trace_ray_inline(ctx: &mut EmitCtx<'_>, fname: &str, args: &[V]) -> Result<()
         let t = ctx.w.const_u32(template_flags);
         flags = ctx.w.emit_res(spv::OP_BITWISE_OR, u32_ty, &[flags, t]);
     }
-    let mask = ctx.val(args[4])?;
+    let mut mask = ctx.val(args[4])?;
+    // Origin (0..3), smallest T, direction (4..7), greatest T.
+    let mut ray = [0; 8];
+    for (v, &arg) in ray.iter_mut().zip(&args[5..13]) {
+        *v = ctx.val(arg)?;
+    }
+    if options::ray_guard() {
+        guard(ctx, &mut ray, &mut mask);
+    }
     let f32_ty = ctx.w.ty_f32();
     let vec3 = ctx.w.ty_vec(f32_ty, 3);
-    let v3 = |ctx: &mut EmitCtx<'_>, at: usize| -> Result<u32, String> {
-        let (x, y, z) = (
-            ctx.val(args[at])?,
-            ctx.val(args[at + 1])?,
-            ctx.val(args[at + 2])?,
-        );
-        Ok(ctx
-            .w
-            .emit_res(spv::OP_COMPOSITE_CONSTRUCT, vec3, &[x, y, z]))
-    };
-    let origin = v3(ctx, 5)?;
-    let tmin = ctx.val(args[8])?;
-    let direction = v3(ctx, 9)?;
-    let tmax = ctx.val(args[12])?;
+    let mut v3 = |v: &[u32]| ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, vec3, v);
+    let (origin, direction) = (v3(&ray[..3]), v3(&ray[4..7]));
+    let (tmin, tmax) = (ray[3], ray[7]);
     ctx.w.emit_void(
         spv::OP_RAY_QUERY_INITIALIZE_KHR,
         &[q, accel, flags, mask, origin, tmin, direction, tmax],
     );
     Ok(())
+}
+
+/// `ray` as it is where Vulkan has a meaning for it, else one that no instance is there for
+/// (`mask` 0), so that the query misses as the console's walk does: no box holds a point that is
+/// not a number, and none is met between two ends the wrong way round. Vulkan wants a finite origin
+/// and direction and 0 <= T min <= T max (`VUID-RuntimeSpirv-OpRayQueryInitializeKHR-06348` to
+/// `-06351`), and what a driver does with another ray is its own affair, a fault included.
+///
+/// Integers do the asking, which no driver may take for granted as it may "not a NaN".
+fn guard(ctx: &mut EmitCtx<'_>, ray: &mut [u32; 8], mask: &mut u32) {
+    const INFINITY: u32 = 0x7F80_0000;
+    let w = &mut ctx.w;
+    let (u32_ty, f32_ty, bool_ty) = (w.ty_u32(), w.ty_f32(), w.ty_bool());
+    let bits = ray.map(|v| w.emit_res(spv::OP_BITCAST, u32_ty, &[v]));
+    let (infinity, no_sign, sign) = (
+        w.const_u32(INFINITY),
+        w.const_u32(0x7FFF_FFFF),
+        w.const_u32(0x8000_0000),
+    );
+    // T max is no NaN and not below zero, and so is T min, up to it. (-0 is 0 to the console, and
+    // below it to NVIDIA's card.)
+    let end = w.emit_res(spv::OP_U_LESS_THAN_EQUAL, bool_ty, &[bits[7], infinity]);
+    let below = w.emit_res(spv::OP_U_LESS_THAN_EQUAL, bool_ty, &[bits[3], bits[7]]);
+    let zero = w.emit_res(spv::OP_I_EQUAL, bool_ty, &[bits[3], sign]);
+    let nought = w.const_f32(0);
+    ray[3] = w.emit_res(spv::OP_SELECT, f32_ty, &[zero, nought, ray[3]]);
+    let start = w.emit_res(spv::OP_LOGICAL_OR, bool_ty, &[below, zero]);
+    let mut good = w.emit_res(spv::OP_LOGICAL_AND, bool_ty, &[end, start]);
+    for k in [0, 1, 2, 4, 5, 6] {
+        let size = w.emit_res(spv::OP_BITWISE_AND, u32_ty, &[bits[k], no_sign]);
+        let finite = w.emit_res(spv::OP_U_LESS_THAN, bool_ty, &[size, infinity]);
+        good = w.emit_res(spv::OP_LOGICAL_AND, bool_ty, &[good, finite]);
+    }
+    let (one, none) = (w.const_f32(1f32.to_bits()), w.const_u32(0));
+    for (k, v) in ray.iter_mut().enumerate() {
+        let other = if k == 6 { one } else { nought };
+        *v = w.emit_res(spv::OP_SELECT, f32_ty, &[good, *v, other]);
+    }
+    *mask = w.emit_res(spv::OP_SELECT, u32_ty, &[good, *mask, none]);
 }
 
 /// The acceleration structure of handle `h`, as an SSA value.

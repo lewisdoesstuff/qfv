@@ -12,7 +12,7 @@ use crate::native::StageIo;
 /// `SPI_PS_INPUT_ADDR`: POS_X_FLOAT (v0 is the pixel's x).
 const POS_X: u32 = 1 << 8;
 
-fn element(name: &str, kind: u8, interp: u8, usage: u8) -> SigElement {
+pub(super) fn element(name: &str, kind: u8, interp: u8, usage: u8) -> SigElement {
     SigElement {
         name: name.into(),
         index: 0,
@@ -103,7 +103,7 @@ fn translate(words: &[u32]) -> HostShader {
 }
 
 /// A vertex shader that passes its float4 position through.
-fn pass_through_vs() -> HostShader {
+pub(super) fn pass_through_vs() -> HostShader {
     let mut vs = Shader::new(false);
     vs.inputs = vec![element("POSITION", 0, 0, 15)];
     vs.outputs = vec![element("SV_Position", 3, 4, 15)];

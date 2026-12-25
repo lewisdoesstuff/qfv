@@ -3,12 +3,17 @@
 //! A suite lowers a program as the translator does and keeps its [`HostShader`]. The host finds
 //! the module that program was written from ([`module`]: `Shader::finish` leaves each one here,
 //! in tests only), has the direct emitter write its SPIR-V, as the game's backend does, and
-//! runs that. What the kit has no way to run (samplers, cubes, draws) is in [`vulkan`].
+//! runs that. What the kit has no way to run (samplers, cubes, draws) is in [`vulkan`], and ray
+//! queries in [`rays`], draws with pixels left out in [`masked`].
 //!
 //! Card tests run only through a GPU lock (`VICTORY_GPU_LOCK=1`), one at a time: a [`Host`] is
 //! a turn on the card.
 
+mod masked;
+mod rays;
 mod vulkan;
+
+pub use rays::Triangles;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -210,6 +215,8 @@ pub enum Stride {
 pub enum View<'a> {
     /// An RGBA32F texture (width, height, texels row by row).
     Texture(u32, u32, &'a [[f32; 4]]),
+    /// An RGBA32F texture with mips (width, height, levels, texels level by level, largest first).
+    TextureLevels(u32, u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube with mips (face size, levels, texels face by face, +x -x +y -y +z -z,
     /// each face's levels largest first).
     CubeLevels(u32, u32, &'a [[f32; 4]]),
@@ -234,7 +241,7 @@ impl<'a> View<'a> {
     fn kits(self) -> Option<TestView<'a>> {
         Some(match self {
             View::Texture(w, h, texels) => TestView::Texture(w, h, texels),
-            View::CubeLevels(..) => return None,
+            View::CubeLevels(..) | View::TextureLevels(..) => return None,
             View::RawUav(n) => TestView::RawUav(n),
             View::RawUavPart(total, view) => TestView::RawUavPart { total, view },
             View::HalfUintUav(elements) => TestView::TypedUav {
@@ -376,6 +383,34 @@ impl Host {
                 ..Default::default()
             },
         )
+    }
+
+    /// Draws with pixels of each quad left out: see [`masked::draw`].
+    pub fn draw_masked(
+        &self,
+        front: &[&HostShader],
+        pixels: u32,
+        behind: &[&HostShader],
+        size: u32,
+    ) -> Vec<[f32; 4]> {
+        let texels = masked::draw(&self.kit.dev, front, pixels, behind, size);
+        let texels = texels.unwrap_or_else(|e| panic!("draw: {e}"));
+        self.checked();
+        texels
+    }
+
+    /// Runs a compute program with a ray query: see [`rays::trace`].
+    pub fn trace(
+        &self,
+        cs: &HostShader,
+        there: Triangles,
+        rays: &[u32],
+        words: usize,
+    ) -> Option<Vec<u32>> {
+        let out = rays::trace(&self.kit.dev, cs, there, rays, words);
+        let out = out.unwrap_or_else(|e| panic!("trace: {e}"));
+        self.checked();
+        out
     }
 
     /// The float controls the card has, as the backend tells the emitter

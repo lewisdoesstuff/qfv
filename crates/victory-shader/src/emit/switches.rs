@@ -84,6 +84,8 @@ pub(super) const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_WAVE_WIDE",
     "VICTORY_WAVE_DEEP_SKIPS",
     "VICTORY_WAVE_SELECTIVE_SKIPS",
+    // Skips that keep a wave without a lane out of a loop (`ir/idle_loops.rs`): on unless `=0`.
+    "VICTORY_WAVE_IDLE_LOOPS",
     "VICTORY_WAVE_LDS_SYNC",
     "VICTORY_WAVE_PAIRS",
     // Wave 10C (`lower/exchange.rs`, `bitcode/barriers.rs`): on unless `=0`.
@@ -135,6 +137,9 @@ pub(super) const TRANSLATION_SWITCHES: &[&str] = &[
     // Upstream #1477 and #1337 (`sampler.rs`), off unless `=1`.
     "VICTORY_SAMPLER_CMP_SLOTS",
     "VICTORY_ANISO_POINT_MIP",
+    // Point samples round their coordinates as the console does (`lower/point_round.rs`): on
+    // unless `=0`.
+    "VICTORY_SHADER_POINT_ROUND",
     // Vice-Tay 3c83a339 (`lower/dpp_rev.rs`), off unless `=1`.
     "VICTORY_SMINMAX_SCC",
     // Implicit sample levels in compute from thread quads (`lower/memory_ops.rs`), off unless `=1`.

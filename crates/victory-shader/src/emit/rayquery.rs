@@ -53,7 +53,7 @@ use attr_loads::{find_attr_loads, find_merged_attr_loads, strip_const_byte_offse
 #[cfg(test)]
 pub(in crate::emit) use emit_query::{
     clamp_min_t, committed_branch, committed_join, committed_live_outs,
-    committed_live_outs_unguarded, committed_live_outs_with_t, committed_so_far,
+    committed_live_outs_unguarded, committed_live_outs_with_t, committed_so_far, query_rounds,
 };
 #[cfg(test)]
 pub(in crate::emit) use live_outs::test_accumulator_is_min_t;

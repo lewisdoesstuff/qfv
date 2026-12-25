@@ -162,6 +162,11 @@ pub fn warm_thread() {
     set_current_thread_priority(-1);
 }
 
+/// The current thread does work that nothing waits for: below normal priority.
+pub fn background_thread() {
+    set_current_thread_priority(-1);
+}
+
 /// The gating chain's Windows priority (`vk-pipe-submit`, `vk-qsub`,
 /// `vk-present`, `vk-submit-watch`, `vk-ring-ww`): `VICTORY_VK_SUBMIT_PRIO`,
 /// default 2 (`THREAD_PRIORITY_HIGHEST`, priority 10, level with the title's

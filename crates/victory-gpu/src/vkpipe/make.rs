@@ -99,6 +99,8 @@ fn graphics_stages(
         rect_gs: OnceLock::new(),
         tickets: Mutex::new(HashMap::new()),
         recent: RecentTicket::default(),
+        faded: Mutex::new(HashMap::new()),
+        writes: OnceLock::new(),
         asks: AtomicU64::new(0),
         shaders: shaders.to_vec(),
     })
@@ -152,28 +154,30 @@ impl GraphicsPso {
         b: &Backend,
         rects: bool,
     ) -> Result<(Vec<(Stage, Arc<Spirv>, RootLayout)>, Vec<(Stage, [u8; 32])>), Why> {
-        let words = |p: &Prepared| p.spirv.get().map_err(|e| e.to_string());
-        let mut programs: Vec<(Stage, Arc<Spirv>, RootLayout)> = self
-            .stages
+        let all = self.all_stages(b, rects)?;
+        let programs: Vec<(Stage, Arc<Spirv>, RootLayout)> = all
             .iter()
-            .map(|p| Ok((p.stage, words(p)?, p.root.clone())))
+            .map(|p| {
+                let words = p.spirv.get().map_err(|e| e.to_string())?;
+                Ok((p.stage, words, p.root.clone()))
+            })
             .collect::<Result<_, Why>>()?;
-        let mut stages: Vec<_> = self.stages.iter().map(|p| (p.stage, p.hash)).collect();
+        let stages = all.iter().map(|p| (p.stage, p.hash)).collect();
+        Ok((programs, stages))
+    }
+
+    /// The stages of a pipeline of this PSO in link order, with the rectangle stage when `rects`.
+    pub(super) fn all_stages(&self, b: &Backend, rects: bool) -> Result<Vec<Prepared>, Why> {
+        let mut all = self.stages.clone();
         if rects {
             // A title geometry shader and a rectangle draw into a pipeline of
             // another topology type (a type-19 one is refused when it is made).
             if self.stages.iter().any(|p| p.stage == Stage::Geometry) {
                 return Err(WHY_RECT_TITLE_GS.into());
             }
-            match self.rect_stage(b) {
-                Ok(p) => {
-                    programs.push((p.stage, words(p)?, p.root.clone()));
-                    stages.push((p.stage, p.hash));
-                }
-                Err(why) => return Err(why.clone()),
-            }
+            all.push(self.rect_stage(b).clone()?);
         }
-        Ok((programs, stages))
+        Ok(all)
     }
 }
 

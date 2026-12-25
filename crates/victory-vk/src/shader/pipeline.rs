@@ -1946,6 +1946,18 @@ impl CompilePool {
         key: &GraphicsKey,
         programs: Vec<(Stage, Arc<Spirv>, RootLayout)>,
     ) -> Ticket {
+        self.graphics_with(key, programs, None)
+    }
+
+    /// [`CompilePool::graphics`] with words of the draw's own in the push block, where `own` lies.
+    /// They are [`Stage::Compute`]'s part, which no graphics pipeline has a program for: the
+    /// recorder is given them as that stage's user data.
+    pub fn graphics_with(
+        &self,
+        key: &GraphicsKey,
+        programs: Vec<(Stage, Arc<Spirv>, RootLayout)>,
+        own: Option<&RootLayout>,
+    ) -> Ticket {
         let sh = &self.shared;
         let id = {
             let mut seen = lock(&sh.seen);
@@ -1958,7 +1970,11 @@ impl CompilePool {
             seen.graphics.insert(key.clone(), id);
             id
         };
-        let roots: Vec<_> = programs.iter().map(|(s, _, r)| (*s, r)).collect();
+        let roots: Vec<_> = programs
+            .iter()
+            .map(|(s, _, r)| (*s, r))
+            .chain(own.map(|r| (Stage::Compute, r)))
+            .collect();
         let planned = if sh.gpl {
             sh.plan(&roots)
         } else {

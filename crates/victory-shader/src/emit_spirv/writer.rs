@@ -131,6 +131,9 @@ pub mod spv {
     pub const MODE_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
     /// Operand: the float width (32).
     pub const MODE_DENORM_FLUSH_TO_ZERO: u32 = 4460;
+    /// Invocations that part come together again where the program's structure says, and helper
+    /// invocations take part in subgroup operations (`SPV_KHR_maximal_reconvergence`).
+    pub const MODE_MAXIMALLY_RECONVERGES_KHR: u32 = 6023;
     pub const MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
     pub const MODE_OUTPUT_LINES_EXT: u32 = 5269;
     pub const MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;

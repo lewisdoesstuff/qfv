@@ -4,9 +4,18 @@
 use super::*;
 
 impl Side {
-    /// `SetPipelineState`.
+    /// `SetPipelineState`. The quad mask is whole again after it, which the title counts on: it
+    /// sends only a mask that is not.
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        self.quad_mask = u64::MAX;
+    }
+
+    /// List method `0x470`, the console's `OMSetSampleMask` for a quad: sixteen bits for each of its
+    /// pixels, from (0, 0) by x, then y. The title fades levels of detail with it.
+    pub(crate) fn set_quad_mask(&mut self, mask: u64) {
+        self.quad_mask = mask;
+        self.pend.quads[QUAD_MASKS] += u64::from(mask != u64::MAX);
     }
 
     /// `SetDescriptorHeaps`: the view heap and the sampler heap the title
