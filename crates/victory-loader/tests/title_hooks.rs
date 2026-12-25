@@ -97,6 +97,7 @@ fn the_hooks_go_in_and_the_hooked_code_runs() {
         two_threads_build_a_table(base, build, slot, Held::Copy);
         two_threads_build_a_table(base, build, slot, Held::Callback);
     }
+    many_threads_build_a_table(base);
     // SAFETY: nothing runs in it any more. (Its copy cannot be deleted while
     // it is mapped.)
     unsafe { image.unload() };
@@ -167,7 +168,8 @@ thread_local! {
 enum Held {
     /// In the table's callback: it finds the table finished at its copy.
     Callback,
-    /// In its copy: the table was not finished yet when the copy began.
+    /// In its copy: the table was not finished yet when the copy began. The
+    /// other thread has to wait for it.
     Copy,
 }
 
@@ -239,55 +241,104 @@ fn build_on_this_thread(base: usize, (build, slot): (usize, usize), mark: u8) ->
     usize::from_le_bytes(c.bytes[slot..slot + 8].try_into().unwrap())
 }
 
-/// The race of the shared table's hook, in the title's own code: two threads
-/// find a table not built, and one of them is held up while the other builds
-/// it. The table has a view and a block of constants, whose slot the copy
-/// makes null and a second call fills.
-///
-/// Held in the callback, the slow thread leaves the finished table's view
-/// alone. (With `VICTORY_FIX_SHARED_TABLE_RACE=count` in the environment it
-/// writes over it, as without the hook, and is counted.) Held in its copy, it
-/// goes on to write the whole table: the null that its copy left in the
-/// block's slot must not stay.
-fn two_threads_build_a_table(base: usize, build: usize, slot: usize, held: Held) {
-    use windows_sys::Win32::System::Memory::{
-        PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect,
-    };
-    let counted = std::env::var("VICTORY_FIX_SHARED_TABLE_RACE").is_ok_and(|v| v == "count");
-    // Two buffers: binding 5 in the first slot, the block in the second.
-    let mut layout = [0u32; 8];
-    layout[2] = 2 << 16;
-    layout[6] = BINDING as u32;
-    layout[7] = BLOCK as u32 | 1 << 16;
-    let mut written = [[0xFFu8; 32]; 2];
-    let table = [0, layout.as_ptr() as usize, written.as_mut_ptr() as usize];
-    let with_block = [u32::MAX; 2];
-    let unbound = [0u8; 32];
-    // A device whose descriptors are copied by its own function.
-    let functions = [copy as *const () as usize; 0xC0 / 8 + 1];
-    let device = [functions.as_ptr() as usize, 0, 0, 1];
-    let word = |at: usize| (base + at) as *mut usize;
-    let writable = |at: *mut usize, len, how| {
-        let mut old = 0;
-        // SAFETY: bytes of the mapped image, which only this test uses.
-        assert_ne!(unsafe { VirtualProtect(at.cast(), len, how, &mut old) }, 0);
-    };
-    writable(word(CALLBACKS + 8 * TABLE), 8, PAGE_READWRITE);
-    writable(word(BLOCK_FN), 14, PAGE_EXECUTE_READWRITE);
-    // SAFETY: as above.
-    unsafe {
-        *word(CALLBACKS + 8 * TABLE) = make as *const () as usize;
-        let to_block = title_hooks::plan::far_jump(block as *const () as usize);
-        word(BLOCK_FN).cast::<[u8; 14]>().write_unaligned(to_block);
-        *word(TABLES + 16 * TABLE) = table.as_ptr() as usize;
-        *word(WITH_BLOCK) = with_block.as_ptr() as usize;
-        *word(BLOCK_BINDING).cast::<u16>() = 4 * BLOCK as u16;
-        *word(UNBOUND) = unbound.as_ptr() as usize;
-        *word(DEVICE) = device.as_ptr() as usize;
-        *word(HEAP) = 0x10_0000;
-        *word(STEP).cast::<u32>() = 32;
-        *((base + FLAGS_BUILT + TABLE) as *mut u8) = 0;
+/// Everything that the title's builders read for one table with a view and a
+/// block of constants, whose slot the copy makes null and a second call fills.
+struct Scene {
+    base: usize,
+    /// Two buffers: binding 5 in the first slot, the block in the second.
+    layout: [u32; 8],
+    written: [[u8; 32]; 2],
+    table: [usize; 3],
+    with_block: [u32; 2],
+    unbound: [u8; 32],
+    functions: [usize; 0xC0 / 8 + 1],
+    device: [usize; 4],
+}
+
+impl Scene {
+    fn set(base: usize) -> Box<Scene> {
+        use windows_sys::Win32::System::Memory::{
+            PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect,
+        };
+        let mut layout = [0u32; 8];
+        layout[2] = 2 << 16;
+        layout[6] = BINDING as u32;
+        layout[7] = BLOCK as u32 | 1 << 16;
+        let mut s = Box::new(Scene {
+            base,
+            layout,
+            written: [[0xFF; 32]; 2],
+            table: [0; 3],
+            with_block: [u32::MAX; 2],
+            unbound: [0; 32],
+            // A device whose descriptors are copied by its own function.
+            functions: [copy as *const () as usize; 0xC0 / 8 + 1],
+            device: [0, 0, 0, 1],
+        });
+        s.table = [0, s.layout.as_ptr() as usize, &raw mut s.written as usize];
+        s.device[0] = s.functions.as_ptr() as usize;
+        let word = |at: usize| (base + at) as *mut usize;
+        let writable = |at: *mut usize, len, how| {
+            let mut old = 0;
+            // SAFETY: bytes of the mapped image, which only this test uses.
+            assert_ne!(unsafe { VirtualProtect(at.cast(), len, how, &mut old) }, 0);
+        };
+        writable(word(CALLBACKS + 8 * TABLE), 8, PAGE_READWRITE);
+        writable(word(BLOCK_FN), 14, PAGE_EXECUTE_READWRITE);
+        // SAFETY: as above.
+        unsafe {
+            *word(CALLBACKS + 8 * TABLE) = make as *const () as usize;
+            let to_block = title_hooks::plan::far_jump(block as *const () as usize);
+            word(BLOCK_FN).cast::<[u8; 14]>().write_unaligned(to_block);
+            *word(TABLES + 16 * TABLE) = s.table.as_ptr() as usize;
+            *word(WITH_BLOCK) = s.with_block.as_ptr() as usize;
+            *word(BLOCK_BINDING).cast::<u16>() = 4 * BLOCK as u16;
+            *word(UNBOUND) = s.unbound.as_ptr() as usize;
+            *word(DEVICE) = s.device.as_ptr() as usize;
+            *word(HEAP) = 0x10_0000;
+            *word(STEP).cast::<u32>() = 32;
+        }
+        s.not_built();
+        s
     }
+
+    fn flag(&self) -> &std::sync::atomic::AtomicU8 {
+        // SAFETY: a byte of the mapped image that only the builders use.
+        unsafe { &*((self.base + FLAGS_BUILT + TABLE) as *const _) }
+    }
+
+    fn not_built(&self) {
+        self.flag().store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The marks of the two slots now: the view's, the block's.
+    fn now(&self) -> [u8; 2] {
+        // SAFETY: written through the table's pointer by the builders.
+        unsafe { (&raw const self.written).read_volatile() }.map(|d| d[0])
+    }
+
+    /// What a list that has the table bound reads.
+    fn bound(&self) -> usize {
+        0x10_0000 + self.table[2]
+    }
+}
+
+fn only_counted() -> bool {
+    std::env::var("VICTORY_FIX_SHARED_TABLE_RACE").is_ok_and(|v| v == "count")
+}
+
+/// The race of the shared table's hook, in the title's own code: two threads
+/// find a table not built, and one of them is held up while the other comes to
+/// build it.
+///
+/// Held in the callback, the slow thread leaves the finished table alone, the
+/// block too. Held in its copy, it has the table to itself: the fast one waits,
+/// and then leaves alone what the slow one wrote. (With
+/// `VICTORY_FIX_SHARED_TABLE_RACE=count` in the environment the slow thread
+/// writes over the finished table both times, as without the hook.)
+fn two_threads_build_a_table(base: usize, build: usize, slot: usize, held: Held) {
+    let counted = only_counted();
+    let scene = Scene::set(base);
     let report = || {
         let hook = title_hooks::HOOKS
             .iter()
@@ -299,31 +350,78 @@ fn two_threads_build_a_table(base: usize, build: usize, slot: usize, held: Held)
     let (there, waiting) = std::sync::mpsc::channel();
     let (go, go_on) = std::sync::mpsc::channel();
     *REST.lock().unwrap() = Some((held, there, go_on));
-    // SAFETY: written through the table's pointer, by threads that are done or
-    // held up.
-    let now = || unsafe { (&raw const written).read_volatile() }.map(|d| d[0]);
+    let waits = held == Held::Copy && !counted;
     let bound = std::thread::scope(|s| {
         let slow = s.spawn(move || build_on_this_thread(base, (build, slot), 2));
         waiting.recv().unwrap();
-        let fast = s
-            .spawn(move || build_on_this_thread(base, (build, slot), 1))
-            .join()
-            .unwrap();
-        assert_eq!(now(), [1, 1]);
-        go.send(()).unwrap();
-        [fast, slow.join().unwrap()]
+        let fast = s.spawn(move || build_on_this_thread(base, (build, slot), 1));
+        if waits {
+            // Well within the hook's patience.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!fast.is_finished(), "+{build:#x}: it did not wait");
+            assert_eq!(scene.now(), [0xFF; 2]);
+            go.send(()).unwrap();
+            [fast.join().unwrap(), slow.join().unwrap()]
+        } else {
+            let fast = fast.join().unwrap();
+            assert_eq!(scene.now(), [1, 1]);
+            go.send(()).unwrap();
+            [fast, slow.join().unwrap()]
+        }
     });
     let left_alone = held == Held::Callback && !counted;
-    assert_eq!(
-        now(),
-        [if left_alone { 1 } else { 2 }, 2],
-        "+{build:#x} {held:?}: the view, the block"
-    );
+    let mark = if left_alone { 1 } else { 2 };
+    assert_eq!(scene.now(), [mark; 2], "+{build:#x} {held:?}: view, block");
     // Both lists have the table bound.
-    assert_eq!(bound, [0x10_0000 + table[2]; 2]);
+    assert_eq!(bound, [scene.bound(); 2]);
     let says = report();
-    let finished = u64::from(held == Held::Callback);
+    let finished = u64::from(held == Held::Callback || waits);
     assert_eq!(met(&says) - before, finished, "{says}");
     assert!(says.contains("table 0x3c"), "{says}");
     println!("+{build:#x} {held:?}: {says}");
+}
+
+/// Six threads come to one table at the same moment, a few thousand times, half
+/// of them through each of the title's two builders. From when a builder has
+/// bound it, the table has to be whole, of one thread, and never change.
+///
+/// With `VICTORY_FIX_SHARED_TABLE_RACE=count` it is as the title leaves it:
+/// then this only prints how many threads had a bad table bound.
+fn many_threads_build_a_table(base: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    const THREADS: u8 = 6;
+    const ROUNDS: u32 = 3000;
+    let scene = Scene::set(base);
+    let start = std::sync::Barrier::new(usize::from(THREADS));
+    let [torn, changed] = [const { AtomicU64::new(0) }; 2];
+    std::thread::scope(|s| {
+        for thread in 0..THREADS {
+            let (scene, start, torn, changed) = (&scene, &start, &torn, &changed);
+            s.spawn(move || {
+                let builder = BUILDERS[usize::from(thread % 2)];
+                for _ in 0..ROUNDS {
+                    if start.wait().is_leader() {
+                        scene.not_built();
+                    }
+                    start.wait();
+                    let bound = build_on_this_thread(base, builder, 10 + thread);
+                    assert_eq!(bound, scene.bound());
+                    let first = scene.now();
+                    torn.fetch_add(u64::from(first[0] != first[1]), SeqCst);
+                    let same = (0..200).all(|_| scene.now() == first);
+                    changed.fetch_add(u64::from(!same), SeqCst);
+                }
+            });
+        }
+    });
+    let bad = [torn.into_inner(), changed.into_inner()];
+    println!(
+        "{} builds: {} had a torn table bound, {} saw it change",
+        u32::from(THREADS) * ROUNDS,
+        bad[0],
+        bad[1]
+    );
+    if !only_counted() {
+        assert_eq!(bad, [0, 0]);
+    }
 }
