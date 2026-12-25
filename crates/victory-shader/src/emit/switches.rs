@@ -147,6 +147,9 @@ pub(super) const TRANSLATION_SWITCHES: &[&str] = &[
     // The water light's tile lists, a slot a lane (`water_tile_slots.rs`; on unless `=0`).
     // It was read without being in the key (found 11-30).
     "VICTORY_WATER_TILE_SLOTS",
+    // The atmosphere's tile lists without tiles past the picture (`ray_tile_rows.rs`; on
+    // unless `=0`).
+    "VICTORY_RAY_TILE_ROWS",
     // Shorter float forms (`lower/settings.rs` `host_float`).
     "VICTORY_HOST_FLOAT",
     // fxceless 58de9bf4 (#927, upstream #3124; `halves.rs`).

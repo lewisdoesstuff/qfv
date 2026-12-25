@@ -72,13 +72,19 @@ fn translate_or_first_halves(container: &[u8]) -> Result<HostShader, ShaderError
 
 /// Brings a console program into the form this host translates, where one differs from the
 /// program as the title has it: on a host of 32-lane waves the water light's tile lists take
-/// a slot a lane ([`water_tile_slots`]). [`translate`] does this itself; a caller that parses
+/// a slot a lane ([`water_tile_slots`]), and on any host the atmosphere's tile lists hold only
+/// tiles of the picture ([`ray_tile_rows`]). [`translate`] does this itself; a caller that parses
 /// the container and calls [`emit`] calls this first. Returns whether the program changed.
 pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
-    lower::host_max_wave() == 32
-        && c.digest == water_tile_slots::CONTAINER
-        && water_tile_slots::on()
-        && water_tile_slots::rewrite(native)
+    match c.digest {
+        water_tile_slots::CONTAINER => {
+            lower::host_max_wave() == 32
+                && water_tile_slots::on()
+                && water_tile_slots::rewrite(native)
+        }
+        ray_tile_rows::CONTAINER => ray_tile_rows::on() && ray_tile_rows::rewrite(native),
+        _ => false,
+    }
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
