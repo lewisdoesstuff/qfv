@@ -268,6 +268,11 @@ impl App {
         let token = lock_pages::read_token();
         app.lock_pages = lock_pages::State::at_start(token.as_ref(), &app.s.lock_pages_session);
         app.session = token.map(|t| t.session).unwrap_or_default();
+        if app.message.is_none()
+            && let Some(w) = app.lock_pages.warning(app.large_pages_overridden())
+        {
+            app.say(Tone::Warning, w);
+        }
         if !preset::has_shipped_preset(&app.launcher_dir)
             && app.s.preset == config::Preset::PrologueEarlyOpenWorld
         {

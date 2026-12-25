@@ -207,6 +207,43 @@ fn hero(s: &App, l: &Look, width: f32) -> El {
             ));
         }
     }
+    {
+        use crate::lock_pages::State;
+        let overridden = s.large_pages_overridden();
+        let (label, tone, detail) = match s.lock_pages {
+            State::Held if overridden => (
+                "Off",
+                None,
+                Some(
+                    "Turned off by VICTORY_TITLE_LARGE_PAGES=0 under Extra environment.".to_owned(),
+                ),
+            ),
+            State::Held => ("On", Some(Tone::Success), None),
+            State::Missing => (
+                "Off",
+                Some(Tone::Warning),
+                s.lock_pages.warning(false).map(str::to_owned),
+            ),
+            State::Asking => (
+                "Waiting...",
+                Some(Tone::Warning),
+                Some("Approve the Windows administrator prompt.".to_owned()),
+            ),
+            State::SignOut => (
+                "Sign-out needed",
+                Some(Tone::Warning),
+                s.lock_pages.warning(false).map(str::to_owned),
+            ),
+            State::Unknown => ("Unknown", None, None),
+        };
+        rows.push(check_row(
+            "lamp-large-pages",
+            "2 MiB large pages",
+            label,
+            tone,
+            detail,
+        ));
+    }
     match &s.cache {
         Some(cache_check::Status::Fresh) => {
             rows.push(check_row(

@@ -122,6 +122,19 @@ fn paths(s: &App, l: &Look, width: f32) -> El {
         }
         lamps = lamps.child(b);
     }
+    // 2 MiB large pages (`lock_pages`).
+    let lp_overridden = s.large_pages_overridden();
+    if let Some((ok, what)) = s.lock_pages.badge(lp_overridden) {
+        let mut b = badge(
+            "path-large-pages",
+            what,
+            Some(if ok { Tone::Success } else { Tone::Warning }),
+        );
+        if let Some(w) = s.lock_pages.warning(lp_overridden) {
+            b = b.help(w);
+        }
+        lamps = lamps.child(b);
+    }
     let rows = vec![
         path_row(s, l, "Game folder", "", PathField::Game, stack),
         widgets::block("path-lamps-row", lamps),

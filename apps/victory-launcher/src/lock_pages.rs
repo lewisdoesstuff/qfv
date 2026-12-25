@@ -54,6 +54,37 @@ impl State {
             Some(_) => State::Missing,
         }
     }
+
+    /// The warning to show, if any (mirrors `bar::Verdict::warning`).
+    pub fn warning(self, overridden: bool) -> Option<&'static str> {
+        if overridden {
+            return None;
+        }
+        match self {
+            State::Missing => Some(
+                "2 MiB large pages are disabled (\"Lock pages in memory\" right is missing). \
+                 Lowers CPU load (~1 ms/frame on busy city streets). Enable them in Advanced -> Performance.",
+            ),
+            State::SignOut => {
+                Some("2 MiB large pages need a Windows sign-out and sign-in once to take effect.")
+            }
+            State::Held | State::Asking | State::Unknown => None,
+        }
+    }
+
+    /// A short badge for the Paths lamps (mirrors `bar::Verdict::badge`).
+    pub fn badge(self, overridden: bool) -> Option<(bool, &'static str)> {
+        if overridden && self == State::Held {
+            return None;
+        }
+        match self {
+            State::Held => Some((true, "2 MiB large pages on")),
+            State::Missing => Some((false, "2 MiB large pages off")),
+            State::Asking => Some((false, "2 MiB large pages: waiting...")),
+            State::SignOut => Some((false, "2 MiB large pages: sign-out needed")),
+            State::Unknown => None,
+        }
+    }
 }
 
 /// How asking for the right went.

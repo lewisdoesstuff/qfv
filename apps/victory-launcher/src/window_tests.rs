@@ -328,6 +328,13 @@ fn large_pages_show_their_state_and_ask_only_on_a_press() {
     assert_eq!(rt.state.lock_pages, State::SignOut);
     assert_eq!(shows(&rt), (true, false));
     assert!(rt.find("banner").is_some());
+
+    // Play tab shows the 2 MiB large pages readiness row beside Resizable BAR.
+    let mut play = scene("play");
+    play.lock_pages = State::Missing;
+    let rt = window_of(play, SIZE);
+    assert!(rt.find("lamp-bar").is_some());
+    assert!(rt.find("lamp-large-pages").is_some());
 }
 
 #[test]
