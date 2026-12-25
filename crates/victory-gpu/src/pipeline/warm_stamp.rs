@@ -166,7 +166,7 @@ pub const RAW_SWITCHES: &[&str] = &[
 
 /// Translation switches on unless `=0` (each read as `is_none_or(v != "0")`
 /// in victory-shader: `sel_skips.rs`, `lower/exchange.rs`,
-/// `lower/dpp_rev.rs`, `water_tile_slots.rs`): `=1` translates as unset
+/// `lower/dpp_rev.rs`, `water_tile_slots.rs`, `ray_tile_rows.rs`): `=1` translates as unset
 /// does, so the stamp drops it. (The translation cache still keys the raw
 /// string: `VICTORY_WAVE_SELECTIVE_SKIPS=1` stays in the launcher's profile.)
 pub const ON_UNLESS_ZERO: &[&str] = &[
@@ -176,6 +176,7 @@ pub const ON_UNLESS_ZERO: &[&str] = &[
     "VICTORY_DPP_REV_SRC1",
     "VICTORY_HALF_STRADDLE",
     "VICTORY_WATER_TILE_SLOTS",
+    "VICTORY_RAY_TILE_ROWS",
     // Wave H19 (`emit_spirv::options::skip_edges`, `victory_vk::desc::cbv_vec4`).
     "VICTORY_SHADER_SKIP_EDGES",
     "VICTORY_VK_ROOT_CBV_A16",
