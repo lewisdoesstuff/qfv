@@ -22,7 +22,8 @@ frame over all threads; 12 are 1 ms of a frame on a 5600X.
 
 ### Streaming: textures and world in time
 
-`VICTORY_HOOK_STREAM_LATE` is **off by default** (`=1` turns it on). It is no
+`VICTORY_HOOK_STREAM_LATE` is **off by default** (`=1` turns it on, as does
+"Boost texture and road streaming" in the launcher, under Advanced). It is no
 gain in speed: on six cores it trades frame rate for streaming detail and
 sharper roads.
 
@@ -64,9 +65,8 @@ many of them were to table `0x3c`, the one that has a shader of that kind.
 
 ### Tiers: less detail for speed
 
-These are off by default. All of them together went in and ran through one short
-drive. An earlier run with them lost the device, with the signature of a fault
-that also happens without them. What they gain has not been measured.
+These are off by default. Only fewer cars and people showed a gain, and only from
+about half on (measured below).
 
 | Switch | Example | What changes |
 |---|---|---|
@@ -84,6 +84,33 @@ The parts of `VICTORY_HOOK_SETTINGS_TIER` take `low`, `medium`, `high` or
 | medium | `gi`, `fog-light`, `fog-march`, `ambient`, `trees`, `grass-shadows` |
 | low | `probes` (cannot go down) |
 
+Measured in the city street walk (4K, DLSS Performance, 5600X and RTX 5070 Ti,
+`247840dcd`, one run of three scored laps each, two of stock). ± is the spread
+of the laps:
+
+| | Median frame | fps | Draws | Card busy a frame |
+|---|---|---|---|---|
+| Stock | 25.3 ± 1.4, 25.4 ± 0.6 ms | 37.2, 38.1 | 8,330, 8,440 | 22.6, 22.4 ms |
+| Settings `gi:low,ai:medium` | 26.1 ± 0.6 | 37.2 | 8,600 | 22.5 |
+| Settings, every part at its cheapest | 25.0 ± 0.5 | 39.0 | 8,400 | 22.1 |
+| Visual, as in the example above | 25.3 ± 0.5 | 38.4 | 8,470 | 22.4 |
+| Series S detail distances | 25.6 ± 0.6 | 38.0 | 8,350 | 22.6 |
+| Population 0.75 | 25.2 ± 0.5 | 38.6 | 8,290 | 22.5 |
+| **Population 0.5** | **23.1 ± 0.7** | **42.2** | 7,780 | 21.0 |
+| All four, at strong values | 21.9 ± 0.6 | 44.6 | 7,350 | 19.5 |
+
+- Only the last two rows are clear of the noise. Population at a half is worth
+  about 2.3 ms here. The streets are emptier, most visibly of parked cars, and
+  the rest of the picture is the same.
+- "Strong" adds the cheapest settings, `probes:0.125,lights:0.5,lod-lights:0.5,`
+  `series-s` and the Series S distances to that. The further 1.2 ms is one run
+  against one. Shadows of trees get hard edges, from the settings.
+- In the city drive all four at strong values took 23.0 ± 1.2 ms against 25.2 ±
+  0.4 and 24.2 ± 1.0 in two runs without them, of slightly older builds. That
+  is not clear of the noise.
+- None of these eight runs with tiers lost the device. An earlier drive with
+  all four did, with the signature of a fault that also happens without them.
+  One drive since is too little to clear them of it.
 `ai:medium` and `ai:low` are the only setting found in the title that is tuned
 for 60 frames a second: AI runs in slices at 20 or 10 Hz instead of 25, and its
 intervals grow once a frame takes longer than 16.7 ms rather than 33.
