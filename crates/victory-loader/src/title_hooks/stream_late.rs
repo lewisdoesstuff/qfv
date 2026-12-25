@@ -40,7 +40,7 @@ use super::{Class, Draft, Hook, Refused, title};
 pub static HOOK: Hook = Hook {
     name: "stream-late",
     switch: "VICTORY_HOOK_STREAM_LATE",
-    class: Class::Parity,
+    class: Class::Tier,
     what: "a late pass of the title's streaming thread goes on at its job threads' level",
     plan,
     live: Some(&LIVE),

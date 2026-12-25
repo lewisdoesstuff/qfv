@@ -22,8 +22,9 @@ frame over all threads; 12 are 1 ms of a frame on a 5600X.
 
 ### Streaming: textures and world in time
 
-`VICTORY_HOOK_STREAM_LATE` is **on by default** and switched like the parity
-hooks. It is no gain in speed: on six cores it gives frame rate for detail.
+`VICTORY_HOOK_STREAM_LATE` is **off by default** (`=1` turns it on). It is no
+gain in speed: on six cores it trades frame rate for streaming detail and
+sharper roads.
 
 One thread of the title places all that was read from the disk, and once in each
 pass over that work it asks for the levels that textures lack. It runs below
