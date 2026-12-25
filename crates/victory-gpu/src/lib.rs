@@ -637,10 +637,10 @@ mod watch;
 pub use resource::set_physical_pages_of;
 #[cfg(windows)]
 pub use watch::{
-    Remapping, Writing as KernelWrite, title_memory_committed, title_memory_reading,
-    title_memory_remapped, title_memory_remapping, title_memory_reserved, title_memory_written,
-    writing as kernel_will_write, writing_scatter as kernel_will_write_scatter,
-    writing_vk_only as kernel_will_write_vk,
+    Remapping, Writing as KernelWrite, title_memory_committed, title_memory_large,
+    title_memory_large_gone, title_memory_reading, title_memory_remapped, title_memory_remapping,
+    title_memory_reserved, title_memory_written, writing as kernel_will_write,
+    writing_scatter as kernel_will_write_scatter, writing_vk_only as kernel_will_write_vk,
 };
 /// Ends the vk engine's part of the overlapped reads that have completed
 /// (WP-M20e; called at every title entry point and every new kernel write).

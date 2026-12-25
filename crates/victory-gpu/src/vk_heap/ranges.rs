@@ -30,7 +30,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::sources::{GRAIN, SourceClass};
+use super::sources::{GRAIN, SourceClass, WATCHED};
+
+/// One per class the harvest reads.
+const SLOTS: usize = WATCHED.len();
 
 /// A gap between two runs of a reservation wider than this splits the span
 /// (`VICTORY_VK_HARVEST_GAP_MB`).
@@ -124,17 +127,17 @@ struct Inner {
     /// Texture id -> where its range is filed.
     by_id: HashMap<u64, Entry>,
     /// Per slot: `(reservation, start, id)` -> `(end, reservation length)`.
-    ordered: [BTreeMap<(u64, u64, u64), (u64, u64)>; 2],
+    ordered: [BTreeMap<(u64, u64, u64), (u64, u64)>; SLOTS],
     /// Per slot: the longest range filed (bounds a search for overlaps).
-    max_len: [u64; 2],
+    max_len: [u64; SLOTS],
     /// Per slot: the plan over every range, `None` when a change made it stale.
-    all: [Option<Arc<Plan>>; 2],
+    all: [Option<Arc<Plan>>; SLOTS],
     /// Texture id -> the sequence number it is hot until (exclusive).
     heat: HashMap<u64, u64>,
     /// Per slot: the plan over the hot ranges, and whether a change since made
     /// it stale (a texture became hot, or one was added or removed).
-    hot: [Option<HotPlan>; 2],
-    hot_stale: [bool; 2],
+    hot: [Option<HotPlan>; SLOTS],
+    hot_stale: [bool; SLOTS],
     /// Reservations the OS refused to watch, by `(base, len)`.
     unwatched: HashSet<(u64, u64)>,
     gap: u64,
@@ -213,6 +216,17 @@ impl SourceRanges {
         g.heat.insert(id, hot_until);
         g.hot_stale[slot] = true;
         true
+    }
+
+    /// The range filed for texture `id`, if one is in `class`.
+    pub(crate) fn range_of(&self, id: u64, class: SourceClass) -> Option<(u64, u64)> {
+        let g = self.lock();
+        let e = g
+            .by_id
+            .get(&id)
+            .filter(|e| Some(e.slot) == class.watched())?;
+        let &(end, _) = g.ordered[e.slot].get(&(e.res, e.start, id))?;
+        Some((e.start, end))
     }
 
     /// Forgets the range of texture `id` (Release). Whether it had one.
@@ -317,7 +331,7 @@ impl SourceRanges {
         let mut g = self.lock();
         g.unwatched.insert((res, res_len));
         let mut dropped = 0;
-        for slot in 0..2 {
+        for slot in 0..SLOTS {
             let keys: Vec<(u64, u64, u64)> = g.ordered[slot]
                 .range((res, 0, 0)..=(res, u64::MAX, u64::MAX))
                 .map(|(&k, _)| k)

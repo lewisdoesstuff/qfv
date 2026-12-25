@@ -126,8 +126,13 @@ fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     }
     j.asked += 1;
     let now = j.asked;
+    // One of the kernel's pages is smaller than ours, or (the title's pools in
+    // 2 MiB pages) holds many.
+    let grain = (granularity as usize).max(1);
     for &at in &j.found[..count] {
-        j.written.insert(at / PAGE, now);
+        for page in at / PAGE..(at + grain).div_ceil(PAGE) {
+            j.written.insert(page, now);
+        }
     }
     let written = j.written.range(first..last).map(|(&p, &w)| (p, w));
     Some((now, written.collect()))
@@ -262,6 +267,18 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
     }
     #[cfg(feature = "diagnostics")]
     crate::reservations::note(at, len, protect);
+}
+
+/// The title memory `[at, at + len)`, about to be reported reserved, is in the
+/// host's 2 MiB pages, and so is its write watch: the CPU's writes to textures
+/// there are told apart by content (`vk_heap::prints`).
+pub fn title_memory_large(at: usize, len: usize) {
+    crate::vk_heap::large_pool(at as u64, len as u64);
+}
+
+/// The title is about to release the memory said large at `at`.
+pub fn title_memory_large_gone(at: usize) {
+    crate::vk_heap::large_pool_gone(at as u64);
 }
 
 /// The runtime committed title memory `[at, at + len)` for the title

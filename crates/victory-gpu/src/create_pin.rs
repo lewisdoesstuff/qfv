@@ -43,9 +43,10 @@
 //! puts in a title slot whether its pages are pinned now, and counts (and
 //! logs the first) that are not: `verify_unpinned` must stay 0.
 //!
-//! **Cost.** Creates that are no Class B view: the plan of the view and one
-//! relaxed counter load ([`bloom_of`]: no handle that could hold a Class B
-//! view hashes there), no lock. Class B creates, overwrites of such a
+//! **Cost.** Creates that are no Class B view (10 million in 10 s, all but
+//! some thousands): the plan of the view, its home's class, and one or two
+//! counter loads ([`may_hold`]: no handle that could hold a Class B view is
+//! in that page, or hashes there), no lock. Class B creates, overwrites of such a
 //! handle, CPU-to-CPU copies of one: a shard's lock, a map entry, a pin.
 
 use std::collections::BTreeMap;
@@ -138,7 +139,8 @@ static PINS: AtomicU64 = AtomicU64::new(0);
 static UNPINS: AtomicU64 = AtomicU64::new(0);
 static SAME_PAGES: AtomicU64 = AtomicU64::new(0);
 static CREATES_B: Sharded = Sharded::new();
-static CREATES_NOT_B: Sharded = Sharded::new();
+/// (Batched per thread: at most 255 a thread short.)
+static CREATES_NOT_B: AtomicU64 = AtomicU64::new(0);
 static COPIES_B: AtomicU64 = AtomicU64::new(0);
 static HEAP_DROPS: AtomicU64 = AtomicU64::new(0);
 static FREED: AtomicU64 = AtomicU64::new(0);
@@ -197,10 +199,32 @@ const SHARD_SHIFT: u32 = 12;
 /// Counters by handle hash: 0 says no handle that hashes here holds a
 /// Class B range (the creates' lock-free reject).
 const BLOOM_BITS: u32 = 18;
+/// Counters by 4 KiB page of handles, asked before those. The views a frame
+/// makes go to a few pages that hold no Class B view, one next to the other;
+/// with 90,000 handles held, the hashed counters alone let three in ten of
+/// them through to the lock.
+const PAGES: usize = 1 << 16;
 
 struct Table {
     shards: [Mutex<BTreeMap<u64, Range>>; SHARDS],
     bloom: Box<[AtomicU32]>,
+    pages: Box<[AtomicU32]>,
+}
+
+impl Table {
+    /// `handle` holds a range from now (under its shard's lock).
+    fn holds(&self, handle: u64) {
+        self.pages[page_of(handle)].fetch_add(1, AcqRel);
+        self.bloom[bloom_of(handle)].fetch_add(1, AcqRel);
+        LIVE.fetch_add(1, Relaxed);
+    }
+
+    /// `handle` holds nothing any more (under its shard's lock).
+    fn lets_go(&self, handle: u64) {
+        self.pages[page_of(handle)].fetch_sub(1, AcqRel);
+        self.bloom[bloom_of(handle)].fetch_sub(1, AcqRel);
+        LIVE.fetch_sub(1, Relaxed);
+    }
 }
 
 fn table() -> &'static Table {
@@ -210,6 +234,7 @@ fn table() -> &'static Table {
         bloom: (0..1usize << BLOOM_BITS)
             .map(|_| AtomicU32::new(0))
             .collect(),
+        pages: (0..PAGES).map(|_| AtomicU32::new(0)).collect(),
     })
 }
 
@@ -223,6 +248,11 @@ fn shard_of(handle: u64) -> usize {
 }
 
 #[inline]
+fn page_of(handle: u64) -> usize {
+    (handle >> SHARD_SHIFT) as usize % PAGES
+}
+
+#[inline]
 fn bloom_of(handle: u64) -> usize {
     ((handle >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BLOOM_BITS)) as usize
 }
@@ -230,7 +260,7 @@ fn bloom_of(handle: u64) -> usize {
 /// Whether `handle` may hold a Class B range (false: it surely does not).
 #[inline]
 fn may_hold(t: &Table, handle: u64) -> bool {
-    t.bloom[bloom_of(handle)].load(Acquire) != 0
+    t.pages[page_of(handle)].load(Acquire) != 0 && t.bloom[bloom_of(handle)].load(Acquire) != 0
 }
 
 /// Whether two ranges pin the same 64 KiB pages (no pin or unpin needed).
@@ -264,16 +294,14 @@ fn set(b: &Backend, t: &Table, handle: u64, new: Option<Range>) {
             Some(n) => {
                 let old = m.insert(handle, n);
                 if old.is_none() {
-                    t.bloom[bloom_of(handle)].fetch_add(1, AcqRel);
-                    LIVE.fetch_add(1, Relaxed);
+                    t.holds(handle);
                 }
                 old
             }
             None => {
                 let old = m.remove(&handle);
                 if old.is_some() {
-                    t.bloom[bloom_of(handle)].fetch_sub(1, AcqRel);
-                    LIVE.fetch_sub(1, Relaxed);
+                    t.lets_go(handle);
                 }
                 old
             }
@@ -328,7 +356,7 @@ pub(crate) fn created(handle: u64, view: &View) {
     if new.is_some() {
         CREATES_B.add(1);
     } else {
-        CREATES_NOT_B.add(1);
+        crate::hot_count::add(&CREATES_NOT_B, 1);
     }
     set(b, t, handle, new);
 }
@@ -341,7 +369,7 @@ pub(crate) fn created_placed(handle: u64, unordered: bool, resource: &[u32; 14],
         return;
     }
     if resource[0] != BUFFER {
-        CREATES_NOT_B.add(1);
+        crate::hot_count::add(&CREATES_NOT_B, 1);
         let t = table();
         if may_hold(t, handle)
             && let Some(b) = backend()
@@ -405,8 +433,7 @@ fn drop_range(start: u64, end: u64) -> usize {
         let keys: Vec<u64> = m.range(start..end).map(|(&k, _)| k).collect();
         for k in keys {
             if let Some(r) = m.remove(&k) {
-                t.bloom[bloom_of(k)].fetch_sub(1, AcqRel);
-                LIVE.fetch_sub(1, Relaxed);
+                t.lets_go(k);
                 gone.push(r);
             }
         }
@@ -546,7 +573,7 @@ fn log_line() {
         take(&VERIFY_CHECKED),
         unpinned,
         CREATES_B.take(),
-        CREATES_NOT_B.take(),
+        take(&CREATES_NOT_B),
         take(&COPIES_B),
         take(&HEAP_DROPS),
         take(&FREED),
@@ -579,6 +606,28 @@ mod tests {
         assert_ne!(shard_of(h), shard_of(h + 4096));
         assert_eq!(shard_of(h), shard_of(h + 32));
         assert!(bloom_of(u64::MAX) < 1 << BLOOM_BITS);
+    }
+
+    /// A page of handles with none held is passed by its own counter, however
+    /// full the hashed ones are; a held handle never is.
+    #[test]
+    fn only_pages_with_a_held_handle_are_looked_into() {
+        // Pages no other test uses.
+        const BASE: u64 = 0x6a00_0abc_0000;
+        let t = table();
+        let pages = |handle| t.pages[page_of(handle)].load(Acquire);
+        let (a, b, elsewhere) = (BASE, BASE + 32, BASE + (1 << SHARD_SHIFT));
+        t.bloom[bloom_of(elsewhere)].fetch_add(1, AcqRel);
+        t.holds(a);
+        t.holds(b);
+        assert!(may_hold(t, a) && may_hold(t, b));
+        assert!(!may_hold(t, elsewhere));
+        t.lets_go(a);
+        assert!(may_hold(t, b));
+        t.lets_go(b);
+        assert_eq!(pages(a), 0);
+        assert!(!may_hold(t, a) && !may_hold(t, b));
+        t.bloom[bloom_of(elsewhere)].fetch_sub(1, AcqRel);
     }
 
     /// Handle entries taken one at a time in [`copy_order`] end up where
@@ -618,8 +667,7 @@ mod tests {
                     .insert(handle, range)
                     .is_none()
             );
-            t.bloom[bloom_of(handle)].fetch_add(1, AcqRel);
-            LIVE.fetch_add(1, Relaxed);
+            t.holds(handle);
         };
         let held = |handle: u64| lock(&t.shards[shard_of(handle)]).contains_key(&handle);
         // What this test's handles left to unpin later, taken out again (no

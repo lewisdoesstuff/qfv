@@ -37,6 +37,8 @@ use crate::{HleModule, hle_export};
 mod engine;
 // The title's statements of final ranges (streamed chunks, the write-combined heap).
 pub mod finals;
+// The title's 2 MiB pages, served as such.
+pub(crate) mod large;
 mod ring;
 // Capture and replay of title memory's shape (`victory_gpu::trace`).
 pub mod trace;
@@ -716,6 +718,10 @@ fn virtual_alloc(
                 "xmem: a placeholder's carved address was taken before it was reserved; left to Windows"
             );
         }
+    }
+    // A pool asked for in 2 MiB pages, in 2 MiB pages of the host's.
+    if at.is_null() && constrained && !placeholder && forced.is_none() {
+        at = large::reserve(size, asked_kind, asked_protect, flags, &mut parameter);
     }
     if at.is_null() {
         at = allocate(&mut parameter);

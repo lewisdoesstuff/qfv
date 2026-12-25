@@ -68,9 +68,13 @@ use std::time::Instant;
 
 use crate::vk_arenas::{Arenas, Held, POOL_END};
 
+mod large;
+mod prints;
 mod ranges;
 mod sources;
+pub(crate) use large::{large_pool, large_pool_gone};
 use ranges::SourceRanges;
+use sources::BY_PAGE;
 pub(crate) use sources::{GRAIN, SourceClass, WATCHED};
 
 /// The regions are reserved inside `[REGION_LOWEST, REGION_HIGHEST)`: above
@@ -152,6 +156,25 @@ pub(crate) trait Space: Send + Sync + 'static {
     /// allocation type. xmem sets it only for a reservation it places at an
     /// address of its own choosing.
     fn is_watched(&self, at: u64) -> bool;
+    /// Whether the page at `at` is one of the host's 2 MiB pages (always
+    /// committed and locked).
+    fn is_large(&self, _at: u64) -> bool {
+        false
+    }
+    /// A hash of the 4 KiB at `at`, in memory [`Space::is_large`] holds for.
+    fn print(&self, _at: u64) -> u128 {
+        0
+    }
+    /// The hashes of the 4 KiB pages that hold `[start, end)`, in order, with
+    /// no lock of the caller's; `false`: the memory is no longer the title's.
+    fn prints(&self, start: u64, end: u64, out: &mut Vec<u128>) -> bool {
+        out.extend(
+            (start / GRAIN * GRAIN..end)
+                .step_by(GRAIN as usize)
+                .map(|p| self.print(p)),
+        );
+        true
+    }
 }
 
 /// "After the card is past everything submitted so far", the card side.
@@ -446,7 +469,12 @@ struct Inner {
     /// WP-M20a: the texture source ranges the harvest reads, and what each
     /// watched class's harvest has cost (slot order: [`WATCHED`]).
     sources: SourceRanges,
-    harvests: Mutex<[ClassHarvest; 2]>,
+    harvests: Mutex<[ClassHarvest; WATCHED.len()]>,
+    /// The bytes of the texture sources in 2 MiB pages, as last seen.
+    prints: prints::Prints,
+    /// Large pages (by number) a hot pass found written: the sweep has yet
+    /// to look at the other textures there.
+    later_large: large::Later,
     refused_logged: AtomicU32,
     /// Harvest passes so far (the sequence number heat is counted in).
     seq: AtomicU64,
@@ -666,7 +694,9 @@ impl Heap {
                         .and_then(|v| v.trim().parse::<u64>().ok())
                         .map_or(ranges::SPAN_GAP, |mb| mb << 20),
                 ),
-                harvests: Mutex::new([ClassHarvest::default(); 2]),
+                harvests: Mutex::new([ClassHarvest::default(); WATCHED.len()]),
+                prints: prints::Prints::default(),
+                later_large: Mutex::default(),
                 refused_logged: AtomicU32::new(0),
                 seq: AtomicU64::new(0),
                 hot_len: AtomicU64::new(HOT_PASSES),
@@ -798,10 +828,11 @@ impl Heap {
                 }
             }
         };
-        WATCHED
+        let found: u64 = BY_PAGE
             .iter()
             .map(|&c| self.harvest_class(c, seq, cold, true))
-            .sum()
+            .sum();
+        found + self.look_at(&self.large_pieces(seq, cold), seq, true)
     }
 
     /// The cold sweep: reads and resets the write watch over **every**
@@ -812,12 +843,15 @@ impl Heap {
     /// pages found inside textures.
     pub(crate) fn sweep_cold(&self) -> u64 {
         let i = &*self.inner;
-        let _pass = i.pass_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pass = i.pass_lock.lock().unwrap_or_else(|e| e.into_inner());
         let seq = i.seq.load(Relaxed);
-        WATCHED
+        let found: u64 = BY_PAGE
             .iter()
             .map(|&c| self.harvest_class(c, seq, true, false))
-            .sum()
+            .sum();
+        let pieces = self.large_pieces(seq, true);
+        drop(pass);
+        found + self.look_at(&pieces, seq, false)
     }
 
     /// Sets the heat: a texture stays hot for `hot` passes after its creation
@@ -866,6 +900,11 @@ impl Heap {
     ) -> (R, OwnWrites) {
         let i = &*self.inner;
         let _pass = i.pass_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // The sweep looks at large pages by content without the pass lock:
+        // it must not see a half of what `write` stores.
+        let mut held = (ranges.iter())
+            .any(|&(at, len)| len != 0 && i.space.is_large(at))
+            .then(|| i.prints.lock());
         let out = write();
         let t0 = std::time::Instant::now();
         // The ranges, sorted and merged.
@@ -894,10 +933,22 @@ impl Heap {
         let mut found = Vec::new();
         for &(lo, hi) in &spans {
             if hi > lo {
-                // A range the OS does not watch reads nothing: nothing to undo.
-                let _ = i.space.take_dirty(lo, hi - lo, &mut found);
+                if let Some(held) = held.as_mut().filter(|_| i.space.is_large(lo)) {
+                    // Looked at by content: the new bytes are taken as seen.
+                    prints::Prints::changed_in(
+                        &mut held.pages,
+                        (lo, hi),
+                        |p| i.space.print(p),
+                        &mut found,
+                    );
+                } else {
+                    // A range the OS does not watch reads nothing: nothing to
+                    // undo.
+                    let _ = i.space.take_dirty(lo, hi - lo, &mut found);
+                }
             }
         }
+        drop(held);
         let mut ours = 0;
         for (start, bytes) in found {
             let stop = start + bytes;
@@ -952,7 +1003,6 @@ impl Heap {
             return 0;
         }
         let began = Instant::now();
-        let slot = class.watched().expect("a watched class");
         let hot_until = seq + i.hot_len.load(Relaxed);
         let mut got = HarvestStep::default();
         let mut refused: Vec<(u64, u64)> = Vec::new();
@@ -1011,17 +1061,40 @@ impl Heap {
                 );
             }
         }
+        self.count_harvest(class, &got, refused.len() as u64, began, title);
+        if class == SourceClass::HeapOther && got.pages > 0 {
+            let mut st = i.lock();
+            st.counters.harvest_calls += 1;
+            st.counters.harvest_runs += got.runs;
+            st.counters.harvest_pages += got.pages;
+        }
+        got.pages
+    }
+
+    /// Adds one pass of `class` to its figures.
+    fn count_harvest(
+        &self,
+        class: SourceClass,
+        got: &HarvestStep,
+        refused: u64,
+        began: Instant,
+        title: bool,
+    ) {
         let us = began.elapsed().as_micros() as u64;
         {
-            let mut k = i.harvests.lock().unwrap_or_else(|e| e.into_inner());
-            let k = &mut k[slot];
+            let mut k = self
+                .inner
+                .harvests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let k = &mut k[class.watched().expect("a watched class")];
             k.calls += 1;
             k.asked += got.asked;
             k.scanned_bytes += got.scanned;
             k.runs += got.runs;
             k.pages += got.pages;
             k.outside_pages += got.outside;
-            k.refused += refused.len() as u64;
+            k.refused += refused;
             if title {
                 k.total_us += us;
                 k.max_us = k.max_us.max(us);
@@ -1031,13 +1104,6 @@ impl Heap {
                 k.sweep_max_us = k.sweep_max_us.max(us);
             }
         }
-        if class == SourceClass::HeapOther && got.pages > 0 {
-            let mut st = i.lock();
-            st.counters.harvest_calls += 1;
-            st.counters.harvest_runs += got.runs;
-            st.counters.harvest_pages += got.pages;
-        }
-        got.pages
     }
 
     /// WP-M20a: a texture `id` was made whose source starts at `at` and
@@ -1054,6 +1120,9 @@ impl Heap {
             }
             Some(Purpose::Buffer) => (SourceClass::HeapBuffer, (0, 0)),
             None => match i.glue.locate(at) {
+                Some((Held::TitleA, base, len)) if i.space.is_large(at) => {
+                    (SourceClass::TitleLarge, (base, len))
+                }
                 Some((Held::TitleA, base, len)) => {
                     // One probe per reservation, at its first texture.
                     let known = i
@@ -1083,13 +1152,43 @@ impl Heap {
         };
         // Hot from the start: the title fills a texture soon after making it.
         let hot_until = i.seq.load(Relaxed) + i.hot_len.load(Relaxed);
-        i.sources.add(id, class, res, at, bytes, hot_until);
+        if class == SourceClass::TitleLarge {
+            let mut held = i.prints.lock();
+            self.forget_prints(&mut held.pages, id);
+            if i.sources.add(id, class, res, at, bytes, hot_until)
+                && let Some(range) = i.sources.range_of(id, class)
+            {
+                prints::Prints::begin(&mut held.pages, range, |p| i.space.print(p));
+            }
+        } else {
+            self.forget_texture(id);
+            i.sources.add(id, class, res, at, bytes, hot_until);
+        }
         class
+    }
+
+    /// Takes texture `id` out of the ranges, with the prints only it needed.
+    fn forget_prints(&self, held: &mut HashMap<u64, u128>, id: u64) {
+        let i = &*self.inner;
+        let was = i.sources.range_of(id, SourceClass::TitleLarge);
+        i.sources.remove(id);
+        if let Some(range) = was {
+            let plan = i.sources.plan(SourceClass::TitleLarge);
+            prints::Prints::end(held, range, |p| {
+                let k = plan.runs.partition_point(|r| r.end <= p);
+                plan.runs.get(k).is_some_and(|r| r.start <= p)
+            });
+        }
     }
 
     /// WP-M20a: texture `id` is released (or gone): its range leaves the set.
     pub(crate) fn forget_texture(&self, id: u64) {
-        self.inner.sources.remove(id);
+        let i = &*self.inner;
+        if i.sources.range_of(id, SourceClass::TitleLarge).is_some() {
+            self.forget_prints(&mut i.prints.lock().pages, id);
+        } else {
+            i.sources.remove(id);
+        }
     }
 
     /// WP-M20a: what the harvest of a watched class has done, and the runs of
@@ -1228,6 +1327,28 @@ impl Space for WinSpace {
             )
         };
         status == 0
+    }
+
+    fn is_large(&self, at: u64) -> bool {
+        large::holds(at)
+    }
+
+    fn print(&self, at: u64) -> u128 {
+        // SAFETY: asked only for pages `is_large` held for, under the lock
+        // of the prints: the host lets no part of such a pool be protected or
+        // decommitted, and before all of it goes [`large_pool_gone`] drops
+        // its prints under that lock.
+        unsafe { prints::print_of(at) }
+    }
+
+    fn prints(&self, start: u64, end: u64, out: &mut Vec<u128>) -> bool {
+        large::reading(start, || {
+            for p in (start / GRAIN * GRAIN..end).step_by(GRAIN as usize) {
+                // SAFETY: a piece lies in one pool, which stays for the call
+                // (`reading`); no part of it can be decommitted.
+                out.push(unsafe { prints::print_of(p) });
+            }
+        })
     }
 
     fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) -> bool {

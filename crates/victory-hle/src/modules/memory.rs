@@ -23,6 +23,7 @@ use windows_sys::Win32::System::Memory as mem;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
+use super::xmem::large;
 use crate::{HleModule, hle_export};
 
 /// `[address, address + size)`, or with a size of 0 from `address` to the
@@ -111,8 +112,15 @@ pub extern "system" fn VirtualAlloc(
 
 pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     let _going = going(address, size, kind & mem::MEM_RELEASE != 0);
+    if kind & mem::MEM_RELEASE != 0 {
+        large::releasing(address as usize);
+    }
     // SAFETY: the title's own arguments, to the host's call.
-    unsafe { mem::VirtualFree(address, size, kind) }
+    let ok = unsafe { mem::VirtualFree(address, size, kind) };
+    if ok == 0 {
+        large::refused("VirtualFree", address as usize, size);
+    }
+    ok
 }
 
 pub extern "system" fn VirtualFreeEx(
@@ -122,9 +130,13 @@ pub extern "system" fn VirtualFreeEx(
     kind: u32,
 ) -> BOOL {
     // SAFETY: a pseudo handle, nothing to close.
-    let _going = (process == unsafe { GetCurrentProcess() })
+    let ours = process == unsafe { GetCurrentProcess() };
+    let _going = ours
         .then(|| going(address, size, kind & mem::MEM_RELEASE != 0))
         .flatten();
+    if ours && kind & mem::MEM_RELEASE != 0 {
+        large::releasing(address as usize);
+    }
     // SAFETY: the title's own arguments, to the host's call.
     unsafe { mem::VirtualFreeEx(process, address, size, kind) }
 }
@@ -141,6 +153,9 @@ pub extern "system" fn VirtualProtect(
     // SAFETY: the title's own arguments, to the host's call.
     let ok = unsafe { mem::VirtualProtect(address, size, protect, old) };
     drop(going);
+    if ok == 0 {
+        large::refused("VirtualProtect", address as usize, size);
+    }
     // H32: made readable. `VirtualProtect` changes committed pages only
     // (`STATUS_NOT_COMMITTED` otherwise, all or nothing), so on success the
     // range is committed and readable, as after a readable commit.
