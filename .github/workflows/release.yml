@@ -23,29 +23,18 @@ jobs:
     with:
       build_artifacts: false
 
-  release:
-    name: Build & Package Windows Release
-    needs: [verify]
+  build-runtime:
+    name: Build Runtime (release-thin + PGO)
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     environment: release
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v5
-      - name: Install toolchains
-        shell: pwsh
-        run: |
-          rustup toolchain install
-          Push-Location apps/victory-launcher
-          rustup toolchain install
-          Pop-Location
+      - name: Install toolchain
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            apps/victory-launcher -> target
-          key: release-build
+          key: release-runtime
       - name: Fetch PGO profile
         shell: pwsh
         env:
@@ -89,13 +78,56 @@ jobs:
         if: always() && env.PGO_PATH != ''
         shell: pwsh
         run: Remove-Item -Force -ErrorAction SilentlyContinue $env:PGO_PATH
-      - name: Build diagnostics runtime (diag, x86-64-v3)
-        env:
-          RUSTFLAGS: -Ctarget-cpu=x86-64-v3
-        run: cargo build --profile diag -p victory --features diagnostics --locked
+      - name: Upload runtime binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-bin
+          path: target/x86_64-pc-windows-msvc/release-thin/victory.exe
+          retention-days: 1
+
+  build-launcher:
+    name: Build Launcher (release)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install launcher toolchain
+        working-directory: apps/victory-launcher
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/victory-launcher -> target
+          key: release-launcher
       - name: Build launcher (release)
         working-directory: apps/victory-launcher
         run: cargo build --release --locked
+      - name: Upload launcher binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher-bin
+          path: apps/victory-launcher/target/release/victory-launcher.exe
+          retention-days: 1
+
+  release:
+    name: Package & Publish Windows Release
+    needs: [verify, build-runtime, build-launcher]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Download runtime binary
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-bin
+          path: dist/bin
+      - name: Download launcher binary
+        uses: actions/download-artifact@v4
+        with:
+          name: launcher-bin
+          path: dist/bin
       - name: Fetch shader presets
         shell: pwsh
         env:
@@ -112,10 +144,7 @@ jobs:
           }
           $presetsDir = Join-Path $env:RUNNER_TEMP "shader-presets"
           New-Item -ItemType Directory -Force -Path $presetsDir | Out-Null
-          $assets = @(
-            "prologue-early-openworld-vk.txt.gz",
-            "pso-book-vk.txt.gz"
-          )
+          $assets = @("prologue-early-openworld-vk.txt.gz", "pso-book-vk.txt.gz")
           foreach ($asset in $assets) {
             $dst = Join-Path $presetsDir $asset
             gh release download pgo-latest -R lewisdoesstuff/qfv-pgo -p $asset -O $dst --clobber
@@ -125,13 +154,13 @@ jobs:
             }
             $size = (Get-Item $dst).Length
             if ($size -lt 1024) {
-              Write-Error "Downloaded $asset looks unexpectedly small ($size bytes)."
+              Write-Error "Downloaded shader preset $asset looks unexpectedly small ($size bytes)."
               exit 1
             }
             Write-Host "Fetched $asset ($size bytes)."
           }
           "SHADER_PRESETS_DIR=$presetsDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Package archives and SHA256SUMS
+      - name: Package archive and SHA256SUMS
         shell: pwsh
         env:
           INPUT_TAG: ${{ inputs.tag }}
@@ -140,42 +169,35 @@ jobs:
           "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
 
           $relDir = "dist/qfv-$tag-windows-x64"
-          $diagDir = "dist/qfv-$tag-windows-x64-diag"
-          New-Item -ItemType Directory -Force -Path $relDir, $diagDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $relDir | Out-Null
 
-          Copy-Item target/x86_64-pc-windows-msvc/release-thin/victory.exe $relDir/
-          Copy-Item apps/victory-launcher/target/release/victory-launcher.exe $relDir/
+          Copy-Item dist/bin/victory.exe $relDir/
+          Copy-Item dist/bin/victory-launcher.exe $relDir/
           Copy-Item bindings.ini, README.md, CREDITS.md, LICENSE $relDir/
+          if (Test-Path CHANGELOG.md) {
+            Copy-Item CHANGELOG.md $relDir/
+          }
           if ($env:SHADER_PRESETS_DIR -and (Test-Path $env:SHADER_PRESETS_DIR)) {
             $dstPresets = Join-Path $relDir "presets/shaders"
             New-Item -ItemType Directory -Force -Path $dstPresets | Out-Null
             Copy-Item (Join-Path $env:SHADER_PRESETS_DIR "*.txt.gz") $dstPresets/
           }
 
-          Copy-Item target/diag/victory.exe $diagDir/victory-diag.exe
-          Copy-Item README.md, CREDITS.md, LICENSE $diagDir/
-
           $relZip = "dist/qfv-$tag-windows-x64.zip"
-          $diagZip = "dist/qfv-$tag-windows-x64-diag.zip"
           Compress-Archive -Path "$relDir/*" -DestinationPath $relZip -Force
-          Compress-Archive -Path "$diagDir/*" -DestinationPath $diagZip -Force
 
-          $sums = @($relZip, $diagZip) | ForEach-Object {
-            $h = (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$h  $(Split-Path $_ -Leaf)"
-          }
-          $sums | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+          $h = (Get-FileHash $relZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$h  $(Split-Path $relZip -Leaf)" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
       - name: Remove temporary shader presets
         if: always() && env.SHADER_PRESETS_DIR != ''
         shell: pwsh
         run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $env:SHADER_PRESETS_DIR
-      - name: Upload release archives
+      - name: Upload release archive
         uses: actions/upload-artifact@v4
         with:
           name: qfv-${{ env.TAG }}-windows-x64
           path: |
             dist/qfv-${{ env.TAG }}-windows-x64.zip
-            dist/qfv-${{ env.TAG }}-windows-x64-diag.zip
             dist/SHA256SUMS.txt
           retention-days: 30
       - name: Publish GitHub Release
@@ -184,14 +206,41 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $notesFile = "dist/release-notes.md"
+          $hasNotes = $false
+          if (Test-Path CHANGELOG.md) {
+            $lines = Get-Content CHANGELOG.md
+            $collecting = $false
+            $out = New-Object System.Collections.Generic.List[string]
+            foreach ($line in $lines) {
+              if ($line -match "^##\s+$([regex]::Escape($env:TAG))(\s|$)") {
+                $collecting = $true
+                continue
+              }
+              if ($collecting -and $line -match "^##\s+") {
+                break
+              }
+              if ($collecting) {
+                $out.Add($line)
+              }
+            }
+            $body = ($out -join "`n").Trim()
+            if ($body.Length -gt 0) {
+              $body | Set-Content -Path $notesFile -Encoding utf8
+              $hasNotes = $true
+            }
+          }
           $args = @(
             "release", "create", $env:TAG,
             "dist/qfv-$($env:TAG)-windows-x64.zip",
-            "dist/qfv-$($env:TAG)-windows-x64-diag.zip",
             "dist/SHA256SUMS.txt",
-            "--title", "QFV $($env:TAG)",
-            "--generate-notes"
+            "--title", "QFV $($env:TAG)"
           )
+          if ($hasNotes) {
+            $args += @("--notes-file", $notesFile)
+          } else {
+            $args += "--generate-notes"
+          }
           if ($env:TAG -match "-") {
             $args += "--prerelease"
           }
