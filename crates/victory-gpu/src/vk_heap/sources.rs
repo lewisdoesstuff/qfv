@@ -23,6 +23,10 @@ pub(crate) enum SourceClass {
     /// The same, not write-watched (a fixed-address reservation): the CPU's
     /// writes need guards (VirtualProtect), not built.
     TitleUnwatched,
+    /// The same, in 2 MiB pages of the host's (`VICTORY_TITLE_LARGE_PAGES`):
+    /// write-watched 2 MiB at a time, so the harvest finds which of a written
+    /// page's textures changed by content (`prints.rs`).
+    TitleLarge,
     /// The title heap's `Other` region (`vk_heap`): write-watched.
     HeapOther,
     /// The title heap's `Buffer` region: not write-watched.
@@ -47,10 +51,11 @@ pub(crate) enum SourceClass {
 }
 
 impl SourceClass {
-    pub(crate) const COUNT: usize = 8;
+    pub(crate) const COUNT: usize = 9;
     pub(crate) const ALL: [SourceClass; SourceClass::COUNT] = [
         SourceClass::TitleWatched,
         SourceClass::TitleUnwatched,
+        SourceClass::TitleLarge,
         SourceClass::HeapOther,
         SourceClass::HeapBuffer,
         SourceClass::ClassB,
@@ -69,6 +74,7 @@ impl SourceClass {
         match self {
             SourceClass::TitleWatched => "class A (write-watched)",
             SourceClass::TitleUnwatched => "class A (not write-watched)",
+            SourceClass::TitleLarge => "class A (2 MiB pages, by content)",
             SourceClass::HeapOther => "vk heap Other",
             SourceClass::HeapBuffer => "vk heap Buffer",
             SourceClass::ClassB => "class B",
@@ -83,10 +89,15 @@ impl SourceClass {
         match self {
             SourceClass::TitleWatched => Some(0),
             SourceClass::HeapOther => Some(1),
+            SourceClass::TitleLarge => Some(2),
             _ => None,
         }
     }
 }
 
 /// The classes the harvest reads, in slot order.
-pub(crate) const WATCHED: [SourceClass; 2] = [SourceClass::TitleWatched, SourceClass::HeapOther];
+pub(crate) const WATCHED: [SourceClass; 3] = [
+    SourceClass::TitleWatched,
+    SourceClass::HeapOther,
+    SourceClass::TitleLarge,
+];

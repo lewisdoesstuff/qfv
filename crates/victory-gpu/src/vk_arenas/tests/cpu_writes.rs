@@ -927,3 +927,79 @@ fn m20a_a_real_write_watched_class_a_reservation_reports_only_the_texture_range(
     let (k, held) = heap.class_harvest(SourceClass::TitleWatched);
     assert_eq!((k.refused, held), (0, 1), "no refusal: never asked");
 }
+
+/// `VICTORY_TITLE_LARGE_PAGES`: in a pool of 2 MiB pages the kernel says only
+/// which of those were written. There the textures are looked at by content
+/// (and nowhere else): a store beside one in the same large page marks nothing (the
+/// release hook would upload stale bytes over the card's), a store inside one
+/// marks its 4 KiB page, a landing of ours marks nothing, and a texture that
+/// is gone is not read.
+#[test]
+fn a_texture_in_large_pages_is_marked_by_its_own_bytes_only() {
+    let (heap, arenas, card, space, _later) = heap();
+    class_a(&arenas, A2, 4 * MIB);
+    space.large.lock().unwrap().push((A2, 4 * MIB));
+    let (t1, len) = (A2 + 0x1_0000, 0x4000);
+    let write = |at: u64, v: u128| {
+        space.bytes.lock().unwrap().insert(at, v);
+        let page = at / (2 * MIB) * (2 * MIB);
+        space.dirty.lock().unwrap().push((page, 2 * MIB));
+    };
+    // Filled before it is made: the first upload reads that.
+    write(t1, 1);
+    assert_eq!(heap.register_texture(1, t1, len), SourceClass::TitleLarge);
+    card.engine().textures.watch(tex_id(1), Range::new(t1, len));
+    assert_eq!(heap.harvest_writes(), 0);
+    // The title writes all around it.
+    write(t1 - 0x1000, 2);
+    write(t1 + len, 2);
+    assert_eq!(heap.harvest_writes() + heap.sweep_cold(), 0);
+    let plan = card.engine().begin_submission(1, &[]);
+    assert!(plan.dirty_textures.is_empty(), "{:?}", plan.dirty_textures);
+    // And into it, once: found once.
+    write(t1 + 0x2000, 3);
+    assert_eq!(heap.harvest_writes(), 1);
+    assert_eq!(heap.harvest_writes() + heap.sweep_cold(), 0);
+    let plan = card.engine().begin_submission(2, &[]);
+    assert_eq!(plan.dirty_textures.len(), 1, "{:?}", plan.dirty_textures);
+    let (id, r) = &plan.dirty_textures[0];
+    assert_eq!((*id, r.start), (tex_id(1), t1 + 0x2000));
+    // A landing of ours over it (`vk_texback`).
+    let ((), ours) = heap.own_write(t1, len, || {
+        write(t1, 4);
+        write(t1 + 0x3000, 4);
+    });
+    assert_eq!(ours, 2);
+    assert_eq!(heap.harvest_writes() + heap.sweep_cold(), 0);
+    assert!(
+        card.engine()
+            .begin_submission(3, &[])
+            .dirty_textures
+            .is_empty()
+    );
+    // A store long after its heat ran out is the sweep's to find.
+    write(t1 + 0x1000, 5);
+    assert_eq!(heap.sweep_cold(), 1);
+    // Two textures in one large page, one of them cold: what the hot pass
+    // leaves aside is the sweep's, though the kernel's answer is used up.
+    heap.set_tiers(2, 0);
+    let t2 = A2 + 0x10_0000;
+    for _ in 0..200 {
+        heap.harvest_writes();
+    }
+    assert_eq!(
+        heap.register_texture(2, t2, 0x1000),
+        SourceClass::TitleLarge
+    );
+    write(t2, 7);
+    write(t1, 7);
+    assert_eq!(heap.harvest_writes(), 1, "the hot one");
+    assert_eq!(heap.sweep_cold(), 1, "the cold one");
+    assert_eq!(heap.sweep_cold(), 0);
+    heap.forget_texture(2);
+    // Gone: neither marked nor read.
+    heap.forget_texture(1);
+    write(t1, 6);
+    space.large.lock().unwrap().clear();
+    assert_eq!(heap.harvest_writes() + heap.sweep_cold(), 0);
+}

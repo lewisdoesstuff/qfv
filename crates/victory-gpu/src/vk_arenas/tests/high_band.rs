@@ -35,6 +35,9 @@ pub(super) struct FakeSpace {
     /// one is refused).
     pub(super) asked: Mutex<Vec<(u64, u64)>>,
     pub(super) unwatched: Mutex<Vec<(u64, u64)>>,
+    /// Unwatched reservations in 2 MiB pages, and what their 4 KiB hold.
+    pub(super) large: Mutex<Vec<(u64, u64)>>,
+    pub(super) bytes: Mutex<HashMap<u64, u128>>,
     /// Reservations the probe calls watched but whose reads the OS then
     /// refuses (freed and reused, say).
     pub(super) refuse_reads: Mutex<Vec<(u64, u64)>>,
@@ -49,6 +52,8 @@ impl FakeSpace {
         Arc::new(FakeSpace {
             next: Mutex::new(0),
             ops: Mutex::new(Vec::new()),
+            large: Mutex::new(Vec::new()),
+            bytes: Mutex::new(HashMap::new()),
             refuse: AtomicBool::new(false),
             commit_fails: AtomicBool::new(false),
             dirty: Mutex::new(Vec::new()),
@@ -97,6 +102,14 @@ impl FakeSpace {
 }
 
 impl Space for FakeSpace {
+    fn is_large(&self, at: u64) -> bool {
+        let large = self.large.lock().unwrap();
+        large.iter().any(|&(b, l)| at >= b && at < b + l)
+    }
+    fn print(&self, at: u64) -> u128 {
+        assert!(self.is_large(at), "read outside the large pages: {at:#x}");
+        self.bytes.lock().unwrap().get(&at).copied().unwrap_or(0)
+    }
     fn is_watched(&self, at: u64) -> bool {
         !self
             .unwatched
