@@ -5,19 +5,20 @@
 //! Only there are the textures' own bytes looked at: by the hot pass the hot
 //! ones, which leaves the page noted for the sweep, and by the sweep all of
 //! them. Which pieces to look at is settled under the pass lock; the sweep
-//! then looks without it, [`CHUNK`] bytes at a time, so the title thread's
-//! pass neither waits for it nor is skipped.
+//! then looks without it, [`CHUNK`] bytes at a time (who waits for whom:
+//! `prints.rs`).
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
+use super::prints::Prints;
 use super::sources::{GRAIN, SourceClass};
 use super::{GLOBAL, HarvestStep, Heap, Relaxed};
 
 /// The host's large pages.
 const LARGE: u64 = 2 << 20;
-/// Looked at under one hold of the prints' lock (some microseconds).
+/// Looked at in one go (some microseconds).
 const CHUNK: u64 = 64 << 10;
 
 /// The title's pools in 2 MiB pages of the host's, `(base, len)`.
@@ -27,6 +28,16 @@ static POOLS: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 pub(super) fn holds(at: u64) -> bool {
     let pools = POOLS.read().unwrap_or_else(|e| e.into_inner());
     pools.iter().any(|&(b, l)| at >= b && at - b < l)
+}
+
+/// Runs `read` if `at` lies in one, which cannot go meanwhile.
+pub(super) fn reading(at: u64, read: impl FnOnce()) -> bool {
+    let pools = POOLS.read().unwrap_or_else(|e| e.into_inner());
+    let there = pools.iter().any(|&(b, l)| at >= b && at - b < l);
+    if there {
+        read();
+    }
+    there
 }
 
 /// xmem reserved `[at, at + len)` for the title in 2 MiB pages, which the
@@ -46,7 +57,7 @@ pub(crate) fn large_pool_gone(at: u64) {
     drop(pools);
     if let Some(h) = GLOBAL.get() {
         let mut held = h.inner.prints.lock();
-        held.retain(|&p, _| p < at || p - at >= len);
+        held.pages.retain(|&p, _| p < at || p - at >= len);
     }
 }
 
@@ -114,7 +125,8 @@ impl Heap {
     }
 
     /// Looks at `pieces` by content: pages that changed are marked and make
-    /// their textures hot. The pages found.
+    /// their textures hot. The title thread (`title`) leaves what somebody
+    /// else is looking at to the sweep. The pages found.
     pub(super) fn look_at(&self, pieces: &[Piece], seq: u64, title: bool) -> u64 {
         if pieces.is_empty() {
             return 0;
@@ -131,8 +143,15 @@ impl Heap {
             for start in (p.start..p.end).step_by(CHUNK as usize) {
                 let end = (start + CHUNK).min(p.end);
                 found.clear();
-                i.prints
-                    .changed((start, end), |at| i.space.print(at), &mut found);
+                if !title {
+                    let read = |new: &mut Vec<u128>| i.space.prints(start, end, new);
+                    i.prints.changed_apart((start, end), read, &mut found);
+                } else if let Some(mut held) = i.prints.try_lock() {
+                    let print = |at| i.space.print(at);
+                    Prints::changed_in(&mut held.pages, (start, end), print, &mut found);
+                } else {
+                    i.skipped.fetch_add(1, Relaxed);
+                }
                 for &(at, bytes) in &found {
                     got.runs += 1;
                     got.pages += bytes / GRAIN;

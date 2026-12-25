@@ -165,6 +165,16 @@ pub(crate) trait Space: Send + Sync + 'static {
     fn print(&self, _at: u64) -> u128 {
         0
     }
+    /// The hashes of the 4 KiB pages that hold `[start, end)`, in order, with
+    /// no lock of the caller's; `false`: the memory is no longer the title's.
+    fn prints(&self, start: u64, end: u64, out: &mut Vec<u128>) -> bool {
+        out.extend(
+            (start / GRAIN * GRAIN..end)
+                .step_by(GRAIN as usize)
+                .map(|p| self.print(p)),
+        );
+        true
+    }
 }
 
 /// "After the card is past everything submitted so far", the card side.
@@ -925,7 +935,12 @@ impl Heap {
             if hi > lo {
                 if let Some(held) = held.as_mut().filter(|_| i.space.is_large(lo)) {
                     // Looked at by content: the new bytes are taken as seen.
-                    prints::Prints::changed_in(held, (lo, hi), |p| i.space.print(p), &mut found);
+                    prints::Prints::changed_in(
+                        &mut held.pages,
+                        (lo, hi),
+                        |p| i.space.print(p),
+                        &mut found,
+                    );
                 } else {
                     // A range the OS does not watch reads nothing: nothing to
                     // undo.
@@ -1139,11 +1154,11 @@ impl Heap {
         let hot_until = i.seq.load(Relaxed) + i.hot_len.load(Relaxed);
         if class == SourceClass::TitleLarge {
             let mut held = i.prints.lock();
-            self.forget_prints(&mut held, id);
+            self.forget_prints(&mut held.pages, id);
             if i.sources.add(id, class, res, at, bytes, hot_until)
                 && let Some(range) = i.sources.range_of(id, class)
             {
-                prints::Prints::begin(&mut held, range, |p| i.space.print(p));
+                prints::Prints::begin(&mut held.pages, range, |p| i.space.print(p));
             }
         } else {
             self.forget_texture(id);
@@ -1170,7 +1185,7 @@ impl Heap {
     pub(crate) fn forget_texture(&self, id: u64) {
         let i = &*self.inner;
         if i.sources.range_of(id, SourceClass::TitleLarge).is_some() {
-            self.forget_prints(&mut i.prints.lock(), id);
+            self.forget_prints(&mut i.prints.lock().pages, id);
         } else {
             i.sources.remove(id);
         }
@@ -1324,6 +1339,16 @@ impl Space for WinSpace {
         // decommitted, and before all of it goes [`large_pool_gone`] drops
         // its prints under that lock.
         unsafe { prints::print_of(at) }
+    }
+
+    fn prints(&self, start: u64, end: u64, out: &mut Vec<u128>) -> bool {
+        large::reading(start, || {
+            for p in (start / GRAIN * GRAIN..end).step_by(GRAIN as usize) {
+                // SAFETY: a piece lies in one pool, which stays for the call
+                // (`reading`); no part of it can be decommitted.
+                out.push(unsafe { prints::print_of(p) });
+            }
+        })
     }
 
     fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) -> bool {
