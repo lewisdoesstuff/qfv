@@ -93,7 +93,7 @@
 //! landing after a concurrent claim's "no access" would leave a card-owned
 //! page readable). That lock is never held across a copy-back.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 mod census;
@@ -149,6 +149,17 @@ type Cache = RefCell<Vec<(u64, u64, Arc<RangeTable>)>>;
 
 crate::sync::thread_local! {
     static SNAPSHOTS: Cache = const { RefCell::new(Vec::new()) };
+}
+
+/// A home [`Engine::home_class`] found: engine, generation, start, end,
+/// class. Engine 0 is none.
+type FoundHome = (u64, u64, u64, u64, crate::Class);
+/// Homes a thread remembers, by 2 MiB of address.
+const FOUND_HOMES: usize = 64;
+
+crate::sync::thread_local! {
+    static HOMES: [Cell<FoundHome>; FOUND_HOMES] =
+        const { [const { Cell::new((0, 0, 0, 0, crate::Class::InPlace)) }; FOUND_HOMES] };
 }
 
 /// Work carried from one step of the submission to the next.
@@ -2804,8 +2815,23 @@ impl Engine {
     /// read at its own address. Not the page table's window: since WP-M15
     /// that covers class A and C as well (run 1123: class A textures at ~7 GB
     /// were taken for class B and never uploaded).
+    ///
+    /// Asked at every buffer view the title makes (tens of thousands a
+    /// frame, near one another), so each thread remembers the homes it found
+    /// last while the table stands.
     pub fn home_class(&self, at: u64) -> Option<crate::Class> {
-        self.with_ranges(|t| t.lookup(at).map(|(_, h)| h.class))
+        // Read first: a home found in a newer table is asked for again.
+        let generation = self.generation.load(Ordering::Acquire);
+        HOMES.with(|homes| {
+            let place = &homes[(at >> 21) as usize % FOUND_HOMES];
+            let (engine, then, start, end, class) = place.get();
+            if engine == self.id && then == generation && (start..end).contains(&at) {
+                return Some(class);
+            }
+            let (range, home) = self.with_ranges(|t| t.lookup(at))?;
+            place.set((self.id, generation, range.start, range.end, home.class));
+            Some(home.class)
+        })
     }
 
     /// `page` can't be served any more: opens it for good, in the guard
@@ -4360,6 +4386,41 @@ mod tests {
             std::thread::spawn(move || e2.ranges().lookup(0x1000_0000).is_some())
         };
         assert!(t.join().unwrap());
+    }
+
+    /// A thread remembers the homes it found, but not past an edit of the map
+    /// and not for another engine; addresses that share a place in the memo
+    /// do not mix.
+    #[test]
+    fn a_remembered_home_ends_with_its_range() {
+        const AT: u64 = 0x1000_0000;
+        // The same place in the memo as `AT`.
+        const ALIAS: u64 = AT + ((FOUND_HOMES as u64) << 21);
+        let home = |class| Home {
+            class,
+            kind: Kind::PcCached,
+            arena: ArenaId(2),
+            offset: 0,
+        };
+        let put = |e: &Engine, at, class| {
+            e.edit_ranges(|t| t.insert(Range::new(at, 0x1_0000), home(class)))
+                .unwrap()
+        };
+        let (e, other) = (engine(), engine());
+        put(&e, AT, Class::InPlace);
+        put(&e, ALIAS, Class::Section);
+        for _ in 0..2 {
+            assert_eq!(e.home_class(AT), Some(Class::InPlace));
+            assert_eq!(e.home_class(AT + 0xffff), Some(Class::InPlace));
+            assert_eq!(e.home_class(AT + 0x1_0000), None);
+            assert_eq!(e.home_class(ALIAS), Some(Class::Section));
+            assert_eq!(other.home_class(AT), None);
+        }
+        assert_eq!(e.home_class(AT), Some(Class::InPlace));
+        e.edit_ranges(|t| t.remove(Range::new(AT, 0x1_0000)));
+        assert_eq!(e.home_class(AT), None);
+        put(&e, AT, Class::Section);
+        assert_eq!(e.home_class(AT), Some(Class::Section));
     }
 
     /// Run 1123: the page table's window covers class A and C too (WP-M15:
