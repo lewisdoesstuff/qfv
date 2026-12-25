@@ -101,3 +101,6 @@ pub(crate) const WATCHED: [SourceClass; 3] = [
     SourceClass::HeapOther,
     SourceClass::TitleLarge,
 ];
+
+/// Those whose written 4 KiB pages the kernel names itself.
+pub(super) const BY_PAGE: [SourceClass; 2] = [SourceClass::TitleWatched, SourceClass::HeapOther];

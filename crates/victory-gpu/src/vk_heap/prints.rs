@@ -69,7 +69,16 @@ impl Prints {
         print: impl Fn(u64) -> u128,
         out: &mut Vec<(u64, u64)>,
     ) {
-        let mut held = self.lock();
+        Self::changed_in(&mut self.lock(), (start, end), print, out);
+    }
+
+    /// [`Prints::changed`] with the lock held.
+    pub(super) fn changed_in(
+        held: &mut HashMap<u64, u128>,
+        (start, end): (u64, u64),
+        print: impl Fn(u64) -> u128,
+        out: &mut Vec<(u64, u64)>,
+    ) {
         for p in pages(start, end) {
             let Some(old) = held.get_mut(&p) else {
                 continue;

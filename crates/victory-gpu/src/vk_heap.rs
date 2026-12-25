@@ -63,15 +63,18 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use crate::vk_arenas::{Arenas, Held, POOL_END};
 
+mod large;
 mod prints;
 mod ranges;
 mod sources;
+pub(crate) use large::{large_pool, large_pool_gone};
 use ranges::SourceRanges;
+use sources::BY_PAGE;
 pub(crate) use sources::{GRAIN, SourceClass, WATCHED};
 
 /// The regions are reserved inside `[REGION_LOWEST, REGION_HIGHEST)`: above
@@ -84,8 +87,6 @@ pub(crate) const RESERVE: u64 = 32 << 30;
 pub(crate) const SLAB: u64 = 32 << 20;
 /// A block over this gets its own reservation (`VICTORY_VK_HEAP_DEDICATED_MB`).
 pub(crate) const DEDICATED: u64 = 8 << 20;
-/// The host's large pages.
-const LARGE: u64 = 2 << 20;
 /// What the OS and the glue's reservations are made in.
 const PAGE64: u64 = 64 << 10;
 /// What a slab is reported to the glue as: committed class A (the title's
@@ -463,7 +464,7 @@ struct Inner {
     prints: prints::Prints,
     /// Large pages (by number) a hot pass found written: the sweep has yet
     /// to look at the other textures there.
-    later_large: Mutex<std::collections::BTreeSet<u64>>,
+    later_large: large::Later,
     refused_logged: AtomicU32,
     /// Harvest passes so far (the sequence number heat is counted in).
     seq: AtomicU64,
@@ -817,10 +818,11 @@ impl Heap {
                 }
             }
         };
-        WATCHED
+        let found: u64 = BY_PAGE
             .iter()
             .map(|&c| self.harvest_class(c, seq, cold, true))
-            .sum()
+            .sum();
+        found + self.look_at(&self.large_pieces(seq, cold), seq, true)
     }
 
     /// The cold sweep: reads and resets the write watch over **every**
@@ -831,12 +833,15 @@ impl Heap {
     /// pages found inside textures.
     pub(crate) fn sweep_cold(&self) -> u64 {
         let i = &*self.inner;
-        let _pass = i.pass_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pass = i.pass_lock.lock().unwrap_or_else(|e| e.into_inner());
         let seq = i.seq.load(Relaxed);
-        WATCHED
+        let found: u64 = BY_PAGE
             .iter()
             .map(|&c| self.harvest_class(c, seq, true, false))
-            .sum()
+            .sum();
+        let pieces = self.large_pieces(seq, true);
+        drop(pass);
+        found + self.look_at(&pieces, seq, false)
     }
 
     /// Sets the heat: a texture stays hot for `hot` passes after its creation
@@ -885,6 +890,11 @@ impl Heap {
     ) -> (R, OwnWrites) {
         let i = &*self.inner;
         let _pass = i.pass_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // The sweep looks at large pages by content without the pass lock:
+        // it must not see a half of what `write` stores.
+        let mut held = (ranges.iter())
+            .any(|&(at, len)| len != 0 && i.space.is_large(at))
+            .then(|| i.prints.lock());
         let out = write();
         let t0 = std::time::Instant::now();
         // The ranges, sorted and merged.
@@ -913,9 +923,9 @@ impl Heap {
         let mut found = Vec::new();
         for &(lo, hi) in &spans {
             if hi > lo {
-                if i.space.is_large(lo) {
+                if let Some(held) = held.as_mut().filter(|_| i.space.is_large(lo)) {
                     // Looked at by content: the new bytes are taken as seen.
-                    i.prints.changed((lo, hi), |p| i.space.print(p), &mut found);
+                    prints::Prints::changed_in(held, (lo, hi), |p| i.space.print(p), &mut found);
                 } else {
                     // A range the OS does not watch reads nothing: nothing to
                     // undo.
@@ -923,6 +933,7 @@ impl Heap {
                 }
             }
         }
+        drop(held);
         let mut ours = 0;
         for (start, bytes) in found {
             let stop = start + bytes;
@@ -958,53 +969,6 @@ impl Heap {
         )
     }
 
-    /// The pages written in `runs`, texture sources of `span` in the title's
-    /// 2 MiB pages, as 4 KiB pages in `out`. The kernel says which large
-    /// pages were written, for whatever is in them; only there are the
-    /// textures' own bytes looked at. The hot pass looks at the hot ones
-    /// (`runs`) and leaves the page noted for the sweep (`cold`), whose runs
-    /// are all of them. Returns the bytes looked at.
-    fn look_in_large(
-        &self,
-        span: &ranges::Span,
-        runs: &[ranges::Run],
-        cold: bool,
-        out: &mut Vec<(u64, u64)>,
-    ) -> u64 {
-        let i = &*self.inner;
-        let lo = (span.start / LARGE * LARGE).max(span.res);
-        let hi = (span.end.div_ceil(LARGE) * LARGE).min(span.res + span.res_len);
-        let mut wide = Vec::new();
-        // Refused: every large page counts as written.
-        if !i.space.take_dirty(lo, hi - lo, &mut wide) {
-            wide = vec![(lo, hi - lo)];
-        }
-        let mut written: std::collections::BTreeSet<u64> = wide
-            .iter()
-            .flat_map(|&(at, len)| (at / LARGE)..(at + len).div_ceil(LARGE))
-            .collect();
-        {
-            let mut later = i.later_large.lock().unwrap_or_else(|e| e.into_inner());
-            if cold {
-                let mine = (lo / LARGE)..hi.div_ceil(LARGE);
-                written.extend(later.extract_if(.., |p| mine.contains(p)));
-            } else {
-                later.extend(&written);
-            }
-        }
-        let mut looked = 0;
-        for page in written {
-            let (from, to) = (page * LARGE, (page + 1) * LARGE);
-            let k = runs.partition_point(|r| r.end <= from);
-            for r in runs[k..].iter().take_while(|r| r.start < to) {
-                let (a, b) = (r.start.max(from), r.end.min(to));
-                i.prints.changed((a, b), |p| i.space.print(p), out);
-                looked += b - a;
-            }
-        }
-        looked
-    }
-
     /// One watched class's pass at sequence number `seq`: `GetWriteWatch`
     /// (reset) over each span of the class's plan (the hot one, or all of
     /// them if `cold`), cut to the texture runs: pages inside a run are
@@ -1024,7 +988,6 @@ impl Heap {
             return 0;
         }
         let began = Instant::now();
-        let slot = class.watched().expect("a watched class");
         let hot_until = seq + i.hot_len.load(Relaxed);
         let mut got = HarvestStep::default();
         let mut refused: Vec<(u64, u64)> = Vec::new();
@@ -1036,10 +999,7 @@ impl Heap {
             found.clear();
             got.asked += 1;
             got.scanned += span.end - span.start;
-            if class == SourceClass::TitleLarge {
-                got.scanned -= span.end - span.start;
-                got.scanned += self.look_in_large(span, plan.runs_of(span), cold, &mut found);
-            } else if !i
+            if !i
                 .space
                 .take_dirty(span.start, span.end - span.start, &mut found)
             {
@@ -1086,17 +1046,40 @@ impl Heap {
                 );
             }
         }
+        self.count_harvest(class, &got, refused.len() as u64, began, title);
+        if class == SourceClass::HeapOther && got.pages > 0 {
+            let mut st = i.lock();
+            st.counters.harvest_calls += 1;
+            st.counters.harvest_runs += got.runs;
+            st.counters.harvest_pages += got.pages;
+        }
+        got.pages
+    }
+
+    /// Adds one pass of `class` to its figures.
+    fn count_harvest(
+        &self,
+        class: SourceClass,
+        got: &HarvestStep,
+        refused: u64,
+        began: Instant,
+        title: bool,
+    ) {
         let us = began.elapsed().as_micros() as u64;
         {
-            let mut k = i.harvests.lock().unwrap_or_else(|e| e.into_inner());
-            let k = &mut k[slot];
+            let mut k = self
+                .inner
+                .harvests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let k = &mut k[class.watched().expect("a watched class")];
             k.calls += 1;
             k.asked += got.asked;
             k.scanned_bytes += got.scanned;
             k.runs += got.runs;
             k.pages += got.pages;
             k.outside_pages += got.outside;
-            k.refused += refused.len() as u64;
+            k.refused += refused;
             if title {
                 k.total_us += us;
                 k.max_us = k.max_us.max(us);
@@ -1106,13 +1089,6 @@ impl Heap {
                 k.sweep_max_us = k.sweep_max_us.max(us);
             }
         }
-        if class == SourceClass::HeapOther && got.pages > 0 {
-            let mut st = i.lock();
-            st.counters.harvest_calls += 1;
-            st.counters.harvest_runs += got.runs;
-            st.counters.harvest_pages += got.pages;
-        }
-        got.pages
     }
 
     /// WP-M20a: a texture `id` was made whose source starts at `at` and
@@ -1339,8 +1315,7 @@ impl Space for WinSpace {
     }
 
     fn is_large(&self, at: u64) -> bool {
-        let pools = LARGE_POOLS.read().unwrap_or_else(|e| e.into_inner());
-        pools.iter().any(|&(b, l)| at >= b && at - b < l)
+        large::holds(at)
     }
 
     fn print(&self, at: u64) -> u128 {
@@ -1450,32 +1425,6 @@ pub(crate) fn global() -> &'static Heap {
         }
         heap
     })
-}
-
-/// The title's pools in 2 MiB pages of the host's, `(base, len)`.
-static LARGE_POOLS: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
-
-/// xmem reserved `[at, at + len)` for the title in 2 MiB pages, which the
-/// kernel write-watches 2 MiB at a time (`VICTORY_TITLE_LARGE_PAGES`).
-pub(crate) fn large_pool(at: u64, len: u64) {
-    let mut pools = LARGE_POOLS.write().unwrap_or_else(|e| e.into_inner());
-    pools.push((at, len));
-}
-
-/// The title is about to release the pool at `at`: nothing reads it again.
-pub(crate) fn large_pool_gone(at: u64) {
-    let mut pools = LARGE_POOLS.write().unwrap_or_else(|e| e.into_inner());
-    let Some(k) = pools.iter().position(|p| p.0 == at) else {
-        return;
-    };
-    let (_, len) = pools.swap_remove(k);
-    drop(pools);
-    if let Some(h) = GLOBAL.get() {
-        h.inner
-            .prints
-            .lock()
-            .retain(|&p, _| p < at || p - at >= len);
-    }
 }
 
 /// Call site (`XMemAllocDefault`, `create_heap`, `allocate_upload`): under
