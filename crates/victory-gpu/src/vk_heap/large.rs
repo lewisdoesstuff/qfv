@@ -18,12 +18,6 @@ use super::{GLOBAL, HarvestStep, Heap, Relaxed};
 
 /// The host's large pages.
 const LARGE: u64 = 2 << 20;
-/// A texture here is hot for this many passes at most. A hot one is hashed on
-/// the title's submitting thread at every pass, where the write watch answers
-/// for nearly nothing: with the usual 120 that thread spent 0.2 ms a frame
-/// (runs 2771, 2773). A write to one that has cooled is the sweep's to find,
-/// as for any cold texture.
-pub(super) const HOT_PASSES: u64 = 16;
 /// Looked at in one go (some microseconds).
 const CHUNK: u64 = 64 << 10;
 
@@ -140,7 +134,7 @@ impl Heap {
         let i = &*self.inner;
         let class = SourceClass::TitleLarge;
         let began = Instant::now();
-        let hot_until = seq + i.hot_len.load(Relaxed).min(HOT_PASSES);
+        let hot_until = seq + i.hot_len.load(Relaxed);
         let mut got = HarvestStep::default();
         let mut found = Vec::new();
         for p in pieces {

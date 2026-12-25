@@ -1151,11 +1151,7 @@ impl Heap {
             },
         };
         // Hot from the start: the title fills a texture soon after making it.
-        let mut hot = i.hot_len.load(Relaxed);
-        if class == SourceClass::TitleLarge {
-            hot = hot.min(large::HOT_PASSES);
-        }
-        let hot_until = i.seq.load(Relaxed) + hot;
+        let hot_until = i.seq.load(Relaxed) + i.hot_len.load(Relaxed);
         if class == SourceClass::TitleLarge {
             let mut held = i.prints.lock();
             self.forget_prints(&mut held.pages, id);
