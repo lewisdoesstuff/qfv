@@ -6,8 +6,9 @@
 //! fit the processor's second-level TLB: it holds 2,048 entries, 8 MiB at
 //! 4 KiB a page, and the title's samples spread over 26,000 pages of the two
 //! pools and only ~660 stretches of 2 MiB. Here the host gives what was asked.
-//! City walk, one exe with it off and on (runs 2758, 2754), at equal draws:
-//! 21.6 +-3.4 thread-ms and 1.5 +-0.35 ms (p50) less a frame.
+//! City walk, four runs with it against three without: 15 +-3 thread-ms and
+//! 1.1 +-0.25 ms (p50) less a frame. In the drive and in the house the frame
+//! time is the same and the processor time ~8 thread-ms less (one run each).
 //!
 //! Such memory is locked and always committed, so it is taken only for a pool
 //! whose size is a whole number of 2 MiB pages, and never for write-combined
