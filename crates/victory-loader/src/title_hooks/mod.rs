@@ -34,6 +34,7 @@ mod population;
 mod series_s_lod;
 mod settings_tier;
 mod shared_table_race;
+mod stream_late;
 mod visual_tier;
 pub mod vram_budget;
 pub mod wave_shadow;
@@ -79,6 +80,7 @@ pub struct Hook {
 
 /// Every hook, in the order in which they are planned.
 pub const HOOKS: &[&Hook] = &[
+    &stream_late::HOOK,
     &wave_shadow::HOOK,
     &ctx_clear::HOOK,
     &insertq::HOOK,

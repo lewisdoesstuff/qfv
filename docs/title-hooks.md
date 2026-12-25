@@ -20,6 +20,32 @@ frame over all threads; 12 are 1 ms of a frame on a 5600X.
 | `VICTORY_HOOK_TLS_INLINE` | The title's 53,246 reads of its thread-local storage take one load each, not a call to a thunk of ours | the thunks took 0.64 thread-ms at the house (kernel trace): about the most it can win. No frame-time gain was shown |
 | `VICTORY_HOOK_INSERTQ` | 19 SSE4a instructions run without an exception each | not needed on AMD, where it changes nothing. Not measured on Intel: there it rests on its unit tests |
 
+### Streaming: textures and world in time
+
+`VICTORY_HOOK_STREAM_LATE` is **on by default** and switched like the parity
+hooks. It is no gain in speed: on six cores it gives frame rate for detail.
+
+One thread of the title places all that was read from the disk, and once in each
+pass over that work it asks for the levels that textures lack. It runs below
+normal, under the title's job threads. In a drive on a 5600X they leave it no
+processor, and its passes take up to 1 to 3 s. Roads and houses stay coarse for
+as long. The hook lets a pass that has taken 60 ms go on at the level of the job
+threads. Where a processor is free, no pass is that late and nothing changes.
+
+Daytime city drive, 4K, 5600X and RTX 5070 Ti, by laps in one run (6 laps off, 2
+on):
+
+| | Off | On |
+|---|---|---|
+| A texture waits for the end of a pass, on average | 230 ms | 86 ms |
+| Texture level sets that came in, a lap | 76,000 | 128,000 |
+| Draws a frame | 6,810 | 8,210 |
+| Median frame | 25.7 ms | 32.1 ms |
+| p99 | 62.8 ms | 61.0 ms |
+
+About 4 of the 6 ms are the world that is drawn now and was missing before (2.8
+ms for 1,000 draws, from the laps without the hook alone).
+
 ### Fixes: a race of the title's own
 
 On by default and switched like the parity hooks.

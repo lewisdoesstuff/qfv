@@ -173,15 +173,15 @@ pub fn w27b_ds_opt() -> bool {
     toggled!("VICTORY_VK_W27B_DS_OPT", on)
 }
 
-/// Whether `switch` is one of those `VICTORY_AB` flips, and if so whether it
-/// is on now (for crates that poll it instead of `toggled!`). `None` outside
-/// diagnostics builds.
+/// Whether `switch` is one of those `VICTORY_AB` or `VICTORY_BENCH_AB` flips,
+/// and if so whether it is on now (for crates that poll it instead of
+/// `toggled!`; as there, in release builds too).
 pub fn ab_switched(switch: &str) -> Option<bool> {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     {
         ab::pick(switch)
     }
-    #[cfg(not(all(windows, feature = "diagnostics")))]
+    #[cfg(not(windows))]
     {
         let _ = switch;
         None
