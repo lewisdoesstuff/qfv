@@ -78,7 +78,13 @@ jobs:
       - name: Build runtime (release-thin, x86-64-v3 + PGO)
         env:
           RUSTFLAGS: ${{ env.PGO_RUSTFLAGS }}
-        run: cargo build --profile release-thin -p victory --locked
+        # --target is part of the functions' names in the profile, which is
+        # captured from a cross-compiled exe. Without it nothing matches.
+        run: cargo build --profile release-thin -p victory --locked --target x86_64-pc-windows-msvc
+      - name: Check that the PGO profile is this build's
+        if: env.PGO_PATH != ''
+        shell: pwsh
+        run: cargo xtask pgo-check $env:PGO_PATH target/x86_64-pc-windows-msvc/release-thin/victory.pdb
       - name: Remove temporary PGO profile
         if: always() && env.PGO_PATH != ''
         shell: pwsh
@@ -137,7 +143,7 @@ jobs:
           $diagDir = "dist/qfv-$tag-windows-x64-diag"
           New-Item -ItemType Directory -Force -Path $relDir, $diagDir | Out-Null
 
-          Copy-Item target/release-thin/victory.exe $relDir/
+          Copy-Item target/x86_64-pc-windows-msvc/release-thin/victory.exe $relDir/
           Copy-Item apps/victory-launcher/target/release/victory-launcher.exe $relDir/
           Copy-Item bindings.ini, README.md, CREDITS.md, LICENSE $relDir/
           if ($env:SHADER_PRESETS_DIR -and (Test-Path $env:SHADER_PRESETS_DIR)) {

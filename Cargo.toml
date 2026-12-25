@@ -7,6 +7,9 @@ members = ["crates/*", "apps/*", "xtask"]
 exclude = ["tests/fixtures", "apps/victory-launcher"]
 
 [workspace.package]
+# The app's and the launcher's. The crates under crates/ stay at 0.0.0: a
+# crate's version is part of its functions' names, and a PGO profile is matched
+# by name, so a bump would lose the profile (xtask/src/pgo.rs).
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.98"

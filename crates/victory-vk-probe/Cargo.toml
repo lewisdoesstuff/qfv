@@ -1,7 +1,7 @@
 [package]
 name = "victory-vk-probe"
 description = "M0 go/no-go probes for a Vulkan backend on this PC's card (capabilities, shaders, recording, sparse binds, ray tracing)."
-version.workspace = true
+version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

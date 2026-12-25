@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "victory-core"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -762,18 +762,18 @@ dependencies = [
 
 [[package]]
 name = "victory-decode"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "victory-formats",
 ]
 
 [[package]]
 name = "victory-formats"
-version = "0.3.0"
+version = "0.0.0"
 
 [[package]]
 name = "victory-game"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "memchr",
  "zlib-rs",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "victory-gpu"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "victory-hle"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "libdeflater",
  "opus-pure",
@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "victory-loader"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "victory-mem"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "loom",
  "windows-sys",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "victory-pe"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "object",
  "thiserror",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "victory-pipeline"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "victory-shader"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "ash",
  "blake3",
@@ -876,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "victory-shader-abi"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "blake3",
  "victory-shader",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "victory-shader-dll"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "victory-shader",
  "victory-shader-abi",
@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "victory-vk"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "ash",
  "blake3",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "victory-vk-probe"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "ash",
  "windows-sys",

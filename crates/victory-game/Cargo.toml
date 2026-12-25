@@ -1,7 +1,7 @@
 [package]
 name = "victory-game"
 description = "Everything specific to the title: its containers, build identities, patches."
-version.workspace = true
+version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

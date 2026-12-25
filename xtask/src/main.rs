@@ -1,5 +1,6 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
+mod pgo;
 mod policy;
 
 use std::path::{Path, PathBuf};
@@ -26,12 +27,20 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
+    /// Fail when a PGO profile is not one of the build it was used for.
+    PgoCheck {
+        /// The merged profile (`.profdata`).
+        profile: PathBuf,
+        /// The PDB of the exe that was built with it.
+        pdb: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
+        Cmd::PgoCheck { profile, pdb } => pgo::check(&profile, &pdb),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])
