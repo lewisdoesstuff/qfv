@@ -7,6 +7,7 @@ use rune::{Env, Runtime};
 use crate::app::{App, Tab};
 use crate::config::{FpsCap, PresentMode};
 use crate::graphics::GraphicsPreset;
+use crate::lock_pages::{Outcome, State};
 use crate::{MIN_SIZE, SIZE, scenes, ui};
 
 fn window_of(app: App, size: (f32, f32)) -> Runtime<App> {
@@ -281,6 +282,72 @@ fn the_output_and_the_defaults_fold() {
     rt.click("defaults-head");
     rest(&mut rt);
     assert!(rt.state.defaults_open);
+}
+
+#[test]
+fn large_pages_show_their_state_and_ask_only_on_a_press() {
+    let shows = |rt: &Runtime<App>| {
+        (
+            rt.find("large-pages-badge").is_some(),
+            rt.find("large-pages-enable").is_some(),
+        )
+    };
+    let tall = |app: App| {
+        let mut rt = window_of(app, (SIZE.0, 2400.0));
+        rest(&mut rt);
+        rt
+    };
+    // Held: a badge and nothing to press, also when the environment has it off.
+    let mut app = scene("advanced");
+    assert_eq!(app.lock_pages, State::Held);
+    app.s.extra_env = "VICTORY_TITLE_LARGE_PAGES=0".into();
+    assert_eq!(shows(&tall(scene("advanced"))), (true, false));
+    assert_eq!(shows(&tall(app)), (true, false));
+
+    // Missing: nothing is asked for until the button is pressed.
+    let mut rt = tall(scene("advanced-large-pages"));
+    assert_eq!(rt.state.lock_pages, State::Missing);
+    assert_eq!(shows(&rt), (false, true));
+    rt.click("large-pages-enable");
+    rest(&mut rt);
+    assert_eq!(rt.state.lock_pages, State::Asking);
+    assert_eq!(shows(&rt), (false, true));
+
+    // Refused: the button is back, and no message.
+    let mut app = scene("advanced-large-pages");
+    app.enable_large_pages();
+    app.finish_large_pages(Outcome::Declined);
+    let mut rt = tall(app);
+    assert_eq!(shows(&rt), (false, true));
+    assert!(rt.find("banner").is_none());
+    rt.click("large-pages-enable");
+    assert_eq!(rt.state.lock_pages, State::Asking);
+
+    // Granted: a word on signing out.
+    let rt = tall(scene("advanced-sign-out"));
+    assert_eq!(rt.state.lock_pages, State::SignOut);
+    assert_eq!(shows(&rt), (true, false));
+    assert!(rt.find("banner").is_some());
+}
+
+#[test]
+fn the_streaming_boost_and_the_fault_dump_are_opt_in() {
+    let mut rt = tall_window("advanced");
+    rest(&mut rt);
+    assert!(!rt.state.s.stream_boost && !rt.state.s.fault_dump);
+    assert!(rt.find("fault-dump-file").is_none());
+    let preset = rt.state.s.graphics_preset();
+    rt.click("stream-boost-switch");
+    rest(&mut rt);
+    rt.click("fault-dump-switch");
+    rest(&mut rt);
+    assert!(rt.state.s.stream_boost && rt.state.s.fault_dump);
+    assert!(rt.find("fault-dump-file").is_some());
+    // Neither is part of a graphics preset.
+    assert_eq!(rt.state.s.graphics_preset(), preset);
+    rt.click("stream-boost-switch");
+    rest(&mut rt);
+    assert!(!rt.state.s.stream_boost && rt.state.s.fault_dump);
 }
 
 #[test]

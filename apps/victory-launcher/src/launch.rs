@@ -154,6 +154,14 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     if !s.generic_hid_pads {
         set(&mut env, "VICTORY_GENERIC_PADS", "0");
     }
+    // Opt-ins, off in the engine too: unset unless chosen.
+    if s.stream_boost {
+        set(&mut env, "VICTORY_HOOK_STREAM_LATE", "1");
+    }
+    if s.fault_dump {
+        let file = fault_dump(s).to_string_lossy().into_owned();
+        set(&mut env, "VICTORY_VK_FAULT_DUMP", file);
+    }
     set(
         &mut env,
         "VICTORY_VK_HW_RT",
@@ -403,6 +411,20 @@ pub fn data_dir(s: &Settings) -> Option<PathBuf> {
     dir_or_default(&s.data_dir, "data")
 }
 
+/// The logs folder, in the data folder (beside the launcher without one).
+pub fn logs_dir(s: &Settings) -> PathBuf {
+    data_dir(s)
+        .unwrap_or_else(crate::config::exe_dir)
+        .join("logs")
+}
+
+/// Where a GPU crash's report goes with [`Settings::fault_dump`]. Absolute:
+/// the game runs in another folder than the launcher.
+pub fn fault_dump(s: &Settings) -> PathBuf {
+    let file = logs_dir(s).join("vk-fault.bin");
+    std::path::absolute(&file).unwrap_or(file)
+}
+
 fn dir_or_default(chosen: &str, name: &str) -> Option<PathBuf> {
     let chosen = chosen.trim();
     if !chosen.is_empty() {
@@ -472,6 +494,8 @@ mod tests {
             "VICTORY_DLSS_PRESET",
             "VICTORY_FPS_LIMIT",
             "VICTORY_GENERIC_PADS",
+            "VICTORY_HOOK_STREAM_LATE",
+            "VICTORY_VK_FAULT_DUMP",
         ] {
             assert!(!keys.contains(&own), "{own}");
         }
@@ -625,13 +649,15 @@ mod tests {
     }
 
     /// Set only when chosen. `VICTORY_VSYNC` never is: the present mode says it.
-    const NEW_SWITCHES: [&str; 6] = [
+    const NEW_SWITCHES: [&str; 8] = [
         "VICTORY_DLSS",
         "VICTORY_DLSS_MODE",
         "VICTORY_DLSS_PRESET",
         "VICTORY_VSYNC",
         "VICTORY_FPS_LIMIT",
         "VICTORY_GENERIC_PADS",
+        "VICTORY_HOOK_STREAM_LATE",
+        "VICTORY_VK_FAULT_DUMP",
     ];
 
     #[test]
@@ -818,6 +844,48 @@ mod tests {
         let env = environment(&s, 12);
         assert_eq!(get(&env, "VICTORY_FPS_LIMIT"), Some("75"));
         assert_eq!(get(&env, "VICTORY_GENERIC_PADS"), Some("1"));
+    }
+
+    #[test]
+    fn the_streaming_boost_and_the_fault_dump_are_set_only_when_chosen() {
+        let s = Settings {
+            data_dir: r"D:\victory\data".into(),
+            stream_boost: true,
+            ..Settings::default()
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_HOOK_STREAM_LATE"), Some("1"));
+        assert_eq!(get(&env, "VICTORY_VK_FAULT_DUMP"), None);
+        let s = Settings {
+            stream_boost: false,
+            fault_dump: true,
+            ..s
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_HOOK_STREAM_LATE"), None);
+        // Beside the game's log.
+        #[cfg(windows)]
+        assert_eq!(
+            get(&env, "VICTORY_VK_FAULT_DUMP"),
+            Some(r"D:\victory\data\logs\vk-fault.bin")
+        );
+        // Without a data folder of their own, and with a relative one: always
+        // a whole path.
+        for data_dir in ["", "data"] {
+            let s = Settings {
+                data_dir: data_dir.into(),
+                ..s.clone()
+            };
+            assert!(fault_dump(&s).is_absolute(), "{data_dir:?}");
+        }
+        // The user's extras still win.
+        let s = Settings {
+            stream_boost: true,
+            extra_env: "VICTORY_HOOK_STREAM_LATE=0".into(),
+            ..s
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_HOOK_STREAM_LATE"), Some("0"));
     }
 
     #[test]

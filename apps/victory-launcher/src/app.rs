@@ -5,7 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{TextEdit, Tx};
@@ -18,6 +18,7 @@ use crate::config::{self, Settings, ShaderMode};
 use crate::dlss::{self, DlssFrameGen};
 use crate::game_settings;
 use crate::launch;
+use crate::lock_pages;
 use crate::preset;
 use crate::process::{self, Output, Running};
 use crate::progress;
@@ -209,6 +210,12 @@ pub struct App {
     /// The Resizable BAR check's verdict, once its thread has answered.
     pub bar: Option<bar::Verdict>,
     bar_rx: Option<Receiver<bar::Verdict>>,
+    /// The "Lock pages in memory" right, for the game's 2 MiB pages.
+    pub lock_pages: lock_pages::State,
+    /// This Windows sign-in (`lock_pages::Token::session`).
+    session: String,
+    /// The answer of the run as administrator, while it is waited for.
+    lock_pages_rx: Option<Receiver<lock_pages::Outcome>>,
     /// `victory warm --status` for the game as Play would start it.
     check: cache_check::Checker,
     /// The check's answer as the window shows it.
@@ -258,6 +265,9 @@ impl App {
         };
         let mut app = App::with(s, launcher_dir, settings_path);
         app.message = message;
+        let token = lock_pages::read_token();
+        app.lock_pages = lock_pages::State::at_start(token.as_ref(), &app.s.lock_pages_session);
+        app.session = token.map(|t| t.session).unwrap_or_default();
         if !preset::has_shipped_preset(&app.launcher_dir)
             && app.s.preset == config::Preset::PrologueEarlyOpenWorld
         {
@@ -309,6 +319,9 @@ impl App {
             dlss_error: None,
             bar: None,
             bar_rx: None,
+            lock_pages: lock_pages::State::Unknown,
+            session: String::new(),
+            lock_pages_rx: None,
             check: cache_check::Checker::default(),
             cache: None,
             cache_checking: false,
@@ -351,6 +364,47 @@ impl App {
             wake();
         });
         rx
+    }
+
+    /// "Enable Large Pages (Admin)": Windows asks for an administrator, and
+    /// the launcher, started once as one, gives this account the right. The
+    /// only way there: nothing does it by itself.
+    pub fn enable_large_pages(&mut self) {
+        if self.lock_pages != lock_pages::State::Missing {
+            return;
+        }
+        self.lock_pages = lock_pages::State::Asking;
+        if self.fixture {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (wake, window) = (self.notifier(), lock_pages::foreground());
+        std::thread::spawn(move || {
+            let _ = tx.send(lock_pages::ask(window));
+            wake();
+        });
+        self.lock_pages_rx = Some(rx);
+    }
+
+    /// The run as administrator has answered.
+    pub fn finish_large_pages(&mut self, outcome: lock_pages::Outcome) {
+        self.lock_pages = outcome.state();
+        if outcome == lock_pages::Outcome::Granted {
+            // Known at the next start too, until the user has signed out.
+            self.s.lock_pages_session = self.session.clone();
+            self.save_now();
+        }
+        if let Some((ok, text)) = outcome.message() {
+            self.say(if ok { Tone::Success } else { Tone::Error }, text);
+        }
+    }
+
+    /// The extra environment turns the game's 2 MiB pages off.
+    pub fn large_pages_overridden(&self) -> bool {
+        launch::parse_overrides(&self.s.extra_env)
+            .0
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("VICTORY_TITLE_LARGE_PAGES") && v == "0")
     }
 
     pub fn say(&mut self, tone: Tone, text: impl Into<String>) {
@@ -562,9 +616,7 @@ impl App {
     }
 
     fn logs_dir(&self) -> PathBuf {
-        launch::data_dir(&self.s)
-            .unwrap_or_else(|| self.launcher_dir.clone())
-            .join("logs")
+        launch::logs_dir(&self.s)
     }
 
     /// The exe and its folder, checked, with `victory.toml` there in step.
@@ -971,6 +1023,13 @@ impl App {
         }
     }
 
+    /// The GPU fault dump that the game started at `started` has left.
+    fn new_fault_dump(&self, started: Instant) -> Option<PathBuf> {
+        let file = launch::fault_dump(&self.s);
+        let age = file.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+        (self.s.fault_dump && age <= started.elapsed()).then_some(file)
+    }
+
     /// The dock's Stop: ends the game.
     pub fn stop_game(&mut self) {
         if let Some(mut game) = self.game.take() {
@@ -1014,6 +1073,18 @@ impl App {
             }
             self.bar = Some(v);
             changed = true;
+        }
+        if let Some(rx) = &self.lock_pages_rx {
+            let answer = match rx.try_recv() {
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(lock_pages::Outcome::NoAnswer),
+                Ok(o) => Some(o),
+            };
+            if let Some(outcome) = answer {
+                self.lock_pages_rx = None;
+                self.finish_large_pages(outcome);
+                changed = true;
+            }
         }
         while let Ok((which, path)) = self.picks.1.try_recv() {
             self.set_path(which, path);
@@ -1141,14 +1212,15 @@ impl App {
             if status.success() {
                 self.say(Tone::Info, format!("Game closed after {}.", clock(secs)));
             } else {
-                self.say(
-                    Tone::Error,
-                    format!(
-                        "Game exited ({status}) after {}. Log: {}",
-                        clock(secs),
-                        game.log.display()
-                    ),
+                let mut text = format!(
+                    "Game exited ({status}) after {}. Log: {}",
+                    clock(secs),
+                    game.log.display()
                 );
+                if let Some(dump) = self.new_fault_dump(game.started) {
+                    text += &format!(" GPU fault dump: {}", dump.display());
+                }
+                self.say(Tone::Error, text);
             }
         }
         changed |= self.publish_cache();
@@ -1298,6 +1370,15 @@ impl App {
                 .unwrap_or_default(),
             PathField::List => String::new(),
         }
+    }
+
+    /// Where the GPU fault dump goes, as the window shows it.
+    pub fn fault_dump_shown(&self) -> String {
+        if self.fixture {
+            // Not this PC's folders in a snapshot.
+            return r"C:\Users\player\AppData\Local\victory\data\logs\vk-fault.bin".into();
+        }
+        launch::fault_dump(&self.s).display().to_string()
     }
 
     /// "Copy Launch Command": the PowerShell line that starts the game as
@@ -1630,6 +1711,54 @@ mod tests {
         );
         assert_eq!(app.launch_label(), "Stopping...");
         assert!(!app.launch_enabled());
+    }
+
+    #[test]
+    fn a_grant_is_kept_until_the_next_sign_in() {
+        use lock_pages::{Outcome, State};
+        let mut app = App::fixture();
+        app.session = "0:1".into();
+        // Nothing to ask for unless the right is known to be missing.
+        for state in [State::Unknown, State::Held, State::SignOut] {
+            app.lock_pages = state;
+            app.enable_large_pages();
+            assert_eq!(app.lock_pages, state);
+        }
+        // Said no, or it failed: the button is back.
+        for (outcome, says) in [(Outcome::Declined, false), (Outcome::Windows(5), true)] {
+            app.lock_pages = State::Missing;
+            app.message = None;
+            app.enable_large_pages();
+            assert_eq!(app.lock_pages, State::Asking);
+            assert!(app.lock_pages_rx.is_none(), "a fixture starts nothing");
+            app.finish_large_pages(outcome);
+            assert_eq!(app.lock_pages, State::Missing);
+            assert_eq!(app.s.lock_pages_session, "");
+            assert_eq!(app.message.is_some(), says);
+        }
+        app.enable_large_pages();
+        app.finish_large_pages(Outcome::Granted);
+        assert_eq!(app.lock_pages, State::SignOut);
+        assert_eq!(app.s.lock_pages_session, "0:1");
+        assert!(
+            app.message
+                .as_ref()
+                .is_some_and(|m| m.tone == Tone::Success)
+        );
+    }
+
+    #[test]
+    fn the_extra_environment_can_turn_large_pages_off() {
+        let mut app = App::fixture();
+        for (text, off) in [
+            ("", false),
+            ("VICTORY_TITLE_LARGE_PAGES=1", false),
+            ("# VICTORY_TITLE_LARGE_PAGES=0", false),
+            ("VICTORY_TITLE_LARGE_PAGES=0", true),
+        ] {
+            app.s.extra_env = text.into();
+            assert_eq!(app.large_pages_overridden(), off, "{text}");
+        }
     }
 
     #[test]

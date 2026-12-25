@@ -10,6 +10,9 @@
 //! `VICTORY_OUTPUT`, `VICTORY_RENDER_SCALE`, ...) and the game's own
 //! `settings.xml`, patched before a launch (`game_settings`).
 //!
+//! `--grant-lock-pages <SID>` (`lock_pages`) opens no window: it is how the
+//! launcher starts itself as administrator, once, when the user asks for it.
+//!
 //! The window is drawn with Rune (anomalyco/rune): `ui` lays it out, and
 //! `stage` lights it (`VICTORY_LAUNCHER_FX=0` draws it plain).
 
@@ -24,6 +27,7 @@ mod dlss;
 mod game_settings;
 mod graphics;
 mod launch;
+mod lock_pages;
 mod preset;
 mod process;
 mod progress;
@@ -60,6 +64,15 @@ fn spec() -> rune::AppSpec<app::App> {
 
 #[cfg(windows)]
 fn main() {
+    // The run as administrator that the large pages button asks for: no window.
+    let outcome = match lock_pages::parse_args(std::env::args_os().skip(1)) {
+        lock_pages::Request::None => None,
+        lock_pages::Request::Grant(sid) => Some(lock_pages::run_elevated(sid)),
+        lock_pages::Request::Bad => Some(lock_pages::Outcome::BadArguments),
+    };
+    if let Some(outcome) = outcome {
+        std::process::exit(outcome.exit_code() as i32);
+    }
     rune::App::new(spec())
         .compositor(stage::Stage::default())
         .color_scheme(rune::ColorScheme::Dark)

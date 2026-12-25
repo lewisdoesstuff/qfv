@@ -16,6 +16,7 @@ use crate::config::{self, FpsLimit, HdrMode, Resolution, ShaderMode};
 use crate::dlss::{DlssFrameGen, DlssMode};
 use crate::game_settings;
 use crate::graphics::GraphicsPreset;
+use crate::lock_pages;
 use crate::preset;
 use crate::progress;
 
@@ -38,6 +39,8 @@ pub const ALL: &[(&str, fn(&mut App))] = &[
     ("controls", controls),
     ("advanced", advanced),
     ("advanced-open", advanced_open),
+    ("advanced-large-pages", advanced_large_pages),
+    ("advanced-sign-out", advanced_sign_out),
     ("error", error),
     ("plain", plain),
     ("intro", intro),
@@ -54,6 +57,7 @@ pub fn ready() -> App {
         name: "GeForce RTX 5070 Ti".into(),
         visible: 16 << 30,
     });
+    app.lock_pages = lock_pages::State::Held;
     app.cache = Some(cache_check::Status::Fresh);
     app.facts = Facts {
         game: config::GameCheck {
@@ -300,6 +304,21 @@ fn advanced(s: &mut App) {
 fn advanced_open(s: &mut App) {
     advanced(s);
     s.defaults_open = true;
+}
+
+/// The account does not have the right yet; both opt-ins on.
+fn advanced_large_pages(s: &mut App) {
+    *s = ready();
+    s.tab = Tab::Advanced;
+    s.lock_pages = lock_pages::State::Missing;
+    s.s.stream_boost = true;
+    s.s.fault_dump = true;
+}
+
+/// The right was just given.
+fn advanced_sign_out(s: &mut App) {
+    advanced_large_pages(s);
+    s.finish_large_pages(lock_pages::Outcome::Granted);
 }
 
 fn error(s: &mut App) {

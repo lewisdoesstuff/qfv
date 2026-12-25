@@ -63,7 +63,20 @@ bytemuck = "1.25"
 rfd = { version = "0.18.0", default-features = false }
 # Resizable BAR / Above 4G Decoding check (`bar`): the card's PCI memory
 # ranges through Configuration Manager.
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation"] }
+# Also the "Lock pages in memory" right (`lock_pages`): our own token, one
+# start of ourselves as administrator, and the local security policy.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 # The same check's driver view: Vulkan's memory heaps (the loader is loaded
 # at run time; no build-time Vulkan SDK).
 ash = "0.38.0"
