@@ -428,7 +428,7 @@ mod tests {
     fn title_of(copy: usize, block: usize, clean: usize) -> MutexGuard<'static, ()> {
         static ONE: Mutex<()> = Mutex::new(());
         let guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut code = vec![0xCCu8; COPY + 16 - BLOCK];
+        let mut code = vec![0xCCu8; CLEAN + 16 - BLOCK];
         for (at, to) in [(COPY, copy), (BLOCK, block), (CLEAN, clean)] {
             let at = at - BLOCK;
             code[at..at + 14].copy_from_slice(&super::super::plan::far_jump(to));
@@ -648,6 +648,8 @@ mod tests {
     /// free the lock that it does not have.
     #[test]
     fn serial_nobody_waits_for_ever() {
+        // Its counts are not the race's above.
+        let _one = title_of(0, 0, 0);
         let lock = AtomicBool::new(false);
         let holder = Held::take(&lock, PATIENCE).unwrap();
         let gave_up = GAVE_UP.load(Relaxed);
