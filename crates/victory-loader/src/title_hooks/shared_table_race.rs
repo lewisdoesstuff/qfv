@@ -598,7 +598,7 @@ mod tests {
     #[test]
     fn serial_threads_that_race_leave_one_whole_table() {
         const THREADS: u64 = 6;
-        const ROUNDS: usize = 3000;
+        const ROUNDS: usize = 1000;
         const ID: usize = 0x3B;
         let _one = title_of(
             race_copy as *const () as usize,

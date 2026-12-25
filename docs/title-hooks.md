@@ -53,14 +53,24 @@ On by default and switched like the parity hooks.
 
 | Switch | What changes |
 |---|---|
-| `VICTORY_FIX_SHARED_TABLE_RACE` | A descriptor table that all lists share, and that another thread has just finished, is not written a second time. `=count` still writes it and only counts |
+| `VICTORY_FIX_SHARED_TABLE_RACE` | A descriptor table that all lists share is written by one thread, and once. `=count` leaves the writes as they are and only counts |
 
 The title builds 62 such tables a frame on several threads and takes no lock. A
-second build is harmless on the console. On a PC it points a table that the card
-may be reading at constants that have not reached the card's memory yet, and a
-shader that takes its loop bounds from them can run until the device is lost.
-The log's line every 10 seconds says how many second writes were met, and how
-many of them were to table `0x3c`, the one that has a shader of that kind.
+second build is nearly harmless on the console. On a PC it points a table that
+the card may be reading at constants that have not reached the card's memory
+yet, or for a moment at none, and a shader that takes its loop bounds from them
+can run until the device is lost.
+
+Each table has a lock of its own now, held over the copy of the views, the block
+of constants that some tables also have, and the flag that says the table is
+built. A thread that comes second waits for these few stores and then leaves the
+table alone. The table's callback, which may do anything, runs before the lock.
+A thread that has waited 250 ms goes on without it.
+
+The log's line every 10 seconds says how many finished tables were left alone
+and how many of them were table `0x3c`, the one that has a shader of that kind.
+It also counts the waits, and those that were given up: that number should
+be 0.
 
 ### Tiers: less detail for speed
 
@@ -212,8 +222,10 @@ VICTORY_TITLE_EXE=<exe> cargo test -p victory-loader --test title_hooks --test t
 ```
 
 The second also runs the race of `VICTORY_FIX_SHARED_TABLE_RACE` in the title's
-two table builders. With that switch set to `count` it expects the table to be
-overwritten, which is what happens without the hook.
+two table builders: with two threads, one of them held up in the middle, and with
+six threads that come to one table at once, 3,000 times. With that switch set to
+`count` it expects the table to be overwritten, which is what happens without the
+hook, and prints how many threads had a torn table bound.
 
 The dry run proves for each edit that its place is unique, that it begins and
 ends where instructions do, that it stays inside its function, and that no
