@@ -375,6 +375,16 @@ pub struct Settings {
     /// (`VICTORY_GENERIC_PADS=0` turns it off).
     #[serde(default = "yes")]
     pub generic_hid_pads: bool,
+    /// `VICTORY_HOOK_STREAM_LATE=1`: the title's streaming thread is not left
+    /// waiting behind its other work. Off by default: on six cores it costs
+    /// frame rate.
+    pub stream_boost: bool,
+    /// `VICTORY_VK_FAULT_DUMP`: the driver's report of a GPU crash, saved in
+    /// the logs folder.
+    pub fault_dump: bool,
+    /// The sign-in in which the launcher gave the account the "Lock pages in
+    /// memory" right (`lock_pages`); empty: never.
+    pub lock_pages_session: String,
     /// Vulkan compile threads; 0 = automatic.
     pub compile_threads: u32,
     /// `KEY=VALUE` lines applied last (they win over every default).
@@ -423,6 +433,9 @@ impl Default for Settings {
             hdr: HdrMode::Auto,
             fps_limit: FpsLimit::default(),
             generic_hid_pads: true,
+            stream_boost: false,
+            fault_dump: false,
+            lock_pages_session: String::new(),
             compile_threads: 0,
             extra_env: String::new(),
             auto_prepare: true,
@@ -658,6 +671,9 @@ mod tests {
             hdr: HdrMode::Off,
             fps_limit: FpsLimit::Fps90,
             generic_hid_pads: false,
+            stream_boost: true,
+            fault_dump: true,
+            lock_pages_session: "0:3e7a1".into(),
             compile_threads: 7,
             extra_env: "VICTORY_X=1\n# note\nVICTORY_Y = two words\n".into(),
             auto_prepare: false,
@@ -741,6 +757,9 @@ mod tests {
         assert_eq!(s.present, PresentMode::Immediate);
         assert_eq!(s.fps_limit, FpsLimit::Uncapped);
         assert!(s.generic_hid_pads);
+        // The v0.4.0 opt-ins.
+        assert!(!s.stream_boost && !s.fault_dump);
+        assert_eq!(s.lock_pages_session, "");
         // Shaders are prepared before Play unless turned off.
         assert!(s.auto_prepare);
         assert_eq!(s.graphics, Graphics::default());

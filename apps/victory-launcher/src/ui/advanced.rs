@@ -1,6 +1,7 @@
 //! The Advanced tab: where things are (game, `victory.exe`, cache, data),
-//! shader compile threads, extra environment, the DLSS files, and the tools
-//! (copy the launch command, open the cache and the log).
+//! large pages and texture streaming, shader compile threads, GPU fault dumps,
+//! extra environment, the DLSS files, and the tools (copy the launch command,
+//! open the cache and the log).
 
 use rune::{Color, Cursor, El, Spring, col, row, spacer, text};
 use rune_kit::{TextArea, TextAreaMetrics, TextInput};
@@ -10,19 +11,22 @@ use crate::bar;
 use crate::config;
 use crate::dlss;
 use crate::launch;
+use crate::lock_pages::State;
 use crate::theme::{mat, mk, ty};
 
 use super::icons;
 use super::widgets::{
     self, Btn, Look, Range, act, badge, button, check_badge, note, path_line, section, setting,
-    slab, slider,
+    slab, slider, toggle_row,
 };
 
 pub fn page(s: &App, l: &Look, width: f32) -> El {
     col()
         .gap(18.0)
         .child(paths(s, l, width))
+        .child(performance(s, l))
         .child(compile(s, l))
+        .child(diagnostics(s, l))
         .child(environment(s, l))
         .child(dlss_files(s, l))
         .child(defaults(s, l))
@@ -140,6 +144,72 @@ fn paths(s: &App, l: &Look, width: f32) -> El {
         ),
     ];
     section(l, "paths", "Paths", None, rows)
+}
+
+/// What makes the game faster, or trades speed for detail.
+fn performance(s: &App, l: &Look) -> El {
+    let rows = vec![
+        large_pages(s),
+        toggle_row(
+            "stream-boost",
+            "Boost texture and road streaming",
+            "Reduces pop-in. May lower FPS on 6-core CPUs.",
+            s.s.stream_boost,
+            |s| s.s.stream_boost = !s.s.stream_boost,
+        ),
+    ];
+    section(l, "performance", "Performance", None, rows)
+}
+
+/// Whether the game gets 2 MiB pages, and the button that allows them.
+fn large_pages(s: &App) -> El {
+    const WHAT: &str = "Lowers CPU load. About 1 ms less per frame on busy city streets.";
+    let button = |name: &str, enabled: bool| {
+        act(
+            button("large-pages-enable", name, None, Btn::Neutral),
+            enabled,
+            |s: &mut App, _| s.enable_large_pages(),
+        )
+    };
+    let badge = |what: &str, tone| badge("large-pages-badge", what, tone);
+    let (desc, control) = match s.lock_pages {
+        State::Held if s.large_pages_overridden() => (
+            "Turned off by VICTORY_TITLE_LARGE_PAGES=0 under Extra environment.",
+            badge("Off", None),
+        ),
+        State::Held => (WHAT, badge("Enabled", Some(Tone::Success))),
+        State::SignOut => (
+            "Sign out of Windows and back in once to turn them on.",
+            badge("Sign-out needed", Some(Tone::Warning)),
+        ),
+        State::Missing => (
+            "Lowers CPU load. About 1 ms less per frame on busy city streets. Gives your Windows account the \"Lock pages in memory\" right, which needs an administrator once.",
+            button("Enable Large Pages (Admin)", true),
+        ),
+        State::Asking => (
+            "Approve the Windows administrator prompt.",
+            button("Waiting...", false),
+        ),
+        State::Unknown => (WHAT, badge("Couldn't check", None)),
+    };
+    setting("large-pages-row", "2 MiB large pages", desc, control)
+}
+
+fn diagnostics(s: &App, l: &Look) -> El {
+    let mut rows = vec![toggle_row(
+        "fault-dump",
+        "Save GPU fault dump on crash",
+        "Attach the file when you report a GPU crash.",
+        s.s.fault_dump,
+        |s| s.s.fault_dump = !s.s.fault_dump,
+    )];
+    if s.s.fault_dump {
+        rows.push(widgets::block(
+            "fault-dump-file-row",
+            path_line("fault-dump-file", s.fault_dump_shown()),
+        ));
+    }
+    section(l, "diagnostics", "Diagnostics", None, rows)
 }
 
 fn compile(s: &App, l: &Look) -> El {
