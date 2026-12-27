@@ -37,10 +37,6 @@
 //!   vertical scale and their 21:9 proportions instead of being stretched; the
 //!   pause map's target keeps the output size (three loads/calls repointed).
 //!   Only below 2160 lines, and not on Series S (`VICTORY_ULTRAWIDE_UI=0`: not).
-//!   The title's own 16:9 sizes below 2160 lines (1920x1080, 2560x1440, ...)
-//!   get this and the cursor's part too, and nothing else of this module:
-//!   Series X's interface is authored for 2160 lines, and a UI root of
-//!   1920x1080 draws it twice the size ([`asked_sixteen_nine`]).
 //! - **Pause map cursor.** The map's cursor, hover and waypoint clicks are
 //!   taken in the output's pixels and brought to the UI root's by a scale and
 //!   an offset (`VICTORY_ULTRAWIDE_CURSOR=0`: not). Without it the cursor
@@ -120,34 +116,6 @@ pub fn parse_size(spec: &str) -> Option<(u32, u32)> {
 /// The wide output `VICTORY_OUTPUT` asks for, if it does.
 pub fn asked() -> Option<(u32, u32)> {
     std::env::var("VICTORY_OUTPUT").ok().and_then(|s| parse(&s))
-}
-
-/// The 16:9 output below 2160 lines `VICTORY_OUTPUT` asks for, if it does:
-/// one of the title's own modes ([`crate::resolution::MODES`]). Its
-/// interface is laid out as the 4K one ([`apply`]); the aspect and the
-/// display mode table are left alone.
-pub fn asked_sixteen_nine() -> Option<(u32, u32)> {
-    let spec = std::env::var("VICTORY_OUTPUT").ok()?;
-    crate::resolution::parse_output(&spec).filter(|&(_, h)| h < 2160)
-}
-
-/// The title's own render scale just under 1.0, for an output whose
-/// interface is laid out as the 4K one. At exactly 1.0 the title takes
-/// another path (no upscale pass) and draws the frame in the UI root's
-/// pixels straight into the back buffer: with a 3840x2160 root on a
-/// 1920x1080 output only the top left quarter is seen. At 0.999 the scene is
-/// two lines and two columns short (1918x1078) and the picture is right.
-pub const UNDER_FULL_SCALE: f32 = 0.999;
-
-/// `scale` for the title's own upscaler at `output`: [`UNDER_FULL_SCALE`]
-/// in place of 1.0 where the interface's patch moves the UI root off the
-/// output size (an output below 2160 lines, the part not turned off).
-pub fn interface_scale(output: (u32, u32), scale: f32) -> f32 {
-    if output.1 < 2160 && part_enabled("UI") {
-        scale.min(UNDER_FULL_SCALE)
-    } else {
-        scale
-    }
 }
 
 /// The largest scale of the output the title's memory takes: the scene
@@ -474,24 +442,20 @@ fn stock_holds(image: &[u8], site: &Stock) -> bool {
 
 /// The groups of writes for `size`: (name, writes). The writes are made from
 /// the title's own bytes where an instruction's registers are kept (`read`
-/// gives the bytes at a place). `wide`: a shape that is not 16:9; a 16:9
-/// size gets the interface's groups alone.
+/// gives the bytes at a place).
 fn groups(
     size: (u32, u32),
-    wide: bool,
     series_s: bool,
     read: &dyn Fn(&Stock) -> Option<Vec<u8>>,
 ) -> Vec<(&'static str, Vec<Write<'static>>)> {
     let mut out: Vec<(&'static str, Vec<Write<'static>>)> = Vec::new();
-    if wide {
-        out.push((
-            "mode and aspect",
-            vec![
-                (&MODE_SLOT, mode_slot_code(size)),
-                (&ASPECT_STORE, vec![0x90; ASPECT_STORE.len]),
-            ],
-        ));
-    }
+    out.push((
+        "mode and aspect",
+        vec![
+            (&MODE_SLOT, mode_slot_code(size)),
+            (&ASPECT_STORE, vec![0x90; ASPECT_STORE.len]),
+        ],
+    ));
     if !series_s && size.1 < 2160 && part_enabled("UI") {
         let op = |site: &Stock| -> Option<[u8; 4]> { read(site)?.get(..4)?.try_into().ok() };
         if let (Some(h_op), Some(w_op)) = (op(&MAP_HEIGHT), op(&MAP_WIDTH)) {
@@ -536,9 +500,7 @@ fn groups(
 
 /// Applies the wide output's patches for the output `VICTORY_OUTPUT` asks for
 /// (none if it asks for no wide one, or for the kill switch), one line each
-/// group in the log and on standard output. A 16:9 size below 2160 lines
-/// gets the interface's and the pause map cursor's alone
-/// ([`asked_sixteen_nine`]; not on Series S). The output size itself and the
+/// group in the log and on standard output. The output size itself and the
 /// back buffer pool are [`crate::resolution::apply_asked`]'s.
 ///
 /// # Safety
@@ -546,17 +508,15 @@ fn groups(
 /// code yet.
 #[cfg(windows)]
 pub unsafe fn apply(base: usize, image_size: usize, series_s: bool) {
-    let (size, wide) = match (asked(), asked_sixteen_nine()) {
-        (Some(size), _) => (size, true),
-        (None, Some(size)) if !series_s => (size, false),
-        _ => return,
+    let Some(size) = asked() else {
+        return;
     };
     // SAFETY: the caller's promise; read only here.
     let image = unsafe { std::slice::from_raw_parts(base as *const u8, image_size) };
     let read = |s: &Stock| image.get(s.at..s.at + s.len).map(<[u8]>::to_vec);
     let mut done = 0usize;
     let mut total = 0usize;
-    for (name, writes) in groups(size, wide, series_s, &read) {
+    for (name, writes) in groups(size, series_s, &read) {
         total += 1;
         if let Some(bad) = writes.iter().find(|(s, _)| !stock_holds(image, s)) {
             tracing::warn!(
@@ -592,17 +552,10 @@ pub unsafe fn apply(base: usize, image_size: usize, series_s: bool) {
             tracing::info!(group = name, w = size.0, h = size.1, "ultrawide: patched");
         }
     }
-    if wide {
-        println!(
-            "ultrawide      {}x{} patches applied ({done}/{total} groups)",
-            size.0, size.1
-        );
-    } else if total > 0 {
-        println!(
-            "interface      {}x{}: laid out as at 2160 lines ({done}/{total} groups)",
-            size.0, size.1
-        );
-    }
+    println!(
+        "ultrawide      {}x{} patches applied ({done}/{total} groups)",
+        size.0, size.1
+    );
 }
 
 #[cfg(test)]
@@ -696,16 +649,6 @@ mod tests {
         assert!(full_size_fits((2560, 1440)));
         assert!(!full_size_fits((3440, 1440)));
         assert!(!full_size_fits((2560, 1600)));
-    }
-
-    #[test]
-    fn a_full_scale_is_kept_just_under_one_where_the_ui_root_is_moved() {
-        assert_eq!(interface_scale((1920, 1080), 1.0), UNDER_FULL_SCALE);
-        assert_eq!(interface_scale((3440, 1440), 1.0), UNDER_FULL_SCALE);
-        assert_eq!(interface_scale((1920, 1080), 0.75), 0.75);
-        // 2160 lines: the root is the output, nothing to keep off.
-        assert_eq!(interface_scale((3840, 2160), 1.0), 1.0);
-        assert_eq!(interface_scale((5120, 2160), 1.0), 1.0);
     }
 
     #[test]
@@ -841,7 +784,7 @@ mod tests {
             a if a == MAP_WIDTH.at => Some(vec![0xc5, 0xfa, 0x2a, 0x05, 0, 0, 0, 0]),
             _ => None,
         };
-        let all = groups((3440, 1440), true, false, &read);
+        let all = groups((3440, 1440), false, &read);
         assert_eq!(
             all.iter().map(|g| g.0).collect::<Vec<_>>(),
             ["mode and aspect", "interface", "pause map cursor"]
@@ -859,22 +802,11 @@ mod tests {
             assert!(pair[0].1 <= pair[1].0, "places overlap: {pair:x?}");
         }
         // Series S: the mode and aspect only.
-        let s = groups((3440, 1440), true, true, &read);
+        let s = groups((3440, 1440), true, &read);
         assert_eq!(s.len(), 1);
         // 2160 lines tall: no UI root change (the interface is 4K tall there).
-        let tall = groups((5120, 2160), true, false, &read);
+        let tall = groups((5120, 2160), false, &read);
         assert!(tall.iter().all(|g| g.0 != "interface"));
-        // 16:9 below 2160 lines: the interface and the cursor alone, the UI
-        // root the 4K one; nothing on Series S.
-        for size in [(1920, 1080), (2560, 1440), (1280, 720)] {
-            assert_eq!(ui_root_size(size), (3840, 2160));
-            let narrow = groups(size, false, false, &read);
-            assert_eq!(
-                narrow.iter().map(|g| g.0).collect::<Vec<_>>(),
-                ["interface", "pause map cursor"]
-            );
-            assert!(groups(size, false, true, &read).is_empty());
-        }
     }
 
     #[test]
