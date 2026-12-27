@@ -131,6 +131,25 @@ pub fn asked_sixteen_nine() -> Option<(u32, u32)> {
     crate::resolution::parse_output(&spec).filter(|&(_, h)| h < 2160)
 }
 
+/// The title's own render scale just under 1.0, for an output whose
+/// interface is laid out as the 4K one. At exactly 1.0 the title takes
+/// another path (no upscale pass) and draws the frame in the UI root's
+/// pixels straight into the back buffer: with a 3840x2160 root on a
+/// 1920x1080 output only the top left quarter is seen. At 0.999 the scene is
+/// two lines and two columns short (1918x1078) and the picture is right.
+pub const UNDER_FULL_SCALE: f32 = 0.999;
+
+/// `scale` for the title's own upscaler at `output`: [`UNDER_FULL_SCALE`]
+/// in place of 1.0 where the interface's patch moves the UI root off the
+/// output size (an output below 2160 lines, the part not turned off).
+pub fn interface_scale(output: (u32, u32), scale: f32) -> f32 {
+    if output.1 < 2160 && part_enabled("UI") {
+        scale.min(UNDER_FULL_SCALE)
+    } else {
+        scale
+    }
+}
+
 /// The largest scale of the output the title's memory takes: the scene
 /// (`size * scale`, truncated by the title) stays inside [`SCENE_MAX`], and
 /// is never above the output. 1.0 for a size that already fits (2560x1080),
@@ -677,6 +696,16 @@ mod tests {
         assert!(full_size_fits((2560, 1440)));
         assert!(!full_size_fits((3440, 1440)));
         assert!(!full_size_fits((2560, 1600)));
+    }
+
+    #[test]
+    fn a_full_scale_is_kept_just_under_one_where_the_ui_root_is_moved() {
+        assert_eq!(interface_scale((1920, 1080), 1.0), UNDER_FULL_SCALE);
+        assert_eq!(interface_scale((3440, 1440), 1.0), UNDER_FULL_SCALE);
+        assert_eq!(interface_scale((1920, 1080), 0.75), 0.75);
+        // 2160 lines: the root is the output, nothing to keep off.
+        assert_eq!(interface_scale((3840, 2160), 1.0), 1.0);
+        assert_eq!(interface_scale((5120, 2160), 1.0), 1.0);
     }
 
     #[test]

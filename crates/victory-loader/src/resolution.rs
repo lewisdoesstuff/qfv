@@ -469,6 +469,12 @@ pub unsafe fn apply_asked(base: usize, size: usize, dlss: bool) {
                 }
             }
         }
+        // An output whose interface is laid out as the 4K one (wide, or
+        // 16:9 below 2160 lines): the title's own scale stays just under
+        // 1.0, or a quarter of the frame is all that shows.
+        if let (Some(size), Some(s)) = (output, own) {
+            own = Some(crate::ultrawide::interface_scale(size, s));
+        }
         if let Some(s) = own {
             asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
         }
