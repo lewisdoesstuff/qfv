@@ -89,6 +89,9 @@ pub const OUTPUT_MODES: [(u32, u32); 5] = [
     (3840, 2160),
 ];
 
+/// The title's own output size on Series X.
+pub const NATIVE_OUTPUT: (u32, u32) = (3840, 2160);
+
 /// The wide sizes `VICTORY_OUTPUT` accepts besides [`OUTPUT_MODES`]
 /// (`victory-loader`'s `ultrawide::parse_size`, the same rules): a shape that
 /// is not 16:9 (within 0.02) and between 5:4 and 4:1, both sizes even,
@@ -467,10 +470,32 @@ impl Settings {
         ))
     }
 
-    /// `VICTORY_OUTPUT`'s size: the display size when the title has a
-    /// display mode for it.
-    pub fn output_mode(&self) -> Option<(u32, u32)> {
+    /// The display size, when it is one of the title's display modes.
+    fn display_mode(&self) -> Option<(u32, u32)> {
         Some(self.display_size()).filter(|size| OUTPUT_MODES.contains(size))
+    }
+
+    /// Whether the title keeps its 3840x2160 output under a smaller 16:9
+    /// display size (Series X). Its interface is authored for 2160 lines and
+    /// is not scaled to a smaller output: at 1920x1080 the HUD, the menus
+    /// and the map's icons are drawn at twice their size. So the title keeps
+    /// its own output, victory shows it at the display size, and the render
+    /// scale carries the difference ([`Self::title_scale`]).
+    pub fn native_interface(&self) -> bool {
+        self.console == Console::SeriesX
+            && self
+                .display_mode()
+                .is_some_and(|(_, h)| h < NATIVE_OUTPUT.1)
+    }
+
+    /// `VICTORY_OUTPUT`'s size: the display size when the title has a
+    /// display mode for it, its own 3840x2160 under [`Self::native_interface`].
+    pub fn output_mode(&self) -> Option<(u32, u32)> {
+        if self.native_interface() {
+            Some(NATIVE_OUTPUT)
+        } else {
+            self.display_mode()
+        }
     }
 
     /// The size `VICTORY_OUTPUT` gets: [`Self::output_mode`], or a wide size
@@ -480,7 +505,8 @@ impl Settings {
             .or_else(|| Some(self.display_size()).filter(|&(w, h)| is_wide_output(w, h)))
     }
 
-    /// The render scale, kept in the title's range (67 per cent is 2/3).
+    /// The render scale, kept in the title's range (67 per cent is 2/3): a
+    /// share of the display size.
     pub fn render_scale(&self) -> f64 {
         let pct = self
             .render_scale_pct
@@ -492,10 +518,24 @@ impl Settings {
         }
     }
 
+    /// `VICTORY_RENDER_SCALE`'s value, a share of the title's output:
+    /// [`Self::render_scale`], or under [`Self::native_interface`] that
+    /// scale of the display size taken as a share of 2160 lines. The loader
+    /// takes no less than 0.5, so the scene is never drawn below 1920x1080
+    /// there.
+    pub fn title_scale(&self) -> f64 {
+        if !self.native_interface() {
+            return self.render_scale();
+        }
+        let (_, h) = self.display_size();
+        let lowest = f64::from(*RENDER_SCALE_PCT.start()) / 100.0;
+        (self.render_scale() * f64::from(h) / f64::from(NATIVE_OUTPUT.1)).max(lowest)
+    }
+
     /// The size the game renders at, before upscaling to the display size.
     pub fn internal_size(&self) -> (u32, u32) {
-        let (w, h) = self.display_size();
-        let scale = self.render_scale();
+        let (w, h) = self.output_mode().unwrap_or(self.display_size());
+        let scale = self.title_scale();
         (
             (f64::from(w) * scale).round() as u32,
             (f64::from(h) * scale).round() as u32,
@@ -928,6 +968,29 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(s.render_scale(), 0.5);
+        // Series X under 2160 lines: the title keeps its own output, and
+        // the scale is of that, no lower than the loader's 0.5.
+        assert!(s.native_interface());
+        assert_eq!(s.output_mode(), Some((3840, 2160)));
+        assert_eq!(s.title_scale(), 0.5);
+        assert_eq!(s.internal_size(), (1920, 1080));
+        let s = Settings {
+            render_scale_pct: 100,
+            resolution: Resolution::R1440,
+            ..Settings::default()
+        };
+        assert_eq!(s.title_scale(), 1440.0 / 2160.0);
+        assert_eq!(s.internal_size(), (2560, 1440));
+        // Series S: the display size is the title's output, as before.
+        let s = Settings {
+            console: Console::SeriesS,
+            render_scale_pct: 50,
+            resolution: Resolution::R1080,
+            ..Settings::default()
+        };
+        assert!(!s.native_interface());
+        assert_eq!(s.output_mode(), Some((1920, 1080)));
+        assert_eq!(s.title_scale(), 0.5);
         assert_eq!(s.internal_size(), (960, 540));
         // Out of range: kept in it.
         let s = Settings {
@@ -950,6 +1013,12 @@ mod tests {
             custom_width: 1664,
             custom_height: 936,
             ..Settings::default()
+        };
+        assert_eq!(s.output_mode(), Some((3840, 2160)));
+        assert_eq!(s.output_size(), Some((3840, 2160)));
+        let s = Settings {
+            console: Console::SeriesS,
+            ..s
         };
         assert_eq!(s.output_mode(), Some((1664, 936)));
         assert_eq!(s.output_size(), Some((1664, 936)));

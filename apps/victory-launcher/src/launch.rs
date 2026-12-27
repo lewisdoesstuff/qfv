@@ -126,8 +126,16 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
         // The title's own upscaler by default: FidelityFX, the Series S
         // default, renders black.
         set(&mut env, "VICTORY_UPSCALER", s.upscaler.env());
-        // Left unset at the title's own 2/3.
-        if s.render_scale_pct != DEFAULT_RENDER_SCALE_PCT {
+        // Left unset at the title's own 2/3 of its output. Under a smaller
+        // 16:9 display size the title keeps its 3840x2160 output (see
+        // `Settings::native_interface`), and the scale is of that.
+        if s.native_interface() {
+            set(
+                &mut env,
+                "VICTORY_RENDER_SCALE",
+                format!("{:.3}", s.title_scale()),
+            );
+        } else if s.render_scale_pct != DEFAULT_RENDER_SCALE_PCT {
             set(
                 &mut env,
                 "VICTORY_RENDER_SCALE",
@@ -971,12 +979,22 @@ mod tests {
             (Resolution::R2160, "3840x2160"),
         ] {
             let s = Settings {
+                console: Console::SeriesS,
                 resolution: res,
                 ..Settings::default()
             };
             let env = environment(&s, 12);
             assert_eq!(get(&env, "VICTORY_OUTPUT"), Some(out));
             assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some(out), "as before");
+            // Series X keeps its own output under every 16:9 display size:
+            // its interface is authored for 2160 lines.
+            let s = Settings {
+                resolution: res,
+                ..Settings::default()
+            };
+            let env = environment(&s, 12);
+            assert_eq!(get(&env, "VICTORY_OUTPUT"), Some("3840x2160"));
+            assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some(out));
         }
         // A wide size the title has no mode for: the loader's ultrawide
         // output, and the display mode as before.
@@ -1010,6 +1028,7 @@ mod tests {
         assert_eq!(get(&environment(&s, 12), "VICTORY_ULTRAWIDE"), Some("0"));
         // 1664x936 is one of its modes, though no menu entry.
         let s = Settings {
+            console: Console::SeriesS,
             resolution: Resolution::Custom,
             custom_width: 1664,
             custom_height: 936,
@@ -1039,7 +1058,6 @@ mod tests {
         for p in [
             GraphicsPreset::Lowest,
             GraphicsPreset::SeriesS,
-            GraphicsPreset::Medium,
             GraphicsPreset::SeriesX,
         ] {
             let mut s = Settings::default();
@@ -1050,6 +1068,25 @@ mod tests {
                 "{p:?}"
             );
         }
+        // Series X under 2160 lines (Medium: 2560x1440): the title keeps
+        // its own output, so the scale is always set, as a share of that
+        // and no lower than the loader's 0.5.
+        let mut s = Settings::default();
+        GraphicsPreset::Medium.apply(&mut s);
+        assert_eq!(
+            get(&environment(&s, 12), "VICTORY_RENDER_SCALE"),
+            Some("0.500")
+        );
+        s.render_scale_pct = 100;
+        assert_eq!(
+            get(&environment(&s, 12), "VICTORY_RENDER_SCALE"),
+            Some("0.667")
+        );
+        s.resolution = Resolution::R1080;
+        assert_eq!(
+            get(&environment(&s, 12), "VICTORY_RENDER_SCALE"),
+            Some("0.500")
+        );
         let mut s = Settings::default();
         GraphicsPreset::Ultra.apply(&mut s);
         assert_eq!(

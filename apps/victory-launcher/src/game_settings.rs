@@ -596,7 +596,7 @@ mod tests {
                 format!("{:.6}", g.manual_mip_bias)
             );
             // Output size: video/resolutionFullscreen.
-            let (w, h) = s.display_size();
+            let (w, h) = s.output_mode().unwrap();
             assert!(xml.contains(&format!(
                 "<resolutionFullscreen>\n      <width value=\"{w}\" />\n      <height value=\"{h}\" />"
             )));
@@ -680,8 +680,8 @@ mod tests {
         // `video` was missing altogether: added with its version lines.
         assert_eq!(value(&new, "video", "versionMajor"), Some("6"), "{new}");
         assert!(new.contains("<resolutionFullscreen>"));
-        assert!(new.contains("<width value=\"2560\" />"));
-        assert!(new.contains("<height value=\"1440\" />"));
+        assert!(new.contains("<width value=\"3840\" />"));
+        assert!(new.contains("<height value=\"2160\" />"));
         // Stable.
         assert_eq!(patch(&new, &entries(&s)).unwrap(), new);
     }
