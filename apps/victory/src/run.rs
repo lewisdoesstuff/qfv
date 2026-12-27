@@ -175,7 +175,9 @@ pub fn run(
         unsafe { victory_loader::resolution::apply_asked(image.base(), size, dlss) };
         // A wide output (`VICTORY_OUTPUT=3440x1440`, any shape but 16:9;
         // `VICTORY_ULTRAWIDE=0` off): the aspect, the interface and the pause
-        // map for it. Nothing for the title's own 16:9 sizes.
+        // map for it. The title's own 16:9 sizes below 2160 lines get the
+        // interface's part alone (laid out as at 2160 lines, not twice the
+        // size).
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe {
             victory_loader::ultrawide::apply(

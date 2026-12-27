@@ -2,8 +2,11 @@
 
 Wide output is Hor+: the title draws more of the world sideways, the HUD keeps
 its 4K vertical scale and sits in the output's shape. 16:9 outputs
-(1920x1080, 2560x1440, 3840x2160 ...) take none of these paths and behave as
-before.
+(1920x1080, 2560x1440, 3840x2160 ...) take none of these paths, but for one:
+below 2160 lines on Series X the UI root and the pause-map cursor are patched
+as for a wide size, so the interface keeps its 4K scale instead of being drawn
+twice the size at 1920x1080 (`VICTORY_ULTRAWIDE_UI=0` and
+`VICTORY_ULTRAWIDE_CURSOR=0` turn the two parts off there too).
 
 Credit: the patch set (aspect snap, mode slot, UI root, pause-map and cursor
 transform) follows mothercore's `ultrawide.rs` (GPL-3.0-or-later, read
