@@ -49,9 +49,13 @@ pub(super) fn hol_rescue_on() -> bool {
 }
 
 /// How old a read running on a normal (`below_normal`) worker may get before
-/// worker 0 boosts that worker to [`level`] so it does not head-of-line block
-/// `flush_statuses` behind it.
+/// worker 0 boosts that worker to [`level`] (`+1`) so it does not head-of-line
+/// block `flush_statuses` behind it.
 const RESCUE_MS: u64 = 80;
+/// How old a read running on a normal worker may get before worker 0 escalates
+/// it to [`urgent_level`] (`+2`, matching the title's threads) so a 6-core CPU
+/// pegged at priority 10 cannot starve a streaming burst for seconds.
+const URGENT_RESCUE_MS: u64 = 250;
 
 /// Monotonic origin for `NormalWorker::submitted_us`.
 static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -196,17 +200,26 @@ fn rescue_stalled_at(now: u64) {
         return;
     }
     let base = super::worker_base_level();
-    let want = level();
-    if base >= want {
+    let want_soft = level();
+    let want_urgent = urgent_level();
+    if base >= want_urgent {
         return;
     }
     let workers = NORMAL_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
     for w in workers.iter() {
         let since = w.submitted_us.load(Ordering::Acquire);
-        if since == 0 || now.saturating_sub(since) < RESCUE_MS * 1000 {
+        if since == 0 {
             continue;
         }
-        if w.boosted.load(Ordering::Acquire) || w.handle == 0 {
+        let age_us = now.saturating_sub(since);
+        let want = if age_us >= URGENT_RESCUE_MS * 1000 {
+            want_urgent
+        } else if age_us >= RESCUE_MS * 1000 {
+            want_soft
+        } else {
+            continue;
+        };
+        if w.handle == 0 || (want <= want_soft && w.boosted.load(Ordering::Acquire)) {
             continue;
         }
         #[cfg(windows)]
@@ -231,9 +244,13 @@ fn rescue_stalled_at(now: u64) {
 }
 
 /// How long after the title's Submit a read is late, for each worker. The
-/// first one comes after about two frames, the second for the usual burst,
-/// the others for a jump of the camera.
-const LATE_MS: [u64; MOST] = [50, 200, 400, 800];
+/// first two (50 / 150 ms) run at [`level`] (`+1`) so normal frames stay
+/// protected; the last two (250 / 500 ms) escalate to [`urgent_level`] (`+2`,
+/// matching the title's threads) so a driving burst cannot starve to 1–2.7 s
+/// behind 10+ busy cores on a 6-core CPU.
+const LATE_MS: [u64; MOST] = [50, 150, 250, 500];
+/// First late worker index that escalates to [`urgent_level`].
+const URGENT_FROM: usize = 2;
 /// Workers at most.
 const MOST: usize = 4;
 /// The shortest sleep between two looks: also when a late read finds no room
@@ -242,6 +259,32 @@ const AGAIN: Duration = Duration::from_millis(2);
 
 /// Their level relative to the process's (`VICTORY_DSTORAGE_LATE_PRIO`).
 const PRIO: &str = "VICTORY_DSTORAGE_LATE_PRIO";
+
+/// `VICTORY_DSTORAGE_LATE_URGENT` (on unless `0`): allows workers `2..MOST`
+/// (aged >= 250 / 500 ms) and >= 250 ms `hol_rescue` to escalate to
+/// `THREAD_PRIORITY_HIGHEST` (`+2`), matching the title's threads, so severe
+/// driving bursts do not stall the streaming ring for seconds.
+fn urgent_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_LATE_URGENT").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// Priority for severe stalls (`workers[2..]` and `>= 250 ms` HOL rescue).
+fn urgent_level() -> i32 {
+    let base = level();
+    if urgent_on() && base >= 1 { 2 } else { base }
+}
+
+/// Priority for late worker `i`.
+fn worker_level(i: usize) -> i32 {
+    if i >= URGENT_FROM {
+        urgent_level()
+    } else {
+        level()
+    }
+}
 
 /// [`PRIO`]'s reading: `THREAD_PRIORITY_NORMAL` to `THREAD_PRIORITY_HIGHEST`,
 /// `THREAD_PRIORITY_ABOVE_NORMAL` unless it is one of them.
@@ -335,7 +378,7 @@ fn work(scheduler: &'static Scheduler, i: usize) {
     let late = Duration::from_millis(LATE_MS[i]);
     loop {
         // (Before the lock, which raises the thread while it is held.)
-        let want = level();
+        let want = worker_level(i);
         if at != Some(want) {
             set_level(want);
             at = Some(want);
@@ -393,6 +436,17 @@ mod tests {
         assert_eq!(left(ago(50), now, ms(50)), Duration::ZERO);
         assert_eq!(left(ago(50), now, ms(200)), ms(150));
         assert_eq!(left(ago(5000), now, ms(800)), Duration::ZERO);
+    }
+
+    #[test]
+    fn urgent_escalation_only_lifts_severe_late_workers() {
+        assert_eq!(worker_level(0), level());
+        assert_eq!(worker_level(1), level());
+        assert_eq!(worker_level(2), urgent_level());
+        assert_eq!(worker_level(3), urgent_level());
+        if urgent_on() && level() >= 1 {
+            assert_eq!(worker_level(2), 2);
+        }
     }
 
     #[test]

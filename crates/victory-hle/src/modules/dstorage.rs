@@ -34,6 +34,7 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 mod batch;
+mod inflate_cache;
 mod io;
 mod late;
 mod latency;
@@ -180,6 +181,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
             overlapped: io::on(),
             iocp,
             direct,
+            generation: next_file_generation(),
         },
     );
     WALLS_FILES
@@ -203,10 +205,9 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray::new(capacity as usize, ring_fifo()),
     );
     put(out, array)
 }
@@ -297,6 +298,11 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+fn next_file_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 struct File {
     file: std::fs::File,
     /// Opened with `FILE_FLAG_OVERLAPPED` (`io`): read with `io::read_at`
@@ -308,6 +314,14 @@ struct File {
     /// A second handle of the file, unbuffered, for those reads
     /// (`batch::direct_handle`); closed with the file.
     direct: Option<std::os::windows::io::OwnedHandle>,
+    /// Unique per-open generation for [`inflate_cache`] invalidation on close.
+    generation: u64,
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        inflate_cache::purge_generation(self.generation);
+    }
 }
 
 /// A reference on our file object at `file`, for a read of it in flight
@@ -347,6 +361,17 @@ fn prefetch_want(
     // SAFETY: a file source names our file object, which the title holds
     // until the request completes.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if options & (ZLIB | BCPACK) == ZLIB
+        && inflate_cache::qualifies(request.source_size, request.destination_size)
+        && inflate_cache::contains(&inflate_cache::Key {
+            generation: file.generation,
+            offset: request.offset,
+            source_size: request.source_size,
+            dest_size: request.destination_size,
+        })
+    {
+        return None;
+    }
     if !file.iocp {
         return None;
     }
@@ -380,6 +405,64 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    /// Per-entry monotonic turn for [`ring_fifo`]: odd when enqueued, even
+    /// once the title polls it and observes `E_PENDING` ([`Lanes::asked_for`]).
+    /// Empty when [`ring_fifo`] is off.
+    asked: Box<[AtomicU64]>,
+}
+
+impl StatusArray {
+    fn new(capacity: usize, track_asked: bool) -> Self {
+        StatusArray {
+            entries: (0..capacity).map(|_| AtomicI32::new(S_OK)).collect(),
+            asked: (0..if track_asked { capacity } else { 0 })
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        }
+    }
+
+    fn turn() -> u64 {
+        static TURN: AtomicU64 = AtomicU64::new(2);
+        TURN.fetch_add(2, Ordering::Relaxed)
+    }
+
+    fn enqueued(&self, index: usize) -> bool {
+        let Some(entry) = self.entries.get(index) else {
+            return false;
+        };
+        if let Some(asked) = self.asked.get(index) {
+            asked.store(Self::turn() | 1, Ordering::Release);
+        }
+        entry.store(E_PENDING, Ordering::Release);
+        true
+    }
+
+    fn note_asked(&self, index: usize, seen: u64) {
+        if seen & 1 != 0
+            && let Some(asked) = self.asked.get(index)
+        {
+            let _ = asked.compare_exchange(seen, Self::turn(), Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
+    fn result(&self, index: usize) -> HRESULT {
+        let Some(entry) = self.entries.get(index) else {
+            return E_INVALIDARG;
+        };
+        let seen = self.asked.get(index).map(|a| a.load(Ordering::Acquire));
+        let result = entry.load(Ordering::Acquire);
+        if result == E_PENDING
+            && let Some(seen) = seen
+        {
+            self.note_asked(index, seen);
+        }
+        result
+    }
+
+    fn asked_at(&self, index: usize) -> Option<u64> {
+        let v = self.asked.get(index)?.load(Ordering::Acquire);
+        (v != 0 && v & 1 == 0).then_some(v)
+    }
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -388,10 +471,7 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    unsafe { &*this }.state.result(index as usize)
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -440,9 +520,43 @@ struct Scheduler {
 
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+const PRIORITY_CLASSES: usize = 4;
+const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
+/// The class of the real-time queues: one for each of the 16 slots of the
+/// title's streaming ring, which it empties in the order it filled them, and
+/// one for package reads it waits for.
+const REALTIME: usize = 3;
+/// Maximum real-time reads in a row that may jump ahead of the oldest ring
+/// slot because the title is actively polling their status entry
+/// ([`Lanes::asked_for`]).
+const MAX_ASKED_FOR: usize = 3;
+/// Maximum smaller requests allowed to bypass a staging-blocked leader before
+/// pausing bypasses so in-flight staging drains.
+const MAX_HOL_BYPASS: usize = 4;
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+
+/// `VICTORY_DSTORAGE_RING_FIFO` (on by default; `=0` off): schedules real-time
+/// queues (`priority == 2`) in submission order (`seq`) instead of round-robin
+/// by bytes started (`lane.clock`), while letting status entries the title has
+/// polled jump ahead (up to [`MAX_ASKED_FOR`] in a row). Prevents the title's
+/// 16-slot streaming ring from stalling behind slot 0 while slots 1..15 finish
+/// first, and aligns `Lanes::start` with `io_batch`'s `seq` prefetch order.
+/// After VODKA (`e06be48`), LarpCity (`#3791`) and `DKSus17/Suspect`
+/// (`a7c7a11`), all GPL-3.0-or-later.
+fn ring_fifo() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_RING_FIFO").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+#[derive(Clone, Copy)]
+struct BlockedWinner {
+    lane: u64,
+    seq: u64,
+    bypasses: usize,
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -457,9 +571,14 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; PRIORITY_CLASSES],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; PRIORITY_CLASSES],
+    /// [`ring_fifo`] state: whether real-time queues drain FIFO by `seq`, and
+    /// how many polled-ahead reads ran consecutively.
+    ring_fifo: bool,
+    ahead: usize,
+    blocked: Option<BlockedWinner>,
     /// Since the last debug summary: requests, bytes written, time spent
     /// running them.
     done: (u64, u64, std::time::Duration),
@@ -695,9 +814,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
-                    clock: [0; 3],
+                    clock: [0; PRIORITY_CLASSES],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; PRIORITY_CLASSES],
+                    ring_fifo: ring_fifo(),
+                    ahead: 0,
+                    blocked: None,
                     done: Default::default(),
                     refused: 0,
                     bcpack: Default::default(),
@@ -2060,14 +2182,16 @@ impl Lanes {
             // Wave 18B: the bound now (0: none) and the starts it left to
             // the running workers.
             let bound = format!(
-                " active_max={} capped={} wake_trim={} wakes_saved={} io_unbound={} io_waits={} late={}",
+                " active_max={} capped={} wake_trim={} wakes_saved={} io_unbound={} io_waits={} ring_fifo={} late={}{}",
                 active_max().unwrap_or(0),
                 std::mem::take(&mut self.capped),
                 u8::from(wake_trim()),
                 std::mem::take(&mut self.wakes_saved),
                 u8::from(io_unbound()),
                 IO_WAITS.swap(0, Ordering::Relaxed),
-                late::taken()
+                u8::from(self.ring_fifo),
+                late::taken(),
+                inflate_cache::line()
             );
             tracing::info!(
                 "dstorage: last {:.1} s reqs={} mb={:.0} {}{}{}{}{}{}",
@@ -2126,29 +2250,118 @@ impl Lanes {
         }
     }
 
+    /// The real-time lane other than `oldest` whose pending status entry the
+    /// title is actively polling (earliest poll first), provided its next read
+    /// fits in staging and precedes that status entry.
+    fn asked_for(&self, oldest: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let &(seq, ref request) = l.reads.front()?;
+                let &(until, ref status) = l.statuses.front()?;
+                let waits = l.class == REALTIME
+                    && id != oldest
+                    && seq < until
+                    && fits(staging_bytes(request));
+                waits.then(|| status.asked().map(|t| (t, id))).flatten()
+            })
+            .min()
+            .map(|(_, id)| id)
+    }
+
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// its lane that has started the fewest bytes (for real-time lanes under
+    /// [`ring_fifo`], the oldest submitted read, or up to [`MAX_ASKED_FOR`]
+    /// times in a row a read the title is actively polling), if the staging
+    /// buffer has room for it (or nothing else holds any). Up to
+    /// [`MAX_HOL_BYPASS`] smaller reads may bypass a staging-blocked leader.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, request) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        // A read that holds no staging needs no room (with
-        // unless `VICTORY_DSTORAGE_IO=0`; after upstream PR #2427): before, one
-        // running request larger than the buffer held raw reads back.
-        let needs_room = staging > 0 || !io::on();
-        if needs_room && self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
+        if let Some(blocked) = self.blocked {
+            let still_front = self
+                .lanes
+                .get(&blocked.lane)
+                .and_then(|l| l.reads.front())
+                .is_some_and(|(seq, _)| *seq == blocked.seq);
+            if !still_front {
+                self.blocked = None;
+            }
         }
-        lane.reads.pop_front();
+
+        let clock = self.clock;
+        let staged = self.staged;
+        let staging = self.staging;
+        let ring_fifo = self.ring_fifo;
+        let key = |l: &Lane, seq: u64| {
+            let started = if ring_fifo && l.class == REALTIME {
+                0
+            } else {
+                l.clock
+            };
+            (clock[l.class], l.class, started, seq)
+        };
+        let fits = |bytes: u64| {
+            let needs_room = bytes > 0 || !io::on();
+            !needs_room || staged == 0 || staged.saturating_add(bytes) <= staging
+        };
+
+        let (_, winner_id, winner_seq, winner_staging) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let &(seq, ref req) = l.reads.front()?;
+                Some((key(l, seq), id, seq, staging_bytes(req)))
+            })
+            .min_by_key(|&(k, ..)| k)?;
+
+        let id = if fits(winner_staging) {
+            let waited = self.blocked.take_if(|b| b.seq == winner_seq).is_some();
+            if ring_fifo && self.lanes.get(&winner_id)?.class == REALTIME {
+                let first = (!waited && self.ahead < MAX_ASKED_FOR)
+                    .then(|| self.asked_for(winner_id, fits))
+                    .flatten();
+                self.ahead = if first.is_some() { self.ahead + 1 } else { 0 };
+                first.unwrap_or(winner_id)
+            } else {
+                winner_id
+            }
+        } else {
+            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
+            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+                self.blocked = Some(BlockedWinner {
+                    lane: winner_id,
+                    seq: winner_seq,
+                    bypasses,
+                });
+            }
+            if bypasses >= MAX_HOL_BYPASS {
+                self.starved = true;
+                self.refused += 1;
+                return None;
+            }
+            let Some(bypass_id) = self
+                .lanes
+                .iter()
+                .filter_map(|(&id, l)| {
+                    let &(seq, ref req) = l.reads.front()?;
+                    fits(staging_bytes(req)).then_some((key(l, seq), id))
+                })
+                .min_by_key(|&(k, _)| k)
+                .map(|(_, id)| id)
+            else {
+                self.starved = true;
+                self.refused += 1;
+                return None;
+            };
+            if let Some(blocked) = &mut self.blocked {
+                blocked.bypasses += 1;
+            }
+            bypass_id
+        };
+
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
+        let (seq, request) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
         let now = std::time::Instant::now();
         let submitted = lane.read_at.pop_front().unwrap_or(now);
         latency::started(class, submitted, now);
@@ -2288,7 +2501,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -2508,6 +2721,11 @@ impl Status {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
+
+    fn asked(&self) -> Option<u64> {
+        // SAFETY: we hold a reference; the index was checked when enqueued.
+        unsafe { &*self.array }.state.asked_at(self.index as usize)
+    }
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
@@ -2521,14 +2739,13 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    if !state.enqueued(index as usize) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
-    };
-    entry.store(E_PENDING, Ordering::Release);
+    }
     add_ref_instance(array);
     queue(this, Command::Status(Status { array, index }));
 }
@@ -2685,6 +2902,45 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
         }
         return Ok(None);
     }
+    // Fast path: file-source zlib-only hit in the in-memory inflated cache
+    // skips both the unbuffered NVMe read and libdeflate decompression.
+    let cache_key = if options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB
+        && inflate_cache::qualifies(request.source_size, request.destination_size)
+    {
+        // SAFETY: a file source names our file object, held until completion.
+        let generation = unsafe { &*request.source.cast::<Instance<File>>() }
+            .state
+            .generation;
+        Some(inflate_cache::Key {
+            generation,
+            offset: request.offset,
+            source_size: request.source_size,
+            dest_size: request.destination_size,
+        })
+    } else {
+        None
+    };
+    if let Some(key) = cache_key
+        && let Some(cached) = inflate_cache::get(&key)
+    {
+        reuse::note(
+            request.source as usize,
+            request.offset,
+            request.source_size,
+            size as u64,
+        );
+        let n = cached.len().min(size);
+        into_destination(request, size, |out| {
+            prof::timed(Phase::Copy, n, || out[..n].copy_from_slice(&cached[..n]));
+            super::prompts::at_read(&mut out[..n]);
+            Ok(n)
+        })
+        .map_err(|hr| fail(hr, "copying cached inflate"))?;
+        if options & PAGE_DESTINATION == 0 {
+            victory_gpu::bcpack_census_note_write(request.destination as usize, size, 0);
+        }
+        return Ok(None);
+    }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
@@ -2736,7 +2992,8 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
             .map_err(|e| fail(INVALID_DATA, &e.to_string()))
         }
         None => {
-            let n = inflate_to_destination(source, out).map_err(|hr| fail(hr, "zlib"))?;
+            let n = inflate_to_destination_cached(source, out, cache_key)
+                .map_err(|hr| fail(hr, "zlib"))?;
             // A zlib-only read of a file may be the title's button prompt
             // movie (`VICTORY_PROMPTS`): `prompts::at_read` looks at what
             // was inflated. Here, not in `inflate_to_destination`: the bytes
@@ -2804,9 +3061,22 @@ const STAGE_KEPT_BYTES: usize = 1 << 20;
 ///
 /// A destination that is known to be the processor's own memory is inflated
 /// in place ([`in_place`]).
+#[cfg(test)]
 fn inflate_to_destination(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    inflate_to_destination_cached(source, out, None)
+}
+
+fn inflate_to_destination_cached(
+    source: &[u8],
+    out: &mut [u8],
+    cache_key: Option<inflate_cache::Key>,
+) -> Result<usize, HRESULT> {
     if !inflate_stage() || (in_place() && INFLATE_SHORT.load(Ordering::Relaxed) == 0) {
-        return inflate(source, out);
+        let n = inflate(source, out)?;
+        if let Some(key) = cache_key {
+            inflate_cache::insert(key, &out[..n]);
+        }
+        return Ok(n);
     }
     thread_local! {
         static STAGE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2815,6 +3085,9 @@ fn inflate_to_destination(source: &[u8], out: &mut [u8]) -> Result<usize, HRESUL
     let started = std::time::Instant::now();
     let mut stage_in = |scratch: &mut [u8]| {
         inflate_engine(source, scratch).inspect(|&n| {
+            if let Some(key) = cache_key {
+                inflate_cache::insert(key, &scratch[..n]);
+            }
             out[..n].copy_from_slice(&scratch[..n]);
         })
     };
@@ -3698,9 +3971,12 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
-            clock: [0; 3],
+            clock: [0; PRIORITY_CLASSES],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; PRIORITY_CLASSES],
+            ring_fifo: false,
+            ahead: 0,
+            blocked: None,
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
@@ -3781,9 +4057,9 @@ mod tests {
     #[test]
     fn priorities_share_by_bytes_about_tenfold() {
         let mut l = lanes(STAGING);
-        l.lanes.insert(0, Lane::new(0, 4096));
-        l.lanes.insert(1, Lane::new(1, 4096));
-        l.lanes.insert(2, Lane::new(2, 4096)); // real-time: as high
+        l.lanes.insert(0, Lane::new(0, 4096)); // normal
+        l.lanes.insert(1, Lane::new(1, 4096)); // high
+        l.lanes.insert(2, Lane::new(2, 4096)); // real-time
         for _ in 0..400 {
             for id in 0..3 {
                 read(&mut l, id, 0, 4096);
@@ -3793,15 +4069,148 @@ mod tests {
             l.submit(id);
         });
         let mut started = [0u32; 3];
-        for _ in 0..330 {
+        for _ in 0..333 {
             let job = l.start().unwrap();
             started[job.lane as usize] += 1;
             finish_now(&mut l, &job, Ok(()));
         }
-        // Normal gets about a tenth of what high and real-time get together.
-        assert_eq!(started[1] + started[2], 300, "{started:?}");
-        assert_eq!(started[0], 30, "{started:?}");
-        assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+        // Each priority level gets ~10x the bytes of the one below:
+        // realtime (~300), high (~30), normal (~3).
+        assert_eq!(started[2], 300, "{started:?}");
+        assert_eq!(started[1], 30, "{started:?}");
+        assert_eq!(started[0], 3, "{started:?}");
+    }
+
+    #[test]
+    fn ring_fifo_drains_oldest_realtime_lane_first_and_honors_polled_status() {
+        let mut l = lanes(STAGING);
+        l.ring_fifo = true;
+        l.lanes.insert(0, Lane::new(2, 64));
+        l.lanes.insert(1, Lane::new(2, 64));
+        l.lanes.insert(2, Lane::new(2, 64));
+
+        // Slot 0 submitted first (4 reads), then slot 1 (2 reads).
+        for _ in 0..4 {
+            read(&mut l, 0, 0, 4096);
+        }
+        l.submit(0);
+        for _ in 0..2 {
+            read(&mut l, 1, 0, 4096);
+        }
+        l.submit(1);
+
+        // Slot 2 submitted last, with a status entry the title polls.
+        let array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray::new(1, true),
+        )
+        .cast::<Instance<StatusArray>>();
+        for _ in 0..4 {
+            read(&mut l, 2, 0, 4096);
+        }
+        add_ref_instance(array);
+        l.lanes
+            .get_mut(&2)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Status(Status { array, index: 0 }));
+        // SAFETY: an array we created.
+        assert!(unsafe { &(*array).state }.enqueued(0));
+        l.submit(2);
+
+        // Before slot 2 is polled, slot 0 (oldest) runs first.
+        let j0 = l.start().unwrap();
+        assert_eq!(j0.lane, 0);
+        finish_now(&mut l, &j0, Ok(()));
+
+        // Title polls slot 2's status entry -> sees E_PENDING, marks it asked.
+        assert_eq!(result(array.cast(), 0), E_PENDING);
+
+        // Up to MAX_ASKED_FOR reads from slot 2 jump ahead, then slot 0 gets a turn.
+        let mut order = Vec::new();
+        for _ in 0..5 {
+            let job = l.start().unwrap();
+            order.push(job.lane);
+            finish_now(&mut l, &job, Ok(()));
+        }
+        assert_eq!(order, vec![2, 2, 2, 0, 2]);
+        // Remaining reads drain slot 0 before slot 1.
+        let mut tail = Vec::new();
+        while let Some(job) = l.start() {
+            tail.push(job.lane);
+            finish_now(&mut l, &job, Ok(()));
+        }
+        assert_eq!(tail, vec![0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn staging_hol_bypass_lets_smaller_reads_proceed() {
+        let mut l = lanes(100);
+        l.ring_fifo = true;
+        l.lanes.insert(0, Lane::new(2, 64));
+        l.lanes.insert(1, Lane::new(2, 64));
+        read(&mut l, 0, ZLIB, 70);
+        read(&mut l, 0, ZLIB, 70); // blocked behind first 70
+        l.submit(0);
+        for _ in 0..6 {
+            read(&mut l, 1, ZLIB, 20);
+        }
+        l.submit(1);
+
+        let first = l.start().unwrap();
+        assert_eq!(first.lane, 0);
+        // Remaining staging = 30: one 20-byte read from lane 1 can bypass.
+        let bypass = l.start().unwrap();
+        assert_eq!(bypass.lane, 1);
+        finish_now(&mut l, &bypass, Ok(()));
+        // Up to MAX_HOL_BYPASS (4) bypasses total before pausing for leader.
+        for _ in 1..MAX_HOL_BYPASS {
+            let b = l.start().unwrap();
+            assert_eq!(b.lane, 1);
+            finish_now(&mut l, &b, Ok(()));
+        }
+        assert!(l.start().is_none(), "paused after MAX_HOL_BYPASS");
+        finish_now(&mut l, &first, Ok(()));
+        let leader = l.start().unwrap();
+        assert_eq!(leader.lane, 0);
+    }
+
+    #[test]
+    fn inflate_cache_serves_repeated_file_zlib_reads() {
+        let plain = pattern(4096);
+        let packed = compress_zlib(&plain);
+        let (_dir, file) = file_with(&packed);
+        let (queue, array) = (new_queue(2), status_array(2));
+        let mut out1 = vec![0u8; plain.len()];
+        let mut out2 = vec![0u8; plain.len()];
+        let r1 = request(
+            ZLIB,
+            out1.as_mut_ptr().cast(),
+            plain.len(),
+            file,
+            0,
+            packed.len(),
+        );
+        let r2 = request(
+            ZLIB,
+            out2.as_mut_ptr().cast(),
+            plain.len(),
+            file,
+            0,
+            packed.len(),
+        );
+        enqueue(queue, &r1);
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out1, plain);
+
+        // Second identical request should hit inflate_cache and produce exact bytes.
+        enqueue(queue, &r2);
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 1), S_OK);
+        assert_eq!(out2, plain);
     }
 
     #[test]

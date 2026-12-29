@@ -130,7 +130,7 @@ impl Config {
             4..=512,
         ) as usize)
             << 20;
-        let span = env_num("VICTORY_DSTORAGE_IO_SPAN_KB", 1024, 64..=16384) << 10;
+        let span = env_num("VICTORY_DSTORAGE_IO_SPAN_KB", 256, 64..=16384) << 10;
         Config {
             qd: env_num(
                 "VICTORY_DSTORAGE_IO_QD",

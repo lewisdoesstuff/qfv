@@ -257,17 +257,18 @@ fn read_at_with(
 
 /// Reads `out` from `offset` of an unbuffered (`FILE_FLAG_NO_BUFFERING`)
 /// overlapped `file`, using a reused thread-local 4 KiB-aligned scratch buffer
-/// (up to 1 MiB per `ReadFile`). Returns the exact bytes copied into `out`,
-/// or `0` at EOF. Used for requests too large for `io_batch` (`> Config::span`)
-/// so no worker ever mixes buffered `ReadFile` with `io_batch`'s unbuffered
-/// reads on the same archive.
+/// (up to 256 KiB per `ReadFile` to avoid NVMe controller latency cliffs at
+/// 1 MiB). Returns the exact bytes copied into `out`, or `0` at EOF. Used for
+/// requests too large for `io_batch` (`> Config::span`) so no worker ever
+/// mixes buffered `ReadFile` with `io_batch`'s unbuffered reads on the same
+/// archive.
 pub(super) fn read_at_direct(
     file: RawHandle,
     offset: u64,
     out: &mut [u8],
 ) -> Result<usize, HRESULT> {
     const SECTOR: usize = 4096;
-    const CHUNK: usize = 1 << 20;
+    const CHUNK: usize = 256 << 10;
     if out.is_empty() {
         return Ok(0);
     }
