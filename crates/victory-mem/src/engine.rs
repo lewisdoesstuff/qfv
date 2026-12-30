@@ -3493,6 +3493,13 @@ impl Engine {
         if w.0 == 0 {
             return;
         }
+        // Lock-free empty fast-path: when no unit of this CPU watch is dirty
+        // or hot (99.9%+ of descriptor syncs once `own_writes` and the ring
+        // handle writes), skip acquiring `GuardTable`'s mutex completely.
+        if crate::guard::cpu_watch_fast_empty_on() && !self.guards.cpu_watch_maybe_active(w.0) {
+            self.guards.note_cpu_watch_fast_empty(w.0);
+            return;
+        }
         let t0 = std::time::Instant::now();
         // 1: hash the open units, with no lock held.
         let Some(hot) = self.guards.watch_hot(w.0) else {

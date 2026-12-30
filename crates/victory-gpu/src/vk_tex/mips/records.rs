@@ -185,9 +185,54 @@ fn write_mips() -> RwLockWriteGuard<'static, Option<Mips>> {
     MIPS.write().unwrap_or_else(|e| e.into_inner())
 }
 
+thread_local! {
+    /// True only on the `vk-mips` background worker thread when
+    /// [`scoped_ceiling_on`] is active. Only that thread runs at
+    /// `ABOVE_NORMAL` (+1) and needs a scoped `ceiling::raise()` around
+    /// shared locks; calling `ceiling::raise()` on `dstorage` workers or the
+    /// title's streaming thread (`-1`) would strip their Windows I/O priority
+    /// boosts on drop and starve streaming.
+    static IS_MIPS_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as the `vk-mips` worker for [`raise_if_mips_worker`].
+pub(super) fn mark_mips_worker() {
+    IS_MIPS_WORKER.with(|c| c.set(true));
+}
+
+/// Raises the calling thread to `TIME_CRITICAL` if and only if it is the
+/// `vk-mips` worker running with [`scoped_ceiling_on`].
+#[inline]
+pub(super) fn raise_if_mips_worker() -> Option<victory_mem::ceiling::Ceiling> {
+    if scoped_ceiling_on() && IS_MIPS_WORKER.with(std::cell::Cell::get) {
+        Some(victory_mem::ceiling::raise())
+    } else {
+        None
+    }
+}
+
+/// `VICTORY_VK_MIPS_SCOPED_CEILING` (on by default; `=0` / `off` off): keep
+/// `vk-mips` at `ABOVE_NORMAL` (+1) instead of permanent `TIME_CRITICAL` (15)
+/// so its heavy image creation / staging upload work (3-6 ms/frame in dense
+/// driving) does not preempt the title's `+2` recording threads, while still
+/// raising `vk-mips` itself to `TIME_CRITICAL` around shared locks (`MIPS`,
+/// `views_first`, `warm_views`, policy/submitter queries).
+pub(super) fn scoped_ceiling_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_MIPS_SCOPED_CEILING")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
 /// The records, to change. What the store let go is dropped after the lock
 /// (with [`split`] on).
 pub(super) fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    let _up = raise_if_mips_worker();
     let mut g = write_mips();
     let held = now();
     let m = g.get_or_insert_with(Mips::default);
@@ -199,6 +244,7 @@ pub(super) fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
         Vec::new()
     };
     drop(g);
+    drop(_up);
     spot_add(Spot::lock_held, now().saturating_sub(held));
     drop(dropped);
     out
@@ -207,6 +253,7 @@ pub(super) fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
 /// The records, to look at: shared with other lookers (with [`split`] on).
 pub(super) fn with_mips_ref<R>(f: impl FnOnce(&Mips) -> R) -> R {
     if split() {
+        let _up = raise_if_mips_worker();
         let g = {
             let _t = timed(Spot::lock_read);
             MIPS.read().unwrap_or_else(|e| e.into_inner())

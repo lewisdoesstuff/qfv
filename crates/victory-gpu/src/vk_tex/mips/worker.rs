@@ -29,9 +29,14 @@ pub(super) struct Job {
 }
 
 fn run_worker() {
+    mark_mips_worker();
     let mut last_line = Instant::now();
     loop {
-        victory_mem::ceiling::helper(0);
+        if scoped_ceiling_on() {
+            victory_mem::ceiling::set_base(1);
+        } else {
+            victory_mem::ceiling::helper(0);
+        }
         // Until work was queued (the flag: set after the queue, under the
         // records' lock, so none is missed), or the line is due.
         {
@@ -116,8 +121,10 @@ fn rank_queue() -> Option<(HashMap<u64, prio::Cand>, u32)> {
     }
     let card = super::super::global().card.get()?.clone();
     let ids: Vec<TextureId> = snap.iter().filter_map(|s| s.1).collect();
+    let _up = raise_if_mips_worker();
     let mut uses = card.policy().last_uses(&ids).into_iter();
     let now = card.frame();
+    drop(_up);
     let (mut hot, mut stale, mut none) = (0, 0, 0);
     let ranks = snap
         .into_iter()
@@ -409,7 +416,10 @@ pub(super) fn round(jobs: Vec<Job>) {
     // before it), not when the finisher comes to the round; and the found
     // images whose views were made wait for it on the finisher, not here.
     let early = fast::early_gate_on() && fast::finisher().is_some();
-    let gate = (early && made + found_made > 0).then(|| card.submitted());
+    let gate = (early && made + found_made > 0).then(|| {
+        let _up = raise_if_mips_worker();
+        card.submitted()
+    });
     let mut gated: Vec<(Job, Arc<TexImage>)> = Vec::new();
     if found_made > 0 {
         if early {

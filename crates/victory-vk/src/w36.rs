@@ -176,8 +176,12 @@ impl Dropper {
             .name(name.to_string())
             .spawn(move || {
                 // Ends when every sender is gone; what is still queued then
-                // is dropped as the receiver goes.
+                // is dropped as the receiver goes. Raise to lock ceiling while
+                // destroying Vulkan objects so we never hold the driver's
+                // device lock at normal priority while `vk-pipe-submit` or
+                // `vk-heap-sync` waits on it.
                 for b in rx {
+                    victory_mem::ceiling::helper(0);
                     drop(b);
                 }
             })

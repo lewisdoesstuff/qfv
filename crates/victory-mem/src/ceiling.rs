@@ -260,6 +260,18 @@ pub fn helper(base: i32) {
     }
 }
 
+/// Sets a helper thread's steady base priority (below [`FLOOR`]) so [`raise`]
+/// lifts it to [`TOP`] only for the short intervals it holds a shared lock,
+/// instead of preempting title recording threads during lock-free work.
+pub fn set_base(base: i32) {
+    thread_local! {
+        static AT: Cell<i32> = const { Cell::new(i32::MIN) };
+    }
+    if AT.with(Cell::get) != base && os::set_priority(base) {
+        AT.with(|at| at.set(base));
+    }
+}
+
 #[cfg(windows)]
 mod os {
     use windows_sys::Win32::System::Threading::{

@@ -96,11 +96,48 @@ struct Book {
     by_image: victory_mem::fxhash::FxHashMap<vk::Image, Vec<u32>>,
 }
 
-fn book() -> std::sync::MutexGuard<'static, Book> {
+struct BookGuard {
+    guard: std::sync::MutexGuard<'static, Book>,
+    _up: Option<victory_mem::ceiling::Ceiling>,
+}
+
+impl std::ops::Deref for BookGuard {
+    type Target = Book;
+    #[inline]
+    fn deref(&self) -> &Book {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for BookGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Book {
+        &mut self.guard
+    }
+}
+
+fn book_ceiling_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_IMG_BOOK_CEILING").map_or(true, |v| {
+            let v = v.trim();
+            v != "0" && !v.eq_ignore_ascii_case("off")
+        })
+    })
+}
+
+fn book() -> BookGuard {
     static B: OnceLock<Mutex<Book>> = OnceLock::new();
-    B.get_or_init(Default::default)
+    let up = if book_ceiling_on() {
+        crate::descriptor::lock_ceiling()
+    } else {
+        None
+    };
+    let guard = B
+        .get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| e.into_inner());
+    BookGuard { guard, _up: up }
 }
 
 /// Per entry, lock-free: `frame << 32 | texture id` (`note_use`'s), the

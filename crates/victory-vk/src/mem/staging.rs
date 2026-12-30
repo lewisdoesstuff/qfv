@@ -143,16 +143,47 @@ struct Slab {
 /// it, the `vk-mips` worker's: free under 3 GiB, until over 4 GiB; W4
 /// `VICTORY_VK_HOST_TRIM_EARLY=0`: under 2 GiB, until over 3 GiB).
 static HOST_PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// True physical-RAM pressure (`avail_mb < low`, ignoring commit-only
+/// pressure): when `false`, `Direction::Up` keeps [`up_trim_floor`] slabs
+/// (default 4 = 256 MiB) and a full-slab spare trigger so driving bursts do
+/// not stall `fill` on inline 64 MiB `vkAllocateMemory`.
+static PHYS_PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the ring (and anything else here that sizes host memory) whether
-/// the PC is short of physical memory.
+/// the PC is short of physical memory or commit headroom.
 pub fn set_host_pressure(on: bool) {
     HOST_PRESSURE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the PC was short of physical memory at the last look.
+/// Tells the ring whether free physical RAM itself is below the low mark
+/// (distinct from high system commit with plenty of free physical RAM).
+pub fn set_phys_pressure(on: bool) {
+    PHYS_PRESSURE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the PC was short of physical memory or commit headroom at the last look.
 pub fn host_pressure() -> bool {
     HOST_PRESSURE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether free physical RAM itself was below the low mark at the last look.
+pub fn phys_pressure() -> bool {
+    PHYS_PRESSURE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Minimum `Direction::Up` slabs kept when physical RAM is not short
+/// (`VICTORY_VK_STAGING_UP_FLOOR`, default 4 = 256 MiB; falls back to
+/// [`TRIM_FLOOR`] = 2 under [`phys_pressure`]).
+pub(super) fn up_trim_floor() -> usize {
+    static FLOOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_VK_STAGING_UP_FLOOR")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(TRIM_FLOOR, 8)
+    });
+    if phys_pressure() { TRIM_FLOOR } else { n }
 }
 
 /// H35a (`VICTORY_VK_STAGING_TRIM`, on; `=0`: slabs live until the ring
@@ -890,11 +921,6 @@ impl StagingRing {
             });
             Self::publish(in_use);
             let now = std::time::Instant::now();
-            let idle_for = if host_pressure() {
-                TRIM_IDLE
-            } else {
-                TRIM_IDLE_ALWAYS
-            };
             if trim_on()
                 && trim_looked.is_none_or(|t| now.saturating_duration_since(t) >= TRIM_LOOK)
             {
@@ -903,9 +929,23 @@ impl StagingRing {
                 let mut out: Vec<(usize, Buf)> = Vec::new();
                 for d in 0..2 {
                     // (Not the spare: it would be made again.)
-                    let least = if d == 0 { self.spare_least() } else { 0 };
+                    let (floor, idle_for, least) = if d == 0 {
+                        let idle = if phys_pressure() {
+                            TRIM_IDLE
+                        } else {
+                            TRIM_IDLE_ALWAYS
+                        };
+                        (up_trim_floor(), idle, self.spare_least())
+                    } else {
+                        let idle = if host_pressure() {
+                            TRIM_IDLE
+                        } else {
+                            TRIM_IDLE_ALWAYS
+                        };
+                        (TRIM_FLOOR, idle, 0)
+                    };
                     out.extend(
-                        trim_idle(&mut slabs[d], TRIM_FLOOR, idle_for, now, least)
+                        trim_idle(&mut slabs[d], floor, idle_for, now, least)
                             .into_iter()
                             .map(|b| (d, b)),
                     );

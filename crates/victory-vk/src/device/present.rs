@@ -803,11 +803,19 @@ impl Swapchain {
     /// next image, beyond the one flip that may still be held behind title
     /// work: [`present_ahead_for`] of this swapchain.
     ///
-    /// More than two only for a flip whose image is there already: one that
-    /// has yet to acquire its own needs the lock of the presents before it, and
-    /// a longer line would only be shown later.
+    /// By default (`VICTORY_VK_PRESENT_AHEAD_CAP`, on; `=0` off), keep the
+    /// run-ahead steady at `FEW` (2) even while `self.spare` holds 4 images:
+    /// letting `ahead` climb to 4 while spares are present and then snap back
+    /// to 2 the moment spares drain forced `wait_presents_issued` to drain
+    /// 3 presents in a row (45-101 ms `handoff_ms` brake slams).
     pub fn present_ahead(&self) -> u64 {
-        let most = if self.spare.is_empty() {
+        static CAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cap = *CAP.get_or_init(|| {
+            std::env::var("VICTORY_VK_PRESENT_AHEAD_CAP").map_or(true, |v| {
+                v.trim() != "0" && !v.trim().eq_ignore_ascii_case("off")
+            })
+        });
+        let most = if cap || self.spare.is_empty() {
             next::FEW
         } else {
             self.spares
@@ -1857,7 +1865,7 @@ mod tests {
                     None => sc.acquire(dev).unwrap(),
                 };
                 sc.fill_spare(dev);
-                assert!(sc.spare.len() as u64 <= sc.present_ahead());
+                assert!(sc.spare.len() as u64 <= sc.present_ahead_to(sc.spares));
                 let image = sc.images[index as usize];
                 let barrier = |old, new, src_stage, src, dst_stage, dst| {
                     [vk::ImageMemoryBarrier2::default()

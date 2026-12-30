@@ -77,7 +77,7 @@ pub struct Backend {
     /// Shared with the retire closures of textures (`tex::retire`).
     pub images: Arc<std::sync::Mutex<ImageArena>>,
     pub policy: victory_mem::ResidencyPolicy,
-    pub residency: std::sync::Mutex<Residency>,
+    pub residency: Residency,
     pub sparse: Arc<std::sync::Mutex<SparsePool>>,
     pub staging: Arc<StagingRing>,
     pub fences: Arc<FenceSlab>,
@@ -508,7 +508,7 @@ impl Backend {
         let prelude = Arc::new(Prelude::default());
         let arenas = Arc::new(crate::list::CmdArenaPool::new(&dev));
         let writer = Arc::new(crate::list::ValueWriter::new(&dev)?);
-        let residency = std::sync::Mutex::new(Residency::new(&dev)?);
+        let residency = Residency::new(&dev)?;
         let reader = engine.clone();
         let submit = Submitter::new(
             crate::submit::DevRef::Shared(dev.clone()),

@@ -391,12 +391,18 @@ fn look_pressure() {
         return;
     };
     POOL_PRESSURE_AVAIL_MB.store(avail_mb, Relaxed);
+    let marks = pressure_marks();
     let was = POOL_PRESSED.load(Relaxed);
-    let pressed = pressed_next_with_commit(was, avail_mb, sys_commit_mb, pressure_marks());
+    let pressed = pressed_next_with_commit(was, avail_mb, sys_commit_mb, marks);
     POOL_PRESSED.store(pressed, Relaxed);
+    static POOL_PHYS_PRESSED: AtomicBool = AtomicBool::new(false);
+    let was_phys = POOL_PHYS_PRESSED.load(Relaxed);
+    let phys_pressed = pressed_next(was_phys, avail_mb, marks);
+    POOL_PHYS_PRESSED.store(phys_pressed, Relaxed);
     // The staging ring's idle-slab trim reads the same look
     // (`VICTORY_VK_STAGING_TRIM`).
     victory_vk::mem::staging::set_host_pressure(pressed);
+    victory_vk::mem::staging::set_phys_pressure(phys_pressed);
 }
 
 /// The PC's free physical memory and system committed memory (MiB).

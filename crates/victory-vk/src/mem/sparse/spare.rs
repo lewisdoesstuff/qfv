@@ -18,12 +18,26 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ash::vk;
 
-/// The card's fill, per mille of its budget, from which none are kept.
-const SHORT_PERMILLE: u64 = 850;
+/// The card's fill, per mille of its budget, from which none are kept
+/// (`VICTORY_VK_SPARSE_SPARES_SHORT_PM`, default 950; matches
+/// `VramPressure::High` so 16 MiB of pre-allocated spare blocks stay ready
+/// during 85–95% driving instead of forcing inline `vkAllocateMemory` stalls).
+const DEFAULT_SHORT_PERMILLE: u64 = 950;
 const LOOK: std::time::Duration = std::time::Duration::from_millis(500);
 
+fn short_permille() -> u64 {
+    static PM: OnceLock<u64> = OnceLock::new();
+    *PM.get_or_init(|| {
+        std::env::var("VICTORY_VK_SPARSE_SPARES_SHORT_PM")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0 && n <= 1000)
+            .unwrap_or(DEFAULT_SHORT_PERMILLE)
+    })
+}
+
 fn short(fill: Option<u64>) -> bool {
-    fill.is_some_and(|f| f >= SHORT_PERMILLE)
+    fill.is_some_and(|f| f >= short_permille())
 }
 
 /// Whether the card is too full to keep blocks that nothing uses.
@@ -47,7 +61,7 @@ fn target() -> usize {
 fn parse(v: Option<&str>) -> usize {
     match v.map(str::trim) {
         Some("off") => 0,
-        v => v.and_then(|v| v.parse().ok()).unwrap_or(4).min(64),
+        v => v.and_then(|v| v.parse().ok()).unwrap_or(16).min(64),
     }
 }
 
@@ -201,9 +215,13 @@ mod tests {
 
     #[test]
     fn vk_cpu_sparse_spares_values() {
-        assert_eq!(parse(None), 4);
-        assert_eq!(parse(Some("x")), 4);
-        assert!(!short(None) && !short(Some(849)) && short(Some(850)));
+        assert_eq!(parse(None), 16);
+        assert_eq!(parse(Some("x")), 16);
+        assert!(
+            !short(None)
+                && !short(Some(DEFAULT_SHORT_PERMILLE - 1))
+                && short(Some(DEFAULT_SHORT_PERMILLE))
+        );
         assert_eq!(parse(Some("0")), 0);
         assert_eq!(parse(Some("off")), 0);
         assert_eq!(parse(Some(" 3 ")), 3);

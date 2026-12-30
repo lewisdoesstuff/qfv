@@ -643,6 +643,10 @@ struct Watch {
     opened: bool,
     /// A texture guard's table's [`OpenSlots`] (`opened` counted there).
     open: Option<std::sync::Arc<OpenSlots>>,
+    /// A CPU watch has dirty or hot units (`CpuWork` counted there).
+    cpu_active: bool,
+    /// A CPU watch's `(id, CpuWork)` for lock-free empty-take checks.
+    cpu_work: Option<(u32, std::sync::Arc<CpuWork>)>,
     /// A CPU watch's own-store map, once asked for (`own_write.rs`): reset
     /// at every change of a page under the watch.
     own: Option<std::sync::Arc<OwnWrites>>,
@@ -749,7 +753,93 @@ impl OpenSlots {
     }
 }
 
+/// `VICTORY_VK_CPU_WATCH_FAST_EMPTY` (on by default; `=0` off): a CPU watch
+/// take checks [`CpuWork`] lock-free and returns immediately when no unit in
+/// the watch's bucket is dirty or hot, avoiding `GuardTable` lock contention
+/// on the 99.9%+ of descriptor syncs where `own_writes` and the ring handled
+/// every write.
+pub(crate) fn cpu_watch_fast_empty_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_CPU_WATCH_FAST_EMPTY").map_or(true, |v| {
+            v.trim() != "0" && !v.trim().eq_ignore_ascii_case("off")
+        })
+    })
+}
+
+const CPU_WORK_SLOTS: usize = 64;
+
+/// Lock-free tracker of CPU watches that currently have dirty or hot units.
+/// Mirrors [`OpenSlots`]: every mutation that adds a dirty or hot unit sets
+/// `cpu_active` under the guard table's lock before the faulting thread
+/// resumes, and a take clears it only when both `dirty` and `hot` are empty.
+pub(super) struct CpuWork {
+    active: [std::sync::atomic::AtomicU32; CPU_WORK_SLOTS],
+    skipped: [std::sync::atomic::AtomicU32; CPU_WORK_SLOTS],
+    fast_empty: std::sync::atomic::AtomicU64,
+}
+
+impl Default for CpuWork {
+    fn default() -> CpuWork {
+        CpuWork {
+            active: [const { std::sync::atomic::AtomicU32::new(0) }; CPU_WORK_SLOTS],
+            skipped: [const { std::sync::atomic::AtomicU32::new(0) }; CPU_WORK_SLOTS],
+            fast_empty: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl CpuWork {
+    #[inline]
+    fn idx(id: u32) -> usize {
+        id as usize % CPU_WORK_SLOTS
+    }
+
+    #[inline]
+    pub(super) fn maybe_active(&self, id: u32) -> bool {
+        self.active[Self::idx(id)].load(std::sync::atomic::Ordering::SeqCst) != 0
+    }
+
+    #[inline]
+    pub(super) fn note_fast_empty(&self, id: u32) {
+        self.skipped[Self::idx(id)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fast_empty
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn take_skipped(&self, id: u32) -> u32 {
+        self.skipped[Self::idx(id)].swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn fast_empty_total(&self) -> u64 {
+        self.fast_empty.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 impl Watch {
+    /// Marks this CPU watch active in [`CpuWork`] (it has dirty or hot units).
+    fn set_cpu_active(&mut self) {
+        if !self.cpu_active
+            && let Some((id, cw)) = &self.cpu_work
+        {
+            cw.active[CpuWork::idx(*id)].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.cpu_active = true;
+        }
+    }
+
+    /// Clears this CPU watch's active mark in [`CpuWork`] (no dirty or hot
+    /// units left).
+    fn clear_cpu_active(&mut self) {
+        if self.cpu_active
+            && let Some((id, cw)) = &self.cpu_work
+        {
+            cw.active[CpuWork::idx(*id)].fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            self.cpu_active = false;
+        }
+    }
+
     /// `opened` set (a fault, remap or kernel write opened units of this
     /// texture guard), counted in its table's [`OpenSlots`] **before** the
     /// caller lets the store through (the OS change comes after, under the
@@ -775,9 +865,11 @@ impl Watch {
         was
     }
 
-    /// The guard is going: its count leaves its table's [`OpenSlots`].
+    /// The guard is going: its count leaves its table's [`OpenSlots`] /
+    /// [`CpuWork`].
     fn drop_opened(mut self) {
         self.take_opened();
+        self.clear_cpu_active();
     }
 
     fn span(&self, va: u64) -> Option<Span> {
@@ -805,6 +897,7 @@ impl Watch {
             u.flags |= DIRTY;
             self.dirty.push(i as u32);
         }
+        self.set_cpu_active();
     }
 }
 
@@ -905,6 +998,9 @@ pub(super) struct WatchSet {
     /// vk-tex-hook-round2: the texture guards' `opened`, counted for a
     /// look without the lock (shared with `GuardTable::open`).
     pub(super) open: std::sync::Arc<OpenSlots>,
+    /// Lock-free tracker of CPU watches with dirty or hot units (shared with
+    /// `GuardTable::cpu_work`).
+    pub(super) cpu_work: std::sync::Arc<CpuWork>,
     /// Guard rest in nanoseconds (0: off) and whether remap-opened units
     /// rest too ([`guard_rest_ns_env`], [`guard_rest_remap_env`]).
     pub(super) rest_ns: u64,
@@ -915,11 +1011,15 @@ pub(super) struct WatchSet {
 }
 
 impl WatchSet {
-    /// An empty set counting its texture guards' `opened` in `open` (the
-    /// guard table's).
-    pub(super) fn with_open(open: std::sync::Arc<OpenSlots>) -> WatchSet {
+    /// An empty set counting its texture guards' `opened` in `open` and CPU
+    /// watches' activity in `cpu_work` (both the guard table's).
+    pub(super) fn with_open(
+        open: std::sync::Arc<OpenSlots>,
+        cpu_work: std::sync::Arc<CpuWork>,
+    ) -> WatchSet {
         WatchSet {
             open,
+            cpu_work,
             rest_ns: guard_rest_ns_env(),
             hot_rest_ns: guard_hot_rest_ns_env(),
             rest_remap: guard_rest_remap_env(),
@@ -1614,6 +1714,10 @@ impl Inner {
                 tex,
                 opened: false,
                 open: tex.map(|_| std::sync::Arc::clone(&self.watch.open)),
+                cpu_active: false,
+                cpu_work: tex
+                    .is_none()
+                    .then(|| (id, std::sync::Arc::clone(&self.watch.cpu_work))),
                 own: None,
                 busy: 0,
             },
@@ -1729,6 +1833,7 @@ impl Inner {
                         u.flags &= !HASHED;
                         u.idle = 0;
                         w.hot.push(i as u32);
+                        w.set_cpu_active();
                         t.baseline.push(i as u32);
                     } else {
                         u.flags &= !OPEN;
@@ -1824,6 +1929,7 @@ impl GuardTable {
     pub fn cpu_watch_counters(&self) -> CpuWatchCounters {
         let inner = self.lock();
         let mut c = inner.watch.c;
+        c.takes += self.cpu_work.fast_empty_total();
         for w in inner.watch.watches.values().filter(|w| w.tex.is_none()) {
             c.watches += 1;
             c.watched_units += w.units.len() as u64;
@@ -2740,6 +2846,19 @@ impl GuardTable {
 
     // ---- a take, in phases (Engine::take_cpu_writes) ---------------------------
 
+    /// Lock-free check: whether CPU watch `id` may have dirty or hot units.
+    #[inline]
+    pub(crate) fn cpu_watch_maybe_active(&self, id: u32) -> bool {
+        self.cpu_work.maybe_active(id)
+    }
+
+    /// Notes a take of CPU watch `id` skipped lock-free because no unit was
+    /// dirty or hot.
+    #[inline]
+    pub(crate) fn note_cpu_watch_fast_empty(&self, id: u32) {
+        self.cpu_work.note_fast_empty(id);
+    }
+
     /// Phase 1: the hot units of watch `id` and where their bytes are, for
     /// the engine to hash with no lock held. `None`: no such watch.
     pub(crate) fn watch_hot(&self, id: u32) -> Option<Hot> {
@@ -2775,8 +2894,9 @@ impl GuardTable {
     ) -> Option<Take> {
         let mut inner = self.lock();
         let ws = &mut inner.watch;
+        let skipped = ws.cpu_work.take_skipped(id);
         let w = ws.watches.get_mut(&id)?;
-        w.takes = w.takes.wrapping_add(1);
+        w.takes = w.takes.wrapping_add(skipped).wrapping_add(1);
         ws.c.takes += 1;
         let mut items: Vec<u32> = std::mem::take(&mut w.dirty);
         let units = &w.units;
@@ -2788,6 +2908,9 @@ impl GuardTable {
         );
         items.sort_unstable();
         items.dedup();
+        if items.is_empty() {
+            w.clear_cpu_active();
+        }
         let fresh = w.epoch == epoch;
         Some(Take {
             id,
@@ -2931,6 +3054,9 @@ impl GuardTable {
             }
         }
         out.extend(cur);
+        if w.dirty.is_empty() && !w.hot.iter().any(|&i| w.units[i as usize].flags & HOT != 0) {
+            w.clear_cpu_active();
+        }
     }
 }
 

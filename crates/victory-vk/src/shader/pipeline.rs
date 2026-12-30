@@ -1724,12 +1724,28 @@ fn general_wake(hurry_all: bool) -> GeneralWake {
     }
 }
 
+/// Priority for urgent/waited-for compile workers and SPIR-V readers
+/// (`VICTORY_VK_PIPE_URGENT_PRIO`, default `2` = `THREAD_PRIORITY_HIGHEST`,
+/// matching the recording thread waiting on them so other priority-2 title job
+/// threads don't starve `first bind` compiles for 20–100 ms; `1` = old
+/// `ABOVE_NORMAL`).
+fn urgent_priority() -> i32 {
+    static P: OnceLock<i32> = OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("VICTORY_VK_PIPE_URGENT_PRIO")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|&p| matches!(p, -1 | 0 | 1 | 2))
+            .unwrap_or(2)
+    })
+}
+
 /// The thread priority a worker runs a job at (`set_current_thread_priority`
-/// units): the urgent worker always +1; a general one +1 for a waited-for
-/// job (`from_urgent`) under `hurry_all`, otherwise -1.
+/// units): the urgent worker always `urgent_priority()`; a general one the
+/// same for a waited-for job (`from_urgent`) under `hurry_all`, otherwise -1.
 fn job_priority(urgent_only: bool, from_urgent: bool, hurry_all: bool) -> i32 {
     if urgent_only || (from_urgent && hurry_all) {
-        1
+        urgent_priority()
     } else {
         -1
     }
@@ -4237,10 +4253,11 @@ mod hurry_tests {
     // under the switch; the urgent worker is always raised.
     #[test]
     fn vk_cpu_general_workers_are_raised_only_for_waited_for_jobs() {
-        assert_eq!(job_priority(true, false, false), 1);
-        assert_eq!(job_priority(true, true, true), 1);
+        let u = urgent_priority();
+        assert_eq!(job_priority(true, false, false), u);
+        assert_eq!(job_priority(true, true, true), u);
         assert_eq!(job_priority(false, false, true), -1, "background job");
-        assert_eq!(job_priority(false, true, true), 1, "waited-for job");
+        assert_eq!(job_priority(false, true, true), u, "waited-for job");
         assert_eq!(job_priority(false, true, false), -1, "=0: as before");
     }
 }

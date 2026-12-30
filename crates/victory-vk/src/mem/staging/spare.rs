@@ -29,7 +29,7 @@
 use std::sync::{Arc, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{Direction, Grow, Inner, Slab, StagingRing, dir_index, host_pressure, place};
+use super::{Direction, Grow, Inner, Slab, StagingRing, dir_index, phys_pressure, place};
 use crate::device::Buf;
 use crate::error::Result;
 
@@ -142,7 +142,7 @@ impl StagingRing {
 
     /// The bytes under which the up direction gets a spare (0: it gets none).
     pub(super) fn spare_least(&self) -> u64 {
-        match (on(), aside(), host_pressure()) {
+        match (on(), aside(), phys_pressure()) {
             (false, ..) | (_, false, true) => 0,
             (_, true, false) => self.slab,
             _ => self.slab / 2,

@@ -139,6 +139,7 @@ fn gpu_vk_pipelines_are_made_with_the_words_let_go() {
     made(b, compute).expect("made");
 
     victory_vk::shader::keep::cool(1 << 40);
+    victory_vk::shader::keep::flush_zip();
     for s in pso.stages() {
         assert!(s.spirv.held().is_none(), "{:?}'s words are gone", s.stage);
     }
@@ -203,6 +204,7 @@ fn gpu_vk_stages_made_by_threads_at_once_can_all_be_let_go() {
             made.into_iter().map(|t| t.join().unwrap()).collect()
         });
         victory_vk::shader::keep::cool((1 << 42) + round * 1000);
+        victory_vk::shader::keep::flush_zip();
         for p in &kept {
             assert!(p.spirv.held().is_none(), "round {round}: held for good");
         }

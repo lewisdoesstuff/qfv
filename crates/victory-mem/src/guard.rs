@@ -83,10 +83,10 @@ mod map;
 pub(crate) mod own_write;
 mod watch;
 pub use own_write::{OwnWrites, take_own_counts};
-pub(crate) use watch::DueArm;
 #[cfg(test)]
 pub(crate) use watch::set_tex_card_whole_page;
 pub use watch::{CpuWatchCounters, TexSourceCounters, set_watch_whole_page_for_tests};
+pub(crate) use watch::{DueArm, cpu_watch_fast_empty_on};
 
 /// The guard unit (the OS page).
 pub const UNIT: u32 = 0x1000;
@@ -1722,6 +1722,8 @@ pub struct GuardTable {
     /// texture slot for a re-arm's look without the lock (the watch set
     /// holds the same counts; `tex_maybe_open`).
     open: std::sync::Arc<watch::OpenSlots>,
+    /// Lock-free tracker of CPU watches with dirty or hot units.
+    cpu_work: std::sync::Arc<watch::CpuWork>,
     /// Re-arms let off by that look (`note_rearm_fast`).
     rearm_fast: std::sync::atomic::AtomicU64,
 }
@@ -1729,7 +1731,11 @@ pub struct GuardTable {
 impl GuardTable {
     pub fn new() -> GuardTable {
         let open = std::sync::Arc::new(watch::OpenSlots::default());
-        let watch = watch::WatchSet::with_open(std::sync::Arc::clone(&open));
+        let cpu_work = std::sync::Arc::new(watch::CpuWork::default());
+        let watch = watch::WatchSet::with_open(
+            std::sync::Arc::clone(&open),
+            std::sync::Arc::clone(&cpu_work),
+        );
         let walks = arm_walk::Walks::from_env();
         GuardTable {
             inner: Mutex::new(Inner {
@@ -1760,6 +1766,7 @@ impl GuardTable {
                 rest_ticks: card_rest_ticks_env(),
             }),
             open,
+            cpu_work,
             rearm_fast: std::sync::atomic::AtomicU64::new(0),
         }
     }

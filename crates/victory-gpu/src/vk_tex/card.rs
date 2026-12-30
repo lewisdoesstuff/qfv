@@ -698,7 +698,7 @@ impl TexCard for BackendTexCard {
             policy: &b.policy,
             run: &handle,
         };
-        let r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
+        let r = &b.residency;
         if mv {
             r.prepare_relocate(&cx, t)
         } else if first < t.first_level {
@@ -722,8 +722,8 @@ impl TexCard for BackendTexCard {
             policy: &b.policy,
             run: &handle,
         };
-        let r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
-        r.begin_with_after(&cx, jobs, true)
+        b.residency
+            .begin_with_after(&cx, jobs, true)
             .into_iter()
             .map(|s| s.map_err(|e| e.to_string()))
             .collect()
@@ -742,8 +742,8 @@ impl TexCard for BackendTexCard {
             policy: &b.policy,
             run: &handle,
         };
-        let r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
-        r.begin_with_after(&cx, jobs, false)
+        b.residency
+            .begin_with_after(&cx, jobs, false)
             .into_iter()
             .map(|s| s.map_err(|e| e.to_string()))
             .collect()
@@ -785,8 +785,7 @@ impl TexCard for BackendTexCard {
             policy: &b.policy,
             run: &handle,
         };
-        let r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
-        r.retire_replaced(&cx, old, last);
+        b.residency.retire_replaced(&cx, old, last);
     }
     fn drain_blocks(&self) -> Vec<u32> {
         let (slack_mb, fill) = drain_marks();

@@ -40,6 +40,7 @@ pub(in crate::vk_tex) fn views_first(
     if !super::super::swap_views_first_on() {
         return 0;
     }
+    let _up = raise_if_mips_worker();
     card.prepare_views(
         super::super::TexKey::Handle(handle),
         t.image,
@@ -89,6 +90,7 @@ pub(super) fn warm_views(
     if !batch_views() {
         return;
     }
+    let _up = raise_if_mips_worker();
     let (Some(words), Some(b)) = (shape.view.get(), crate::backend::vk_if_made()) else {
         return;
     };
