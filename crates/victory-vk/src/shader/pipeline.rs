@@ -1735,7 +1735,7 @@ fn urgent_priority() -> i32 {
         std::env::var("VICTORY_VK_PIPE_URGENT_PRIO")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
-            .filter(|&p| matches!(p, -1 | 0 | 1 | 2))
+            .filter(|&p| matches!(p, -1..=2))
             .unwrap_or(2)
     })
 }
