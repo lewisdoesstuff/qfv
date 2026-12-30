@@ -2,6 +2,26 @@
 
 All notable changes to QFV are documented in this file.
 
+## v0.4.4 — 2026-12-30
+
+DirectStorage driving stall fixes, major frametime variance (`p50 → p99`) reductions across static scenes, city walking, and driving, and a separate opt-in mip cap for whole-loaded textures.
+
+### Streaming & Driving Stability
+- **Eliminated multi-second DirectStorage driving stalls:** replaced unbounded request queues with a bounded ring FIFO, added an uncompressed inflate cache (`dstorage/inflate_cache.rs`) to avoid redundant decompression during driving bursts, added urgent escalation for overdue streaming requests, and tightened read spans to 256 KiB.
+
+### Frametime Variance (`p50 → p99`) & Smoothness
+- **Cut frametime variance across static scenes, city walking, and city driving:**
+  - Lock-free fast-empty `take_cpu_writes` path (`VICTORY_VK_CPU_WATCH_FAST_EMPTY=0` to disable).
+  - Priority ceiling on `arch_a::img::book()` (`VICTORY_VK_IMG_BOOK_CEILING=0`) and `vk-w36-drop`, plus lock-free `Backend::residency` and a TLS-guarded scoped priority ceiling on `vk-mips` (`VICTORY_VK_MIPS_SCOPED_CEILING=0`).
+  - Background-compressed 640 MiB in-RAM SPIR-V cache (`vk-spirv-zip`, `VICTORY_VK_SPIRV_MEM_MB`) and `HIGHEST` priority for urgent pipeline workers (`VICTORY_VK_PIPE_URGENT_PRIO=2`).
+  - Steady `Swapchain::present_ahead` cap (`VICTORY_VK_PRESENT_AHEAD_CAP=0`), 4-slab / 256 MiB `staging_up` trim floor (`VICTORY_VK_STAGING_UP_FLOOR`) with separate physical memory pressure tracking, and 16 pre-allocated sparse spare blocks up to 950‰ VRAM (`VICTORY_VK_SPARSE_SPARES`, `VICTORY_VK_SPARSE_SPARES_SHORT_PM`).
+  - Measured on 4K DLSS Performance + HW RT (RTX 5070 Ti, no Frame Generation): `house-still` **p50 22.8 / p99 26.3 ms** (`+3.5 ms` spread, down from `23.6 / 31.2 ms` on `v0.4.1`), `city-street-walk` **p50 24.4 / p99 29.0 ms** (`+4.6 ms` spread, down from `27.1 / 35.0 ms`), `city-drive` **p50 24.2 / p99 35.9 ms** (`+11.7 ms` spread), and `city-dense-drive` **p50 30.1 / p99 44.8 ms** — all with **0 VRAM spills** and **0 frames >125 ms**.
+
+### Textures
+- **Separate mip dimension cap for whole-loaded textures (`VICTORY_VK_LOADED_MIPS_MAX_DIM`):** opt-in override for textures arriving with all mip levels loaded (such as loading artwork) without affecting the streamed mip cap; inherits `VICTORY_VK_MIPS_MAX_DIM` when unset. By [@Cant-Code-ops](https://github.com/Cant-Code-ops) ([#26](https://github.com/lewisdoesstuff/QFV/pull/26)).
+
+> **Upgrade note:** Upgrading from `v0.4.3` requires **no** shader rewarm or cache wipe — existing shader and pipeline caches are reused directly.
+
 ## v0.4.3 — 2026-12-29
 
 Overhauled DLSS Frame Generation (quality, smooth CPU pacing, and HDR10 support), fixes for multi-second driving freezes/pop-in and crackly audio, ~1 GB VRAM / ~1.7 GB host-commit reductions, uProf CPU hotspot optimizations, a hardened PS5 Pro graphics preset with expanded launcher controls, LDS bounds-checking for GPU stability, Photo Studio PNG saving, pause-menu 3D scene fix, and full-resolution Series S focus-mode highlights.
