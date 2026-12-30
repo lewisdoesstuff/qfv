@@ -4,7 +4,7 @@ use super::*;
 
 // ---- the title's mip calls ---------------------------------------------------
 
-/// Tight-VRAM mip dimension cap (`VICTORY_VK_MIPS_MAX_DIM`, default 1024 on
+/// Tight-VRAM mip dimension cap (`VICTORY_VK_MIPS_MAX_DIM`, default 512 on
 /// cards with <= 13 GiB effective VRAM, 0 = off on 16 GB+ cards). Multi-mip
 /// sampled 2D textures larger than this drop their finest mip(s) so 2K/4K
 /// world textures use 75–94% less VRAM and bandwidth; `vkdesc::resident`
@@ -14,11 +14,7 @@ pub(super) static CLAMPED_LOADED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn mips_max_dim() -> u32 {
     static ENV: OnceLock<Option<u32>> = OnceLock::new();
-    let env = *ENV.get_or_init(|| {
-        std::env::var("VICTORY_VK_MIPS_MAX_DIM")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-    });
+    let env = *ENV.get_or_init(|| read_max_dim("VICTORY_VK_MIPS_MAX_DIM"));
     env.unwrap_or_else(|| {
         if victory_vk::mem::tight_vram() {
             512
@@ -26,6 +22,18 @@ pub(super) fn mips_max_dim() -> u32 {
             0
         }
     })
+}
+
+/// A separate cap for textures placed with all their mip data already loaded.
+/// The title can use this path for loading artwork.
+pub(super) fn loaded_mips_max_dim() -> u32 {
+    static ENV: OnceLock<Option<u32>> = OnceLock::new();
+    ENV.get_or_init(|| read_max_dim("VICTORY_VK_LOADED_MIPS_MAX_DIM"))
+        .unwrap_or_else(mips_max_dim)
+}
+
+fn read_max_dim(key: &str) -> Option<u32> {
+    std::env::var(key).ok()?.trim().parse().ok()
 }
 
 fn is_bc_dxgi(dxgi: u32) -> bool {

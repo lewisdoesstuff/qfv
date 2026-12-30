@@ -51,7 +51,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         src.address = l.memory as u64;
         // `row_prefix` and `level_image` read from CPU placement memory, not
         // the Vulkan image, so loaded textures can safely clamp `first_level`.
-        let first = clamped_first(&td, 0, mips_max_dim());
+        let first = clamped_first(&td, 0, loaded_mips_max_dim());
         if first > 0 {
             CLAMPED_LOADED.fetch_add(1, Relaxed);
         }
