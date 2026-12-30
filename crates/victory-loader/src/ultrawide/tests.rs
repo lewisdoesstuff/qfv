@@ -205,6 +205,51 @@ fn stub<'a>(a: &'a Asm, g: &[Group], at: usize) -> Option<&'a [u8]> {
 const MAP_ART: [(usize, &str); 3] = [ui::MAP_ICONS[0], ui::MAP_ICONS[1], ui::MAP_PLACE_NAME];
 
 #[test]
+fn the_composite_hook_rewrites_only_paired_projection_constants() {
+    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    for out in [(1920, 1080), (2560, 1440), (3440, 1440), (5120, 1440)] {
+        let (a, g) = made(out, false);
+        let code = stub(&a, &g, ui::COMPOSITE_HOOK).unwrap();
+        let x_in = ((2.0 / 3840.0) as f32).to_le_bytes();
+        let y_in = ((-2.0 / 2160.0) as f32).to_le_bytes();
+        let x_out = ((2.0 / f64::from(out.0)) as f32).to_le_bytes();
+        let y_out = ((-2.0 / f64::from(out.1)) as f32).to_le_bytes();
+
+        let cmp_x = [&[0x3d][..], &x_in].concat();
+        let cmp_y = [&[0x81, 0x7c, 0x8a, 0x14][..], &y_in].concat();
+        let mov_x = [&[0xc7, 0x04, 0x8a][..], &x_out].concat();
+        let mov_y = [&[0xc7, 0x44, 0x8a, 0x14][..], &y_out].concat();
+        let loop_end = [0xff, 0xc1, 0x83, 0xf9, 0x73];
+
+        let p_cx = find(code, &cmp_x).unwrap_or_else(|| panic!("{out:?}: missing cmp x"));
+        let p_cy = find(code, &cmp_y).unwrap_or_else(|| panic!("{out:?}: missing cmp y"));
+        let p_mx = find(code, &mov_x).unwrap_or_else(|| panic!("{out:?}: missing mov x"));
+        let p_my = find(code, &mov_y).unwrap_or_else(|| panic!("{out:?}: missing mov y"));
+        let p_end = find(code, &loop_end).unwrap_or_else(|| panic!("{out:?}: missing 0x73 bound"));
+        assert!(
+            p_cx < p_cy && p_cy < p_mx && p_mx < p_my && p_my < p_end,
+            "{out:?}"
+        );
+    }
+    assert!(
+        stub(
+            &made((3840, 2160), false).0,
+            &made((3840, 2160), false).1,
+            ui::COMPOSITE_HOOK
+        )
+        .is_none()
+    );
+    assert!(
+        stub(
+            &made((2560, 1440), true).0,
+            &made((2560, 1440), true).1,
+            ui::COMPOSITE_HOOK
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn the_pause_maps_art_shrinks_with_the_output() {
     for (out, k) in [
         ((1280, 720), 1.0 / 3.0),

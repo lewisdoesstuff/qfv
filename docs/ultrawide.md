@@ -87,8 +87,6 @@ rectangle. `VICTORY_FIT_BARS=0` stretches the picture to the window.
 
 ## Known limits
 
-- On Series X below 4K the art of the intro, before the loading screens, is
-  stretched sideways.
 - On outputs wider than 16:9 some title cards and the intro cutscene are
   stretched, as in VI-Ultrawide.
 - On a wide output the loading art is shown whole, with black at its sides.

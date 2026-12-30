@@ -112,16 +112,26 @@ fn ui_root((w, h): (u32, u32)) -> Edit {
     }
 }
 
+/// Where the composite constant-buffer upload is hooked to scale 4K
+/// orthographic UI projection matrices to the output size.
+pub(super) const COMPOSITE_HOOK: usize = 0x4fa3227;
+
 /// How the interface reaches the screen: its projection, the default
 /// viewport, the in-game screen rectangle, the size of a pixel, and on
 /// Series S its plane.
 fn composite(a: &mut Asm, l: &Layout) -> Vec<Edit> {
-    const HOOK: usize = 0x4fa3227;
     const COPY: usize = 0x4fa3249;
     const COMPARE: usize = 0x4fa322c;
     let (w, h) = (f64::from(l.out.0), f64::from(l.out.1));
-    let mut e = vec![edit(HOOK, "4584ff751d", jmp(HOOK, a.here(), 5))];
-    // Constants about to be uploaded: 2/3840 and -2/2160 become 2/w and -2/h.
+    let mut e = vec![edit(
+        COMPOSITE_HOOK,
+        "4584ff751d",
+        jmp(COMPOSITE_HOOK, a.here(), 5),
+    )];
+    // Constants about to be uploaded: a 3840x2160 projection matrix holds
+    // 2/3840 and -2/2160 five dwords apart; rewrite the pair to 2/w and -2/h.
+    // Requiring both avoids rewriting a lone 1/1920 (same bits as 2/3840),
+    // which stretches intro videos horizontally on Series X below 4K.
     // Series S's own plane maps the first two to all of it: left alone there.
     a.cmp0(UI_PLANE)
         .j("0f85", "ui_done")
@@ -131,22 +141,17 @@ fn composite(a: &mut Asm, l: &Layout) -> Vec<Edit> {
         .b("8b048a") // mov eax, [rdx+rcx*4]
         .b("3d")
         .f(2.0 / 3840.0)
-        .j("0f85", "ui_height")
-        .b("c7048a")
-        .f(2.0 / w)
-        .j("e9", "ui_next")
-        .l("ui_height")
-        .b("3d")
+        .j("0f85", "ui_next")
+        .b("817c8a14") // cmp dword [rdx+rcx*4+0x14], -2/2160: the same matrix
         .f(-2.0 / 2160.0)
         .j("0f85", "ui_next")
-        .b("817c8aec") // cmp dword [rdx+rcx*4-0x14], 2/w: the same matrix
+        .b("c7048a") // mov dword [rdx+rcx*4], 2/w
         .f(2.0 / w)
-        .j("0f85", "ui_next")
-        .b("c7048a")
+        .b("c7448a14") // mov dword [rdx+rcx*4+0x14], -2/h
         .f(-2.0 / h)
         .l("ui_next")
         .b("ffc1") // inc ecx
-        .b("83f978") // cmp ecx, 0x78
+        .b("83f973") // cmp ecx, 0x73 (0x78 - 5, keeps +0x14 in bounds)
         .j("0f82", "ui_loop")
         .l("ui_done")
         .b("4584ff") // test r15b, r15b
