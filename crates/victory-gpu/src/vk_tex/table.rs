@@ -532,6 +532,7 @@ impl Textures {
             back: std::sync::atomic::AtomicU8::new(0),
             back_seq: AtomicU64::new(0),
             handle: false,
+            host_decommitted: AtomicBool::new(false),
         }))
     }
 

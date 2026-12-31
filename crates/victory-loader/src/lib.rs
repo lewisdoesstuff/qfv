@@ -40,6 +40,11 @@ pub mod heap_feed_hook;
 /// (SavageCore/EngineHook `a0f91fcef`, GPL-3.0-or-later).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod hybrid_cpu_heaps;
+/// Hybrid No-UMA Layer B3: Class-A and TxdStore Class-B streamed chunks on
+/// plain `VirtualAlloc` with post-upload 4 KiB `MEM_DECOMMIT`
+/// (SavageCore/EngineHook `a0f91fcef`, GPL-3.0-or-later).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod hybrid_streamed_chunks;
 /// Verified live RAGE9 graphics settings access (1.0.2.1 BLAKE3-anchored).
 pub mod live_settings;
 /// The map data store's null-loader guard and its H1/H2 diagnostics.

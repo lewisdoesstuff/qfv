@@ -209,6 +209,12 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             });
             return None;
         };
+        if r.vk.as_ref().is_some_and(|vk| {
+            vk.host_decommitted
+                .load(std::sync::atomic::Ordering::Acquire)
+        }) {
+            return None;
+        }
         let layout = r.shape.as_ref().and_then(|s| s.layout.clone());
         Some((layout, l.memory, l.size))
     })?;
@@ -258,6 +264,12 @@ pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
     let got = with_mips_ref(|m| {
         let r = record_ref(m, handle).ok()?;
         let l = r.loaded.as_ref()?;
+        if r.vk.as_ref().is_some_and(|vk| {
+            vk.host_decommitted
+                .load(std::sync::atomic::Ordering::Acquire)
+        }) {
+            return None;
+        }
         let known = r.shape.as_ref().is_some_and(|s| s.layout.is_some());
         known.then_some((l.memory, l.size))
     });

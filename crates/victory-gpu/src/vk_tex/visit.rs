@@ -504,6 +504,29 @@ impl Textures {
             }
         }
         if rest.is_empty() {
+            if t.handle
+                && !t.host_decommitted.load(Relaxed)
+                && let Some(src) = cur.desc.source.as_ref()
+                && src.address != 0
+            {
+                let mips_count = cur.desc.mips;
+                let first = cur.first_level;
+                let expected = (0..src.subresources.len() as u32)
+                    .filter(|&sub| mips_count == 0 || sub % mips_count >= first)
+                    .count();
+                let uploaded_len = lock(&t.uploaded).len();
+                if expected > 0 && uploaded_len >= expected {
+                    let extent = src
+                        .subresources
+                        .iter()
+                        .map(|&(o, n)| o.saturating_add(n))
+                        .max()
+                        .unwrap_or(0);
+                    if extent > 0 && mips::notify_loaded_uploaded(src.address, extent) {
+                        t.host_decommitted.store(true, Release);
+                    }
+                }
+            }
             return (ring_full, rest);
         }
         self.counts

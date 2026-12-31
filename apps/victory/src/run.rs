@@ -737,6 +737,17 @@ pub fn run(
         unsafe {
             victory_loader::hybrid_cpu_heaps::install_asked(image.base(), size, hash.as_str())
         };
+        // Hybrid No-UMA Layer B3: Class-A and TxdStore Class-B streamed chunks on
+        // plain VirtualAlloc with post-upload 4 KiB MEM_DECOMMIT
+        // (VICTORY_HYBRID_STREAMED_CHUNKS=0 off; VICTORY_HYBRID_STREAMED_TXD=0 keeps TxdStore on xmem).
+        // SAFETY: as above; non-overlapping with all hooks above.
+        if unsafe {
+            victory_loader::hybrid_streamed_chunks::install_asked(image.base(), size, hash.as_str())
+        } {
+            victory_gpu::mips_hooks::set_on_loaded_uploaded(
+                victory_loader::hybrid_streamed_chunks::decommit_range,
+            );
+        }
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

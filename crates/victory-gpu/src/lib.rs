@@ -300,6 +300,15 @@ pub mod mips_hooks {
         pub hook: usize,
     }
 
+    /// Registers the Hybrid B3 callback invoked after a `mips::loaded`
+    /// texture finishes uploading all expected subresources.
+    pub fn set_on_loaded_uploaded(cb: fn(u64, u64) -> bool) {
+        #[cfg(windows)]
+        crate::vk_tex::mips::set_on_loaded_uploaded(cb);
+        #[cfg(not(windows))]
+        let _ = cb;
+    }
+
     /// Whether the hooks are wanted for the image of this hash (under vk,
     /// the table's build, the switches not `0`).
     pub fn wanted(blake3_hex: &str) -> bool {

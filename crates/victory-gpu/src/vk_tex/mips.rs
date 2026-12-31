@@ -207,6 +207,21 @@ pub(crate) fn line() -> String {
     )
 }
 
+/// Hybrid B3 callback invoked once a `mips::loaded` texture finishes uploading
+/// all expected subresources to VRAM. Returns `true` if the host `TxdStore`
+/// Class-B backing pages were decommitted.
+static ON_LOADED_UPLOADED: OnceLock<fn(u64, u64) -> bool> = OnceLock::new();
+
+/// Registers the callback invoked after a `mips::loaded` texture finishes
+/// uploading all expected subresources.
+pub fn set_on_loaded_uploaded(cb: fn(u64, u64) -> bool) {
+    let _ = ON_LOADED_UPLOADED.set(cb);
+}
+
+pub(super) fn notify_loaded_uploaded(addr: u64, len: u64) -> bool {
+    ON_LOADED_UPLOADED.get().is_some_and(|cb| cb(addr, len))
+}
+
 /// Starts what the layer runs (the worker): at the install.
 pub(crate) fn start() {
     worker();
