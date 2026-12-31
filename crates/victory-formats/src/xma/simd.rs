@@ -374,11 +374,17 @@ mod tests {
             -0.0,
             f32::MIN_POSITIVE,
         ];
-        for i in -65_600..=65_600i32 {
+        let step = if cfg!(debug_assertions) { 16 } else { 1 };
+        for i in (-65_600..=65_600i32).step_by(step) {
             let v = i as f32 / 2.0 / 32768.0;
             values.extend([v, v.next_up(), v.next_down()]);
         }
-        values.extend((0..200_000).map(|_| noise(&mut seed) * 1.5));
+        let n = if cfg!(debug_assertions) {
+            10_000
+        } else {
+            200_000
+        };
+        values.extend((0..n).map(|_| noise(&mut seed) * 1.5));
         for v in values {
             assert_eq!(sample(v), super::super::to_i16(v), "{v:?}");
         }

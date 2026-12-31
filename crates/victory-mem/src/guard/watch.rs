@@ -3071,7 +3071,8 @@ mod pins_tests {
         let mut model = std::collections::BTreeMap::<(PhysPage, u8), u32>::new();
         let (mut pins, mut under_way) = (Pins::default(), Vec::new());
         let mut r = 0x9e37_79b9_7f4a_7c15u64;
-        for _ in 0..4000 {
+        let steps = if cfg!(debug_assertions) { 600 } else { 4000 };
+        for _ in 0..steps {
             r ^= r << 13;
             r ^= r >> 7;
             r ^= r << 17;

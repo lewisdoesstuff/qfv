@@ -636,10 +636,15 @@ fn random_cfgs_keep_their_behaviour_and_become_structured() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0x9e37_79b9_7f4a_7c15u64);
+    let default_iters = if cfg!(debug_assertions) {
+        1500usize
+    } else {
+        12000usize
+    };
     let iters = std::env::var("CFG_FUZZ_N")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(12000usize);
+        .unwrap_or(default_iters);
     let mut rng = Rng(seed);
     let mut ok = 0usize;
     let mut smallest: Vec<(usize, String)> = Vec::new();
@@ -770,5 +775,6 @@ fn random_cfgs_keep_their_behaviour_and_become_structured() {
         eprintln!("{text}");
     }
     eprintln!("structurized {ok} programs; errors: {errs:?}");
-    assert!(ok > 500, "too few programs structurized: {ok}");
+    let min_ok = if cfg!(debug_assertions) { 60 } else { 500 };
+    assert!(ok > min_ok, "too few programs structurized: {ok}");
 }

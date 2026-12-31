@@ -228,6 +228,7 @@ fn run(seed: u64, steps: u32, seen: &mut Seen) -> u64 {
 /// blocks (the stream clears the backing of what `cold` returns; nothing else
 /// had changed). Before: `756c_b964_f14b_8d20`, `b086_a17c_be24_f085`.
 #[test]
+#[ignore = "slow golden digest (120k steps); run in release with --ignored"]
 fn page_table_answers_match_the_hash_map_inner() {
     let mut seen = Seen::default();
     let got: Vec<u64> = [

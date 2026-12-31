@@ -1777,6 +1777,7 @@ mod tests {
                 narrow[(m * BUCKETS + b) * 2..][..2].copy_from_slice(&(f as u16).to_le_bytes());
             }
         }
+        let step = if cfg!(debug_assertions) { 31 } else { 1 };
         for t in [
             Tables::builtin().unwrap(),
             Tables::parse(&tables()).unwrap(),
@@ -1784,13 +1785,26 @@ mod tests {
         ] {
             for model in 0..MODELS as u8 {
                 let start = &t.start[usize::from(model)];
-                for slot in 0..1u32 << 16 {
+                let check = |slot: u32| {
                     let scan = start[1..].iter().filter(|&&s| s <= slot).count();
                     assert_eq!(
                         bucket_of(&t, model, slot),
                         scan,
                         "model {model} slot {slot}"
                     );
+                };
+                for slot in (0..1u32 << 16).step_by(step).chain([0xffff]) {
+                    check(slot);
+                }
+                if step > 1 {
+                    for &s in start {
+                        for d in [-1i32, 0, 1] {
+                            let slot = s as i32 + d;
+                            if (0..1 << 16).contains(&slot) {
+                                check(slot as u32);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1827,13 +1841,14 @@ mod tests {
     /// every model and slot of the shipped tables and ours, at assorted states.
     #[test]
     fn payload_step_matches_the_reference_decode() {
+        let step = if cfg!(debug_assertions) { 31 } else { 1 };
         for t in [
             Tables::builtin().unwrap(),
             Tables::parse(&tables()).unwrap(),
         ] {
             for model in 0..MODELS as u8 {
                 for high in [0x100u32, 0x1234, 0xffff] {
-                    for slot in 0..1u32 << 16 {
+                    for slot in (0..1u32 << 16).step_by(step).chain([0xffff]) {
                         let x = high << 16 | slot;
                         if x <= LOW {
                             continue;
@@ -1963,15 +1978,21 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
+        let block_counts: &[usize] = if cfg!(debug_assertions) {
+            &[1, 2, 3, 33, 500]
+        } else {
+            &[1, 2, 3, 33, 700, 4000]
+        };
+        let corruptions = if cfg!(debug_assertions) { 3 } else { 6 };
         for bc in [1, 3, 4, 5, 6, 7] {
-            for blocks in [1, 2, 3, 33, 700, 4000] {
+            for &blocks in block_counts {
                 let (src, records) = model_stream(&t, bc, blocks, rand() | 1);
                 assert_eq!(same_lanes(&t, bc, &src, blocks), Ok(()));
                 let layout = Layout::of(bc).unwrap();
                 let mut got = vec![0u8; blocks * layout.stride()];
                 decode_lanes(&layout, &src, blocks, &mut got, &t).unwrap();
                 assert!(got == records.concat(), "BC{bc}, {blocks} blocks");
-                for _ in 0..6 {
+                for _ in 0..corruptions {
                     let cut = rand() as usize % src.len();
                     let _ = same_lanes(&t, bc, &src[..cut], blocks);
                     let mut bad = src.clone();
@@ -2082,11 +2103,12 @@ mod tests {
     #[test]
     fn fast_lanes_match_the_reference_on_noise() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let rounds = if cfg!(debug_assertions) { 60 } else { 400 };
         for t in [
             Tables::builtin().unwrap(),
             Tables::parse(&tables()).unwrap(),
         ] {
-            for round in 0..400 {
+            for round in 0..rounds {
                 let len = round * 37 % 5000;
                 let src: Vec<u8> = (0..len)
                     .map(|_| {

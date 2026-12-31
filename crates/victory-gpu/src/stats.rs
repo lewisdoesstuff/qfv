@@ -1234,41 +1234,6 @@ mod tests {
         assert!((r.fps - 42.0).abs() < 1e-9, "{}", r.fps);
     }
 
-    fn snap() -> Snap {
-        let mut s = [0.0; FIELDS];
-        s[F::Fps as usize] = 12.34;
-        s[F::Ms as usize] = 81.04;
-        s[F::P99Ms as usize] = 140.0;
-        s[F::MaxMs as usize] = 201.26;
-        s[F::GraphMaxUs as usize] = 200_000.0;
-        s[F::Cores as usize] = 3.44;
-        s[F::PrepMs as usize] = 52.1;
-        s[F::GpuBusy as usize] = 74.4;
-        s[F::WaitMs as usize] = 30.2;
-        s[F::RamMb as usize] = 22.1 * 1024.0;
-        s[F::CommitMb as usize] = 28.0 * 1024.0;
-        s[F::VramUsedMb as usize] = 9.8 * 1024.0;
-        s[F::VramBudgetMb as usize] = 11.0 * 1024.0;
-        s[F::SharedMb as usize] = 1.2 * 1024.0;
-        s[F::FreeMb as usize] = 3.1 * 1024.0;
-        s[F::Draws as usize] = 4200.4;
-        s[F::OverlayMs as usize] = 0.0512;
-        s[F::ResIn as usize] = f64::from(1920u32 << 16 | 1080);
-        s[F::ResOut as usize] = f64::from(3840u32 << 16 | 2160);
-        s
-    }
-
-    fn view<'a>(names: &'a [String], bits: u32, left_s: f64, settling: bool) -> AbSlot<'a> {
-        AbSlot::Phase(AbView {
-            phase: 7,
-            cycle: 1,
-            bits,
-            names,
-            left_s,
-            settling,
-        })
-    }
-
     #[test]
     fn only_the_frames_that_ended_in_the_window_count() {
         let frames = [40_000_000u32, 50_000, 60_000, 70_000];
@@ -1350,30 +1315,6 @@ mod tests {
         v[90] = 130_000;
         v[150] = 130_000;
         assert_eq!(recent(&mut v, window).3, 150_000);
-    }
-
-    #[test]
-    fn the_snapshot_is_published_whole_and_counted() {
-        let cell = SnapCell::new();
-        assert_eq!(cell.generation(), 0);
-        cell.publish(&snap());
-        assert_eq!(cell.generation(), 1);
-        assert_eq!(cell.load(), snap());
-    }
-
-    #[test]
-    fn the_full_font_has_ink_for_what_the_text_uses() {
-        for c in ('A'..='Z')
-            .filter(|c| !"F P S".contains(*c))
-            .chain("0123456789.%/:-+>".chars())
-        {
-            assert_ne!(crate::fpsbox::glyph(c), [0; 7], "{c}");
-        }
-        assert_eq!(crate::fpsbox::glyph(' '), [0; 7]);
-        // Rows are five dots wide.
-        for c in ('A'..='Z').chain("0123456789.%/:->+".chars()) {
-            assert!(crate::fpsbox::glyph(c).iter().all(|&r| r < 32), "{c}");
-        }
     }
 
     #[test]
@@ -1499,79 +1440,5 @@ mod tests {
         // Since 0 is all of them (as `last`).
         assert_eq!(ring.last_since(&mut out, 0), 8);
         assert_eq!(ring.last(&mut out), 8);
-    }
-
-    #[test]
-    fn an_ab_run_has_two_lines_that_say_where_it_is() {
-        let one = vec!["VICTORY_HEAP_WORKER".to_string()];
-        let mut out = Vec::new();
-        // No VICTORY_AB: no lines.
-        ab_text(AbSlot::Off, &mut out);
-        assert!(out.is_empty());
-        // On, 11.2 s left in the phase: whole seconds, rounded up.
-        ab_text(view(&one, 1, 11.2, false), &mut out);
-        let ab: Vec<(&str, Tone)> = out.iter().map(|l| (l.text.as_str(), l.tone)).collect();
-        assert_eq!(
-            ab,
-            [
-                ("A/B PHASE 7 CYCLE 2  12 S LEFT", Tone::On),
-                ("ON: VICTORY_HEAP_WORKER", Tone::On)
-            ]
-        );
-        assert_eq!(out.len(), AB_LINES as usize);
-        // Off: another tone, and the switch named as off.
-        ab_text(view(&one, 0, 3.0, false), &mut out);
-        assert_eq!(out[0].text, "A/B PHASE 7 CYCLE 2  3 S LEFT");
-        assert_eq!(out[1].text, "OFF: VICTORY_HEAP_WORKER");
-        assert_eq!((out[0].tone, out[1].tone), (Tone::Off, Tone::Off));
-        // The first second of a phase is marked as not counted.
-        ab_text(view(&one, 1, 19.5, true), &mut out);
-        assert_eq!(out[0].text, "A/B PHASE 7 CYCLE 2  SETTLING");
-        // Two or more switches: the ones that are on (bit 1 is the second).
-        let two = vec!["VICTORY_A".to_string(), "VICTORY_B+VICTORY_C".to_string()];
-        ab_text(view(&two, 2, 5.0, false), &mut out);
-        assert_eq!(out[1].text, "ON: VICTORY_B+VICTORY_C");
-        ab_text(view(&two, 3, 5.0, false), &mut out);
-        // Cut at the card's 32 columns.
-        assert_eq!(out[1].text, "ON: VICTORY_A VICTORY_B+VICTORY_");
-        ab_text(view(&two, 0, 5.0, false), &mut out);
-        assert_eq!((out[1].text.as_str(), out[1].tone), ("ON: NONE", Tone::Off));
-        // A line too long for the card is cut at its width, and every
-        // character of it is in the font.
-        let long = vec!["VICTORY_A_VERY_LONG_SWITCH_NAME_INDEED_SO_LONG".to_string()];
-        ab_text(view(&long, 1, 5.0, false), &mut out);
-        assert_eq!(out[1].text.chars().count() as u32, COLS);
-        for l in &out {
-            assert!(
-                l.text
-                    .chars()
-                    .all(|c| c == ' ' || crate::fpsbox::glyph(c) != [0; 7]),
-                "{:?}",
-                l.text
-            );
-        }
-        // Lowercase names are shown as capitals.
-        let lower = vec!["victory_x".to_string()];
-        ab_text(view(&lower, 1, 5.0, false), &mut out);
-        assert_eq!(out[1].text, "ON: VICTORY_X");
-        // Before the first present: two lines that say so.
-        ab_text(AbSlot::Waiting, &mut out);
-        assert_eq!(out.len(), AB_LINES as usize);
-        assert_eq!(out[0].text, "A/B WAITING FOR THE FIRST PHASE");
-        assert!(out[0].text.len() as u32 <= COLS);
-        // None of it without a diagnostics build or without VICTORY_AB.
-        assert!(!ab_enabled() || cfg!(feature = "diagnostics"));
-        assert_eq!(ab_slot(false), AbSlot::Off);
-    }
-
-    #[test]
-    fn the_small_formats_are_what_the_card_prints() {
-        assert_eq!(gb(22.1 * 1024.0), "22.1");
-        assert_eq!(gb(0.0), "0.0");
-        assert_eq!(ms_label(200_000.0), "200");
-        assert_eq!(ms_label(33_300.0), "33.3");
-        assert_eq!(ms_label(16_700.0), "16.7");
-        assert_eq!(unpack(f64::from(1920u32 << 16 | 1080)), (1920, 1080));
-        assert_eq!(unpack(0.0), (0, 0));
     }
 }

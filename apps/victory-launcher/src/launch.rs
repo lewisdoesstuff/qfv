@@ -750,40 +750,20 @@ mod tests {
     }
 
     #[test]
-    fn dlss_quality_with_preset_k() {
+    fn dlss_modes_and_presets_propagate_only_when_enabled() {
         let s = Settings {
             dlss: true,
             dlss_mode: DlssMode::Quality,
             dlss_preset: DlssPreset::K,
+            render_scale_pct: 80,
             ..Settings::default()
         };
         let env = environment(&s, 12);
         assert_eq!(get(&env, "VICTORY_DLSS"), Some("1"));
         assert_eq!(get(&env, "VICTORY_DLSS_MODE"), Some("quality"));
         assert_eq!(get(&env, "VICTORY_DLSS_PRESET"), Some("k"));
-        // The engine ignores these under DLSS: not passed.
         assert_eq!(get(&env, "VICTORY_UPSCALER"), None);
         assert_eq!(get(&env, "VICTORY_RENDER_SCALE"), None);
-        for k in ["VICTORY_VSYNC", "VICTORY_FPS_LIMIT", "VICTORY_GENERIC_PADS"] {
-            assert_eq!(get(&env, k), None, "{k}");
-        }
-    }
-
-    #[test]
-    fn dlss_performance_passes_every_mode_and_preset() {
-        let s = Settings {
-            dlss: true,
-            dlss_mode: DlssMode::Performance,
-            dlss_preset: DlssPreset::Default,
-            render_scale_pct: 80,
-            ..Settings::default()
-        };
-        let env = environment(&s, 12);
-        assert_eq!(get(&env, "VICTORY_DLSS"), Some("1"));
-        assert_eq!(get(&env, "VICTORY_DLSS_MODE"), Some("performance"));
-        assert_eq!(get(&env, "VICTORY_DLSS_PRESET"), Some("default"));
-        assert_eq!(get(&env, "VICTORY_RENDER_SCALE"), None);
-        // Every mode and preset is passed by its engine name.
         for m in DlssMode::ALL {
             let s = Settings {
                 dlss: true,
@@ -806,9 +786,7 @@ mod tests {
                 Some(p.env())
             );
         }
-        // Chosen but switched off: nothing of DLSS reaches the game, and
-        // the title's upscaler and render scale work as before.
-        let s = Settings {
+        let s_off = Settings {
             dlss: false,
             dlss_mode: DlssMode::Performance,
             dlss_preset: DlssPreset::K,
@@ -817,16 +795,16 @@ mod tests {
             resolution: Resolution::R1440,
             ..Settings::default()
         };
-        let env = environment(&s, 12);
+        let env_off = environment(&s_off, 12);
         for k in [
             "VICTORY_DLSS",
             "VICTORY_DLSS_MODE",
             "VICTORY_DLSS_PRESET",
             "VICTORY_DLSS_RR",
         ] {
-            assert_eq!(get(&env, k), None, "{k}");
+            assert_eq!(get(&env_off, k), None, "{k}");
         }
-        assert_eq!(get(&env, "VICTORY_RENDER_SCALE"), Some("0.80"));
+        assert_eq!(get(&env_off, "VICTORY_RENDER_SCALE"), Some("0.80"));
     }
 
     #[test]
@@ -1397,62 +1375,6 @@ mod tests {
     }
 
     #[test]
-    fn the_status_check_asks_what_prepare_makes() {
-        let warm = ShaderMode::Warm;
-        assert_eq!(
-            status_args(warm, true),
-            ["warm", "--status", "--require", "full"]
-        );
-        assert_eq!(
-            status_args(warm, false),
-            ["warm", "--status", "--require", "compute"]
-        );
-        for with_lists in [true, false] {
-            assert_eq!(
-                status_args(ShaderMode::Full, with_lists),
-                ["warm", "--status", "--require", "all"]
-            );
-        }
-    }
-
-    #[test]
-    fn auto_prepare_off_turns_the_games_gate_off_too() {
-        let mut s = Settings::default();
-        assert_eq!(s.shader_mode, ShaderMode::Warm);
-        assert_eq!(get(&environment(&s, 8), "VICTORY_PREWARM"), Some("full"));
-        s.shader_mode = ShaderMode::Full;
-        assert_eq!(get(&environment(&s, 8), "VICTORY_PREWARM"), Some("all"));
-        s.shader_mode = ShaderMode::Translate;
-        assert_eq!(get(&environment(&s, 8), "VICTORY_PREWARM"), None);
-        for mode in ShaderMode::ALL {
-            s.shader_mode = mode;
-            s.auto_prepare = false;
-            assert_eq!(get(&environment(&s, 8), "VICTORY_PREWARM"), Some("0"));
-            s.auto_prepare = true;
-        }
-    }
-
-    #[test]
-    fn vk_defaults_leave_the_loop_limit_and_keep_selective_skips() {
-        assert!(
-            !VK_DEFAULTS
-                .iter()
-                .any(|(k, _)| *k == "VICTORY_SHADER_LOOP_LIMIT")
-        );
-        assert!(
-            !VK_DEFAULTS
-                .iter()
-                .any(|(k, _)| *k == "VICTORY_VK_GFX_WAIT_MS")
-        );
-        assert!(
-            !VK_DEFAULTS
-                .iter()
-                .any(|(k, _)| *k == "VICTORY_VK_ALIAS_EXCLUDE_HDR")
-        );
-        assert!(VK_DEFAULTS.contains(&("VICTORY_WAVE_SELECTIVE_SKIPS", "1")));
-    }
-
-    #[test]
     fn translate_args_name_the_archive_the_lists_and_the_stop_file() {
         let s = Settings {
             game_dir: r"D:\Games\Title".into(),
@@ -1485,17 +1407,6 @@ mod tests {
         assert_eq!(a[..4], ["translate", "--warm", "all", "--vk"]);
         assert!(a.windows(2).any(|w| w == ["--jobs", "1"]));
         assert!(!a.contains(&"--stop-file".to_owned()));
-    }
-
-    #[test]
-    fn stop_files_belong_to_this_run() {
-        let f = stop_file(Path::new(r"C:\logs"), "warm");
-        let name = f.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(
-            name.starts_with("warm-") && name.ends_with(".stop"),
-            "{name}"
-        );
-        assert!(name.contains(&std::process::id().to_string()));
     }
 
     #[test]

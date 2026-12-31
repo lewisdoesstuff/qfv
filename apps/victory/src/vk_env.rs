@@ -403,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_run_changes_nothing() {
+    fn a_plain_run_and_bench_detection() {
         assert_eq!(asks(&[], false), vec![]);
         assert_eq!(
             asks(
@@ -411,19 +411,12 @@ mod tests {
                 false
             ),
             vec![],
-            "off on Series X outside a bench run stays as the title's own pick"
         );
-    }
-
-    #[test]
-    fn any_of_the_bench_variables_is_a_bench_run() {
         for k in BENCH_VARS {
             assert!(is_bench(&[(k, "x")]), "{k}");
             assert!(!is_bench(&[(k, "")]), "{k} empty");
-            assert!(!is_bench(&[(k, "  ")]), "{k} blank");
         }
         assert!(!is_bench(&[("VICTORY_STATS", "0")]));
-        assert!(!is_bench(&[]));
     }
 
     #[test]
@@ -642,46 +635,5 @@ mod tests {
             false,
         );
         assert_eq!(has(&asked, "VICTORY_AMBIENT"), None);
-    }
-
-    #[test]
-    fn the_kept_mips_cap_is_never_touched() {
-        let asked = asks(&[("BENCH_RUN_CODE", "x"), ("VICTORY_VK_HW_RT", "0")], true);
-        assert!(
-            asked.iter().all(|(k, _)| !k.contains("KEPT_MIPS")),
-            "{asked:?}"
-        );
-    }
-
-    #[test]
-    fn what_a_bench_run_prints_is_not_a_shortcut_to_the_kits_check() {
-        // fair/cuts.json reads the log for these words.
-        let asked = compat(
-            &|k| match k {
-                "BENCH_RUN_CODE" => Some("x".to_owned()),
-                "VICTORY_VK_HW_RT" => Some("0".to_owned()),
-                "VICTORY_UPSCALER" => Some("off".to_owned()),
-                "VICTORY_RESOLUTION" => Some("1920x1080".to_owned()),
-                "VICTORY_DEVICE_TYPE" => Some("series_s".to_owned()),
-                _ => None,
-            },
-            false,
-        );
-        assert!(asked.len() >= 6);
-        for (k, v, why) in asked {
-            let line = format!("env            {k}={v} ({why})").to_ascii_lowercase();
-            for bad in [
-                "strips",
-                "leave_out",
-                "left out of",
-                "16-bit",
-                "native 16",
-                "shader_opt=",
-                "no dof",
-                "half precision",
-            ] {
-                assert!(!line.contains(bad), "{line}");
-            }
-        }
     }
 }

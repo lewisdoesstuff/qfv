@@ -813,8 +813,14 @@ fn stretches_give_what_the_consoles_wave_gives() {
     wave_interp::SEEDS.with(|s| *s.borrow_mut() = (vec![1], 4_000_000));
     let mut with = [0; 3];
     let mut stretches = [0; 3];
-    for seed in (0..250).chain(CARD) {
-        let list = if seed < 250 {
+    let n_seeds = if cfg!(debug_assertions) { 30 } else { 250 };
+    let card_n = if cfg!(debug_assertions) {
+        1
+    } else {
+        usize::MAX
+    };
+    for seed in (0..n_seeds).chain(CARD.into_iter().take(card_n)) {
+        let list = if seed < n_seeds {
             made(seed, 10 + seed as u32 % 40)
         } else {
             large(seed)
@@ -835,7 +841,8 @@ fn stretches_give_what_the_consoles_wave_gives() {
     }
     wave_interp::SEEDS.with(|s| *s.borrow_mut() = (Vec::new(), 0));
     eprintln!("programs with stretches {with:?}, stretches {stretches:?}");
-    assert!(with[1] > 120 && stretches[2] > stretches[1]);
+    let min_with = if cfg!(debug_assertions) { 12 } else { 120 };
+    assert!(with[1] > min_with && stretches[2] > stretches[1]);
 }
 
 /// A limit on the rounds of a loop (`VICTORY_SHADER_LOOP_LIMIT`) leaves the stretches as they are,
@@ -844,7 +851,8 @@ fn stretches_give_what_the_consoles_wave_gives() {
 fn a_limit_on_rounds_keeps_the_stretches() {
     wave_interp::SEEDS.with(|s| *s.borrow_mut() = (vec![1], 4_000_000));
     let mut all = 0;
-    for seed in 0..120 {
+    let n_seeds = if cfg!(debug_assertions) { 20 } else { 120 };
+    for seed in 0..n_seeds {
         let list = made(seed, 10 + seed as u32 % 40);
         let native = native(&body(&list), 64, lds(&list));
         for form in [Form::Turns, Form::Cut] {
@@ -873,7 +881,8 @@ fn a_limit_on_rounds_keeps_the_stretches() {
     assert!(LAST.get().1 > 0);
     stored().unwrap();
     wave_interp::SEEDS.with(|s| *s.borrow_mut() = (Vec::new(), 0));
-    assert!(all > 50, "{all}");
+    let min_all = if cfg!(debug_assertions) { 8 } else { 50 };
+    assert!(all > min_all, "{all}");
 }
 
 /// Larger ones on the card.

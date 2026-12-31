@@ -216,11 +216,6 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    #[cfg(test)]
-    pub(crate) fn new(level: u8, scale: u32) -> Layout {
-        Layout::with_ab(level, scale, false)
-    }
-
     /// The layout at `level` and `scale`, with the two lines of an A/B run's status if `ab`.
     pub(crate) fn with_ab(level: u8, scale: u32, ab: bool) -> Layout {
         Layout {

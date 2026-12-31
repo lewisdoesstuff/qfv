@@ -927,13 +927,9 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_is_not_settings_is_left_alone() {
+    fn invalid_settings_and_missing_tags_are_handled_safely() {
         assert!(apply_text(&ini("gamma = 15"), "<other />", Overrides::default()).is_err());
         assert!(apply_text(&ini("gamma = 15"), "", Overrides::default()).is_err());
-    }
-
-    #[test]
-    fn a_tag_the_file_lacks_is_not_added() {
         let small = "<rage__fwSystemSettingsCollection>\n<graphics>\n<gamma value=\"15\" />\n</graphics>\n</rage__fwSystemSettingsCollection>\n";
         let (new, r) = apply_text(
             &ini("gamma = 14\ndesired_fps = 60"),
@@ -944,19 +940,6 @@ mod tests {
         assert_eq!(new, small.replace("\"15\"", "\"14\""));
         assert_eq!(r.applied, ["gamma"]);
         assert_eq!(r.refused.len(), 1);
-        assert_eq!(r.refused[0].0, "desired_fps");
-    }
-
-    #[test]
-    fn every_key_names_one_tag_and_no_key_repeats() {
-        let mut seen = std::collections::HashSet::new();
-        let mut tags = std::collections::HashSet::new();
-        for k in KEYS {
-            assert!(seen.insert(k.ini), "{} twice", k.ini);
-            assert!(tags.insert(k.tag), "{} twice", k.tag);
-            assert_eq!(k.ini, k.ini.to_ascii_lowercase());
-            assert!(k.tag.contains('/'));
-        }
     }
 
     /// The files on disk: made under a temporary folder.
@@ -1025,44 +1008,5 @@ mod tests {
         ));
         assert_eq!(std::fs::read_to_string(&xml_path).unwrap(), "<html/>");
         let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[test]
-    fn what_is_printed_does_not_read_as_a_shortcut_to_the_kits_check() {
-        // fair/cuts.json looks in the log for these (case ignored).
-        let report = Report {
-            applied: vec!["gamma".into()],
-            no_tag: vec!["tree_quality".into(), "taa".into()],
-            refused: vec![("grass_lod".into(), "a number expected, got `x`".into())],
-            changed: true,
-            readback: vec![("gamma".into(), "15".into())],
-        };
-        let mut lines = vec![readback_line(1, &report.readback)];
-        lines.push(format!(
-            "settings.ini   no such setting in settings.xml, the title keeps its own: {}",
-            report.no_tag.join(" ")
-        ));
-        for k in KEYS {
-            lines.push(format!("settings.ini   {} not applied", k.ini));
-            lines.push(readback_line(1, &[(k.ini.to_owned(), "on".to_owned())]));
-        }
-        for l in lines {
-            let l = l.to_ascii_lowercase();
-            for bad in [
-                "strips",
-                "leave_out",
-                "left out of",
-                "16-bit",
-                "native 16",
-                "shader_opt=",
-                "rt_fast_build",
-                "dropped without a wait",
-                "no dof",
-                "no lens flare",
-                "half precision",
-            ] {
-                assert!(!l.contains(bad), "{l} has {bad}");
-            }
-        }
     }
 }

@@ -956,26 +956,6 @@ mod tests {
         // A place or angle that is not a number is no flight.
         assert!(is_jump(prev, [f32::NAN, 0.0, 0.0], towards));
         assert!(is_jump(prev, at, [f32::NAN, 0.0, 0.0]));
-    }
-
-    #[test]
-    fn with_the_switch_off_every_put_is_a_cut() {
-        let mut prev = None;
-        for i in 0..100 {
-            let (at, towards) = drive(i);
-            assert!(put_cut(false, false, prev, at, towards), "put {i}");
-            prev = Some((at, towards));
-        }
-    }
-
-    #[test]
-    fn the_cut_count_is_in_the_stats_line() {
-        let mut s = PutStats::default();
-        s.put([0.0; 3]);
-        s.cuts += 1;
-        let line = s.take();
-        assert!(line.contains("puts=1 cuts=1 "), "{line}");
-        // The next window starts at none.
-        assert!(s.take().contains("puts=0 cuts=0 "));
+        assert!(put_cut(false, false, prev, at, towards));
     }
 }

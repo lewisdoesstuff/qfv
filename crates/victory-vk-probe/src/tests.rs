@@ -30,6 +30,7 @@ fn check(tag: &str, r: Result<(), String>) {
 }
 
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_v01_caps() {
     let c = ctx(false);
     report("vvl", c.vvl);
@@ -40,6 +41,7 @@ fn gpu_v01_caps() {
 /// A device with VK_EXT_descriptor_heap's feature on: creates, and the
 /// validation layer accepts it.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_v01_heap_device() {
     gate();
     let r = Ctx::new(Options { heap: true }).map(|c| {
@@ -53,6 +55,7 @@ fn gpu_v01_heap_device() {
 }
 
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_v01_two_family() {
     let c = ctx(false);
     let r = family::two_family(&c);
@@ -60,6 +63,7 @@ fn gpu_v01_two_family() {
 }
 
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_v01_host_import() {
     let c = ctx(false);
     let a = family::host_import(&c, false);
@@ -68,6 +72,7 @@ fn gpu_v01_host_import() {
 }
 
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_v02_corpus() {
     let c = ctx(false);
     let dir =
@@ -133,6 +138,7 @@ fn gpu_v02_corpus() {
 }
 
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_v03_record() {
     let c = ctx(false);
     let r = record::run(&c);
@@ -140,6 +146,7 @@ fn gpu_v03_record() {
 }
 
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_v03_sparse() {
     let c = ctx(false);
     let r = sparse::run(&c, 950, false)
@@ -150,6 +157,7 @@ fn gpu_v03_sparse() {
 
 /// What the way our images are made costs the card (long GPU steps, 12-22).
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_images() {
     let c = ctx(false);
     let r = scaling::images(&c);
@@ -158,6 +166,7 @@ fn gpu_scaling_images() {
 
 /// Which places in card memory give an image big pages.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_placement() {
     let c = ctx(false);
     let r = scaling::placement(&c);
@@ -166,6 +175,7 @@ fn gpu_scaling_placement() {
 
 /// How often each way of placing an image gets big pages.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_page_luck() {
     let c = ctx(false);
     let r = scaling::page_luck(&c);
@@ -174,6 +184,7 @@ fn gpu_scaling_page_luck() {
 
 /// What a dispatch costs the card's front end.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_calls() {
     let c = ctx(false);
     let r = scaling::calls(&c);
@@ -182,6 +193,7 @@ fn gpu_scaling_calls() {
 
 /// What a meshlet's declared output costs.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_meshlets() {
     let c = ctx(false);
     let r = draws::meshlets(&c);
@@ -190,6 +202,7 @@ fn gpu_scaling_meshlets() {
 
 /// What a stream of draws costs by the length of its mesh programs.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_streams() {
     let c = ctx(false);
     let r = draws::streams(&c);
@@ -198,6 +211,7 @@ fn gpu_scaling_streams() {
 
 /// What a meshlet's shared reads cost, in the mesh program and ahead of it.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_ahead() {
     let c = ctx(false);
     let r = draws::ahead(&c);
@@ -206,6 +220,7 @@ fn gpu_scaling_ahead() {
 
 /// Gate G3: a mesh draw against the same with its reads made ahead.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_mesh_split() {
     let c = ctx(false);
     let r = draws::split::mesh_split(&c);
@@ -214,6 +229,7 @@ fn gpu_scaling_mesh_split() {
 
 /// Gate G3's C7 arm: small groups of long programs packed into large ones.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_packed() {
     let c = ctx(false);
     let r = draws::split::packed(&c);
@@ -222,6 +238,7 @@ fn gpu_scaling_packed() {
 
 /// Gate G4b: whether a draw overlaps an earlier dispatch.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_overlap() {
     let c = ctx(false);
     let r = draws::split::overlap(&c);
@@ -230,6 +247,7 @@ fn gpu_scaling_overlap() {
 
 /// What 64 KiB pages cost mesh programs.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_mesh_pages() {
     let c = ctx(false);
     let r = draws::mesh_pages(&c);
@@ -238,6 +256,7 @@ fn gpu_scaling_mesh_pages() {
 
 /// What a draw and a change of its programs cost.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_draws() {
     let c = ctx(false);
     let r = draws::draws(&c);
@@ -246,6 +265,7 @@ fn gpu_scaling_draws() {
 
 /// What a program's length costs.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_code() {
     let c = ctx(false);
     let r = draws::code(&c);
@@ -254,6 +274,7 @@ fn gpu_scaling_code() {
 
 /// What a program's first run costs.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_cold() {
     let c = ctx(false);
     let r = draws::cold(&c);
@@ -262,6 +283,7 @@ fn gpu_scaling_cold() {
 
 /// What the card-time marks measure, and what barriers cost.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_stamps() {
     let c = ctx(false);
     let r = scaling::stamps(&c);
@@ -270,6 +292,7 @@ fn gpu_scaling_stamps() {
 
 /// How often each way of placing a buffer gets big pages.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_buffer_luck() {
     let c = ctx(false);
     let r = scaling::buffer_luck(&c);
@@ -278,6 +301,7 @@ fn gpu_scaling_buffer_luck() {
 
 /// What a buffer's declaration in the shader costs its reads.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_declared() {
     let c = ctx(false);
     let r = scaling::declared(&c);
@@ -286,6 +310,7 @@ fn gpu_scaling_declared() {
 
 /// What our memory's 64 KiB pages cost the card's reads.
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_scaling_buffers() {
     let c = ctx(false);
     let r = scaling::buffers(&c);
@@ -293,6 +318,7 @@ fn gpu_scaling_buffers() {
 }
 
 #[test]
+#[ignore = "hardware probe"]
 fn gpu_v04_rt() {
     let c = ctx(false);
     let r = rt::run(&c);

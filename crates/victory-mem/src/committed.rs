@@ -691,7 +691,12 @@ mod tests {
             seed % n
         };
         let (mut s, mut want) = (Spans::new(), [false; PAGES]);
-        for round in 0..40_000 {
+        let rounds = if cfg!(debug_assertions) {
+            2_000
+        } else {
+            40_000
+        };
+        for round in 0..rounds {
             let (a, b) = (below(PAGES as u64 + 1), below(PAGES as u64 + 1));
             // Long ones seldom, or there is nothing left to cut.
             let b = if round % 8 == 0 {
@@ -1089,7 +1094,12 @@ mod tests {
         COMMITTED.store(true, SeqCst);
         STOP.store(false, SeqCst);
         let freer = std::thread::spawn(move || {
-            for i in 0..20_000u32 {
+            let iters: u32 = if cfg!(debug_assertions) {
+                3_000
+            } else {
+                20_000
+            };
+            for i in 0..iters {
                 {
                     let _g = going(at + u64::from(i % 4) * 0x1000, 0x1000);
                     COMMITTED.store(false, SeqCst);
@@ -1205,7 +1215,12 @@ mod tests {
         SEQ.fetch_add(1, SeqCst);
         note_live_block(at, len);
         let freer = std::thread::spawn(move || {
-            for i in 0..20_000u32 {
+            let iters: u32 = if cfg!(debug_assertions) {
+                3_000
+            } else {
+                20_000
+            };
+            for i in 0..iters {
                 // `XMemFreeDefault`: out of the table, then the heap's free.
                 forget_live_block(at, len);
                 FREED.store(true, SeqCst);

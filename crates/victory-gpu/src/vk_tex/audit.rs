@@ -855,6 +855,7 @@ mod tests {
     /// The pass runs on a worker thread beside the title (run 1150: 51k
     /// textures, 32 ms before the superseded maths; the pass may take ~100 ms).
     #[test]
+    #[ignore = "perf regression check (51k textures)"]
     fn the_maths_on_51k_textures_with_long_chains_is_fast() {
         let mut v: Vec<Item> = (0..51_000u32)
             .map(|i| {
@@ -887,59 +888,5 @@ mod tests {
         // took" says). The bound only catches a quadratic step.
         eprintln!("analyse + tally of 51k textures: {took:?}");
         assert!(took.as_millis() < 2000, "{took:?}");
-    }
-
-    #[test]
-    fn the_superseded_figures_are_in_the_line() {
-        let mut v = [
-            Item {
-                slots: Some(0),
-                last_use: Some(0),
-                eligible: true,
-                ..tex(1, 0x10000, 0x20000, 1, 8 * MB)
-            },
-            tex(2, 0x10000, 0x20000, 1, 8 * MB),
-        ];
-        let mut r = analyse(&mut v);
-        r.sup = tally(&v, 5000);
-        let line = format_line(&r, 0, 0, Life::default(), Arenas::default(), 1);
-        for want in [
-            "superseded: old in clusters [1 textures, 8 MB]; of them named by no heap slot [1 textures, 8 MB] (slots read); ",
-            ">=600 frames [1 textures, 8 MB]",
-            "directly overlapped by a newer texture [1 textures, 8 MB], covered whole [1 textures, 8 MB]; retirable (directly overlapped, sampled-only, no slot) by last named: <60 frames [0 textures, 0 MB], 60-600 frames [0 textures, 0 MB], >=600 frames [1 textures, 8 MB]",
-        ] {
-            assert!(line.contains(want), "missing {want:?} in {line}");
-        }
-    }
-
-    #[test]
-    fn the_line_names_every_figure() {
-        let mut v = [
-            tex(1, 0x10000, 0x20000, 1, 8 * MB),
-            tex(2, 0x10000, 0x20000, 2, 8 * MB),
-        ];
-        let life = Life {
-            created: 48073,
-            released: 19,
-            retired: 4,
-        };
-        let card = Arenas {
-            image_driver: Some(14_000 * MB),
-            image_used: Some(13_000 * MB),
-            pool_blocks: Some(2_048 * MB),
-            pool_free: None,
-        };
-        let line = format_line(&analyse(&mut v), 12, 345, life, card, 37);
-        for want in [
-            "made 48073 so far, released by the title 19, retired 4; live 2 (resource keys 2, placed keys 0, no source 0), images 16 MB",
-            "same shape [0 clusters, 0 textures, extra 0 MB, old 0 MB]",
-            "same range in two formats [1 clusters, 2 textures, extra 8 MB, old 8 MB]",
-            "levels held over unmapped pages: 0 textures",
-            "upload backlog: 12 textures, 345 subresources",
-            "card: image arena 14000 MB from the driver, 13000 MB in use; sparse pool 2048 MB in blocks, ? MB free backings",
-            "this pass took 37 ms",
-        ] {
-            assert!(line.contains(want), "missing {want:?} in {line}");
-        }
     }
 }

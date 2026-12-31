@@ -48,7 +48,17 @@ fn decode_matches_the_reference_at_every_size() {
     let mut rand = rng(0x1234_5678_9abc_def1);
     for bc in FORMATS {
         let block = Layout::of(bc).unwrap().block;
-        for blocks in (1..=40).chain([63, 64, 65, 255, 256, 257, 511, 512, 513, 1023]) {
+        let sizes: &[usize] = if cfg!(debug_assertions) {
+            &[
+                1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257,
+            ]
+        } else {
+            &[
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 39, 40, 63, 64, 65, 255, 256,
+                257, 511, 512, 513, 1023,
+            ]
+        };
+        for &blocks in sizes {
             let (src, _) = model_stream(&t, bc, blocks, rand() | 1);
             let len = blocks * block;
             assert_eq!(same_decode(&t, bc, &src, len), Ok(()));
@@ -77,7 +87,7 @@ fn decode_matches_the_reference_on_large_textures() {
     let mut rand = rng(0x0f1e_2d3c_4b5a_6978);
     // A debug build takes seconds a MiB.
     let len = if cfg!(debug_assertions) {
-        128 << 10
+        32 << 10
     } else {
         1 << 20
     };

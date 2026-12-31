@@ -3321,7 +3321,7 @@ mod tests {
         assert_eq!(t.take_newly_named(8).stamped, 1);
     }
 
-    /// 100k random operations against a naive model (WP-M1's own test).
+    /// Random operations against a naive model (WP-M1's own test).
     #[test]
     fn random_ops_match_a_naive_model() {
         use std::collections::{BTreeMap, BTreeSet};
@@ -3336,7 +3336,12 @@ mod tests {
             x ^= x << 17;
             x % m
         };
-        for step in 0..100_000u32 {
+        let steps: u32 = if cfg!(debug_assertions) {
+            5_000
+        } else {
+            100_000
+        };
+        for step in 0..steps {
             let va = A + rnd(256) * PAGE;
             let ph = p(1 + rnd(4) as u32, rnd(64) as u32);
             match rnd(6) {
@@ -3394,7 +3399,12 @@ mod tests {
             x % m
         };
         let mut next = 0u32;
-        for step in 0..20_000u32 {
+        let steps: u32 = if cfg!(debug_assertions) {
+            2_000
+        } else {
+            20_000
+        };
+        for step in 0..steps {
             let va = A + rnd(6) * PAGE;
             let ph = p(1 + rnd(2) as u32, rnd(5) as u32);
             let what = match rnd(10) {
@@ -3630,7 +3640,12 @@ mod parking_tests {
     #[test]
     fn parking_pages_are_recycled_so_more_orphans_than_slots_never_run_out() {
         let t = PageTable::new(W);
-        let n = 2 * PARK_PAGES as u32 + 100;
+        let n = if cfg!(debug_assertions) {
+            512
+        } else {
+            2 * PARK_PAGES as u32 + 100
+        };
+        let mut first_park_va = None;
         for i in 0..n {
             orphan(&t, i);
             assert_eq!(t.counters().parked, 1);
@@ -3643,12 +3658,19 @@ mod parking_tests {
                 t.map(A + PAGE, page(i));
             }
             let binds = t.take_binds();
-            assert!(
-                binds
-                    .iter()
-                    .any(|b| b.va >= t.parking().start && b.to.is_none()),
-                "round {i}: the parking page was not given back: {binds:?}"
-            );
+            let unpark_va = binds
+                .iter()
+                .find(|b| b.va >= t.parking().start && b.to.is_none())
+                .map(|b| b.va);
+            let va = unpark_va.unwrap_or_else(|| {
+                panic!("round {i}: the parking page was not given back: {binds:?}")
+            });
+            // Slot recycling: the exact same parking VA is reused every round.
+            if let Some(first) = first_park_va {
+                assert_eq!(va, first, "round {i}: parking slot was not recycled");
+            } else {
+                first_park_va = Some(va);
+            }
             let c = t.counters();
             assert_eq!((c.parked, c.parking_full), (0, 0), "round {i}");
             // Page `i` goes (its address is reused for the next round).

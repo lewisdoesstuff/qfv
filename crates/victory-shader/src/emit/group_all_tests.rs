@@ -284,7 +284,14 @@ fn an_exchange_in_a_loop_each_lane_leaves_on_its_own_count_is_refused() {
 fn both_forms_of_a_group_store_the_same() {
     let native = native(&program(false, Body::LdsAdd), 256, 1024);
     wave_interp::WHOLE_GROUP.set(true);
-    wave_interp::SEEDS.with(|s| *s.borrow_mut() = ((0..8).collect(), 20_000));
+    // (in debug, use 4 seeds starting at 4 so at least 2 finish cleanly without burning 20k steps on 0..4)
+    let seeds: Vec<u64> = if cfg!(debug_assertions) {
+        (4..8).collect()
+    } else {
+        (0..8).collect()
+    };
+    let n_seeds = seeds.len();
+    wave_interp::SEEDS.with(|s| *s.borrow_mut() = (seeds, 20_000));
     let [split, pairs] = [None, Some("always")].map(|mode| {
         super::TEST_PAIRS.set(mode);
         let (_, paired, _) = translate(&native);
@@ -294,7 +301,7 @@ fn both_forms_of_a_group_store_the_same() {
     });
     wave_interp::SEEDS.with(|s| *s.borrow_mut() = (Vec::new(), 0));
     wave_interp::WHOLE_GROUP.set(false);
-    assert_eq!((split.len(), pairs.len()), (8, 8));
+    assert_eq!((split.len(), pairs.len()), (n_seeds, n_seeds));
     assert_eq!((split[0].writes.len(), pairs[0].writes.len()), (256, 128));
     // (the loop's bound is a made-up root constant: some are too long to follow)
     let done = |r: &wave_interp::WaveRun| r.ended != wave_interp::Ended::Steps;

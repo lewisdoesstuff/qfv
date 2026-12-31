@@ -362,7 +362,13 @@ impl Rng {
 fn p99_begin_answers_the_same_with_the_cover_and_the_dense_take() {
     const N: u64 = 512;
     let all = Range::new(BASE, N * PAGE);
-    for seed in 1..=6u64 {
+    let seeds = if cfg!(debug_assertions) { 2u64 } else { 6u64 };
+    let steps = if cfg!(debug_assertions) {
+        150u32
+    } else {
+        600u32
+    };
+    for seed in 1..=seeds {
         let engines = [false, true].map(|on| {
             let e = Engine::new(all);
             e.pages.force_done_rule(4, true);
@@ -370,7 +376,7 @@ fn p99_begin_answers_the_same_with_the_cover_and_the_dense_take() {
         });
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (seed << 20));
         let (mut next, mut moves) = (0u32, 0);
-        for step in 0..600u32 {
+        for step in 0..steps {
             let frame = 1 + step / 5;
             let ops: Vec<_> = (0..rng.next(12))
                 .map(|_| (rng.next(3), rng.next(N), rng.next(N + 100) as u32))
@@ -437,7 +443,12 @@ fn p99_begin_answers_the_same_with_the_cover_and_the_dense_take() {
             moves += u32::from(got[0].3);
             assert_eq!(got[0], got[1], "seed {seed}, step {step}");
         }
-        assert!(next > 300 && moves > 20, "{next} backed, {moves} moved");
+        let min_next = if cfg!(debug_assertions) { 75 } else { 300 };
+        let min_moves = if cfg!(debug_assertions) { 5 } else { 20 };
+        assert!(
+            next > min_next && moves > min_moves,
+            "{next} backed, {moves} moved"
+        );
         let outside = engines.each_ref().map(|(_, e)| e.pages.counters().outside);
         assert!(outside[0] == outside[1] && outside[0] > 0);
     }

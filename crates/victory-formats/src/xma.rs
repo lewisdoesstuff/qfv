@@ -1514,7 +1514,12 @@ mod tests {
             for &(code, _, _) in &vlc.codes {
                 inputs.extend([code, code.wrapping_sub(1), code.wrapping_add(1)]);
             }
-            inputs.extend((0..200_000).map(|_| rng.next() as u32));
+            let n = if cfg!(debug_assertions) {
+                10_000
+            } else {
+                200_000
+            };
+            inputs.extend((0..n).map(|_| rng.next() as u32));
             for v in inputs {
                 assert_eq!(lookup(v), search(v), "{name} {v:#010x}");
             }
@@ -1581,7 +1586,8 @@ mod tests {
     fn read_frame_matches_the_bitwise_reader() {
         let mut rng = Rng(0x0123_4567_89ab_cdef);
         let mut frames = 0;
-        for round in 0..400 {
+        let rounds = if cfg!(debug_assertions) { 50 } else { 400 };
+        for round in 0..rounds {
             let packets = 1 + rng.below(5);
             let mut data: Vec<u8> = (0..packets * PACKET_BYTES)
                 .map(|_| rng.next() as u8)
@@ -1633,7 +1639,8 @@ mod tests {
                 );
             }
         }
-        assert!(frames > 1000, "only {frames} frames read");
+        let min_frames = if cfg!(debug_assertions) { 125 } else { 1000 };
+        assert!(frames > min_frames, "only {frames} frames read");
     }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.

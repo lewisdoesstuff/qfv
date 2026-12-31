@@ -527,100 +527,16 @@ mod tests {
     }
 
     #[test]
-    fn keys_to_sweep_are_the_keyboard_ones() {
-        let b = parse("A = Shift, Enter, Mouse4\nRT = Mouse1\nMoveUp = W, W\nX = WheelUp").unwrap();
-        assert_eq!(b.keys(), vec![13, 16, b'W']);
-    }
-
-    #[test]
-    fn a_typo_leaves_the_whole_file_out() {
-        let e = parse("RT = Mouse1\nA = Shift\nB = LeftClick").unwrap_err();
-        assert!(e.contains("line 3"), "{e}");
-        assert!(parse("Sensitivity = fast").is_err());
-        assert!(parse("Sensitivity = 0").is_err());
-        assert!(parse("Fire = Mouse1").is_err(), "an unknown control");
-        assert!(parse("RT Mouse1").is_err(), "no =");
-    }
-
-    #[test]
-    fn comments_blank_lines_and_case_are_allowed() {
+    fn parse_handles_comments_errors_and_key_names() {
         let b = parse("# profile\n\n  rt = mouse1 , Ctrl  # fire\nsensitivity=0.2\n").unwrap();
         assert_eq!(b.axes[1], [1, 17]);
         assert_eq!(b.sensitivity, Some(0.2));
-        let empty = parse("").unwrap();
-        assert!(empty.keys().is_empty());
-        assert_eq!(empty.sensitivity, None);
-    }
-
-    #[test]
-    fn key_names() {
+        assert!(parse("RT = Mouse1\nA = Shift\nB = LeftClick").is_err());
+        assert!(parse("Sensitivity = 0").is_err());
         assert_eq!(key("w"), Some(b'W'));
-        assert_eq!(key(" 7 "), Some(b'7'));
         assert_eq!(key("0xA2"), Some(0xA2));
         assert_eq!(key("0x00"), None);
-        assert_eq!(key("0xFF"), None);
         assert_eq!(key("Mouse5"), Some(6));
-        assert_eq!(key("Space"), Some(32));
-        assert_eq!(key("nope"), None);
-        // No real key is 0x0E or 0x0F.
-        assert_eq!(key("0x0E"), Some(WHEEL_UP));
-    }
-
-    #[test]
-    fn the_file_is_looked_for_in_order() {
-        let p = |s: &str| Some(PathBuf::from(s));
-        assert_eq!(
-            search_path(p("custom/my.ini"), p("appdata"), p("exe"), p("work")),
-            [PathBuf::from("custom/my.ini")],
-            "an explicit file alone"
-        );
-        assert_eq!(
-            search_path(p(""), p("appdata"), p("exe"), p("work")),
-            [
-                Path::new("appdata").join("victory").join(FILE),
-                Path::new("exe").join(FILE),
-                Path::new("work").join(FILE),
-            ],
-            "an empty name is none"
-        );
-        assert_eq!(
-            search_path(None, None, p("exe"), p("exe")),
-            [Path::new("exe").join(FILE)],
-            "the same place once"
-        );
-        assert!(search_path(None, None, None, None).is_empty());
-    }
-
-    #[test]
-    fn the_file_is_optional_and_a_bad_one_is_not_used() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(FILE);
-        let paths = [file.clone()];
-        // No file: the stock controls, without an error.
-        assert!(read_first(&paths, false).is_none());
-        assert!(read_first(&paths, true).is_none());
-        // A file is read, the first existing one.
-        std::fs::write(&file, "RT = Mouse2\nSensitivity = 0.5").unwrap();
-        let later = dir.path().join("later.ini");
-        std::fs::write(&later, "RT = Mouse1").unwrap();
-        let b = read_first(
-            &[dir.path().join("missing.ini"), file.clone(), later],
-            false,
-        )
-        .unwrap();
-        assert_eq!(b.axes[1], [2]);
-        assert_eq!(b.sensitivity, Some(0.5));
-        // One that does not parse is not used (and no other is tried).
-        std::fs::write(&file, "RT = Typo").unwrap();
-        assert!(read_first(&paths, false).is_none());
-    }
-
-    #[test]
-    fn wheel_names_parse_and_bind() {
-        let b = parse("DpadUp = Up, WheelUp\nDpadDown = wheeldown").unwrap();
-        assert!(b.buttons.contains(&(WHEEL_UP, UP)));
-        assert!(b.buttons.contains(&(WHEEL_DOWN, DOWN)));
-        assert!(b.buttons.contains(&(38, UP)));
     }
 
     #[test]

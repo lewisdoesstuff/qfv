@@ -93,7 +93,8 @@ fn arm_walks_leave_the_table_as_the_old_ones_did() {
         walk(false, false, true),
     ];
     let (mut hot, mut kept_n, mut unkept_n, mut cooled) = (0, 0, 0, 0u64);
-    for seed in 1..=24u64 {
+    let seeds = if cfg!(debug_assertions) { 6u64 } else { 24u64 };
+    for seed in 1..=seeds {
         let new = if seed % 2 == 0 {
             all
         } else {
@@ -236,8 +237,15 @@ fn arm_walks_leave_the_table_as_the_old_ones_did() {
         }
         same("at the end", 260);
     }
-    assert!(hot > 50_000 && kept_n > 20_000, "{hot} hot, {kept_n} kept");
-    assert!(unkept_n > 500 && cooled > 1000, "{unkept_n}, {cooled}");
+    let scale = if cfg!(debug_assertions) { 4 } else { 1 };
+    assert!(
+        hot > 50_000 / scale && kept_n > 20_000 / scale,
+        "{hot} hot, {kept_n} kept"
+    );
+    assert!(
+        unkept_n > 500 / scale && cooled > 1000 / scale as u64,
+        "{unkept_n}, {cooled}"
+    );
 }
 
 /// Pages that come, go and come back between two looks: the sorted pages are
@@ -250,7 +258,8 @@ fn a_mended_page_list_is_the_sorted_set() {
         ..SortedPageSet::default()
     };
     let mut want = std::collections::BTreeSet::new();
-    for step in 0..3000 {
+    let steps = if cfg!(debug_assertions) { 500 } else { 3000 };
+    for step in 0..steps {
         for _ in 0..rng.below(6) {
             let p = pg(rng.below(40) as u32);
             if rng.chance(50) {

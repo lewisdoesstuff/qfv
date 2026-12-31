@@ -866,7 +866,8 @@ mod tests {
     /// All passes together, on small programs and large.
     #[test]
     fn made_up_programs_keep_their_meaning() {
-        for seed in seeds(60) {
+        let n = if cfg!(debug_assertions) { 12 } else { 60 };
+        for seed in seeds(n) {
             one(seed, 12, Kind::Any, Passes::ALL);
             one(seed, 60, Kind::Any, Passes::ALL);
         }
@@ -875,8 +876,9 @@ mod tests {
     /// Each pass alone, and all but each.
     #[test]
     fn made_up_programs_keep_their_meaning_through_each_pass() {
+        let n = if cfg!(debug_assertions) { 3 } else { 12 };
         for p in Pass::ALL {
-            for seed in seeds(12) {
+            for seed in seeds(n) {
                 one(seed, 40, Kind::Any, Passes::NONE.with(p));
                 one(seed, 40, Kind::Any, Passes::ALL.without(p));
             }

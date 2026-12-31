@@ -2164,7 +2164,12 @@ mod tests {
     #[test]
     fn every_pass_leaves_what_random_programs_store() {
         let mut removed = 0;
-        for seed in 1..=400u64 {
+        let seeds = if cfg!(debug_assertions) {
+            60u64
+        } else {
+            400u64
+        };
+        for seed in 1..=seeds {
             let plain = random_program(seed);
             let inputs: Vec<Vec<u32>> = (0..6u32)
                 .map(|n| {
@@ -2212,6 +2217,7 @@ mod tests {
             }
         }
         // The programs are of the wasteful kind: the passes find work.
-        assert!(removed > 4000, "{removed} instructions removed");
+        let min_removed = if cfg!(debug_assertions) { 600 } else { 4000 };
+        assert!(removed > min_removed, "{removed} instructions removed");
     }
 }

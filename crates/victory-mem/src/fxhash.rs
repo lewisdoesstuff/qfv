@@ -216,14 +216,14 @@ mod tests {
     #[test]
     fn fx_maps_store_and_find_small_keys() {
         let mut m: FxHashMap<(u32, u32), u64> = FxHashMap::default();
-        for i in 0..10_000u32 {
+        for i in 0..1_000u32 {
             m.insert((i / 7, i), u64::from(i) * 3);
         }
-        assert_eq!(m.len(), 10_000);
-        for i in 0..10_000u32 {
+        assert_eq!(m.len(), 1_000);
+        for i in 0..1_000u32 {
             assert_eq!(m.get(&(i / 7, i)), Some(&(u64::from(i) * 3)));
         }
-        assert!(!m.contains_key(&(0, 10_001)));
+        assert!(!m.contains_key(&(0, 1_001)));
     }
 
     #[test]

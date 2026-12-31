@@ -4736,7 +4736,12 @@ mod tests {
             len: 0x100,
         };
         let mut runs = Vec::new();
-        for i in 0..5_000u32 {
+        let count = if cfg!(debug_assertions) {
+            500
+        } else {
+            5_000u32
+        };
+        for i in 0..count {
             runs.push(run(0, (i % 4) * 0x100));
             runs.push(run(1, 0));
         }
