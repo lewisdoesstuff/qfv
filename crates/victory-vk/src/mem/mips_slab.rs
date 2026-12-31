@@ -10,11 +10,23 @@
 //! address (`Tiled::Arena(bda)`) into `Direction::Card` VRAM scratch — zero
 //! CPU detile and zero `StagingRing::Up` copy.
 //!
+//! **Address placement (run #3224):** WDDM's `vkMapMemory` allocates bottom-up
+//! inside `[0, 2^37)` (`POOL_BASE..POOL_BASE+POOL_SIZE`, `victory-mem`'s
+//! page-table window) once DLSS releases that range. When
+//! `VK_EXT_external_memory_host` is enabled (`Device::host_mem`), each slab is
+//! allocated explicitly above `POOL_BASE + POOL_SIZE` (`VirtualAlloc2` on
+//! Windows via [`crate::platform::host_alloc_above`]) and imported as a
+//! coherent cached Vulkan buffer with a device address. Otherwise (or on
+//! non-Windows if the host pointer lands inside the window), the pool falls
+//! back to `vkAllocateMemory` + `vkMapMemory` with an explicit
+//! `outside_page_window` guard.
+//!
 //! Blocks larger than a slab (`> 16 MiB`), allocations before the Vulkan card
 //! attaches, allocations past the RAM-aware cap (`VICTORY_VK_MIPS_SLAB_MAX_MB`),
-//! or runs with `VICTORY_VK_MIPS_GPU_DETILE=0` fall back cleanly to `os_alloc`
-//! and CPU detile.
+//! failures during cooldown backoff, or runs with `VICTORY_VK_MIPS_GPU_DETILE=0`
+//! fall back cleanly to `os_alloc` and CPU detile.
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -23,6 +35,7 @@ use ash::vk;
 
 use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
+use crate::platform::HostAlloc;
 
 /// Bytes per Vulkan slab (16 MiB).
 pub const MIPS_SLAB_SIZE: usize = 16 << 20;
@@ -37,6 +50,16 @@ const IDLE_SLAB_FLOOR: usize = 2;
 /// Minimum idle duration before an empty slab above [`IDLE_SLAB_FLOOR`] is
 /// freed back to Vulkan under normal memory conditions.
 const IDLE_SLAB_AGE: Duration = Duration::from_secs(10);
+
+/// Backoff schedule after a `make_slab` failure so repeated `alloc()` calls
+/// never hammer Vulkan synchronously on title/streaming threads.
+fn failure_backoff(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 | 1 => Duration::from_secs(5),
+        2 => Duration::from_secs(30),
+        _ => Duration::from_secs(60),
+    }
+}
 
 /// A sub-allocation inside a host-visible, BDA-enabled Vulkan slab buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +89,14 @@ pub struct MipsSlabStats {
     pub alloc_fallbacks: u64,
     pub slabs_freed: u64,
     pub host_cached: bool,
+}
+
+/// Vulkan buffer + optional owned OS host allocation imported via
+/// `VK_EXT_external_memory_host`. Always destroyed in order:
+/// `vkDestroyBuffer` -> `vkFreeMemory` -> `platform::host_free`.
+struct SlabBacking {
+    buf: Buf,
+    host: Option<HostAlloc>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +227,13 @@ struct SlabCore<B> {
     making: usize,
     in_use_bytes: u64,
     total_slab_bytes: u64,
+    /// Circuit-breaker: permanently disables new slab creation after an
+    /// `Error::Unsupported` failure.
+    disabled: bool,
+    /// Consecutive `make_slab` failures (reset on first successful insert).
+    consecutive_failures: u32,
+    /// Cooldown deadline after a transient `make_slab` failure.
+    backoff_until: Option<Instant>,
 }
 
 impl<B> SlabCore<B> {
@@ -208,6 +246,9 @@ impl<B> SlabCore<B> {
             making: 0,
             in_use_bytes: 0,
             total_slab_bytes: 0,
+            disabled: false,
+            consecutive_failures: 0,
+            backoff_until: None,
         }
     }
 
@@ -238,8 +279,15 @@ impl<B> SlabCore<B> {
     }
 
     /// Reserves room under `max_bytes` for one new slab to be created outside
-    /// the lock.
-    fn reserve_new_slab(&mut self) -> bool {
+    /// the lock. Returns `false` immediately if permanently disabled, in
+    /// failure cooldown backoff, or at cap.
+    fn reserve_new_slab(&mut self, now: Instant) -> bool {
+        if self.disabled {
+            return false;
+        }
+        if self.backoff_until.is_some_and(|until| now < until) {
+            return false;
+        }
         let projected = self.total_slab_bytes + (self.making as u64 + 1) * self.slab_size as u64;
         if projected > self.max_bytes {
             return false;
@@ -248,8 +296,21 @@ impl<B> SlabCore<B> {
         true
     }
 
-    fn cancel_new_slab(&mut self) {
+    /// Records a failed `make_slab`, releasing the `making` reservation and
+    /// arming either permanent disable (`permanent == true`) or exponential
+    /// cooldown backoff (`5s`, `30s`, `60s`). Returns `(should_log, backoff)`.
+    fn record_make_failure(&mut self, now: Instant, permanent: bool) -> (bool, Duration) {
         self.making = self.making.saturating_sub(1);
+        if permanent {
+            let was = self.disabled;
+            self.disabled = true;
+            return (!was, Duration::ZERO);
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let backoff = failure_backoff(self.consecutive_failures);
+        let should_log = self.backoff_until.is_none_or(|until| now >= until);
+        self.backoff_until = Some(now + backoff);
+        (should_log, backoff)
     }
 
     /// Commits a newly created slab and immediately carves `cap` bytes from it.
@@ -267,6 +328,8 @@ impl<B> SlabCore<B> {
         if cap > usable_size {
             return Err(backing);
         }
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let mut entry = SlabEntry::new(id, backing, base_ptr, base_bda, usable_size, now);
@@ -380,7 +443,7 @@ fn find_mips_memory_type(
 
 /// Checks that `[start, start + len)` does not overlap `victory-mem`'s
 /// page-table window (`[POOL_BASE, POOL_BASE + POOL_SIZE)`).
-fn outside_page_window(start: u64, len: u64) -> bool {
+pub(crate) fn outside_page_window(start: u64, len: u64) -> bool {
     let end = start.saturating_add(len);
     let win_start = super::sparse::POOL_BASE;
     let win_end = win_start + super::sparse::POOL_SIZE;
@@ -392,16 +455,19 @@ pub struct MipsSlabPool {
     device: ash::Device,
     mem: vk::PhysicalDeviceMemoryProperties,
     share: Option<crate::device::queues::Families>,
-    core: Mutex<SlabCore<Buf>>,
+    host_mem: Option<ash::ext::external_memory_host::Device>,
+    host_import_align: u64,
+    core: Mutex<SlabCore<SlabBacking>>,
     alloc_hits: AtomicU64,
     alloc_fallbacks: AtomicU64,
     slabs_freed: AtomicU64,
     host_cached: std::sync::atomic::AtomicBool,
+    logged_first: std::sync::atomic::AtomicBool,
 }
 
-// SAFETY: `Buf.mapped` points into Vulkan host-visible slabs owned by this
-// pool; non-overlapping sub-allocations are handed out under `self.core` and
-// never destroyed while any block in the slab is live.
+// SAFETY: `SlabBacking.buf.mapped` points into Vulkan host-visible or imported
+// OS slabs owned by this pool; non-overlapping sub-allocations are handed out
+// under `self.core` and never destroyed while any block in the slab is live.
 unsafe impl Send for MipsSlabPool {}
 // SAFETY: all state transitions are serialized by `self.core` or atomics.
 unsafe impl Sync for MipsSlabPool {}
@@ -427,32 +493,47 @@ impl MipsSlabPool {
         let slab_size = slab_size
             .max(MIPS_BLOCK_ALIGN)
             .next_multiple_of(MIPS_BLOCK_ALIGN);
+        let host_import_align = if dev.host_mem.is_some() {
+            let mut ext = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut ext);
+            // SAFETY: plain query on our physical device; `ext` outlives the call.
+            unsafe {
+                dev.instance
+                    .get_physical_device_properties2(dev.pdev, &mut p2)
+            };
+            ext.min_imported_host_pointer_alignment
+        } else {
+            0
+        };
         Self {
             device: dev.device.clone(),
             mem: dev.mem,
             share: dev.queues.share(),
+            host_mem: dev.host_mem.clone(),
+            host_import_align,
             core: Mutex::new(SlabCore::new(slab_size, max_bytes)),
             alloc_hits: AtomicU64::new(0),
             alloc_fallbacks: AtomicU64::new(0),
             slabs_freed: AtomicU64::new(0),
             host_cached: std::sync::atomic::AtomicBool::new(false),
+            logged_first: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, SlabCore<Buf>> {
+    fn lock(&self) -> MutexGuard<'_, SlabCore<SlabBacking>> {
         self.core.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Allocates a [`MipsBlock`] of at least `cap` bytes (rounded up to
     /// [`MIPS_BLOCK_ALIGN`]). Returns `None` when disabled, larger than a slab,
-    /// at the slab cap, or if Vulkan allocation fails (caller falls back to
-    /// `os_alloc`).
+    /// in failure cooldown, at the slab cap, or if Vulkan allocation fails
+    /// (caller falls back to `os_alloc`).
     pub fn alloc(&self, cap: usize) -> Option<MipsBlock> {
         if !crate::tex::mips_gpu_detile_on() {
             return None;
         }
         let now = Instant::now();
-        let (aligned, slab_size) = {
+        let (aligned, slab_size, max_bytes) = {
             let mut g = self.lock();
             let Some(aligned) = g.align_cap(cap) else {
                 self.alloc_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -462,36 +543,57 @@ impl MipsSlabPool {
                 self.alloc_hits.fetch_add(1, Ordering::Relaxed);
                 return Some(block);
             }
-            if !g.reserve_new_slab() {
+            if !g.reserve_new_slab(now) {
                 self.alloc_fallbacks.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            (aligned, g.slab_size)
+            (aligned, g.slab_size, g.max_bytes)
         };
         // Allocate the new Vulkan slab outside the mutex.
         let made = self.make_slab(slab_size as u64);
-        let (buf, base_ptr, base_bda, usable_size, cached) = match made {
+        let (backing, base_ptr, base_bda, usable_size, cached, mode) = match made {
             Ok(v) => v,
             Err(e) => {
-                self.lock().cancel_new_slab();
+                let permanent = matches!(e, Error::Unsupported(_));
+                let fail_now = Instant::now();
+                let (should_log, backoff) = self.lock().record_make_failure(fail_now, permanent);
                 self.alloc_fallbacks.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(error = %e, slab_mb = slab_size >> 20, "vk mips slab alloc failed; falling back to os_alloc");
+                if should_log {
+                    tracing::warn!(
+                        error = %e,
+                        slab_mb = slab_size >> 20,
+                        permanent,
+                        backoff_s = backoff.as_secs(),
+                        "vk mips slab alloc failed; backing off and falling back to os_alloc"
+                    );
+                }
                 return None;
             }
         };
         if cached {
             self.host_cached.store(true, Ordering::Relaxed);
         }
-        let res = self
-            .lock()
-            .insert_and_alloc(buf, base_ptr, base_bda, usable_size, aligned, now);
+        if !self.logged_first.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                mode,
+                cached,
+                slab_mb = slab_size >> 20,
+                max_mb = max_bytes >> 20,
+                base_ptr = format_args!("{base_ptr:#x}"),
+                base_bda = format_args!("{base_bda:#x}"),
+                "vk mips slab active (VICTORY_VK_MIPS_GPU_DETILE)"
+            );
+        }
+        let res =
+            self.lock()
+                .insert_and_alloc(backing, base_ptr, base_bda, usable_size, aligned, now);
         match res {
             Ok(block) => {
                 self.alloc_hits.fetch_add(1, Ordering::Relaxed);
                 Some(block)
             }
-            Err(buf) => {
-                self.free_slab(buf);
+            Err(backing) => {
+                self.free_slab(backing);
                 self.alloc_fallbacks.fetch_add(1, Ordering::Relaxed);
                 None
             }
@@ -517,8 +619,8 @@ impl MipsSlabPool {
             (IDLE_SLAB_FLOOR, IDLE_SLAB_AGE)
         };
         let to_free = self.lock().take_trimmable(floor, age, Instant::now());
-        for buf in to_free {
-            self.free_slab(buf);
+        for backing in to_free {
+            self.free_slab(backing);
             self.slabs_freed.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -538,7 +640,203 @@ impl MipsSlabPool {
         }
     }
 
-    fn make_slab(&self, size: u64) -> Result<(Buf, usize, u64, usize, bool)> {
+    fn make_slab(&self, size: u64) -> Result<(SlabBacking, usize, u64, usize, bool, &'static str)> {
+        if let Some(host_mem) = &self.host_mem
+            && self.host_import_align > 0
+        {
+            match self.make_slab_host_import(host_mem, size) {
+                Ok(v) => return Ok(v),
+                Err(HostImportAttempt::InsideWindow) => {
+                    // Non-Windows fallback if OS allocator placed memory inside
+                    // the page-table window; try plain vkAllocateMemory + map.
+                }
+                Err(HostImportAttempt::Error(e)) => return Err(e),
+            }
+        }
+        self.make_slab_mapped(size)
+    }
+
+    /// Allocates OS memory explicitly above `POOL_BASE + POOL_SIZE` and imports
+    /// it into Vulkan via `VK_EXT_external_memory_host`.
+    fn make_slab_host_import(
+        &self,
+        host_mem: &ash::ext::external_memory_host::Device,
+        size: u64,
+    ) -> std::result::Result<(SlabBacking, usize, u64, usize, bool, &'static str), HostImportAttempt>
+    {
+        let min_addr = super::sparse::POOL_BASE + super::sparse::POOL_SIZE;
+        let host = crate::platform::host_alloc_above(size as usize, min_addr)
+            .map_err(HostImportAttempt::Error)?;
+        let raw_ptr = host.ptr as usize;
+        let alloc_size = host.len as u64;
+        if !outside_page_window(raw_ptr as u64, alloc_size) {
+            crate::platform::host_free(host);
+            return Err(HostImportAttempt::InsideWindow);
+        }
+        let align = self.host_import_align;
+        if align == 0 || (raw_ptr as u64) % align != 0 || alloc_size % align != 0 {
+            crate::platform::host_free(host);
+            return Err(HostImportAttempt::Error(Error::Unsupported(
+                "mips slab host allocation alignment",
+            )));
+        }
+        let mut hp = vk::MemoryHostPointerPropertiesEXT::default();
+        // SAFETY: device, handle type, and pointer are valid for this query;
+        // `hp` is a live out-struct and `host` stays alive across the call.
+        let r = unsafe {
+            (host_mem.fp().get_memory_host_pointer_properties_ext)(
+                self.device.handle(),
+                vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+                host.ptr as *const c_void,
+                &mut hp,
+            )
+        };
+        if r != vk::Result::SUCCESS {
+            crate::platform::host_free(host);
+            return Err(HostImportAttempt::Error(Error::vk(
+                "get_memory_host_pointer_properties_ext (mips_slab)",
+                r,
+            )));
+        }
+        let d = &self.device;
+        let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let bci = vk::BufferCreateInfo::default()
+            .size(alloc_size)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )
+            .push_next(&mut ext_buf);
+        let bci = match &self.share {
+            Some(f) => bci
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(f.as_slice()),
+            None => bci,
+        };
+        // SAFETY: valid create info; `ext_buf` outlives the call.
+        let buffer = match unsafe { d.create_buffer(&bci, None) } {
+            Ok(b) => b,
+            Err(r) => {
+                crate::platform::host_free(host);
+                return Err(HostImportAttempt::Error(Error::vk(
+                    "create_buffer (mips_slab host_import)",
+                    r,
+                )));
+            }
+        };
+        // SAFETY: our buffer.
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        if req.size > alloc_size {
+            // SAFETY: unused buffer.
+            unsafe { d.destroy_buffer(buffer, None) };
+            crate::platform::host_free(host);
+            return Err(HostImportAttempt::Error(Error::Unsupported(
+                "mips slab buffer requirements exceed host allocation",
+            )));
+        }
+        let bits = req.memory_type_bits & hp.memory_type_bits;
+        let Some((ty, cached)) = find_mips_memory_type(&self.mem, bits) else {
+            // SAFETY: unused buffer.
+            unsafe { d.destroy_buffer(buffer, None) };
+            crate::platform::host_free(host);
+            return Err(HostImportAttempt::Error(Error::Unsupported(
+                "host-visible coherent mips slab import memory",
+            )));
+        };
+        let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+            .host_pointer(host.ptr as *mut c_void);
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let ai = vk::MemoryAllocateInfo::default()
+            .allocation_size(alloc_size)
+            .memory_type_index(ty)
+            .push_next(&mut import)
+            .push_next(&mut flags);
+        // SAFETY: valid allocate info; `host` stays alive until after
+        // `vkFreeMemory` in `free_slab`.
+        let memory = match unsafe { d.allocate_memory(&ai, None) } {
+            Ok(m) => m,
+            Err(r) => {
+                // SAFETY: unused buffer.
+                unsafe { d.destroy_buffer(buffer, None) };
+                crate::platform::host_free(host);
+                return Err(HostImportAttempt::Error(Error::vk(
+                    "allocate_memory (mips_slab host_import)",
+                    r,
+                )));
+            }
+        };
+        // SAFETY: fresh buffer and imported memory of matching requirements.
+        if let Err(r) = unsafe { d.bind_buffer_memory(buffer, memory, 0) } {
+            // SAFETY: unused buffer and memory; destroy before `host_free`.
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+            crate::platform::host_free(host);
+            return Err(HostImportAttempt::Error(Error::vk(
+                "bind_buffer_memory (mips_slab host_import)",
+                r,
+            )));
+        }
+        // SAFETY: buffer was created with SHADER_DEVICE_ADDRESS and bound.
+        let address = unsafe {
+            d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        };
+        let aligned_ptr = raw_ptr.next_multiple_of(MIPS_BLOCK_ALIGN);
+        let pad = aligned_ptr - raw_ptr;
+        let aligned_bda = address.wrapping_add(pad as u64);
+        let usable = (size as usize).min(alloc_size as usize).saturating_sub(pad)
+            / MIPS_BLOCK_ALIGN
+            * MIPS_BLOCK_ALIGN;
+        if usable == 0 || aligned_bda == 0 || aligned_bda % 256 != 0 {
+            // SAFETY: unused buffer and memory; destroy before `host_free`.
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+            crate::platform::host_free(host);
+            return Err(HostImportAttempt::Error(Error::Other(
+                "mips slab host_import alignment/BDA invariant violated".into(),
+            )));
+        }
+        super::hostmem::host_buf(alloc_size, true);
+        crate::vram::sys_made(
+            &self.mem,
+            ty,
+            memory,
+            alloc_size,
+            crate::vram::SysSite::Named("mips_slab"),
+        );
+        let mapped = host.ptr;
+        Ok((
+            SlabBacking {
+                buf: Buf {
+                    buffer,
+                    memory,
+                    mapped,
+                    address,
+                    size: alloc_size,
+                },
+                host: Some(host),
+            },
+            aligned_ptr,
+            aligned_bda,
+            usable,
+            cached,
+            "host_import",
+        ))
+    }
+
+    /// Fallback when `VK_EXT_external_memory_host` is unavailable: plain
+    /// `vkAllocateMemory` + `vkMapMemory` with page-table window check.
+    fn make_slab_mapped(
+        &self,
+        size: u64,
+    ) -> Result<(SlabBacking, usize, u64, usize, bool, &'static str)> {
         let d = &self.device;
         let bci = vk::BufferCreateInfo::default().size(size).usage(
             vk::BufferUsageFlags::STORAGE_BUFFER
@@ -629,40 +927,54 @@ impl MipsSlabPool {
             crate::vram::SysSite::Named("mips_slab"),
         );
         Ok((
-            Buf {
-                buffer,
-                memory,
-                mapped,
-                address,
-                size,
+            SlabBacking {
+                buf: Buf {
+                    buffer,
+                    memory,
+                    mapped,
+                    address,
+                    size,
+                },
+                host: None,
             },
             aligned_ptr,
             aligned_bda,
             usable,
             cached,
+            "vk_map",
         ))
     }
 
-    fn free_slab(&self, buf: Buf) {
-        crate::vram::sys_freed(buf.memory);
-        super::hostmem::host_buf(buf.size, false);
-        // SAFETY: slab has zero live sub-allocations and no GPU work references it.
+    fn free_slab(&self, backing: SlabBacking) {
+        crate::vram::sys_freed(backing.buf.memory);
+        super::hostmem::host_buf(backing.buf.size, false);
+        // SAFETY: slab has zero live sub-allocations and no GPU work references
+        // it. Destroy buffer and free VkDeviceMemory BEFORE releasing any
+        // imported OS host allocation.
         unsafe {
-            self.device.destroy_buffer(buf.buffer, None);
-            self.device.free_memory(buf.memory, None);
+            self.device.destroy_buffer(backing.buf.buffer, None);
+            self.device.free_memory(backing.buf.memory, None);
+        }
+        if let Some(host) = backing.host {
+            crate::platform::host_free(host);
         }
     }
 
     /// Destroys all slabs when the device is idle.
-    pub fn destroy(self, dev: &Device) {
-        let core = self
-            .core
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        for slab in core.slabs {
-            dev.free(&slab.backing);
+    pub fn destroy(self, _dev: &Device) {
+        let slabs = {
+            let mut core = self.lock();
+            std::mem::take(&mut core.slabs)
+        };
+        for slab in slabs {
+            self.free_slab(slab.backing);
         }
     }
+}
+
+enum HostImportAttempt {
+    InsideWindow,
+    Error(Error),
 }
 
 #[cfg(test)]
@@ -688,12 +1000,12 @@ mod tests {
         if let Some(b) = core.alloc_existing(aligned, now) {
             return Some(b);
         }
-        if !core.reserve_new_slab() {
+        if !core.reserve_new_slab(now) {
             return None;
         }
         let tag = *next_tag;
         *next_tag += 1;
-        let base_ptr = 0x1_0000_0000usize + (tag as usize) * core.slab_size;
+        let base_ptr = 0x40_0000_0000usize + (tag as usize) * core.slab_size;
         let base_bda = 0x8_0000_0000u64 + (tag as u64) * core.slab_size as u64;
         core.insert_and_alloc(
             FakeSlab(tag),
@@ -846,6 +1158,69 @@ mod tests {
         assert_eq!(core.slabs.iter().filter(|s| s.live == 0).count(), 1);
         assert!(core.free(a, now));
         assert!(core.free(c, now));
+    }
+
+    #[test]
+    fn vk_cpu_mips_slab_failure_cooldown_and_permanent_circuit_breaker() {
+        let mut core = make_core(16 * MIB, 64 * MIB as u64);
+        let t0 = Instant::now();
+        let mut tag = 1;
+
+        // First slab succeeds with 8 MiB free remaining.
+        let existing = alloc_fake(&mut core, 8 * MIB, t0, &mut tag).unwrap();
+        assert_eq!(core.slabs.len(), 1);
+
+        // Simulate transient failure when attempting to grow a second slab.
+        assert!(core.reserve_new_slab(t0));
+        let (log1, b1) = core.record_make_failure(t0, false);
+        assert!(log1);
+        assert_eq!(b1, Duration::from_secs(5));
+        assert_eq!(core.making, 0);
+
+        // During the 5s cooldown, new slab growth is refused immediately...
+        assert!(!core.reserve_new_slab(t0 + Duration::from_secs(2)));
+        assert!(!core.reserve_new_slab(t0 + Duration::from_secs(4)));
+        // ...while existing slabs STILL serve hits!
+        let reused = core
+            .alloc_existing(4 * MIB, t0 + Duration::from_secs(2))
+            .expect("existing slab serves hits during cooldown");
+        assert_eq!(reused.slab_id, existing.slab_id);
+        assert!(core.free(reused, t0 + Duration::from_secs(2)));
+
+        // After 5s, retry is allowed; second failure backs off 30s.
+        let t1 = t0 + Duration::from_secs(5);
+        assert!(core.reserve_new_slab(t1));
+        let (log2, b2) = core.record_make_failure(t1, false);
+        assert!(log2);
+        assert_eq!(b2, Duration::from_secs(30));
+        assert!(!core.reserve_new_slab(t1 + Duration::from_secs(29)));
+
+        // Third failure backs off 60s.
+        let t2 = t1 + Duration::from_secs(30);
+        assert!(core.reserve_new_slab(t2));
+        let (log3, b3) = core.record_make_failure(t2, false);
+        assert!(log3);
+        assert_eq!(b3, Duration::from_secs(60));
+        assert!(!core.reserve_new_slab(t2 + Duration::from_secs(59)));
+
+        // A subsequent successful slab resets the backoff counter back to 0.
+        let t3 = t2 + Duration::from_secs(60);
+        let grown = alloc_fake(&mut core, 12 * MIB, t3, &mut tag).unwrap();
+        assert_eq!(core.consecutive_failures, 0);
+        assert!(core.backoff_until.is_none());
+        assert!(core.free(grown, t3));
+
+        // Permanent Unsupported failure disables future slab growth forever,
+        // while existing slabs still serve hits.
+        assert!(core.reserve_new_slab(t3));
+        let (log_perm, _) = core.record_make_failure(t3, true);
+        assert!(log_perm);
+        assert!(!core.reserve_new_slab(t3 + Duration::from_secs(3600)));
+        let still_ok = core
+            .alloc_existing(4 * MIB, t3 + Duration::from_secs(10))
+            .expect("existing slab still serves hits when growth is permanently disabled");
+        assert!(core.free(still_ok, t3 + Duration::from_secs(10)));
+        assert!(core.free(existing, t3 + Duration::from_secs(10)));
     }
 
     #[test]

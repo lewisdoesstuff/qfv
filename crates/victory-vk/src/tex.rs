@@ -7462,6 +7462,13 @@ mod tests {
         let block = pool.alloc(s.layout.size as usize).expect("mips slab block");
         assert_eq!(block.ptr % crate::mem::mips_slab::MIPS_BLOCK_ALIGN, 0);
         assert_eq!(block.bda % 256, 0);
+        assert!(
+            crate::mem::mips_slab::outside_page_window(block.ptr as u64, block.cap as u64),
+            "mips slab block must lie outside victory-mem page-table window"
+        );
+        let st = pool.stats();
+        assert_eq!(st.slabs, 1);
+        assert!(st.host_cached, "mips slab should select HOST_CACHED memory");
         // SAFETY: `block` is host-visible mapped for `block.cap >= s.layout.size`.
         unsafe {
             (block.ptr as *mut u8)
