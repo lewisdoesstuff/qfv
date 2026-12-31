@@ -6,7 +6,7 @@
 //! writing anything, and leaves the title's code untouched if anything differs.
 //!
 //! **Switches (all default ON; `=0` / `off` / `false` / `no` disables):**
-//! - `VICTORY_ENGINEHOOK_CPU=0` turns all 5 hooks off.
+//! - `VICTORY_ENGINEHOOK_CPU=0` turns all 7 hooks off.
 //! - `VICTORY_EH_RECORDER_PRIORITY=0` skips raising the 5 recording workers
 //!   and the render thread to `THREAD_PRIORITY_HIGHEST` (2) at creation time.
 //! - `VICTORY_EH_FIRST_LIST=0` skips moving the ~4 ms RT BVH-build command
@@ -23,11 +23,17 @@
 //!   entity→instance walk (`0x3261fd0`, called from `0x16efab6`) with the
 //!   64-record block look-ahead walk (with helper thread when >= 12 logical
 //!   CPUs and runtime AVX2+FMA / AVX-512 dispatch).
+//! - `VICTORY_EH_SOUND_COMMANDS=0` skips expanding the game update's sound
+//!   command ring from 2 to 4 buffers.
+//! - `VICTORY_EH_JOB_WORKERS=0` skips raising job queue 1 (graphics PSO jobs)
+//!   worker count from 5 to `clamp(logical - 2, 5, 8)`.
 
 pub mod batch_list_fill;
 pub mod first_list;
+pub mod job_workers;
 pub mod recorder_priority;
 pub mod rt_gather;
+pub mod sound_commands;
 pub mod wide_clear;
 
 #[cfg(test)]
@@ -50,12 +56,14 @@ pub struct Enabled {
     pub batch_list_fill: bool,
     pub wide_clear: bool,
     pub rt_gather: bool,
+    pub sound_commands: bool,
+    pub job_workers: bool,
 }
 
 impl Enabled {
     /// Read from environment variables.
     ///
-    /// All five hooks default ON unless `VICTORY_ENGINEHOOK_CPU=0`, and each
+    /// All seven hooks default ON unless `VICTORY_ENGINEHOOK_CPU=0`, and each
     /// can be disabled individually with `=0`.
     pub fn from_env() -> Option<Self> {
         Self::from_lookup(|name| std::env::var(name).ok())
@@ -78,6 +86,8 @@ impl Enabled {
             batch_list_fill: on("VICTORY_EH_BATCH_LIST_FILL"),
             wide_clear: on("VICTORY_EH_WIDE_CLEAR"),
             rt_gather: on("VICTORY_EH_RT_GATHER"),
+            sound_commands: on("VICTORY_EH_SOUND_COMMANDS"),
+            job_workers: on("VICTORY_EH_JOB_WORKERS"),
         })
     }
 }
@@ -170,6 +180,24 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "enginehook_cpu rt_gather: skipped");
                     skipped.push("rt_gather");
+                }
+            }
+        }
+        if enabled.sound_commands {
+            match sound_commands::install(base, size, &mut arena) {
+                Ok(()) => installed.push("sound_commands"),
+                Err(why) => {
+                    tracing::warn!(why, "enginehook_cpu sound_commands: skipped");
+                    skipped.push("sound_commands");
+                }
+            }
+        }
+        if enabled.job_workers {
+            match job_workers::install(base, size) {
+                Ok(()) => installed.push("job_workers"),
+                Err(why) => {
+                    tracing::warn!(why, "enginehook_cpu job_workers: skipped");
+                    skipped.push("job_workers");
                 }
             }
         }
