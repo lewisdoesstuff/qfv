@@ -44,6 +44,22 @@ impl Arena {
         Ok(self.base as usize + aligned)
     }
 
+    /// Writes arbitrary stub bytes (16-byte aligned) into the arena and returns
+    /// the address where they were placed.
+    pub fn emit_bytes(&mut self, bytes: &[u8]) -> Result<usize, &'static str> {
+        let aligned = self.used.next_multiple_of(16);
+        let end = aligned.checked_add(bytes.len()).ok_or("arena overflow")?;
+        if end > self.cap {
+            return Err("arena full");
+        }
+        // SAFETY: `self.base` is writable memory of size `self.cap`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(aligned), bytes.len());
+        }
+        self.used = end;
+        Ok(self.base as usize + aligned)
+    }
+
     /// Marks the arena read-execute and flushes the instruction cache.
     pub fn seal(self) -> Result<(), &'static str> {
         use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;

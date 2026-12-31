@@ -76,6 +76,7 @@ pub mod title_hooks;
 mod tls;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod ultrawide;
+pub mod uprof_spins;
 #[cfg(windows)]
 mod windows;
 

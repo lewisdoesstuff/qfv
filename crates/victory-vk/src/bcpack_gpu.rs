@@ -1112,7 +1112,9 @@ impl BcpackGpu {
         }
         // SAFETY: inside the mapping (checked above); the lane's last batch
         // has finished (the caller's contract).
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), lane.input.mapped, bytes.len()) };
+        unsafe {
+            victory_mem::fast_copy::copy_fast_wc_nt(lane.input.mapped, bytes.as_ptr(), bytes.len())
+        };
         Some(Staged {
             streams: 1,
             in_bytes: len,
@@ -1455,7 +1457,7 @@ fn stage_into(slab: u64, lane: &mut Lane, streams: &[Stream], want: Want, base: 
                 input.add(n * HEADER_WORDS * 4 + slot[i] * U_HEADER_WORDS * 4),
                 U_HEADER_WORDS * 4,
             );
-            std::ptr::copy_nonoverlapping(s.src.as_ptr(), input.add(src_at), s.src.len());
+            victory_mem::fast_copy::copy_fast_wc_nt(input.add(src_at), s.src.as_ptr(), s.src.len());
         }
         out.push((
             out_at,

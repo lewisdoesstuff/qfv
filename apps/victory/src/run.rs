@@ -718,6 +718,10 @@ pub fn run(
         // other patch: each site is checked by its functions' hashes.
         // SAFETY: as above.
         let _ = unsafe { victory_loader::spin_fixes::install(image.base(), size) };
+        // uProf-guided title spin-lock fixes (default ON; VICTORY_UPROF_SPIN_FIXES=0 off):
+        // +0x4b40 lock_mutex TTAS and +0x4f2ab2f cmpxchg16b ring spin TTAS+pause.
+        // SAFETY: as above; non-overlapping with title_hooks, peng_cpu, enginehook_cpu, and hybrid_cpu_heaps.
+        let _ = unsafe { victory_loader::uprof_spins::install_asked(image.base(), size) };
         // PengVIn 0.3.1 / Bedrock title binary CPU patches
         // (VICTORY_PENG_CPU=0 turns all off; individual VICTORY_PENG_*=0 toggles).
         // SAFETY: as above; non-overlapping with spin_fixes and title_hooks.

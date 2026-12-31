@@ -56,6 +56,7 @@ pub mod cpu;
 pub mod dense;
 pub mod desc_feed;
 pub mod engine;
+pub mod fast_copy;
 pub mod final_class;
 pub mod finals;
 pub mod fxhash;
