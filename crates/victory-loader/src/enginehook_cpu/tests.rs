@@ -36,6 +36,8 @@ fn env_switches_default_on_and_disable_cleanly() {
             batch_list_fill: true,
             wide_clear: true,
             rt_gather: true,
+            sound_commands: true,
+            job_workers: true,
         }
     );
     assert!(
@@ -49,6 +51,8 @@ fn env_switches_default_on_and_disable_cleanly() {
             && one_off.batch_list_fill
             && one_off.wide_clear
             && one_off.rt_gather
+            && one_off.sound_commands
+            && one_off.job_workers
     );
     let rt_off =
         Enabled::from_lookup(|k| (k == "VICTORY_EH_RT_GATHER").then(|| "0".into())).unwrap();
@@ -58,7 +62,17 @@ fn env_switches_default_on_and_disable_cleanly() {
             && rt_off.first_list
             && rt_off.batch_list_fill
             && rt_off.wide_clear
+            && rt_off.sound_commands
+            && rt_off.job_workers
     );
+    let sc_off =
+        Enabled::from_lookup(|k| (k == "VICTORY_EH_SOUND_COMMANDS").then(|| "0".into())).unwrap();
+    assert!(!sc_off.sound_commands);
+    assert!(sc_off.job_workers && sc_off.wide_clear);
+    let jw_off =
+        Enabled::from_lookup(|k| (k == "VICTORY_EH_JOB_WORKERS").then(|| "0".into())).unwrap();
+    assert!(!jw_off.job_workers);
+    assert!(jw_off.sound_commands && jw_off.wide_clear);
 }
 
 #[test]
@@ -312,7 +326,81 @@ fn every_enginehook_cpu_site_matches_retail_title() {
 
         // rt_gather (all 20 site rows + BLAKE3 + shape)
         rt_gather::sites::verify_all(base, size).expect("rt_gather sites");
+
+        // sound_commands (all 19 site rows + BLAKE3 + call/RIP targets)
+        sound_commands::verify_all(base, size).expect("sound_commands sites");
+
+        // file_handles (prerequisite for job_workers: both calls + BLAKE3 + lea rcx + mov edx)
+        file_handles::verify(base, size).expect("file_handles sites");
+
+        // job_workers (.rdata row + BLAKE3 + lea rdx reader)
+        job_workers::verify(base, size).expect("job_workers row and reader");
     }
+}
+
+#[test]
+fn file_handles_take_give_roundtrip_and_guards() {
+    let shape = file_handles::Shape {
+        list: 0x1000,
+        size: 64,
+    };
+    let block = file_handles::take_inner(shape, 0x1000, 64).expect("take");
+    assert!(!block.is_null());
+    assert_eq!(block.addr() % 16, 0);
+    assert!(file_handles::take_inner(shape, 0x2000, 64).is_err());
+    assert!(file_handles::take_inner(shape, 0x1000, 32).is_err());
+    // SAFETY: `block` was just allocated by `take_inner` with `shape`.
+    unsafe {
+        assert!(file_handles::give_inner(shape, 0x2000, block).is_err());
+        assert!(file_handles::give_inner(shape, 0x1000, std::ptr::null_mut()).is_err());
+        file_handles::give_inner(shape, 0x1000, block).expect("give");
+    }
+    assert_eq!(
+        file_handles::lea_target(0x1000, &[0x48, 0x8D, 0x0D, 0x09, 0x00, 0x00, 0x00]),
+        Some(0x1010)
+    );
+    assert_eq!(
+        file_handles::mov_edx(&[0xBA, 0x30, 0x00, 0x01, 0x00]),
+        Some(0x10030)
+    );
+    assert_eq!(file_handles::mov_edx(&[0xB9, 0x30, 0x00, 0x01, 0x00]), None);
+}
+
+#[test]
+fn job_workers_count_and_lea_target() {
+    assert_eq!(job_workers::worker_count(1, 5, 8), 5);
+    assert_eq!(job_workers::worker_count(7, 5, 8), 5);
+    assert_eq!(job_workers::worker_count(8, 5, 8), 6);
+    assert_eq!(job_workers::worker_count(12, 5, 8), 8);
+    assert_eq!(job_workers::worker_count(32, 5, 8), 8);
+    assert_eq!(
+        job_workers::lea_target(0x1000, &[0x48, 0x8D, 0x15, 0x09, 0x00, 0x00, 0x00]),
+        Some(0x1010)
+    );
+    assert_eq!(
+        job_workers::lea_target(0x1000, &[0x48, 0x8B, 0x15, 0x00, 0x00, 0x00, 0x00]),
+        None
+    );
+    assert_eq!(job_workers::lea_target(0x1000, &[0x48, 0x8D, 0x15]), None);
+}
+
+#[test]
+fn sound_commands_ring_layout_and_collect_stub() {
+    assert_eq!(sound_commands::ring::TITLE_BYTES, 0xD8);
+    assert_eq!(sound_commands::ring::BYTES, 0x1B0);
+    assert_eq!(sound_commands::ring::RING, [0, 1, 6, 7]);
+    let stub = sound_commands::collect_stub(
+        0x1122_3344_5566_7788,
+        0x99AA_BBCC_DDEE_FF00,
+        0x0102_0304_0506_0708,
+        0x090A_0B0C_0D0E_0F10,
+    );
+    assert_eq!(stub.len(), 67);
+    assert_eq!(&stub[0..3], &[0x49, 0x8B, 0x06]);
+    assert_eq!(&stub[16..18], &[0x74, 0x10]);
+    // je target lands at offset 34 (`mov rcx, rsi`).
+    assert_eq!(&stub[34..37], &[0x48, 0x89, 0xF1]);
+    assert_eq!(&stub[53..59], &[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
 }
 
 #[test]
