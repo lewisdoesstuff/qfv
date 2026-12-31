@@ -698,6 +698,10 @@ pub fn run(
         // other patch: each site is checked by its functions' hashes.
         // SAFETY: as above.
         let _ = unsafe { victory_loader::spin_fixes::install(image.base(), size) };
+        // PengVIn 0.3.1 / Bedrock title binary CPU patches
+        // (VICTORY_PENG_CPU=0 turns all off; individual VICTORY_PENG_*=0 toggles).
+        // SAFETY: as above; non-overlapping with spin_fixes and title_hooks.
+        unsafe { victory_loader::peng_cpu::install_asked(image.base(), size, hash.as_str()) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
