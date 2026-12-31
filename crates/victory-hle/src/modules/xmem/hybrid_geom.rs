@@ -30,8 +30,10 @@
 //!   readback fallback on `host_decommitted` handles) and `residency`
 //!   (decommitted non-handle textures are forgotten by `ResidencyPolicy` and
 //!   never shrunk/regrown from host memory).
-//! - `VICTORY_HYBRID_GEOM_FINALS_DECOMMIT=1` (default OFF): opt-in live
-//!   decommit of `finals::placed` geometry/metadata pages.
+//! - `VICTORY_HYBRID_GEOM_FINALS_DECOMMIT=0|1` (default ON on `>= 11,000 MiB`
+//!   effective VRAM GPUs, auto-OFF on `<= 10 GB` / tight-VRAM GPUs): live
+//!   decommit of `finals::placed` geometry/metadata pages (strict whole-4 KiB
+//!   ownership via `exclusive_range_unit_mask`, paused when VRAM fill >= 92%).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -81,15 +83,12 @@ const RECOVER_FREE_BYTES: u64 = 5 * GIB;
 const TRIM_STEP_PAGES: u64 = (64 * MIB) / PAGE_64K as u64;
 
 /// Chooses the default hot reuse cushion (in MiB) from total physical RAM.
-/// On 32 GB+ systems, 512 MiB covers the ~380-450 MiB driving live-set swing
-/// so repeated alloc/free churn avoids `VirtualAlloc`/`VirtualFree` TLB
-/// shootdowns; under low free RAM (<4 GiB) the cushion dynamically trims back
-/// toward `MIN_CACHE_MB` (64 MiB).
+/// On 32 GB systems, 256 MiB keeps ~99% cushion hit rate while reclaiming
+/// ~256 MiB of idle host RAM; under low free RAM (<4 GiB) the cushion
+/// dynamically trims back toward `MIN_CACHE_MB` (64 MiB).
 fn default_cache_mb(total_phys_bytes: u64) -> usize {
     if total_phys_bytes >= 60 * GIB {
         1024
-    } else if total_phys_bytes >= 30 * GIB {
-        512
     } else if total_phys_bytes >= 22 * GIB {
         256
     } else {
@@ -169,7 +168,7 @@ pub(crate) fn geom_enabled() -> bool {
 }
 
 /// Hot committed reuse cushion ceiling (RAM-aware default: 64 MiB on <=16 GiB,
-/// 256 MiB on 24 GiB, 512 MiB on 32 GiB, 1024 MiB on 64 GiB+; override via
+/// 256 MiB on 24-32 GiB, 1024 MiB on 64 GiB+; override via
 /// `VICTORY_HYBRID_GEOM_CACHE_MB`). Freed 64 KiB pages stay committed up to
 /// this cushion so repeated alloc/free churn skips OS `VirtualAlloc(MEM_COMMIT)`
 /// / `VirtualFree(MEM_DECOMMIT)` TLB shootdowns.
@@ -239,14 +238,54 @@ pub(crate) fn decommit_enabled() -> bool {
     *ON.get_or_init(|| switch_on("VICTORY_HYBRID_GEOM_DECOMMIT", true))
 }
 
-/// Opt-in (`VICTORY_HYBRID_GEOM_FINALS_DECOMMIT=1`, default **OFF**):
-/// also decommit `finals::placed` geometry/metadata pages (requires sparse VRAM
-/// pinning and `CopyBack` rehydration on CPU read faults). By default, only
-/// 100% GPU-uploaded `vk_tex` pages (`tex_ready_4k_mask`) are decommitted,
-/// which require zero sparse VRAM pinning and ~0 rehydrations.
+/// Minimum effective `DEVICE_LOCAL` VRAM (MiB) required to enable `finals`
+/// (`kind == 2`) host `MEM_DECOMMIT` by default (11,000 MiB = 12–16 GB+ GPUs;
+/// 8–10 GB GPUs and `VICTORY_VK_SIM_VRAM_MB=8000` stay OFF so sparse geometry
+/// remains 100% evictable).
+const FINALS_DECOMMIT_MIN_VRAM_MB: u64 = 11_000;
+
+/// Pure decision helper for `VICTORY_HYBRID_GEOM_FINALS_DECOMMIT`:
+/// - Explicit `=1`/`on`/`true` -> `true` regardless of VRAM.
+/// - Explicit `=0`/`off`/`false` -> `false` regardless of VRAM.
+/// - Unset / empty (default) -> `true` iff `effective_vram_mb >= 11_000`.
+fn finals_decommit_for(env: Option<&str>, effective_vram_mb: u64) -> bool {
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => !is_off(v),
+        None => effective_vram_mb >= FINALS_DECOMMIT_MIN_VRAM_MB,
+    }
+}
+
+/// Live post-upload decommit of `finals::placed` geometry/metadata pages
+/// (`VICTORY_HYBRID_GEOM_FINALS_DECOMMIT`):
+/// - Explicit `=0` or `=1` overrides unconditionally.
+/// - Default: ON when effective VRAM `>= 11,000 MiB` (12–16 GB+ GPUs), OFF on
+///   `< 11,000 MiB` (8–10 GB GPUs & `VICTORY_VK_SIM_VRAM_MB=8000`).
 pub(crate) fn finals_decommit_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch_on("VICTORY_HYBRID_GEOM_FINALS_DECOMMIT", false))
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        std::env::var("VICTORY_HYBRID_GEOM_FINALS_DECOMMIT")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(|v| !is_off(&v))
+    });
+    if let Some(explicit) = ov {
+        return explicit;
+    }
+    let vram_mb = victory_gpu::vk_effective_vram_mb();
+    let on = finals_decommit_for(None, vram_mb);
+    if vram_mb > 0 {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                effective_vram_mb = vram_mb,
+                min_vram_mb = FINALS_DECOMMIT_MIN_VRAM_MB,
+                enabled = on,
+                "hybrid_geom: finals host MEM_DECOMMIT auto-configured from VRAM budget (VICTORY_HYBRID_GEOM_FINALS_DECOMMIT)"
+            );
+        }
+    }
+    on
 }
 
 #[inline]
@@ -851,6 +890,15 @@ pub(crate) fn read_guard() -> RwLockReadGuard<'static, ()> {
     DECOMMIT_LOCK.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Lock-free slab base VA lookup by `SectionId` (each 1 GiB `VirtualAlloc2`
+/// slab is one contiguous Windows VAD, so `Shown.view = slab_base` lets
+/// `Views::protect_filtered` coalesce `VirtualProtect` across adjacent pages
+/// and chunks within the same slab).
+#[inline]
+pub(crate) fn slab_base(section: SectionId) -> Option<usize> {
+    slab_of(section).map(|s| s.base)
+}
+
 /// Lock-free slab lookup by `SectionId` (never takes `SLABS` or `GROW_LOCK`).
 #[inline]
 fn slab_of(section: SectionId) -> Option<&'static Slab> {
@@ -1036,8 +1084,10 @@ fn exclusive_range_unit_mask(page_va: u64, range_start: u64, range_end: u64) -> 
 }
 
 /// Called by `xmem::finals::placed` when the streamer marks a chunk `FINAL`.
-/// Default OFF (`VICTORY_HYBRID_GEOM_FINALS_DECOMMIT=1` opts in) so only
-/// GPU-uploaded `vk_tex` pages (`decommit_range`) are decommitted by default.
+/// Default ON on `>= 11,000 MiB` VRAM GPUs (auto-OFF on `<= 10 GB` / tight
+/// VRAM; override via `VICTORY_HYBRID_GEOM_FINALS_DECOMMIT=0|1`). Uses strict
+/// whole-4 KiB containment (`exclusive_range_unit_mask`) so shared boundary
+/// header pages are never decommitted or forced to rehydrate.
 pub(crate) fn on_final_placed(chunks: &[(u64, u64)]) {
     if !decommit_enabled() || !finals_decommit_enabled() || SLAB_COUNT.load(Ordering::Acquire) == 0
     {
@@ -1055,7 +1105,7 @@ pub(crate) fn on_final_placed(chunks: &[(u64, u64)]) {
                 && let Some(slab) = slab_of(page.section)
             {
                 let p64 = page.page as usize;
-                let mask = range_unit_mask(p, at, end);
+                let mask = exclusive_range_unit_mask(p, at, end);
                 if mask != 0 {
                     let ready = slab.ready_4k_mask[p64].fetch_or(mask, Ordering::AcqRel) | mask;
                     let all_ready = {
@@ -1894,17 +1944,24 @@ pub(crate) fn is_page_decommitted(page: PhysPage) -> bool {
 
 // ---- Safety Net 3: XProtector helper ---------------------------------------
 
-/// Returns the 16-bit mask of 4 KiB units currently `host_decommitted` inside
-/// the 64 KiB page containing `addr` (0 if not in a `HYBRID_B` slab).
+/// Returns `(os_committed, decommitted_4k_mask)` for `page` inside a
+/// `HYBRID_B` slab, or `(false, 0xFFFF)` if `page` is not a valid slab page.
+/// Used by `XProtector` (`set_protection`) to coalesce `VirtualProtect` across
+/// contiguous committed, non-decommitted runs without ever touching uncommitted
+/// 64 KiB pages or decommitted 4 KiB units.
 #[inline]
-pub(crate) fn decommitted_mask_at(addr: usize) -> u16 {
-    let Some((page, _)) = phys_of(addr) else {
-        return 0;
-    };
+pub(crate) fn page_commit_state(page: PhysPage) -> (bool, u16) {
     let Some(slab) = slab_of(page.section) else {
-        return 0;
+        return (false, 0xFFFF);
     };
-    slab.decommitted_4k[page.page as usize].load(Ordering::Acquire)
+    let p64 = page.page as usize;
+    if p64 >= PAGES_64K_PER_SLAB {
+        return (false, 0xFFFF);
+    }
+    (
+        slab.os_committed_64k[p64].load(Ordering::Acquire),
+        slab.decommitted_4k[p64].load(Ordering::Acquire),
+    )
 }
 
 // ---- Safety Net 4: XPageBytes helper ---------------------------------------
@@ -2196,7 +2253,7 @@ mod tests {
         assert_eq!(default_cache_mb(0), 64);
         assert_eq!(default_cache_mb(16 * GIB), 64);
         assert_eq!(default_cache_mb(24 * GIB), 256);
-        assert_eq!(default_cache_mb(32 * GIB), 512);
+        assert_eq!(default_cache_mb(32 * GIB), 256);
         assert_eq!(default_cache_mb(64 * GIB), 1024);
     }
 
@@ -2303,5 +2360,50 @@ mod tests {
             exclusive_range_unit_mask(base + 2 * PAGE_64K as u64, s, e),
             0
         );
+    }
+
+    #[test]
+    fn finals_decommit_vram_gate_and_overrides() {
+        // Default (unset): OFF before init (0) and on 8-10 GB GPUs; ON on 12-16 GB+ GPUs.
+        assert!(!finals_decommit_for(None, 0));
+        assert!(!finals_decommit_for(None, 8_000));
+        assert!(!finals_decommit_for(None, 10_240));
+        assert!(!finals_decommit_for(None, FINALS_DECOMMIT_MIN_VRAM_MB - 1));
+        assert!(finals_decommit_for(None, FINALS_DECOMMIT_MIN_VRAM_MB));
+        assert!(finals_decommit_for(None, 11_500));
+        assert!(finals_decommit_for(None, 15_995));
+        assert!(finals_decommit_for(Some(""), 15_995));
+        assert!(!finals_decommit_for(Some("  "), 8_000));
+
+        // Explicit `=0` disables even on 16-24 GB GPUs.
+        assert!(!finals_decommit_for(Some("0"), 15_995));
+        assert!(!finals_decommit_for(Some("off"), 24_576));
+
+        // Explicit `=1` enables even on 8 GB GPUs.
+        assert!(finals_decommit_for(Some("1"), 8_000));
+        assert!(finals_decommit_for(Some("1"), 0));
+    }
+
+    #[test]
+    fn finals_placed_exclusive_mask_protects_shared_header_page() {
+        let mut st = AllocState::new();
+        // Allocate a 2 x 64 KiB chunk (128 KiB).
+        let (s0, c0) = st.alloc_64k(32, |_| true).unwrap();
+        assert_eq!((s0, c0), (0, 2));
+        let base = 0x20_0000u64;
+        // Suppose the chunk begins with a 512-byte header in unit 0, and `finals::placed`
+        // reports `[base + 0x200, base + 128 KiB)` as FINAL.
+        let m0 = exclusive_range_unit_mask(base, base + 0x200, base + 2 * PAGE_64K as u64);
+        let m1 = exclusive_range_unit_mask(
+            base + PAGE_64K as u64,
+            base + 0x200,
+            base + 2 * PAGE_64K as u64,
+        );
+        // Page 0 skips unit 0 (header stays protected, page 0 NOT all-ready -> never decommitted).
+        assert_eq!(m0, 0xFFFE);
+        assert!(!st.page_all_ready(0, m0));
+        // Page 1 is 100% covered -> ready for host MEM_DECOMMIT.
+        assert_eq!(m1, 0xFFFF);
+        assert!(st.page_all_ready(1, m1));
     }
 }

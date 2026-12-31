@@ -97,9 +97,10 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     /// WP-M20a: texture `id` was made with its source at `address`, `bytes`
     /// long: which kind of title memory that is
     /// (`vk_heap::register_texture`: the watched kinds also join the set the
-    /// CPU-write harvest reads). Default: unknown.
-    fn register_source(&self, id: u64, address: u64, bytes: u64) -> SourceClass {
-        let _ = (id, address, bytes);
+    /// CPU-write harvest reads; when `skip_large` is `true`, `TitleLarge`
+    /// sources are classified without joining content-print harvesting).
+    fn register_source(&self, id: u64, address: u64, bytes: u64, skip_large: bool) -> SourceClass {
+        let _ = (id, address, bytes, skip_large);
         SourceClass::Unhomed
     }
 
@@ -648,12 +649,12 @@ impl TexCard for BackendTexCard {
         self.backend.engine.textures.forget(id);
         self.backend.policy.forget(id);
     }
-    fn register_source(&self, id: u64, address: u64, bytes: u64) -> SourceClass {
+    fn register_source(&self, id: u64, address: u64, bytes: u64, skip_large: bool) -> SourceClass {
         #[cfg(test)]
         if let Some(h) = self.sources.get() {
-            return h.register_texture(id, address, bytes);
+            return h.register_texture_with_opts(id, address, bytes, skip_large);
         }
-        crate::vk_heap::register_texture(id, address, bytes)
+        crate::vk_heap::register_texture(id, address, bytes, skip_large)
     }
     fn forget_source(&self, id: u64) {
         #[cfg(test)]

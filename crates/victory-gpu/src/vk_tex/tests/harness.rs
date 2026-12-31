@@ -783,8 +783,15 @@ impl TexCard for FakeCard {
         self.policy.forget(id);
     }
 
-    fn register_source(&self, id: u64, address: u64, bytes: u64) -> crate::vk_heap::SourceClass {
-        self.heap.register_texture(id, address, bytes)
+    fn register_source(
+        &self,
+        id: u64,
+        address: u64,
+        bytes: u64,
+        skip_large: bool,
+    ) -> crate::vk_heap::SourceClass {
+        self.heap
+            .register_texture_with_opts(id, address, bytes, skip_large)
     }
 
     fn forget_source(&self, id: u64) {

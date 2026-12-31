@@ -234,6 +234,32 @@ fn pool_prefill_on() -> bool {
     crate::toggled!("VICTORY_VK_MIPS_POOL_PREFILL", on)
 }
 
+/// `VICTORY_VK_MIPS_POOL_DRAIN` (on; `=0`: off): when `MipsSlabPool` is
+/// active (`slab_hits > 0`) and `mips::Pool` has served zero takes/misses for
+/// `>= 10 s` (then `>= 30 s`), lower the effective trim target to `32 MiB`
+/// (then `0 MiB`) so `pool_service()` frees dead boot-era `os_alloc` blocks
+/// off the title's threads. Any subsequent fallback take/miss resets the idle
+/// clock so normal `pool_limit()` applies immediately.
+fn pool_drain_on() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_POOL_DRAIN", on)
+}
+
+pub(super) const IDLE_DRAIN_SOFT_MS: u64 = 10_000;
+pub(super) const IDLE_DRAIN_HARD_MS: u64 = 30_000;
+pub(super) const IDLE_DRAIN_SOFT_BYTES: u64 = 32 << 20;
+
+/// Timestamp (ms on [`victory_vk::pace::now_ns`] + 1, `0` = never used) of
+/// the last `pool_take` (hit or miss) on `mips::Pool`.
+static POOL_LAST_USE_MS: AtomicU64 = AtomicU64::new(0);
+/// Timestamp (ms + 1) when `MipsSlabPool` was first observed active while
+/// `POOL_LAST_USE_MS == 0`.
+static POOL_SLAB_ACTIVE_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn pool_now_ms() -> u64 {
+    victory_vk::pace::now_ns() / 1_000_000 + 1
+}
+
 /// The most the pool keeps (`VICTORY_VK_MIPS_POOL_MB`, default 512).
 fn pool_cap() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
@@ -350,6 +376,56 @@ pub(super) fn pool_limit_of(cap: u64, pressure_cap: u64, pressed: bool) -> u64 {
     if pressed { cap.min(pressure_cap) } else { cap }
 }
 
+/// Effective trim limit after applying idle drain when `MipsSlabPool` is
+/// active (`slab_active`) and `mips::Pool` has seen zero takes/misses for
+/// `idle_ms`:
+/// - `>= IDLE_DRAIN_HARD_MS` (30 s): `0`
+/// - `>= IDLE_DRAIN_SOFT_MS` (10 s): `base_limit.min(IDLE_DRAIN_SOFT_BYTES)` (32 MiB)
+/// - `< 10 s` (or `!drain_on` or `!slab_active`): `base_limit`
+pub(super) fn idle_drain_limit(
+    base_limit: u64,
+    drain_on: bool,
+    slab_active: bool,
+    idle_ms: u64,
+) -> u64 {
+    if !drain_on || !slab_active {
+        return base_limit;
+    }
+    if idle_ms >= IDLE_DRAIN_HARD_MS {
+        0
+    } else if idle_ms >= IDLE_DRAIN_SOFT_MS {
+        base_limit.min(IDLE_DRAIN_SOFT_BYTES)
+    } else {
+        base_limit
+    }
+}
+
+/// Current effective pool limit for trimming (`pool_service`) and logging
+/// (`pressure_line`): applies [`idle_drain_limit`] on top of [`pool_limit`].
+fn effective_pool_limit() -> u64 {
+    let base = pool_limit();
+    if !pool_drain_on() {
+        return base;
+    }
+    let slab_active = super::super::global()
+        .card
+        .get()
+        .and_then(|c| c.mips_slab_stats())
+        .is_some_and(|s| s.alloc_hits > 0);
+    if !slab_active {
+        return base;
+    }
+    let now = pool_now_ms();
+    let last = POOL_LAST_USE_MS.load(Relaxed);
+    let ref_ms = if last != 0 {
+        last
+    } else {
+        let _ = POOL_SLAB_ACTIVE_MS.compare_exchange(0, now, Relaxed, Relaxed);
+        POOL_SLAB_ACTIVE_MS.load(Relaxed)
+    };
+    idle_drain_limit(base, true, true, now.saturating_sub(ref_ms))
+}
+
 /// Pressure with hysteresis: on under `low` MiB free, off again only over
 /// `high` ([`pressure_marks`]).
 pub(super) fn pressed_next(pressed: bool, avail_mb: u64, (low, high): (u64, u64)) -> bool {
@@ -441,7 +517,7 @@ pub(super) fn pressure_line() -> String {
         "pool_pressure={} pressure_low_mb={} pool_limit_mb={} avail_mb={} pressure_trimmed={}",
         u8::from(pool_pressure_on() && POOL_PRESSED.load(Relaxed)),
         pressure_marks().0,
-        pool_limit() >> 20,
+        effective_pool_limit() >> 20,
         POOL_PRESSURE_AVAIL_MB.load(Relaxed),
         POOL_PRESSURE_TRIMMED.swap(0, Relaxed)
     )
@@ -467,6 +543,7 @@ fn lock_pool() -> MutexGuard<'static, Option<Pool>> {
 /// [`Pool::take`] of the pool; a miss is noted for the prefill (which is
 /// woken).
 pub(super) fn pool_take(cap: usize) -> Option<(usize, usize, bool)> {
+    POOL_LAST_USE_MS.store(pool_now_ms(), Relaxed);
     let prefill = pool_prefill_on();
     let got = {
         let mut g = lock_pool();
@@ -512,7 +589,7 @@ pub(super) fn pool_service() {
     if let Some(card) = super::super::global().card.get() {
         card.trim_mips_slabs();
     }
-    let limit = pool_limit();
+    let limit = effective_pool_limit();
     let (plan, evicted) = {
         let mut g = lock_pool();
         let Some(p) = g.as_mut() else { return };
@@ -642,5 +719,35 @@ mod tests {
         ));
         // Still pressed if free RAM is below high even when commit is low.
         assert!(pressed_next_with_commit(true, 3500, 20 * 1024, marks));
+    }
+
+    #[test]
+    fn idle_drain_reclaims_dead_pool_once_slab_is_active() {
+        let base = 512 << 20;
+        // Switch off or slab pool inactive -> keeps full base limit regardless of idle time.
+        assert_eq!(idle_drain_limit(base, false, true, 60_000), base);
+        assert_eq!(idle_drain_limit(base, true, false, 60_000), base);
+        // Active slab pool, idle < 10 s -> full base limit (also covers fallback recovery).
+        assert_eq!(idle_drain_limit(base, true, true, 0), base);
+        assert_eq!(
+            idle_drain_limit(base, true, true, IDLE_DRAIN_SOFT_MS - 1),
+            base
+        );
+        // Idle 10 s..30 s -> lowered to 32 MiB (never exceeding base limit).
+        assert_eq!(
+            idle_drain_limit(base, true, true, IDLE_DRAIN_SOFT_MS),
+            IDLE_DRAIN_SOFT_BYTES
+        );
+        assert_eq!(
+            idle_drain_limit(base, true, true, IDLE_DRAIN_HARD_MS - 1),
+            IDLE_DRAIN_SOFT_BYTES
+        );
+        assert_eq!(
+            idle_drain_limit(16 << 20, true, true, IDLE_DRAIN_SOFT_MS),
+            16 << 20
+        );
+        // Idle >= 30 s -> drained to 0 MiB.
+        assert_eq!(idle_drain_limit(base, true, true, IDLE_DRAIN_HARD_MS), 0);
+        assert_eq!(idle_drain_limit(base, true, true, 120_000), 0);
     }
 }

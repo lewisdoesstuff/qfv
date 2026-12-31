@@ -1003,3 +1003,85 @@ fn a_texture_in_large_pages_is_marked_by_its_own_bytes_only() {
     space.large.lock().unwrap().clear();
     assert_eq!(heap.harvest_writes() + heap.sweep_cold(), 0);
 }
+
+/// `VICTORY_VK_LARGE_SKIP_TEXBACK`: GPU-written `vk_texback` textures in
+/// `TitleLarge` (`slot0` 2 MiB pages) are classified as `TitleLarge` but
+/// skipped from content-print watching (both at creation via `skip_large` and
+/// dynamically via `forget_large_texture`), while ordinary Class-A textures
+/// (such as sampled-only 1D LUTs) in the same 2 MiB pool remain watched and
+/// detect CPU writes identically.
+#[test]
+fn large_skip_texback_exempts_readback_targets_while_keeping_ordinary_textures_watched() {
+    let (heap, arenas, card, space, _later) = heap();
+    class_a(&arenas, A2, 4 * MIB);
+    space.large.lock().unwrap().push((A2, 4 * MIB));
+    let water = A2 + 0x1_0000;
+    let lut = A2 + 0x20_0000; // second 2 MiB page
+    let water_late = A2 + 0x24_0000; // shares second 2 MiB page with `lut`
+    let write = |at: u64, v: u128| {
+        space.bytes.lock().unwrap().insert(at, v);
+        let page = at / (2 * MIB) * (2 * MIB);
+        space.dirty.lock().unwrap().push((page, 2 * MIB));
+    };
+
+    // Water RT|UAV texback target registered with `skip_large = true`:
+    // still classified as `TitleLarge`, but NOT added to content-print ranges.
+    assert_eq!(
+        heap.register_texture_with_opts(1, water, 0x4_0000, true),
+        SourceClass::TitleLarge
+    );
+    // Ordinary 1D LUT registered normally (`skip_large = false`): stays watched.
+    assert_eq!(
+        heap.register_texture_with_opts(2, lut, 0x2000, false),
+        SourceClass::TitleLarge
+    );
+    // A texture initially watched, then exempted dynamically when texback attaches.
+    assert_eq!(
+        heap.register_texture_with_opts(3, water_late, 0x4_0000, false),
+        SourceClass::TitleLarge
+    );
+    card.engine()
+        .textures
+        .watch(tex_id(1), Range::new(water, 0x4_0000));
+    card.engine()
+        .textures
+        .watch(tex_id(2), Range::new(lut, 0x2000));
+    card.engine()
+        .textures
+        .watch(tex_id(3), Range::new(water_late, 0x4_0000));
+
+    // Writes to the skipped water target's 2 MiB page do NOT hash or mark it.
+    write(water, 10);
+    write(water + 0x1_0000, 11);
+    assert_eq!(heap.harvest_writes() + heap.sweep_cold(), 0);
+    let (h0, held0) = heap.class_harvest(SourceClass::TitleLarge);
+    assert_eq!(held0, 2, "only `lut` and `water_late` are held");
+    assert_eq!(h0.scanned_bytes, 0, "first 2 MiB page was never scanned");
+
+    // Dynamic exemption via `forget_large_texture(3)` removes `water_late`
+    // while keeping `lut` watched in the exact same 2 MiB page.
+    heap.forget_large_texture(3);
+    let (_, held1) = heap.class_harvest(SourceClass::TitleLarge);
+    assert_eq!(held1, 1, "only `lut` remains held");
+
+    // Writing to `water_late` (now exempted) and `lut` (still watched):
+    // ONLY `lut` is marked; `water_late` is never hashed or marked!
+    write(water_late, 20);
+    write(lut, 30);
+    assert_eq!(heap.harvest_writes() + heap.sweep_cold(), 1);
+    let plan = card.engine().begin_submission(1, &[]);
+    assert_eq!(plan.dirty_textures.len(), 1, "{:?}", plan.dirty_textures);
+    assert_eq!(plan.dirty_textures[0].0, tex_id(2));
+    assert_eq!(plan.dirty_textures[0].1.start, lut);
+
+    // `own_writes` over the exempted water target skips hashing (0 pages
+    // tracked in `prints`) and marks nothing.
+    let ((), ours) = heap.own_write(water, 0x4_0000, || {
+        write(water, 99);
+    });
+    assert_eq!(ours, 0);
+    assert_eq!(heap.harvest_writes() + heap.sweep_cold(), 0);
+
+    heap.forget_texture(2);
+    space.large.lock().unwrap().clear();
+}

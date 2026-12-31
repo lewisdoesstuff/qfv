@@ -416,6 +416,14 @@ impl Textures {
         // WP-M18b: over the title heap's unwatched Buffer region, the CPU's
         // texel writes are never seen: counted and logged.
         crate::vk_heap::note_texture(address, footprint, desc.format);
+        let sampled_only = tex::residency_eligible(td.usage);
+        // `VICTORY_VK_LARGE_SKIP_TEXBACK` (default ON, `=0` off): GPU-written
+        // `vk_texback` targets (`RT|DS|UAV`) are owned by the card and read
+        // back into title memory for CPU reads; exempt them from `TitleLarge`
+        // content-print harvesting while keeping ordinary Class-A textures
+        // (e.g. sampled-only 1D LUTs) watched.
+        let skip_large_texback =
+            back_kind && !sampled_only && crate::vk_heap::large_skip_texback_on();
         // WP-M20a: where the source bytes are (and, for the write-watched
         // kinds, the range joins the CPU-write harvest).
         let (class, bytes) = match &td.source {
@@ -428,7 +436,10 @@ impl Textures {
                     .max()
                     .unwrap_or(0);
                 let bytes = if extent == 0 { footprint } else { extent };
-                (card.register_source(id, address, bytes), bytes)
+                (
+                    card.register_source(id, address, bytes, skip_large_texback),
+                    bytes,
+                )
             }
         };
         let k = class.index();
@@ -479,7 +490,6 @@ impl Textures {
         // The UI glyph cache (`class_c_refresh`): a sampled-only texture over
         // class C is re-read from the card while in use (its CPU writes cannot
         // be seen).
-        let sampled_only = tex::residency_eligible(td.usage);
         if class == SourceClass::ClassC
             && sampled_only
             && class_c_refresh::on()

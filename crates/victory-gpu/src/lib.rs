@@ -455,14 +455,27 @@ pub fn vk_completed_reached(epoch: [u64; 3]) -> bool {
     backend::vk().is_some_and(|vk| vk.submit.handle().reached(victory_mem::GpuEpoch(epoch)))
 }
 
-/// Whether VRAM pressure is currently `High` or `Over` (pauses new Hybrid B3
-/// post-upload host decommits on tight-VRAM GPUs).
+/// Whether VRAM fill is high enough (`>= 92%` or `VramPressure::High`) to
+/// pause new Hybrid B3 `finals` (`kind == 2`) host decommits that pin sparse
+/// VRAM. Pure texture (`kind == 1`) decommits never pin sparse VRAM and are
+/// unaffected.
 #[cfg(windows)]
 pub fn vk_vram_pressure_high() -> bool {
     if !vk_arenas::active() {
         return false;
     }
-    victory_vk::mem::vram_pressure() >= victory_vk::mem::VramPressure::High
+    victory_vk::mem::last_device_fill_permille().is_some_and(|pm| pm >= 920)
+        || victory_vk::mem::vram_pressure() >= victory_vk::mem::VramPressure::High
+}
+
+/// Effective `DEVICE_LOCAL` VRAM capacity in MiB (after `VICTORY_VK_SIM_VRAM_MB`
+/// ballast; `0` before Vulkan device initialization or when Vulkan is inactive).
+#[cfg(windows)]
+pub fn vk_effective_vram_mb() -> u64 {
+    if !vk_arenas::active() {
+        return 0;
+    }
+    victory_vk::mem::effective_vram_bytes() >> 20
 }
 
 /// xmem's `XMemAllocDefault` (the general path, not the 32-bit one) under vk

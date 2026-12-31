@@ -197,6 +197,16 @@ fn for_each_contiguous_page_range(vas: &[usize], mut f: impl FnMut(Range)) {
     f(Range::new(start as u64, (end - start) as u64));
 }
 
+/// `VICTORY_HYBRID_VP_COALESCE` (default ON, `=0` off): coalesce `hybrid_geom`
+/// `Shown.view` to the 1 GiB slab base VA and merge `VirtualProtect` calls
+/// across contiguous committed, non-decommitted pages/chunks.
+fn hybrid_vp_coalesce_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_HYBRID_VP_COALESCE").map_or(true, |v| v.trim() != "0")
+    })
+}
+
 /// Registers newly activated 64 KiB pages of a `HYBRID_B` slab with `Views`
 /// and `victory_mem::Engine` (called on page refcount `0 -> 1`).
 pub(super) fn map_hybrid_pages(pages: &[(usize, PhysPage)]) {
@@ -206,26 +216,14 @@ pub(super) fn map_hybrid_pages(pages: &[(usize, PhysPage)]) {
     let Some(s) = state() else {
         return;
     };
+    let coalesce = hybrid_vp_coalesce_on();
     {
         let mut r = s.views.write();
-        for &(va, page) in pages {
-            r.views.insert(
-                va,
-                ViewInfo {
-                    len: PAGE,
-                    section: page.section,
-                    first: page.page,
-                },
-            );
-            r.shown.entry(page).or_default().push(Shown {
-                at: va,
-                view: va,
-                prot: AtomicU32::new(0),
-                early: AtomicBool::new(false),
-                cool: AtomicU8::new(0),
-                titled: AtomicBool::new(false),
-            });
-        }
+        r.insert_hybrid_pages(pages, |sec| {
+            coalesce
+                .then(|| super::hybrid_geom::slab_base(sec))
+                .flatten()
+        });
     }
     let _up = ceiling::raise();
     let maps: Vec<(u64, PhysPage)> = pages.iter().map(|&(va, page)| (va as u64, page)).collect();
@@ -265,26 +263,10 @@ pub(super) fn unmap_hybrid_pages(pages: &[(usize, PhysPage)]) {
     let drop_list: Vec<(u64, PhysPage)> =
         pages.iter().map(|&(va, page)| (va as u64, page)).collect();
     s.engine.drop_pages(&drop_list);
-    let mut need_rw: Vec<usize> = Vec::new();
-    {
+    let mut need_rw = {
         let mut r = s.views.write();
-        for &(va, page) in pages {
-            r.views.remove(&va);
-            if let Some(at) = r.shown.get_mut(&page) {
-                if at
-                    .iter()
-                    .any(|sh| sh.at == va && sh.prot.load(Ordering::Relaxed) != 0)
-                    && super::hybrid_geom::is_page_os_committed(page)
-                {
-                    need_rw.push(va);
-                }
-                at.retain(|sh| sh.at != va);
-                if at.is_empty() {
-                    r.shown.remove(&page);
-                }
-            }
-        }
-    }
+        r.remove_hybrid_pages(pages, super::hybrid_geom::is_page_os_committed)
+    };
     if !need_rw.is_empty() {
         need_rw.sort_unstable();
         for_each_contiguous_page_range(&need_rw, |range| {
@@ -641,6 +623,151 @@ impl Views {
 }
 
 impl Resolver {
+    /// Inserts contiguous multi-page `ViewInfo` entries (one per contiguous
+    /// chunk instead of one per 64 KiB page) and `Shown` entries whose `view`
+    /// is the slab's base VA (when `slab_base` returns `Some`), enabling
+    /// `Views::protect_filtered` to merge adjacent pages and chunks within the
+    /// same 1 GiB Windows VAD.
+    fn insert_hybrid_pages(
+        &mut self,
+        pages: &[(usize, PhysPage)],
+        mut slab_base: impl FnMut(SectionId) -> Option<usize>,
+    ) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut run_start = pages[0].0;
+        let mut run_sec = pages[0].1.section;
+        let mut run_first = pages[0].1.page;
+        let mut run_pages = 0usize;
+        let flush_run = |views: &mut BTreeMap<usize, ViewInfo>,
+                         start: usize,
+                         sec: SectionId,
+                         first: u32,
+                         count: usize| {
+            if count > 0 {
+                views.insert(
+                    start,
+                    ViewInfo {
+                        len: count * PAGE,
+                        section: sec,
+                        first,
+                    },
+                );
+            }
+        };
+        for &(va, page) in pages {
+            let view = slab_base(page.section).unwrap_or(va);
+            if page.section == run_sec
+                && va == run_start + run_pages * PAGE
+                && page.page == run_first + run_pages as u32
+            {
+                run_pages += 1;
+            } else {
+                flush_run(&mut self.views, run_start, run_sec, run_first, run_pages);
+                run_start = va;
+                run_sec = page.section;
+                run_first = page.page;
+                run_pages = 1;
+            }
+            self.shown.entry(page).or_default().push(Shown {
+                at: va,
+                view,
+                prot: AtomicU32::new(0),
+                early: AtomicBool::new(false),
+                cool: AtomicU8::new(0),
+                titled: AtomicBool::new(false),
+            });
+        }
+        flush_run(&mut self.views, run_start, run_sec, run_first, run_pages);
+    }
+
+    /// Removes `[rem_start, rem_end)` (64 KiB aligned) from `self.views`,
+    /// cleanly trimming or splitting any enclosing multi-page `ViewInfo`.
+    fn remove_view_range(&mut self, rem_start: usize, rem_end: usize) {
+        if rem_end <= rem_start {
+            return;
+        }
+        let from = self
+            .views
+            .range(..=rem_start)
+            .next_back()
+            .filter(|&(&base, v)| base + v.len > rem_start)
+            .map_or(rem_start, |(&base, _)| base);
+        let keys: Vec<usize> = self.views.range(from..rem_end).map(|(&b, _)| b).collect();
+        for base in keys {
+            let Some(view) = self.views.remove(&base) else {
+                continue;
+            };
+            let view_end = base + view.len;
+            if base < rem_start {
+                self.views.insert(
+                    base,
+                    ViewInfo {
+                        len: rem_start - base,
+                        section: view.section,
+                        first: view.first,
+                    },
+                );
+            }
+            if view_end > rem_end {
+                let right_pages = (rem_end - base) / PAGE;
+                self.views.insert(
+                    rem_end,
+                    ViewInfo {
+                        len: view_end - rem_end,
+                        section: view.section,
+                        first: view.first + right_pages as u32,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Removes `hybrid_geom` pages from `self.views` (handling whole chunks,
+    /// tail trims, and interior splits) and `self.shown`, returning VAs whose
+    /// shadow was non-zero and `is_committed(page)` holds.
+    fn remove_hybrid_pages(
+        &mut self,
+        pages: &[(usize, PhysPage)],
+        mut is_committed: impl FnMut(PhysPage) -> bool,
+    ) -> Vec<usize> {
+        if pages.is_empty() {
+            return Vec::new();
+        }
+        let mut need_rw = Vec::new();
+        let mut run_start = pages[0].0;
+        let mut run_end = run_start;
+        for &(va, page) in pages {
+            if va == run_end {
+                run_end += PAGE;
+            } else {
+                if run_end > run_start {
+                    self.remove_view_range(run_start, run_end);
+                }
+                run_start = va;
+                run_end = va + PAGE;
+            }
+            if let Some(at) = self.shown.get_mut(&page) {
+                if at
+                    .iter()
+                    .any(|sh| sh.at == va && sh.prot.load(Ordering::Relaxed) != 0)
+                    && is_committed(page)
+                {
+                    need_rw.push(va);
+                }
+                at.retain(|sh| sh.at != va);
+                if at.is_empty() {
+                    self.shown.remove(&page);
+                }
+            }
+        }
+        if run_end > run_start {
+            self.remove_view_range(run_start, run_end);
+        }
+        need_rw
+    }
+
     /// `f(page, address)` for every page a view shows inside `[start, end)`.
     fn each_shown(&self, start: usize, end: usize, mut f: impl FnMut(PhysPage, usize)) {
         if start >= end {
@@ -993,29 +1120,50 @@ fn os_protection(to: Protect) -> u32 {
 /// Failed `VirtualProtect`s so far (the first few are logged).
 static PROTECT_FAILED: AtomicU32 = AtomicU32::new(0);
 
-fn set_protection(seg: &Seg) {
-    // Safety Net 3 (Hybrid B3): never call `VirtualProtect` on 4 KiB units
-    // inside a `HYBRID_B` slab that are currently `MEM_DECOMMIT`ed (Windows
-    // returns `ERROR_INVALID_ADDRESS = 487` and would poison `shadow`).
-    if super::hybrid_geom::contains(seg.at) {
-        let end = seg.at + seg.len;
-        let mut p = seg.at & !(PAGE - 1);
-        while p < end {
-            let decom = super::hybrid_geom::decommitted_mask_at(p);
-            let lo = seg.at.max(p) - p;
+/// Walks `[start, start + len)` in 64 KiB pages, querying `page_state(page_va)`
+/// which returns `(os_committed, decommitted_4k_mask)`, and calls
+/// `emit(run_at, run_len)` once per maximal contiguous committed,
+/// non-decommitted byte range. Uncommitted 64 KiB pages and decommitted 4 KiB
+/// units are never emitted.
+fn for_each_hybrid_protect_run(
+    start: usize,
+    len: usize,
+    mut page_state: impl FnMut(usize) -> (bool, u16),
+    mut emit: impl FnMut(usize, usize),
+) {
+    if len == 0 {
+        return;
+    }
+    let end = start + len;
+    let mut pending: Option<(usize, usize)> = None;
+    let mut push_range = |r_at: usize, r_end: usize, emit: &mut dyn FnMut(usize, usize)| {
+        if r_end <= r_at {
+            return;
+        }
+        match pending {
+            Some((p_at, p_end)) if p_end == r_at => {
+                pending = Some((p_at, r_end));
+            }
+            Some((p_at, p_end)) => {
+                emit(p_at, p_end - p_at);
+                pending = Some((r_at, r_end));
+            }
+            None => {
+                pending = Some((r_at, r_end));
+            }
+        }
+    };
+    let mut p = start & !(PAGE - 1);
+    while p < end {
+        let (committed, decom) = page_state(p);
+        if committed && decom != 0xFFFF {
+            let lo = start.max(p) - p;
             let hi = end.min(p + PAGE) - p;
             if decom == 0 {
-                let mut old = 0;
-                let done = unsafe {
-                    VirtualProtect((p + lo) as *const c_void, hi - lo, seg.prot, &mut old)
-                };
-                victory_mem::engine::note_os_protects(1);
-                if done == 0 {
-                    shadow::broken();
-                }
+                push_range(p + lo, p + hi, &mut emit);
             } else {
                 let first_u = lo / UNIT as usize;
-                let last_u = (hi.div_ceil(UNIT as usize)).min(16);
+                let last_u = hi.div_ceil(UNIT as usize).min(16);
                 let mut u = first_u;
                 while u < last_u {
                     if decom & (1 << u) != 0 {
@@ -1026,19 +1174,65 @@ fn set_protection(seg: &Seg) {
                     while u < last_u && (decom & (1 << u) == 0) {
                         u += 1;
                     }
-                    let r_at = p + run_start * UNIT as usize;
-                    let r_len = (u - run_start) * UNIT as usize;
-                    let mut old = 0;
-                    let done =
-                        unsafe { VirtualProtect(r_at as *const c_void, r_len, seg.prot, &mut old) };
-                    victory_mem::engine::note_os_protects(1);
-                    if done == 0 {
-                        shadow::broken();
-                    }
+                    let r_at = (p + run_start * UNIT as usize).max(start);
+                    let r_end = (p + u * UNIT as usize).min(end);
+                    push_range(r_at, r_end, &mut emit);
                 }
             }
-            p += PAGE;
         }
+        p += PAGE;
+    }
+    if let Some((p_at, p_end)) = pending {
+        emit(p_at, p_end - p_at);
+    }
+}
+
+fn set_protection(seg: &Seg) {
+    // Safety Net 3 (Hybrid B3): never call `VirtualProtect` on uncommitted
+    // 64 KiB pages or `MEM_DECOMMIT`ed 4 KiB units inside a `HYBRID_B` slab
+    // (Windows returns `ERROR_INVALID_ADDRESS = 487` and would poison `shadow`).
+    // Coalesce contiguous committed, non-decommitted pages into ONE
+    // `VirtualProtect` per run to avoid per-64 KiB TLB-shootdown IPIs.
+    if let Some((first_page, _)) = super::hybrid_geom::phys_of(seg.at)
+        && let Some(slab_base) = super::hybrid_geom::slab_base(first_page.section)
+    {
+        let section = first_page.section;
+        let _hybrid_read = super::hybrid_geom::read_guard();
+        for_each_hybrid_protect_run(
+            seg.at,
+            seg.len,
+            |p| {
+                if p < slab_base {
+                    return (false, 0xFFFF);
+                }
+                let p64 = (p - slab_base) / PAGE;
+                super::hybrid_geom::page_commit_state(PhysPage {
+                    section,
+                    page: p64 as u32,
+                })
+            },
+            |r_at, r_len| {
+                let mut old = 0;
+                // SAFETY: committed, non-decommitted run inside our private
+                // `VirtualAlloc2` slab, serialized against `MEM_DECOMMIT` by
+                // `_hybrid_read`.
+                let done =
+                    unsafe { VirtualProtect(r_at as *const c_void, r_len, seg.prot, &mut old) };
+                victory_mem::engine::note_os_protects(1);
+                if done == 0 {
+                    shadow::broken();
+                    if PROTECT_FAILED.fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(
+                            at = format_args!("{r_at:#x}"),
+                            len = r_len,
+                            prot = seg.prot,
+                            error = %std::io::Error::last_os_error(),
+                            "vk guards: VirtualProtect failed (hybrid_geom)"
+                        );
+                    }
+                }
+            },
+        );
         return;
     }
     let mut old = 0;
@@ -4589,5 +4783,179 @@ pub(super) mod tests {
         assert!(!sections().contains_key(&id.section.0), "closed by xmem");
         let mut out = [0u8; 8];
         assert!(!XPageBytes.read(id, 0, &mut out));
+    }
+
+    #[test]
+    fn hybrid_protect_run_coalesces_and_splits_holes_and_decommits() {
+        let base = 0x4_0000_0000usize;
+        let p = |i: usize| base + i * PAGE;
+        let u = UNIT as usize;
+
+        // 1. Full contiguous committed run (4 x 64 KiB) -> ONE call.
+        let mut runs = Vec::new();
+        for_each_hybrid_protect_run(p(0), 4 * PAGE, |_| (true, 0), |a, l| runs.push((a, l)));
+        assert_eq!(runs, vec![(p(0), 4 * PAGE)]);
+
+        // 2. Uncommitted hole on page 1 -> splits cleanly into [p0, p1) and [p2, p4).
+        runs.clear();
+        for_each_hybrid_protect_run(
+            p(0),
+            4 * PAGE,
+            |va| (va != p(1), 0),
+            |a, l| runs.push((a, l)),
+        );
+        assert_eq!(runs, vec![(p(0), PAGE), (p(2), 2 * PAGE)]);
+
+        // 3. Full 64 KiB decommitted (0xFFFF) on page 2 -> skipped cleanly.
+        runs.clear();
+        for_each_hybrid_protect_run(
+            p(0),
+            4 * PAGE,
+            |va| (true, if va == p(2) { 0xFFFF } else { 0 }),
+            |a, l| runs.push((a, l)),
+        );
+        assert_eq!(runs, vec![(p(0), 2 * PAGE), (p(3), PAGE)]);
+
+        // 4. Partial 4 KiB decommitted mask on page 1 (units 2 and 15 decommitted):
+        //    - units 0..2 coalesce with page 0 -> [p0, p1 + 2u)
+        //    - units 3..15 -> [p1 + 3u, p1 + 15u)
+        //    - page 2 starts after decommitted unit 15 -> [p2, p3)
+        runs.clear();
+        let mask = (1u16 << 2) | (1u16 << 15);
+        for_each_hybrid_protect_run(
+            p(0),
+            3 * PAGE,
+            |va| (true, if va == p(1) { mask } else { 0 }),
+            |a, l| runs.push((a, l)),
+        );
+        assert_eq!(
+            runs,
+            vec![(p(0), PAGE + 2 * u), (p(1) + 3 * u, 12 * u), (p(2), PAGE),]
+        );
+
+        // 5. Sub-page range inside a partially decommitted page: protects only
+        //    live 4 KiB sub-runs within [start, start + len).
+        runs.clear();
+        let mask = (1u16 << 0) | (1u16 << 3);
+        for_each_hybrid_protect_run(p(0) + u, 5 * u, |_| (true, mask), |a, l| runs.push((a, l)));
+        assert_eq!(runs, vec![(p(0) + u, 2 * u), (p(0) + 4 * u, 2 * u)]);
+
+        // 6. All uncommitted or all decommitted -> zero calls.
+        runs.clear();
+        for_each_hybrid_protect_run(p(0), 2 * PAGE, |_| (false, 0), |a, l| runs.push((a, l)));
+        assert!(runs.is_empty());
+        for_each_hybrid_protect_run(p(0), 2 * PAGE, |_| (true, 0xFFFF), |a, l| runs.push((a, l)));
+        assert!(runs.is_empty());
+    }
+
+    #[test]
+    fn hybrid_views_multi_page_insert_merge_and_partial_unmap() {
+        let slab_base = 0x5_0000_0000usize;
+        let sec = SectionId(super::super::hybrid_geom::HYBRID_B_SECTION_BASE);
+        let mk_pages = |start_p64: usize, count: usize| -> Vec<(usize, PhysPage)> {
+            (start_p64..start_p64 + count)
+                .map(|k| {
+                    (
+                        slab_base + k * PAGE,
+                        PhysPage {
+                            section: sec,
+                            page: k as u32,
+                        },
+                    )
+                })
+                .collect()
+        };
+
+        let mut r = Resolver::default();
+        // Insert a 4-page chunk [0..4) and an adjacent 2-page chunk [4..6).
+        let c1 = mk_pages(0, 4);
+        let c2 = mk_pages(4, 2);
+        r.insert_hybrid_pages(&c1, |_| Some(slab_base));
+        r.insert_hybrid_pages(&c2, |_| Some(slab_base));
+
+        // One `ViewInfo` per chunk (2 entries total, NOT 6!).
+        assert_eq!(r.views.len(), 2);
+        assert_eq!(r.views[&slab_base].len, 4 * PAGE);
+        assert_eq!(r.views[&(slab_base + 4 * PAGE)].len, 2 * PAGE);
+
+        // Every `Shown` entry shares `view == slab_base` so `protect_filtered`
+        // can merge segments across both chunks in the same slab.
+        for k in 0..6 {
+            let page = PhysPage {
+                section: sec,
+                page: k as u32,
+            };
+            let va = slab_base + k * PAGE;
+            assert_eq!(r.resolve(va + 0x123), Some((page, 0x123)));
+            let sh = r.shown_at(page, va).expect("shown");
+            assert_eq!(sh.view, slab_base);
+        }
+
+        // Tail trim last page of c1 (page 3): c1 shrinks to 3 pages [0..3).
+        r.shown_at(
+            PhysPage {
+                section: sec,
+                page: 3,
+            },
+            slab_base + 3 * PAGE,
+        )
+        .unwrap()
+        .prot
+        .store(0xFFFF, Ordering::Relaxed);
+        let need_rw = r.remove_hybrid_pages(&mk_pages(3, 1), |_| true);
+        assert_eq!(need_rw, vec![slab_base + 3 * PAGE]);
+        assert_eq!(r.views.len(), 2);
+        assert_eq!(r.views[&slab_base].len, 3 * PAGE);
+        assert_eq!(r.resolve(slab_base + 3 * PAGE), None);
+        assert_eq!(
+            r.resolve(slab_base + 2 * PAGE + 0x45),
+            Some((
+                PhysPage {
+                    section: sec,
+                    page: 2
+                },
+                0x45
+            ))
+        );
+
+        // Interior split of c1: remove page 1 from [0..3) -> [0..1) and [2..3).
+        let need_rw = r.remove_hybrid_pages(&mk_pages(1, 1), |_| true);
+        assert!(need_rw.is_empty());
+        assert_eq!(r.views.len(), 3);
+        assert_eq!(
+            r.resolve(slab_base),
+            Some((
+                PhysPage {
+                    section: sec,
+                    page: 0
+                },
+                0
+            ))
+        );
+        assert_eq!(r.resolve(slab_base + PAGE), None);
+        assert_eq!(
+            r.resolve(slab_base + 2 * PAGE + 7),
+            Some((
+                PhysPage {
+                    section: sec,
+                    page: 2
+                },
+                7
+            ))
+        );
+
+        // `each_shown` over [0..6) sees only live pages {0, 2, 4, 5}.
+        let mut seen = Vec::new();
+        r.each_shown(slab_base, slab_base + 6 * PAGE, |page, va| {
+            seen.push((page.page, (va - slab_base) / PAGE));
+        });
+        assert_eq!(seen, vec![(0, 0), (2, 2), (4, 4), (5, 5)]);
+
+        // Unmap all remaining pages cleanly empties both maps.
+        r.remove_hybrid_pages(&mk_pages(0, 1), |_| true);
+        r.remove_hybrid_pages(&mk_pages(2, 1), |_| true);
+        r.remove_hybrid_pages(&c2, |_| true);
+        assert!(r.views.is_empty());
+        assert!(r.shown.is_empty());
     }
 }

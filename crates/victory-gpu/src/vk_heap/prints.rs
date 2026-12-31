@@ -144,6 +144,9 @@ impl Prints {
         print: impl Fn(u64) -> u128,
         out: &mut Vec<(u64, u64)>,
     ) {
+        if held.is_empty() {
+            return;
+        }
         for p in pages(start, end) {
             let Some(old) = held.get_mut(&p) else {
                 continue;

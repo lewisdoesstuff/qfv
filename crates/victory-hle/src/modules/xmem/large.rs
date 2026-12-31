@@ -57,6 +57,18 @@ fn on() -> bool {
     *ON
 }
 
+/// Whether the user explicitly opted into `VICTORY_TITLE_LARGE_PAGES=1`,
+/// overriding the `< 24 GiB` RAM gate on large non-pageable pools (`slot0` /
+/// `slot5`).
+fn explicit_on() -> bool {
+    static EXPLICIT: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_TITLE_LARGE_PAGES")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    });
+    *EXPLICIT
+}
+
 /// The pools made in large pages, `(base, size)`.
 static POOLS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
@@ -188,9 +200,9 @@ const EARLY: [usize; 3] = [1172 * MIB, 596 * MIB, 32 * MIB];
 /// `slot5` (`0x1e1_d288`) pool size: omitted from [`EARLY`] when Layer B1
 /// manages `slot5` off `xmem` or on `< 24 GiB` RAM PCs.
 const SLOT5_EARLY_SIZE: usize = 596 * MIB;
-/// Minimum reported `ullTotalPhys` to pre-lock `slot5` in `EARLY` (22 GiB
-/// catches nominal 24 GB PCs with firmware reservations while excluding
-/// ≤16 GB systems).
+/// Minimum reported `ullTotalPhys` to lock large (`>= 596 MiB`, including
+/// `1172 MiB` `slot0`) non-pageable 2 MiB pools (22 GiB catches nominal 24 GB
+/// PCs with firmware reservations while keeping `<= 16 GB` systems pageable).
 const LARGE_PAGES_MIN_PHYS_BYTES: u64 = 22 << 30;
 /// How long a pool nobody asked for is held. It is locked memory.
 const EARLY_FOR: std::time::Duration = std::time::Duration::from_secs(30);
@@ -210,14 +222,33 @@ fn total_phys_bytes() -> u64 {
     }
 }
 
-/// Filters [`EARLY`] so `596 MiB` (`slot5`) is never pre-locked for 30 s when
-/// `hybrid_cpu_heaps` manages `slot5` off `xmem` or on `< 24 GiB` RAM PCs.
-fn early_sizes_for(slot5_active: bool, total_phys_bytes: u64) -> Vec<usize> {
-    let skip_slot5 = slot5_active || total_phys_bytes < LARGE_PAGES_MIN_PHYS_BYTES;
+/// Whether locking `size` bytes of non-pageable 2 MiB large pages is allowed
+/// on a system with `total_phys_bytes` physical RAM. Pools `>= 596 MiB`
+/// (`slot5` and `1172 MiB` `slot0`) require `>= 22 GiB` physical RAM unless
+/// `VICTORY_TITLE_LARGE_PAGES=1` (`explicit_override`) was set explicitly.
+fn size_allowed_for_ram(size: usize, total_phys_bytes: u64, explicit_override: bool) -> bool {
+    if explicit_override || total_phys_bytes >= LARGE_PAGES_MIN_PHYS_BYTES {
+        return true;
+    }
+    size < SLOT5_EARLY_SIZE
+}
+
+/// Filters [`EARLY`] so `596 MiB` (`slot5`) is never pre-locked when
+/// `hybrid_cpu_heaps` manages `slot5` off `xmem`, and neither `slot0`
+/// (`1172 MiB`) nor `slot5` (`596 MiB`) is pre-locked on `< 24 GiB` RAM PCs
+/// unless `VICTORY_TITLE_LARGE_PAGES=1` was set explicitly.
+fn early_sizes_for(
+    slot5_active: bool,
+    total_phys_bytes: u64,
+    explicit_override: bool,
+) -> Vec<usize> {
     EARLY
         .iter()
         .copied()
-        .filter(|&size| !(skip_slot5 && size == SLOT5_EARLY_SIZE))
+        .filter(|&size| {
+            !(slot5_active && size == SLOT5_EARLY_SIZE)
+                && size_allowed_for_ram(size, total_phys_bytes, explicit_override)
+        })
         .collect()
 }
 
@@ -266,7 +297,7 @@ fn take_early() {
         let began = std::time::Instant::now();
         let slot5_active = victory_loader::hybrid_cpu_heaps::slot5_active();
         let total_phys = total_phys_bytes();
-        let sizes = early_sizes_for(slot5_active, total_phys);
+        let sizes = early_sizes_for(slot5_active, total_phys, explicit_on());
         let mut held = held_early();
         held.fill(&sizes, |size, (lowest, highest)| {
             let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -355,7 +386,8 @@ pub(super) fn reserve(
         return std::ptr::null_mut();
     }
     let fits = fits(size, asked_kind, asked_protect);
-    let allowed = fits && served();
+    let ram_ok = size_allowed_for_ram(size, total_phys_bytes(), explicit_on());
+    let allowed = fits && ram_ok && served();
     let began = std::time::Instant::now();
     let mut early = false;
     let made = if allowed {
@@ -380,9 +412,10 @@ pub(super) fn reserve(
         protect = format_args!("{asked_protect:#x}"),
         flags = format_args!("{flags:#x}"),
         fits,
+        ram_ok,
         on = on(),
         // Asked only when it decides something.
-        right = on() && fits && privilege(),
+        right = on() && fits && ram_ok && privilege(),
         at = format_args!("{at:p}"),
         early,
         error,
@@ -629,18 +662,40 @@ mod tests {
     }
 
     #[test]
-    fn early_sizes_omit_slot5_when_active_or_low_ram() {
+    fn early_sizes_and_slot0_gate_respect_ram_and_override() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(early_sizes_for(true, 32 * GIB), vec![1172 * MIB, 32 * MIB]);
-        assert_eq!(early_sizes_for(true, 64 * GIB), vec![1172 * MIB, 32 * MIB]);
-        assert_eq!(early_sizes_for(false, 0), vec![1172 * MIB, 32 * MIB]);
-        assert_eq!(early_sizes_for(false, 16 * GIB), vec![1172 * MIB, 32 * MIB]);
+        // 32 GiB / 64 GiB: slot0 (1172 MiB) allowed; slot5 omitted when active.
         assert_eq!(
-            early_sizes_for(false, LARGE_PAGES_MIN_PHYS_BYTES),
+            early_sizes_for(true, 32 * GIB, false),
+            vec![1172 * MIB, 32 * MIB]
+        );
+        assert_eq!(
+            early_sizes_for(true, 64 * GIB, false),
+            vec![1172 * MIB, 32 * MIB]
+        );
+        assert_eq!(
+            early_sizes_for(false, LARGE_PAGES_MIN_PHYS_BYTES, false),
             vec![1172 * MIB, 596 * MIB, 32 * MIB]
         );
         assert_eq!(
-            early_sizes_for(false, 32 * GIB),
+            early_sizes_for(false, 32 * GIB, false),
+            vec![1172 * MIB, 596 * MIB, 32 * MIB]
+        );
+        // <= 16 GiB (or 0): both slot0 (1172 MiB) and slot5 (596 MiB) stay pageable.
+        assert_eq!(early_sizes_for(false, 0, false), vec![32 * MIB]);
+        assert_eq!(early_sizes_for(false, 16 * GIB, false), vec![32 * MIB]);
+        assert_eq!(early_sizes_for(true, 16 * GIB, false), vec![32 * MIB]);
+        assert!(!size_allowed_for_ram(1172 * MIB, 16 * GIB, false));
+        assert!(!size_allowed_for_ram(596 * MIB, 16 * GIB, false));
+        assert!(size_allowed_for_ram(32 * MIB, 16 * GIB, false));
+        // Explicit `VICTORY_TITLE_LARGE_PAGES=1` override re-enables slot0 on 16 GiB.
+        assert!(size_allowed_for_ram(1172 * MIB, 16 * GIB, true));
+        assert_eq!(
+            early_sizes_for(true, 16 * GIB, true),
+            vec![1172 * MIB, 32 * MIB]
+        );
+        assert_eq!(
+            early_sizes_for(false, 16 * GIB, true),
             vec![1172 * MIB, 596 * MIB, 32 * MIB]
         );
     }

@@ -1110,7 +1110,22 @@ impl Heap {
     /// covers `bytes`: which kind of memory that is, and, for the watched
     /// kinds (a write-watched class A reservation, the `Other` region), its
     /// range joins the set the harvest reads.
+    #[cfg(test)]
     pub(crate) fn register_texture(&self, id: u64, at: u64, bytes: u64) -> SourceClass {
+        self.register_texture_with_opts(id, at, bytes, false)
+    }
+
+    /// Like [`Heap::register_texture`], but when `skip_large` is `true` and
+    /// the source classifies as [`SourceClass::TitleLarge`], classifies it
+    /// without adding its range or prints to the `TitleLarge` content-print
+    /// harvest.
+    pub(crate) fn register_texture_with_opts(
+        &self,
+        id: u64,
+        at: u64,
+        bytes: u64,
+        skip_large: bool,
+    ) -> SourceClass {
         let i = &*self.inner;
         let (class, res) = match self.purpose_of(at) {
             Some(Purpose::Other) => {
@@ -1155,7 +1170,8 @@ impl Heap {
         if class == SourceClass::TitleLarge {
             let mut held = i.prints.lock();
             self.forget_prints(&mut held.pages, id);
-            if i.sources.add(id, class, res, at, bytes, hot_until)
+            if !skip_large
+                && i.sources.add(id, class, res, at, bytes, hot_until)
                 && let Some(range) = i.sources.range_of(id, class)
             {
                 prints::Prints::begin(&mut held.pages, range, |p| i.space.print(p));
@@ -1165,6 +1181,15 @@ impl Heap {
             i.sources.add(id, class, res, at, bytes, hot_until);
         }
         class
+    }
+
+    /// Takes texture `id` out of `TitleLarge` content-print watching only
+    /// (leaving other classes untouched).
+    pub(crate) fn forget_large_texture(&self, id: u64) {
+        let i = &*self.inner;
+        if i.sources.range_of(id, SourceClass::TitleLarge).is_some() {
+            self.forget_prints(&mut i.prints.lock().pages, id);
+        }
     }
 
     /// Takes texture `id` out of the ranges, with the prints only it needed.
@@ -1656,10 +1681,27 @@ impl UnwatchedTextures {
 
 static UNWATCHED: UnwatchedTextures = UnwatchedTextures::new();
 
+/// `VICTORY_VK_LARGE_SKIP_TEXBACK` (default ON, `=0` off): exempt `vk_texback`
+/// GPU-written textures from `TitleLarge` content-print harvesting so the
+/// background sweep doesn't repeatedly hash readback targets (e.g. the 10
+/// `256x256` `RT|UAV` water buoyancy maps in `slot0`), while ordinary Class-A
+/// textures stay watched.
+pub(crate) fn large_skip_texback_on() -> bool {
+    crate::toggled!("VICTORY_VK_LARGE_SKIP_TEXBACK", on)
+}
+
 /// Call site (vk_tex's real card, at a texture's create): the texture `id`
 /// has its source at `at`, `bytes` long. Which kind of memory that is.
-pub(crate) fn register_texture(id: u64, at: u64, bytes: u64) -> SourceClass {
-    global().register_texture(id, at, bytes)
+pub(crate) fn register_texture(id: u64, at: u64, bytes: u64, skip_large: bool) -> SourceClass {
+    global().register_texture_with_opts(id, at, bytes, skip_large)
+}
+
+/// Call site (vk_texback, when readback attaches to a `TitleLarge` texture):
+/// removes `id` from `TitleLarge` content-print watching only (idempotent).
+pub(crate) fn forget_large_texture(id: u64) {
+    if let Some(h) = GLOBAL.get() {
+        h.forget_large_texture(id);
+    }
 }
 
 /// Call site (vk_tex's real card, at Release and when a dropped texture is

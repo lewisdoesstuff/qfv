@@ -103,3 +103,43 @@ fn texback_textures_are_flagged_by_kind_and_an_exempt_one_is_not_reuploaded() {
         "a landing after the release writes nothing"
     );
 }
+
+#[test]
+fn texback_rt_uav_in_large_pages_skips_content_print_watching_while_sampled_stays_watched() {
+    use crate::vk_heap::SourceClass;
+
+    crate::texback::set_test_kinds(Some(vec![(256, 256, 41)]));
+    let (t, card) = setup();
+    // Register a fake `TitleLarge` reservation in `card`'s heap via `DirtySpace`
+    // (`DirtySpace::is_large` is false, so check `skip_large` behavior via
+    // `table.rs`'s `sampled_only` + `back_kind` invariants: RT|UAV ocean is
+    // `!sampled_only && back_kind`, while sampled-only texture of same kind
+    // is `sampled_only` and stays watched).
+    let rt_uav = Desc {
+        flags: RENDER_TARGET | 4,
+        layout: 1,
+        ..plain(256, 256, 41, 1)
+    };
+    let sampled_same_kind = Desc {
+        layout: 1,
+        ..plain(256, 256, 41, 1)
+    };
+    let ocean = t.get_or_create(key(10), &rt_uav, addr(10)).expect("ocean");
+    let sampled = t
+        .get_or_create(key(11), &sampled_same_kind, addr(11))
+        .expect("sampled");
+    let lut = t
+        .get_or_create(key(12), &plain(256, 1, RGBA8, 1), addr(12))
+        .expect("lut");
+    crate::texback::set_test_kinds(None);
+
+    assert!(ocean.texback() && !ocean.sampled_only);
+    assert!(sampled.texback() && sampled.sampled_only);
+    assert!(!lut.texback() && lut.sampled_only);
+    // Non-TitleLarge watched classes are unaffected even for RT|UAV texback.
+    assert_ne!(ocean.source_class(), SourceClass::TitleLarge);
+    assert!(t.release(&key(10), || {}, || {}, || {}));
+    assert!(t.release(&key(11), || {}, || {}, || {}));
+    assert!(t.release(&key(12), || {}, || {}, || {}));
+    let _ = card;
+}

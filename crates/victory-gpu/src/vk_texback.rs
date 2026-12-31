@@ -446,6 +446,12 @@ fn record_timed(
         let (at, len) = (src.address + lo, hi - lo);
         if tex.back_first_seen() {
             first_seen(&tex, &snap, src, at, len);
+            if tex.source_class() == SourceClass::TitleLarge
+                && crate::vk_heap::large_skip_texback_on()
+            {
+                crate::vk_heap::forget_large_texture(tex.id());
+                tex.set_back_exempt();
+            }
         }
         let ticket = crate::texback::ticket(owner(&tex), at as usize, (at + len) as usize);
         texs.push(tex.clone());
