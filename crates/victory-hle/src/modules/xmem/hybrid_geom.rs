@@ -27,7 +27,7 @@
 //! - `VICTORY_HYBRID_GEOM_DECOMMIT=0`: keep geometry on private slabs without
 //!   live post-upload `MEM_DECOMMIT` of `FINAL` chunks.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
@@ -164,7 +164,7 @@ struct AllocState {
     hint: usize,
     refcounts_64k: Box<[u8]>,
     /// `offset_4k -> len_4k` for every live chunk in this slab.
-    chunks: HashMap<usize, usize>,
+    chunks: BTreeMap<usize, usize>,
 }
 
 impl AllocState {
@@ -173,7 +173,7 @@ impl AllocState {
             used: vec![0u64; BITMAP_WORDS].into_boxed_slice(),
             hint: 0,
             refcounts_64k: vec![0u8; PAGES_64K_PER_SLAB].into_boxed_slice(),
-            chunks: HashMap::new(),
+            chunks: BTreeMap::new(),
         }
     }
 
@@ -282,21 +282,46 @@ impl AllocState {
         Some((start, activated))
     }
 
-    /// Frees the chunk starting at `start_4k`.
-    /// Returns `(count_4k, pages_64k_that_became_empty)`.
-    fn free(&mut self, start_4k: usize) -> Option<(usize, Vec<u32>)> {
-        let count_4k = self.chunks.remove(&start_4k)?;
-        self.set_run(start_4k, count_4k, false);
+    /// Frees `[start_4k, start_4k + req_4k)` from its owning live chunk
+    /// (supports whole-chunk frees, tail give-backs, head trims, and interior
+    /// splits). Returns `(freed_4k, pages_64k_that_became_empty)`.
+    fn free_range(&mut self, start_4k: usize, req_4k: usize) -> Option<(usize, Vec<u32>)> {
+        let (&head, &chunk_len) = self.chunks.range(..=start_4k).next_back()?;
+        let chunk_end = head + chunk_len;
+        if start_4k >= chunk_end {
+            return None;
+        }
+        let free_len = if req_4k == 0 {
+            if start_4k == head {
+                chunk_len
+            } else {
+                chunk_end - start_4k
+            }
+        } else {
+            req_4k.min(chunk_end - start_4k)
+        };
+        if free_len == 0 {
+            return None;
+        }
+        let free_end = start_4k + free_len;
+        self.chunks.remove(&head);
+        if start_4k > head {
+            self.chunks.insert(head, start_4k - head);
+        }
+        if free_end < chunk_end {
+            self.chunks.insert(free_end, chunk_end - free_end);
+        }
+        self.set_run(start_4k, free_len, false);
         let word = start_4k / 64;
         if word < self.hint {
             self.hint = word;
         }
         let mut emptied = Vec::new();
         let first_64k = start_4k / PAGES_4K_PER_64K;
-        let last_64k = (start_4k + count_4k - 1) / PAGES_4K_PER_64K;
+        let last_64k = (free_end - 1) / PAGES_4K_PER_64K;
         for p64 in first_64k..=last_64k {
             let lo = (p64 * PAGES_4K_PER_64K).max(start_4k);
-            let hi = ((p64 + 1) * PAGES_4K_PER_64K).min(start_4k + count_4k);
+            let hi = ((p64 + 1) * PAGES_4K_PER_64K).min(free_end);
             let sub = (hi - lo) as u8;
             let prev = self.refcounts_64k[p64];
             let next = prev.saturating_sub(sub);
@@ -305,7 +330,12 @@ impl AllocState {
                 emptied.push(p64 as u32);
             }
         }
-        Some((count_4k, emptied))
+        Some((free_len, emptied))
+    }
+
+    #[cfg(test)]
+    fn free(&mut self, start_4k: usize) -> Option<(usize, Vec<u32>)> {
+        self.free_range(start_4k, 0)
     }
 
     /// Live 4 KiB unit mask within 64 KiB page `p64`.
@@ -839,7 +869,7 @@ pub(crate) fn alloc(size: usize) -> *mut c_void {
     };
     if committed.is_null() {
         let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = a.free(start_4k);
+        let _ = a.free_range(start_4k, 0);
         return std::ptr::null_mut();
     }
     // Only register newly activated (0 -> 1) pages AFTER their full 64 KiB
@@ -867,7 +897,7 @@ pub(crate) fn alloc(size: usize) -> *mut c_void {
     va as *mut c_void
 }
 
-pub(crate) fn free(base: usize, _size: usize) -> bool {
+pub(crate) fn free(base: usize, size: usize) -> bool {
     let Some((page, offset)) = phys_of(base) else {
         return false;
     };
@@ -875,13 +905,19 @@ pub(crate) fn free(base: usize, _size: usize) -> bool {
         return false;
     };
     if !(offset as usize).is_multiple_of(PAGE_4K) {
-        return false;
+        tracing::warn!(
+            base = format_args!("{base:#x}"),
+            size,
+            "hybrid_geom: unaligned free inside slab; absorbed"
+        );
+        return true;
     }
     let start_4k = (base - slab.base) / PAGE_4K;
+    let req_4k = size.div_ceil(PAGE_4K);
     let mut freed_decommitted = 0u64;
     let res = {
         let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
-        let res = a.free(start_4k);
+        let res = a.free_range(start_4k, req_4k);
         if let Some((_, ref emptied)) = res {
             for &p64 in emptied {
                 if slab.decommitted_4k[p64 as usize].swap(0, Ordering::AcqRel) != 0 {
@@ -893,7 +929,16 @@ pub(crate) fn free(base: usize, _size: usize) -> bool {
         res
     };
     let Some((count_4k, emptied)) = res else {
-        return false;
+        static WARNED: AtomicU64 = AtomicU64::new(0);
+        if WARNED.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::warn!(
+                base = format_args!("{base:#x}"),
+                size = format_args!("{size:#x}"),
+                slab_base = format_args!("{:#x}", slab.base),
+                "hybrid_geom: free inside slab did not match a live chunk; absorbed (never passed to xmem)"
+            );
+        }
+        return true;
     };
     if freed_decommitted > 0 {
         sub_atomic(&GEOM_DECOMMITTED, freed_decommitted);
@@ -1184,6 +1229,51 @@ mod tests {
 
         let released = unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
         assert_ne!(released, 0);
+    }
+
+    #[test]
+    fn tail_and_partial_free_updates_refcounts_and_keeps_head() {
+        let mut st = AllocState::new();
+        // Allocate 128 KiB (32 x 4 KiB pages) spanning 64 KiB pages 0 and 1.
+        let (head, act) = st.alloc(32).unwrap();
+        assert_eq!(head, 0);
+        assert_eq!(act, vec![0, 1]);
+        assert_eq!(st.refcounts_64k[0], 16);
+        assert_eq!(st.refcounts_64k[1], 16);
+
+        // Tail give-back: free upper 64 KiB (page 1 only).
+        let (n, emp) = st.free_range(16, 16).unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(emp, vec![1]);
+        assert_eq!(st.refcounts_64k[0], 16);
+        assert_eq!(st.refcounts_64k[1], 0);
+        assert_eq!(st.chunks.get(&0), Some(&16));
+
+        // Partial tail free inside page 0 (last 8 x 4 KiB = 32 KiB).
+        let (n2, emp2) = st.free_range(8, 8).unwrap();
+        assert_eq!(n2, 8);
+        assert!(emp2.is_empty());
+        assert_eq!(st.refcounts_64k[0], 8);
+        assert_eq!(st.chunks.get(&0), Some(&8));
+
+        // Free remaining head 32 KiB -> empties page 0.
+        let (n3, emp3) = st.free_range(0, 8).unwrap();
+        assert_eq!(n3, 8);
+        assert_eq!(emp3, vec![0]);
+        assert_eq!(st.refcounts_64k[0], 0);
+        assert!(st.chunks.is_empty());
+
+        // Interior split: allocate 48 KiB (12 x 4 KiB), free middle 16 KiB (4..8).
+        let (h2, _) = st.alloc(12).unwrap();
+        assert_eq!(h2, 0);
+        let (ns, emps) = st.free_range(4, 4).unwrap();
+        assert_eq!(ns, 4);
+        assert!(emps.is_empty());
+        assert_eq!(st.chunks.get(&0), Some(&4));
+        assert_eq!(st.chunks.get(&8), Some(&4));
+        assert_eq!(st.free_range(0, 4).unwrap().0, 4);
+        assert_eq!(st.free_range(8, 4).unwrap().1, vec![0]);
+        assert!(st.chunks.is_empty());
     }
 
     #[test]
