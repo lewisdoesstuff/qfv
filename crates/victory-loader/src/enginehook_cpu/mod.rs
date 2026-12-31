@@ -6,7 +6,7 @@
 //! writing anything, and leaves the title's code untouched if anything differs.
 //!
 //! **Switches (all default ON; `=0` / `off` / `false` / `no` disables):**
-//! - `VICTORY_ENGINEHOOK_CPU=0` turns all 4 hooks off.
+//! - `VICTORY_ENGINEHOOK_CPU=0` turns all 5 hooks off.
 //! - `VICTORY_EH_RECORDER_PRIORITY=0` skips raising the 5 recording workers
 //!   and the render thread to `THREAD_PRIORITY_HIGHEST` (2) at creation time.
 //! - `VICTORY_EH_FIRST_LIST=0` skips moving the ~4 ms RT BVH-build command
@@ -19,10 +19,15 @@
 //! - `VICTORY_EH_WIDE_CLEAR=0` skips eliding the redundant clear and
 //!   tile-sort/shade pass of the effects visibility target when the effect set
 //!   is empty.
+//! - `VICTORY_EH_RT_GATHER=0` skips replacing the ray-tracing scene
+//!   entity→instance walk (`0x3261fd0`, called from `0x16efab6`) with the
+//!   64-record block look-ahead walk (with helper thread when >= 12 logical
+//!   CPUs and runtime AVX2+FMA / AVX-512 dispatch).
 
 pub mod batch_list_fill;
 pub mod first_list;
 pub mod recorder_priority;
+pub mod rt_gather;
 pub mod wide_clear;
 
 #[cfg(test)]
@@ -44,12 +49,13 @@ pub struct Enabled {
     pub first_list: bool,
     pub batch_list_fill: bool,
     pub wide_clear: bool,
+    pub rt_gather: bool,
 }
 
 impl Enabled {
     /// Read from environment variables.
     ///
-    /// All four hooks default ON unless `VICTORY_ENGINEHOOK_CPU=0`, and each
+    /// All five hooks default ON unless `VICTORY_ENGINEHOOK_CPU=0`, and each
     /// can be disabled individually with `=0`.
     pub fn from_env() -> Option<Self> {
         Self::from_lookup(|name| std::env::var(name).ok())
@@ -71,6 +77,7 @@ impl Enabled {
             first_list: on("VICTORY_EH_FIRST_LIST"),
             batch_list_fill: on("VICTORY_EH_BATCH_LIST_FILL"),
             wide_clear: on("VICTORY_EH_WIDE_CLEAR"),
+            rt_gather: on("VICTORY_EH_RT_GATHER"),
         })
     }
 }
@@ -154,6 +161,15 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "enginehook_cpu wide_clear: skipped");
                     skipped.push("wide_clear");
+                }
+            }
+        }
+        if enabled.rt_gather {
+            match rt_gather::install(base, size, &mut arena) {
+                Ok(()) => installed.push("rt_gather"),
+                Err(why) => {
+                    tracing::warn!(why, "enginehook_cpu rt_gather: skipped");
+                    skipped.push("rt_gather");
                 }
             }
         }
