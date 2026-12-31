@@ -360,7 +360,7 @@ fn src_classes(ss: S) -> u8 {
 /// Whether barrier `p` (recorded before `b`, with no work of `b`'s source
 /// classes between them) already gives everything `b` asks: its source
 /// stages and writes, its destination stages and accesses.
-fn covers(p: Dep, b: Dep) -> bool {
+pub(crate) fn covers(p: Dep, b: Dep) -> bool {
     let stages = |p: S, b: S| p.contains(S::ALL_COMMANDS) || p.contains(b);
     let access = |p: A, b: A| {
         let mut p2 = p;
