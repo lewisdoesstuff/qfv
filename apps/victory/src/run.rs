@@ -727,6 +727,12 @@ pub fn run(
         // Runs after title_hooks so first_list defers to phase-order when installed.
         // SAFETY: as above; every site verified against retail 1.0.2.1 bytes before writing.
         unsafe { victory_loader::enginehook_cpu::install_asked(image.base(), size, hash.as_str()) };
+        // Hybrid No-UMA Layer B1: pure-CPU allocations off xmem/write-watch/page pool
+        // (VICTORY_HYBRID_CPU_HEAPS=0 turns all off; individual VICTORY_HYBRID_*=0 toggles).
+        // SAFETY: as above; non-overlapping with spin_fixes, title_hooks, peng_cpu, and enginehook_cpu.
+        unsafe {
+            victory_loader::hybrid_cpu_heaps::install_asked(image.base(), size, hash.as_str())
+        };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
