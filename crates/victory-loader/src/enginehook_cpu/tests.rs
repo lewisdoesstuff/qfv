@@ -35,6 +35,7 @@ fn env_switches_default_on_and_disable_cleanly() {
             first_list: true,
             batch_list_fill: true,
             wide_clear: true,
+            rt_gather: true,
         }
     );
     assert!(
@@ -43,7 +44,21 @@ fn env_switches_default_on_and_disable_cleanly() {
     let one_off =
         Enabled::from_lookup(|k| (k == "VICTORY_EH_FIRST_LIST").then(|| "off".into())).unwrap();
     assert!(!one_off.first_list);
-    assert!(one_off.recorder_priority && one_off.batch_list_fill && one_off.wide_clear);
+    assert!(
+        one_off.recorder_priority
+            && one_off.batch_list_fill
+            && one_off.wide_clear
+            && one_off.rt_gather
+    );
+    let rt_off =
+        Enabled::from_lookup(|k| (k == "VICTORY_EH_RT_GATHER").then(|| "0".into())).unwrap();
+    assert!(!rt_off.rt_gather);
+    assert!(
+        rt_off.recorder_priority
+            && rt_off.first_list
+            && rt_off.batch_list_fill
+            && rt_off.wide_clear
+    );
 }
 
 #[test]
@@ -294,5 +309,17 @@ fn every_enginehook_cpu_site_matches_retail_title() {
             wide_clear::global_target(wide_clear::DRAWN_OTHER_RVA, &wide_clear::DRAWN_OTHER_BYTES),
             Some(wide_clear::DRAWN_OTHER_GLOBAL_RVA)
         );
+
+        // rt_gather (all 20 site rows + BLAKE3 + shape)
+        rt_gather::sites::verify_all(base, size).expect("rt_gather sites");
     }
+}
+
+#[test]
+fn rt_gather_site_table_shape_and_lanes_fit_avx2() {
+    rt_gather::sites::verify_shape(&rt_gather::sites::SITES).expect("rt_gather shape");
+    assert!(
+        rt_gather::core::lanes::fits(),
+        "expected AVX2+FMA or AVX-512 lane form on x86_64 host"
+    );
 }
