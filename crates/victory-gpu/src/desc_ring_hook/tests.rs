@@ -395,3 +395,26 @@ fn parity_allows_one_take_of_slack_both_ways() {
     par.take(0, 64, &bits(&[70], 4), &bits(&[], 4), &mut c2, &mut missed);
     assert_eq!(c2.ww, 0);
 }
+
+#[test]
+fn hoisted_fence_mark_pages_and_set_range_cover_cross_word_spans() {
+    let base = 0x4000_0000usize;
+    for lazy in [false, true] {
+        let r = Region::with(base, 200 * PAGE, lazy);
+        // Empty mask is a no-op.
+        assert!(!r.mark_pages(base, 0));
+        assert!(drained(&r, base, base + 200 * PAGE).is_empty());
+
+        // Cross-word mark_pages: pages 62, 63 (word 0) and 64, 65 (word 1).
+        assert!(r.mark_pages(base + 62 * PAGE, 0b1111));
+        assert_eq!(drained(&r, base, base + 200 * PAGE), vec![62, 63, 64, 65]);
+        // Repeating marks with lazy=true re-sets cleared bits cleanly.
+        assert!(r.mark_pages(base + 62 * PAGE, 0b1001));
+        assert_eq!(drained(&r, base, base + 200 * PAGE), vec![62, 65]);
+
+        // Cross-word mark_range spanning words 0, 1, 2.
+        assert!(r.mark_range(base + 63 * PAGE, 66 * PAGE));
+        let got = drained(&r, base, base + 200 * PAGE);
+        assert_eq!(got, (63..129).collect::<Vec<_>>());
+    }
+}

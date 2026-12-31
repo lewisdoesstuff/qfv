@@ -33,48 +33,61 @@ fn let_images_go(
     first: u32,
     n: u32,
     rec: &dyn Fn(u32) -> Option<[u8; 32]>,
+    bulk: Option<&[u8]>,
     top: Option<Top>,
 ) -> Vec<(u32, [u32; 3])> {
+    if n == 0 {
+        return Vec::new();
+    }
     let b = cx.b;
     let t = table(false);
     let mut cand: Vec<(u32, [u32; 3])> = Vec::new();
     let end = (n as usize).min(t.slots.len().saturating_sub(first as usize));
     // One pass over the kind bytes (consecutive), the records read only for
     // the rare plain image slots. V4 part 3: the card's slots skipped a
-    // 64-slot word of the ownership bits at a time (a page of card slots
-    // reads no kind byte).
+    // 64-slot word of the ownership bits at a time; iterate only the CPU-owned
+    // bits via trailing_zeros() instead of shifting bit by bit.
     let mut k = 0usize;
     while k < end {
         let s = first + k as u32;
         let word = x.gpu.word(s);
-        let in_word = (64 - (s & 63) as usize).min(end - k);
+        let lo_bit = s & 63;
+        let in_word = (64 - lo_bit as usize).min(end - k);
         let mask = if in_word == 64 {
             u64::MAX
         } else {
-            ((1u64 << in_word) - 1) << (s & 63)
+            ((1u64 << in_word) - 1) << lo_bit
         };
-        if word & mask == mask {
-            k += in_word;
-            continue;
-        }
-        for j in 0..in_word {
-            let (kk, s) = ((k + j) as u32, s + j as u32);
-            if word >> (s & 63) & 1 != 0 {
-                continue;
-            }
-            let meta = &t.slots[s as usize];
+        let mut cpu_bits = (!word) & mask;
+        while cpu_bits != 0 {
+            let bit = cpu_bits.trailing_zeros();
+            cpu_bits &= cpu_bits - 1;
+            let j = (bit - lo_bit) as usize;
+            let (kk, slot) = ((k + j) as u32, s + j as u32);
+            let meta = &t.slots[slot as usize];
             if !image_plain(meta.kind.load(Relaxed)) {
                 continue;
             }
-            let Some(r) = rec(kk) else { continue };
-            let wd = words32(&r);
+            let wd = if let Some(bytes) = bulk {
+                let off = kk as usize * 32;
+                let Some(slice) = bytes.get(off..off + 12) else {
+                    continue;
+                };
+                [
+                    u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+                    u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]),
+                    u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]),
+                ]
+            } else {
+                let Some(r) = rec(kk) else { continue };
+                words32(&r)
+            };
             if wd[0] != crate::descriptor::VIEW_TAG
-                || x.gpu.get(s)
                 || (top.is_some() && meta.seen.load(Relaxed) == fingerprint(wd))
             {
                 continue;
             }
-            cand.push((s, wd));
+            cand.push((slot, wd));
         }
         k += in_word;
     }
@@ -484,6 +497,7 @@ pub(super) fn stage(
             first,
             n.min(slots.saturating_sub(first)),
             rec,
+            bulk,
             top,
         )
     } else {
@@ -654,9 +668,10 @@ pub(super) fn stage(
                 (_, Some(m)) => m.plain_lanes(x, src.unwrap_or_default(), lane0),
                 _ => plain_run(x, src.unwrap_or_default(), lane0),
             };
+            let owned_words = [x.gpu.word(group), x.gpu.word(group + 64)];
             let mut todo = lane_mask(lane0, take);
             for (half, todo) in todo.iter_mut().enumerate() {
-                let done = *todo & plain[half] & x.gpu.word(group + half as u32 * 64);
+                let done = *todo & plain[half] & owned_words[half];
                 tally.gpu += u64::from(done.count_ones());
                 *todo &= !done;
             }
@@ -666,8 +681,7 @@ pub(super) fn stage(
                 let textures = by_lane(m.textures, lane0);
                 let named = by_lane(m.textures | m.entries, lane0);
                 for half in 0..2 {
-                    let owned = x.gpu.word(group + half as u32 * 64);
-                    let lanes = todo[half] & named[half] & owned;
+                    let lanes = todo[half] & named[half] & owned_words[half];
                     if lanes != 0 {
                         let known = known.get_or_insert_with(|| Known::new(cx, &w, x, (rlo, rhi)));
                         todo[half] &= !known.owned(

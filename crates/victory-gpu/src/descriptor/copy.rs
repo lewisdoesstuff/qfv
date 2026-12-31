@@ -34,17 +34,23 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         #[cfg(not(windows))]
         let copied: Option<bool> = None;
         if copied.is_none() {
-            // The marks go down before the bytes as well as after them; an own
-            // copy's bytes are down already.
+            // Single REGION lookup + page_range for pre- and post-mark.
             #[cfg(windows)]
-            crate::desc_ring_hook::api_will_write(dst, len);
+            crate::desc_ring_hook::api_write(dst, len, || {
+                // SAFETY: both ranges are descriptor slots the title owns.
+                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+            });
+            #[cfg(not(windows))]
             // SAFETY: both ranges are descriptor slots the title owns.
-            unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+            unsafe {
+                std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
+            };
+        } else {
+            // The descriptor-table hooks' page marks (`crate::desc_ring_hook`),
+            // after the bytes.
+            #[cfg(windows)]
+            crate::desc_ring_hook::api_wrote(dst, len);
         }
-        // The descriptor-table hooks' page marks (`crate::desc_ring_hook`),
-        // after the bytes.
-        #[cfg(windows)]
-        crate::desc_ring_hook::api_wrote(dst, len);
         #[cfg(windows)]
         let own = copied == Some(true);
         // P3, vk-lead 12-02 (H07): under vk, copies inside the view heap are

@@ -244,9 +244,14 @@ fn placed_buffer(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32
     named_whole(1);
     let words = placed_words(number, address, false);
     #[cfg(windows)]
-    if shader_slot(handle).is_some() {
-        let (resource, desc) = whole();
-        made(handle, words, View::Placed(unordered, resource, desc));
+    if let Some((heap, index)) = shader_slot(handle) {
+        let rec = [VIEW_TAG, words[0], words[1]];
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        unsafe { store_record(handle, rec) };
+        if crate::vkdesc::selected() {
+            let (resource, desc) = whole();
+            heap.mirror_made(index, rec, View::Placed(unordered, resource, desc));
+        }
         return true;
     }
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
