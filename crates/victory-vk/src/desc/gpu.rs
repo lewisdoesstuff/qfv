@@ -1782,6 +1782,105 @@ fn mapped_zeroed(dev: &Device, size: u64) -> Result<Buf> {
     Ok(buf)
 }
 
+/// On unless `VICTORY_VK_PRELUDE_BARRIER_OPT=0`: narrow the `PRELUDE_DESC`
+/// pre-barrier and post-barrier in [`GpuDesc::record`] from `ALL_COMMANDS`
+/// (`MEMORY_READ | MEMORY_WRITE`) to the exact stages and accesses the
+/// descriptor heap/ring/xlat pipeline actually uses, avoiding full ROP
+/// color/depth cache flushes on every prelude on the graphics queue.
+#[inline]
+pub fn prelude_barrier_opt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_PRELUDE_BARRIER_OPT").as_deref() != Ok("0");
+        tracing::info!(
+            on,
+            "vk VICTORY_VK_PRELUDE_BARRIER_OPT (narrow PRELUDE_DESC pre/post barriers)"
+        );
+        on
+    })
+}
+
+/// Pre-barrier for [`GpuDesc::record`]: orders prior reads/writes of the
+/// descriptor buffer, staging ring, strides table, and xlat buffers before
+/// the prelude's compute dispatches and transfers.
+///
+/// When `opt` is true, avoids `ALL_COMMANDS` and `MEMORY_READ | MEMORY_WRITE`:
+/// prior graphics shaders only *read* the descriptor buffer (`ALL_GRAPHICS`
+/// execution dependency covers WAR without flushing color/depth ROP caches),
+/// and prior writes to the heap/strides/xlat/ring buffers are from
+/// `COMPUTE_SHADER` (`SHADER_STORAGE_WRITE`) or `ALL_TRANSFER`
+/// (`TRANSFER_WRITE`). Host writes to the staging ring are ordered by
+/// `vkQueueSubmit`.
+#[inline]
+pub(crate) fn prelude_pre_barrier(
+    opt: bool,
+) -> (
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+) {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    if opt {
+        (
+            S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER,
+            A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE,
+            S::COMPUTE_SHADER | S::ALL_TRANSFER,
+            A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::TRANSFER_READ | A::TRANSFER_WRITE,
+        )
+    } else {
+        (
+            S::ALL_COMMANDS,
+            A::MEMORY_READ | A::MEMORY_WRITE,
+            S::COMPUTE_SHADER | S::ALL_TRANSFER,
+            A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE,
+        )
+    }
+}
+
+/// Post-barrier for [`GpuDesc::record`]: publishes newly written descriptors,
+/// strides, and cleared ring/stats to subsequent graphics/compute shaders,
+/// transfers, and host readers without a generic `ALL_COMMANDS` /
+/// `MEMORY_READ` stall.
+#[inline]
+pub(crate) fn prelude_post_barrier(
+    opt: bool,
+) -> (
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+) {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    if opt {
+        (
+            S::COMPUTE_SHADER | S::ALL_TRANSFER,
+            A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE,
+            S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER | S::HOST,
+            A::DESCRIPTOR_BUFFER_READ_EXT
+                | A::SHADER_STORAGE_READ
+                | A::SHADER_READ
+                | A::TRANSFER_READ
+                | A::TRANSFER_WRITE
+                | A::HOST_READ
+                | A::HOST_WRITE,
+        )
+    } else {
+        (
+            S::COMPUTE_SHADER | S::ALL_TRANSFER,
+            A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE,
+            S::ALL_COMMANDS | S::HOST,
+            A::MEMORY_READ
+                | A::DESCRIPTOR_BUFFER_READ_EXT
+                | A::SHADER_READ
+                | A::HOST_READ
+                | A::HOST_WRITE,
+        )
+    }
+}
+
 impl GpuDesc {
     /// Made by `Heap::enable_gpu_desc`: `heap_buffer` and `heap_at`
     /// (binding 0 on the card), `heap_base` (in the buffer), `slots`, the
@@ -2020,13 +2119,8 @@ impl GpuDesc {
         };
         // Everything before on the queue (reads of the heap, the ring
         // DMA), before the program writes the heap.
-        barrier(
-            (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE),
-            (
-                S::COMPUTE_SHADER | S::ALL_TRANSFER,
-                A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE,
-            ),
-        );
+        let (pss, psa, pds, pda) = prelude_pre_barrier(prelude_barrier_opt_on());
+        barrier((pss, psa), (pds, pda));
         if let Some(x) = &self.xlat {
             // True Architecture A: the staged runs, then the ops (the CPU's
             // own writes behind pending card writes; never of a slot a run of
@@ -2089,20 +2183,8 @@ impl GpuDesc {
         }
         // The heap's new descriptors before every later command reads them;
         // the cleared ring before the host reuses it.
-        barrier(
-            (
-                S::COMPUTE_SHADER | S::ALL_TRANSFER,
-                A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE,
-            ),
-            (
-                S::ALL_COMMANDS | S::HOST,
-                A::MEMORY_READ
-                    | A::DESCRIPTOR_BUFFER_READ_EXT
-                    | A::SHADER_READ
-                    | A::HOST_READ
-                    | A::HOST_WRITE,
-            ),
-        );
+        let (qss, qsa, qds, qda) = prelude_post_barrier(prelude_barrier_opt_on());
+        barrier((qss, qsa), (qds, qda));
         if let Some((c, pair)) = timed {
             c.lock().unwrap_or_else(|e| e.into_inner()).end(d, cb, pair);
         }
@@ -2738,5 +2820,49 @@ mod tests {
         c.set_done([11, 0, 0]);
         let bad = c.check(|_| [3; 16]);
         assert_eq!(bad, vec![(2, NULLS[4], [3; 16])]);
+    }
+
+    #[test]
+    fn vk_cpu_prelude_barriers_narrow_correctly() {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+
+        let (ss_off, sa_off, ds_off, da_off) = prelude_pre_barrier(false);
+        assert_eq!(ss_off, S::ALL_COMMANDS);
+        assert_eq!(sa_off, A::MEMORY_READ | A::MEMORY_WRITE);
+        assert_eq!(ds_off, S::COMPUTE_SHADER | S::ALL_TRANSFER);
+        assert!(
+            da_off.contains(A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE)
+        );
+
+        let (ss_on, sa_on, ds_on, da_on) = prelude_pre_barrier(true);
+        assert!(!ss_on.contains(S::ALL_COMMANDS));
+        assert!(ss_on.contains(S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER));
+        assert!(!sa_on.intersects(A::MEMORY_READ | A::MEMORY_WRITE));
+        assert_eq!(sa_on, A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE);
+        assert_eq!(ds_on, S::COMPUTE_SHADER | S::ALL_TRANSFER);
+        assert!(da_on.contains(
+            A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::TRANSFER_READ | A::TRANSFER_WRITE
+        ));
+
+        let (_, _, qds_off, qda_off) = prelude_post_barrier(false);
+        assert!(qds_off.contains(S::ALL_COMMANDS | S::HOST));
+        assert!(qda_off.contains(A::MEMORY_READ));
+
+        let (qss_on, qsa_on, qds_on, qda_on) = prelude_post_barrier(true);
+        assert_eq!(qss_on, S::COMPUTE_SHADER | S::ALL_TRANSFER);
+        assert_eq!(qsa_on, A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE);
+        assert!(!qds_on.contains(S::ALL_COMMANDS));
+        assert!(qds_on.contains(S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER | S::HOST));
+        assert!(!qda_on.contains(A::MEMORY_READ));
+        assert!(qda_on.contains(
+            A::DESCRIPTOR_BUFFER_READ_EXT
+                | A::SHADER_STORAGE_READ
+                | A::SHADER_READ
+                | A::TRANSFER_READ
+                | A::TRANSFER_WRITE
+                | A::HOST_READ
+                | A::HOST_WRITE
+        ));
     }
 }

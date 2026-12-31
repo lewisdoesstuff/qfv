@@ -251,14 +251,14 @@ pub(in crate::vklist) struct FactsCache<F = DrawKept> {
     at: usize,
 }
 
-const PLACES: usize = 1024;
+const PLACES: usize = 2048;
 /// Entries of a recording; a pipeline more, and it starts over.
 const MOST: usize = PLACES / 2;
 
 /// A pipeline's first place: from the high bits of the product, as pipelines
 /// lie at multiples of their size. The others are behind it.
 fn place(pipeline: usize) -> usize {
-    ((pipeline as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize % PLACES
+    ((pipeline as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize % PLACES
 }
 
 impl<F: Facts> FactsCache<F> {

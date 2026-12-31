@@ -254,6 +254,111 @@ pub fn value_defer_on() -> bool {
 /// still see a value only after all the work before it (class A/C homes are
 /// title memory the CPU reads directly). A store that a later queued store
 /// overwrites whole is dropped: nothing could read it in between.
+/// On unless `VICTORY_VK_VALUE_BARRIER_OPT=0`:
+/// - Coalesces contiguous `cmd_update_buffer` writes to the same
+///   `(vk::Buffer, offset)` inside [`Recorder::flush_values`] (up to 64 KiB,
+///   preserving exact title order for overlapping addresses).
+/// - Narrows [`Recorder::flush_values`]'s pre-barrier from `ALL_COMMANDS` /
+///   `MEMORY_WRITE` when [`StageTrack`] knows the exact prior writers (no
+///   ROP color/depth cache flush for buffer value writes).
+/// - Deduplicates back-to-back empty barriers in [`Recorder::emit_pending_barrier`]
+///   when zero commands ran since the prior barrier and [`stage_track::covers`]
+///   confirms the prior barrier already covers every scope.
+#[inline]
+pub fn value_barrier_opt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_VALUE_BARRIER_OPT").as_deref() != Ok("0");
+        tracing::info!(
+            on,
+            "vk VICTORY_VK_VALUE_BARRIER_OPT (value barrier narrowing, update coalescing, empty barrier dedup)"
+        );
+        on
+    })
+}
+
+/// Maximum bytes for a single `vkCmdUpdateBuffer` call (Vulkan spec limit).
+const MAX_UPDATE_BUFFER_BYTES: usize = 65536;
+
+/// One coalesced `vkCmdUpdateBuffer` chunk planned by [`plan_value_batches`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ValueChunk {
+    buffer: vk::Buffer,
+    offset: u64,
+    first_gpu: vk::DeviceAddress,
+    bytes: Vec<u8>,
+}
+
+/// Groups deferred `(buffer, offset, w)` value writes into minimal
+/// `vkCmdUpdateBuffer` chunks (up to `max_chunk_bytes` each) and
+/// barrier-separated batches, preserving exact title order for overlapping
+/// addresses.
+fn plan_value_batches(
+    vals: &[(vk::Buffer, u64, ValueWrite)],
+    max_chunk_bytes: usize,
+) -> Vec<Vec<ValueChunk>> {
+    let mut batches: Vec<Vec<ValueChunk>> = Vec::new();
+    let mut current: Vec<ValueChunk> = Vec::new();
+    let mut ranges: Vec<(vk::DeviceAddress, vk::DeviceAddress)> = Vec::new();
+    for &(buffer, offset, w) in vals {
+        let len = if w.wide { 8 } else { 4 };
+        let r = (w.gpu, w.gpu + len as u64);
+        if ranges.iter().any(|g| g.0 < r.1 && r.0 < g.1) {
+            if !current.is_empty() {
+                batches.push(std::mem::take(&mut current));
+            }
+            ranges.clear();
+        }
+        let bytes = &w.value.to_le_bytes()[..len];
+        if let Some(last) = current.last_mut()
+            && last.buffer == buffer
+            && last.offset + last.bytes.len() as u64 == offset
+            && last.first_gpu + last.bytes.len() as u64 == w.gpu
+            && last.bytes.len() + len <= max_chunk_bytes
+        {
+            last.bytes.extend_from_slice(bytes);
+        } else {
+            current.push(ValueChunk {
+                buffer,
+                offset,
+                first_gpu: w.gpu,
+                bytes: bytes.to_vec(),
+            });
+        }
+        ranges.push(r);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+/// Pre-barrier source scope for [`Recorder::flush_values`]: buffer value
+/// writes (`vkCmdUpdateBuffer`) cannot race with color/depth attachment writes
+/// (images only), so when `stages.unknown` is false we avoid `ALL_COMMANDS`
+/// and `MEMORY_WRITE`, keeping `ALL_GRAPHICS` only as an execution dependency
+/// for WAR when a render pass ran since the last cover.
+#[inline]
+fn flush_values_pre_src(
+    stages: StageTrack,
+    opt: bool,
+) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    if !opt || stages.unknown {
+        return (S::ALL_COMMANDS, A::MEMORY_WRITE);
+    }
+    let mut ss = NON_GFX_STAGES;
+    let mut sa = A::SHADER_WRITE | A::TRANSFER_WRITE;
+    if stages.gfx {
+        ss |= S::ALL_GRAPHICS;
+    }
+    if stages.g_writes.contains(A::SHADER_WRITE) {
+        sa |= A::SHADER_WRITE;
+    }
+    (ss, sa)
+}
+
 #[inline]
 pub fn barrier_narrow_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3423,6 +3528,10 @@ pub struct Recorder {
     stages: StageTrack,
     /// W4 probe: work classes since the last emitted barrier (counters).
     w4: IdleProbe,
+    /// Last barrier emitted in the current command buffer along with the
+    /// `work_mark()` immediately after it, for deduplicating consecutive
+    /// empty barriers when `value_barrier_opt_on()` is true.
+    last_emitted_barrier: Option<(Dep, (usize, u32))>,
     /// The trip buffer this recording uses now ([`Self::trip_buffer`]) and
     /// its bytes; whether a copy has used it since it was handed out.
     trip: Option<(vk::Buffer, u64)>,
@@ -3831,6 +3940,7 @@ impl Recorder {
             pass_first: 0,
             read_feats: dev.read_feats,
             w4: IdleProbe::default(),
+            last_emitted_barrier: None,
             trip: None,
             trip_used: false,
             pass_work: 0,
@@ -4199,6 +4309,7 @@ impl Recorder {
         }
         // A pass on the view alone, cleared whole by `vkCmdClearAttachments`.
         self.stages.pass_began(false);
+        self.last_emitted_barrier = None;
         let (att, area, layers) = match p.what {
             ClearOf::Color(value) => {
                 let t = ColorTarget {
@@ -4318,6 +4429,20 @@ impl Recorder {
         let (dep, narrowed) = self.stages.emit(barrier_opt_on(), want);
         self.count_narrow(narrowed);
         let (ss, sa, ds, da) = self.exact(dep);
+        if value_barrier_opt_on()
+            && let Some((prev, mark)) = self.last_emitted_barrier
+            && mark == self.work_mark()
+            && stage_track::covers(prev, (ss, sa, ds, da))
+        {
+            self.counts.drain[DC_W4_DROPPABLE] += 1;
+            chain_trace::note(|| {
+                format!(
+                    "SKIP redundant empty barrier cb={:?} src={ss:?}/{sa:?} dst={ds:?}/{da:?}",
+                    self.cb
+                )
+            });
+            return;
+        }
         let idle = self.w4.judge((ss, sa, ds, da), self.seg_work);
         for (on, i) in [
             (idle.src_idle, DC_W4_SRC_IDLE),
@@ -4352,6 +4477,7 @@ impl Recorder {
             .push(FenceEv::Barrier(dep.0, dep.1, dep.2, dep.3));
         self.tracker.recorded += 1;
         self.seg_work += 1;
+        self.last_emitted_barrier = Some(((ss, sa, ds, da), self.work_mark()));
         self.w4.emitted((ss, sa, ds, da), self.seg_work);
         self.counts.drain[1] += 1;
         if ss.contains(vk::PipelineStageFlags2::ALL_COMMANDS) {
@@ -4404,6 +4530,7 @@ impl Recorder {
                 &vk::DependencyInfo::default().memory_barriers(&mb),
             );
         }
+        self.last_emitted_barrier = None;
         #[cfg(test)]
         self.exact_log.push((ss, sa, ds, da));
     }
@@ -4467,6 +4594,7 @@ impl Recorder {
         }
         self.read_next = read_next;
         self.stages.pass_began(false);
+        self.last_emitted_barrier = None;
         let (area, layers) = begin_rendering(
             &self.dev,
             self.cb,
@@ -4531,6 +4659,7 @@ impl Recorder {
         self.stages = StageTrack::START;
         self.owed = indirect_vis::Owed::start();
         self.w4.reset(self.seg_work);
+        self.last_emitted_barrier = None;
         self.st.reemit_all();
         self.part_dirty = false;
         self.pass_dirty = false;
@@ -6441,6 +6570,7 @@ impl Recorder {
         }
         // Rects can't be expressed by an image clear: a pass on this target alone.
         self.stages.pass_began(false);
+        self.last_emitted_barrier = None;
         let (area, layers) = begin_rendering(
             &self.dev,
             self.cb,
@@ -6576,6 +6706,7 @@ impl Recorder {
             return;
         }
         self.stages.pass_began(false);
+        self.last_emitted_barrier = None;
         let (area, layers) = begin_rendering(
             &self.dev,
             self.cb,
@@ -7106,6 +7237,7 @@ impl Recorder {
         self.seg_work += 1;
         self.stages = StageTrack::COVERED;
         self.shader_dirty = 0;
+        self.last_emitted_barrier = None;
     }
 
     /// `write32` / `write64`: the card writes `w.value` at `w.gpu` after the
@@ -7259,38 +7391,65 @@ impl Recorder {
         });
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
-        self.queue_barrier(
-            S::ALL_COMMANDS,
-            A::MEMORY_WRITE,
-            S::TRANSFER,
-            A::TRANSFER_WRITE,
-        );
+        let opt = value_barrier_opt_on();
+        let (pss, psa) = flush_values_pre_src(self.stages, opt);
+        self.queue_barrier(pss, psa, S::TRANSFER, A::TRANSFER_WRITE);
         self.pending_src |= SRC_VALUE;
         let mut vals = std::mem::take(&mut self.deferred_values);
         self.emit_barrier();
-        let mut group: Vec<(vk::DeviceAddress, vk::DeviceAddress)> = Vec::new();
-        for &(buffer, offset, w) in &vals {
-            let len: usize = if w.wide { 8 } else { 4 };
-            let r = (w.gpu, w.gpu + len as u64);
-            if group.iter().any(|g| g.0 < r.1 && r.0 < g.1) {
-                self.queue_barrier(
-                    S::TRANSFER,
-                    A::TRANSFER_WRITE,
-                    S::TRANSFER,
-                    A::TRANSFER_WRITE,
-                );
-                self.emit_barrier();
-                group.clear();
+        if opt {
+            let batches = plan_value_batches(&vals, MAX_UPDATE_BUFFER_BYTES);
+            for (bi, batch) in batches.iter().enumerate() {
+                if bi > 0 {
+                    self.queue_barrier(
+                        S::TRANSFER,
+                        A::TRANSFER_WRITE,
+                        S::TRANSFER,
+                        A::TRANSFER_WRITE,
+                    );
+                    self.emit_barrier();
+                }
+                for chunk in batch {
+                    self.crumb_op(crate::sync::CrumbOp::WriteValue, chunk.first_gpu);
+                    // SAFETY: `cb` is recording outside a render pass; `buffer` is
+                    // valid (resolved this recording), `offset` and `bytes.len()` are
+                    // multiples of 4 (`write_value_buf` checked), and
+                    // `bytes.len() <= 65536`.
+                    unsafe {
+                        self.dev.cmd_update_buffer(
+                            self.cb,
+                            chunk.buffer,
+                            chunk.offset,
+                            &chunk.bytes,
+                        );
+                    }
+                }
             }
-            group.push(r);
-            self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
-            let bytes = w.value.to_le_bytes();
-            // SAFETY: `cb` is recording outside a render pass; `buffer` is
-            // valid (resolved this recording), `offset` and `len` are
-            // multiples of 4 (`write_value_buf` checked), `len <= 65536`.
-            unsafe {
-                self.dev
-                    .cmd_update_buffer(self.cb, buffer, offset, &bytes[..len]);
+        } else {
+            let mut group: Vec<(vk::DeviceAddress, vk::DeviceAddress)> = Vec::new();
+            for &(buffer, offset, w) in &vals {
+                let len: usize = if w.wide { 8 } else { 4 };
+                let r = (w.gpu, w.gpu + len as u64);
+                if group.iter().any(|g| g.0 < r.1 && r.0 < g.1) {
+                    self.queue_barrier(
+                        S::TRANSFER,
+                        A::TRANSFER_WRITE,
+                        S::TRANSFER,
+                        A::TRANSFER_WRITE,
+                    );
+                    self.emit_barrier();
+                    group.clear();
+                }
+                group.push(r);
+                self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
+                let bytes = w.value.to_le_bytes();
+                // SAFETY: `cb` is recording outside a render pass; `buffer` is
+                // valid (resolved this recording), `offset` and `len` are
+                // multiples of 4 (`write_value_buf` checked), `len <= 65536`.
+                unsafe {
+                    self.dev
+                        .cmd_update_buffer(self.cb, buffer, offset, &bytes[..len]);
+                }
             }
         }
         vals.clear();
@@ -7509,6 +7668,7 @@ impl Recorder {
         self.st.reemit_all();
         self.seg_work = 0;
         self.w4.reset(0);
+        self.last_emitted_barrier = None;
         self.part_dirty = false;
         self.pass_dirty = false;
         self.card_mark(card_time::OWN);
@@ -9798,6 +9958,130 @@ mod tests {
         assert_eq!(drop_overwritten(&mut v), 0);
         let mut one = vec![(b, 0, vw(0x100, 0x1000, 1, true))];
         assert_eq!(drop_overwritten(&mut one), 0);
+    }
+
+    #[test]
+    fn vk_cpu_plan_value_batches_coalesces_contiguous_and_splits_overlaps() {
+        let b1 = <vk::Buffer as vk::Handle>::from_raw(1);
+        let b2 = <vk::Buffer as vk::Handle>::from_raw(2);
+
+        // Contiguous 4B + 8B + 4B on same buffer coalesce into one 16B chunk.
+        let vals = vec![
+            (b1, 0x10, vw(0x100, 0x1000, 0x1122_3344, false)),
+            (b1, 0x14, vw(0x104, 0x1004, 0x0102_0304_0506_0708, true)),
+            (b1, 0x1c, vw(0x10c, 0x100c, 0xdead_beef, false)),
+        ];
+        let batches = plan_value_batches(&vals, MAX_UPDATE_BUFFER_BYTES);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 1);
+        let c = &batches[0][0];
+        assert_eq!(c.buffer, b1);
+        assert_eq!(c.offset, 0x10);
+        assert_eq!(c.first_gpu, 0x1000);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        expected.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+        assert_eq!(c.bytes, expected);
+
+        // Max-chunk cap splits contiguous writes within the same batch (no overlap).
+        let capped = plan_value_batches(&vals, 12);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].len(), 2);
+        assert_eq!(capped[0][0].bytes.len(), 12);
+        assert_eq!(capped[0][1].bytes.len(), 4);
+        assert_eq!(capped[0][1].offset, 0x1c);
+
+        // Different buffer or gap stays in same batch as separate chunks.
+        let sep = vec![
+            (b1, 0x10, vw(0x100, 0x1000, 1, false)),
+            (b1, 0x20, vw(0x110, 0x1010, 2, false)),
+            (b2, 0x24, vw(0x114, 0x1014, 3, false)),
+        ];
+        let batches = plan_value_batches(&sep, MAX_UPDATE_BUFFER_BYTES);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 3);
+
+        // Overlapping GPU range splits into a new barrier-separated batch in title order.
+        let ov = vec![
+            (b1, 0x10, vw(0x100, 0x1000, 1, true)),
+            (b1, 0x18, vw(0x108, 0x1008, 2, false)),
+            (b1, 0x14, vw(0x104, 0x1004, 3, false)),
+            (b1, 0x18, vw(0x108, 0x1008, 4, false)),
+        ];
+        let batches = plan_value_batches(&ov, MAX_UPDATE_BUFFER_BYTES);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 1, "first 12B coalesced");
+        assert_eq!(batches[0][0].bytes.len(), 12);
+        assert_eq!(batches[1].len(), 1, "second 8B coalesced after barrier");
+        assert_eq!(batches[1][0].offset, 0x14);
+        assert_eq!(batches[1][0].bytes.len(), 8);
+    }
+
+    #[test]
+    fn vk_cpu_flush_values_pre_src_narrows_without_rop_flush() {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+
+        // Opt off: always ALL_COMMANDS / MEMORY_WRITE.
+        let (ss, sa) = flush_values_pre_src(StageTrack::COVERED, false);
+        assert_eq!((ss, sa), (S::ALL_COMMANDS, A::MEMORY_WRITE));
+
+        // Unknown stages (start of CB / after external): must keep ALL_COMMANDS.
+        let (ss, sa) = flush_values_pre_src(StageTrack::START, true);
+        assert_eq!((ss, sa), (S::ALL_COMMANDS, A::MEMORY_WRITE));
+
+        // Covered / no graphics pass: NON_GFX_STAGES only.
+        let (ss, sa) = flush_values_pre_src(StageTrack::COVERED, true);
+        assert_eq!(ss, NON_GFX_STAGES);
+        assert_eq!(sa, A::SHADER_WRITE | A::TRANSFER_WRITE);
+        assert!(!ss.contains(S::ALL_COMMANDS));
+        assert!(!sa.contains(A::MEMORY_WRITE));
+
+        // Graphics pass ran with only color/depth writes: ALL_GRAPHICS for WAR,
+        // NO color/depth attachment write access flush, NO MEMORY_WRITE.
+        let mut st = StageTrack::COVERED;
+        st.pass_began(false);
+        let (ss, sa) = flush_values_pre_src(st, true);
+        assert!(!ss.contains(S::ALL_COMMANDS));
+        assert!(ss.contains(S::ALL_GRAPHICS | NON_GFX_STAGES));
+        assert_eq!(sa, A::SHADER_WRITE | A::TRANSFER_WRITE);
+        assert!(!sa.intersects(
+            A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE | A::MEMORY_WRITE
+        ));
+    }
+
+    #[test]
+    fn vk_cpu_empty_barrier_covers_check() {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let full = (
+            S::ALL_COMMANDS,
+            A::MEMORY_WRITE,
+            S::ALL_COMMANDS,
+            A::MEMORY_READ | A::MEMORY_WRITE,
+        );
+        let narrower = (
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            S::TRANSFER,
+            A::TRANSFER_WRITE,
+        );
+        assert!(stage_track::covers(full, narrower));
+
+        let no_ind = (
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            S::COMPUTE_SHADER | S::DRAW_INDIRECT,
+            A::SHADER_STORAGE_READ,
+        );
+        let with_ind = (
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            S::DRAW_INDIRECT,
+            A::INDIRECT_COMMAND_READ,
+        );
+        assert!(!stage_track::covers(no_ind, with_ind));
     }
 
     #[test]
