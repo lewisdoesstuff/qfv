@@ -46,6 +46,8 @@ pub(in crate::vklist) struct DispatchFacts {
     pub(in crate::vklist) stores: bool,
     /// It is the reflections' temporal resolve ([`is_temporal_resolve`]).
     pub(in crate::vklist) temporal: bool,
+    /// It is `ComputeSceneHistogramDepthWeightedCS` ([`is_exposure_sums`]).
+    pub(in crate::vklist) exposure_sums: bool,
     /// It is the reflections' own ([`is_reflections`]).
     pub(in crate::vklist) reflections: bool,
     /// [`StageFacts::table_uavs`]: how many, their root slots and offsets.
@@ -97,6 +99,7 @@ impl DispatchFacts {
             shader: u8::try_from(at).ok()?,
             stores: shader.translated()?.stores,
             temporal: is_temporal_resolve(&shader.hash),
+            exposure_sums: is_exposure_sums(&shader.hash),
             reflections: is_reflections(&shader.hash),
             uavs: n as u8,
             slot,

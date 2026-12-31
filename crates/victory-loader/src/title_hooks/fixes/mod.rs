@@ -27,11 +27,13 @@
 //! | `VICTORY_FIX_RAIN` | [`rain`]: rain types of the seasons without rain |
 //! | `VICTORY_FIX_SEASON_SYNC` | [`season`]: a season that stays behind the story |
 //! | `VICTORY_FIX_RAIN_RANGE` | [`rain_range`]: a height map read with the next frame's range |
+//! | `VICTORY_FIX_CULL_AREA` | [`cull_area`]: the cull area's far corners computed in double precision |
 //!
 //! All are on ([`ON`]). A fix's own switch (`=0`) leaves it out, and
 //! [`GROUP`]`=0` leaves out all that have no switch of their own set.
 
 pub mod comp_null;
+pub mod cull_area;
 pub mod element_pool;
 pub mod frame_pool;
 pub mod highlight_masks;
@@ -64,6 +66,7 @@ const ON: &[&str] = &[
     "rain",
     "rain-range",
     "season-sync",
+    "cull-area",
 ];
 
 /// Set to a route's file, it runs a benchmark.
@@ -99,7 +102,7 @@ mod tests {
             .is_some()
         };
         let fixes = HOOKS.iter().filter(|h| h.class == Class::Fix);
-        assert_eq!(fixes.clone().count(), 11);
+        assert_eq!(fixes.clone().count(), 12);
         // The speed hooks have a switch of their own: out of the way.
         let speed_off = ("VICTORY_TITLE_HOOKS", "0");
         for h in HOOKS {

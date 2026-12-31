@@ -30,6 +30,11 @@ pub(super) fn fenced_programs() -> &'static [(String, bool, bool)] {
 /// sample through typed views.
 const TEMPORAL_RESOLVE: &str = "c89f7bd38af4f529";
 
+/// `ComputeSceneHistogramDepthWeightedCS` (compute), which sums into the
+/// exposure histogram cleared immediately beforehand by `d511f57ab09c0a90`
+/// with no compute UAV -> UAV barrier between them.
+const EXPOSURE_SUMS: &str = "214cae4f6e1ef745";
+
 /// `VICTORY_VK_TEMPORAL_RESOLVE_BARRIER` (default on; `=0`: none, as
 /// before): whether a dispatch of `hash` is the temporal resolve
 /// ([`TEMPORAL_RESOLVE`]), followed by a compute-write -> all-shading-read
@@ -46,6 +51,24 @@ pub(super) fn is_temporal_resolve(hash: &str) -> bool {
     hash.starts_with(TEMPORAL_RESOLVE)
 }
 
+/// `VICTORY_VK_EXPOSURE_SUMS_BARRIER` (default on; `=0`: none, as before):
+/// whether a dispatch of `hash` is `ComputeSceneHistogramDepthWeightedCS`
+/// ([`EXPOSURE_SUMS`]), preceded by a compute UAV -> UAV memory barrier so
+/// the preceding clear (`d511f57ab09c0a90`) is visible to the histogram
+/// sums. Adapted from `sanzaru-js/Bedrock` (`crates/larp-gpu/src/barriers.rs`
+/// `Wait::ExposureSums`, GPL-3.0-or-later; originally from Tequila v0.7.1 /
+/// larp-more-better v0.6.1).
+///
+/// `is`: whether it is ([`is_exposure_sums`]).
+pub(super) fn exposure_sums_barrier(is: bool) -> bool {
+    is && crate::toggled!("VICTORY_VK_EXPOSURE_SUMS_BARRIER", on)
+}
+
+/// Whether the shader of `hash` is `ComputeSceneHistogramDepthWeightedCS`.
+pub(super) fn is_exposure_sums(hash: &str) -> bool {
+    hash.starts_with(EXPOSURE_SUMS)
+}
+
 /// `VICTORY_VK_FENCE_PROGRAMS=<hash prefix>,..` (diagnostic, main 12-12,
 /// the brightness flash: the exposure chain's histogram is empty on ~4% of
 /// frames with the same constants): whether a dispatch of this program gets
@@ -60,4 +83,30 @@ pub(super) fn fenced_program(hash: &str) -> (bool, bool) {
         }
     }
     (before, after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_exposure_histogram_sums_match() {
+        assert!(is_exposure_sums("214cae4f6e1ef745"));
+        assert!(is_exposure_sums("214cae4f6e1ef745.cs"));
+        for other in [
+            "d511f57ab09c0a90",
+            "5e436c09d90ed218",
+            "e622b718b6d9b057",
+            "214cae4f6e1ef744",
+            "",
+        ] {
+            assert!(!is_exposure_sums(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn exposure_sums_barrier_respects_flag() {
+        assert!(!exposure_sums_barrier(false));
+        assert!(exposure_sums_barrier(true));
+    }
 }
