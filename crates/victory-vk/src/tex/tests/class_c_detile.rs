@@ -403,7 +403,7 @@ fn vk_gpu_class_c_refuses_rectangles_and_ranges_the_shader_would_leave() {
     let src = desc.source.as_ref().unwrap();
     let shape = shape(&t, src).unwrap();
     let ask = |job: &Job, at: u64| {
-        gpu_source(&rig.ring, &shape, at, job, true).map(|g| (g.ticket(), g.tiled))
+        gpu_source(&rig.ring, &shape, at, job, true, None).map(|g| (g.ticket(), g.tiled))
     };
     let mut job = Job::whole(0, sub_of(&t, src, &shape, 0).unwrap(), Vec::new());
 

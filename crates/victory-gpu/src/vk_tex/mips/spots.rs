@@ -159,10 +159,11 @@ pub(super) fn times_line() -> String {
     all.sort_by_key(|b| std::cmp::Reverse(b.0));
     let parts: Vec<String> = all.into_iter().map(|(_, s)| s).collect();
     format!(
-        "mips times (10 s; calls/ms/max ms): {} {} {} {}",
+        "mips times (10 s; calls/ms/max ms): {} {} {} {} {}",
         parts.join(" "),
         views_line(),
         pool_times(),
-        pressure_line()
+        pressure_line(),
+        mips_gpu_detile_line(),
     )
 }

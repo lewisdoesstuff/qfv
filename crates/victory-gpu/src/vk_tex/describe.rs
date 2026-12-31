@@ -155,6 +155,7 @@ pub(crate) fn texture_desc(
         address,
         tiling: s.swizzle,
         subresources: s.subresources.clone(),
+        source_bda: None,
     });
     let td = tex::TextureDesc {
         dxgi,

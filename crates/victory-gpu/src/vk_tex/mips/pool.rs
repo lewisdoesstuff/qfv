@@ -12,9 +12,16 @@ use super::*;
 pub(crate) struct Memory {
     pub(super) at: usize,
     pub(super) len: usize,
-    /// The allocation's size: `len`'s size class ([`class_size`]), or the
-    /// larger class of the block a fit took ([`Pool::take`]).
+    /// The allocation's size: `len`'s size class ([`class_size`]) for OS
+    /// blocks, or the 4 KiB-aligned sub-allocation size for a Vulkan slab
+    /// block.
     pub(super) cap: usize,
+    /// Non-zero GPU buffer device address (`VkDeviceAddress`) when backed by
+    /// `MipsSlabPool` (`VICTORY_VK_MIPS_GPU_DETILE`).
+    pub(super) bda: u64,
+    /// Vulkan slab handle (`Some` when backed by `MipsSlabPool`; `None` when
+    /// backed by `mips::Pool` / `os_alloc`).
+    pub(super) slab: Option<victory_vk::mem::mips_slab::MipsBlock>,
 }
 
 /// Regions let go, kept for the next of their size class: a change's region
@@ -502,6 +509,9 @@ pub(super) fn pooled_bytes() -> u64 {
 /// missed ([`pool_prefill_on`]).
 pub(super) fn pool_service() {
     look_pressure();
+    if let Some(card) = super::super::global().card.get() {
+        card.trim_mips_slabs();
+    }
     let limit = pool_limit();
     let (plan, evicted) = {
         let mut g = lock_pool();
@@ -575,6 +585,38 @@ pub(super) fn pool_times() -> String {
         w[PW_WORKER_FREE_NS] as f64 / 1e6,
         w[PW_PREFILL],
         w[PW_PREFILL_NS] as f64 / 1e6,
+    )
+}
+
+/// Zero-copy `mips` GPU detile + Vulkan slab pool 10 s figures for [`times_line`].
+pub(super) fn mips_gpu_detile_line() -> String {
+    let (subs, bytes, cpu_fb) = tex::take_mips_gpu_detile_counts();
+    let ways = tex::take_mips_gpu_detile_ways();
+    let slab = super::super::global()
+        .card
+        .get()
+        .and_then(|c| c.mips_slab_stats())
+        .map(|s| {
+            format!(
+                " mips_slab={}/{}MB(in_use={}MB,max={}MB,cached={}) slab_hits={} slab_fb={} slab_freed={}",
+                s.slabs,
+                s.slab_bytes >> 20,
+                s.in_use_bytes >> 20,
+                s.max_bytes >> 20,
+                u8::from(s.host_cached),
+                s.alloc_hits,
+                s.alloc_fallbacks,
+                s.slabs_freed,
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "mips_gpu_detile={} gpu_subs={}/{}MB cpu_fb={} ways={}{slab}",
+        u8::from(tex::mips_gpu_detile_on()),
+        subs,
+        bytes >> 20,
+        cpu_fb,
+        ways,
     )
 }
 

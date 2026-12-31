@@ -33,6 +33,7 @@ pub mod grow_reserve;
 pub mod host_import;
 pub mod hostmem;
 pub mod image_arena;
+pub mod mips_slab;
 pub mod release;
 pub mod residency;
 pub mod sparse;

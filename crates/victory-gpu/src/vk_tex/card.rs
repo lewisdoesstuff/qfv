@@ -380,6 +380,30 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     /// vk-w20a: keeps the view cache's safe serial moving when no gate is
     /// read for a while (`vkdesc::w20a_tick`; the adopt step calls it).
     fn w20a_tick(&self) {}
+
+    /// Sub-allocates a host-visible, BDA-enabled Vulkan slab block for `mips`
+    /// zero-copy GPU detile (`VICTORY_VK_MIPS_GPU_DETILE`). `None` falls back
+    /// to `mips::pool` / `os_alloc`.
+    fn alloc_mips_block(&self, _cap: usize) -> Option<victory_vk::mem::mips_slab::MipsBlock> {
+        None
+    }
+
+    /// Returns a [`MipsBlock`] to its slab's free list.
+    fn free_mips_block(&self, _block: victory_vk::mem::mips_slab::MipsBlock) {}
+
+    /// Releases completely empty idle mips slabs above the idle floor (called
+    /// off title threads by `mips::pool_service`).
+    fn trim_mips_slabs(&self) {}
+
+    /// Defers dropping `keep` until GPU epoch `after` has passed (safety net if
+    /// `wait_reached` ever times out so a `MipsBlock` is never reused while an
+    /// in-flight GPU item can read it).
+    fn retire_after(&self, _after: GpuEpoch, _keep: Box<dyn std::any::Any + Send>) {}
+
+    /// Snapshot of `MipsSlabPool` usage/counters for the 10 s `mips` log line.
+    fn mips_slab_stats(&self) -> Option<victory_vk::mem::mips_slab::MipsSlabStats> {
+        None
+    }
 }
 
 /// The real card, over the process's backend.
@@ -849,5 +873,23 @@ impl TexCard for BackendTexCard {
             crate::vkdesc::w20a_reached(e);
         }
         r
+    }
+    fn alloc_mips_block(&self, cap: usize) -> Option<victory_vk::mem::mips_slab::MipsBlock> {
+        self.backend.mips_slabs.alloc(cap)
+    }
+    fn free_mips_block(&self, block: victory_vk::mem::mips_slab::MipsBlock) {
+        self.backend.mips_slabs.free(block);
+    }
+    fn trim_mips_slabs(&self) {
+        self.backend.mips_slabs.trim();
+    }
+    fn retire_after(&self, after: GpuEpoch, keep: Box<dyn std::any::Any + Send>) {
+        self.backend
+            .submit
+            .retire()
+            .after(after, Box::new(move || drop(keep)));
+    }
+    fn mips_slab_stats(&self) -> Option<victory_vk::mem::mips_slab::MipsSlabStats> {
+        Some(self.backend.mips_slabs.stats())
     }
 }
