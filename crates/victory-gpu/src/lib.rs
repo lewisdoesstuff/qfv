@@ -425,6 +425,46 @@ pub fn vk_placeholder_refused(len: usize) {
     let _ = len;
 }
 
+/// Hybrid No-UMA Layer B3: registers a private `VirtualAlloc2` geometry slab
+/// inside `[PLACEHOLDER_FLOOR, POOL_END)` with `vk_arenas` so every VB, IB,
+/// meshlet, and BLAS inside it resolves through QFV's Vulkan sparse BDA pool.
+#[cfg(windows)]
+pub fn vk_register_hybrid_slab(at: usize, len: usize) {
+    const PAGE_READWRITE: u32 = 0x04;
+    const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
+    vk_arenas::on_reserved(at, len, PAGE_READWRITE, MEM_RESERVE_PLACEHOLDER);
+}
+
+/// Latest GPU epoch submitted to Vulkan across all 3 queues (for Hybrid B3
+/// post-upload `MEM_DECOMMIT` fencing). Returns `None` if the vk backend is
+/// not ready.
+#[cfg(windows)]
+pub fn vk_submitted_epoch() -> Option<[u64; 3]> {
+    if !vk_arenas::active() {
+        return None;
+    }
+    Some(backend::vk()?.submit.handle().submitted().0)
+}
+
+/// Whether `epoch` has completed on the GPU across all 3 queues.
+#[cfg(windows)]
+pub fn vk_completed_reached(epoch: [u64; 3]) -> bool {
+    if !vk_arenas::active() {
+        return false;
+    }
+    backend::vk().is_some_and(|vk| vk.submit.handle().reached(victory_mem::GpuEpoch(epoch)))
+}
+
+/// Whether VRAM pressure is currently `High` or `Over` (pauses new Hybrid B3
+/// post-upload host decommits on tight-VRAM GPUs).
+#[cfg(windows)]
+pub fn vk_vram_pressure_high() -> bool {
+    if !vk_arenas::active() {
+        return false;
+    }
+    victory_vk::mem::vram_pressure() >= victory_vk::mem::VramPressure::High
+}
+
 /// xmem's `XMemAllocDefault` (the general path, not the 32-bit one) under vk
 /// (WP-M18): `size` bytes aligned to `align` from the title heap, below 2^40
 /// and homed for the card; `None` with no backend, or when the heap has no room

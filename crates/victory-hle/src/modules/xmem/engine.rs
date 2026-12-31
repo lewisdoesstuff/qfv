@@ -149,6 +149,9 @@ pub(crate) fn attach(engine: Arc<Engine>) {
     }
     state.engine.set_protector(Box::new(XProtector(state)));
     state.engine.set_page_bytes(Box::new(XPageBytes));
+    state
+        .engine
+        .set_host_decommitted_hook(Box::new(super::hybrid_geom::is_page_decommitted));
     install_handler();
     if prearm_on() {
         victory_mem::committed::on_title_protection(title_protected);
@@ -169,7 +172,84 @@ pub(crate) fn detach() {
 /// not). `None` if no view shows a page there. Never waits on the
 /// `PHYSICAL` lock (see the module doc).
 pub(crate) fn phys_of(addr: usize) -> Option<(PhysPage, u32)> {
+    if let Some(hit) = super::hybrid_geom::phys_of(addr) {
+        return Some(hit);
+    }
     state()?.views.resolve(addr)
+}
+
+/// Registers newly activated 64 KiB pages of a `HYBRID_B` slab with `Views`
+/// and `victory_mem::Engine` (called on page refcount `0 -> 1`).
+pub(super) fn map_hybrid_pages(pages: &[(usize, PhysPage)]) {
+    let Some(s) = state() else {
+        return;
+    };
+    for &(va, page) in pages {
+        s.views.insert(va, PAGE, page.section, page.page);
+    }
+    let _up = ceiling::raise();
+    for &(va, page) in pages {
+        s.engine.map(va as u64, page);
+    }
+}
+
+/// Unregisters emptied 64 KiB pages of a `HYBRID_B` slab from
+/// `victory_mem::Engine` and `Views` (called on page free). For any removed
+/// view whose shadow was non-zero (`PAGE_READONLY` / `PAGE_NOACCESS`), restores
+/// `PAGE_READWRITE` so a page reused from the hot committed cushion is never
+/// handed out read-only (and `Views::insert` starts fresh with `prot = 0`).
+pub(super) fn unmap_hybrid_pages(pages: &[(usize, PhysPage)]) {
+    let Some(s) = state() else {
+        return;
+    };
+    let _up = ceiling::raise();
+    for &(va, _) in pages {
+        s.engine.unmap(va as u64);
+    }
+    let mut need_rw: Vec<usize> = Vec::new();
+    {
+        let mut r = s.views.write();
+        for &(va, page) in pages {
+            r.views.remove(&va);
+            if let Some(at) = r.shown.get_mut(&page) {
+                if at
+                    .iter()
+                    .any(|sh| sh.at == va && sh.prot.load(Ordering::Relaxed) != 0)
+                {
+                    need_rw.push(va);
+                }
+                at.retain(|sh| sh.at != va);
+                if at.is_empty() {
+                    r.shown.remove(&page);
+                }
+            }
+        }
+    }
+    if !need_rw.is_empty() {
+        need_rw.sort_unstable();
+        let mut i = 0;
+        while i < need_rw.len() {
+            let start = need_rw[i];
+            let mut end = start + PAGE;
+            i += 1;
+            while i < need_rw.len() && need_rw[i] == end {
+                end += PAGE;
+                i += 1;
+            }
+            let mut old = 0;
+            // SAFETY: caller guarantees these pages are still committed and
+            // exclusively owned by the freeing thread (not yet returned to
+            // `slots_64k`).
+            unsafe {
+                VirtualProtect(
+                    start as *const c_void,
+                    end - start,
+                    PAGE_READWRITE,
+                    &mut old,
+                );
+            }
+        }
+    }
 }
 
 // ---- section ids --------------------------------------------------------
@@ -855,6 +935,53 @@ fn os_protection(to: Protect) -> u32 {
 static PROTECT_FAILED: AtomicU32 = AtomicU32::new(0);
 
 fn set_protection(seg: &Seg) {
+    // Safety Net 3 (Hybrid B3): never call `VirtualProtect` on 4 KiB units
+    // inside a `HYBRID_B` slab that are currently `MEM_DECOMMIT`ed (Windows
+    // returns `ERROR_INVALID_ADDRESS = 487` and would poison `shadow`).
+    if super::hybrid_geom::contains(seg.at) {
+        let end = seg.at + seg.len;
+        let mut p = seg.at & !(PAGE - 1);
+        while p < end {
+            let decom = super::hybrid_geom::decommitted_mask_at(p);
+            let lo = seg.at.max(p) - p;
+            let hi = end.min(p + PAGE) - p;
+            if decom == 0 {
+                let mut old = 0;
+                let done = unsafe {
+                    VirtualProtect((p + lo) as *const c_void, hi - lo, seg.prot, &mut old)
+                };
+                victory_mem::engine::note_os_protects(1);
+                if done == 0 {
+                    shadow::broken();
+                }
+            } else {
+                let first_u = lo / UNIT as usize;
+                let last_u = (hi.div_ceil(UNIT as usize)).min(16);
+                let mut u = first_u;
+                while u < last_u {
+                    if decom & (1 << u) != 0 {
+                        u += 1;
+                        continue;
+                    }
+                    let run_start = u;
+                    while u < last_u && (decom & (1 << u) == 0) {
+                        u += 1;
+                    }
+                    let r_at = p + run_start * UNIT as usize;
+                    let r_len = (u - run_start) * UNIT as usize;
+                    let mut old = 0;
+                    let done =
+                        unsafe { VirtualProtect(r_at as *const c_void, r_len, seg.prot, &mut old) };
+                    victory_mem::engine::note_os_protects(1);
+                    if done == 0 {
+                        shadow::broken();
+                    }
+                }
+            }
+            p += PAGE;
+        }
+        return;
+    }
     let mut old = 0;
     // SAFETY: a range inside a title view xmem has mapped: the resolver lists
     // only those, and a view leaves it (under its write lock, which waits for
@@ -894,6 +1021,9 @@ impl PageBytes for XPageBytes {
             let mut last_id = u32::MAX;
             for p in pages {
                 let sid = p.section.0;
+                if super::hybrid_geom::is_hybrid_section(p.section) {
+                    continue;
+                }
                 if sid != last_id {
                     last_id = sid;
                     if !unique_secs.iter().any(|(id, _)| *id == sid) {
@@ -913,6 +1043,11 @@ impl PageBytes for XPageBytes {
             let mut i = 0;
             while i < pages.len() {
                 let sid = pages[i].section.0;
+                if super::hybrid_geom::is_hybrid_section(pages[i].section) {
+                    bytes.push(super::hybrid_geom::page_bytes_ptr(pages[i]));
+                    i += 1;
+                    continue;
+                }
                 let mut j = i + 1;
                 while j < pages.len() && pages[j].section.0 == sid {
                     j += 1;
@@ -948,6 +1083,10 @@ impl PageBytes for XPageBytes {
         }
         let mut cur_idx = 0usize;
         for p in pages {
+            if super::hybrid_geom::is_hybrid_section(p.section) {
+                bytes.push(super::hybrid_geom::page_bytes_ptr(*p));
+                continue;
+            }
             let sid = p.section.0;
             if unique_secs.get(cur_idx).is_none_or(|(id, _)| *id != sid) {
                 cur_idx = unique_secs
@@ -979,6 +1118,9 @@ impl PageBytes for XPageBytes {
     /// (`Section`'s drop runs `dropped`, hence `Engine::drop_section`, before
     /// it unmaps the view) and committed over the page from here on.
     fn alias(&self, page: PhysPage) -> Option<NonNull<u8>> {
+        if super::hybrid_geom::is_hybrid_section(page.section) {
+            return super::hybrid_geom::page_bytes_ptr(page);
+        }
         let section = sections().get(&page.section.0).and_then(Weak::upgrade)?;
         let at = (|| {
             let alias = section.alias()?;
@@ -994,6 +1136,23 @@ impl PageBytes for XPageBytes {
     /// One page, nothing allocated (`Engine::read_bytes`, polled under the
     /// submitter's lock): the same section view as `with`.
     fn read(&self, page: PhysPage, offset: usize, out: &mut [u8]) -> bool {
+        if super::hybrid_geom::is_hybrid_section(page.section) {
+            let Some(ptr) = super::hybrid_geom::page_bytes_ptr(page) else {
+                return false;
+            };
+            if offset + out.len() > PAGE {
+                return false;
+            }
+            // SAFETY: committed private slab page, verified above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ptr.as_ptr().add(offset),
+                    out.as_mut_ptr(),
+                    out.len(),
+                );
+            }
+            return true;
+        }
         let Some(section) = sections().get(&page.section.0).and_then(Weak::upgrade) else {
             return false;
         };
@@ -1787,6 +1946,22 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     let Some((page, offset)) = phys_of(addr) else {
         return EXCEPTION_CONTINUE_SEARCH;
     };
+    // Safety Net 1 (Hybrid B3): if the faulting 4 KiB unit in a `HYBRID_B`
+    // slab is currently `host_decommitted`, re-commit and hydrate it back from
+    // GPU sparse VRAM BEFORE normal write-watch / `PAGE_READONLY` handling.
+    match super::hybrid_geom::on_fault(page, addr, write) {
+        super::hybrid_geom::FaultAction::NotDecommitted => {}
+        super::hybrid_geom::FaultAction::Rehydrated => {
+            if write {
+                let _up = ceiling::raise();
+                let _ = s.engine.on_touch(page, offset, true);
+            }
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        super::hybrid_geom::FaultAction::Failed => {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    }
     // The resolver is let go: `on_touch` may wait on a fetch, and its
     // protections come back through it. A unit it opens opens at this view
     // only (`shadow::fault_view`).

@@ -39,6 +39,8 @@ use crate::{HleModule, hle_export};
 mod engine;
 // The title's statements of final ranges (streamed chunks, the write-combined heap).
 pub mod finals;
+// Hybrid No-UMA Layer B3/B4: private VirtualAlloc2 slabs for Class-B geometry.
+pub mod hybrid_geom;
 // The title's 2 MiB pages, served as such.
 pub(crate) mod large;
 mod ring;

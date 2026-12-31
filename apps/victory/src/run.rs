@@ -744,6 +744,7 @@ pub fn run(
         if unsafe {
             victory_loader::hybrid_streamed_chunks::install_asked(image.base(), size, hash.as_str())
         } {
+            victory_hle::modules::xmem::hybrid_geom::register_loader_hooks();
             victory_gpu::mips_hooks::set_on_loaded_uploaded(
                 victory_loader::hybrid_streamed_chunks::decommit_range,
             );
