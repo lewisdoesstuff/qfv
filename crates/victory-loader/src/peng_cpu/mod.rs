@@ -29,12 +29,24 @@
 //!   removal + `prefetcht0` patch out (`0x0075813` hotspot).
 //! - `VICTORY_PENG_GETDEF_INLINE=0` leaves the `0x4DA2450` leaf-inlined
 //!   `strStreamingModule::GetDefPtr` replacement out (`0x4DA245C` hotspot).
+//! - `VICTORY_PENG_HASH_LOOKUP=0` leaves the `0x0047DE5` in-place open-addressing
+//!   hash-lookup probe tightening out (`0x0047DE9` hotspot).
+//! - `VICTORY_PENG_BRANCHLESS_DIST=0` leaves the `0x4E9A65A` branchless
+//!   `vblendvps` patch out (`0x4E9A636` hotspot, `11.83%` branch mispredict).
+//! - `VICTORY_PENG_BSEARCH_PREFETCH=0` leaves the `0x01CFE60` dual-child
+//!   binary-search `prefetcht0` replacement out (`0x01CFE95` hotspot).
+//! - `VICTORY_PENG_LIST_PREFETCH=0` leaves the `0x0111086`/`0x0111223`/`0x01112A0`
+//!   intrusive-list next-node `prefetcht0` patch out (`0x0111226` hotspot).
 //!
 //! Existing `spin_fixes` (`+0x4B40` TTAS lock, `+0x4D9_DA60` MPMC pop pause) live
 //! in `crate::spin_fixes` and are NOT duplicated here.
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod aabb_prefetch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod branchless_dist;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod bsearch_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod comp_find;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -46,11 +58,15 @@ pub mod entity_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod getdef_inline;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod hash_lookup;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod hot_entity_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod job_wakes;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod jobs;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod list_prefetch;
 pub mod patch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod simulation;
@@ -97,6 +113,10 @@ pub struct Enabled {
     pub aabb_prefetch: bool,
     pub dead_ymm_prefetch: bool,
     pub getdef_inline: bool,
+    pub hash_lookup: bool,
+    pub branchless_dist: bool,
+    pub bsearch_prefetch: bool,
+    pub list_prefetch: bool,
 }
 
 impl Enabled {
@@ -122,6 +142,10 @@ impl Enabled {
             aabb_prefetch: switch_on("VICTORY_PENG_AABB_PREFETCH", true),
             dead_ymm_prefetch: switch_on("VICTORY_PENG_DEAD_YMM_PREFETCH", true),
             getdef_inline: switch_on("VICTORY_PENG_GETDEF_INLINE", true),
+            hash_lookup: switch_on("VICTORY_PENG_HASH_LOOKUP", true),
+            branchless_dist: switch_on("VICTORY_PENG_BRANCHLESS_DIST", true),
+            bsearch_prefetch: switch_on("VICTORY_PENG_BSEARCH_PREFETCH", true),
+            list_prefetch: switch_on("VICTORY_PENG_LIST_PREFETCH", true),
         })
     }
 }
@@ -285,6 +309,42 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "peng_cpu getdef_inline: skipped");
                     skipped.push("getdef_inline");
+                }
+            }
+        }
+        if enabled.hash_lookup {
+            match hash_lookup::install(base, size) {
+                Ok(()) => installed.push("hash_lookup"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu hash_lookup: skipped");
+                    skipped.push("hash_lookup");
+                }
+            }
+        }
+        if enabled.branchless_dist {
+            match branchless_dist::install(base, size, &mut arena) {
+                Ok(()) => installed.push("branchless_dist"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu branchless_dist: skipped");
+                    skipped.push("branchless_dist");
+                }
+            }
+        }
+        if enabled.bsearch_prefetch {
+            match bsearch_prefetch::install(base, size, &mut arena) {
+                Ok(()) => installed.push("bsearch_prefetch"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu bsearch_prefetch: skipped");
+                    skipped.push("bsearch_prefetch");
+                }
+            }
+        }
+        if enabled.list_prefetch {
+            match list_prefetch::install(base, size, &mut arena) {
+                Ok(()) => installed.push("list_prefetch"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu list_prefetch: skipped");
+                    skipped.push("list_prefetch");
                 }
             }
         }

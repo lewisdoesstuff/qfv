@@ -230,6 +230,58 @@ fn every_peng_cpu_site_matches_retail_title() {
                 &getdef_inline::CALLEE_BYTES,
             )
             .expect("getdef_inline callee");
+
+            // hash_lookup (0x0047dc0 / hot PC 0x0047de9)
+            patch::check_bytes(base, size, hash_lookup::FN_RVA, &hash_lookup::FN_BYTES)
+                .expect("hash_lookup fn");
+
+            // branchless_dist (0x4e9a65a / hot PC 0x4e9a636)
+            patch::check_bytes(
+                base,
+                size,
+                branchless_dist::SITE_RVA,
+                &branchless_dist::SITE_BYTES,
+            )
+            .expect("branchless_dist site");
+            patch::check_bytes(
+                base,
+                size,
+                branchless_dist::ABS_MASK_RVA,
+                &branchless_dist::ABS_MASK_BYTES,
+            )
+            .expect("branchless_dist abs mask");
+
+            // bsearch_prefetch (0x01cfe60 / hot PC 0x01cfe95)
+            patch::check_bytes(
+                base,
+                size,
+                bsearch_prefetch::FN_RVA,
+                &bsearch_prefetch::FN_BYTES,
+            )
+            .expect("bsearch_prefetch fn");
+
+            // list_prefetch (0x0111086, 0x0111223, 0x01112a0 / hot PC 0x0111226)
+            patch::check_bytes(
+                base,
+                size,
+                list_prefetch::SITE1_RVA,
+                &list_prefetch::SITE1_BYTES,
+            )
+            .expect("list_prefetch site1");
+            patch::check_bytes(
+                base,
+                size,
+                list_prefetch::SITE2_RVA,
+                &list_prefetch::SITE2_BYTES,
+            )
+            .expect("list_prefetch site2");
+            patch::check_bytes(
+                base,
+                size,
+                list_prefetch::SITE3_RVA,
+                &list_prefetch::SITE3_BYTES,
+            )
+            .expect("list_prefetch site3");
         }
     }
 }
@@ -293,4 +345,37 @@ fn uprof_opt_trampoline_branch_targets_match() {
     assert_eq!(139 + c[138] as usize, 149);
     assert_eq!((147i32 + (c[146] as i8) as i32) as usize, 130);
     assert_eq!(c[149], 0xC3);
+
+    // hash_lookup: in-place 37B loop inside 76B window.
+    let hl = &hash_lookup::REPLACEMENT;
+    assert!(hl.len() <= hash_lookup::SITE_LEN);
+    assert_eq!(9 + hl[8] as usize, 22); // je .hit
+    assert_eq!(15 + hl[14] as usize, 33); // je .miss
+    assert_eq!((22i32 + (hl[21] as i8) as i32) as usize, 0); // jmp .loop
+    assert_eq!(hl[32], 0xC3);
+    assert_eq!(hl[36], 0xC3);
+
+    // branchless_dist: 75B prefix ends with vblendvps xmm1, xmm5, xmm1, xmm6.
+    let bd = &branchless_dist::TRAMPOLINE_PREFIX;
+    assert_eq!(&bd[69..], &[0xC4, 0xE3, 0x51, 0x4A, 0xC9, 0x60]);
+
+    // bsearch_prefetch: branch targets inside 129B leaf replacement.
+    let bs = &bsearch_prefetch::REPLACEMENT;
+    assert_eq!(25 + bs[24] as usize, 111); // je .done
+    assert_eq!(46 + bs[45] as usize, 82); // jb .no_pf
+    assert_eq!((111i32 + (bs[110] as i8) as i32) as usize, 25); // jg .loop
+    assert_eq!(116 + bs[115] as usize, 126); // je .ret_null
+    assert_eq!(bs[125], 0xC3);
+    assert_eq!(bs[128], 0xC3);
+
+    // list_prefetch: je skips prefetcht0 and lands on mov rdx, r14/r12.
+    let l1 = &list_prefetch::SITE1_PREFIX;
+    assert_eq!(12 + l1[11] as usize, 17);
+    assert_eq!(&l1[17..], &[0x4C, 0x89, 0xF2]);
+    let l2 = &list_prefetch::SITE2_PREFIX;
+    assert_eq!(12 + l2[11] as usize, 17);
+    assert_eq!(&l2[17..], &[0x4C, 0x89, 0xE2]);
+    let l3 = &list_prefetch::SITE3_PREFIX;
+    assert_eq!(12 + l3[11] as usize, 16);
+    assert_eq!(&l3[16..], &[0x4C, 0x89, 0xE2]);
 }
