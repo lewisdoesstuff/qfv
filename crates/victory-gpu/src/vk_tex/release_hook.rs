@@ -132,7 +132,77 @@ impl Textures {
         // What the visited textures leave pending, and what the stop defers;
         // both go into `table.pending` at the end (the walk pops from it).
         let mut back: BTreeMap<TextureId, BTreeSet<u32>> = BTreeMap::new();
+        let mut homeless_back: BTreeMap<TextureId, BTreeSet<u32>> = BTreeMap::new();
         let mut deferred: BTreeMap<TextureId, BTreeSet<u32>> = BTreeMap::new();
+        // `VICTORY_VK_TEX_PARK_HOMELESS`: wake any parked homeless texture
+        // that got a dirty mark this release, and periodically recheck the
+        // rest in case its range was homed later (if flipped off, drain all
+        // parked entries back into `pending`).
+        let park_homeless = park_homeless_on();
+        {
+            let mut recheck = None;
+            let mut woken = 0u64;
+            {
+                let mut table = h31::lock_timed(&self.table);
+                if !park_homeless {
+                    if !table.homeless.is_empty() {
+                        let parked = std::mem::take(&mut table.homeless);
+                        for (id, subs) in parked {
+                            if self.ids.contains_key(&id) {
+                                table.pending.entry(id).or_default().extend(subs);
+                                woken += 1;
+                            }
+                        }
+                    }
+                } else if !table.homeless.is_empty() {
+                    for &id in &fresh_order {
+                        if let Some(subs) = table.homeless.remove(&id) {
+                            table.pending.entry(id).or_default().extend(subs);
+                            woken += 1;
+                        }
+                    }
+                    if !table.homeless.is_empty()
+                        && hold_frame.wrapping_sub(table.homeless_frame) >= HOMELESS_RECHECK_FRAMES
+                    {
+                        table.homeless_frame = hold_frame;
+                        recheck = Some(std::mem::take(&mut table.homeless));
+                    }
+                } else {
+                    table.homeless_frame = hold_frame;
+                }
+            }
+            if let Some(parked) = recheck {
+                let mut woke: Vec<(TextureId, BTreeSet<u32>)> = Vec::new();
+                let mut stay: Vec<(TextureId, BTreeSet<u32>)> = Vec::new();
+                for (id, subs) in parked {
+                    let Some(t) = self.by_id(id) else {
+                        continue;
+                    };
+                    if card.is_homeless(&t.texture()) {
+                        stay.push((id, subs));
+                    } else {
+                        woke.push((id, subs));
+                    }
+                }
+                if !woke.is_empty() || !stay.is_empty() {
+                    woken += woke.len() as u64;
+                    let mut table = h31::lock_timed(&self.table);
+                    for (id, subs) in woke {
+                        if self.ids.contains_key(&id) {
+                            table.pending.entry(id).or_default().extend(subs);
+                        }
+                    }
+                    for (id, subs) in stay {
+                        if self.ids.contains_key(&id) {
+                            table.homeless.entry(id).or_default().extend(subs);
+                        }
+                    }
+                }
+            }
+            if woken > 0 {
+                TEX_HOOK_STATS.homeless_woken.fetch_add(woken, Relaxed);
+            }
+        }
         // vk-tex-sup-reup-opt: what the frame coalescing puts back, held to
         // a later frame (`hold`), else into `back` as before.
         let mut held: BTreeMap<TextureId, BTreeSet<u32>> = BTreeMap::new();
@@ -249,6 +319,7 @@ impl Textures {
                     &mut emit,
                     uploads,
                     &mut back,
+                    &mut homeless_back,
                     &mut deferred,
                     if hold { Some(&mut held) } else { None },
                     &budget,
@@ -352,7 +423,8 @@ impl Textures {
                 if batch.is_empty() {
                     break;
                 }
-                let full = self.run_batch(&**card, rec, uploads, batch, &mut back);
+                let full =
+                    self.run_batch(&**card, rec, uploads, batch, &mut back, &mut homeless_back);
                 done += 1;
                 if full {
                     stopped = true;
@@ -399,6 +471,7 @@ impl Textures {
                     uploads,
                     item,
                     &mut back,
+                    &mut homeless_back,
                     if hold { Some(&mut held) } else { None },
                 ) {
                     stopped = true;
@@ -431,6 +504,7 @@ impl Textures {
                     uploads,
                     item,
                     &mut back,
+                    &mut homeless_back,
                     if hold { Some(&mut held) } else { None },
                 ) {
                     stopped = true;
@@ -474,6 +548,13 @@ impl Textures {
                 // (the entry goes with the texture).
                 if self.ids.contains_key(&id) {
                     table.pending.entry(id).or_default().extend(subs);
+                } else {
+                    missed.push(id);
+                }
+            }
+            for (id, subs) in homeless_back {
+                if self.ids.contains_key(&id) {
+                    table.homeless.entry(id).or_default().extend(subs);
                 } else {
                     missed.push(id);
                 }

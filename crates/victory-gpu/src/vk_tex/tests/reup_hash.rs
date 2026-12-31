@@ -1099,9 +1099,10 @@ fn all_hash_skipped_tiled_subresource_does_not_bump_reup_or_coalesce() {
         part_saved: 0,
         part_dense: 0,
     };
-    let (full, rest) = t.finish_visit_out(&*card, item, Ok(outcome));
+    let (full, rest, homeless) = t.finish_visit_out(&*card, item, Ok(outcome));
     assert!(!full);
     assert!(rest.is_empty());
+    assert!(!homeless);
     assert_eq!(a.last_upload_frame.load(Relaxed), 10);
     assert_eq!(a.reup_count.load(Relaxed), 4);
     assert!(!coalesces_now(&a));

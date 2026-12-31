@@ -3776,6 +3776,17 @@ pub fn unmapped_subresources(
         .collect()
 }
 
+/// Whether `t`'s source lies inside the page table's window with no home
+/// ([`SourceAt::Homeless`]). Lock-free, so the release hook can park
+/// homeless retries out of its hot `pending` walk until a dirty mark or
+/// periodic recheck sees the source homed again.
+pub fn is_source_homeless(engine: &victory_mem::Engine, t: &Texture) -> bool {
+    let Some(src) = &t.desc.source else {
+        return false;
+    };
+    source_at(engine, src.address) == SourceAt::Homeless
+}
+
 /// Gives back ring space taken for a call that failed before recording.
 fn cancel(ring: &crate::mem::staging::StagingRing, staged: &[Staged]) {
     let tickets: Vec<Ticket> = staged.iter().map(|s| s.ticket).collect();

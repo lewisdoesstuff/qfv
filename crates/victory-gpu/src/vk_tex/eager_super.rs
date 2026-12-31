@@ -452,6 +452,9 @@ impl Textures {
                         if let Some(h) = table.held.remove(id) {
                             s.extend(h);
                         }
+                        if let Some(h) = table.homeless.remove(id) {
+                            s.extend(h);
+                        }
                         (!s.is_empty()).then_some((*id, s))
                     })
                     .collect()

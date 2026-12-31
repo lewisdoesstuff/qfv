@@ -211,6 +211,9 @@ impl Textures {
             if let Some(h) = table.held.remove(&t.texture_id()) {
                 dropped.extend(h);
             }
+            if let Some(h) = table.homeless.remove(&t.texture_id()) {
+                dropped.extend(h);
+            }
         }
         let bytes: u64 = {
             let cur = t.texture();

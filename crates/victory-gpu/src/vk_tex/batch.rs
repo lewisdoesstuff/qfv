@@ -101,6 +101,7 @@ impl Textures {
         emit: &mut Vec<(bool, tex::PreparedUpload)>,
         uploads: &mut Vec<Ticket>,
         back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+        homeless_back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
         deferred: &mut BTreeMap<TextureId, BTreeSet<u32>>,
         mut held: Option<&mut BTreeMap<TextureId, BTreeSet<u32>>>,
         budget: &WalkBudget,
@@ -115,6 +116,7 @@ impl Textures {
                 full: bool,
                 id: TextureId,
                 rest: Vec<u32>,
+                homeless: bool,
             },
             /// Its hashed prepare failed: a plain upload on the walk's
             /// thread, as `visit` does.
@@ -234,22 +236,24 @@ impl Textures {
                     }
                     let o = VisitOutcome::of(&mut p, b.mode);
                     let aliased = b.cur.alias().is_some();
-                    let (full, rest) = self.finish_visit_out(card, b, Ok(o));
+                    let (full, rest, homeless) = self.finish_visit_out(card, b, Ok(o));
                     Out::Done {
                         ready: Some((aliased, p)),
                         full,
                         id,
                         rest,
+                        homeless,
                     }
                 }
                 Err(_) if b.mode.is_some() => Out::Retry(b),
                 Err(e) => {
-                    let (full, rest) = self.finish_visit_out(card, b, Err(e));
+                    let (full, rest, homeless) = self.finish_visit_out(card, b, Err(e));
                     Out::Done {
                         ready: None,
                         full,
                         id,
                         rest,
+                        homeless,
                     }
                 }
             };
@@ -361,13 +365,18 @@ impl Textures {
                     full: f,
                     id,
                     rest,
+                    homeless,
                 }) => {
                     full |= f;
                     if let Some(r) = r {
                         ready.push(r);
                     }
                     if !rest.is_empty() {
-                        back.entry(id).or_default().extend(rest);
+                        if homeless {
+                            homeless_back.entry(id).or_default().extend(rest);
+                        } else {
+                            back.entry(id).or_default().extend(rest);
+                        }
                     }
                 }
                 Some(Out::Retry(b)) => retries.push(b),
@@ -388,7 +397,7 @@ impl Textures {
                 let outcome = card
                     .record_upload(rec, &b.cur, &b.subs, uploads)
                     .map(VisitOutcome::plain);
-                full |= self.finish_visit(card, b, outcome, back);
+                full |= self.finish_visit(card, b, outcome, back, homeless_back);
             }
         }
         let first_unstarted = unstarted.iter().map(|w| w.id).min();
@@ -424,6 +433,7 @@ impl Textures {
         uploads: &mut Vec<Ticket>,
         batch: Vec<BatchItem>,
         back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+        homeless_back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
     ) -> bool {
         let n = batch.len();
         // One thread a texture (`cpu::par_threads` with a grain of 1).
@@ -513,7 +523,7 @@ impl Textures {
                     .map(VisitOutcome::plain),
                 Got::Failed(e) => Err(e),
             };
-            full |= self.finish_visit(card, b, outcome, back);
+            full |= self.finish_visit(card, b, outcome, back, homeless_back);
         }
         TEX_HOOK_STATS
             .post_ns

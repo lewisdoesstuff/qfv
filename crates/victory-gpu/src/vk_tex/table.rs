@@ -55,6 +55,12 @@ pub(super) struct Table {
     /// was put back on every call of the frame, each a visit for nothing).
     pub(super) held: BTreeMap<TextureId, BTreeSet<u32>>,
     pub(super) held_frame: u32,
+    /// `VICTORY_VK_TEX_PARK_HOMELESS` (on; `=0` off): subresources whose
+    /// source currently has no home inside the page table window, parked out
+    /// of `pending` until a dirty mark or periodic recheck
+    /// (`HOMELESS_RECHECK_FRAMES`) sees the source homed again.
+    pub(super) homeless: BTreeMap<TextureId, BTreeSet<u32>>,
+    pub(super) homeless_frame: u32,
     /// W42-2: where the next budgeted walk starts popping `pending` (the id
     /// after the last one a walk the budget stopped popped; [`pop_pending`]).
     pub(super) budget_cursor: u32,

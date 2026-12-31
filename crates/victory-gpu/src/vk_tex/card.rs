@@ -174,6 +174,13 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Whether `t`'s source currently lies inside the page table window with
+    /// no home (`tex::is_source_homeless`, lock-free). Default: false.
+    fn is_homeless(&self, t: &tex::Texture) -> bool {
+        let _ = t;
+        false
+    }
+
     /// Marks `id`'s whole source for upload at the next submission
     /// (`Engine::mark_texture` over its extent): the title may have written
     /// the bytes before the texture existed, and nothing else would ever
@@ -651,6 +658,9 @@ impl TexCard for BackendTexCard {
     }
     fn unmapped(&self, t: &tex::Texture, rest: &[u32]) -> Vec<u32> {
         tex::unmapped_subresources(&self.backend.engine, t, rest)
+    }
+    fn is_homeless(&self, t: &tex::Texture) -> bool {
+        tex::is_source_homeless(&self.backend.engine, t)
     }
     fn mark_source(&self, id: TextureId, source: &tex::Source) -> u64 {
         let start = source.subresources.iter().map(|s| s.0).min();

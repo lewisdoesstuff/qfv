@@ -6,6 +6,7 @@ impl Textures {
     /// One texture of the release hook's walk, serially: [`Self::begin_visit`],
     /// its upload (prepared and emitted at once), [`Self::finish_visit`].
     /// True when the up ring refused it for room: the walk stops.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn visit(
         &self,
         card: &dyn TexCard,
@@ -14,6 +15,7 @@ impl Textures {
         uploads: &mut Vec<Ticket>,
         item: Work,
         back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+        homeless_back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
         held: Option<&mut BTreeMap<TextureId, BTreeSet<u32>>>,
     ) -> bool {
         let Some(b) = self.begin_visit(card, seq, item, back, held) else {
@@ -34,7 +36,7 @@ impl Textures {
                 .record_upload(rec, &b.cur, &b.subs, uploads)
                 .map(VisitOutcome::plain),
         };
-        self.finish_visit(card, b, outcome, back)
+        self.finish_visit(card, b, outcome, back, homeless_back)
     }
 
     /// The first half of one texture's turn in the release hook's walk, the
@@ -308,23 +310,29 @@ impl Textures {
         b: BatchItem,
         outcome: Result<VisitOutcome, String>,
         back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+        homeless_back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
     ) -> bool {
         let id = b.id;
-        let (full, rest) = self.finish_visit_out(card, b, outcome);
+        let (full, rest, homeless) = self.finish_visit_out(card, b, outcome);
         if !rest.is_empty() {
-            back.entry(id).or_default().extend(rest);
+            if homeless {
+                homeless_back.entry(id).or_default().extend(rest);
+            } else {
+                back.entry(id).or_default().extend(rest);
+            }
         }
         full
     }
 
-    /// [`Self::finish_visit`] returning what it leaves pending instead of
-    /// adding it to `back`: callable on any thread (the parallel walk).
+    /// [`Self::finish_visit`] returning what it leaves pending (and whether
+    /// those subresources are parked as homeless) instead of adding it to
+    /// `back`: callable on any thread (the parallel walk).
     pub(super) fn finish_visit_out(
         &self,
         card: &dyn TexCard,
         b: BatchItem,
         outcome: Result<VisitOutcome, String>,
-    ) -> (bool, Vec<u32>) {
+    ) -> (bool, Vec<u32>, bool) {
         let BatchItem {
             id,
             t,
@@ -344,7 +352,7 @@ impl Textures {
                 self.counts.hook_errors.fetch_add(1, Relaxed);
                 forget_stripes(&cur, &subs);
                 tracing::warn!(texture = id.0, error = %e, "vk texture upload failed");
-                return (false, Vec::new());
+                return (false, Vec::new(), false);
             }
         };
         let VisitOutcome {
@@ -533,7 +541,7 @@ impl Textures {
                     }
                 }
             }
-            return (ring_full, rest);
+            return (ring_full, rest, false);
         }
         self.counts
             .hook_not_done
@@ -553,8 +561,14 @@ impl Textures {
                 .dropped_unmapped
                 .fetch_add(unmapped.len() as u64, Relaxed);
         }
+        let homeless =
+            !rest.is_empty() && !ring_full && park_homeless_on() && card.is_homeless(&cur);
+        if homeless {
+            TEX_HOOK_STATS.homeless_parked.fetch_add(1, Relaxed);
+        }
         // Retried at the next release, unless it is released by then
-        // (the walk checks when it puts `back` into the table).
-        (ring_full, rest)
+        // (the walk checks when it puts `back` into the table), or parked
+        // in `table.homeless` when its source has no home.
+        (ring_full, rest, homeless)
     }
 }

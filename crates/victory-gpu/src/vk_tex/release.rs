@@ -120,6 +120,7 @@ impl Textures {
                     self.ids.remove(id);
                     table.pending.remove(id);
                     table.held.remove(id);
+                    table.homeless.remove(id);
                 }
             }
         }
@@ -155,6 +156,7 @@ impl Textures {
                 self.ids.remove(&id);
                 table.pending.remove(&id);
                 table.held.remove(&id);
+                table.homeless.remove(&id);
             }
             slot
         };
