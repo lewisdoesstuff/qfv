@@ -433,10 +433,26 @@ impl Textures {
             self.counts.done_subs.fetch_add(n_done, Relaxed);
             self.counts.done_src_bytes.fetch_add(bytes, Relaxed);
             // Skipped, and (vk-dirty-stripe-upload) left out of a partial
-            // subresource: not staged.
+            // subresource: not staged. A tiled subresource's source range
+            // (`bytes`, from `src.subresources`) is aligned larger than its
+            // linear pixel size (`hash_skipped_b`, from `Sub::bytes`), so
+            // when every done subresource was skipped by hash, nothing was
+            // staged: do not count the alignment padding as an upload or
+            // stamp `last_upload_frame` / `reup_count` (which would falsely
+            // trigger same-frame coalescing on a real write later in the
+            // same frame).
+            let all_skipped = !done.is_empty() && hash_skipped.len() == done.len();
             let unstaged = hash_skipped_b + part_saved;
-            let actual_bytes = bytes.saturating_sub(unstaged);
-            let actual_reup = reup_bytes.saturating_sub(unstaged);
+            let actual_bytes = if all_skipped {
+                0
+            } else {
+                bytes.saturating_sub(unstaged)
+            };
+            let actual_reup = if all_skipped {
+                0
+            } else {
+                reup_bytes.saturating_sub(unstaged)
+            };
             if actual_bytes > 0 {
                 t.last_upload_frame.store(cur_frame, Relaxed);
                 if actual_reup > 0 {
