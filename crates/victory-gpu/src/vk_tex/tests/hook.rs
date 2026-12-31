@@ -781,3 +781,280 @@ fn an_old_pending_texture_is_uploaded_within_a_bounded_number_of_releases() {
     assert_eq!(done, first_ids, "the first five, oldest first, none passed");
     drop((first, keep));
 }
+
+/// Hybrid B3 (`VICTORY_HYBRID_GEOM_DECOMMIT`): only sampled-only, tiled,
+/// block-compressed (BC1–BC7) textures `>= 64 KiB` with `first_level == 0`
+/// and zero prior re-uploads/aliasing/staleness are eligible for post-upload
+/// host `MEM_DECOMMIT`.
+#[test]
+fn host_decommit_eligibility_rejects_unsafe_textures_and_accepts_bc_tiled() {
+    use super::super::visit::{MIN_HOST_DECOMMIT_BYTES, host_decommit_eligible, is_bc_format};
+
+    // BC1..BC5 (70..=84) and BC6H..BC7 (94..=99) accepted.
+    for dxgi in (70..=84).chain(94..=99) {
+        assert!(is_bc_format(dxgi), "BC dxgi={dxgi} must be accepted");
+    }
+    // Uncompressed / ramp / Bink2 R8 / HDR / depth formats rejected.
+    for dxgi in [0u32, 2, 10, 28, 40, 45, 54, 61, 65, 87, 91, 100] {
+        assert!(!is_bc_format(dxgi), "non-BC dxgi={dxgi} must be rejected");
+    }
+
+    let (t, card) = setup();
+    let pool = crate::vk_arenas::PLACEHOLDER_FLOOR + 0x4000_0000;
+    card.glue
+        .on_reserved(pool as usize, (16 * MIB) as usize, 0x404, 0x2040_2000);
+    let bc7_desc = Desc {
+        layout: 0x100 | 9,        // SW_64KB_D (tiled, non-zero)
+        ..plain(512, 512, 98, 2)  // DXGI_FORMAT_BC7_UNORM
+    };
+    let ok_tex = t
+        .get_or_create(TexKey::Resource(0x1000), &bc7_desc, pool)
+        .expect("create BC7 tiled ClassB");
+    assert_eq!(ok_tex.source_class(), SourceClass::ClassB);
+    let cur = ok_tex.texture();
+    let src = cur.desc.source.as_ref().expect("source");
+    let extent = src
+        .subresources
+        .iter()
+        .map(|&(o, n)| o.saturating_add(n))
+        .max()
+        .unwrap_or(0);
+    assert!(extent >= MIN_HOST_DECOMMIT_BYTES);
+    assert!(src.tiling != 0);
+    assert!(
+        host_decommit_eligible(&ok_tex, &cur, src, extent),
+        "sampled-only tiled BC7 >=64 KiB ClassB must be eligible"
+    );
+
+    // Small (< 64 KiB) rejected.
+    assert!(!host_decommit_eligible(
+        &ok_tex,
+        &cur,
+        src,
+        MIN_HOST_DECOMMIT_BYTES - 1
+    ));
+
+    // LINEAR (tiling == 0, e.g. Bink2) rejected.
+    let mut linear_src = src.clone();
+    linear_src.tiling = 0;
+    assert!(!host_decommit_eligible(&ok_tex, &cur, &linear_src, extent));
+
+    // Re-uploaded / dynamic texture rejected.
+    ok_tex.reup_count.store(1, Relaxed);
+    assert!(!host_decommit_eligible(&ok_tex, &cur, src, extent));
+    ok_tex.reup_count.store(0, Relaxed);
+
+    // Superseded / stale / swap_maybe rejected.
+    ok_tex.superseded.store(true, Relaxed);
+    assert!(!host_decommit_eligible(&ok_tex, &cur, src, extent));
+    ok_tex.superseded.store(false, Relaxed);
+    ok_tex.swap_maybe.store(true, Relaxed);
+    assert!(!host_decommit_eligible(&ok_tex, &cur, src, extent));
+    ok_tex.swap_maybe.store(false, Relaxed);
+    *lock(&ok_tex.stale) = true;
+    assert!(!host_decommit_eligible(&ok_tex, &cur, src, extent));
+    *lock(&ok_tex.stale) = false;
+
+    // Already decommitted rejected.
+    ok_tex.host_decommitted.store(true, Release);
+    assert!(!host_decommit_eligible(&ok_tex, &cur, src, extent));
+
+    // Non-BC (RGBA8) rejected.
+    let rgba = t
+        .get_or_create(
+            TexKey::Resource(0x2000),
+            &Desc {
+                layout: 0x100 | 9,
+                ..plain(512, 512, RGBA8, 2)
+            },
+            pool + 0x20_0000,
+        )
+        .expect("create RGBA8");
+    let rgba_cur = rgba.texture();
+    let rgba_src = rgba_cur.desc.source.as_ref().unwrap();
+    assert!(!host_decommit_eligible(
+        &rgba,
+        &rgba_cur,
+        rgba_src,
+        256 * 1024
+    ));
+
+    // Render target rejected.
+    let rt = t
+        .get_or_create(
+            TexKey::Resource(0x3000),
+            &Desc {
+                flags: RENDER_TARGET,
+                layout: 0x100 | 9,
+                ..plain(512, 512, 98, 1)
+            },
+            pool + 0x40_0000,
+        )
+        .expect("create RT");
+    let rt_cur = rt.texture();
+    assert!(!rt.sampled_only);
+    assert!(!host_decommit_eligible(&rt, &rt_cur, src, 256 * 1024));
+
+    // Non-ClassB non-handle texture (Class A) rejected.
+    card.glue
+        .on_reserved(addr(4) as usize, (16 * MIB) as usize, 0x2004, 0x3000);
+    card.glue
+        .on_committed(addr(4) as usize, (16 * MIB) as usize);
+    let class_a = t
+        .get_or_create(TexKey::Resource(0x4000), &bc7_desc, addr(4))
+        .expect("create ClassA");
+    assert_eq!(class_a.source_class(), SourceClass::TitleWatched);
+    let ca_cur = class_a.texture();
+    let ca_src = ca_cur.desc.source.as_ref().unwrap();
+    assert!(!host_decommit_eligible(&class_a, &ca_cur, ca_src, extent));
+}
+
+/// Hybrid B3 invariant: once a texture's host backing is marked
+/// `host_decommitted`, `queue_swap` refuses shrinks (so `prepare_grow` can
+/// never later read decommitted host pages), while GPU-to-GPU relocate (`mv`)
+/// remains allowed.
+#[test]
+fn host_decommitted_texture_never_shrinks_so_prepare_grow_never_reads_decommitted_host() {
+    let (t, card) = setup();
+    let tex = make(&t, 1);
+    let id = tex.texture_id();
+    tex.host_decommitted.store(true, Release);
+
+    // Shrink (`to > from`, `mv = false`) MUST be skipped.
+    let mut batch = SwapBatch::new(true);
+    let shrink = t.queue_swap(&*card, id, 1, 64 * 1024, false, &mut batch);
+    assert!(
+        matches!(shrink, Started::Skipped),
+        "host_decommitted texture must never be shrunk"
+    );
+
+    // Relocate (`to == from`, `mv = true`) is GPU-to-GPU and remains allowed.
+    let mut batch_mv = SwapBatch::new(true);
+    let mv = t.queue_swap(&*card, id, 0, 0, true, &mut batch_mv);
+    assert!(
+        matches!(mv, Started::Yes),
+        "GPU-to-GPU relocate must remain allowed on host_decommitted texture"
+    );
+}
+
+/// Hybrid B3 invariant: if `mips::level_image` is called on a `mips::loaded`
+/// BC7 texture whose host memory was post-upload `MEM_DECOMMIT`ed, it reads
+/// the level back from the uploaded `VkImage` (`TexCard::read_image_level`)
+/// instead of returning `None` (preventing run 3191 `0x142e78200` crashes).
+#[test]
+fn decommitted_bc7_level_image_recovers_via_card_readback() {
+    struct ReadbackCard {
+        inner: FakeCard,
+        level0: Vec<u8>,
+    }
+    impl TexCard for ReadbackCard {
+        fn create(
+            &self,
+            id: TextureId,
+            desc: &tex::TextureDesc,
+            present: Option<&[bool]>,
+        ) -> Result<tex::Texture, String> {
+            self.inner.create(id, desc, present)
+        }
+        fn retire(&self, t: tex::Texture, last: GpuEpoch) {
+            self.inner.retire(t, last);
+        }
+        fn record_upload(
+            &self,
+            rec: &Rec<'_>,
+            t: &tex::Texture,
+            subresources: &[u32],
+            tickets: &mut Vec<Ticket>,
+        ) -> Result<tex::Uploaded, String> {
+            self.inner.record_upload(rec, t, subresources, tickets)
+        }
+        fn submitted(&self) -> GpuEpoch {
+            self.inner.submitted()
+        }
+        fn prelude_queued(&self, image: vk::Image) -> bool {
+            self.inner.prelude_queued(image)
+        }
+        fn policy(&self) -> &victory_mem::resid::ResidencyPolicy {
+            self.inner.policy()
+        }
+        fn pressure(&self) -> u64 {
+            self.inner.pressure()
+        }
+        fn swap_prepare(&self, t: &tex::Texture, first: u32, mv: bool) -> Result<Prepared, String> {
+            self.inner.swap_prepare(t, first, mv)
+        }
+        fn swaps_begin(&self, jobs: Vec<(&tex::Texture, Prepared)>) -> Vec<Result<Swap, String>> {
+            self.inner.swaps_begin(jobs)
+        }
+        fn reached(&self, e: GpuEpoch) -> bool {
+            self.inner.reached(e)
+        }
+        fn prepare_views(
+            &self,
+            key: TexKey,
+            image: vk::Image,
+            desc: &tex::TextureDesc,
+            first_level: u32,
+            twinned: bool,
+        ) -> usize {
+            self.inner
+                .prepare_views(key, image, desc, first_level, twinned)
+        }
+        fn repoint(&self, key: TexKey, t: &VkTexture) {
+            self.inner.repoint(key, t);
+        }
+        fn retire_replaced(&self, old: tex::Texture, last: GpuEpoch) {
+            self.inner.retire_replaced(old, last);
+        }
+        fn read_image_level(
+            &self,
+            t: &tex::Texture,
+            level: u32,
+            total_bytes: usize,
+        ) -> Option<Vec<u8>> {
+            if level == 0 && t.first_level == 0 && total_bytes == self.level0.len() {
+                Some(self.level0.clone())
+            } else {
+                None
+            }
+        }
+    }
+
+    let layout = victory_formats::texture::Layout::new(&victory_formats::texture::Desc {
+        dimension: victory_formats::texture::Dimension::Tex2d,
+        width: 16,
+        height: 16,
+        depth: 1,
+        mips: 1,
+        element_bytes: 16, // BC7: 16 bytes per 4x4 block
+        block: 4,
+        samples: 1,
+        swizzle: victory_formats::texture::Swizzle::SW_64KB_S,
+    })
+    .expect("BC7 layout");
+    // 16x16 BC7 = 4x4 blocks * 16 bytes = 256 bytes.
+    let expected: Vec<u8> = (0u8..=255u8).collect();
+    let card = ReadbackCard {
+        inner: FakeCard::new(),
+        level0: expected.clone(),
+    };
+    let (td, _) = super::super::texture_desc(
+        &Desc {
+            layout: 0x100 | 9,
+            ..plain(16, 16, 98, 1)
+        },
+        addr(9),
+    )
+    .expect("texture_desc");
+    let made = card
+        .create(TextureId(1), &td, None)
+        .expect("create fake BC7");
+    let img = mips::readback_level_from_card(&card, &made, &layout, 0)
+        .expect("decommitted BC7 texture must recover CpuImage via GPU readback");
+    assert_eq!(img.width, 16);
+    assert_eq!(img.height, 16);
+    assert_eq!(img.depth, 1);
+    assert_eq!(img.row_bytes, 64);
+    assert_eq!(img.rows, 4);
+    assert_eq!(&*img.bytes, expected.as_slice());
+}

@@ -380,6 +380,20 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     /// vk-w20a: keeps the view cache's safe serial moving when no gate is
     /// read for a while (`vkdesc::w20a_tick`; the adopt step calls it).
     fn w20a_tick(&self) {}
+
+    /// Synchronously reads back all slices of title mip `level` from `t`'s
+    /// uploaded `VkImage` into tight rows (`total_bytes`). Used as a lossless
+    /// fallback by `mips::level_image` if a `mips::loaded` texture's host
+    /// backing in a `hybrid_geom` slab was post-upload `MEM_DECOMMIT`ed.
+    fn read_image_level(
+        &self,
+        t: &tex::Texture,
+        level: u32,
+        total_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        let _ = (t, level, total_bytes);
+        None
+    }
 }
 
 /// The real card, over the process's backend.
@@ -849,5 +863,110 @@ impl TexCard for BackendTexCard {
             crate::vkdesc::w20a_reached(e);
         }
         r
+    }
+    fn read_image_level(
+        &self,
+        t: &tex::Texture,
+        level: u32,
+        total_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        if level < t.first_level || level >= t.desc.mips || total_bytes == 0 {
+            return None;
+        }
+        if alias_aspect(t.desc.dxgi) != vk::ImageAspectFlags::COLOR {
+            return None;
+        }
+        let b = self.backend;
+        let staged = b
+            .staging
+            .take(
+                victory_vk::mem::staging::Direction::Down,
+                total_bytes as u64,
+                256,
+            )
+            .ok()?;
+        let image_mip = level - t.first_level;
+        let three_d = t.desc.image_type == vk::ImageType::TYPE_3D;
+        let at = |v: u32| (v >> level.min(31)).max(1);
+        let extent = vk::Extent3D {
+            width: at(t.desc.extent.width),
+            height: at(t.desc.extent.height),
+            depth: if three_d { at(t.desc.extent.depth) } else { 1 },
+        };
+        let layer_count = if three_d { 1 } else { t.desc.layers.max(1) };
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(staged.offset)
+            .buffer_row_length(0)
+            .buffer_image_height(0)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(image_mip)
+                    .base_array_layer(0)
+                    .layer_count(layer_count),
+            )
+            .image_offset(vk::Offset3D::default())
+            .image_extent(extent);
+        let handle = b.submit.handle();
+        let ran = handle.run_item_ex(
+            victory_vk::submit::QueueKind::Transfer,
+            GpuEpoch([u64::MAX; 3]),
+            &mut |d, cb| {
+                let pre = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+                let post = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                // SAFETY: `cb` is recording outside a render pass; `t.image`
+                // and `staged.buffer` live until `full_epoch` completes.
+                unsafe {
+                    d.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&pre),
+                    );
+                    d.cmd_copy_image_to_buffer(
+                        cb,
+                        t.image,
+                        vk::ImageLayout::GENERAL,
+                        staged.buffer,
+                        &[region],
+                    );
+                    d.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&post),
+                    );
+                }
+            },
+        );
+        let (ran_q, ran_v, full_epoch) = match ran {
+            Ok(x) => x,
+            Err(e) => {
+                b.staging.cancel(&[staged.ticket]);
+                tracing::warn!(
+                    texture = t.id.0,
+                    level,
+                    error = %e,
+                    "vk: GPU level readback submission failed"
+                );
+                return None;
+            }
+        };
+        const TIMEOUT_NS: u64 = 5_000_000_000;
+        let waited = handle.wait_queue(ran_q, ran_v, TIMEOUT_NS).unwrap_or(false);
+        let out = if waited {
+            // SAFETY: `staged` is `HOST_VISIBLE | HOST_COHERENT` and the GPU
+            // copy + `HOST_READ` barrier finished on `(ran_q, ran_v)`.
+            Some(unsafe { std::slice::from_raw_parts(staged.ptr, total_bytes) }.to_vec())
+        } else {
+            tracing::warn!(texture = t.id.0, level, "vk: GPU level readback timed out");
+            None
+        };
+        b.staging.commit(&[staged.ticket], full_epoch);
+        out
     }
 }

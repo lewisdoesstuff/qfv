@@ -22,13 +22,16 @@
 //! 3. `XProtector` skips `host_decommitted` 4 KiB units and `XPageBytes` never
 //!    reads a decommitted page (unless currently hydrating).
 //!
-//! **Switches:**
+//! **Switches (all default ON; `=0` off unless noted):**
 //! - `VICTORY_HYBRID_STREAMED_GEOM=0` (default ON): disable Class-B slab pool.
-//! - `VICTORY_HYBRID_GEOM_DECOMMIT=1` (default OFF): opt-in live post-upload
-//!   `MEM_DECOMMIT` of loaded `vk_tex` pages (`decommit_range`). Disabled by
-//!   default because GTA 6 creates CPU sampler views (`mips::level_image`) on
-//!   some loaded `TxdStore` textures after upload (run 3191), and live texture
-//!   decommit only saved ~44-63 MiB out of the ~4.5-5.0 GiB slab RAM reduction.
+//! - `VICTORY_HYBRID_GEOM_DECOMMIT=0` (default ON): disable live post-upload
+//!   `MEM_DECOMMIT` of verified sampled-only, tiled, block-compressed (BC1–BC7)
+//!   `vk_tex` pages (`decommit_range`). Safe for `mips::level_image` (GPU
+//!   readback fallback on `host_decommitted` handles) and `residency`
+//!   (decommitted non-handle textures are forgotten by `ResidencyPolicy` and
+//!   never shrunk/regrown from host memory).
+//! - `VICTORY_HYBRID_GEOM_FINALS_DECOMMIT=1` (default OFF): opt-in live
+//!   decommit of `finals::placed` geometry/metadata pages.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -233,7 +236,7 @@ fn adjust_effective_cache_cap(max_cap: u64) -> u64 {
 
 pub(crate) fn decommit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch_on("VICTORY_HYBRID_GEOM_DECOMMIT", false))
+    *ON.get_or_init(|| switch_on("VICTORY_HYBRID_GEOM_DECOMMIT", true))
 }
 
 /// Opt-in (`VICTORY_HYBRID_GEOM_FINALS_DECOMMIT=1`, default **OFF**):
@@ -1017,6 +1020,21 @@ fn range_unit_mask(page_va: u64, range_start: u64, range_end: u64) -> u16 {
     (((1u32 << (last_u - first_u)) - 1) << first_u) as u16
 }
 
+/// Computes the 16-bit 4 KiB unit mask within 64 KiB page `page_va` for 4 KiB
+/// units **completely contained** inside `[range_start, range_end)`. Partial
+/// leading or trailing 4 KiB pages are excluded so neighboring headers or
+/// sub-allocated data sharing a 4 KiB page are never marked ready for
+/// `MEM_DECOMMIT`.
+#[inline]
+fn exclusive_range_unit_mask(page_va: u64, range_start: u64, range_end: u64) -> u16 {
+    let aligned_start = range_start.next_multiple_of(PAGE_4K as u64);
+    let aligned_end = range_end & !(PAGE_4K as u64 - 1);
+    if aligned_end <= aligned_start {
+        return 0;
+    }
+    range_unit_mask(page_va, aligned_start, aligned_end)
+}
+
 /// Called by `xmem::finals::placed` when the streamer marks a chunk `FINAL`.
 /// Default OFF (`VICTORY_HYBRID_GEOM_FINALS_DECOMMIT=1` opts in) so only
 /// GPU-uploaded `vk_tex` pages (`decommit_range`) are decommitted by default.
@@ -1072,10 +1090,10 @@ pub(crate) fn on_final_placed(chunks: &[(u64, u64)]) {
 }
 
 /// Called by `hybrid_streamed_chunks::decommit_range` when `vk_tex::visit`
-/// finishes uploading a `mips::loaded` texture that lives inside a `HYBRID_B`
-/// slab. Marks only the covered 4 KiB bits ready and queues the 64 KiB page
-/// for epoch-fenced post-upload `MEM_DECOMMIT` once ALL live chunks in that
-/// page are ready.
+/// finishes uploading a safe sampled-only BC1–BC7 tiled texture that lives
+/// inside a `HYBRID_B` slab. Marks only strictly-contained whole 4 KiB units
+/// ready and queues the 64 KiB page for epoch-fenced post-upload
+/// `MEM_DECOMMIT` once ALL live units in that page are ready.
 pub(crate) fn decommit_range(addr: u64, bytes: u64) -> bool {
     if !decommit_enabled() || bytes == 0 || addr == 0 {
         return false;
@@ -1087,13 +1105,10 @@ pub(crate) fn decommit_range(addr: u64, bytes: u64) -> bool {
         return false;
     };
     let end = addr.saturating_add(bytes);
-    let ready_ep = victory_gpu::vk_submitted_epoch().map(|e| {
-        [
-            e[0].saturating_add(1),
-            e[1].saturating_add(1),
-            e[2].saturating_add(1),
-        ]
-    });
+    // Wait for all currently submitted work on every queue plus one graphics
+    // submission (which carries the upload) without stalling when compute/copy
+    // queues are idle.
+    let ready_ep = victory_gpu::vk_submitted_epoch().map(|e| [e[0].saturating_add(1), e[1], e[2]]);
     let mut any = false;
     let mut queued = Vec::new();
     let mut p = addr & !(PAGE_64K as u64 - 1);
@@ -1102,7 +1117,7 @@ pub(crate) fn decommit_range(addr: u64, bytes: u64) -> bool {
             && page.section == slab.section
         {
             let p64 = page.page as usize;
-            let mask = range_unit_mask(p, addr, end);
+            let mask = exclusive_range_unit_mask(p, addr, end);
             if mask != 0 {
                 let tex_ready = slab.tex_ready_4k_mask[p64].fetch_or(mask, Ordering::AcqRel) | mask;
                 let ready = slab.ready_4k_mask[p64].fetch_or(mask, Ordering::AcqRel) | mask;
@@ -1161,7 +1176,7 @@ fn try_decommit_page(page: PhysPage) -> bool {
         alloc.page_all_ready(p64, tex_ready)
     };
     if !is_tex_only {
-        if !finals_decommit_enabled() {
+        if !finals_decommit_enabled() || victory_gpu::vk_vram_pressure_high() {
             return false;
         }
         // Opt-in `finals` mode: require page resident AND CLEAN in `victory-mem`.
@@ -1343,7 +1358,7 @@ pub(crate) fn maybe_sweep_decommit() {
         return;
     }
     drain_free_decommits();
-    if !decommit_enabled() || victory_gpu::vk_vram_pressure_high() {
+    if !decommit_enabled() {
         return;
     }
     let mut batch = Vec::new();
@@ -1381,14 +1396,12 @@ pub(crate) fn maybe_sweep_decommit() {
                     let a = s.alloc.lock().unwrap_or_else(|e| e.into_inner());
                     a.page_all_ready(p64, s.tex_ready_4k_mask[p64].load(Ordering::Acquire))
                 });
-                if (is_tex_only || eng.pages.backing(entry.page).is_some())
+                if (is_tex_only
+                    || (!victory_gpu::vk_vram_pressure_high()
+                        && eng.pages.backing(entry.page).is_some()))
                     && let Some(ep) = cur_epoch
                 {
-                    entry.ready_epoch = Some([
-                        ep[0].saturating_add(1),
-                        ep[1].saturating_add(1),
-                        ep[2].saturating_add(1),
-                    ]);
+                    entry.ready_epoch = Some([ep[0].saturating_add(1), ep[1], ep[2]]);
                 }
                 requeue.push(entry);
             }
@@ -1748,6 +1761,10 @@ pub(crate) fn on_fault(page: PhysPage, addr: usize, write: bool) -> FaultAction 
             in_flight.swap_remove(pos);
         }
         if ok {
+            {
+                let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+                a.set_64k_committed(p64, 1, true);
+            }
             let prev = slab.decommitted_4k[p64].swap(0, Ordering::AcqRel);
             let prev_kind = slab.decommitted_kind[p64].swap(0, Ordering::AcqRel);
             if prev != 0 {
@@ -2247,5 +2264,44 @@ mod tests {
         assert!(uncommitted.is_empty());
         assert_eq!(reused, 4);
         assert_eq!(a.word_unmap_epoch[0], [0; 3]);
+    }
+
+    #[test]
+    fn exclusive_range_unit_mask_excludes_partial_4k_edges() {
+        let base = 0x10_0000u64; // 64 KiB aligned
+        // Full 64 KiB aligned range marks all 16 units.
+        assert_eq!(
+            exclusive_range_unit_mask(base, base, base + PAGE_64K as u64),
+            0xFFFF
+        );
+        // Unaligned leading 512 bytes skips unit 0 (protecting shared header),
+        // marking only wholly-owned units 1..16.
+        assert_eq!(
+            exclusive_range_unit_mask(base, base + 0x200, base + PAGE_64K as u64),
+            0xFFFE
+        );
+        // Unaligned trailing 512 bytes skips unit 15 (protecting neighbor).
+        assert_eq!(
+            exclusive_range_unit_mask(base, base, base + PAGE_64K as u64 - 0x200),
+            0x7FFF
+        );
+        // Sub-4 KiB range marks nothing.
+        assert_eq!(
+            exclusive_range_unit_mask(base, base + 0x200, base + 0xE00),
+            0
+        );
+        // Spanning across page boundary: page 0 skips partial unit 0, page 1
+        // is completely contained (0xFFFF), page 2 skips partial trailing unit 0.
+        let s = base + 0x200;
+        let e = base + 2 * PAGE_64K as u64 + 0x200;
+        assert_eq!(exclusive_range_unit_mask(base, s, e), 0xFFFE);
+        assert_eq!(
+            exclusive_range_unit_mask(base + PAGE_64K as u64, s, e),
+            0xFFFF
+        );
+        assert_eq!(
+            exclusive_range_unit_mask(base + 2 * PAGE_64K as u64, s, e),
+            0
+        );
     }
 }

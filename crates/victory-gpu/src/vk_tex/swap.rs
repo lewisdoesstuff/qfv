@@ -243,6 +243,13 @@ impl Textures {
         if to < from && vk.held_small.load(Relaxed) {
             return Started::Skipped;
         }
+        // Hybrid B3: a texture whose host backing was post-upload decommitted
+        // must never shrink or grow from host memory (GPU->GPU relocate `mv`
+        // remains safe).
+        if !mv && vk.host_decommitted.load(Acquire) {
+            card.policy().forget(id);
+            return Started::Skipped;
+        }
         let cur = vk.texture();
         // Residency only touches sampled-only textures: `tex::create` does
         // not track the others, so this is a texture the policy was made to
@@ -274,6 +281,13 @@ impl Textures {
         {
             let mut r = lock(&self.resid);
             if r.pending.iter().any(|p| p.id == id) {
+                return Started::Skipped;
+            }
+            // Re-check under `self.resid` (paired with `visit::finish_visit_out`)
+            // so a racing post-upload decommit can never overlap a shrink/grow.
+            if !mv && vk.host_decommitted.load(Acquire) {
+                drop(r);
+                card.policy().forget(id);
                 return Started::Skipped;
             }
             vk.swap_maybe

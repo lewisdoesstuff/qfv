@@ -2,6 +2,65 @@
 
 use super::*;
 
+/// Minimum source extent (64 KiB = one `hybrid_geom` page) required before
+/// post-upload host `MEM_DECOMMIT` is attempted.
+pub(super) const MIN_HOST_DECOMMIT_BYTES: u64 = 64 * 1024;
+
+/// Returns `true` for DXGI block-compressed texture formats (BC1–BC7):
+/// BC1 (`70..=72`), BC2 (`73..=75`), BC3 (`76..=78`), BC4 (`79..=81`),
+/// BC5 (`82..=84`), BC6H (`94..=96`), BC7 (`97..=99`).
+/// Excludes uncompressed/ramp/LUT/Bink2/depth formats (`R8`, `RGBA8`, `R16F`,
+/// `RGBA16F`, `D32`, etc.).
+#[inline]
+pub(super) fn is_bc_format(dxgi: u32) -> bool {
+    matches!(dxgi, 70..=84 | 94..=99)
+}
+
+/// Returns `true` iff `t` is safe for post-upload host `MEM_DECOMMIT` inside
+/// a `hybrid_geom` slab:
+/// - sampled-only (`t.sampled_only` & `residency_eligible`, never RT/DS/UAV),
+/// - never aliased (`!is_aliased`), never `vk_texback`, never superseded,
+/// - never CPU-rewritten (`reup_count == 0`),
+/// - tiled (`src.tiling != 0`, excludes `LINEAR` Bink2/dynamic textures),
+/// - block-compressed BC1–BC7 (`is_bc_format`),
+/// - `>= 64 KiB` (`extent >= MIN_HOST_DECOMMIT_BYTES`),
+/// - full mip chain resident in the `VkImage` (`cur.first_level == 0`),
+/// - either a `mips::loaded` handle (`t.handle`) or a non-handle `ClassB`
+///   texture with no pending residency swap, not held small, and not stale.
+pub(super) fn host_decommit_eligible(
+    t: &VkTexture,
+    cur: &TexImage,
+    src: &tex::Source,
+    extent: u64,
+) -> bool {
+    if t.host_decommitted.load(Acquire) {
+        return false;
+    }
+    if !(t.handle || t.class == SourceClass::ClassB) {
+        return false;
+    }
+    if !t.sampled_only || !tex::residency_eligible(cur.desc.usage) {
+        return false;
+    }
+    if t.is_aliased() || cur.alias().is_some() || t.back_kind || t.superseded() {
+        return false;
+    }
+    if t.reup_count.load(Relaxed) != 0 || cur.first_level != 0 {
+        return false;
+    }
+    if src.address == 0
+        || src.tiling == 0
+        || extent < MIN_HOST_DECOMMIT_BYTES
+        || !is_bc_format(cur.desc.dxgi)
+    {
+        return false;
+    }
+    if !t.handle && (t.swap_maybe.load(Acquire) || t.held_small.load(Relaxed) || t.is_stale()) {
+        return false;
+    }
+    true
+}
+
 impl Textures {
     /// One texture of the release hook's walk, serially: [`Self::begin_visit`],
     /// its upload (prepared and emitted at once), [`Self::finish_visit`].
@@ -95,9 +154,8 @@ impl Textures {
             return Begun::Skip;
         };
         TEX_HOOK_STATS.visits.fetch_add(1, Relaxed);
-        if t.handle
-            && t.host_decommitted
-                .load(std::sync::atomic::Ordering::Acquire)
+        if t.host_decommitted
+            .load(std::sync::atomic::Ordering::Acquire)
         {
             return Begun::Skip;
         }
@@ -518,26 +576,41 @@ impl Textures {
             }
         }
         if rest.is_empty() {
-            if t.handle
-                && !t.host_decommitted.load(Acquire)
-                && let Some(src) = cur.desc.source.as_ref()
-                && src.address != 0
-            {
-                let mips_count = cur.desc.mips;
-                let first = cur.first_level;
-                let expected = (0..src.subresources.len() as u32)
-                    .filter(|&sub| mips_count == 0 || sub % mips_count >= first)
-                    .count();
-                let uploaded_len = lock(&t.uploaded).len();
-                if expected > 0 && uploaded_len >= expected {
-                    let extent = src
-                        .subresources
-                        .iter()
-                        .map(|&(o, n)| o.saturating_add(n))
-                        .max()
-                        .unwrap_or(0);
-                    if extent > 0 && mips::notify_loaded_uploaded(src.address, extent) {
-                        t.host_decommitted.store(true, Release);
+            if let Some(src) = cur.desc.source.as_ref() {
+                let extent = src
+                    .subresources
+                    .iter()
+                    .map(|&(o, n)| o.saturating_add(n))
+                    .max()
+                    .unwrap_or(0);
+                if host_decommit_eligible(&t, &cur, src, extent) {
+                    let expected = src.subresources.len();
+                    let uploaded_len = lock(&t.uploaded).len();
+                    if expected > 0 && uploaded_len >= expected {
+                        if t.handle {
+                            if mips::notify_loaded_uploaded(src.address, extent) {
+                                t.host_decommitted.store(true, Release);
+                            }
+                        } else {
+                            // Synchronize with `queue_swap` under `self.resid` so a
+                            // non-handle texture can never be shrunk after host
+                            // decommit (preventing `prepare_grow` from ever reading
+                            // decommitted host pages).
+                            let decommitted = {
+                                let r = lock(&self.resid);
+                                !r.pending.iter().any(|p| p.id == id)
+                                    && t.first_level() == 0
+                                    && mips::notify_loaded_uploaded(src.address, extent)
+                                    && {
+                                        t.host_decommitted.store(true, Release);
+                                        true
+                                    }
+                            };
+                            if decommitted {
+                                card.policy().forget(id);
+                                card.pause_source(id);
+                            }
+                        }
                     }
                 }
             }

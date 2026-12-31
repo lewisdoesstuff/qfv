@@ -190,9 +190,46 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
     })
 }
 
+/// Reads back title mip `level` from `cur`'s uploaded `VkImage` into a plain
+/// [`CpuImage`] matching `image_of(layout, _, level)`.
+pub(crate) fn readback_level_from_card(
+    card: &dyn super::super::TexCard,
+    cur: &tex::Texture,
+    layout: &victory_formats::texture::Layout,
+    level: u32,
+) -> Option<CpuImage> {
+    if level < cur.first_level || level >= cur.desc.mips {
+        return None;
+    }
+    let m = layout.mips.get(level as usize)?;
+    let eb = layout.desc.element_bytes as usize;
+    let row = m.width as usize * eb;
+    let three_d = layout.desc.dimension == victory_formats::texture::Dimension::Tex3d;
+    let depth = if three_d {
+        m.depth.max(1)
+    } else {
+        layout.slices.max(1)
+    };
+    let slice_bytes = row.checked_mul(m.height as usize)?;
+    let total_bytes = slice_bytes.checked_mul(depth as usize)?;
+    let bytes = card.read_image_level(cur, level, total_bytes)?;
+    if bytes.len() < total_bytes {
+        return None;
+    }
+    Some(CpuImage {
+        bytes: bytes[..total_bytes].into(),
+        width: (layout.desc.width >> level).max(1),
+        height: (layout.desc.height >> level).max(1),
+        depth,
+        row_bytes: row as u32,
+        rows: m.height,
+    })
+}
+
 /// A reader's plain image of title level `level` of loaded handle
 /// `handle`'s texture, detiled from its placement memory (the title read
-/// its texels there).
+/// its texels there), or read back from its uploaded `VkImage` if host
+/// placement memory was post-upload `MEM_DECOMMIT`ed.
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let got = with_mips_ref(|m| {
         let r = match record_ref(m, handle) {
@@ -208,21 +245,36 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             });
             return None;
         };
-        if r.vk.as_ref().is_some_and(|vk| {
+        let decommitted_img = r.vk.as_ref().and_then(|vk| {
             vk.host_decommitted
                 .load(std::sync::atomic::Ordering::Acquire)
-        }) {
-            return None;
-        }
+                .then(|| vk.texture())
+        });
         let layout = r.shape.as_ref().and_then(|s| s.layout.clone());
-        Some((layout, l.memory, l.size))
+        Some((layout, l.memory, l.size, decommitted_img))
     })?;
-    let (Some(layout), memory, size) = got else {
+    let (Some(layout), memory, size, decommitted_img) = got else {
         premise(Premise::NotRead, || {
             format!("level {level} of loaded handle {handle:#x}: no console layout")
         });
         return None;
     };
+    if let Some(cur) = decommitted_img {
+        let image = super::super::global()
+            .card
+            .get()
+            .and_then(|card| readback_level_from_card(&**card, &cur, &layout, level));
+        if image.is_none() {
+            premise(Premise::NotRead, || {
+                format!(
+                    "level {level} of decommitted loaded handle {handle:#x}: GPU readback failed"
+                )
+            });
+        } else {
+            LEVEL_IMAGES.fetch_add(1, Relaxed);
+        }
+        return image;
+    }
     if memory == 0 || size < layout.size {
         premise(Premise::NotRead, || {
             format!(

@@ -2,7 +2,10 @@
 
 use std::path::PathBuf;
 
-use super::{ALL_SITES, BUILD, Enabled};
+use super::{
+    ALL_SITES, BUILD, Enabled, LARGE_PAGES_MIN_PHYS_BYTES, SITE_SLOT5_ALLOC,
+    slot5_wants_large_pages,
+};
 
 fn retail_exe() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("VICTORY_TITLE_EXE") {
@@ -64,10 +67,38 @@ fn every_hybrid_cpu_heap_site_matches_retail_title() {
 fn enabled_defaults_on_and_honours_umbrella() {
     let e = Enabled {
         slot4_first_use: true,
+        slot5: true,
         streaming_cpu_heap: true,
         audio_cpu_buffers: true,
         scratch_heap: true,
         fxdb_buffer: true,
     };
-    assert!(e.slot4_first_use && e.scratch_heap && e.fxdb_buffer);
+    assert!(e.slot4_first_use && e.slot5 && e.scratch_heap && e.fxdb_buffer);
+}
+
+#[test]
+fn slot5_call_site_targets_xmem_virtual_alloc() {
+    assert!(ALL_SITES.iter().any(|s| s.rva == SITE_SLOT5_ALLOC.rva));
+    assert_eq!(SITE_SLOT5_ALLOC.bytes[0], 0xe8);
+    let rel = i32::from_le_bytes(SITE_SLOT5_ALLOC.bytes[1..5].try_into().unwrap()) as isize;
+    let target = (SITE_SLOT5_ALLOC.rva as isize + 5 + rel) as usize;
+    assert_eq!(
+        target, 0x5f3_fcc0,
+        "slot5 call must target XMemVirtualAlloc"
+    );
+}
+
+#[test]
+fn slot5_large_pages_policy_is_ram_and_switch_aware() {
+    const GIB: u64 = 1 << 30;
+    assert!(!slot5_wants_large_pages(0, true));
+    assert!(!slot5_wants_large_pages(16 * GIB, true));
+    assert!(slot5_wants_large_pages(LARGE_PAGES_MIN_PHYS_BYTES, true));
+    // Nominal 24 GiB machine with firmware reservation (~23.5 GiB reported).
+    assert!(slot5_wants_large_pages(23 * GIB + 512 * (1 << 20), true));
+    assert!(slot5_wants_large_pages(32 * GIB, true));
+    assert!(slot5_wants_large_pages(64 * GIB, true));
+    // VICTORY_TITLE_LARGE_PAGES=0 disables 2 MiB pages regardless of RAM.
+    assert!(!slot5_wants_large_pages(32 * GIB, false));
+    assert!(!slot5_wants_large_pages(64 * GIB, false));
 }

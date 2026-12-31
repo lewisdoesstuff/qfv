@@ -185,11 +185,41 @@ fn make(size: usize, parameter: &mut MEM_EXTENDED_PARAMETER) -> Result<*mut c_vo
 /// console's pools of other sizes are made when asked for, as ever, and these
 /// go back unused.)
 const EARLY: [usize; 3] = [1172 * MIB, 596 * MIB, 32 * MIB];
+/// `slot5` (`0x1e1_d288`) pool size: omitted from [`EARLY`] when Layer B1
+/// manages `slot5` off `xmem` or on `< 24 GiB` RAM PCs.
+const SLOT5_EARLY_SIZE: usize = 596 * MIB;
+/// Minimum reported `ullTotalPhys` to pre-lock `slot5` in `EARLY` (22 GiB
+/// catches nominal 24 GB PCs with firmware reservations while excluding
+/// ≤16 GB systems).
+const LARGE_PAGES_MIN_PHYS_BYTES: u64 = 22 << 30;
 /// How long a pool nobody asked for is held. It is locked memory.
 const EARLY_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 /// Where they may lie, first and last address: below the window that the
 /// title's placeholders must find room in (`[2^34, 2^37)`), else above it.
 const EARLY_AT: [(usize, usize); 2] = [(1 << 32, (1 << 34) - 1), (1 << 37, (1 << 40) - 1)];
+
+fn total_phys_bytes() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: `MEMORYSTATUSEX` is plain-old-data with `dwLength` set to its size.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+        m.ullTotalPhys
+    } else {
+        0
+    }
+}
+
+/// Filters [`EARLY`] so `596 MiB` (`slot5`) is never pre-locked for 30 s when
+/// `hybrid_cpu_heaps` manages `slot5` off `xmem` or on `< 24 GiB` RAM PCs.
+fn early_sizes_for(slot5_active: bool, total_phys_bytes: u64) -> Vec<usize> {
+    let skip_slot5 = slot5_active || total_phys_bytes < LARGE_PAGES_MIN_PHYS_BYTES;
+    EARLY
+        .iter()
+        .copied()
+        .filter(|&size| !(skip_slot5 && size == SLOT5_EARLY_SIZE))
+        .collect()
+}
 
 /// Pools in large pages that the title has not asked for yet, `(base, size)`.
 #[derive(Default)]
@@ -234,8 +264,11 @@ fn take_early() {
             return;
         }
         let began = std::time::Instant::now();
+        let slot5_active = victory_loader::hybrid_cpu_heaps::slot5_active();
+        let total_phys = total_phys_bytes();
+        let sizes = early_sizes_for(slot5_active, total_phys);
         let mut held = held_early();
-        held.fill(&EARLY, |size, (lowest, highest)| {
+        held.fill(&sizes, |size, (lowest, highest)| {
             let mut requirements = MEM_ADDRESS_REQUIREMENTS {
                 LowestStartingAddress: lowest as *mut c_void,
                 HighestEndingAddress: highest as *mut c_void,
@@ -593,5 +626,22 @@ mod tests {
         assert!(!fits(2 * MIB, kind, 2));
         assert!(!fits(2 * MIB, MEM_RESERVE | MEM_COMMIT, 4));
         assert!(!fits(0, kind, 4));
+    }
+
+    #[test]
+    fn early_sizes_omit_slot5_when_active_or_low_ram() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(early_sizes_for(true, 32 * GIB), vec![1172 * MIB, 32 * MIB]);
+        assert_eq!(early_sizes_for(true, 64 * GIB), vec![1172 * MIB, 32 * MIB]);
+        assert_eq!(early_sizes_for(false, 0), vec![1172 * MIB, 32 * MIB]);
+        assert_eq!(early_sizes_for(false, 16 * GIB), vec![1172 * MIB, 32 * MIB]);
+        assert_eq!(
+            early_sizes_for(false, LARGE_PAGES_MIN_PHYS_BYTES),
+            vec![1172 * MIB, 596 * MIB, 32 * MIB]
+        );
+        assert_eq!(
+            early_sizes_for(false, 32 * GIB),
+            vec![1172 * MIB, 596 * MIB, 32 * MIB]
+        );
     }
 }
