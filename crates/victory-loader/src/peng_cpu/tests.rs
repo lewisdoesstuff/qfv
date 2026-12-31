@@ -158,6 +158,37 @@ fn every_peng_cpu_site_matches_retail_title() {
             .expect("job_wakes wake_for");
             patch::check_bytes(base, size, job_wakes::TAKE_RVA, &job_wakes::TAKE_BYTES)
                 .expect("job_wakes take");
+
+            // entity_prefetch
+            patch::check_bytes(
+                base,
+                size,
+                entity_prefetch::LOOP_RVA,
+                &entity_prefetch::LOOP_BYTES,
+            )
+            .expect("entity_prefetch loop");
+            patch::check_bytes(
+                base,
+                size,
+                entity_prefetch::FILTER_RVA,
+                &entity_prefetch::FILTER_BYTES,
+            )
+            .expect("entity_prefetch filter");
         }
     }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn entity_prefetch_trampoline_branch_targets_match() {
+    let p = &entity_prefetch::TRAMPOLINE_PREFIX;
+    // jbe rel8 at 14..16 must jump to end of prefix (38).
+    assert_eq!(p[14], 0x76);
+    assert_eq!(16 + p[15] as usize, p.len());
+    // jz rel8 at 25..27 must jump to pop rcx at 37.
+    assert_eq!(p[25], 0x74);
+    assert_eq!(27 + p[26] as usize, 37);
+    assert_eq!(p[37], 0x59);
+    // REX.W | REX.X prefix for `[rax + r13*8 + 0x20]`.
+    assert_eq!(p[17], 0x4A);
 }

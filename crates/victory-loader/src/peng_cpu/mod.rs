@@ -17,12 +17,16 @@
 //! - `VICTORY_PENG_SIM=0` leaves batched simulation updates/links/ranges out.
 //! - `VICTORY_PENG_WAKES=0` leaves chained worker waking out (`VICTORY_PENG_WAKES_MAX`,
 //!   default `2`, caps wakes per call).
+//! - `VICTORY_PENG_ENTITY_PREFETCH=0` leaves the uProf-guided `0x227A3B0`
+//!   entity-pointer `prefetcht0` patch out.
 //!
 //! Existing `spin_fixes` (`+0x4B40` TTAS lock, `+0x4D9_DA60` MPMC pop pause) live
 //! in `crate::spin_fixes` and are NOT duplicated here.
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod dependencies;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod entity_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod job_wakes;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -67,6 +71,7 @@ pub struct Enabled {
     pub visibility: bool,
     pub sim: bool,
     pub wakes: bool,
+    pub entity_prefetch: bool,
 }
 
 impl Enabled {
@@ -86,6 +91,7 @@ impl Enabled {
             visibility: switch_on("VICTORY_PENG_VISIBILITY", true),
             sim: switch_on("VICTORY_PENG_SIM", true),
             wakes: switch_on("VICTORY_PENG_WAKES", true),
+            entity_prefetch: switch_on("VICTORY_PENG_ENTITY_PREFETCH", true),
         })
     }
 }
@@ -196,6 +202,15 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 installed.push("stream");
             } else {
                 skipped.push("stream");
+            }
+        }
+        if enabled.entity_prefetch {
+            match entity_prefetch::install(base, size, &mut arena) {
+                Ok(()) => installed.push("entity_prefetch"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu entity_prefetch: skipped");
+                    skipped.push("entity_prefetch");
+                }
             }
         }
     }
