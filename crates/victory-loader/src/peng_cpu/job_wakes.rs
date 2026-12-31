@@ -114,6 +114,13 @@ impl Queue {
                 at = self.taken.load(Acquire);
                 continue;
             }
+            // Start loading `jobs[place]` (8 KiB away) while the CAS runs.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    self.jobs[place].as_ptr().cast(),
+                );
+            }
             match self.taken.compare_exchange(at, next, SeqCst, Acquire) {
                 Ok(_) => {
                     let job = self.jobs[place].load(Acquire);
@@ -175,6 +182,15 @@ impl Group {
         for i in (0..=self.last.load(Relaxed) as isize).rev() {
             // SAFETY: title's queue array, `last` is last valid index.
             let queue = unsafe { &*queues.offset(i) };
+            // Prefetch next queue's `put`/`taken` line (24 KiB stride).
+            #[cfg(target_arch = "x86_64")]
+            if i > 0 {
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                        queues.offset(i - 1).cast(),
+                    );
+                }
+            }
             if queue.put.load(Relaxed) == queue.taken.load(Relaxed) {
                 continue;
             }

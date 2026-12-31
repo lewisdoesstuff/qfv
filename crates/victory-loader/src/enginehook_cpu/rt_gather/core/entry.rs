@@ -36,7 +36,7 @@ pub mod rec {
 /// Kinds whose bit is set here are "built" kinds (4, 10, 15, 16, 17).
 pub const BUILT_KINDS: u32 = 0x38410;
 /// Kinds up to 10h with a bit here need their own flag to be walked.
-const FLAGGED_KINDS: u32 = 0x12002;
+pub(crate) const FLAGGED_KINDS: u32 = 0x12002;
 
 /// An arm of the walk that is not written again yet. The comparison counts
 /// the entity under this name and leaves it out.

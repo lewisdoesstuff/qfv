@@ -14,9 +14,8 @@
 //! same tests the look makes before it reads through it, and never past
 //! a record without an entity, where the walk ends.
 
-use crate::enginehook_cpu::rt_gather::core::entry::{ent, reads_model};
+use crate::enginehook_cpu::rt_gather::core::entry::{FLAGGED_KINDS, ent};
 use crate::enginehook_cpu::rt_gather::core::mem::Memory;
-use crate::enginehook_cpu::rt_gather::core::walk::record;
 
 /// The records of a group: fewer than the requests one core keeps open
 /// (some 24 lines), so that a pass's requests are all under way before
@@ -48,37 +47,44 @@ const PIECE_LINE: u64 = 0x30;
 /// nothing.
 const PIECES_ASKED: u64 = 4;
 
-/// The model's list of pieces, when the look of `entity` reads it: 0
-/// when it does not or there is none.
-#[inline(always)]
-fn list<M: Memory>(m: &M, frame: u32, entity: u64) -> u64 {
-    if !reads_model(m, frame, entity) {
-        return 0;
-    }
-    m.u64(m.u64(entity + ent::MODEL) + PARTS)
-}
-
 /// The passes over the records `from..to` of the walk's order (at most
 /// [`GROUP`] of them). `false`: one of them has no entity, the walk
 /// ends there and no record after it is the walk's.
 pub fn group<M: Memory>(m: &M, s: u64, frame: u32, from: u32, to: u32) -> bool {
     let mut entities = [0u64; GROUP as usize];
+    let mut models = [0u64; GROUP as usize];
     let mut lists = [0u64; GROUP as usize];
+    let mut vectors = [0u64; GROUP as usize];
     let mut whole = true;
-    // The entities' heads. The list's records are in a row.
+    // The entities' heads. Hoist the two scene list headers instead of
+    // re-reading them on every record.
+    let end = to.min(from.saturating_add(GROUP));
     let mut n = 0;
-    for i in from..to.min(from.saturating_add(GROUP)) {
-        let entity = m.u64(record(m, s, i));
-        if entity == 0 {
-            whole = false;
-            break;
+    if from < end {
+        let first_len = m.u32(s + 0xAC);
+        let base0 = if from < first_len { m.u64(s + 0xB0) } else { 0 };
+        let mut base1 = 0u64;
+        for i in from..end {
+            let rec = if i < first_len {
+                base0 + u64::from(i) * 0x18
+            } else {
+                if base1 == 0 {
+                    base1 = m.u64(s + 0xA0);
+                }
+                base1 + u64::from(i - first_len) * 0x18
+            };
+            let entity = m.u64(rec);
+            if entity == 0 {
+                whole = false;
+                break;
+            }
+            m.ask(entity + HEAD_LINE);
+            entities[n] = entity;
+            n += 1;
         }
-        m.ask(entity + HEAD_LINE);
-        entities[n] = entity;
-        n += 1;
     }
     // An entity of the frame: its other lines and its model's. One that
-    // is not is done with here.
+    // is not is done with here. Save `model` so pass 3 avoids re-reading it.
     let mut kept = 0;
     for k in 0..n {
         let entity = entities[k];
@@ -87,12 +93,17 @@ pub fn group<M: Memory>(m: &M, s: u64, frame: u32, from: u32, to: u32) -> bool {
             let model = m.u64(entity + ent::MODEL);
             MODEL_LINES.iter().for_each(|line| m.ask(model + line));
             entities[kept] = entity;
+            models[kept] = model;
             kept += 1;
         }
     }
     let entities = &entities[..kept];
+    let models = &models[..kept];
     // The record beside it, the lines of its strands, its model's list.
-    for (entity, list_of) in entities.iter().zip(&mut lists) {
+    // Record strand entities in a bitmask so pass 4 skips re-reading `KIND`.
+    let mut strand_mask = 0u16;
+    for k in 0..kept {
+        let entity = entities[k];
         let other = m.u64(entity + OTHER.0);
         if other != 0 {
             m.ask(other + OTHER.1);
@@ -100,18 +111,33 @@ pub fn group<M: Memory>(m: &M, s: u64, frame: u32, from: u32, to: u32) -> bool {
         let kind = m.u8(entity + ent::KIND);
         if kind == 6 || kind == 0x1B {
             STRAND_LINES.iter().for_each(|line| m.ask(entity + line));
+            strand_mask |= 1 << k;
         }
-        *list_of = list(m, frame, *entity);
-        if *list_of != 0 {
-            m.ask(*list_of);
+        let list_of = if m.u32(entity + ent::SLOT) != u32::MAX
+            && (kind > 0x10
+                || FLAGGED_KINDS >> kind & 1 == 0
+                || m.u8(entity + ent::FLAGS_B16) & 8 != 0)
+            && !matches!(kind, 0 | 1 | 8 | 0x15 | 0x19)
+        {
+            m.u64(models[k] + PARTS)
+        } else {
+            0
+        };
+        lists[k] = list_of;
+        if list_of != 0 {
+            m.ask(list_of);
         }
     }
-    // The list's vector; a strands entity's body and own list.
-    for (entity, list_of) in entities.iter().zip(&mut lists) {
-        if *list_of != 0 {
-            m.ask(m.u64(*list_of));
+    // The list's vector (saved for pass 5); a strands entity's body and own list.
+    for k in 0..kept {
+        let list_of = lists[k];
+        if list_of != 0 {
+            let vector = m.u64(list_of);
+            vectors[k] = vector;
+            m.ask(vector);
         }
-        if matches!(m.u8(entity + ent::KIND), 6 | 0x1B) {
+        if strand_mask & (1 << k) != 0 {
+            let entity = entities[k];
             m.ask(m.u64(entity + BODY.0) + BODY.1);
             if m.u8(entity + OWN_LIST.1) & OWN_LIST.2 != 0 {
                 let strands = m.u64(entity + OWN_LIST.0);
@@ -121,10 +147,11 @@ pub fn group<M: Memory>(m: &M, s: u64, frame: u32, from: u32, to: u32) -> bool {
         }
     }
     // The pieces themselves.
-    for list_of in &lists[..kept] {
-        if *list_of != 0 {
-            let vector = m.u64(*list_of);
-            for j in 0..u64::from(m.u16(*list_of + COUNT)).min(PIECES_ASKED) {
+    for k in 0..kept {
+        let list_of = lists[k];
+        if list_of != 0 {
+            let vector = vectors[k];
+            for j in 0..u64::from(m.u16(list_of + COUNT)).min(PIECES_ASKED) {
                 m.ask(m.u64(vector + 8 * j) + PIECE_LINE);
             }
         }

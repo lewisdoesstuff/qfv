@@ -3325,7 +3325,7 @@ impl MemRelease {
                                                     .min(victory_mem::guard::UNIT as usize),
                                             )
                                         };
-                                        victory_mem::guard::prefetch_unit(nbytes);
+                                        victory_mem::guard::prefetch_unit_head_nta(nbytes);
                                     }
                                 }
                                 if base == 0 {

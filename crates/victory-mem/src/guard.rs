@@ -1411,14 +1411,13 @@ unsafe fn hash_unit_vaes(unit: &[u8]) -> u64 {
         let (mut a, mut b, mut c, mut d) = (k0, k1, k2, k3);
         let mut p = unit.as_ptr();
         let end = p.add(unit.len());
-        // Intra-unit NTA prefetch 512 B ahead hides L1/L2 miss latency on
-        // scattered 4 KiB pages without evicting the Subrender threads' hot
-        // working set from the 32 MB L3 (5600X microbench: +30.8% 1t, +5% 4t
-        // paired with NTA run-head prefetch in `hot_prejudge`).
-        let pf_end = if unit.len() > 512 { end.sub(512) } else { p };
+        // Intra-unit NTA prefetch 1024 B ahead (8× 128 B iterations) hides
+        // L2/L3/DRAM miss latency on scattered 4 KiB pages without evicting
+        // the Subrender threads' hot working set from the 32 MB L3.
+        let pf_end = if unit.len() > 1024 { end.sub(1024) } else { p };
         while p < pf_end {
-            _mm_prefetch::<_MM_HINT_NTA>(p.add(512).cast());
-            _mm_prefetch::<_MM_HINT_NTA>(p.add(576).cast());
+            _mm_prefetch::<_MM_HINT_NTA>(p.add(1024).cast());
+            _mm_prefetch::<_MM_HINT_NTA>(p.add(1088).cast());
             a = _mm256_aesenc_epi128(a, _mm256_loadu_si256(p.cast()));
             b = _mm256_aesenc_epi128(b, _mm256_loadu_si256(p.add(32).cast()));
             c = _mm256_aesenc_epi128(c, _mm256_loadu_si256(p.add(64).cast()));
@@ -1572,6 +1571,42 @@ pub fn prefetch_unit(bytes: &[u8]) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = bytes;
+}
+
+/// Prefetches only the first 512 B (8 cache lines) of a 4 KiB unit using
+/// `_MM_HINT_NTA` so the next unit's head overlaps with hashing the current
+/// unit without evicting the current unit from L1D or polluting L3 (unlike
+/// full-4 KiB `T0` [`prefetch_unit`]). Default on; `VICTORY_VK_HASH_NTA_PF=0` off.
+#[inline]
+pub fn prefetch_unit_head_nta(bytes: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !hash_nta_pf_on() {
+            return;
+        }
+        let n = bytes.len().min(512);
+        let p = bytes.as_ptr();
+        let mut i = 0;
+        while i < n {
+            // SAFETY: a prefetch is a hint: it reads nothing architecturally
+            // and never faults; the address is inside `bytes`.
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_NTA }>(
+                    p.add(i).cast(),
+                );
+            }
+            i += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = bytes;
+}
+
+/// [`prefetch_unit_head_nta`]'s switch (`VICTORY_VK_HASH_NTA_PF`, default on; `=0` off).
+pub fn hash_nta_pf_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_HASH_NTA_PF").map_or(true, |v| v.trim() != "0"))
 }
 
 /// [`prefetch_unit`]'s switch (`VICTORY_VK_HASH_PREFETCH=1`, default off:
@@ -2864,8 +2899,8 @@ impl GuardTable {
         for u in first..end {
             let s = (u * unit - off) as usize;
             if u + 1 < end {
-                // The next unit loads while this one hashes.
-                prefetch_unit(&bytes[s + UNIT as usize..s + 2 * UNIT as usize]);
+                // The next unit's head loads (NTA) while this one hashes.
+                prefetch_unit_head_nta(&bytes[s + UNIT as usize..s + 2 * UNIT as usize]);
             }
             hashes[u as usize] = hash_unit(&bytes[s..s + UNIT as usize]);
         }
@@ -3210,8 +3245,8 @@ impl GuardTable {
         for u in first..end {
             let s = (u * unit - off) as usize;
             if u + 1 < end {
-                // The next unit loads while this one hashes.
-                prefetch_unit(&bytes[s + UNIT as usize..s + 2 * UNIT as usize]);
+                // The next unit's head loads (NTA) while this one hashes.
+                prefetch_unit_head_nta(&bytes[s + UNIT as usize..s + 2 * UNIT as usize]);
             }
             hashes[u as usize] = hash_unit(&bytes[s..s + UNIT as usize]);
         }

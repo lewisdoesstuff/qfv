@@ -35,6 +35,9 @@ fn claim(group: &Ranges, width: u32) -> (u32, u32) {
     let mut first = group.next.load(Ordering::Relaxed);
     loop {
         let left = group.pieces.saturating_sub(first);
+        if left == 0 {
+            return (first, 0);
+        }
         let n = width.min(left / 16);
         if n <= 1 {
             let first = group.next.fetch_add(1, Ordering::SeqCst);
