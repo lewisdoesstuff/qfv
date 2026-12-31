@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use victory_mem::{GpuEpoch, PhysPage, SectionId};
@@ -338,6 +338,10 @@ impl AllocState {
                 } else {
                     ((1u64 << take) - 1) << b
                 };
+                // Pin the run as occupied in `slots_64k` while `VirtualFree(MEM_DECOMMIT)`
+                // runs outside `slab.alloc` so a concurrent `alloc()` cannot hand out
+                // these pages and get decommitted underneath a live allocation.
+                self.slots_64k[w] |= clear_mask;
                 self.committed_64k[w] &= !clear_mask;
                 m &= !clear_mask;
                 match run_start {
@@ -359,6 +363,22 @@ impl AllocState {
             runs.push((s, run_len));
         }
         (runs, total)
+    }
+
+    /// Releases runs previously pinned by `take_free_committed_runs` once
+    /// `VirtualFree(MEM_DECOMMIT)` has finished. Any run whose decommit failed
+    /// (`!ok`) has its `committed_64k` bits restored before being unpinned.
+    fn finish_trim_runs(&mut self, results: &[(usize, usize, bool)]) {
+        for &(run_start, run_len, ok) in results {
+            if !ok {
+                self.set_64k_committed(run_start, run_len, true);
+            }
+            self.set_64k_run(run_start, run_len, false);
+            let word = run_start / 64;
+            if word < self.hint_64k {
+                self.hint_64k = word;
+            }
+        }
     }
 
     fn is_64k_run_free(&self, start_64k: usize, count_64k: usize) -> bool {
@@ -591,6 +611,10 @@ struct Slab {
     /// `true` while a VEH fault has `MEM_COMMIT`ed the page and is executing
     /// `copy_back_page` (tells `XPageBytes::with` to expose the committed VA).
     hydrating_64k: Box<[AtomicBool]>,
+    /// `true` while OS memory for the 64 KiB page is actually committed
+    /// (`VirtualAlloc(MEM_COMMIT)` succeeded and `VirtualFree(MEM_DECOMMIT)`
+    /// has not started). Checked by `page_bytes_ptr` under `DECOMMIT_LOCK`.
+    os_committed_64k: Box<[AtomicBool]>,
 }
 
 impl Slab {
@@ -623,12 +647,26 @@ impl Slab {
                 .map(|_| AtomicBool::new(false))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            os_committed_64k: (0..PAGES_64K_PER_SLAB)
+                .map(|_| AtomicBool::new(false))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
         }
     }
 }
 
 static SLABS: LazyLock<Mutex<Vec<&'static Slab>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static GROW_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes `VirtualFree(..., MEM_DECOMMIT)` (write lock, rare: <= 4 Hz)
+/// against `XPageBytes::with` / `XPageBytes::read` (read lock) so no CPU
+/// hash/copy can ever race with a concurrent page decommit. Never nested with
+/// `slab.alloc`, `SLABS`, or `victory-mem` locks.
+static DECOMMIT_LOCK: RwLock<()> = RwLock::new(());
+
+#[inline]
+pub(crate) fn read_guard() -> RwLockReadGuard<'static, ()> {
+    DECOMMIT_LOCK.read().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Lock-free slab lookup by `SectionId` (never takes `SLABS` or `GROW_LOCK`).
 #[inline]
@@ -989,9 +1027,17 @@ fn try_decommit_page(page: PhysPage) -> bool {
         return false;
     }
     let page_va = slab.base + p64 * PAGE_64K;
-    // SAFETY: whole 64 KiB page inside our private `VirtualAlloc2` slab,
-    // verified ready and serialized by `in_flight`.
-    let ok = unsafe { VirtualFree(page_va as *mut c_void, PAGE_64K, MEM_DECOMMIT) != 0 };
+    let ok = {
+        let _write = DECOMMIT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        slab.os_committed_64k[p64].store(false, Ordering::Release);
+        // SAFETY: whole 64 KiB page inside our private `VirtualAlloc2` slab,
+        // verified ready and serialized by `in_flight` and `DECOMMIT_LOCK`.
+        let ok = unsafe { VirtualFree(page_va as *mut c_void, PAGE_64K, MEM_DECOMMIT) != 0 };
+        if !ok {
+            slab.os_committed_64k[p64].store(true, Ordering::Release);
+        }
+        ok
+    };
     if !ok {
         slab.decommitted_4k[p64].store(0, Ordering::Release);
         slab.decommitted_kind[p64].store(0, Ordering::Release);
@@ -1053,19 +1099,33 @@ fn trim_free_committed_cushion() {
         if taken == 0 {
             continue;
         }
-        for (run_start, run_len) in runs {
-            let va = slab.base + run_start * PAGE_64K;
-            let bytes = run_len * PAGE_64K;
-            // SAFETY: pages are free in `slots_64k`, unmapped from `victory-mem`,
-            // and their unmap GPU epoch has completed.
-            let ok = unsafe { VirtualFree(va as *mut c_void, bytes, MEM_DECOMMIT) != 0 };
-            GEOM_VA_DECOMMITS.fetch_add(1, Ordering::Relaxed);
-            if !ok {
-                let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
-                a.set_64k_committed(run_start, run_len, true);
-            } else {
-                sub_atomic(&FREE_COMMITTED_PAGES, run_len as u64);
+        let mut results = Vec::with_capacity(runs.len());
+        {
+            let _write = DECOMMIT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+            for &(run_start, run_len) in &runs {
+                for p64 in run_start..run_start + run_len {
+                    slab.os_committed_64k[p64].store(false, Ordering::Release);
+                }
+                let va = slab.base + run_start * PAGE_64K;
+                let bytes = run_len * PAGE_64K;
+                // SAFETY: pages are pinned in `slots_64k`, unmapped from
+                // `victory-mem`, their unmap GPU epoch has completed, and
+                // `DECOMMIT_LOCK` excludes `XPageBytes` readers.
+                let ok = unsafe { VirtualFree(va as *mut c_void, bytes, MEM_DECOMMIT) != 0 };
+                GEOM_VA_DECOMMITS.fetch_add(1, Ordering::Relaxed);
+                if !ok {
+                    for p64 in run_start..run_start + run_len {
+                        slab.os_committed_64k[p64].store(true, Ordering::Release);
+                    }
+                } else {
+                    sub_atomic(&FREE_COMMITTED_PAGES, run_len as u64);
+                }
+                results.push((run_start, run_len, ok));
             }
+        }
+        {
+            let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+            a.finish_trim_runs(&results);
         }
         need = need.saturating_sub(taken);
     }
@@ -1234,6 +1294,9 @@ pub(crate) fn alloc(size: usize) -> *mut c_void {
             }
             let _ = a.free_chunk_64k(start_64k);
             return std::ptr::null_mut();
+        }
+        for p64 in r_start..r_start + r_len {
+            slab.os_committed_64k[p64].store(true, Ordering::Release);
         }
     }
     let pages: Vec<(usize, PhysPage)> = (start_64k..start_64k + count_64k)
@@ -1450,6 +1513,7 @@ pub(crate) fn on_fault(page: PhysPage, addr: usize, write: bool) -> FaultAction 
         let committed =
             unsafe { VirtualAlloc(page_va as *mut c_void, PAGE_64K, MEM_COMMIT, PAGE_READWRITE) };
         if !committed.is_null() {
+            slab.os_committed_64k[p64].store(true, Ordering::Release);
             GEOM_TEX_RECOMMIT.fetch_add(1, Ordering::Relaxed);
             true
         } else {
@@ -1461,6 +1525,7 @@ pub(crate) fn on_fault(page: PhysPage, addr: usize, write: bool) -> FaultAction 
         let committed =
             unsafe { VirtualAlloc(page_va as *mut c_void, PAGE_64K, MEM_COMMIT, PAGE_READWRITE) };
         if !committed.is_null() {
+            slab.os_committed_64k[p64].store(true, Ordering::Release);
             slab.hydrating_64k[p64].store(true, Ordering::Release);
             let copied = engine::attached_engine()
                 .is_some_and(|eng| eng.copy_back_page(page, GpuEpoch([0; 3])));
@@ -1626,6 +1691,9 @@ pub(crate) fn page_bytes_ptr(page: PhysPage) -> Option<NonNull<u8>> {
     let slab = slab_of(page.section)?;
     let p64 = page.page as usize;
     if p64 >= PAGES_64K_PER_SLAB {
+        return None;
+    }
+    if !slab.os_committed_64k[p64].load(Ordering::Acquire) {
         return None;
     }
     if slab.decommitted_4k[p64].load(Ordering::Acquire) != 0
@@ -1858,5 +1926,28 @@ mod tests {
         slab.decommitted_4k[0].store(0, Ordering::Release);
         assert_eq!(slab.decommitted_4k[0].load(Ordering::Acquire), 0);
         unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn trim_pins_slots_against_concurrent_alloc() {
+        let mut a = AllocState::new();
+        let (s0, n0) = a.alloc_64k(32).expect("alloc 2x64k");
+        assert_eq!((s0, n0), (0, 2));
+        let (uncommitted, reused) = a.take_uncommitted_runs(s0, n0);
+        assert_eq!(uncommitted, vec![(0, 2)]);
+        assert_eq!(reused, 0);
+        assert_eq!(a.free_range_64k(s0, n0), Some(2));
+        // Trim takes pages 0..2 and MUST pin them in `slots_64k` until `finish_trim_runs`.
+        let (runs, taken) = a.take_free_committed_runs(2, |_| true);
+        assert_eq!(runs, vec![(0, 2)]);
+        assert_eq!(taken, 2);
+        // A concurrent `alloc_64k` must NOT receive pages 0 or 1 while trim is in flight.
+        let (s1, n1) = a.alloc_64k(16).expect("alloc while trim in flight");
+        assert!(s1 >= 2, "alloc collided with in-flight trim: got {s1}");
+        assert_eq!(n1, 1);
+        // Once trim completes, pages 0..2 become allocatable again.
+        a.finish_trim_runs(&[(0, 2, true)]);
+        let (s2, n2) = a.alloc_64k(32).expect("alloc after trim finished");
+        assert_eq!((s2, n2), (0, 2));
     }
 }

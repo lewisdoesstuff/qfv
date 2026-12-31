@@ -1015,6 +1015,7 @@ impl PageBytes for XPageBytes {
         // Wave 33: `pages` is sorted by `(section, page)` and comes from only a
         // handful of sections. Deduplicate `Section` lookups & `Arc` upgrades
         // per unique section instead of doing 5,000+ HashMap/Arc/bury ops!
+        let mut has_hybrid = false;
         let mut unique_secs: Vec<(u32, Option<(Arc<Section>, usize)>)> = Vec::with_capacity(8);
         {
             let known = at_ceiling(sections);
@@ -1022,6 +1023,7 @@ impl PageBytes for XPageBytes {
             for p in pages {
                 let sid = p.section.0;
                 if super::hybrid_geom::is_hybrid_section(p.section) {
+                    has_hybrid = true;
                     continue;
                 }
                 if sid != last_id {
@@ -1036,6 +1038,7 @@ impl PageBytes for XPageBytes {
                 }
             }
         }
+        let _hybrid_read = has_hybrid.then(super::hybrid_geom::read_guard);
         let mut bytes: Vec<Option<NonNull<u8>>> = Vec::with_capacity(pages.len());
         // Wave 28B (`victory_mem::w28b`): each run of pages of one section
         // checks (and commits) them under one hold of its committed set.
@@ -1137,6 +1140,7 @@ impl PageBytes for XPageBytes {
     /// submitter's lock): the same section view as `with`.
     fn read(&self, page: PhysPage, offset: usize, out: &mut [u8]) -> bool {
         if super::hybrid_geom::is_hybrid_section(page.section) {
+            let _hybrid_read = super::hybrid_geom::read_guard();
             let Some(ptr) = super::hybrid_geom::page_bytes_ptr(page) else {
                 return false;
             };
