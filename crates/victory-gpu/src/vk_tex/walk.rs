@@ -184,6 +184,22 @@ pub(super) fn tex_par_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_PAR").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `VICTORY_VK_TEX_PARK_HOMELESS` (on; `=0` off): subresources whose source
+/// currently has no home inside the page table window (`SourceAt::Homeless`)
+/// are parked in `Table::homeless` instead of spinning in `Table::pending` on
+/// every release hook call. They wake immediately on a dirty mark or when the
+/// periodic recheck (`HOMELESS_RECHECK_FRAMES`) sees their source homed again.
+pub(super) fn park_homeless_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PARK_HOMELESS_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    crate::toggled!("VICTORY_VK_TEX_PARK_HOMELESS", on)
+}
+
+/// Frames between periodic rechecks of `Table::homeless`.
+pub(super) const HOMELESS_RECHECK_FRAMES: u32 = 60;
+
 /// `VICTORY_VK_TEX_PAR_THREADS` (default from the host's topology, 6 on a
 /// 12-thread CPU: `victory_mem::cpu`): threads preparing a batch.
 pub(super) fn tex_par_threads() -> usize {

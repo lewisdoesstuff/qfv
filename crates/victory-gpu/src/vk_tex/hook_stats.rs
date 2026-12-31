@@ -15,6 +15,9 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// A test's choice of walk (`None`: the env's).
     pub(super) static TEX_PAR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice of `VICTORY_VK_TEX_PARK_HOMELESS` (`None`: the env's).
+    pub(super) static PARK_HOMELESS_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
     pub(super) static TEX_PAR_THREADS_TEST: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     pub(super) static TEX_PAR_BEGIN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -100,6 +103,10 @@ pub(super) struct TexHookStats {
     /// textures they left waiting.
     pub(super) budget_stops: AtomicU64,
     pub(super) budget_deferred: AtomicU64,
+    /// `VICTORY_VK_TEX_PARK_HOMELESS`: textures parked into `Table::homeless`
+    /// this split, and woken from it (by dirty mark or periodic recheck).
+    pub(super) homeless_parked: AtomicU64,
+    pub(super) homeless_woken: AtomicU64,
     last_ms: AtomicU64,
     pub(super) hot: OnceLock<Mutex<HashMap<u32, HotTex>>>,
 }
@@ -208,6 +215,8 @@ pub(super) static TEX_HOOK_STATS: TexHookStats = TexHookStats {
     wc_unnest: AtomicU64::new(0),
     budget_stops: AtomicU64::new(0),
     budget_deferred: AtomicU64::new(0),
+    homeless_parked: AtomicU64::new(0),
+    homeless_woken: AtomicU64::new(0),
     last_ms: AtomicU64::new(0),
     hot: OnceLock::new(),
 };
@@ -314,6 +323,8 @@ impl TexHookStats {
         let wc_unnest_n = self.wc_unnest.swap(0, Relaxed);
         let budget_stops = self.budget_stops.swap(0, Relaxed);
         let budget_deferred = self.budget_deferred.swap(0, Relaxed);
+        let homeless_parked = self.homeless_parked.swap(0, Relaxed);
+        let homeless_woken = self.homeless_woken.swap(0, Relaxed);
         let (imp_cached, imp_uncached, imp_live) = victory_vk::mem::host_import::uncached_counts();
         let eager = &global().eager;
         let eager_now = [
@@ -454,6 +465,7 @@ impl TexHookStats {
             hold = coalesce_hold_on(),
             budget_us = tex_budget_us(),
             budget_defer = %format_args!("{budget_stops}/{budget_deferred}"),
+            homeless = %format_args!("park={}/parked={homeless_parked}/woken={homeless_woken}", park_homeless_on()),
             prep_split = %victory_vk::tex::take_prep_split_report(),
             top = %top_str.join(" "),
             "vk tex_hook 10s split"

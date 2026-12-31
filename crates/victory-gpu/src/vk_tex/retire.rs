@@ -450,6 +450,9 @@ impl Textures {
                 if let Some(h) = table.held.remove(&id) {
                     backlog.get_or_insert_with(BTreeSet::new).extend(h);
                 }
+                if let Some(h) = table.homeless.remove(&id) {
+                    backlog.get_or_insert_with(BTreeSet::new).extend(h);
+                }
                 self.fast_shard(&key)
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
