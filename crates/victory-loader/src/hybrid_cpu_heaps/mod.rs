@@ -20,7 +20,7 @@
 //!
 //! **Switches (all default ON; `=0` off):**
 //! - `VICTORY_HYBRID_CPU_HEAPS=0`: disable all Layer B1 hooks.
-//! - `VICTORY_HYBRID_SLOT4_FIRST_USE=0`: leave slot 4 (596 MiB) on `xmem`.
+//! - `VICTORY_HYBRID_SLOT4_FIRST_USE=0`: leave slot 4 (563 MiB) on `xmem`.
 //! - `VICTORY_HYBRID_STREAMING_CPU_HEAP=0`: leave the 20 MiB streaming CPU heap
 //!   on `xmem`.
 //! - `VICTORY_HYBRID_AUDIO_CPU_BUFFERS=0`: leave the 13 MiB audio CPU buffers
@@ -35,12 +35,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Retail `1.0.2.1` executable BLAKE3 prefix (same as `title_hooks::BUILD`).
 pub const BUILD: &str = "b99f876b74d4a77f";
 
-/// Whether the slot 4 (596 MiB) first-use hook was installed this run.
-/// `victory-hle::modules::xmem::large` checks this to skip pre-allocating the
-/// 596 MiB early locked large-page pool.
+/// Whether the slot 4 (563 MiB) first-use hook was installed this run.
 static SLOT4_FIRST_USE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Returns `true` if slot 4 (596 MiB) is managed by Layer B1's first-use hook.
+/// Returns `true` if slot 4 (563 MiB) is managed by Layer B1's first-use hook.
 pub fn slot4_first_use_active() -> bool {
     SLOT4_FIRST_USE_ACTIVE.load(Ordering::Acquire)
 }
@@ -641,7 +639,7 @@ mod imp {
                     ) {
                         (Ok(()), Ok(())) => {
                             super::SLOT4_FIRST_USE_ACTIVE.store(true, Ordering::Release);
-                            installed.push("slot4-first-use(596MiB)");
+                            installed.push("slot4-first-use(563MiB)");
                         }
                         (r1, r2) => {
                             tracing::warn!(?r1, ?r2, "hybrid_cpu_heaps: slot4 patch failed");
