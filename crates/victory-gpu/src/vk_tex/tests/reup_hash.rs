@@ -1043,3 +1043,66 @@ fn changed_stripes_are_counted_against_the_last_upload() {
     assert_eq!(up(&[(0, &[1, 9]), (1, &[4])]), (0, 2));
     assert_eq!(up(&[(0, &[2, 8]), (1, &[4])]), (2, 3));
 }
+
+/// A tiled subresource's source size (`src.subresources[s].1`) can exceed
+/// its linear pixel size (`Sub::bytes()`, reported in `hash_skipped_b`).
+/// When every done subresource was skipped by hash, `finish_visit_out` must
+/// not treat the alignment padding as an upload or stamp `last_upload_frame`
+/// / `reup_count` (which would falsely coalesce a real write later in the
+/// same frame).
+#[test]
+fn all_hash_skipped_tiled_subresource_does_not_bump_reup_or_coalesce() {
+    let (t, card, a) = hashing();
+    let cur = a.texture();
+    let src_len = cur
+        .desc
+        .source
+        .as_ref()
+        .and_then(|s| s.subresources.first())
+        .map(|s| s.1)
+        .expect("source subresource 0");
+    assert!(src_len > 1);
+    // Simulate a previous upload in an earlier frame so `reup_count` is hot.
+    lock(&a.uploaded).insert(0);
+    a.reup_count.store(4, Relaxed);
+    a.last_upload_frame.store(10, Relaxed);
+
+    let item = BatchItem {
+        id: a.texture_id(),
+        t: a.clone(),
+        cur,
+        subs: vec![0],
+        dirty: true,
+        cur_frame: 42,
+        prev_hashes: Some(vec![(0, 123)]),
+        mode: Some(tex::HashMode::First),
+        narrow: Vec::new(),
+        prev_stripes: Vec::new(),
+        offered: false,
+        bypass: false,
+    };
+    let outcome = VisitOutcome {
+        up: tex::Uploaded {
+            not_done: Vec::new(),
+            ring_full: false,
+        },
+        mode: Some(tex::HashMode::First),
+        fresh_hashes: Vec::new(),
+        hash_skipped: vec![0],
+        // Strictly smaller than the tiled source length, as `Sub::bytes()` is.
+        hash_skipped_b: src_len - 1,
+        after_copy: 0,
+        fresh_stripes: Vec::new(),
+        narrow_bytes: 0,
+        narrow_full_bytes: 0,
+        part_subs: 0,
+        part_saved: 0,
+        part_dense: 0,
+    };
+    let (full, rest) = t.finish_visit_out(&*card, item, Ok(outcome));
+    assert!(!full);
+    assert!(rest.is_empty());
+    assert_eq!(a.last_upload_frame.load(Relaxed), 10);
+    assert_eq!(a.reup_count.load(Relaxed), 4);
+    assert!(!coalesces_now(&a));
+}
