@@ -247,6 +247,26 @@ pub fn run(
                 victory_gpu::streamline::renderer_refused(&why);
             }
         }
+        // Beer RR raw reflections (`VICTORY_DLSS_RR_RAW=1`, default off):
+        // full-res RT reflections without the title's spatial/temporal/SSR
+        // filtering, only when DLSS Ray Reconstruction is ready at boot.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let beer_outcome = unsafe {
+            victory_loader::beer::arm_at_boot(
+                image.base(),
+                size,
+                victory_gpu::streamline::rr_planned(),
+            )
+        };
+        if beer_outcome == victory_loader::beer::Outcome::Armed {
+            victory_gpu::streamline::on_rr_stand_down(|on| {
+                if on {
+                    victory_loader::beer::turn_raw();
+                } else {
+                    victory_loader::beer::turn_stock();
+                }
+            });
+        }
         // (Only where the output arena's place was the one known: that build.)
         #[cfg(feature = "diagnostics")]
         if arena_sized {

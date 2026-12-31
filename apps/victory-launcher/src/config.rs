@@ -430,6 +430,11 @@ pub struct Settings {
     /// where not. Only with [`Settings::dlss`]; off by default.
     #[serde(default)]
     pub dlss_rr: bool,
+    /// `VICTORY_DLSS_RR_RAW=1`: Beer RR raw reflections (traces at full
+    /// render resolution without title spatial/temporal/SSR filtering).
+    /// Only with [`Settings::dlss`] and [`Settings::dlss_rr`]; off by default.
+    #[serde(default)]
+    pub dlss_rr_raw: bool,
     /// `VICTORY_DLSS_G`: DLSS Frame Generation (frames shown per frame the
     /// game makes). Only with [`Settings::dlss`]; off by default.
     #[serde(default)]
@@ -519,6 +524,7 @@ impl Default for Settings {
             dlss_mode: DlssMode::default(),
             dlss_preset: DlssPreset::default(),
             dlss_rr: false,
+            dlss_rr_raw: false,
             dlss_fg: DlssFrameGen::Off,
             dlss_fg_pacing: DlssFgPacing::Cpu,
             hdr: HdrMode::Auto,
@@ -828,6 +834,7 @@ mod tests {
             dlss_mode: DlssMode::Performance,
             dlss_preset: DlssPreset::K,
             dlss_rr: true,
+            dlss_rr_raw: true,
             dlss_fg: DlssFrameGen::X4,
             dlss_fg_pacing: DlssFgPacing::Driver,
             hdr: HdrMode::Off,
@@ -865,6 +872,7 @@ mod tests {
         assert_eq!(t["dlss_mode"].as_str(), Some("performance"));
         assert_eq!(t["dlss_preset"].as_str(), Some("k"));
         assert_eq!(t["dlss_rr"].as_bool(), Some(true));
+        assert_eq!(t["dlss_rr_raw"].as_bool(), Some(true));
         assert_eq!(t["dlss_fg"].as_str(), Some("4x"));
         assert_eq!(t["dlss_fg_pacing"].as_str(), Some("driver"));
         assert_eq!(t["fps_limit"].as_str(), Some("fps90"));

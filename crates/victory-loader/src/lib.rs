@@ -24,6 +24,9 @@
 /// A title thread after its script runs (the bench's clock and weather).
 #[cfg(windows)]
 pub mod after_scripts;
+/// Beer RR raw RT reflections (`VICTORY_DLSS_RR_RAW`, default off).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod beer;
 #[cfg(windows)]
 mod console_insn;
 #[cfg(windows)]

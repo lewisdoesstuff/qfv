@@ -248,6 +248,7 @@ Common switches:
 | `VICTORY_MEM_NAME_COVER=0` | Name every range of a release's lists, also those inside a wide one named before |
 | `VICTORY_MEM_TAKE_DENSE=0` | Look a named page's backing up by the page, not by its address |
 | `VICTORY_MEM_ARM_WALK=0` | Look the pages that a release guards up one at a time, and the often-written ones again for the next release's list |
+| `VICTORY_DLSS_RR_RAW=1` | Beer RR raw RT reflections (default off; requires `VICTORY_DLSS=1` and `VICTORY_DLSS_RR=1`). Traces reflections at full render resolution without the title's spatial filter, temporal history, or screen-space fallback so DLSS Ray Reconstruction denoises them directly (higher GPU and VRAM cost). Reverts cleanly to title filtering if RR stands down or is turned off. Ported from Bedrock `420813ba6` / `larp-more-better` v0.8.1 (GPL-3.0-or-later) |
 | `VICTORY_MEM_HOT_AGE_WIDE=0` | Age the often-written 4 KiB units one at a time, not those of a page together |
 | `VICTORY_MEM_HOT_MERGE=0` | Sort the whole list of often-written pages again whenever a page joins it, not merge the new ones in |
 | `VICTORY_MEM_CLAIM_MERGE=0` | Search a claim's pages once for every often-written run, not walk both lists together |

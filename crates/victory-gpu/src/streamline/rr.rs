@@ -28,6 +28,13 @@ use super::{Upscale, plan};
 pub const VIEW_WORDS: usize = 120;
 /// The reflections' resolve program (its hash prefix).
 pub const REFLECTIONS: &str = "71883e40620a567a";
+/// The drawn raw-reflection trace programs (used to read the camera when
+/// Beer RR skips `71883e40620a567a`; Bedrock `rrraw.rs`, GPL-3.0-or-later).
+pub const RAW_TRACE_VERTEX: &str = "66d484832187660b";
+pub const RAW_TRACE_PIXELS: [&str; 2] = ["b0b1393933688a5a", "791a92afb55bdaf6"];
+/// The raw trace camera view block: graphics root table 1, 96 dwords in.
+pub const RAW_TRACE_VIEW_TABLE: usize = 1;
+pub const RAW_TRACE_VIEW_DWORDS: u64 = 96;
 /// The view block: compute root table 1, this many dwords in.
 pub const VIEW_TABLE: usize = 1;
 pub const VIEW_DWORDS: u64 = 152;

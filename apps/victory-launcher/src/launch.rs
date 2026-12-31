@@ -125,6 +125,9 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
         // Left unset when off: the engine's default is off too.
         if s.dlss_rr {
             set(&mut env, "VICTORY_DLSS_RR", "1");
+            if s.dlss_rr_raw {
+                set(&mut env, "VICTORY_DLSS_RR_RAW", "1");
+            }
         }
         // Frame generation: left unset when off (the engine's default).
         if let Some(v) = s.dlss_fg.env() {
@@ -887,6 +890,23 @@ mod tests {
         let env = environment(&s, 12);
         assert_eq!(get(&env, "VICTORY_DLSS_RR"), Some("1"));
         assert_eq!(get(&env, "VICTORY_DLSS"), Some("1"));
+        assert_eq!(get(&env, "VICTORY_DLSS_RR_RAW"), None);
+        // Beer RR raw reflections: passed only with DLSS + RR and when ticked.
+        let s = Settings {
+            dlss: true,
+            dlss_rr: false,
+            dlss_rr_raw: true,
+            ..Settings::default()
+        };
+        assert_eq!(get(&environment(&s, 12), "VICTORY_DLSS_RR_RAW"), None);
+        let s = Settings {
+            dlss: true,
+            dlss_rr: true,
+            dlss_rr_raw: true,
+            ..Settings::default()
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_DLSS_RR_RAW"), Some("1"));
     }
 
     #[test]

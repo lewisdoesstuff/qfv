@@ -274,15 +274,54 @@ impl Side {
     }
 
     /// The view the title's record at `table + dwords` holds, if it is
-    /// inside a bound view heap.
-    fn rr_view_at(&self, table: usize, dwords: u64) -> Option<crate::descriptor::View> {
-        let Some(&Root::Table(t)) = self.roots[1].get(table) else {
+    /// inside a bound view heap (`kind`: 0 graphics, 1 compute).
+    fn rr_view_at_kind(
+        &self,
+        kind: usize,
+        table: usize,
+        dwords: u64,
+    ) -> Option<crate::descriptor::View> {
+        let Some(&Root::Table(t)) = self.roots[kind].get(table) else {
             return None;
         };
         let at = t.wrapping_add(dwords * 4);
         super::view_table(&self.heaps, t)?;
         super::view_table(&self.heaps, at.wrapping_add(RECORD - 1))?;
         crate::descriptor::view(at)
+    }
+
+    fn rr_view_at(&self, table: usize, dwords: u64) -> Option<crate::descriptor::View> {
+        self.rr_view_at_kind(1, table, dwords)
+    }
+
+    /// Reads the camera from the drawn raw-reflection trace pass when Beer RR
+    /// skips the title's spatial/temporal resolve (`71883e40620a567a`).
+    pub(super) fn rr_on_draw(&mut self) {
+        if !sl::rr_armed() || self.failed.is_some() || !matches!(self.phase, Phase::Open(_)) {
+            return;
+        }
+        let shaders = crate::pipeline::shaders_of(self.pipeline as crate::object::This);
+        let (Some(vs), Some(ps)) = (shaders.first(), shaders.get(1)) else {
+            return;
+        };
+        if !vs.hash.starts_with(rr::RAW_TRACE_VERTEX)
+            || !rr::RAW_TRACE_PIXELS.iter().any(|p| ps.hash.starts_with(p))
+        {
+            return;
+        }
+        let frame = crate::frame::current();
+        if let Some(v) = self.read_view_from(
+            0,
+            rr::RAW_TRACE_VIEW_TABLE,
+            rr::RAW_TRACE_VIEW_DWORDS,
+            frame,
+            "drawn raw reflection trace",
+        ) {
+            rr::publish_view(v);
+            if crate::streamline::fg::taking() {
+                crate::streamline::fg::note_view(v);
+            }
+        }
     }
 
     /// At the reflections' resolve (`71883e40620a567a`): the camera of this
@@ -316,8 +355,27 @@ impl Side {
 
     /// The camera of the reflections' view block, read at frame `frame`.
     fn read_view(&mut self, frame: u64) -> Option<rr::RrView> {
+        self.read_view_from(
+            1,
+            rr::VIEW_TABLE,
+            rr::VIEW_DWORDS,
+            frame,
+            "reflections' resolve",
+        )
+    }
+
+    /// Reads and validates a 120-word view block from root `kind` (`0` gfx,
+    /// `1` compute), `table`, and `dwords`.
+    fn read_view_from(
+        &mut self,
+        kind: usize,
+        table: usize,
+        dwords: u64,
+        frame: u64,
+        source: &'static str,
+    ) -> Option<rr::RrView> {
         let mut out = None;
-        match self.rr_view_at(rr::VIEW_TABLE, rr::VIEW_DWORDS) {
+        match self.rr_view_at_kind(kind, table, dwords) {
             Some(crate::descriptor::View::Constant(addr, size))
                 if size as usize >= rr::VIEW_WORDS * 4 && addr != 0 =>
             {
@@ -331,14 +389,16 @@ impl Side {
                         Ok(v) => {
                             sl::once!(
                                 info,
+                                source,
                                 words = ?words,
-                                "DLSS RR: the first camera accepted (the reflections' view block, 120 words)"
+                                "DLSS RR: the first camera accepted (view block, 120 words)"
                             );
                             out = Some(rr::RrView { frame, ..v });
                         }
                         Err(why) => {
                             sl::once!(
                                 warn,
+                                source,
                                 words = ?words,
                                 "DLSS RR: a camera refused ({why}): this frame runs SR"
                             );
@@ -349,8 +409,9 @@ impl Side {
             other => {
                 sl::once!(
                     warn,
+                    source,
                     view = ?other.map(|v| format!("{v:?}").chars().take(80).collect::<String>()),
-                    "DLSS RR: the reflections' view block is not a constant view of 480 bytes"
+                    "DLSS RR: the view block is not a constant view of 480 bytes"
                 );
             }
         }

@@ -20,6 +20,9 @@ impl Side {
         if !self.draw_facts {
             mirror_cbv::check(self.pipeline as This, &self.roots[0], &self.heaps);
         }
+        if crate::streamline::rr_armed() {
+            self.rr_on_draw();
+        }
         // DLSS Frame Generation: the HUD-less and UI copies before the
         // title's interface composite, or the HDR10 two-pass hook (one atomic
         // load when off).
