@@ -1782,16 +1782,16 @@ fn mapped_zeroed(dev: &Device, size: u64) -> Result<Buf> {
     Ok(buf)
 }
 
-/// On unless `VICTORY_VK_PRELUDE_BARRIER_OPT=0`: narrow the `PRELUDE_DESC`
-/// pre-barrier and post-barrier in [`GpuDesc::record`] from `ALL_COMMANDS`
-/// (`MEMORY_READ | MEMORY_WRITE`) to the exact stages and accesses the
-/// descriptor heap/ring/xlat pipeline actually uses, avoiding full ROP
-/// color/depth cache flushes on every prelude on the graphics queue.
+/// Opt-in (`VICTORY_VK_PRELUDE_BARRIER_OPT=1`, default OFF): narrow the
+/// `PRELUDE_DESC` pre-barrier and post-barrier in [`GpuDesc::record`] from
+/// `ALL_COMMANDS` (`MEMORY_READ | MEMORY_WRITE`). Disabled by default along
+/// with `VICTORY_VK_VALUE_BARRIER_OPT` so cross-list ROP color/depth flushes
+/// stay intact (verified clean in run 3199).
 #[inline]
 pub fn prelude_barrier_opt_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_VK_PRELUDE_BARRIER_OPT").as_deref() != Ok("0");
+        let on = std::env::var("VICTORY_VK_PRELUDE_BARRIER_OPT").as_deref() == Ok("1");
         tracing::info!(
             on,
             "vk VICTORY_VK_PRELUDE_BARRIER_OPT (narrow PRELUDE_DESC pre/post barriers)"

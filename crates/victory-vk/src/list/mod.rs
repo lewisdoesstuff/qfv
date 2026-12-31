@@ -254,21 +254,23 @@ pub fn value_defer_on() -> bool {
 /// still see a value only after all the work before it (class A/C homes are
 /// title memory the CPU reads directly). A store that a later queued store
 /// overwrites whole is dropped: nothing could read it in between.
-/// On unless `VICTORY_VK_VALUE_BARRIER_OPT=0`:
+/// Opt-in (`VICTORY_VK_VALUE_BARRIER_OPT=1`, default OFF):
 /// - Coalesces contiguous `cmd_update_buffer` writes to the same
 ///   `(vk::Buffer, offset)` inside [`Recorder::flush_values`] (up to 64 KiB,
 ///   preserving exact title order for overlapping addresses).
 /// - Narrows [`Recorder::flush_values`]'s pre-barrier from `ALL_COMMANDS` /
-///   `MEMORY_WRITE` when [`StageTrack`] knows the exact prior writers (no
-///   ROP color/depth cache flush for buffer value writes).
+///   `MEMORY_WRITE` when [`StageTrack`] knows the exact prior writers.
 /// - Deduplicates back-to-back empty barriers in [`Recorder::emit_pending_barrier`]
-///   when zero commands ran since the prior barrier and [`stage_track::covers`]
-///   confirms the prior barrier already covers every scope.
+///   when zero commands ran since the prior barrier.
+///
+/// Disabled by default: bisect runs 3195–3201 showed `VALUE_BARRIER_OPT`
+/// caused water tile flicker, boiling house shadows, and dark road shadow
+/// blotches from missing ROP depth/color write flushes.
 #[inline]
 pub fn value_barrier_opt_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_VK_VALUE_BARRIER_OPT").as_deref() != Ok("0");
+        let on = std::env::var("VICTORY_VK_VALUE_BARRIER_OPT").as_deref() == Ok("1");
         tracing::info!(
             on,
             "vk VICTORY_VK_VALUE_BARRIER_OPT (value barrier narrowing, update coalescing, empty barrier dedup)"
