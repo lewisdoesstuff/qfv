@@ -50,6 +50,7 @@ fn placed(w: hooks::Windows, chunks: &[(usize, usize)]) {
         return;
     };
     let chunks: Vec<(u64, u64)> = chunks.iter().map(|&(a, s)| (a as u64, s as u64)).collect();
+    super::hybrid_geom::on_final_placed(&chunks);
     let _up = ceiling::raise();
     e.streamed_placed(windows(w), &chunks);
 }

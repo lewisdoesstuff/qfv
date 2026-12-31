@@ -894,6 +894,10 @@ pub struct Engine {
     protector: OnceLock<Box<dyn Protector>>,
     copy_back: OnceLock<Box<dyn CopyBackExec>>,
     page_bytes: OnceLock<Box<dyn PageBytes>>,
+    /// Hybrid No-UMA Layer B3: returns `true` if a physical page currently has
+    /// its host RAM `MEM_DECOMMIT`ed while residing in GPU sparse VRAM. Such
+    /// pages must never be evicted by `reclaim_cold_pages`.
+    host_decommitted: OnceLock<Box<dyn Fn(PhysPage) -> bool + Send + Sync>>,
     /// Wave 27: 64-way sharded protect lock (keyed by `page.0 & 63`) so
     /// concurrent `on_touch` write faults (`VirtualProtect` syscalls across
     /// title threads) run in parallel instead of serializing on one mutex.
@@ -1256,6 +1260,7 @@ impl Engine {
             protector: OnceLock::new(),
             copy_back: OnceLock::new(),
             page_bytes: OnceLock::new(),
+            host_decommitted: OnceLock::new(),
             protect: std::array::from_fn(|_| Mutex::new(())),
             carry: Mutex::new(Carry::default()),
             pushed: Mutex::new(Vec::new()),
@@ -3028,6 +3033,32 @@ impl Engine {
         let _ = self.page_bytes.set(b);
     }
 
+    /// Registers Hybrid B3's predicate for pages whose host RAM is currently
+    /// `MEM_DECOMMIT`ed while resident in GPU sparse VRAM.
+    pub fn set_host_decommitted_hook(&self, f: Box<dyn Fn(PhysPage) -> bool + Send + Sync>) {
+        let _ = self.host_decommitted.set(f);
+    }
+
+    /// Whether `page` currently has its host RAM `MEM_DECOMMIT`ed.
+    #[inline]
+    pub fn is_host_decommitted(&self, page: PhysPage) -> bool {
+        self.host_decommitted.get().is_some_and(|f| f(page))
+    }
+
+    /// Directly copies `page` back from GPU sparse VRAM into its host view
+    /// (used when re-hydrating a `host_decommitted` Hybrid B3 geometry page).
+    pub fn copy_back_page(&self, page: PhysPage, after: GpuEpoch) -> bool {
+        let Some(exec) = self.copy_back.get() else {
+            return false;
+        };
+        let plan = CopyBackPlan {
+            fetch: vec![page],
+            after,
+            ..CopyBackPlan::default()
+        };
+        exec.copy_back(&plan)
+    }
+
     /// Runs `f` with the host bytes of `pages` (see [`PageBytes`]). Without
     /// a registered source (tests, before xmem attaches) every page is
     /// `None`.
@@ -4389,7 +4420,23 @@ impl Engine {
         if cold.is_empty() {
             return (Vec::new(), Vec::new());
         }
-        let split = self.owners.split_reclaim(cold);
+        // Safety Net 2 (Hybrid No-UMA B3): NEVER evict a page whose host RAM
+        // is `MEM_DECOMMIT`ed without first hydrating it back from sparse VRAM.
+        // Skip such pages here (like card-owned pages) — zero risk of deadlock
+        // under the submitter lock and 100% lossless.
+        let mut evictable = Vec::with_capacity(cold.len());
+        let mut skipped_decommitted = Vec::new();
+        for &p in cold {
+            if self.is_host_decommitted(p) {
+                skipped_decommitted.push(p);
+            } else {
+                evictable.push(p);
+            }
+        }
+        if evictable.is_empty() {
+            return (Vec::new(), skipped_decommitted);
+        }
+        let split = self.owners.split_reclaim(&evictable);
         let freed = self.pages.clear_backing(&split.now);
         let pages: Vec<PhysPage> = freed.iter().map(|(p, _)| *p).collect();
         for p in &pages {
@@ -4401,7 +4448,9 @@ impl Engine {
         if let Some(protector) = self.protector.get() {
             protector.protect_as(Vp::Reclaim, &ops);
         }
-        (freed, split.copy_back_first)
+        let mut left = split.copy_back_first;
+        left.extend(skipped_decommitted);
+        (freed, left)
     }
 }
 

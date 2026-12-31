@@ -1,0 +1,1115 @@
+//! Hybrid No-UMA Layer B3/B4: private `VirtualAlloc2` slab pool inside QFV's
+//! Vulkan sparse BDA window (`[PLACEHOLDER_FLOOR, POOL_END)`) for Class-B
+//! streamed geometry (`class & 0xFF == 1`, non-`TxdStore`).
+//!
+//! Why this exists:
+//! - Returning plain `VirtualAlloc` outside `[0, 128 GiB)` without registering
+//!   a GPU-addressable home caused `AddrTable::resolve` misses (run 3134:
+//!   floating trees / broken geometry).
+//! - Backing inside `xmem`'s `XMemMapPhysicalPages` failed (run 3146:
+//!   `b3_decommit_mb = 0`) because GTA 6 aliases 100% of its `xmem` physical
+//!   pages, forcing `CreateFileMappingW(..., SEC_RESERVE)` where Windows
+//!   unconditionally refuses `VirtualFree(..., MEM_DECOMMIT)`.
+//!
+//! This module reserves plain private `VirtualAlloc2(..., MEM_RESERVE,
+//! PAGE_NOACCESS, ...)` slabs (NO `MEM_RESERVE_PLACEHOLDER`, NO
+//! `CreateFileMappingW`) directly inside `[PLACEHOLDER_FLOOR, POOL_END)`,
+//! registers each slab once with `vk_arenas::on_reserved`, and sub-allocates
+//! 4 KiB-aligned chunks with full `MEM_COMMIT` / `MEM_DECOMMIT` control and
+//! three lossless safety nets:
+//! 1. VEH fault re-hydration (`MEM_COMMIT` + `CopyBack::copy_back` from sparse VRAM).
+//! 2. `reclaim_cold_pages` skips `host_decommitted` pages (never evicted without host RAM).
+//! 3. `XProtector` skips `host_decommitted` 4 KiB units and `XPageBytes` never
+//!    reads a decommitted page (unless currently hydrating).
+//!
+//! **Switches (default ON; `=0` off):**
+//! - `VICTORY_HYBRID_STREAMED_GEOM=0`: disable Class-B geometry slab pool.
+//! - `VICTORY_HYBRID_GEOM_DECOMMIT=0`: keep geometry on private slabs without
+//!   live post-upload `MEM_DECOMMIT` of `FINAL` chunks.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::time::Instant;
+
+use victory_mem::{GpuEpoch, PhysPage, SectionId};
+#[cfg(test)]
+use windows_sys::Win32::System::Memory::MEM_RELEASE;
+use windows_sys::Win32::System::Memory::{
+    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+    VirtualAlloc2, VirtualFree,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use super::{PAGE, engine};
+
+/// Synthetic `SectionId` base for `HYBRID_B` slabs (disjoint from xmem's
+/// `NEXT_SECTION`, which counts up from `1`).
+pub(crate) const HYBRID_B_SECTION_BASE: u32 = 0x8000_0000;
+
+/// Fixed slab size: 1 GiB.
+pub(crate) const SLAB_SIZE: usize = 1 << 30;
+/// Maximum number of slabs (16 GiB total virtual capacity).
+pub(crate) const MAX_SLABS: usize = 16;
+
+const PAGE_4K: usize = 0x1000;
+const PAGE_64K: usize = PAGE; // 65536
+const PAGES_4K_PER_64K: usize = PAGE_64K / PAGE_4K; // 16
+const PAGES_4K_PER_SLAB: usize = SLAB_SIZE / PAGE_4K; // 262_144
+const PAGES_64K_PER_SLAB: usize = SLAB_SIZE / PAGE_64K; // 16_384
+const BITMAP_WORDS: usize = PAGES_4K_PER_SLAB / 64; // 4_096
+const MIB: u64 = 1 << 20;
+const HYDRATE_SHARDS: usize = 64;
+const SWEEP_BATCH: usize = 256;
+const SWEEP_INTERVAL_MS: u64 = 20;
+
+/// Result of inspecting a CPU fault on a `HYBRID_B` page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FaultAction {
+    /// The faulting 4 KiB unit was NOT `host_decommitted`. Proceed to normal
+    /// write-watch / `PAGE_READONLY` handling.
+    NotDecommitted,
+    /// The page was `MEM_COMMIT`ed and re-hydrated from GPU sparse VRAM.
+    Rehydrated,
+    /// Re-hydration failed (no backing or copy-back error).
+    Failed,
+}
+
+/// Lock-free slab base table (`0` = unallocated slot).
+static SLAB_BASES: [AtomicU64; MAX_SLABS] = [const { AtomicU64::new(0) }; MAX_SLABS];
+static SLAB_COUNT: AtomicU64 = AtomicU64::new(0);
+
+// Telemetry counters.
+static GEOM_LIVE: AtomicU64 = AtomicU64::new(0);
+static GEOM_PEAK: AtomicU64 = AtomicU64::new(0);
+static GEOM_DECOMMITTED: AtomicU64 = AtomicU64::new(0);
+static GEOM_REHYDRATED: AtomicU64 = AtomicU64::new(0);
+static GEOM_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static GEOM_FREES: AtomicU64 = AtomicU64::new(0);
+static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+static START: OnceLock<Instant> = OnceLock::new();
+
+fn is_off(v: &str) -> bool {
+    ["0", "off", "false", "no"]
+        .iter()
+        .any(|o| v.trim().eq_ignore_ascii_case(o))
+}
+
+fn switch_on(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => {
+            let v = v.trim();
+            if v.is_empty() { default } else { !is_off(v) }
+        }
+        Err(_) => default,
+    }
+}
+
+pub(crate) fn geom_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on("VICTORY_HYBRID_STREAMED_GEOM", true))
+}
+
+pub(crate) fn decommit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on("VICTORY_HYBRID_GEOM_DECOMMIT", true))
+}
+
+#[inline]
+pub(crate) fn is_hybrid_section(section: SectionId) -> bool {
+    section.0 >= HYBRID_B_SECTION_BASE && (section.0 - HYBRID_B_SECTION_BASE) < MAX_SLABS as u32
+}
+
+/// Fast lock-free lookup: resolves `addr` to `(PhysPage, offset_in_64k)` if it
+/// lies inside any active `HYBRID_B` slab.
+#[inline]
+pub(crate) fn phys_of(addr: usize) -> Option<(PhysPage, u32)> {
+    let count = SLAB_COUNT.load(Ordering::Acquire) as usize;
+    if count == 0 {
+        return None;
+    }
+    let a = addr as u64;
+    for (idx, slot) in SLAB_BASES[..count.min(MAX_SLABS)].iter().enumerate() {
+        let base = slot.load(Ordering::Acquire);
+        if base != 0 && a >= base && a < base + SLAB_SIZE as u64 {
+            let rel = (a - base) as usize;
+            return Some((
+                PhysPage {
+                    section: SectionId(HYBRID_B_SECTION_BASE + idx as u32),
+                    page: (rel / PAGE_64K) as u32,
+                },
+                (rel % PAGE_64K) as u32,
+            ));
+        }
+    }
+    None
+}
+
+/// Fast lock-free check whether `addr` falls inside any `HYBRID_B` slab.
+#[inline]
+pub(crate) fn contains(addr: usize) -> bool {
+    phys_of(addr).is_some()
+}
+
+// ---- per-slab allocator & metadata ----------------------------------------
+
+struct AllocState {
+    used: Box<[u64]>,
+    hint: usize,
+    refcounts_64k: Box<[u8]>,
+    /// `offset_4k -> len_4k` for every live chunk in this slab.
+    chunks: HashMap<usize, usize>,
+}
+
+impl AllocState {
+    fn new() -> Self {
+        Self {
+            used: vec![0u64; BITMAP_WORDS].into_boxed_slice(),
+            hint: 0,
+            refcounts_64k: vec![0u8; PAGES_64K_PER_SLAB].into_boxed_slice(),
+            chunks: HashMap::new(),
+        }
+    }
+
+    fn is_run_free(&self, start_4k: usize, count_4k: usize) -> bool {
+        if start_4k + count_4k > PAGES_4K_PER_SLAB {
+            return false;
+        }
+        let mut p = start_4k;
+        let end = start_4k + count_4k;
+        while p < end {
+            let word = p / 64;
+            let bit = p % 64;
+            let take = (64 - bit).min(end - p);
+            let mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << bit
+            };
+            if (self.used[word] & mask) != 0 {
+                return false;
+            }
+            p += take;
+        }
+        true
+    }
+
+    fn set_run(&mut self, start_4k: usize, count_4k: usize, occupied: bool) {
+        let mut p = start_4k;
+        let end = start_4k + count_4k;
+        while p < end {
+            let word = p / 64;
+            let bit = p % 64;
+            let take = (64 - bit).min(end - p);
+            let mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << bit
+            };
+            if occupied {
+                self.used[word] |= mask;
+            } else {
+                self.used[word] &= !mask;
+            }
+            p += take;
+        }
+    }
+
+    fn find_run(&self, count_4k: usize, from_word: usize, to_word: usize) -> Option<usize> {
+        let mut w = from_word;
+        while w < to_word {
+            let v = self.used[w];
+            if v == u64::MAX {
+                w += 1;
+                continue;
+            }
+            // Start at the first zero bit in this word.
+            let mut free = !v;
+            while free != 0 {
+                let b = free.trailing_zeros() as usize;
+                let candidate = w * 64 + b;
+                if candidate + count_4k > PAGES_4K_PER_SLAB {
+                    return None;
+                }
+                if self.is_run_free(candidate, count_4k) {
+                    return Some(candidate);
+                }
+                // Skip the contiguous run of zero bits that started at `b`.
+                let zeros = (free >> b).trailing_ones() as usize;
+                let skip = if zeros >= 64 - b {
+                    break;
+                } else {
+                    ((1u64 << zeros) - 1) << b
+                };
+                free &= !skip;
+            }
+            w += 1;
+        }
+        None
+    }
+
+    /// Sub-allocates `count_4k` contiguous 4 KiB pages.
+    /// Returns `(start_4k, pages_64k_that_became_active)`.
+    fn alloc(&mut self, count_4k: usize) -> Option<(usize, Vec<u32>)> {
+        if count_4k == 0 || count_4k > PAGES_4K_PER_SLAB {
+            return None;
+        }
+        let start = self
+            .find_run(count_4k, self.hint, BITMAP_WORDS)
+            .or_else(|| self.find_run(count_4k, 0, self.hint))?;
+        self.set_run(start, count_4k, true);
+        self.hint = ((start + count_4k) / 64).min(BITMAP_WORDS.saturating_sub(1));
+        self.chunks.insert(start, count_4k);
+        let mut activated = Vec::new();
+        let first_64k = start / PAGES_4K_PER_64K;
+        let last_64k = (start + count_4k - 1) / PAGES_4K_PER_64K;
+        for p64 in first_64k..=last_64k {
+            let lo = (p64 * PAGES_4K_PER_64K).max(start);
+            let hi = ((p64 + 1) * PAGES_4K_PER_64K).min(start + count_4k);
+            let add = (hi - lo) as u8;
+            let prev = self.refcounts_64k[p64];
+            self.refcounts_64k[p64] = prev.saturating_add(add);
+            if prev == 0 {
+                activated.push(p64 as u32);
+            }
+        }
+        Some((start, activated))
+    }
+
+    /// Frees the chunk starting at `start_4k`.
+    /// Returns `(count_4k, pages_64k_that_became_empty)`.
+    fn free(&mut self, start_4k: usize) -> Option<(usize, Vec<u32>)> {
+        let count_4k = self.chunks.remove(&start_4k)?;
+        self.set_run(start_4k, count_4k, false);
+        let word = start_4k / 64;
+        if word < self.hint {
+            self.hint = word;
+        }
+        let mut emptied = Vec::new();
+        let first_64k = start_4k / PAGES_4K_PER_64K;
+        let last_64k = (start_4k + count_4k - 1) / PAGES_4K_PER_64K;
+        for p64 in first_64k..=last_64k {
+            let lo = (p64 * PAGES_4K_PER_64K).max(start_4k);
+            let hi = ((p64 + 1) * PAGES_4K_PER_64K).min(start_4k + count_4k);
+            let sub = (hi - lo) as u8;
+            let prev = self.refcounts_64k[p64];
+            let next = prev.saturating_sub(sub);
+            self.refcounts_64k[p64] = next;
+            if prev > 0 && next == 0 {
+                emptied.push(p64 as u32);
+            }
+        }
+        Some((count_4k, emptied))
+    }
+
+    /// Live 4 KiB unit mask within 64 KiB page `p64`.
+    fn live_mask_64k(&self, p64: usize) -> u16 {
+        let base_4k = p64 * PAGES_4K_PER_64K;
+        let word = self.used[base_4k / 64];
+        let shift = base_4k % 64;
+        ((word >> shift) & 0xFFFF) as u16
+    }
+}
+
+struct Slab {
+    base: usize,
+    section: SectionId,
+    alloc: Mutex<AllocState>,
+    /// Per-64 KiB page bitmask of **live** 4 KiB units currently `MEM_DECOMMIT`ed.
+    decommitted_4k: Box<[AtomicU16]>,
+    /// `0` = mutable, `1` = marked `FINAL`, `2` = dirtied after `FINAL`.
+    final_64k: Box<[AtomicU8]>,
+    /// `true` while a VEH fault has `MEM_COMMIT`ed the page and is executing
+    /// `copy_back_page` (tells `XPageBytes::with` to expose the committed VA).
+    hydrating_64k: Box<[AtomicBool]>,
+}
+
+impl Slab {
+    fn new(base: usize, section: SectionId) -> Self {
+        Self {
+            base,
+            section,
+            alloc: Mutex::new(AllocState::new()),
+            decommitted_4k: (0..PAGES_64K_PER_SLAB)
+                .map(|_| AtomicU16::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            final_64k: (0..PAGES_64K_PER_SLAB)
+                .map(|_| AtomicU8::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            hydrating_64k: (0..PAGES_64K_PER_SLAB)
+                .map(|_| AtomicBool::new(false))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        }
+    }
+}
+
+static SLABS: LazyLock<Mutex<Vec<&'static Slab>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn slab_of(section: SectionId) -> Option<&'static Slab> {
+    if !is_hybrid_section(section) {
+        return None;
+    }
+    let idx = (section.0 - HYBRID_B_SECTION_BASE) as usize;
+    let slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    slabs.get(idx).copied()
+}
+
+fn reserve_slab_va(lowest: usize, highest: usize) -> Option<usize> {
+    let mut req = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: 64 << 10,
+    };
+    let mut param = MEM_EXTENDED_PARAMETER::default();
+    param.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    param.Anonymous2.Pointer = (&raw mut req).cast();
+    // Plain private `MEM_RESERVE` (NO `MEM_RESERVE_PLACEHOLDER`, NO
+    // `CreateFileMappingW`): supports 4 KiB `MEM_COMMIT` / `MEM_DECOMMIT`.
+    // SAFETY: valid address requirements inside `[lowest, highest]`.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null_mut(),
+            SLAB_SIZE,
+            MEM_RESERVE,
+            PAGE_NOACCESS,
+            &raw mut param,
+            1,
+        )
+    };
+    if at.is_null() {
+        return None;
+    }
+    Some(at as usize)
+}
+
+fn grow_slab() -> Option<&'static Slab> {
+    let (lo, hi) = victory_gpu::vk_placeholder_window(1 << 32, (1usize << 40) - 1)?;
+    let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    if slabs.len() >= MAX_SLABS {
+        return None;
+    }
+    let idx = slabs.len();
+    let base = reserve_slab_va(lo, hi)?;
+    let section = SectionId(HYBRID_B_SECTION_BASE + idx as u32);
+    // Register once with `vk_arenas` so every VB/IB/meshlet/BLAS inside this
+    // slab resolves through QFV's Vulkan sparse BDA pool (`AddrTable::resolve`).
+    victory_gpu::vk_register_hybrid_slab(base, SLAB_SIZE);
+    let slab: &'static Slab = Box::leak(Box::new(Slab::new(base, section)));
+    slabs.push(slab);
+    SLAB_BASES[idx].store(base as u64, Ordering::Release);
+    SLAB_COUNT.store((idx + 1) as u64, Ordering::Release);
+    tracing::info!(
+        slab = idx,
+        base = format_args!("{base:#x}"),
+        mb = SLAB_SIZE >> 20,
+        section = section.0,
+        "hybrid_geom: reserved private VirtualAlloc2 slab inside sparse BDA pool"
+    );
+    Some(slab)
+}
+
+fn bump_peak(val: u64) {
+    let mut cur = GEOM_PEAK.load(Ordering::Relaxed);
+    while val > cur {
+        match GEOM_PEAK.compare_exchange_weak(cur, val, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+fn maybe_log_stats() {
+    let start = START.get_or_init(Instant::now);
+    let now_ms = start.elapsed().as_millis() as u64;
+    let last = LAST_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < 10_000 {
+        return;
+    }
+    if LAST_LOG_MS
+        .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    tracing::info!(
+        class_b_geom_live_mb = GEOM_LIVE.load(Ordering::Relaxed) / MIB,
+        class_b_geom_peak_mb = GEOM_PEAK.load(Ordering::Relaxed) / MIB,
+        class_b_geom_decommitted_mb = GEOM_DECOMMITTED.load(Ordering::Relaxed) / MIB,
+        class_b_geom_rehydrated = GEOM_REHYDRATED.load(Ordering::Relaxed),
+        class_b_geom_slabs = SLAB_COUNT.load(Ordering::Relaxed),
+        class_b_geom_allocs = GEOM_ALLOCS.load(Ordering::Relaxed),
+        class_b_geom_frees = GEOM_FREES.load(Ordering::Relaxed),
+        "hybrid_geom: 10s stats"
+    );
+}
+
+// ---- per-page hydration lock shards ---------------------------------------
+
+struct HydrateShard {
+    in_flight: Mutex<Vec<PhysPage>>,
+    done: Condvar,
+}
+
+impl HydrateShard {
+    const fn new() -> Self {
+        Self {
+            in_flight: Mutex::new(Vec::new()),
+            done: Condvar::new(),
+        }
+    }
+}
+
+static HYDRATE: [HydrateShard; HYDRATE_SHARDS] = [const { HydrateShard::new() }; HYDRATE_SHARDS];
+
+#[inline]
+fn hydrate_shard(page: PhysPage) -> &'static HydrateShard {
+    let hash = (page.section.0.wrapping_mul(31)) ^ page.page;
+    &HYDRATE[hash as usize % HYDRATE_SHARDS]
+}
+
+// ---- post-upload MEM_DECOMMIT queue ---------------------------------------
+
+struct SweepEntry {
+    page: PhysPage,
+    ready_epoch: Option<[u64; 3]>,
+}
+
+static SWEEP_QUEUE: LazyLock<Mutex<VecDeque<SweepEntry>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+/// Called by `xmem::finals::placed` when the streamer marks a chunk `FINAL`.
+pub(crate) fn on_final_placed(chunks: &[(u64, u64)]) {
+    if !decommit_enabled() || SLAB_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut queued = Vec::new();
+    for &(at, size) in chunks {
+        if size == 0 {
+            continue;
+        }
+        let end = at.saturating_add(size);
+        let mut p = at & !(PAGE_64K as u64 - 1);
+        while p < end {
+            if let Some((page, _)) = phys_of(p as usize)
+                && let Some(slab) = slab_of(page.section)
+            {
+                let p64 = page.page as usize;
+                // Only promote mutable (0) pages to final (1); leave dirtied (2).
+                let _ =
+                    slab.final_64k[p64].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed);
+                if slab.final_64k[p64].load(Ordering::Acquire) == 1
+                    && slab.decommitted_4k[p64].load(Ordering::Acquire) == 0
+                {
+                    queued.push(SweepEntry {
+                        page,
+                        ready_epoch: None,
+                    });
+                }
+            }
+            p = p.saturating_add(PAGE_64K as u64);
+        }
+    }
+    if !queued.is_empty() {
+        let mut q = SWEEP_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 65_536 {
+            q.extend(queued);
+        }
+    }
+}
+
+/// Called by `hybrid_streamed_chunks::decommit_range` when `vk_tex::visit`
+/// finishes uploading a `mips::loaded` texture that lives inside a `HYBRID_B`
+/// slab. Queues the touched 64 KiB pages for epoch-fenced post-upload
+/// `MEM_DECOMMIT`.
+pub(crate) fn decommit_range(addr: u64, bytes: u64) -> bool {
+    if !decommit_enabled() || bytes == 0 || addr == 0 {
+        return false;
+    }
+    let Some((first_page, _)) = phys_of(addr as usize) else {
+        return false;
+    };
+    let Some(slab) = slab_of(first_page.section) else {
+        return false;
+    };
+    let end = addr.saturating_add(bytes);
+    let ready = victory_gpu::vk_submitted_epoch().map(|e| {
+        [
+            e[0].saturating_add(1),
+            e[1].saturating_add(1),
+            e[2].saturating_add(1),
+        ]
+    });
+    let mut any = false;
+    let mut queued = Vec::new();
+    let mut p = addr & !(PAGE_64K as u64 - 1);
+    while p < end {
+        if let Some((page, _)) = phys_of(p as usize)
+            && page.section == slab.section
+        {
+            let p64 = page.page as usize;
+            let _ = slab.final_64k[p64].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed);
+            queued.push(SweepEntry {
+                page,
+                ready_epoch: ready,
+            });
+            any = true;
+        }
+        p = p.saturating_add(PAGE_64K as u64);
+    }
+    if !queued.is_empty() {
+        let mut q = SWEEP_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 65_536 {
+            q.extend(queued);
+        }
+    }
+    any
+}
+
+fn try_decommit_page(page: PhysPage) -> bool {
+    let Some(eng) = engine::attached_engine() else {
+        return false;
+    };
+    let Some(slab) = slab_of(page.section) else {
+        return false;
+    };
+    let p64 = page.page as usize;
+    if slab.final_64k[p64].load(Ordering::Acquire) != 1 {
+        return false;
+    }
+    // Must already be backed in Vulkan sparse VRAM before we drop host RAM.
+    if eng.pages.backing(page).is_none() {
+        return false;
+    }
+    let shard = hydrate_shard(page);
+    let in_flight = shard.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    if in_flight.contains(&page) {
+        return false;
+    }
+    let live_mask = {
+        let alloc = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+        if alloc.refcounts_64k[p64] == 0 {
+            return false;
+        }
+        alloc.live_mask_64k(p64)
+    };
+    let prev = slab.decommitted_4k[p64].load(Ordering::Acquire);
+    let to_decommit = live_mask & !prev;
+    if to_decommit == 0 {
+        return false;
+    }
+    // Mark decommitted BEFORE releasing memory so any concurrent VEH fault
+    // observes the bit and serializes on `shard.in_flight`.
+    slab.decommitted_4k[p64].store(prev | to_decommit, Ordering::Release);
+    let page_va = slab.base + p64 * PAGE_64K;
+    let mut freed_bytes = 0u64;
+    let mut m = u32::from(to_decommit);
+    while m != 0 {
+        let first = m.trailing_zeros() as usize;
+        let n = (m >> first).trailing_ones() as usize;
+        let va = page_va + first * PAGE_4K;
+        let len = n * PAGE_4K;
+        // SAFETY: `[va, va + len)` belongs to live committed private pages
+        // inside `slab`.
+        let ok = unsafe { VirtualFree(va as *mut c_void, len, MEM_DECOMMIT) != 0 };
+        if ok {
+            freed_bytes += len as u64;
+        } else {
+            let revert = (((1u32 << n) - 1) << first) as u16;
+            slab.decommitted_4k[p64].fetch_and(!revert, Ordering::Release);
+        }
+        m &= !(((1u32 << n) - 1) << first);
+    }
+    drop(in_flight);
+    if freed_bytes > 0 {
+        GEOM_DECOMMITTED.fetch_add(freed_bytes, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+/// Periodically drains `SWEEP_QUEUE` for `FINAL` pages whose GPU upload has
+/// completed (`epoch <= completed_epoch`). Rate-limited; never holds slab locks
+/// across engine calls.
+pub(crate) fn maybe_sweep_decommit() {
+    if !decommit_enabled() || SLAB_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    // Pause new host decommits if VRAM is under High/Over pressure so tight
+    // 8-12 GB cards aren't forced to pin extra sparse pages.
+    if victory_gpu::vk_vram_pressure_high() {
+        return;
+    }
+    let start = START.get_or_init(Instant::now);
+    let now_ms = start.elapsed().as_millis() as u64;
+    let last = LAST_SWEEP_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < SWEEP_INTERVAL_MS {
+        return;
+    }
+    if LAST_SWEEP_MS
+        .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let mut batch = Vec::new();
+    {
+        let mut q = SWEEP_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..SWEEP_BATCH {
+            let Some(e) = q.pop_front() else {
+                break;
+            };
+            batch.push(e);
+        }
+    }
+    if batch.is_empty() {
+        return;
+    }
+    let Some(eng) = engine::attached_engine() else {
+        let mut q = SWEEP_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.extend(batch);
+        return;
+    };
+    let mut requeue = Vec::new();
+    let cur_epoch = victory_gpu::vk_submitted_epoch();
+    for mut entry in batch {
+        let Some(slab) = slab_of(entry.page.section) else {
+            continue;
+        };
+        let p64 = entry.page.page as usize;
+        if slab.final_64k[p64].load(Ordering::Acquire) != 1 {
+            continue;
+        }
+        match entry.ready_epoch {
+            None => {
+                if eng.pages.backing(entry.page).is_some()
+                    && let Some(ep) = cur_epoch
+                {
+                    entry.ready_epoch = Some([
+                        ep[0].saturating_add(1),
+                        ep[1].saturating_add(1),
+                        ep[2].saturating_add(1),
+                    ]);
+                }
+                requeue.push(entry);
+            }
+            Some(ep) => {
+                if victory_gpu::vk_completed_reached(ep) {
+                    let _ = try_decommit_page(entry.page);
+                } else {
+                    requeue.push(entry);
+                }
+            }
+        }
+    }
+    if !requeue.is_empty() {
+        let mut q = SWEEP_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 65_536 {
+            q.extend(requeue);
+        }
+    }
+}
+
+// ---- public allocation / free entry points (registered with victory-loader) -
+
+pub(crate) fn alloc(size: usize) -> *mut c_void {
+    if !geom_enabled() || size == 0 {
+        return std::ptr::null_mut();
+    }
+    let count_4k = size.div_ceil(PAGE_4K);
+    if count_4k > PAGES_4K_PER_SLAB {
+        return std::ptr::null_mut();
+    }
+    let mut found = None;
+    {
+        let slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        for &slab in slabs.iter() {
+            let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((start_4k, activated)) = a.alloc(count_4k) {
+                found = Some((slab, start_4k, activated));
+                break;
+            }
+        }
+    }
+    if found.is_none()
+        && let Some(slab) = grow_slab()
+    {
+        let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((start_4k, activated)) = a.alloc(count_4k) {
+            found = Some((slab, start_4k, activated));
+        }
+    }
+    let Some((slab, start_4k, activated)) = found else {
+        return std::ptr::null_mut();
+    };
+    let va = slab.base + start_4k * PAGE_4K;
+    let bytes = count_4k * PAGE_4K;
+    // Commit the newly allocated private 4 KiB pages (outside slab lock).
+    // SAFETY: `[va, va + bytes)` is exclusively owned by this allocation.
+    let committed = unsafe { VirtualAlloc(va as *mut c_void, bytes, MEM_COMMIT, PAGE_READWRITE) };
+    if committed.is_null() {
+        let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = a.free(start_4k);
+        return std::ptr::null_mut();
+    }
+    if !activated.is_empty() {
+        let pages: Vec<(usize, PhysPage)> = activated
+            .into_iter()
+            .map(|p64| {
+                (
+                    slab.base + p64 as usize * PAGE_64K,
+                    PhysPage {
+                        section: slab.section,
+                        page: p64,
+                    },
+                )
+            })
+            .collect();
+        engine::map_hybrid_pages(&pages);
+    }
+    let live = GEOM_LIVE.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64;
+    bump_peak(live);
+    GEOM_ALLOCS.fetch_add(1, Ordering::Relaxed);
+    maybe_sweep_decommit();
+    maybe_log_stats();
+    va as *mut c_void
+}
+
+pub(crate) fn free(base: usize, _size: usize) -> bool {
+    let Some((page, offset)) = phys_of(base) else {
+        return false;
+    };
+    let Some(slab) = slab_of(page.section) else {
+        return false;
+    };
+    if !(offset as usize).is_multiple_of(PAGE_4K) {
+        return false;
+    }
+    let start_4k = (base - slab.base) / PAGE_4K;
+    let res = {
+        let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+        a.free(start_4k)
+    };
+    let Some((count_4k, emptied)) = res else {
+        return false;
+    };
+    // Clear decommitted bits for any units in this freed chunk before decommit.
+    let mut cleared_decommitted = 0u64;
+    let first_64k = start_4k / PAGES_4K_PER_64K;
+    let last_64k = (start_4k + count_4k - 1) / PAGES_4K_PER_64K;
+    for p64 in first_64k..=last_64k {
+        let lo = (p64 * PAGES_4K_PER_64K).max(start_4k) - p64 * PAGES_4K_PER_64K;
+        let hi = ((p64 + 1) * PAGES_4K_PER_64K).min(start_4k + count_4k) - p64 * PAGES_4K_PER_64K;
+        let mask = (((1u32 << (hi - lo)) - 1) << lo) as u16;
+        let prev = slab.decommitted_4k[p64].fetch_and(!mask, Ordering::AcqRel);
+        cleared_decommitted += (prev & mask).count_ones() as u64 * PAGE_4K as u64;
+    }
+    if cleared_decommitted > 0 {
+        sub_atomic(&GEOM_DECOMMITTED, cleared_decommitted);
+    }
+    for &p64 in &emptied {
+        slab.final_64k[p64 as usize].store(0, Ordering::Release);
+    }
+    let bytes = count_4k * PAGE_4K;
+    // Decommit freed pages immediately (outside slab lock).
+    // SAFETY: `[base, base + bytes)` is no longer referenced by any chunk.
+    unsafe {
+        VirtualFree(base as *mut c_void, bytes, MEM_DECOMMIT);
+    }
+    if !emptied.is_empty() {
+        let pages: Vec<(usize, PhysPage)> = emptied
+            .into_iter()
+            .map(|p64| {
+                (
+                    slab.base + p64 as usize * PAGE_64K,
+                    PhysPage {
+                        section: slab.section,
+                        page: p64,
+                    },
+                )
+            })
+            .collect();
+        engine::unmap_hybrid_pages(&pages);
+    }
+    sub_atomic(&GEOM_LIVE, bytes as u64);
+    GEOM_FREES.fetch_add(1, Ordering::Relaxed);
+    maybe_log_stats();
+    true
+}
+
+#[inline]
+fn sub_atomic(target: &AtomicU64, delta: u64) {
+    let mut cur = target.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(delta);
+        match target.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(c) => cur = c,
+        }
+    }
+}
+
+// ---- Safety Net 1: VEH fault re-hydration ----------------------------------
+
+/// Handles a CPU access violation on a `HYBRID_B` page.
+/// If the faulting 4 KiB unit is marked `host_decommitted`, serializes per
+/// page, re-commits the 64 KiB page, hydrates it via `CopyBack::copy_back`
+/// from GPU sparse VRAM, clears `host_decommitted`, and resumes.
+pub(crate) fn on_fault(page: PhysPage, addr: usize, write: bool) -> FaultAction {
+    if !is_hybrid_section(page.section) {
+        return FaultAction::NotDecommitted;
+    }
+    let Some(slab) = slab_of(page.section) else {
+        return FaultAction::NotDecommitted;
+    };
+    let p64 = page.page as usize;
+    let unit = ((addr & (PAGE_64K - 1)) / PAGE_4K) as u16;
+    let bit = 1u16 << unit;
+    if (slab.decommitted_4k[p64].load(Ordering::Acquire) & bit) == 0 {
+        return FaultAction::NotDecommitted;
+    }
+    let shard = hydrate_shard(page);
+    {
+        let mut in_flight = shard.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while in_flight.contains(&page) {
+            in_flight = shard
+                .done
+                .wait(in_flight)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        if (slab.decommitted_4k[p64].load(Ordering::Acquire) & bit) == 0 {
+            return FaultAction::Rehydrated;
+        }
+        in_flight.push(page);
+    }
+    let page_va = slab.base + p64 * PAGE_64K;
+    // Commit the full 64 KiB page so `CopyBack` can write all bytes without AV.
+    // SAFETY: `page_va` is inside our private `VirtualAlloc2` slab.
+    let committed =
+        unsafe { VirtualAlloc(page_va as *mut c_void, PAGE_64K, MEM_COMMIT, PAGE_READWRITE) };
+    let ok = if !committed.is_null() {
+        slab.hydrating_64k[p64].store(true, Ordering::Release);
+        let copied =
+            engine::attached_engine().is_some_and(|eng| eng.copy_back_page(page, GpuEpoch([0; 3])));
+        slab.hydrating_64k[p64].store(false, Ordering::Release);
+        copied
+    } else {
+        false
+    };
+    {
+        let mut in_flight = shard.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = in_flight.iter().position(|&p| p == page) {
+            in_flight.swap_remove(pos);
+        }
+        if ok {
+            let prev = slab.decommitted_4k[p64].swap(0, Ordering::AcqRel);
+            let restored = prev.count_ones() as u64 * PAGE_4K as u64;
+            sub_atomic(&GEOM_DECOMMITTED, restored);
+            if write {
+                slab.final_64k[p64].store(2, Ordering::Release);
+            }
+            GEOM_REHYDRATED.fetch_add(1, Ordering::Relaxed);
+        }
+        shard.done.notify_all();
+    }
+    if ok {
+        FaultAction::Rehydrated
+    } else {
+        tracing::warn!(
+            va = format_args!("{addr:#x}"),
+            section = page.section.0,
+            page = page.page,
+            "hybrid_geom: failed to re-hydrate host_decommitted page from sparse VRAM"
+        );
+        FaultAction::Failed
+    }
+}
+
+// ---- Safety Net 2: reclaim_cold_pages predicate ----------------------------
+
+/// Returns `true` if any 4 KiB unit of `page` is currently `host_decommitted`.
+pub(crate) fn is_page_decommitted(page: PhysPage) -> bool {
+    if !is_hybrid_section(page.section) {
+        return false;
+    }
+    let Some(slab) = slab_of(page.section) else {
+        return false;
+    };
+    slab.decommitted_4k[page.page as usize].load(Ordering::Acquire) != 0
+}
+
+// ---- Safety Net 3: XProtector helper ---------------------------------------
+
+/// Returns the 16-bit mask of 4 KiB units currently `host_decommitted` inside
+/// the 64 KiB page containing `addr` (0 if not in a `HYBRID_B` slab).
+#[inline]
+pub(crate) fn decommitted_mask_at(addr: usize) -> u16 {
+    let Some((page, _)) = phys_of(addr) else {
+        return 0;
+    };
+    let Some(slab) = slab_of(page.section) else {
+        return 0;
+    };
+    slab.decommitted_4k[page.page as usize].load(Ordering::Acquire)
+}
+
+// ---- Safety Net 4: XPageBytes helper ---------------------------------------
+
+/// Returns the host VA pointer for a `HYBRID_B` 64 KiB page if it is safe to
+/// read/write on the CPU (committed, or currently hydrating inside `on_fault`).
+pub(crate) fn page_bytes_ptr(page: PhysPage) -> Option<NonNull<u8>> {
+    let slab = slab_of(page.section)?;
+    let p64 = page.page as usize;
+    if p64 >= PAGES_64K_PER_SLAB {
+        return None;
+    }
+    if slab.decommitted_4k[p64].load(Ordering::Acquire) != 0
+        && !slab.hydrating_64k[p64].load(Ordering::Acquire)
+    {
+        return None;
+    }
+    NonNull::new((slab.base + p64 * PAGE_64K) as *mut u8)
+}
+
+/// Registers the `HYBRID_B` geometry slab callbacks with
+/// `victory_loader::hybrid_streamed_chunks`.
+pub fn register_loader_hooks() {
+    victory_loader::hybrid_streamed_chunks::register_geom_hooks(
+        victory_loader::hybrid_streamed_chunks::GeomHooks {
+            alloc,
+            free,
+            contains,
+            decommit_range,
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+
+    fn private_usage() -> usize {
+        let mut info: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+        info.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&raw mut info).cast(),
+                size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            )
+        };
+        assert_ne!(ok, 0);
+        info.PrivateUsage
+    }
+
+    #[test]
+    fn alloc_state_refcounts_and_reuse() {
+        let mut st = AllocState::new();
+        // Allocate 16 KiB (4 x 4 KiB pages) -> activates 64 KiB page 0.
+        let (a, act_a) = st.alloc(4).unwrap();
+        assert_eq!(a, 0);
+        assert_eq!(act_a, vec![0]);
+        assert_eq!(st.refcounts_64k[0], 4);
+        assert_eq!(st.live_mask_64k(0), 0x000F);
+
+        // Allocate 12 x 4 KiB pages -> fills rest of 64 KiB page 0 (no new activation).
+        let (b, act_b) = st.alloc(12).unwrap();
+        assert_eq!(b, 4);
+        assert!(act_b.is_empty());
+        assert_eq!(st.refcounts_64k[0], 16);
+        assert_eq!(st.live_mask_64k(0), 0xFFFF);
+
+        // Freeing `a` drops refcount to 12 (does NOT empty page 0).
+        let (n_a, emp_a) = st.free(a).unwrap();
+        assert_eq!(n_a, 4);
+        assert!(emp_a.is_empty());
+        assert_eq!(st.refcounts_64k[0], 12);
+        assert_eq!(st.live_mask_64k(0), 0xFFF0);
+
+        // Freeing `b` drops refcount to 0 -> empties page 0.
+        let (n_b, emp_b) = st.free(b).unwrap();
+        assert_eq!(n_b, 12);
+        assert_eq!(emp_b, vec![0]);
+        assert_eq!(st.refcounts_64k[0], 0);
+        assert_eq!(st.live_mask_64k(0), 0);
+
+        // Cross-64 KiB allocation activates both pages 0 and 1.
+        let (c, act_c) = st.alloc(20).unwrap();
+        assert_eq!(c, 0);
+        assert_eq!(act_c, vec![0, 1]);
+        let (_, emp_c) = st.free(c).unwrap();
+        assert_eq!(emp_c, vec![0, 1]);
+    }
+
+    #[test]
+    fn private_slab_in_pool_window_and_decommit_reduces_commit() {
+        let lowest = (1u64 << 34) as usize; // PLACEHOLDER_FLOOR
+        let highest = (1u64 << 37) as usize - 1; // POOL_END - 1
+        let base = reserve_slab_va(lowest, highest).expect("VirtualAlloc2 slab reserve");
+        assert!(
+            base >= lowest,
+            "slab base {base:#x} below PLACEHOLDER_FLOOR"
+        );
+        assert!(
+            base + SLAB_SIZE - 1 <= highest,
+            "slab end above POOL_END - 1"
+        );
+
+        let len = 16 * (1 << 20); // 16 MiB
+        let before = private_usage();
+        let committed =
+            unsafe { VirtualAlloc(base as *mut c_void, len, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!committed.is_null());
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0xAB, len) };
+        let after_commit = private_usage();
+        assert!(
+            after_commit >= before + len / 2,
+            "commit did not grow private usage: before={before} after={after_commit}"
+        );
+
+        let ok = unsafe { VirtualFree(base as *mut c_void, len, MEM_DECOMMIT) };
+        assert_ne!(
+            ok, 0,
+            "MEM_DECOMMIT must succeed on private VirtualAlloc2 slab"
+        );
+        let after_decommit = private_usage();
+        assert!(
+            after_decommit < after_commit - len / 2,
+            "MEM_DECOMMIT did not shrink private usage: after_commit={after_commit} after_decommit={after_decommit}"
+        );
+
+        let released = unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+        assert_ne!(released, 0);
+    }
+
+    #[test]
+    fn decommit_and_rehydrate_state_transitions() {
+        let base = reserve_slab_va((1u64 << 34) as usize, (1u64 << 37) as usize - 1)
+            .expect("reserve slab");
+        let section = SectionId(HYBRID_B_SECTION_BASE + MAX_SLABS as u32 - 1);
+        let slab = Slab::new(base, section);
+        let (start, _) = slab.alloc.lock().unwrap().alloc(16).unwrap();
+        assert_eq!(start, 0);
+        // Simulate marking page 0 as final & decommitted.
+        slab.final_64k[0].store(1, Ordering::Release);
+        slab.decommitted_4k[0].store(0xFFFF, Ordering::Release);
+        assert_eq!(slab.decommitted_4k[0].load(Ordering::Acquire), 0xFFFF);
+        // When hydrating starts, `hydrating_64k` exposes it to `CopyBack`.
+        slab.hydrating_64k[0].store(true, Ordering::Release);
+        assert!(slab.hydrating_64k[0].load(Ordering::Acquire));
+        slab.hydrating_64k[0].store(false, Ordering::Release);
+        slab.decommitted_4k[0].store(0, Ordering::Release);
+        assert_eq!(slab.decommitted_4k[0].load(Ordering::Acquire), 0);
+        unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+    }
+}

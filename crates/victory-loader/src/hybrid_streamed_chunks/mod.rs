@@ -121,7 +121,27 @@ pub(super) enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Enabled {
     pub txd: bool,
+    pub geom: bool,
 }
+
+/// Callbacks for Class-B geometry chunks served from private `VirtualAlloc2`
+/// slabs inside `[PLACEHOLDER_FLOOR, POOL_END)` (`victory-hle::modules::xmem::hybrid_geom`).
+#[derive(Clone, Copy)]
+pub struct GeomHooks {
+    pub alloc: fn(size: usize) -> *mut std::ffi::c_void,
+    pub free: fn(base: usize, size: usize) -> bool,
+    pub contains: fn(addr: usize) -> bool,
+    pub decommit_range: fn(addr: u64, bytes: u64) -> bool,
+}
+
+/// Registers the private-slab callbacks for Class-B geometry chunks.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn register_geom_hooks(hooks: GeomHooks) {
+    imp::register_geom_hooks(hooks);
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub fn register_geom_hooks(_hooks: GeomHooks) {}
 
 fn is_off(v: &str) -> bool {
     ["0", "off", "false", "no"]
@@ -146,6 +166,7 @@ impl Enabled {
         }
         Some(Self {
             txd: switch_on("VICTORY_HYBRID_STREAMED_TXD", true),
+            geom: switch_on("VICTORY_HYBRID_STREAMED_GEOM", true),
         })
     }
 }
@@ -215,7 +236,13 @@ mod imp {
 
     static INDEX: Index = Index::new();
     static TXD_ENABLED: AtomicBool = AtomicBool::new(false);
+    static GEOM_ENABLED: AtomicBool = AtomicBool::new(false);
+    static GEOM_HOOKS: OnceLock<super::GeomHooks> = OnceLock::new();
     static TXD_STORE_VTABLE: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn register_geom_hooks(hooks: super::GeomHooks) {
+        let _ = GEOM_HOOKS.set(hooks);
+    }
     static REGISTRY_LOOKUP: AtomicUsize = AtomicUsize::new(0);
     static REGISTRY_TABLE: AtomicUsize = AtomicUsize::new(0);
     static REGISTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -232,6 +259,12 @@ mod imp {
     static TXD_DECOMMITTED: AtomicU64 = AtomicU64::new(0);
     static TXD_DECOMMIT_CALLS: AtomicU64 = AtomicU64::new(0);
     static TXD_DECOMMIT_MISS: AtomicU64 = AtomicU64::new(0);
+    static TXD_MISS_UNINDEXED: AtomicU64 = AtomicU64::new(0);
+    static TXD_MISS_NOT_TXD: AtomicU64 = AtomicU64::new(0);
+    static TXD_MISS_SLAB: AtomicU64 = AtomicU64::new(0);
+    static TXD_MISS_SUBPAGE: AtomicU64 = AtomicU64::new(0);
+    static TXD_MISS_ALREADY: AtomicU64 = AtomicU64::new(0);
+    static GEOM_DECOMMIT_HITS: AtomicU64 = AtomicU64::new(0);
     static CLASS_B_PASSTHROUGH: AtomicU64 = AtomicU64::new(0);
     static ALLOC_A: AtomicU64 = AtomicU64::new(0);
     static ALLOC_B_TXD: AtomicU64 = AtomicU64::new(0);
@@ -447,6 +480,12 @@ mod imp {
             class_b_txd_decommitted_mb = TXD_DECOMMITTED.load(Ordering::Relaxed) / MIB,
             txd_decommit_calls = TXD_DECOMMIT_CALLS.load(Ordering::Relaxed),
             txd_decommit_miss = TXD_DECOMMIT_MISS.load(Ordering::Relaxed),
+            txd_miss_unindexed = TXD_MISS_UNINDEXED.load(Ordering::Relaxed),
+            txd_miss_not_txd = TXD_MISS_NOT_TXD.load(Ordering::Relaxed),
+            txd_miss_slab = TXD_MISS_SLAB.load(Ordering::Relaxed),
+            txd_miss_subpage = TXD_MISS_SUBPAGE.load(Ordering::Relaxed),
+            txd_miss_already = TXD_MISS_ALREADY.load(Ordering::Relaxed),
+            geom_decommit_hits = GEOM_DECOMMIT_HITS.load(Ordering::Relaxed),
             class_b_passthrough_mb = CLASS_B_PASSTHROUGH.load(Ordering::Relaxed) / MIB,
             alloc_a = ALLOC_A.load(Ordering::Relaxed),
             alloc_b_txd = ALLOC_B_TXD.load(Ordering::Relaxed),
@@ -673,10 +712,23 @@ mod imp {
         }
         let addr = addr as usize;
         let Some(((_base, _end, class), is_slab)) = INDEX.find_block(addr) else {
+            if let Some(hooks) = GEOM_HOOKS.get()
+                && (hooks.decommit_range)(addr as u64, bytes)
+            {
+                GEOM_DECOMMIT_HITS.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            TXD_MISS_UNINDEXED.fetch_add(1, Ordering::Relaxed);
             TXD_DECOMMIT_MISS.fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        if class != Class::TxdStaging || is_slab {
+        if class != Class::TxdStaging {
+            TXD_MISS_NOT_TXD.fetch_add(1, Ordering::Relaxed);
+            TXD_DECOMMIT_MISS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if is_slab {
+            TXD_MISS_SLAB.fetch_add(1, Ordering::Relaxed);
             TXD_DECOMMIT_MISS.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -684,6 +736,8 @@ mod imp {
             TXD_DECOMMIT_MISS.fetch_add(1, Ordering::Relaxed);
             return false;
         };
+        let mut subpage = false;
+        let mut already = false;
         let planned = with_book(|book| {
             let Some((&head, block)) = book.live.range(..=addr).next_back() else {
                 return None;
@@ -700,6 +754,7 @@ mod imp {
             let first = addr.next_multiple_of(PAGE);
             let last = req_end.min(alloc_end) & !(PAGE - 1);
             if last <= first {
+                subpage = true;
                 return None;
             }
             let (ranges, decommit_bytes) = if let Some(live) = book.live.get_mut(&head) {
@@ -708,12 +763,18 @@ mod imp {
                 return None;
             };
             if decommit_bytes == 0 {
+                already = true;
                 return None;
             }
             book.leaving.push(head);
             Some((head, ranges, decommit_bytes))
         });
         let Some((head, ranges, decommit_bytes)) = planned else {
+            if subpage {
+                TXD_MISS_SUBPAGE.fetch_add(1, Ordering::Relaxed);
+            } else if already {
+                TXD_MISS_ALREADY.fetch_add(1, Ordering::Relaxed);
+            }
             TXD_DECOMMIT_MISS.fetch_add(1, Ordering::Relaxed);
             return false;
         };
@@ -772,12 +833,23 @@ mod imp {
                     return p;
                 }
             }
-            1 if TXD_ENABLED.load(Ordering::Acquire) => {
-                let store = CURRENT_STORE.with(Cell::get);
-                let txd = TXD_STORE_VTABLE.load(Ordering::Acquire);
-                if txd != 0 && store == txd {
-                    let p = alloc_plain(size, Class::TxdStaging, Kind::Chunk);
+            1 => {
+                if TXD_ENABLED.load(Ordering::Acquire) {
+                    let store = CURRENT_STORE.with(Cell::get);
+                    let txd = TXD_STORE_VTABLE.load(Ordering::Acquire);
+                    if txd != 0 && store == txd {
+                        let p = alloc_plain(size, Class::TxdStaging, Kind::Chunk);
+                        if !p.is_null() {
+                            return p;
+                        }
+                    }
+                }
+                if GEOM_ENABLED.load(Ordering::Acquire)
+                    && let Some(hooks) = GEOM_HOOKS.get()
+                {
+                    let p = (hooks.alloc)(size);
                     if !p.is_null() {
+                        maybe_log_stats();
                         return p;
                     }
                 }
@@ -805,6 +877,13 @@ mod imp {
 
     unsafe extern "system" fn chunk_free_hook(base: usize, size: usize, class: u32) {
         if finish_release(release_mine(base, size, Kind::Chunk)) {
+            return;
+        }
+        if let Some(hooks) = GEOM_HOOKS.get()
+            && (hooks.free)(base, size)
+        {
+            FREES.fetch_add(1, Ordering::Relaxed);
+            maybe_log_stats();
             return;
         }
         unsafe { call_orig_free(base, size, class) };
@@ -907,7 +986,8 @@ mod imp {
     extern "system" fn heap_free_unowned_hook(pointer: usize, _returns: *const usize) {
         // Console free returns cleanly for pointers inside resource chunks
         // (e.g. an in-place `atArray` growing/resetting inside a Class-A chunk).
-        if INDEX.find(pointer).is_some() {
+        if INDEX.find(pointer).is_some() || GEOM_HOOKS.get().is_some_and(|h| (h.contains)(pointer))
+        {
             return;
         }
     }
@@ -1000,6 +1080,7 @@ mod imp {
         REGISTRY_COUNT.store(base + REGISTRY_COUNT_RVA, Ordering::Release);
         TXD_STORE_VTABLE.store(base + TXD_STORE_VTABLE_RVA, Ordering::Release);
         TXD_ENABLED.store(enabled.txd, Ordering::Release);
+        GEOM_ENABLED.store(enabled.geom, Ordering::Release);
 
         let Some(mut arena) = Arena::near(base, size) else {
             tracing::warn!("hybrid_streamed_chunks: no executable memory within rel32 reach");
@@ -1105,7 +1186,8 @@ mod imp {
         tracing::info!(
             ok,
             txd_on_plain_va = enabled.txd,
-            "hybrid_streamed_chunks: Layer B3 installed (SavageCore/EngineHook a0f91fcef, GPL-3.0-or-later); Class-A + TxdStore on plain VirtualAlloc, non-TxdStore Class-B passthrough to xmem"
+            geom_on_private_slabs = enabled.geom,
+            "hybrid_streamed_chunks: Layer B3 installed (SavageCore/EngineHook a0f91fcef, GPL-3.0-or-later); Class-A + TxdStore on plain VirtualAlloc, non-TxdStore Class-B on private VirtualAlloc2 slabs inside sparse pool"
         );
         ok
     }
