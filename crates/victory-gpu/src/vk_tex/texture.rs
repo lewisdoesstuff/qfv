@@ -123,6 +123,9 @@ pub(crate) struct VkTexture {
     /// A streamed texture under a handle ([`mips`]): never superseded or
     /// stale, its uploads never hashed (no guard or watch to re-upload it).
     pub(super) handle: bool,
+    /// Hybrid B3: set once the texture's host `TxdStore` Class-B backing pages
+    /// were decommitted after all expected subresources finished uploading.
+    pub(super) host_decommitted: AtomicBool,
 }
 
 /// [`VkTexture::back`]: a texback landing wrote the texture's source where

@@ -255,6 +255,7 @@ pub(super) fn handle_texture(key: TexKey, image: Arc<TexImage>) -> Arc<VkTexture
         back: AtomicU8::new(0),
         back_seq: AtomicU64::new(0),
         handle: true,
+        host_decommitted: AtomicBool::new(false),
     })
 }
 
