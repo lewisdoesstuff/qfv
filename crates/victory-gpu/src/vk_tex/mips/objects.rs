@@ -197,11 +197,10 @@ pub(crate) fn object_gone(handle: u64) {
             return None;
         }
         RELEASED.fetch_add(1, Relaxed);
-        let r = free(m, handle)?;
-        unlist(handle, &r);
-        Some(r)
+        free(m, handle)
     });
     if let Some(r) = freed {
+        unlist(handle, &r);
         let_go(handle, r);
     }
 }

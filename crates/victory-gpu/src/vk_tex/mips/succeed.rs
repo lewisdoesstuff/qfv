@@ -249,10 +249,10 @@ pub fn release(handle: u64) {
         RELEASED.fetch_add(1, Relaxed);
         let heir = heir(m, handle);
         let r = free(m, handle)?;
-        unlist(handle, &r);
         Some((r, heir))
     });
     if let Some((r, heir)) = freed {
+        unlist(handle, &r);
         match heir {
             Some((next, vk)) if handoff_on() => let_go_to(handle, r, next, &vk),
             _ => let_go(handle, r),
