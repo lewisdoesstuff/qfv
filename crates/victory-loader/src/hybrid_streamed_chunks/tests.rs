@@ -87,6 +87,65 @@ fn page_count_decode_accepts_expected_shape_and_rejects_bad() {
     assert!(page_count::decode(&map).is_none());
 }
 
+#[test]
+fn page_count_decode_geom_validates_shape_and_rejects_mixed_or_overflow() {
+    let is_geom = |base: usize| (0x4_0000_0000..0x4_4000_0000).contains(&base);
+
+    // Valid pure Class-B whole-free map (pages == 0).
+    let mut map = page_count::Map {
+        count_a: 0,
+        count_b: 2,
+        pages: 0,
+        entries: [page_count::Entry::default(); page_count::MAX_ENTRIES],
+    };
+    map.entries[0] = page_count::Entry {
+        base: 0x4_0001_0000,
+        size: 0x2_0000,
+    };
+    map.entries[1] = page_count::Entry {
+        base: 0x4_0003_0000,
+        size: 0x3_0000,
+    };
+    let plan = page_count::decode_geom(&map, is_geom).expect("valid pure Class-B whole free");
+    assert_eq!(plan.whole_count, 2);
+    assert_eq!(plan.cut, None);
+
+    // Valid pure Class-B tail-trim map (keep < last.size).
+    map.pages = 5;
+    let plan = page_count::decode_geom(&map, is_geom).expect("valid pure Class-B tail trim");
+    assert_eq!(plan.whole_count, 1);
+    assert_eq!(plan.whole[0].base, 0x4_0001_0000);
+    assert_eq!(plan.cut, Some((map.entries[1], 5 * 0x1000)));
+
+    // Reject invalid tail trim where keep >= last.size (must never trim/free).
+    let mut bad_keep = map;
+    bad_keep.entries[1].size = 0x5000;
+    assert!(page_count::decode_geom(&bad_keep, is_geom).is_none());
+
+    // Reject mixed Class-A + Class-B maps (must never drop Class-A or apply
+    // Class-A `pages` to a Class-B chunk).
+    let mut mixed_ab = map;
+    mixed_ab.count_a = 1;
+    mixed_ab.count_b = 1;
+    assert!(page_count::decode_geom(&mixed_ab, is_geom).is_none());
+    assert!(page_count::decode(&mixed_ab).is_none());
+
+    // Reject mixed geom + xmem Class-B maps (must never drop xmem entries).
+    let mut mixed_xmem = map;
+    mixed_xmem.entries[0].base = 0x5_0000_0000; // outside geom slab
+    assert!(page_count::decode_geom(&mixed_xmem, is_geom).is_none());
+
+    // Reject maps with entries past MAX_ENTRIES = 4 (must never drop overflow entries).
+    let mut overflow = map;
+    overflow.count_b = (page_count::MAX_ENTRIES + 1) as u8;
+    assert!(page_count::decode_geom(&overflow, is_geom).is_none());
+
+    // Reject duplicate bases.
+    let mut dup = map;
+    dup.entries[1].base = dup.entries[0].base;
+    assert!(page_count::decode_geom(&dup, is_geom).is_none());
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 fn alloc_decommit_and_tail_give_back_roundtrip() {

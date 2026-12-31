@@ -465,7 +465,12 @@ impl AllocState {
         }
     }
 
-    fn is_64k_run_free(&self, start_64k: usize, count_64k: usize) -> bool {
+    fn is_64k_run_free(
+        &self,
+        start_64k: usize,
+        count_64k: usize,
+        epoch_done: &impl Fn([u64; 3]) -> bool,
+    ) -> bool {
         if start_64k + count_64k > PAGES_64K_PER_SLAB {
             return false;
         }
@@ -473,6 +478,9 @@ impl AllocState {
         let end = start_64k + count_64k;
         while p < end {
             let word = p / 64;
+            if !epoch_done(self.word_unmap_epoch[word]) {
+                return false;
+            }
             let bit = p % 64;
             let take = (64 - bit).min(end - p);
             let mask = if take == 64 {
@@ -530,7 +538,12 @@ impl AllocState {
         }
     }
 
-    fn is_64k_run_free_and_committed(&self, start_64k: usize, count_64k: usize) -> bool {
+    fn is_64k_run_free_and_committed(
+        &self,
+        start_64k: usize,
+        count_64k: usize,
+        epoch_done: &impl Fn([u64; 3]) -> bool,
+    ) -> bool {
         if start_64k + count_64k > PAGES_64K_PER_SLAB {
             return false;
         }
@@ -538,6 +551,9 @@ impl AllocState {
         let end = start_64k + count_64k;
         while p < end {
             let word = p / 64;
+            if !epoch_done(self.word_unmap_epoch[word]) {
+                return false;
+            }
             let bit = p % 64;
             let take = (64 - bit).min(end - p);
             let mask = if take == 64 {
@@ -558,17 +574,22 @@ impl AllocState {
         count_64k: usize,
         from_word: usize,
         to_word: usize,
+        epoch_done: &impl Fn([u64; 3]) -> bool,
     ) -> Option<usize> {
         let mut w = from_word;
         while w < to_word {
             let mut free = (!self.slots_64k[w]) & self.committed_64k[w];
+            if free == 0 || !epoch_done(self.word_unmap_epoch[w]) {
+                w += 1;
+                continue;
+            }
             while free != 0 {
                 let b = free.trailing_zeros() as usize;
                 let candidate = w * 64 + b;
                 if candidate + count_64k > PAGES_64K_PER_SLAB {
                     return None;
                 }
-                if self.is_64k_run_free_and_committed(candidate, count_64k) {
+                if self.is_64k_run_free_and_committed(candidate, count_64k, epoch_done) {
                     return Some(candidate);
                 }
                 let zeros = (free >> b).trailing_ones() as usize;
@@ -584,11 +605,17 @@ impl AllocState {
         None
     }
 
-    fn find_64k_run(&self, count_64k: usize, from_word: usize, to_word: usize) -> Option<usize> {
+    fn find_64k_run(
+        &self,
+        count_64k: usize,
+        from_word: usize,
+        to_word: usize,
+        epoch_done: &impl Fn([u64; 3]) -> bool,
+    ) -> Option<usize> {
         let mut w = from_word;
         while w < to_word {
             let v = self.slots_64k[w];
-            if v == u64::MAX {
+            if v == u64::MAX || !epoch_done(self.word_unmap_epoch[w]) {
                 w += 1;
                 continue;
             }
@@ -599,7 +626,7 @@ impl AllocState {
                 if candidate + count_64k > PAGES_64K_PER_SLAB {
                     return None;
                 }
-                if self.is_64k_run_free(candidate, count_64k) {
+                if self.is_64k_run_free(candidate, count_64k, epoch_done) {
                     return Some(candidate);
                 }
                 let zeros = (free >> b).trailing_ones() as usize;
@@ -616,9 +643,15 @@ impl AllocState {
     }
 
     /// Allocates a 64 KiB-aligned chunk covering `req_4k` useful 4 KiB pages
-    /// (`count_64k = req_4k.div_ceil(16)` exclusive 64 KiB pages).
+    /// (`count_64k = req_4k.div_ceil(16)` exclusive 64 KiB pages), skipping
+    /// any 64-page word whose `word_unmap_epoch` has not yet completed
+    /// according to `epoch_done`.
     /// Returns `(start_64k, count_64k)`.
-    fn alloc_64k(&mut self, req_4k: usize) -> Option<(usize, usize)> {
+    fn alloc_64k(
+        &mut self,
+        req_4k: usize,
+        epoch_done: impl Fn([u64; 3]) -> bool,
+    ) -> Option<(usize, usize)> {
         if req_4k == 0 {
             return None;
         }
@@ -627,12 +660,19 @@ impl AllocState {
             return None;
         }
         let start_64k = self
-            .find_committed_64k_run(count_64k, self.hint_64k, SLOTS_64K_WORDS)
-            .or_else(|| self.find_committed_64k_run(count_64k, 0, self.hint_64k))
-            .or_else(|| self.find_64k_run(count_64k, self.hint_64k, SLOTS_64K_WORDS))
-            .or_else(|| self.find_64k_run(count_64k, 0, self.hint_64k))?;
+            .find_committed_64k_run(count_64k, self.hint_64k, SLOTS_64K_WORDS, &epoch_done)
+            .or_else(|| self.find_committed_64k_run(count_64k, 0, self.hint_64k, &epoch_done))
+            .or_else(|| self.find_64k_run(count_64k, self.hint_64k, SLOTS_64K_WORDS, &epoch_done))
+            .or_else(|| self.find_64k_run(count_64k, 0, self.hint_64k, &epoch_done))?;
         self.set_64k_run(start_64k, count_64k, true);
         self.set_4k_run(start_64k * PAGES_4K_PER_64K, req_4k, true);
+        // Every word in the chosen run already passed `epoch_done`, so clear
+        // its expired quarantine epoch to hit the `[0; 3]` fast path next time.
+        let first_w = start_64k / 64;
+        let last_w = (start_64k + count_64k - 1) / 64;
+        for w in first_w..=last_w {
+            self.word_unmap_epoch[w] = [0; 3];
+        }
         self.hint_64k = ((start_64k + count_64k) / 64).min(SLOTS_64K_WORDS.saturating_sub(1));
         self.chunks.insert(start_64k, (count_64k, req_4k));
         Some((start_64k, count_64k))
@@ -1379,12 +1419,31 @@ pub(crate) fn alloc(size: usize) -> *mut c_void {
     if req_4k > PAGES_4K_PER_SLAB {
         return std::ptr::null_mut();
     }
+    let missed_epoch = std::cell::Cell::new(None::<[u64; 3]>);
+    let epoch_done = |ep: [u64; 3]| {
+        if ep == [0; 3] {
+            return true;
+        }
+        if let Some(m) = missed_epoch.get()
+            && ep[0] >= m[0]
+            && ep[1] >= m[1]
+            && ep[2] >= m[2]
+        {
+            return false;
+        }
+        if victory_gpu::vk_completed_reached(ep) {
+            true
+        } else {
+            missed_epoch.set(Some(ep));
+            false
+        }
+    };
     let mut found = None;
     {
         let slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
         for &slab in slabs.iter() {
             let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((start_64k, count_64k)) = a.alloc_64k(req_4k) {
+            if let Some((start_64k, count_64k)) = a.alloc_64k(req_4k, epoch_done) {
                 let (uncommitted, reused) = a.take_uncommitted_runs(start_64k, count_64k);
                 if reused > 0 {
                     sub_atomic(&FREE_COMMITTED_PAGES, reused as u64);
@@ -1405,7 +1464,7 @@ pub(crate) fn alloc(size: usize) -> *mut c_void {
         && let Some(slab) = grow_slab()
     {
         let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((start_64k, count_64k)) = a.alloc_64k(req_4k) {
+        if let Some((start_64k, count_64k)) = a.alloc_64k(req_4k, epoch_done) {
             let (uncommitted, reused) = a.take_uncommitted_runs(start_64k, count_64k);
             if reused > 0 {
                 sub_atomic(&FREE_COMMITTED_PAGES, reused as u64);
@@ -1573,13 +1632,15 @@ pub(crate) fn free(base: usize, size: usize) -> bool {
         })
         .collect();
     engine::unmap_hybrid_pages(&pages);
-    let ready = victory_gpu::vk_submitted_epoch().map(|e| {
-        [
-            e[0].saturating_add(1),
-            e[1].saturating_add(1),
-            e[2].saturating_add(1),
-        ]
-    });
+    // Invalidate GPU-side caches (vkrt BLAS/TLAS, texback, readback_probe,
+    // GPU-produced BCPack cache) outside `slab.alloc` while these pages are
+    // still pinned in `slots_64k` so no concurrent `alloc()` can reuse the VA first.
+    victory_gpu::title_memory_remapped(base, bytes);
+    victory_gpu::title_memory_written(base, bytes);
+    // Wait for all currently submitted work on every queue plus one graphics
+    // submission (which drains `take_binds` zero-binds and retires `carry.free`)
+    // without stalling forever if compute/copy queues are idle.
+    let ready = victory_gpu::vk_submitted_epoch().map(|e| [e[0].saturating_add(1), e[1], e[2]]);
     // Now release the pages to `slots_64k` and keep committed pages warm in
     // the hot reuse cushion.
     {
@@ -1755,6 +1816,8 @@ pub(crate) fn trim_tail(base: usize, keep_bytes: usize) -> bool {
         Some((tail_start, tail_len))
     };
     if let Some((tail_start, freed_64k)) = res {
+        let tail_va = slab.base + tail_start * PAGE_64K;
+        let tail_bytes = freed_64k * PAGE_64K;
         let pages: Vec<(usize, PhysPage)> = (tail_start..tail_start + freed_64k)
             .map(|p64| {
                 (
@@ -1767,13 +1830,11 @@ pub(crate) fn trim_tail(base: usize, keep_bytes: usize) -> bool {
             })
             .collect();
         engine::unmap_hybrid_pages(&pages);
-        let ready = victory_gpu::vk_submitted_epoch().map(|e| {
-            [
-                e[0].saturating_add(1),
-                e[1].saturating_add(1),
-                e[2].saturating_add(1),
-            ]
-        });
+        // Invalidate GPU-side caches outside `slab.alloc` while the trimmed
+        // tail pages are still pinned in `slots_64k`.
+        victory_gpu::title_memory_remapped(tail_va, tail_bytes);
+        victory_gpu::title_memory_written(tail_va, tail_bytes);
+        let ready = victory_gpu::vk_submitted_epoch().map(|e| [e[0].saturating_add(1), e[1], e[2]]);
         {
             let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
             let _ = a.free_range_64k(tail_start, freed_64k);
@@ -1830,6 +1891,18 @@ pub(crate) fn decommitted_mask_at(addr: usize) -> u16 {
 }
 
 // ---- Safety Net 4: XPageBytes helper ---------------------------------------
+
+/// Returns `true` if `page` is a `HYBRID_B` slab page whose OS memory is
+/// currently `MEM_COMMIT`ed (used by `unmap_hybrid_pages` to avoid calling
+/// `VirtualProtect` on decommitted pages).
+#[inline]
+pub(crate) fn is_page_os_committed(page: PhysPage) -> bool {
+    let Some(slab) = slab_of(page.section) else {
+        return false;
+    };
+    let p64 = page.page as usize;
+    p64 < PAGES_64K_PER_SLAB && slab.os_committed_64k[p64].load(Ordering::Acquire)
+}
 
 /// Returns the host VA pointer for a `HYBRID_B` 64 KiB page if it is safe to
 /// read/write on the CPU (committed, or currently hydrating inside `on_fault`).
@@ -1889,7 +1962,7 @@ mod tests {
     fn alloc_64k_aligned_and_trailing_padding_decommit() {
         let mut st = AllocState::new();
         // 100 KiB chunk (req_4k = 25) gets 2 exclusive 64 KiB pages (128 KiB).
-        let (s0, c0) = st.alloc_64k(25).unwrap();
+        let (s0, c0) = st.alloc_64k(25, |_| true).unwrap();
         assert_eq!(s0, 0);
         assert_eq!(c0, 2);
         assert_eq!(st.live_mask_64k(0), 0xFFFF);
@@ -1900,7 +1973,7 @@ mod tests {
         assert!(st.page_all_ready(1, 0x01FF));
 
         // Next small 4 KiB chunk MUST start on the next 64 KiB boundary (page 2)!
-        let (s1, c1) = st.alloc_64k(1).unwrap();
+        let (s1, c1) = st.alloc_64k(1, |_| true).unwrap();
         assert_eq!(s1, 2);
         assert_eq!(c1, 1);
         assert_eq!(st.live_mask_64k(2), 0x0001);
@@ -1947,14 +2020,14 @@ mod tests {
     fn reuse_cushion_avoids_recommit_and_trims_excess_coalesced() {
         let mut st = AllocState::new();
         // First alloc of 4 x 64 KiB pages needs 1 uncommitted run of length 4.
-        let (s0, c0) = st.alloc_64k(64).unwrap();
+        let (s0, c0) = st.alloc_64k(64, |_| true).unwrap();
         let (u0, r0) = st.take_uncommitted_runs(s0, c0);
         assert_eq!(u0, vec![(0, 4)]);
         assert_eq!(r0, 0);
         // Free leaves all 4 pages committed in the hot reuse cushion.
         assert_eq!(st.free_chunk_64k(s0), Some(4));
         // Second alloc reuses those exact 4 committed pages: ZERO commits needed!
-        let (s1, c1) = st.alloc_64k(64).unwrap();
+        let (s1, c1) = st.alloc_64k(64, |_| true).unwrap();
         let (u1, r1) = st.take_uncommitted_runs(s1, c1);
         assert!(u1.is_empty());
         assert_eq!(r1, 4);
@@ -1974,7 +2047,7 @@ mod tests {
     fn tail_and_partial_free_64k() {
         let mut st = AllocState::new();
         // Allocate 3 x 64 KiB pages (192 KiB).
-        let (head, count) = st.alloc_64k(48).unwrap();
+        let (head, count) = st.alloc_64k(48, |_| true).unwrap();
         assert_eq!((head, count), (0, 3));
         // Tail trim last 64 KiB page (page 2).
         assert_eq!(st.free_range_64k(2, 1), Some(1));
@@ -2032,7 +2105,7 @@ mod tests {
             .expect("reserve slab");
         let section = SectionId(HYBRID_B_SECTION_BASE + MAX_SLABS as u32 - 2);
         let slab = Slab::new(base, section);
-        let (start, _) = slab.alloc.lock().unwrap().alloc_64k(16).unwrap();
+        let (start, _) = slab.alloc.lock().unwrap().alloc_64k(16, |_| true).unwrap();
         assert_eq!(start, 0);
         // Mark all 16 x 4 KiB slots as tex-ready (`decommit_range`).
         slab.tex_ready_4k_mask[0].store(0xFFFF, Ordering::Release);
@@ -2059,7 +2132,7 @@ mod tests {
             .expect("reserve slab");
         let section = SectionId(HYBRID_B_SECTION_BASE + MAX_SLABS as u32 - 1);
         let slab = Slab::new(base, section);
-        let (start, _) = slab.alloc.lock().unwrap().alloc_64k(16).unwrap();
+        let (start, _) = slab.alloc.lock().unwrap().alloc_64k(16, |_| true).unwrap();
         assert_eq!(start, 0);
         // Simulate marking page 0 as final & decommitted.
         slab.final_64k[0].store(1, Ordering::Release);
@@ -2077,7 +2150,7 @@ mod tests {
     #[test]
     fn trim_pins_slots_against_concurrent_alloc() {
         let mut a = AllocState::new();
-        let (s0, n0) = a.alloc_64k(32).expect("alloc 2x64k");
+        let (s0, n0) = a.alloc_64k(32, |_| true).expect("alloc 2x64k");
         assert_eq!((s0, n0), (0, 2));
         let (uncommitted, reused) = a.take_uncommitted_runs(s0, n0);
         assert_eq!(uncommitted, vec![(0, 2)]);
@@ -2088,12 +2161,16 @@ mod tests {
         assert_eq!(runs, vec![(0, 2)]);
         assert_eq!(taken, 2);
         // A concurrent `alloc_64k` must NOT receive pages 0 or 1 while trim is in flight.
-        let (s1, n1) = a.alloc_64k(16).expect("alloc while trim in flight");
+        let (s1, n1) = a
+            .alloc_64k(16, |_| true)
+            .expect("alloc while trim in flight");
         assert!(s1 >= 2, "alloc collided with in-flight trim: got {s1}");
         assert_eq!(n1, 1);
         // Once trim completes, pages 0..2 become allocatable again.
         a.finish_trim_runs(&[(0, 2, true)]);
-        let (s2, n2) = a.alloc_64k(32).expect("alloc after trim finished");
+        let (s2, n2) = a
+            .alloc_64k(32, |_| true)
+            .expect("alloc after trim finished");
         assert_eq!((s2, n2), (0, 2));
     }
 
@@ -2110,8 +2187,8 @@ mod tests {
     fn alloc_prefers_committed_free_run() {
         let mut a = AllocState::new();
         // Allocate two chunks at pages 0..2 and 2..4; commit only 2..4.
-        let (s0, n0) = a.alloc_64k(32).expect("alloc 0");
-        let (s1, n1) = a.alloc_64k(32).expect("alloc 1");
+        let (s0, n0) = a.alloc_64k(32, |_| true).expect("alloc 0");
+        let (s1, n1) = a.alloc_64k(32, |_| true).expect("alloc 1");
         assert_eq!((s0, n0), (0, 2));
         assert_eq!((s1, n1), (2, 2));
         a.set_64k_committed(s1, n1, true);
@@ -2119,10 +2196,56 @@ mod tests {
         assert_eq!(a.free_range_64k(s0, n0), Some(2));
         assert_eq!(a.free_range_64k(s1, n1), Some(2));
         // Next 2-page alloc MUST pick the warm committed 2..4 run first!
-        let (s2, n2) = a.alloc_64k(32).expect("alloc 2");
+        let (s2, n2) = a.alloc_64k(32, |_| true).expect("alloc 2");
         assert_eq!((s2, n2), (2, 2));
         let (uncommitted, reused) = a.take_uncommitted_runs(s2, n2);
         assert!(uncommitted.is_empty());
         assert_eq!(reused, 2);
+    }
+
+    #[test]
+    fn alloc_64k_skips_quarantined_words_until_epoch_completes() {
+        let mut a = AllocState::new();
+        let reached = |done: [u64; 3]| {
+            move |ep: [u64; 3]| {
+                ep == [0; 3] || (done[0] >= ep[0] && done[1] >= ep[1] && done[2] >= ep[2])
+            }
+        };
+
+        // Allocate and commit 4 pages in word 0 (pages 0..4), then free with epoch [10, 2, 1].
+        let (s0, n0) = a.alloc_64k(64, reached([0, 0, 0])).expect("alloc 0");
+        assert_eq!((s0, n0), (0, 4));
+        a.set_64k_committed(s0, n0, true);
+        assert_eq!(a.free_range_64k(s0, n0), Some(4));
+        a.note_unmap_epoch(s0, n0, [10, 2, 1]);
+
+        // Before epoch [10, 2, 1] completes, word 0 is quarantined: alloc MUST
+        // skip word 0 (even though 0..4 is committed!) and place in word 1.
+        let (s1, n1) = a.alloc_64k(64, reached([9, 2, 1])).expect("alloc 1");
+        assert!(s1 >= 64, "reused quarantined word 0 at page {s1}");
+        assert_eq!(n1, 4);
+
+        // Multi-word span check: word 0 is done, word 1 is quarantined.
+        // A 70-page run starting in word 0 would span into word 1, so it MUST
+        // skip both and start at word 2 (page 128+).
+        assert_eq!(a.free_range_64k(s1, n1), Some(4));
+        a.note_unmap_epoch(s1, n1, [20, 2, 1]);
+        let (s_span, n_span) = a
+            .alloc_64k(70 * PAGES_4K_PER_64K, reached([10, 2, 1]))
+            .expect("alloc multi-word span");
+        assert!(
+            s_span >= 128,
+            "multi-word run spanned into quarantined word 1 at page {s_span}"
+        );
+        assert_eq!(n_span, 70);
+
+        // Once epoch [10, 2, 1] has completed, a 4-page alloc reuses the warm
+        // committed pages 0..4 in word 0 and clears its expired epoch.
+        let (s2, n2) = a.alloc_64k(64, reached([10, 2, 1])).expect("alloc 2");
+        assert_eq!((s2, n2), (0, 4));
+        let (uncommitted, reused) = a.take_uncommitted_runs(s2, n2);
+        assert!(uncommitted.is_empty());
+        assert_eq!(reused, 4);
+        assert_eq!(a.word_unmap_epoch[0], [0; 3]);
     }
 }

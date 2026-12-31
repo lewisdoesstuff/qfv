@@ -178,34 +178,93 @@ pub(crate) fn phys_of(addr: usize) -> Option<(PhysPage, u32)> {
     state()?.views.resolve(addr)
 }
 
+/// Coalesces sorted 64 KiB page addresses into contiguous `Range`s and calls `f`.
+fn for_each_contiguous_page_range(vas: &[usize], mut f: impl FnMut(Range)) {
+    if vas.is_empty() {
+        return;
+    }
+    let mut start = vas[0];
+    let mut end = start + PAGE;
+    for &va in &vas[1..] {
+        if va == end {
+            end += PAGE;
+        } else {
+            f(Range::new(start as u64, (end - start) as u64));
+            start = va;
+            end = start + PAGE;
+        }
+    }
+    f(Range::new(start as u64, (end - start) as u64));
+}
+
 /// Registers newly activated 64 KiB pages of a `HYBRID_B` slab with `Views`
 /// and `victory_mem::Engine` (called on page refcount `0 -> 1`).
 pub(super) fn map_hybrid_pages(pages: &[(usize, PhysPage)]) {
+    if pages.is_empty() {
+        return;
+    }
     let Some(s) = state() else {
         return;
     };
-    for &(va, page) in pages {
-        s.views.insert(va, PAGE, page.section, page.page);
+    {
+        let mut r = s.views.write();
+        for &(va, page) in pages {
+            r.views.insert(
+                va,
+                ViewInfo {
+                    len: PAGE,
+                    section: page.section,
+                    first: page.page,
+                },
+            );
+            r.shown.entry(page).or_default().push(Shown {
+                at: va,
+                view: va,
+                prot: AtomicU32::new(0),
+                early: AtomicBool::new(false),
+                cool: AtomicU8::new(0),
+                titled: AtomicBool::new(false),
+            });
+        }
     }
     let _up = ceiling::raise();
-    for &(va, page) in pages {
-        s.engine.map(va as u64, page);
+    let maps: Vec<(u64, PhysPage)> = pages.iter().map(|&(va, page)| (va as u64, page)).collect();
+    let taken = s.engine.map_many(&maps);
+    let mut shown_vas: Vec<usize> = pages
+        .iter()
+        .zip(taken)
+        .filter_map(|(&(va, _), took)| took.then_some(va))
+        .collect();
+    if !shown_vas.is_empty() {
+        if !shown_vas.is_sorted() {
+            shown_vas.sort_unstable();
+        }
+        for_each_contiguous_page_range(&shown_vas, |range| {
+            s.engine.mark_textures(range);
+            s.engine.presence_changed(range);
+        });
     }
 }
 
 /// Unregisters emptied 64 KiB pages of a `HYBRID_B` slab from
-/// `victory_mem::Engine` and `Views` (called on page free). For any removed
-/// view whose shadow was non-zero (`PAGE_READONLY` / `PAGE_NOACCESS`), restores
-/// `PAGE_READWRITE` so a page reused from the hot committed cushion is never
-/// handed out read-only (and `Views::insert` starts fresh with `prot = 0`).
+/// `victory_mem::Engine` and `Views` (called on page free / tail trim).
+/// Drops all per-page engine state (`PageTable`, `OwnershipTable`,
+/// `GuardTable`, `Carry`, `hot_fetch`, zero-binds + deferred sparse VRAM
+/// retirement) via `Engine::drop_pages`, removes `Views`, restores
+/// `PAGE_READWRITE` for any removed view whose shadow was non-zero
+/// (`PAGE_READONLY` / `PAGE_NOACCESS`) so a page reused from the hot committed
+/// cushion is never handed out read-only, and notifies texture presence.
 pub(super) fn unmap_hybrid_pages(pages: &[(usize, PhysPage)]) {
+    if pages.is_empty() {
+        return;
+    }
     let Some(s) = state() else {
         return;
     };
     let _up = ceiling::raise();
-    for &(va, _) in pages {
-        s.engine.unmap(va as u64);
-    }
+    let drop_list: Vec<(u64, PhysPage)> =
+        pages.iter().map(|&(va, page)| (va as u64, page)).collect();
+    s.engine.drop_pages(&drop_list);
     let mut need_rw: Vec<usize> = Vec::new();
     {
         let mut r = s.views.write();
@@ -215,6 +274,7 @@ pub(super) fn unmap_hybrid_pages(pages: &[(usize, PhysPage)]) {
                 if at
                     .iter()
                     .any(|sh| sh.at == va && sh.prot.load(Ordering::Relaxed) != 0)
+                    && super::hybrid_geom::is_page_os_committed(page)
                 {
                     need_rw.push(va);
                 }
@@ -227,29 +287,28 @@ pub(super) fn unmap_hybrid_pages(pages: &[(usize, PhysPage)]) {
     }
     if !need_rw.is_empty() {
         need_rw.sort_unstable();
-        let mut i = 0;
-        while i < need_rw.len() {
-            let start = need_rw[i];
-            let mut end = start + PAGE;
-            i += 1;
-            while i < need_rw.len() && need_rw[i] == end {
-                end += PAGE;
-                i += 1;
-            }
+        for_each_contiguous_page_range(&need_rw, |range| {
             let mut old = 0;
             // SAFETY: caller guarantees these pages are still committed and
             // exclusively owned by the freeing thread (not yet returned to
             // `slots_64k`).
             unsafe {
                 VirtualProtect(
-                    start as *const c_void,
-                    end - start,
+                    range.start as *const c_void,
+                    range.len() as usize,
                     PAGE_READWRITE,
                     &mut old,
                 );
             }
-        }
+        });
     }
+    let mut all_vas: Vec<usize> = pages.iter().map(|&(va, _)| va).collect();
+    if !all_vas.is_sorted() {
+        all_vas.sort_unstable();
+    }
+    for_each_contiguous_page_range(&all_vas, |range| {
+        s.engine.presence_changed(range);
+    });
 }
 
 // ---- section ids --------------------------------------------------------

@@ -979,6 +979,20 @@ impl OwnershipTable {
         self.fetched.notify_all();
     }
 
+    /// Forgets every page in `pages` (all become CPU-owned). Wakes waiters.
+    pub fn forget_pages(&self, pages: &[PhysPage]) {
+        if pages.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.lock();
+            for &page in pages {
+                st.clear(page);
+            }
+        }
+        self.fetched.notify_all();
+    }
+
     /// xmem freed section `s`: forgets every page of it. Wakes waiters.
     pub fn drop_section(&self, s: SectionId) {
         {

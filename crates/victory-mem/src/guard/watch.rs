@@ -1313,6 +1313,16 @@ impl WatchSet {
             }
         }
     }
+
+    /// Removes `page` from lazy-release tracking and unlinks it from any watch.
+    pub(super) fn forget_page(&mut self, page: PhysPage) {
+        if !self.lazy.is_empty() {
+            self.lazy.remove(&page);
+        }
+        if !self.links.is_empty() {
+            self.unlink_page(page);
+        }
+    }
 }
 
 impl Inner {

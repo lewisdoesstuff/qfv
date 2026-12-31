@@ -904,33 +904,54 @@ mod imp {
         // SAFETY: live map passed by the engine.
         let read = unsafe { page_count::Map::at(map) };
         let listed = read.listed();
-        if let Some(hooks) = GEOM_HOOKS.get()
-            && read.entries[..listed]
+        let any_geom = GEOM_HOOKS.get().is_some_and(|hooks| {
+            read.entries[..listed]
                 .iter()
                 .any(|e| e.base != 0 && (hooks.contains)(e.base))
-        {
-            let keep = usize::from(read.pages) * PAGE;
-            let mut handled = false;
-            if listed > 0 {
-                let last_idx = listed - 1;
-                for (i, e) in read.entries[..listed].iter().enumerate() {
-                    if e.base == 0 || !(hooks.contains)(e.base) {
-                        continue;
-                    }
-                    if i == last_idx && keep > 0 && keep < e.size {
-                        if (hooks.trim_tail)(e.base, keep) {
-                            handled = true;
+        });
+        if any_geom && let Some(hooks) = GEOM_HOOKS.get() {
+            if let Some(plan) = page_count::decode_geom(&read, |base| {
+                INDEX.find(base).is_none() && (hooks.contains)(base)
+            }) {
+                // Validate/apply the tail trim BEFORE freeing any whole entries
+                // so a rejected cut never leaves the map half-released.
+                let cut_ok = match plan.cut {
+                    Some((cut, keep)) => (hooks.trim_tail)(cut.base, keep),
+                    None => true,
+                };
+                if cut_ok {
+                    for e in &plan.whole[..plan.whole_count] {
+                        if (hooks.free)(e.base, e.size) {
+                            FREES.fetch_add(1, Ordering::Relaxed);
                         }
-                    } else if (hooks.free)(e.base, e.size) {
-                        FREES.fetch_add(1, Ordering::Relaxed);
-                        handled = true;
                     }
+                    maybe_log_stats();
+                    return;
                 }
             }
-            if handled {
-                maybe_log_stats();
-                return;
+            tracing::warn!(
+                count_a = read.count_a,
+                count_b = read.count_b,
+                pages = read.pages,
+                "hybrid_streamed_chunks: unexpected/mixed page-count map with geom entries; passing through"
+            );
+            unsafe { call_orig_page_count(map) };
+            return;
+        }
+        if read.total() > page_count::MAX_ENTRIES {
+            let any_ours = read.entries[..listed]
+                .iter()
+                .any(|e| e.base != 0 && INDEX.find(e.base).is_some());
+            if any_ours {
+                tracing::warn!(
+                    count_a = read.count_a,
+                    count_b = read.count_b,
+                    pages = read.pages,
+                    "hybrid_streamed_chunks: page-count map exceeds MAX_ENTRIES; passing through"
+                );
             }
+            unsafe { call_orig_page_count(map) };
+            return;
         }
         let any_ours = read.entries[..listed]
             .iter()

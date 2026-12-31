@@ -22,8 +22,12 @@ pub(super) struct Map {
 }
 
 impl Map {
+    pub(super) fn total(&self) -> usize {
+        usize::from(self.count_a) + usize::from(self.count_b)
+    }
+
     pub(super) fn listed(&self) -> usize {
-        (usize::from(self.count_a) + usize::from(self.count_b)).min(MAX_ENTRIES)
+        self.total().min(MAX_ENTRIES)
     }
 
     pub(super) fn read(bytes: &[u8]) -> Self {
@@ -97,5 +101,59 @@ pub(super) fn decode(map: &Map) -> Option<Plan> {
         whole_count: last,
         cut,
         keep,
+    })
+}
+
+/// Decoded release plan for a pure Class-B (`hybrid_geom`) page-count map.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct GeomPlan {
+    pub whole: [Entry; MAX_ENTRIES],
+    pub whole_count: usize,
+    pub cut: Option<(Entry, usize)>,
+}
+
+/// Decodes a pure Class-B (`hybrid_geom`) map if and only if:
+/// - there are no Class-A entries (`count_a == 0`),
+/// - all entries fit within `MAX_ENTRIES` (`1 <= count_b <= MAX_ENTRIES`),
+/// - every entry is non-empty, has a distinct base, and is owned by `is_geom`,
+/// - if `pages != 0`, `keep = pages * 4 KiB` strictly trims the last entry
+///   (`keep < last.size`) and `last.size` is a sane chunk size (`<= 0x0FFF_FFFF`).
+///
+/// Rejects mixed maps (Class-A + Class-B or `hybrid_geom` + xmem), overflow
+/// maps (`total > MAX_ENTRIES`), and invalid tail cuts so callers never drop
+/// foreign entries or prematurely trim live Class-B chunks.
+pub(super) fn decode_geom(map: &Map, is_geom: impl Fn(usize) -> bool) -> Option<GeomPlan> {
+    if map.count_a != 0 || map.count_b == 0 || map.total() > MAX_ENTRIES {
+        return None;
+    }
+    let n = usize::from(map.count_b);
+    let entries = &map.entries[..n];
+    for (i, e) in entries.iter().enumerate() {
+        if e.base == 0 || e.size == 0 || !is_geom(e.base) {
+            return None;
+        }
+        if entries[..i].iter().any(|prev| prev.base == e.base) {
+            return None;
+        }
+    }
+    let mut whole = [Entry::default(); MAX_ENTRIES];
+    if map.pages == 0 {
+        whole[..n].copy_from_slice(entries);
+        return Some(GeomPlan {
+            whole,
+            whole_count: n,
+            cut: None,
+        });
+    }
+    let last = entries[n - 1];
+    let keep = usize::from(map.pages) * 0x1000;
+    if keep == 0 || keep >= last.size || last.size > 0x0FFF_FFFF {
+        return None;
+    }
+    whole[..n - 1].copy_from_slice(&entries[..n - 1]);
+    Some(GeomPlan {
+        whole,
+        whole_count: n - 1,
+        cut: Some((last, keep)),
     })
 }

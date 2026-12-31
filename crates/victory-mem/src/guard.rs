@@ -2850,21 +2850,21 @@ impl GuardTable {
         let Inner {
             pages: table,
             hot_pages,
+            rest_pages,
             c,
             watch,
             ..
         } = &mut *inner;
         let mut ops = Vec::with_capacity(pages.len());
         for &page in pages {
+            watch.forget_page(page);
             let Some(mut g) = table.remove(&page) else {
                 continue;
             };
-            if g.watched != 0 {
-                watch.unlink_page(page);
-            }
             clear_hot(c, &mut g);
             end_final(c, &mut g, ALL, EndWhy::Forgot);
             hot_pages.remove(&page);
+            rest_pages.remove(&page);
             if g.protect != Protect::Open {
                 c.guarded_pages -= 1;
                 ops.push(GuardOp {

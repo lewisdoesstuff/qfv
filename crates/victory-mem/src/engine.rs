@@ -206,6 +206,17 @@ struct Carry {
     /// `backed`, and goes at N+3). That is the window the sets must cover.
     dropped_now: HashSet<SectionId>,
     dropped_prev: HashSet<SectionId>,
+    /// Per-page equivalent of `dropped_now` / `dropped_prev` for
+    /// [`Engine::drop_pages`], mapping each dropped page to `u64::MAX` while
+    /// the drop is in flight and then to `PageTable::map_seq` right after
+    /// `PageTable::drop_pages`. Comparing against `take_map_seq` rejects any
+    /// stale `backed_many` from a plan taken before the drop while letting a
+    /// subsequent re-map + `begin_submission` back the recycled page cleanly.
+    dropped_pages_now: crate::fxhash::FxHashMap<PhysPage, u64>,
+    dropped_pages_prev: crate::fxhash::FxHashMap<PhysPage, u64>,
+    /// `PageTable::map_seq` captured atomically during the latest
+    /// `begin_submission`'s `take_newly_named`.
+    take_map_seq: u64,
 }
 
 /// Orders `v` by texture and unites each texture's ranges that overlap or
@@ -1496,6 +1507,67 @@ impl Engine {
         gone
     }
 
+    /// Per-page equivalent of [`drop_section`](Engine::drop_section), used by
+    /// reusable slab pools (`hybrid_geom`) that free individual 64 KiB pages
+    /// within a long-lived synthetic section. Unmaps each page, forgets its
+    /// sparse backing (queuing zero-binds and handing the backing to the next
+    /// `SubmissionPlan::free`), forgets ownership and guards (including CPU
+    /// and texture watches), and purges carry / hot-fetch / block-hash state.
+    pub fn drop_pages(&self, pages: &[(u64, PhysPage)]) -> Vec<(PhysPage, Backing)> {
+        if pages.is_empty() {
+            return Vec::new();
+        }
+        let phys_pages: Vec<PhysPage> = pages.iter().map(|&(_, p)| p).collect();
+        // First: mark every dropped page in-flight (`u64::MAX`) so any racing
+        // `backed_many` from an earlier plan frees its backing immediately.
+        {
+            let mut carry = locked(&self.carry);
+            for &p in &phys_pages {
+                carry.dropped_pages_now.insert(p, u64::MAX);
+            }
+        }
+        let (gone, drop_seq) = self.pages.drop_pages_with_seq(pages);
+        self.owners.forget_pages(&phys_pages);
+        {
+            let _p = self.lock_protect_pages(&phys_pages);
+            self.guards.forget(&phys_pages);
+        }
+        let dropped_set: crate::fxhash::FxHashSet<PhysPage> = phys_pages.iter().copied().collect();
+        {
+            let mut carry = locked(&self.carry);
+            for &p in &phys_pages {
+                if let Some(slot) = carry.dropped_pages_now.get_mut(&p) {
+                    if *slot == u64::MAX || *slot < drop_seq {
+                        *slot = drop_seq;
+                    }
+                } else if let Some(slot) = carry.dropped_pages_prev.get_mut(&p)
+                    && (*slot == u64::MAX || *slot < drop_seq)
+                {
+                    *slot = drop_seq;
+                }
+            }
+            carry.backed.retain(|p| !dropped_set.contains(p));
+            carry.hot.retain(|r| !dropped_set.contains(&r.page));
+            carry.unkept.retain(|r| !dropped_set.contains(&r.page));
+            carry.free.extend_from_slice(&gone);
+        }
+        locked(&self.hot_fetch).retain(|p, _| !dropped_set.contains(p));
+        {
+            let mut bh = locked(&self.block_hashes);
+            for &p in &phys_pages {
+                bh.remove(&p);
+            }
+        }
+        locked(&self.pushed).retain(|r| !dropped_set.contains(&r.page));
+        if cfg!(test) || crate::final_class::final_check_on() {
+            let mut fc = locked(&self.final_check);
+            for &p in &phys_pages {
+                fc.forget(p, u16::MAX);
+            }
+        }
+        gone
+    }
+
     /// Runs `apply` with `page`'s current protection, under the lock the
     /// guard table and its protector calls hold (module doc). xmem calls it
     /// when it maps a new view of a page, to protect that view as the
@@ -1900,8 +1972,9 @@ impl Engine {
         // unless `skip_hot` (back-to-back batch in the same `pump_batches`).
         let hot = {
             let mut carry = locked(&self.carry);
-            // The generations of dropped sections (`Carry::dropped_now`).
+            // The generations of dropped sections and pages (`Carry::dropped_now`).
             carry.dropped_prev = std::mem::take(&mut carry.dropped_now);
+            carry.dropped_pages_prev = std::mem::take(&mut carry.dropped_pages_now);
             if skip_hot {
                 Vec::new()
             } else {
@@ -1942,7 +2015,7 @@ impl Engine {
             (drained, push, t_drain, t_plan)
         };
         let t3 = std::time::Instant::now();
-        let named = self.pages.take_newly_named(frame);
+        let (named, take_seq) = self.pages.take_newly_named_with_seq(frame);
         self.note_tex_bypass_backs(&named.back);
         let unmapped_named = self.class_b_pages_among(&named.unmapped_at);
         let t_take = t3.elapsed().as_nanos() as u64;
@@ -1968,6 +2041,7 @@ impl Engine {
         BEGIN_SUB_NS[4].fetch_add(t_parked, Ordering::Relaxed);
         let (free, mut marked) = {
             let mut carry = locked(&self.carry);
+            carry.take_map_seq = take_seq;
             (
                 std::mem::take(&mut carry.free),
                 std::mem::take(&mut carry.marked),
@@ -2035,10 +2109,20 @@ impl Engine {
             return;
         }
         let mut carry = locked(&self.carry);
+        let take_seq = carry.take_map_seq;
         let mut live: Vec<(PhysPage, Backing)> = Vec::with_capacity(entries.len());
         for &(phys, b) in entries {
+            let page_dropped = carry
+                .dropped_pages_now
+                .get(&phys)
+                .is_some_and(|&drop_seq| drop_seq >= take_seq)
+                || carry
+                    .dropped_pages_prev
+                    .get(&phys)
+                    .is_some_and(|&drop_seq| drop_seq >= take_seq);
             if carry.dropped_now.contains(&phys.section)
                 || carry.dropped_prev.contains(&phys.section)
+                || page_dropped
             {
                 carry.free.push((phys, b));
                 continue;
@@ -5442,6 +5526,165 @@ mod tests {
         assert_eq!(e.drop_section(SectionId(1)), vec![(pg(0), B0)]);
         assert_eq!(e.begin_submission(2, &[]).free, vec![(pg(0), B0)]);
         assert!(e.begin_submission(3, &[]).free.is_empty());
+    }
+
+    #[test]
+    fn drop_pages_clears_tables_queues_zero_binds_and_leaves_siblings_untouched() {
+        let (e, _, _) = guarded();
+        let b1 = Backing { block: 0, page: 1 };
+        let b2 = Backing { block: 0, page: 2 };
+        e.map(A, pg(0));
+        e.map(A + PAGE, pg(1));
+        let plan = e.begin_submission(1, &[Range::new(A, 2 * PAGE)]);
+        assert_eq!(plan.back, vec![pg(0), pg(1)]);
+        e.backed_many(&[(pg(0), B0), (pg(1), b1)]);
+        e.arm(&plan);
+        e.take_binds();
+        // Put both pages under GPU ownership (`NoAccess` guard + block hashes).
+        e.end_submission(&[Range::new(A, 2 * PAGE)], GpuEpoch([5, 0, 0]));
+        e.set_block_hashes(pg(0), vec![0xAAu32; 4].into());
+        e.set_block_hashes(pg(1), vec![0xBBu32; 4].into());
+        assert_eq!(
+            e.owners.owner(pg(0)),
+            crate::own::Owner::Gpu(GpuEpoch([5, 0, 0]))
+        );
+        assert_eq!(
+            e.owners.owner(pg(1)),
+            crate::own::Owner::Gpu(GpuEpoch([5, 0, 0]))
+        );
+        assert_eq!(
+            e.guards.tracked(pg(0)),
+            Some(crate::guard::Protect::NoAccess)
+        );
+        assert_eq!(
+            e.guards.tracked(pg(1)),
+            Some(crate::guard::Protect::NoAccess)
+        );
+
+        // Drop ONLY pg(0); sibling pg(1) in the same SectionId(1) must stay intact.
+        let gone = e.drop_pages(&[(A, pg(0))]);
+        assert_eq!(gone, vec![(pg(0), B0)]);
+        assert_eq!(e.pages.phys_at(A), None);
+        assert_eq!(e.pages.backing(pg(0)), None);
+        assert_eq!(e.guards.tracked(pg(0)), None);
+        assert_eq!(e.owners.owner(pg(0)), crate::own::Owner::Cpu);
+        assert!(e.block_hashes(pg(0)).is_none());
+        // Sibling pg(1) is completely untouched.
+        assert_eq!(e.pages.phys_at(A + PAGE), Some(pg(1)));
+        assert_eq!(e.pages.backing(pg(1)), Some(b1));
+        assert_eq!(
+            e.guards.tracked(pg(1)),
+            Some(crate::guard::Protect::NoAccess)
+        );
+        assert_eq!(
+            e.owners.owner(pg(1)),
+            crate::own::Owner::Gpu(GpuEpoch([5, 0, 0]))
+        );
+        assert!(e.block_hashes(pg(1)).is_some());
+
+        // Zero-bind is queued for A, and B0 is surfaced in the next plan's `free`.
+        assert_eq!(e.take_binds(), vec![Bind { va: A, to: None }]);
+        let plan2 = e.begin_submission(2, &[]);
+        assert_eq!(plan2.free, vec![(pg(0), B0)]);
+        assert!(e.begin_submission(3, &[]).free.is_empty());
+
+        // Re-mapping the SAME (A, pg(0)) re-backs, binds, arms, and uploads cleanly.
+        e.map(A, pg(0));
+        let plan4 = e.begin_submission(4, &[Range::new(A, 64)]);
+        assert_eq!(plan4.back, vec![pg(0)]);
+        e.backed_many(&[(pg(0), b2)]);
+        e.arm(&plan4);
+        assert_eq!(e.pages.backing(pg(0)), Some(b2));
+        assert_eq!(
+            e.guards.tracked(pg(0)),
+            Some(crate::guard::Protect::WriteGuard)
+        );
+        assert_eq!(
+            e.take_binds(),
+            vec![Bind {
+                va: A,
+                to: Some(b2)
+            }]
+        );
+        // Write fault on the recycled page opens and schedules a push cleanly.
+        assert!(matches!(e.on_touch(pg(0), 16, true), Touch::Opened(_)));
+        let plan5 = e.begin_submission(5, &[Range::new(A, 64)]);
+        assert!(
+            plan5.push.runs.iter().any(|r| r.page == pg(0)),
+            "recycled page must push dirty CPU writes cleanly"
+        );
+    }
+
+    #[test]
+    fn drop_pages_rejects_stale_backed_many_and_allows_fresh_remap() {
+        let (e, _, _) = guarded();
+        let b1 = Backing { block: 0, page: 1 };
+        let b2 = Backing { block: 0, page: 2 };
+        e.map(A, pg(0));
+        e.map(A + PAGE, pg(1));
+        let plan1 = e.begin_submission(1, &[Range::new(A, 2 * PAGE)]);
+        assert_eq!(plan1.back, vec![pg(0), pg(1)]);
+
+        // Drop pg(0) BEFORE plan1's `backed_many` lands; even if pg(0) is
+        // immediately re-mapped before `backed_many`, plan1's stale backing
+        // must still be rejected while sibling pg(1) succeeds.
+        assert!(e.drop_pages(&[(A, pg(0))]).is_empty());
+        e.map(A, pg(0));
+        e.backed_many(&[(pg(0), B0), (pg(1), b1)]);
+        e.arm(&plan1);
+        assert_eq!(e.pages.backing(pg(0)), None);
+        assert_eq!(e.pages.backing(pg(1)), Some(b1));
+
+        // The next submission returns the rejected B0 in `free` AND backs the
+        // freshly re-mapped pg(0) cleanly even though pg(0) is in
+        // `dropped_pages_prev`.
+        let plan2 = e.begin_submission(2, &[Range::new(A, 4)]);
+        assert_eq!(plan2.free, vec![(pg(0), B0)]);
+        assert_eq!(plan2.back, vec![pg(0)]);
+        e.backed_many(&[(pg(0), b2)]);
+        e.arm(&plan2);
+        assert_eq!(e.pages.backing(pg(0)), Some(b2));
+        assert_eq!(
+            e.guards.tracked(pg(0)),
+            Some(crate::guard::Protect::WriteGuard)
+        );
+    }
+
+    #[test]
+    fn drop_pages_clears_hot_final_and_watch_state() {
+        let (e, _, _) = guarded();
+        let b1 = Backing { block: 0, page: 1 };
+        e.map(A, pg(0));
+        e.map(A + PAGE, pg(1));
+        let _w = e.watch_cpu(Range::new(A, 2 * PAGE));
+        let plan = e.begin_submission(1, &[Range::new(A, 2 * PAGE)]);
+        e.backed_many(&[(pg(0), B0), (pg(1), b1)]);
+        e.arm(&plan);
+        e.take_binds();
+        // Repeatedly fault unit 0 of pg(0) across frames so it becomes hot,
+        // and mark unit 1 final.
+        for f in 2..=8 {
+            let _ = e.on_touch(pg(0), 0, true);
+            let p = e.begin_submission(f, &[Range::new(A, 2 * PAGE)]);
+            e.arm(&p);
+        }
+        assert!(
+            e.guards.counters().hot_units > 0,
+            "pg(0) unit 0 should be hot before drop_pages"
+        );
+        // Drop pg(0): hot units, carry.hot, armed, watch link, and backing all clear.
+        assert_eq!(e.drop_pages(&[(A, pg(0))]), vec![(pg(0), B0)]);
+        assert_eq!(e.guards.counters().hot_units, 0);
+        assert_eq!(e.guards.tracked(pg(0)), None);
+        assert_eq!(e.guards.armed_mask(pg(0)), 0);
+        assert_eq!(e.guards.final_masks(&[pg(0)]), vec![0]);
+        assert!(locked(&e.carry).hot.iter().all(|r| r.page != pg(0)));
+        // Sibling pg(1) remains backed and write-guarded.
+        assert_eq!(e.pages.backing(pg(1)), Some(b1));
+        assert_eq!(
+            e.guards.tracked(pg(1)),
+            Some(crate::guard::Protect::WriteGuard)
+        );
     }
 
     /// A card-owned page's bytes live only in its backing: when its last

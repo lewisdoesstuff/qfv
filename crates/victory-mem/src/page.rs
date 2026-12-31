@@ -1517,6 +1517,13 @@ impl PageTable {
     /// virtual page with nothing mapped is counted in `unmapped` and its
     /// name is dropped (a later map names it again only if it is pinned).
     pub fn take_newly_named(&self, frame: u32) -> NewlyNamed {
+        self.take_newly_named_with_seq(frame).0
+    }
+
+    /// [`take_newly_named`](PageTable::take_newly_named) plus the table's
+    /// `map_seq` captured under the same hold of `inner` (used by
+    /// `Engine::drop_pages` to order dropped pages against re-maps).
+    pub(crate) fn take_newly_named_with_seq(&self, frame: u32) -> (NewlyNamed, u64) {
         let mut inner = self.lock();
         inner.frame = frame;
         let use_done = done_on();
@@ -1596,7 +1603,8 @@ impl PageTable {
             seen = HashSet::default();
         }
         inner.seen = seen;
-        out
+        let seq = self.map_seq.load(Ordering::Acquire);
+        (out, seq)
     }
 
     /// A submission of `frame` begins: the done bits of another frame are
@@ -2523,6 +2531,58 @@ impl PageTable {
         }
         self.note_parked(&inner);
         out
+    }
+
+    /// Per-page equivalent of [`drop_section`](PageTable::drop_section):
+    /// unmaps each `(va, phys)` (and any other aliases of `phys`), forgets
+    /// `phys`'s backing (queuing zero binds), removes `phys` from
+    /// `inner.sections`, and returns the forgotten `(phys, Backing)` pairs.
+    pub fn drop_pages(&self, pages: &[(u64, PhysPage)]) -> Vec<(PhysPage, Backing)> {
+        self.drop_pages_with_seq(pages).0
+    }
+
+    /// [`drop_pages`](PageTable::drop_pages) plus `map_seq` captured at the
+    /// end of the lock hold.
+    pub(crate) fn drop_pages_with_seq(
+        &self,
+        pages: &[(u64, PhysPage)],
+    ) -> (Vec<(PhysPage, Backing)>, u64) {
+        let mut inner = self.lock();
+        let mut out = Vec::new();
+        for &(va, phys) in pages {
+            let mut unmapped_va = false;
+            if let Some(vas) = inner.aliases.remove(&phys) {
+                inner.note_alias(phys);
+                for &alias_va in vas.as_slice() {
+                    if alias_va == va {
+                        unmapped_va = true;
+                    }
+                    if let Some(i) = self.index(alias_va) {
+                        self.note_change(i);
+                        self.map[i].store(0, Ordering::Release);
+                        inner.mapped -= 1;
+                        inner.log_map(alias_va, false);
+                    }
+                }
+            }
+            if !unmapped_va
+                && let Some(i) = self.index(va)
+                && decode(self.map[i].load(Ordering::Relaxed)) == Some(phys)
+            {
+                self.note_change(i);
+                self.map[i].store(0, Ordering::Release);
+                inner.mapped -= 1;
+                inner.log_map(va, false);
+            }
+            if let Some(b) = inner.forget_backing(phys) {
+                out.push((phys, b));
+            }
+            inner.fix_member(phys);
+            inner.recall.remove(&phys);
+        }
+        self.note_parked(&inner);
+        let seq = self.map_seq.load(Ordering::Acquire);
+        (out, seq)
     }
 
     /// VRAM census (`Engine::backed_census`): every backed page with its age
