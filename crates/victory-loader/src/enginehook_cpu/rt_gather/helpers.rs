@@ -26,8 +26,11 @@ use super::{Asked, BLOCK, Places};
 /// One helper thread (EngineHook measured 1 helper as optimal).
 pub(super) const HELPERS: usize = 1;
 /// Fewest logical processors with which a walk takes the helper.
-/// Ryzen 5 5600X has 6c/12t = 12 logical processors, so the helper runs.
-pub(super) const PROCESSORS: usize = 12;
+/// On 6c/12t CPUs (like Ryzen 5 5600X) the title + QFV already saturate 12
+/// threads, so a NORMAL-priority helper gets preempted and drops blocks; gate
+/// the helper on >= 16 logical processors (overridable via
+/// `VICTORY_EH_RT_GATHER_HELPER=1|0`).
+pub(super) const PROCESSORS: usize = 16;
 /// Concurrent walks that can hold a desk at the same time.
 const DESKS: usize = 2;
 /// Blocks a board holds: scenes of up to `ROOM * BLOCK` records take the helper.

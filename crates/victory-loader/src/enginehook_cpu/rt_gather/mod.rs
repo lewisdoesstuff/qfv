@@ -588,7 +588,11 @@ pub unsafe fn install(
     }
 
     let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let helper = logical >= helpers::PROCESSORS;
+    let helper = match std::env::var_os("VICTORY_EH_RT_GATHER_HELPER") {
+        Some(v) if v == "1" => true,
+        Some(v) if v == "0" => false,
+        _ => logical >= helpers::PROCESSORS,
+    };
     helpers::take(helper);
     tracing::info!(
         form = core::lanes::form().0,
