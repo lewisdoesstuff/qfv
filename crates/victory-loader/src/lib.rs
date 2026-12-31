@@ -31,6 +31,9 @@ pub mod beer;
 mod console_insn;
 #[cfg(windows)]
 mod crash;
+/// Title binary CPU/GPU hooks (SavageCore/EngineHook `a0f91fcef`, GPL-3.0-or-later).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod enginehook_cpu;
 pub mod frame_rate;
 pub mod heap_feed_hook;
 /// Verified live RAGE9 graphics settings access (1.0.2.1 BLAKE3-anchored).
