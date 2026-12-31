@@ -12,10 +12,15 @@
 //! - `crates/enginehook-adapter/src/streamed_chunks/{mod,install,memory,index,page_count}.rs`
 //! - `crates/enginehook-adapter/sites/streamed-chunks.toml`
 //!
-//! **Switches (all default ON; `=0` off):**
+//! **Switches:**
 //! - `VICTORY_HYBRID_STREAMED_CHUNKS=0`: disable all hooks (full pass-through).
-//! - `VICTORY_HYBRID_STREAMED_TXD=0`: keep `TxdStore` Class-B chunks on `xmem`
-//!   (Class-A chunks remain on plain `VirtualAlloc`).
+//! - `VICTORY_HYBRID_STREAMED_TXD=1` (default OFF): route `TxdStore` Class-B
+//!   chunks onto plain OS `VirtualAlloc` outside `xmem`. Disabled by default
+//!   because non-`mips` `TxdStore` placed textures (volumetric cloud noise maps,
+//!   road/puddle detail maps) require `[PLACEHOLDER_FLOOR, POOL_END)` visibility
+//!   for `vk_tex` registration; routing them into `hybrid_geom` slabs instead
+//!   keeps them off `xmem` double-mapped sections while preserving 100% texture
+//!   visibility (`homeless_uploads=0`).
 
 mod index;
 mod memory;
@@ -166,7 +171,7 @@ impl Enabled {
             return None;
         }
         Some(Self {
-            txd: switch_on("VICTORY_HYBRID_STREAMED_TXD", true),
+            txd: switch_on("VICTORY_HYBRID_STREAMED_TXD", false),
             geom: switch_on("VICTORY_HYBRID_STREAMED_GEOM", true),
         })
     }

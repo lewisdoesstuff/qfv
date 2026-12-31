@@ -22,10 +22,13 @@
 //! 3. `XProtector` skips `host_decommitted` 4 KiB units and `XPageBytes` never
 //!    reads a decommitted page (unless currently hydrating).
 //!
-//! **Switches (default ON; `=0` off):**
-//! - `VICTORY_HYBRID_STREAMED_GEOM=0`: disable Class-B geometry slab pool.
-//! - `VICTORY_HYBRID_GEOM_DECOMMIT=0`: keep geometry on private slabs without
-//!   live post-upload `MEM_DECOMMIT` of `FINAL` chunks.
+//! **Switches:**
+//! - `VICTORY_HYBRID_STREAMED_GEOM=0` (default ON): disable Class-B slab pool.
+//! - `VICTORY_HYBRID_GEOM_DECOMMIT=1` (default OFF): opt-in live post-upload
+//!   `MEM_DECOMMIT` of loaded `vk_tex` pages (`decommit_range`). Disabled by
+//!   default because GTA 6 creates CPU sampler views (`mips::level_image`) on
+//!   some loaded `TxdStore` textures after upload (run 3191), and live texture
+//!   decommit only saved ~44-63 MiB out of the ~4.5-5.0 GiB slab RAM reduction.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -146,7 +149,7 @@ pub(crate) fn cache_cap_pages() -> u64 {
 
 pub(crate) fn decommit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch_on("VICTORY_HYBRID_GEOM_DECOMMIT", true))
+    *ON.get_or_init(|| switch_on("VICTORY_HYBRID_GEOM_DECOMMIT", false))
 }
 
 /// Opt-in (`VICTORY_HYBRID_GEOM_FINALS_DECOMMIT=1`, default **OFF**):
