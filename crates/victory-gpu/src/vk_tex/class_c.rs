@@ -79,6 +79,7 @@ mod tests {
             address,
             tiling: 0,
             subresources: subs.to_vec(),
+            source_bda: None,
         }
     }
 

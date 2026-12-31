@@ -99,6 +99,7 @@ struct StageBatch {
     order: usize,
     results: usize,
     len: usize,
+    use_gpu_detile: bool,
     next: AtomicUsize,
 }
 
@@ -110,7 +111,14 @@ impl StageBatch {
         let engine = unsafe { &*(self.engine as *const victory_mem::Engine) };
         let wanted = unsafe { *(self.wanted as *const usize).add(idx) };
         let (_, p) = unsafe { &*(self.jobs as *const (&Texture, Prepared)).add(wanted) };
-        let res = crate::tex::prepare_upload_ring(ring, engine, &p.new, &p.wanted);
+        let res = crate::tex::prepare_upload_ring_planned(
+            ring,
+            engine,
+            self.use_gpu_detile,
+            &p.new,
+            &p.wanted,
+            None,
+        );
         unsafe {
             *(self.results as *mut Option<Result<PreparedUpload>>).add(idx) = Some(res);
         }
@@ -446,8 +454,37 @@ impl Residency {
             .filter(|(_, (_, p))| !p.wanted.is_empty())
             .map(|(i, _)| i)
             .collect();
+        let any_source_bda = wanted_indices.iter().any(|&ji| {
+            jobs[ji]
+                .1
+                .new
+                .desc
+                .source
+                .as_ref()
+                .is_some_and(|s| s.source_bda.is_some())
+        });
+        let use_gpu_detile =
+            (!wait_submitted || any_source_bda) && crate::tex::gpu_detile_ready(&cx.dev.device);
+        // Zero-copy GPU-detile jobs do no CPU copy/detile (~1-2 us/job), so
+        // only wake `StagePool` workers when at least 2 jobs are expected to
+        // detile on the CPU.
+        let cpu_heavy_jobs = if use_gpu_detile {
+            wanted_indices
+                .iter()
+                .filter(|&&ji| {
+                    let d = &jobs[ji].1.new.desc;
+                    !(d.image_type != vk::ImageType::TYPE_3D
+                        && d.samples == vk::SampleCountFlags::TYPE_1
+                        && d.source.as_ref().is_some_and(|s| {
+                            s.source_bda.is_some() && matches!(s.tiling, 1 | 2 | 5 | 6 | 9 | 10)
+                        }))
+                })
+                .count()
+        } else {
+            wanted_indices.len()
+        };
         let mut staged: Vec<crate::tex::PreparedUpload> = Vec::with_capacity(wanted_indices.len());
-        if wanted_indices.len() >= 2 {
+        if wanted_indices.len() >= 2 && cpu_heavy_jobs >= 2 {
             let mut results: Vec<Option<Result<PreparedUpload>>> =
                 (0..wanted_indices.len()).map(|_| None).collect();
             let bytes: Vec<u64> = (wanted_indices.iter())
@@ -464,6 +501,7 @@ impl Residency {
                 order: order.as_ptr() as usize,
                 results: results.as_mut_ptr() as usize,
                 len: wanted_indices.len(),
+                use_gpu_detile,
                 next: AtomicUsize::new(0),
             };
             {
@@ -503,7 +541,14 @@ impl Residency {
         } else {
             for ji in wanted_indices {
                 let (_, p) = &jobs[ji];
-                match crate::tex::prepare_upload_ring(cx.ring, cx.engine, &p.new, &p.wanted) {
+                match crate::tex::prepare_upload_ring_planned(
+                    cx.ring,
+                    cx.engine,
+                    use_gpu_detile,
+                    &p.new,
+                    &p.wanted,
+                    None,
+                ) {
                     Ok(up) => {
                         rest[ji] = up.uploaded().not_done;
                         staged.push(up);

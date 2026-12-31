@@ -796,12 +796,14 @@ mod tests {
             address: 0x10_0000,
             tiling: 0,
             subresources: vec![(0x100, 0x200), (0, 0), (0x400, 0x40)],
+            source_bda: None,
         };
         assert_eq!(hull(&s), Some(r(0x10_0100, 0x340)));
         let empty = victory_vk::tex::Source {
             address: 0,
             tiling: 0,
             subresources: vec![(0, 0)],
+            source_bda: None,
         };
         assert_eq!(hull(&empty), None);
     }
@@ -865,6 +867,7 @@ mod tests {
             address: 0x10_0000,
             tiling,
             subresources: vec![(0x100, 0x200), (0, 0), (0x400, 0x40)],
+            source_bda: None,
         };
         let arena = |start: u64, end: u64| start >= 0x10_0000 && end <= 0x10_0440;
         assert!(on_card(&s(0), true, arena));

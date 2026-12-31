@@ -356,6 +356,7 @@ pub(super) fn round(jobs: Vec<Job>) {
         let mut td = j.shape.td.clone();
         if let (Some(src), Some(mem)) = (td.source.as_mut(), &source) {
             src.address = mem.at as u64;
+            src.source_bda = (mem.bda != 0 && tex::mips_gpu_detile_on()).then_some(mem.bda);
         }
         if source.is_none() {
             j.done.upload.clear();
@@ -571,6 +572,7 @@ pub(super) fn finish_round(flight: InFlight) {
         .map(|s| s.e_copy)
         .chain(gate)
         .reduce(|a, b| a.max(&b));
+    let mut wait_timed_out = false;
     if let Some(e) = until {
         let start = Instant::now();
         while !card.wait_reached(e, 100_000_000) {
@@ -579,6 +581,7 @@ pub(super) fn finish_round(flight: InFlight) {
                     "the card did not reach a mip item's epoch in 10 s: its images are shown anyway"
                         .into()
                 });
+                wait_timed_out = true;
                 break;
             }
         }
@@ -602,7 +605,17 @@ pub(super) fn finish_round(flight: InFlight) {
         drop(wait_t);
     }
     let _finish_t = timed(Spot::worker_finish);
-    for (j, result) in begun.into_iter().zip(results) {
+    for (mut j, result) in begun.into_iter().zip(results) {
+        // Safety net: if `wait_reached` timed out after 10 s, never return a
+        // Vulkan `MipsBlock` to its slab free list while the GPU could still be
+        // reading its BDA — defer its drop to `Submitter::retire` at `until`.
+        if wait_timed_out
+            && let Some(e) = until
+            && j.done.region.as_ref().is_some_and(|m| m.slab.is_some())
+            && let Some(mem) = j.done.region.take()
+        {
+            card.retire_after(e, Box::new(mem));
+        }
         match result {
             Ok(swap) => {
                 UPLOADED_SUBS.fetch_add(swap.uploaded.len() as u64, Relaxed);

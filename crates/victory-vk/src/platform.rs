@@ -64,6 +64,15 @@ pub fn host_alloc(len: usize, watch: bool) -> Result<HostAlloc> {
     imp::host_alloc(len, watch)
 }
 
+/// Allocates `len` bytes (rounded up to 64 KiB) at an address `>= min_addr`
+/// for `VK_EXT_external_memory_host` import (e.g. `mips` slabs above
+/// `victory-mem`'s `[0, 2^37)` page-table window). Windows: `VirtualAlloc2`
+/// with `MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: min_addr }`.
+/// Non-Windows: [`host_alloc`] (64 KiB aligned; caller checks address bounds).
+pub fn host_alloc_above(len: usize, min_addr: u64) -> Result<HostAlloc> {
+    imp::host_alloc_above(len, min_addr)
+}
+
 /// Frees a [`HostAlloc`].
 pub fn host_free(a: HostAlloc) {
     imp::host_free(a)
@@ -278,6 +287,51 @@ mod imp {
             ptr: p.cast(),
             len,
             write_watch: watch,
+        })
+    }
+
+    pub fn host_alloc_above(len: usize, min_addr: u64) -> Result<HostAlloc> {
+        use windows_sys::Win32::System::Memory as mem;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if len == 0 {
+            return Err(crate::error::Error::Other(
+                "host_alloc_above: zero bytes".into(),
+            ));
+        }
+        let len = len
+            .checked_next_multiple_of(GRAIN)
+            .ok_or(crate::error::Error::Exhausted("host address space"))?;
+        let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: min_addr as *mut std::ffi::c_void,
+            HighestEndingAddress: std::ptr::null_mut(),
+            Alignment: 0,
+        };
+        let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: fresh private reservation+commit at an OS-chosen address
+        // >= `min_addr`; `requirements` outlives the call; freed by `host_free`
+        // (`VirtualFree(..., MEM_RELEASE)`).
+        let p = unsafe {
+            mem::VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                len,
+                mem::MEM_RESERVE | mem::MEM_COMMIT,
+                mem::PAGE_READWRITE,
+                &mut parameter,
+                1,
+            )
+        };
+        if p.is_null() {
+            return Err(crate::error::Error::Exhausted(
+                "host memory above page window (VirtualAlloc2)",
+            ));
+        }
+        Ok(HostAlloc {
+            ptr: p.cast(),
+            len,
+            write_watch: false,
         })
     }
 
@@ -684,6 +738,10 @@ mod imp {
             len,
             write_watch: false,
         })
+    }
+
+    pub fn host_alloc_above(len: usize, _min_addr: u64) -> Result<HostAlloc> {
+        host_alloc(len, false)
     }
 
     pub fn host_free(a: HostAlloc) {

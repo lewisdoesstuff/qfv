@@ -5,6 +5,19 @@ use super::*;
 impl Memory {
     pub(super) fn new(len: usize) -> Option<Arc<Memory>> {
         let len = len.max(1).next_multiple_of(4096);
+        if tex::mips_gpu_detile_on()
+            && let Some(card) = super::super::global().card.get()
+            && let Some(block) = card.alloc_mips_block(len)
+        {
+            REGION_BYTES.fetch_add(block.cap as u64, Relaxed);
+            return Some(Arc::new(Memory {
+                at: block.ptr,
+                len,
+                cap: block.cap,
+                bda: block.bda,
+                slab: Some(block),
+            }));
+        }
         let cap = class_size(len);
         if let Some((at, real, fitted)) = pool_take(cap) {
             POOL_HITS.fetch_add(1, Relaxed);
@@ -12,7 +25,13 @@ impl Memory {
                 POOL_FIT_HITS.fetch_add(1, Relaxed);
             }
             REGION_BYTES.fetch_add(real as u64, Relaxed);
-            return Some(Arc::new(Memory { at, len, cap: real }));
+            return Some(Arc::new(Memory {
+                at,
+                len,
+                cap: real,
+                bda: 0,
+                slab: None,
+            }));
         }
         POOL_MISSES.fetch_add(1, Relaxed);
         let t = Instant::now();
@@ -23,7 +42,13 @@ impl Memory {
         POOL_WINDOW[PW_MISS_MAX].fetch_max(ns, Relaxed);
         let at = at?;
         REGION_BYTES.fetch_add(cap as u64, Relaxed);
-        Some(Arc::new(Memory { at, len, cap }))
+        Some(Arc::new(Memory {
+            at,
+            len,
+            cap,
+            bda: 0,
+            slab: None,
+        }))
     }
 
     /// The bytes.
@@ -49,6 +74,12 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         REGION_BYTES.fetch_sub(self.cap as u64, Relaxed);
+        if let Some(block) = self.slab.take() {
+            if let Some(card) = super::super::global().card.get() {
+                card.free_mips_block(block);
+            }
+            return;
+        }
         if pool_give(self.at, self.cap) {
             return;
         }

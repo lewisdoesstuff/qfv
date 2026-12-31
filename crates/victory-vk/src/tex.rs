@@ -178,6 +178,33 @@ pub fn set_class_c_gpu_detile(on: bool) {
     CLASS_C_GPU_DETILE.store(on, Ordering::Relaxed);
 }
 
+/// `VICTORY_VK_MIPS_GPU_DETILE` (on by default; `=0` / `off` / `false` off):
+/// `mips::worker` read regions are sub-allocated out of host-visible,
+/// BDA-enabled Vulkan slabs ([`crate::mem::mips_slab::MipsSlabPool`]) and
+/// detiled directly on the GPU (`Tiled::Arena(source_bda)`) into
+/// `Direction::Card` VRAM scratch — zero CPU detile and zero
+/// `StagingRing::Up` raw staging copy.
+pub fn mips_gpu_detile_on() -> bool {
+    MIPS_GPU_DETILE.load(Ordering::Relaxed)
+}
+
+static MIPS_GPU_DETILE: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
+    std::sync::LazyLock::new(|| {
+        let on = !matches!(
+            std::env::var("VICTORY_VK_MIPS_GPU_DETILE")
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        );
+        std::sync::atomic::AtomicBool::new(on)
+    });
+
+/// Sets [`mips_gpu_detile_on`] (used by tests).
+pub fn set_mips_gpu_detile(on: bool) {
+    MIPS_GPU_DETILE.store(on, Ordering::Relaxed);
+}
+
 /// Smaller class B subresources stay on the CPU: a dispatch and a second ring
 /// piece cost more than detiling a few KiB. Not class C: the CPU would read
 /// the subresource's whole range across the bus first (for a mip in the
@@ -216,6 +243,35 @@ pub fn gpu_detile_counts() -> (u64, u64) {
 /// began.
 static CLASS_C_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 static CLASS_C_CPU_SUBS: AtomicU64 = AtomicU64::new(0);
+
+/// `mips` zero-copy `source_bda` GPU detile counters: windowed (swapped by
+/// [`take_mips_gpu_detile_counts`]) and cumulative ([`mips_gpu_detile_counts`]).
+static MIPS_GPU_DETILE_SUBS: AtomicU64 = AtomicU64::new(0);
+static MIPS_GPU_DETILE_BYTES: AtomicU64 = AtomicU64::new(0);
+static MIPS_CPU_FALLBACK_SUBS: AtomicU64 = AtomicU64::new(0);
+static MIPS_GPU_DETILE_SUBS_ALL: AtomicU64 = AtomicU64::new(0);
+static MIPS_GPU_DETILE_BYTES_ALL: AtomicU64 = AtomicU64::new(0);
+static MIPS_CPU_FALLBACK_SUBS_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// `(subs, linear_bytes, cpu_fallback_subs)` for `source_bda` mips uploads
+/// since the last call (zeroed).
+pub fn take_mips_gpu_detile_counts() -> (u64, u64, u64) {
+    (
+        MIPS_GPU_DETILE_SUBS.swap(0, Ordering::Relaxed),
+        MIPS_GPU_DETILE_BYTES.swap(0, Ordering::Relaxed),
+        MIPS_CPU_FALLBACK_SUBS.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Cumulative `(subs, linear_bytes, cpu_fallback_subs)` for `source_bda` mips
+/// uploads since process start.
+pub fn mips_gpu_detile_counts() -> (u64, u64, u64) {
+    (
+        MIPS_GPU_DETILE_SUBS_ALL.load(Ordering::Relaxed),
+        MIPS_GPU_DETILE_BYTES_ALL.load(Ordering::Relaxed),
+        MIPS_CPU_FALLBACK_SUBS_ALL.load(Ordering::Relaxed),
+    )
+}
 
 /// How class C subresources were uploaded since the process began:
 /// `[detiled on the card, their linear bytes, LINEAR ones copied on the card,
@@ -278,11 +334,13 @@ pub(crate) unsafe fn destroy_gpu_detiler(d: &ash::Device) {
 }
 
 /// Whether uploads prepared for `d` can detile on the card: a switch is on
-/// ([`class_b_gpu_detile_on`], [`class_c_gpu_detile_on`]: each upload looks at
-/// its own class's) and the pipeline is made (on the first call).
+/// ([`class_b_gpu_detile_on`], [`class_c_gpu_detile_on`],
+/// [`mips_gpu_detile_on`]: each upload looks at its own class's) and the
+/// pipeline is made (on the first call).
 pub fn gpu_detile_ready(d: &ash::Device) -> bool {
     // The pipeline first, so an in-run A/B's first "on" lap does not make it.
-    detiler_for(d).is_some() && (class_b_gpu_detile_on() || class_c_gpu_detile_on())
+    detiler_for(d).is_some()
+        && (class_b_gpu_detile_on() || class_c_gpu_detile_on() || mips_gpu_detile_on())
 }
 
 /// A texture source inside the page table's window with no home (a released
@@ -351,6 +409,11 @@ pub struct Source {
     /// is relative to [`Source::address`]. Subresource `i` is
     /// `layer * mips + mip`.
     pub subresources: Vec<(u64, u64)>,
+    /// Optional GPU buffer device address (`VkDeviceAddress`) backing byte 0
+    /// of [`Source::address`] directly (used by `mips::worker` blocks from
+    /// [`crate::mem::mips_slab::MipsSlabPool`] for zero-copy GPU detile via
+    /// `Tiled::Arena(bda)`). `None` for all other texture sources.
+    pub source_bda: Option<u64>,
 }
 
 /// One image of a texture. Not `Clone`: a copied image handle invites a
@@ -1869,6 +1932,10 @@ fn bar_regions(b: &BarCopy, row_bytes: u64, rows: u64, to: u64) -> Vec<vk::Buffe
 struct GpuSrc {
     tiled: Tiled,
     params: gpu_detile::GpuDetileParams,
+    /// True when `tiled` is a `mips::worker` `source_bda` host-written slab
+    /// buffer rather than a Class C BAR arena (kept apart in counters and
+    /// barriers).
+    mips: bool,
 }
 
 /// Where a [`GpuSrc`]'s tiled bytes are.
@@ -1927,6 +1994,7 @@ const WAY_NAMES: [&str; 9] = [
 type Ways = [AtomicU64; WAY_NAMES.len()];
 static CARD_WAYS: Ways = [const { AtomicU64::new(0) }; WAY_NAMES.len()];
 static CLASS_C_WAYS: Ways = [const { AtomicU64::new(0) }; WAY_NAMES.len()];
+static MIPS_WAYS: Ways = [const { AtomicU64::new(0) }; WAY_NAMES.len()];
 
 /// Why [`gpu_source`] left a job on the CPU.
 #[derive(Clone, Copy, Debug)]
@@ -1957,6 +2025,11 @@ pub fn take_gpu_detile_ways() -> String {
 /// [`take_gpu_detile_ways`] of class C.
 pub fn take_class_c_detile_ways() -> String {
     take_ways(&CLASS_C_WAYS)
+}
+
+/// [`take_gpu_detile_ways`] of `mips` `source_bda` uploads.
+pub fn take_mips_gpu_detile_ways() -> String {
+    take_ways(&MIPS_WAYS)
 }
 
 fn take_ways(ways: &Ways) -> String {
@@ -2002,20 +2075,80 @@ fn say_reject(why: Reject, shape: &Shape, src_address: u64, job: &Job, bar: bool
     );
 }
 
+/// Zero-copy GPU detile source from a caller-provided Vulkan buffer device
+/// address (`Source::source_bda`, e.g. `MipsSlabPool`). Takes zero
+/// `StagingRing::Up` raw piece.
+fn gpu_source_bda(
+    shape: &Shape,
+    src_address: u64,
+    job: &Job,
+    base_bda: u64,
+) -> std::result::Result<GpuSrc, Reject> {
+    let sub = &job.sub;
+    let layout = &shape.layout;
+    if sub.depth != 1 || !gpu_detile::can_gpu_detile(layout) {
+        return Err(Reject::Layout);
+    }
+    if job.rect.is_some() {
+        return Err(Reject::Rect);
+    }
+    if base_bda == 0 || base_bda % 4 != 0 {
+        return Err(Reject::Shape);
+    }
+    let params = gpu_detile::GpuDetileParams::for_layout(
+        layout,
+        sub.mip,
+        sub.layer,
+        0,
+        0,
+        u32::try_from(sub.row_bytes.next_multiple_of(4)).map_err(|_| Reject::Shape)?,
+    )
+    .ok_or(Reject::Shape)?;
+    let delta = sub
+        .range
+        .start
+        .checked_sub(src_address)
+        .ok_or(Reject::Shape)?;
+    let bytes = sub
+        .range
+        .end
+        .checked_sub(sub.range.start)
+        .ok_or(Reject::Shape)?;
+    let starts_at =
+        u64::from(params.array_slice) * u64::from(params.slice_size) + u64::from(params.mip_offset);
+    if u64::from(params.width) * u64::from(params.bpp) != sub.row_bytes
+        || u64::from(params.height) != sub.rows
+        || delta % 4 != 0
+        || delta != starts_at
+        || bytes < params.read_span()
+    {
+        return Err(Reject::Shape);
+    }
+    Ok(GpuSrc {
+        tiled: Tiled::Arena(base_bda),
+        params,
+        mips: true,
+    })
+}
+
 /// Whether `job` is detiled on the card, and if so from where: its raw ring
-/// piece (class B), or the BAR arena its bytes are in (`bar`, class C).
+/// piece (class B), the BAR arena its bytes are in (`bar`, class C), or a
+/// `source_bda` Vulkan slab (`mips::worker`).
 /// `Err` (the CPU path): too small, a layout or pitch the shader cannot
 /// address, a title range that is not the whole span the shader reads (it
 /// is not robust), no ring room for the raw piece, or a range that is not
-/// whole in one arena. A class C rectangle is refused (they come of
-/// hashing, and class C is not hashed).
+/// whole in one arena. A class C or `source_bda` rectangle is refused.
 fn gpu_source(
     ring: &crate::mem::staging::StagingRing,
     shape: &Shape,
     src_address: u64,
     job: &Job,
     bar: bool,
+    source_bda: Option<u64>,
 ) -> std::result::Result<GpuSrc, Reject> {
+    if !bar && let Some(base_bda) = source_bda {
+        return gpu_source_bda(shape, src_address, job, base_bda);
+    }
     let sub = &job.sub;
     let layout = &shape.layout;
     if sub.depth != 1 || !gpu_detile::can_gpu_detile(layout) {
@@ -2043,6 +2176,7 @@ fn gpu_source(
                 delta: 0,
             },
             params,
+            mips: false,
         });
     }
     if !bar && sub.bytes() < GPU_DETILE_MIN_BYTES {
@@ -2095,6 +2229,7 @@ fn gpu_source(
         return Ok(GpuSrc {
             tiled: Tiled::Arena(from),
             params,
+            mips: false,
         });
     }
     let src = ring
@@ -2107,6 +2242,7 @@ fn gpu_source(
             delta,
         },
         params,
+        mips: false,
     })
 }
 
@@ -2774,6 +2910,9 @@ pub fn prepare_upload_ring_planned(
     }
 
     let is_bar = !class_b && engine.home_class(src.address) == Some(victory_mem::Class::CardArena);
+    let mips_bda = (!class_b && !is_bar && mips_gpu_detile_on())
+        .then_some(src.source_bda)
+        .flatten();
     // Class C: no hashing (its bytes are read across the bus; unchanged).
     let plan = plan.filter(|_| !is_bar && !jobs.is_empty());
     let mut lap = PrepLap::start(
@@ -2788,8 +2927,14 @@ pub fn prepare_upload_ring_planned(
     );
     lap.lap(PREP_RESOLVE);
     // Wave 40-5: a class A source the CPU reads uncached, copied into the
-    // scratch as its bytes are first needed (hash or detile).
-    let mut wc = if class_b || is_bar || jobs.is_empty() {
+    // scratch as its bytes are first needed (hash or detile). Skip the
+    // `VirtualQuery` probe for zero-copy `mips` slabs (they are host-cached
+    // and detiled on the GPU).
+    let mut wc = if class_b
+        || is_bar
+        || jobs.is_empty()
+        || (use_gpu_detile && mips_bda.is_some() && plan.is_none())
+    {
         None
     } else {
         WcCopy::for_source(
@@ -3029,10 +3174,18 @@ pub fn prepare_upload_ring_planned(
     let gpu_on = use_gpu_detile
         && if class_b {
             class_b_gpu_detile_on()
+        } else if is_bar {
+            class_c_gpu_detile_on() && crate::vram::class_c_card_read()
         } else {
-            is_bar && class_c_gpu_detile_on() && crate::vram::class_c_card_read()
+            mips_bda.is_some()
         };
-    let ways = if is_bar { &CLASS_C_WAYS } else { &CARD_WAYS };
+    let ways = if is_bar {
+        &CLASS_C_WAYS
+    } else if mips_bda.is_some() {
+        &MIPS_WAYS
+    } else {
+        &CARD_WAYS
+    };
     let mut staged: Vec<Staged> = Vec::with_capacity(jobs.len());
     let mut gpu: Vec<Option<GpuSrc>> = Vec::with_capacity(if gpu_on { jobs.len() } else { 0 });
     let mut ring_full = false;
@@ -3047,14 +3200,16 @@ pub fn prepare_upload_ring_planned(
         // Class C LINEAR rows go by `BarCopy` (copied on the card).
         let bar_linear = is_bar && shape.layout.desc.swizzle == formats::Swizzle::LINEAR;
         let g = if gpu_on && job.raw_rows.is_none() && !bar_linear {
-            match gpu_source(ring, &shape, src.address, job, is_bar) {
+            match gpu_source(ring, &shape, src.address, job, is_bar, mips_bda) {
                 Ok(g) => {
                     ways[0].fetch_add(1, Ordering::Relaxed);
                     Some(g)
                 }
                 Err(why) => {
                     ways[why as usize].fetch_add(1, Ordering::Relaxed);
-                    say_reject(why, &shape, src.address, job, is_bar);
+                    if mips_bda.is_none() {
+                        say_reject(why, &shape, src.address, job, is_bar);
+                    }
                     None
                 }
             }
@@ -3341,6 +3496,18 @@ pub fn prepare_upload_ring_planned(
             }
         }
         decide(&fused, &mut skip);
+        let cpu_skip: Vec<bool> = skip
+            .iter()
+            .enumerate()
+            .map(|(ji, &s)| s || gpu_of(ji).is_some())
+            .collect();
+        if src.source_bda.is_some() {
+            let fb = cpu_skip.iter().filter(|&&s| !s).count() as u64;
+            if fb > 0 {
+                MIPS_CPU_FALLBACK_SUBS.fetch_add(fb, Ordering::Relaxed);
+                MIPS_CPU_FALLBACK_SUBS_ALL.fetch_add(fb, Ordering::Relaxed);
+            }
+        }
         // W43: timed apart ([`PREP_QUERY`]); the hashes above stay detile.
         let from = if any_cpu {
             lap.lap(PREP_DETILE);
@@ -3369,13 +3536,13 @@ pub fn prepare_upload_ring_planned(
             skip.iter_mut().for_each(|s| *s = true);
             Ok(())
         } else if let commit::Source::Copy(c) = &from {
-            detile_all(&shape, c.bytes(), &jobs, &staged, &skip)
+            detile_all(&shape, c.bytes(), &jobs, &staged, &cpu_skip)
         } else if any_cpu {
             // Wave 40-5: what is detiled is copied into the scratch first
             // (once): whole subresources, or a rectangle's blocks.
             let in_scratch = wc.as_mut().is_some_and(|w| {
                 jobs.iter()
-                    .zip(&skip)
+                    .zip(&cpu_skip)
                     .filter(|(_, sk)| !**sk)
                     .all(|(job, _)| match &job.rect {
                         Some((r, geo)) if !w.has(job.index) => r
@@ -3385,13 +3552,13 @@ pub fn prepare_upload_ring_planned(
                     })
             });
             match wc.as_ref().filter(|w| in_scratch && w.taken()) {
-                Some(w) => detile_all(&shape, w.bytes(), &jobs, &staged, &skip),
+                Some(w) => detile_all(&shape, w.bytes(), &jobs, &staged, &cpu_skip),
                 None => {
                     // SAFETY: class A title memory at its own address (the
                     // module's contract), `size` bytes of the texture it is,
                     // all committed (checked above).
                     let tiled = unsafe { title_bytes(src.address, size) };
-                    detile_all(&shape, tiled, &jobs, &staged, &skip)
+                    detile_all(&shape, tiled, &jobs, &staged, &cpu_skip)
                 }
             }
         } else {
@@ -3545,20 +3712,20 @@ pub fn emit_uploads(
             known.push((b, a));
             a
         };
-        // Class B, class C.
-        let (mut bytes, mut subs) = ([0u64; 2], [0u64; 2]);
+        // Class B, class C, mips `source_bda`.
+        let (mut bytes, mut subs) = ([0u64; 3], [0u64; 3]);
         if batch
             .iter()
             .flat_map(|p| p.gpu.iter().flatten())
-            .any(|g| matches!(g.tiled, Tiled::Arena(_)))
+            .any(|g| matches!(g.tiled, Tiled::Arena(_)) && !g.mips)
         {
-            // An arena is card memory that earlier work on this queue may
-            // have written, by a copy or a shader (`MEMORY_WRITE` of all
-            // commands is every such write). The CPU's writes to it need no
-            // barrier: `vkQueueSubmit2` makes those before it visible to the
-            // whole submission. Later writes to it wait for the dispatches
-            // through the chain of barriers below, whose last one is to all
-            // commands.
+            // A Class C BAR arena is card memory that earlier work on this
+            // queue may have written, by a copy or a shader (`MEMORY_WRITE` of
+            // all commands is every such write). Host-written mips slabs and
+            // raw pieces need no pre-barrier: `vkQueueSubmit2` makes host
+            // writes before it visible to the whole submission. Later writes
+            // wait for the dispatches through the chain of barriers below,
+            // whose last one is to all commands.
             let before = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -3579,19 +3746,20 @@ pub fn emit_uploads(
                     Tiled::Piece { src, delta, .. } => {
                         ((address(src.buffer) + src.offset).wrapping_sub(*delta), 0)
                     }
+                    Tiled::Arena(from) if g.mips => (*from, 2),
                     Tiled::Arena(from) => (*from, 1),
                 };
                 let to = address(s.buffer) + s.offset;
                 // SAFETY: recording into `cb` outside a pass; the pieces
                 // are in slabs that live until the submission's epoch passes
                 // (their tickets go to the caller below), an arena until
-                // every epoch reserved when it goes has passed, this
-                // release's with them (`vk_arenas`: `bar_home_remove`, then
-                // `BarArena::retire`); the raw piece or the arena holds the
-                // span the shader reads (`gpu_source`: at least `read_span`
-                // bytes from the subresource's first), the linear piece the
-                // rows it writes (`pitch_bytes` apart, a multiple of 4); the
-                // pipeline is bound above.
+                // every epoch reserved when it goes has passed, and a mips
+                // slab block until `finish_round` waits for `e_copy` (or
+                // `Retire` after `e_copy`); the raw piece, arena, or mips
+                // block holds the span the shader reads (`gpu_source`: at
+                // least `read_span` bytes from the subresource's first), the
+                // linear piece the rows it writes (`pitch_bytes` apart, a
+                // multiple of 4); the pipeline is bound above.
                 unsafe { det.dispatch_bda_bound(d, cb, &g.params, from, to) };
                 bytes[class] += job.bytes();
                 subs[class] += 1;
@@ -3614,8 +3782,12 @@ pub fn emit_uploads(
         GPU_DETILE_BYTES.fetch_add(bytes[0], Ordering::Relaxed);
         crate::vram::CLASS_C_CARD_SUBS.fetch_add(subs[1], Ordering::Relaxed);
         CLASS_C_CARD_BYTES.fetch_add(bytes[1], Ordering::Relaxed);
-        GPU_DETILE_SUBS_ALL.fetch_add(subs[0] + subs[1], Ordering::Relaxed);
-        GPU_DETILE_BYTES_ALL.fetch_add(bytes[0] + bytes[1], Ordering::Relaxed);
+        MIPS_GPU_DETILE_SUBS.fetch_add(subs[2], Ordering::Relaxed);
+        MIPS_GPU_DETILE_BYTES.fetch_add(bytes[2], Ordering::Relaxed);
+        MIPS_GPU_DETILE_SUBS_ALL.fetch_add(subs[2], Ordering::Relaxed);
+        MIPS_GPU_DETILE_BYTES_ALL.fetch_add(bytes[2], Ordering::Relaxed);
+        GPU_DETILE_SUBS_ALL.fetch_add(subs[0] + subs[1] + subs[2], Ordering::Relaxed);
+        GPU_DETILE_BYTES_ALL.fetch_add(bytes[0] + bytes[1] + bytes[2], Ordering::Relaxed);
     }
     let any_staged = batch.iter().any(|p| !p.staged.is_empty());
     if any_staged {
@@ -4321,6 +4493,7 @@ mod tests {
             address,
             tiling: 0,
             subresources: subs.to_vec(),
+            source_bda: None,
         };
         Texture {
             id: TextureId(7),
@@ -4914,6 +5087,7 @@ mod tests {
                 address: mem.address(),
                 tiling: sw.0,
                 subresources: subs,
+                source_bda: None,
             }),
         };
         Subject { desc, layout, mem }
@@ -7062,6 +7236,7 @@ mod tests {
             address,
             tiling: 0,
             subresources: streamed_subs(),
+            source_bda: None,
         };
         desc_with(5, 1, Some(source))
     }
@@ -7136,10 +7311,250 @@ mod tests {
             address: A,
             tiling: 0,
             subresources: vec![(0, 4 * PAGE), (4 * PAGE, 2 * PAGE), (6 * PAGE, PAGE)],
+            source_bda: None,
         };
         let d3 = desc_with(3, 1, Some(source));
         assert_eq!(first_level_for(&d3, &[false; 3]), 2);
         assert_eq!(first_level_for(&d3, &[false, true, true]), 1);
+    }
+
+    #[test]
+    fn vk_cpu_source_bda_uses_zero_copy_arena_and_falls_back_on_unsupported() {
+        let s = subject(formats::Swizzle::SW_64KB_S, 256, 256, 5, 2);
+        let src = s.desc.source.as_ref().unwrap();
+        let t = Texture {
+            id: TextureId(42),
+            image: vk::Image::null(),
+            format: vk::Format::R8G8B8A8_UNORM,
+            desc: s.desc.clone(),
+            place: null_place(),
+            first_level: 0,
+        };
+        let sh = shape(&t, src).unwrap();
+        let base_bda = 0x10_0000_0000u64;
+
+        // Every mip and array slice of a supported tiled 2D layout resolves to
+        // `Tiled::Arena(base_bda)` with zero `StagingRing::Up` raw ticket.
+        for idx in 0..src.subresources.len() as u32 {
+            let job = Job::whole(idx, sub_of(&t, src, &sh, idx).unwrap(), Vec::new());
+            let g = gpu_source_bda(&sh, src.address, &job, base_bda)
+                .expect("supported tiled mip uses source_bda");
+            assert_eq!(g.ticket(), None, "zero Direction::Up raw piece taken");
+            assert!(g.mips);
+            assert!(matches!(g.tiled, Tiled::Arena(a) if a == base_bda));
+        }
+
+        // Non-4-byte row widths (e.g. R8 33x17) pad `pitch_bytes` cleanly.
+        let r8_layout = formats::Layout::new(&formats::Desc {
+            dimension: formats::Dimension::Tex2d,
+            width: 33,
+            height: 17,
+            depth: 1,
+            mips: 4,
+            samples: 1,
+            element_bytes: 1,
+            block: 1,
+            swizzle: formats::Swizzle::SW_64KB_D,
+        })
+        .unwrap();
+        let r8_subs: Vec<(u64, u64)> = (0..4)
+            .map(|m| {
+                let off = r8_layout.mips[m].offset;
+                let next = r8_layout
+                    .mips
+                    .iter()
+                    .map(|o| o.offset)
+                    .filter(|&o| o > off)
+                    .min()
+                    .unwrap_or(r8_layout.slice_size);
+                (off, next - off)
+            })
+            .collect();
+        let r8_src = Source {
+            address: 0x2_0000_0000,
+            tiling: formats::Swizzle::SW_64KB_D.0,
+            subresources: r8_subs,
+            source_bda: Some(base_bda),
+        };
+        let r8_tex = Texture {
+            id: TextureId(43),
+            image: vk::Image::null(),
+            format: vk::Format::R8_UNORM,
+            desc: TextureDesc {
+                dxgi: 61,
+                image_type: vk::ImageType::TYPE_2D,
+                extent: vk::Extent3D {
+                    width: 33,
+                    height: 17,
+                    depth: 1,
+                },
+                mips: 4,
+                layers: 1,
+                samples: vk::SampleCountFlags::TYPE_1,
+                usage: vk::ImageUsageFlags::SAMPLED,
+                source: Some(r8_src.clone()),
+            },
+            place: null_place(),
+            first_level: 0,
+        };
+        let r8_sh = shape(&r8_tex, &r8_src).unwrap();
+        let r8_job = Job::whole(0, sub_of(&r8_tex, &r8_src, &r8_sh, 0).unwrap(), Vec::new());
+        let g = gpu_source_bda(&r8_sh, r8_src.address, &r8_job, base_bda)
+            .expect("R8 unaligned row width pads cleanly on source_bda");
+        assert_eq!(g.params.pitch_bytes, 36);
+        assert!(matches!(g.tiled, Tiled::Arena(a) if a == base_bda));
+
+        // Unaligned BDA, zero BDA, short range, wrong delta -> Shape reject (CPU fallback).
+        let mut job = Job::whole(0, sub_of(&t, src, &sh, 0).unwrap(), Vec::new());
+        assert!(matches!(
+            gpu_source_bda(&sh, src.address, &job, 0),
+            Err(Reject::Shape)
+        ));
+        assert!(matches!(
+            gpu_source_bda(&sh, src.address, &job, base_bda + 2),
+            Err(Reject::Shape)
+        ));
+        let full_range = job.sub.range;
+        job.sub.range.end -= 1;
+        assert!(matches!(
+            gpu_source_bda(&sh, src.address, &job, base_bda),
+            Err(Reject::Shape)
+        ));
+        job.sub.range = full_range;
+        assert!(matches!(
+            gpu_source_bda(&sh, src.address - 256, &job, base_bda),
+            Err(Reject::Shape)
+        ));
+
+        // LINEAR layout -> Layout reject (CPU fallback).
+        let lin = subject(formats::Swizzle::LINEAR, 64, 64, 1, 1);
+        let lin_src = lin.desc.source.as_ref().unwrap();
+        let lin_tex = Texture {
+            id: TextureId(44),
+            image: vk::Image::null(),
+            format: vk::Format::R8G8B8A8_UNORM,
+            desc: lin.desc.clone(),
+            place: null_place(),
+            first_level: 0,
+        };
+        let lin_sh = shape(&lin_tex, lin_src).unwrap();
+        let lin_job = Job::whole(
+            0,
+            sub_of(&lin_tex, lin_src, &lin_sh, 0).unwrap(),
+            Vec::new(),
+        );
+        assert!(matches!(
+            gpu_source_bda(&lin_sh, lin_src.address, &lin_job, base_bda),
+            Err(Reject::Layout)
+        ));
+    }
+
+    #[test]
+    fn vk_gpu_mips_source_bda_zero_copy_detile_and_fallback() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        if !gpu_detile_ready(&dev.device) {
+            return;
+        }
+        let rig = Rig::new(dev, "mips-bda", 16 << 20, 2);
+        let pool = crate::mem::mips_slab::MipsSlabPool::with_limits(dev, 4 << 20, 8 << 20);
+        let s = subject(formats::Swizzle::SW_64KB_S, 256, 256, 5, 2);
+        let block = pool.alloc(s.layout.size as usize).expect("mips slab block");
+        assert_eq!(block.ptr % crate::mem::mips_slab::MIPS_BLOCK_ALIGN, 0);
+        assert_eq!(block.bda % 256, 0);
+        assert!(
+            crate::mem::mips_slab::outside_page_window(block.ptr as u64, block.cap as u64),
+            "mips slab block must lie outside victory-mem page-table window"
+        );
+        let st = pool.stats();
+        assert_eq!(st.slabs, 1);
+        assert!(st.host_cached, "mips slab should select HOST_CACHED memory");
+        // SAFETY: `block` is host-visible mapped for `block.cap >= s.layout.size`.
+        unsafe {
+            (block.ptr as *mut u8)
+                .copy_from_nonoverlapping(s.mem.bytes().as_ptr(), s.layout.size as usize);
+        }
+        let src0 = s.desc.source.as_ref().unwrap();
+        let n = src0.subresources.len() as u32;
+        let all: Vec<u32> = (0..n).collect();
+        let desc = TextureDesc {
+            source: Some(Source {
+                address: block.ptr as u64,
+                tiling: src0.tiling,
+                subresources: src0.subresources.clone(),
+                source_bda: Some(block.bda),
+            }),
+            ..s.desc.clone()
+        };
+        let t = rig.create(dev, 1, &desc);
+        rig.flush_prelude(dev);
+
+        let before = mips_gpu_detile_counts();
+        let up_before = rig.ring.counts()[0].0;
+        let prepared =
+            prepare_upload_ring_planned(&rig.ring, &rig.engine, true, &t, &all, None).unwrap();
+        assert!(prepared.not_done.is_empty());
+        assert_eq!(prepared.gpu.iter().flatten().count(), n as usize);
+        assert!(
+            prepared.gpu.iter().flatten().all(|g| g.mips
+                && g.ticket().is_none()
+                && matches!(g.tiled, Tiled::Arena(a) if a == block.bda)),
+            "every subresource uses zero-copy Tiled::Arena(bda) with no raw Up ticket"
+        );
+        if crate::mem::staging::detile_vram() {
+            assert_eq!(
+                rig.ring.counts()[0].0,
+                up_before,
+                "zero Direction::Up staging bytes consumed when Card VRAM scratch is available"
+            );
+        }
+        let mut tickets = Vec::new();
+        dev.once(|cb| {
+            emit_uploads(
+                &dev.device,
+                cb,
+                std::slice::from_ref(&prepared),
+                &mut tickets,
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            tickets.len(),
+            n as usize,
+            "only linear tickets, no raw tickets"
+        );
+        rig.release(&tickets);
+        let after = mips_gpu_detile_counts();
+        assert_eq!(after.0 - before.0, u64::from(n));
+        assert!(after.1 > before.1);
+        assert_eq!(after.2 - before.2, 0);
+        read_back_and_compare(&rig, dev, &t, &s);
+
+        // `source_bda: None` falls back cleanly to CPU detile.
+        let desc_cpu = TextureDesc {
+            source: Some(Source {
+                address: block.ptr as u64,
+                tiling: src0.tiling,
+                subresources: src0.subresources.clone(),
+                source_bda: None,
+            }),
+            ..s.desc.clone()
+        };
+        let t_cpu = rig.create(dev, 2, &desc_cpu);
+        rig.flush_prelude(dev);
+        let p_cpu =
+            prepare_upload_ring_planned(&rig.ring, &rig.engine, true, &t_cpu, &all, None).unwrap();
+        assert!(p_cpu.gpu.is_empty());
+        let mut tickets2 = Vec::new();
+        dev.once(|cb| emit_uploads(&dev.device, cb, std::slice::from_ref(&p_cpu), &mut tickets2))
+            .unwrap();
+        rig.release(&tickets2);
+        read_back_and_compare(&rig, dev, &t_cpu, &s);
+
+        pool.free(block);
+        rig.end(dev, vec![t, t_cpu]);
+        pool.destroy(dev);
+        k.vvl_check().unwrap();
     }
 
     // WP-20b's card tests (`src/tex/tests/residency.rs`): a child of this

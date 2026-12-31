@@ -80,6 +80,7 @@ pub struct Backend {
     pub residency: Residency,
     pub sparse: Arc<std::sync::Mutex<SparsePool>>,
     pub staging: Arc<StagingRing>,
+    pub mips_slabs: Arc<crate::mem::mips_slab::MipsSlabPool>,
     pub fences: Arc<FenceSlab>,
     pub prelude: Arc<Prelude>,
     pub arenas: Arc<crate::list::CmdArenaPool>,
@@ -504,6 +505,7 @@ impl Backend {
         let compile = CompilePool::new(&dev, layouts.clone(), cache.clone(), cfg.compile_threads)?;
         log_vram(&dev, "after CompilePool::new");
         let staging = Arc::new(StagingRing::new(&dev, cfg.staging_slab, cfg.staging_slabs)?);
+        let mips_slabs = Arc::new(crate::mem::mips_slab::MipsSlabPool::new(&dev));
         let fences = Arc::new(FenceSlab::new(&dev, cfg.fence_slots)?);
         let prelude = Arc::new(Prelude::default());
         let arenas = Arc::new(crate::list::CmdArenaPool::new(&dev));
@@ -615,6 +617,7 @@ impl Backend {
             residency,
             sparse,
             staging,
+            mips_slabs,
             fences,
             prelude,
             arenas,

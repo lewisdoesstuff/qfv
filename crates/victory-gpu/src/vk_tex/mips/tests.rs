@@ -1544,3 +1544,14 @@ fn a_shared_shape_is_the_one_worked_out_alone() {
         }
     });
 }
+
+#[test]
+fn mips_gpu_detile_line_reports_counters_and_fallback() {
+    let m = Memory::new(8192).expect("fallback os_alloc when no card attached");
+    assert_eq!(m.bda, 0);
+    assert!(m.slab.is_none());
+    let line = mips_gpu_detile_line();
+    assert!(line.contains("mips_gpu_detile="), "{line}");
+    assert!(line.contains("gpu_subs="), "{line}");
+    assert!(line.contains("cpu_fb="), "{line}");
+}

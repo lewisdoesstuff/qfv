@@ -125,6 +125,7 @@ fn by_hand(d: &Desc, address: u64) -> tex::TextureDesc {
             address,
             tiling: s.swizzle,
             subresources: s.subresources,
+            source_bda: None,
         }),
     }
 }
