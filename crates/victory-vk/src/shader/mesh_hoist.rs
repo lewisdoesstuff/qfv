@@ -71,6 +71,15 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| switch_on(std::env::var("VICTORY_SHADER_MESH_HOIST").ok().as_deref()))
 }
 
+/// `VICTORY_VK_MESH_HOIST_MULTI`: on unless `0`. Allows `value_tree` to hoist
+/// multi-leaf pure SSA DAGs (up to [`MAX_MULTI_LEAVES`] leaves and
+/// [`MAX_MULTI_TREE`] nodes) to the deepest leaf's defining block (clamped to
+/// `>= set_at`).
+pub fn multi_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("VICTORY_VK_MESH_HOIST_MULTI").ok().as_deref()))
+}
+
 /// [`enabled`]'s rule for the switch's value.
 pub fn switch_on(v: Option<&str>) -> bool {
     !matches!(v.map(str::trim), Some("0"))
@@ -95,8 +104,13 @@ pub struct Stats {
 /// `None` when the module is not a single-function mesh module or nothing
 /// could move (then it is used as it is).
 pub fn place(words: &[u32]) -> Option<(Vec<u32>, Stats)> {
+    place_with_multi(words, multi_enabled())
+}
+
+/// [`place`] with an explicit choice of multi-leaf hoisting (used by unit tests).
+pub(crate) fn place_with_multi(words: &[u32], multi: bool) -> Option<(Vec<u32>, Stats)> {
     let mut m = Module::parse(words)?;
-    let plan = Plan::make(&m)?;
+    let plan = Plan::make(&m, multi)?;
     let stats = plan.stats;
     Some((m.emit(plan), stats))
 }
@@ -160,8 +174,11 @@ const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
 /// ClipDistance, CullDistance.
 const PLACEABLE_BUILTINS: [u32; 4] = [0, 1, 3, 4];
 const SCOPE_SUBGROUP: u32 = 3;
-/// The most pure operations cloned for one store's value.
+/// The most pure operations cloned for one single-leaf store's value.
 const MAX_TREE: usize = 24;
+/// Limits for multi-leaf pure SSA DAGs (`VICTORY_VK_MESH_HOIST_MULTI`).
+const MAX_MULTI_LEAVES: usize = 16;
+const MAX_MULTI_TREE: usize = 48;
 const NONE: usize = usize::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -442,6 +459,7 @@ struct Cfg {
     succ: Vec<Vec<usize>>,
     reachable: Vec<bool>,
     idom: Vec<usize>,
+    dom_depth: Vec<u32>,
     in_loop: Vec<bool>,
     /// Result id -> where it is made.
     def: HashMap<u32, Pos>,
@@ -589,11 +607,18 @@ impl Cfg {
             succ,
             reachable,
             idom,
+            dom_depth: vec![0; n],
             in_loop: vec![false; n],
             def,
             top: Vec::new(),
             top_at: HashMap::new(),
         };
+        // Dominator tree depth (entry = 0) in RPO so every idom precedes its children.
+        for &b in &rpo {
+            if b != 0 && cfg.idom[b] != NONE {
+                cfg.dom_depth[b] = cfg.dom_depth[cfg.idom[b]].saturating_add(1);
+            }
+        }
         // Natural loops of the back edges (an edge to a dominator).
         for b in 0..n {
             if !cfg.reachable[b] {
@@ -733,10 +758,12 @@ struct Store {
 /// Where one store's copies go.
 struct Placed {
     store: usize,
-    /// (place, value of the phi edge or the leaf there).
+    /// (place, value of the phi edge or the leaf/root there).
     copies: Vec<(Pos, u32)>,
-    leaf: u32,
-    /// `f`'s instructions, in order, and where they are.
+    /// Single-leaf: replaced per copy with `copies[ci].1`.
+    /// Multi-leaf: left in place (every leaf already dominates the placement).
+    leaves: Vec<u32>,
+    /// `f`'s instructions, in topological order (operands before users), and where they are.
     tree: Vec<(u32, Pos)>,
 }
 
@@ -755,7 +782,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn make(m: &Module) -> Option<Plan> {
+    fn make(m: &Module, multi: bool) -> Option<Plan> {
         let g = Globals::read(&m.globals);
         if !g.mesh {
             return None;
@@ -977,87 +1004,120 @@ impl Plan {
                 if cfg.in_loop[s.at.b] {
                     return fail();
                 }
-                let (leaf, tree) = value_tree(m, &g, &cfg, s.value)?;
-                if moved_ids.contains(&leaf) || tree.iter().any(|t| moved_ids.contains(t)) {
+                let (leaves, tree) = value_tree(m, &g, &cfg, s.value, multi)?;
+                if leaves.iter().any(|l| moved_ids.contains(l))
+                    || tree.iter().any(|t| moved_ids.contains(t))
+                {
                     return fail();
                 }
                 let tree: Vec<(u32, Pos)> = tree.into_iter().map(|t| (t, cfg.def[&t])).collect();
-                let lp = *cfg.def.get(&leaf)?;
-                if lp.i != NONE && inst_at(lp).op() == op::PHI {
-                    // One copy per incoming edge.
-                    let phi_b = lp.b;
-                    if cfg.in_loop[phi_b] {
-                        return fail();
-                    }
-                    let w = &inst_at(lp).w;
-                    let mut edges = Vec::new();
-                    for c in w[3..].chunks(2) {
-                        let [v, parent] = c else { return fail() };
-                        let p = *cfg.label.get(parent)?;
-                        if !cfg.reachable[p] {
-                            continue;
-                        }
-                        if moved_ids.contains(v) {
+                if leaves.len() == 1 {
+                    let leaf = leaves[0];
+                    let lp = *cfg.def.get(&leaf)?;
+                    if lp.i != NONE && inst_at(lp).op() == op::PHI {
+                        // One copy per incoming edge.
+                        let phi_b = lp.b;
+                        if cfg.in_loop[phi_b] {
                             return fail();
                         }
-                        let x = if cfg.def.get(v).is_some_and(|d| d.i != NONE) {
-                            earliest(def_block(*v)?, p)
-                        } else {
-                            Some(end_of(p)).filter(|&e| valid(e))
-                        }?;
-                        edges.push((x, *v, p));
-                    }
-                    if edges.is_empty() {
-                        return fail();
-                    }
-                    // No other edge's copy between a copy and its edge.
-                    for _ in 0..=edges.len() {
-                        let mut clash = vec![false; edges.len()];
-                        for k in 0..edges.len() {
-                            for j in 0..edges.len() {
-                                if j != k
-                                    && reach(edges[k].0, edges[j].0, phi_b)
-                                    && reach(edges[j].0, end_of(edges[k].2), phi_b)
-                                {
-                                    clash[k] = true;
-                                    clash[j] = true;
-                                }
+                        let w = &inst_at(lp).w;
+                        let mut edges = Vec::new();
+                        for c in w[3..].chunks(2) {
+                            let [v, parent] = c else { return fail() };
+                            let p = *cfg.label.get(parent)?;
+                            if !cfg.reachable[p] {
+                                continue;
                             }
-                        }
-                        if !clash.contains(&true) {
-                            return Some(Placed {
-                                store: si,
-                                copies: edges.iter().map(|&(x, v, _)| (x, v)).collect(),
-                                leaf,
-                                tree,
-                            });
-                        }
-                        let mut changed = false;
-                        for (k, e) in edges.iter_mut().enumerate() {
-                            let last = end_of(e.2);
-                            if clash[k] && e.0 != last {
-                                if !valid(last) {
-                                    return fail();
-                                }
-                                e.0 = last;
-                                changed = true;
+                            if moved_ids.contains(v) {
+                                return fail();
                             }
+                            let x = if cfg.def.get(v).is_some_and(|d| d.i != NONE) {
+                                earliest(def_block(*v)?, p)
+                            } else {
+                                Some(end_of(p)).filter(|&e| valid(e))
+                            }?;
+                            edges.push((x, *v, p));
                         }
-                        if !changed {
+                        if edges.is_empty() {
                             return fail();
                         }
+                        // No other edge's copy between a copy and its edge.
+                        for _ in 0..=edges.len() {
+                            let mut clash = vec![false; edges.len()];
+                            for k in 0..edges.len() {
+                                for j in 0..edges.len() {
+                                    if j != k
+                                        && reach(edges[k].0, edges[j].0, phi_b)
+                                        && reach(edges[j].0, end_of(edges[k].2), phi_b)
+                                    {
+                                        clash[k] = true;
+                                        clash[j] = true;
+                                    }
+                                }
+                            }
+                            if !clash.contains(&true) {
+                                return Some(Placed {
+                                    store: si,
+                                    copies: edges.iter().map(|&(x, v, _)| (x, v)).collect(),
+                                    leaves,
+                                    tree,
+                                });
+                            }
+                            let mut changed = false;
+                            for (k, e) in edges.iter_mut().enumerate() {
+                                let last = end_of(e.2);
+                                if clash[k] && e.0 != last {
+                                    if !valid(last) {
+                                        return fail();
+                                    }
+                                    e.0 = last;
+                                    changed = true;
+                                }
+                            }
+                            if !changed {
+                                return fail();
+                            }
+                        }
+                        fail()
+                    } else {
+                        // One copy where the value is made.
+                        let x = earliest(def_block(leaf)?, s.at.b)?;
+                        if x.b == s.at.b && x.i >= s.at.i {
+                            return fail();
+                        }
+                        Some(Placed {
+                            store: si,
+                            copies: vec![(x, leaf)],
+                            leaves,
+                            tree,
+                        })
                     }
-                    fail()
                 } else {
-                    // One copy where the value is made.
-                    let x = earliest(def_block(leaf)?, s.at.b)?;
+                    // Multi-leaf pure SSA DAG: every leaf dominates `s.at.b`, so all
+                    // leaf defining blocks lie on the single dominator chain entry -> s.at.b.
+                    // The earliest block where all leaves are defined is the one with
+                    // maximum `dom_depth`.
+                    let mut deepest_b = None;
+                    let mut max_depth = 0u32;
+                    for &l in &leaves {
+                        let b = def_block(l)?;
+                        if !cfg.dominates(b, s.at.b) {
+                            return fail();
+                        }
+                        let d = cfg.dom_depth[b];
+                        if deepest_b.is_none() || d > max_depth {
+                            deepest_b = Some(b);
+                            max_depth = d;
+                        }
+                    }
+                    let x = earliest(deepest_b?, s.at.b)?;
                     if x.b == s.at.b && x.i >= s.at.i {
                         return fail();
                     }
                     Some(Placed {
                         store: si,
-                        copies: vec![(x, leaf)],
-                        leaf,
+                        copies: vec![(x, s.value)],
+                        leaves,
                         tree,
                     })
                 }
@@ -1251,19 +1311,33 @@ impl Plan {
     }
 }
 
-/// The store value as `f(leaf)`: `f` the pure, undecorated instructions
-/// (in order) between it and one non-constant leaf. `None` for a value made
-/// of constants only, or a tree too large or with two leaves.
-fn value_tree(m: &Module, g: &Globals, cfg: &Cfg, value: u32) -> Option<(u32, Vec<u32>)> {
+/// The store value as `f(leaves)`: `f` the pure, undecorated instructions
+/// (in topological order, deduplicated so DAGs do not blow up) between it and
+/// up to `max_leaves` non-constant leaves. `None` for a value made of constants
+/// only, or a tree exceeding the leaf/node limits.
+fn value_tree(
+    m: &Module,
+    g: &Globals,
+    cfg: &Cfg,
+    value: u32,
+    multi: bool,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let (max_leaves, max_tree) = if multi {
+        (MAX_MULTI_LEAVES, MAX_MULTI_TREE)
+    } else {
+        (1, MAX_TREE)
+    };
     fn walk(
         id: u32,
         m: &Module,
         g: &Globals,
         cfg: &Cfg,
-        leaf: &mut Option<u32>,
+        max_leaves: usize,
+        max_tree: usize,
+        leaves: &mut Vec<u32>,
         nodes: &mut Vec<u32>,
     ) -> Option<()> {
-        if nodes.contains(&id) || *leaf == Some(id) {
+        if nodes.contains(&id) || leaves.contains(&id) {
             return Some(());
         }
         let Some(&p) = cfg.def.get(&id) else {
@@ -1280,27 +1354,39 @@ fn value_tree(m: &Module, g: &Globals, cfg: &Cfg, value: u32) -> Option<(u32, Ve
         match ops {
             Some(ops) => {
                 for o in ops {
-                    walk(o, m, g, cfg, leaf, nodes)?;
+                    walk(o, m, g, cfg, max_leaves, max_tree, leaves, nodes)?;
                 }
-                if nodes.len() >= MAX_TREE {
+                if nodes.len() >= max_tree {
                     return None;
                 }
                 nodes.push(id);
                 Some(())
             }
-            None => match leaf {
-                Some(_) => None,
-                None => {
-                    *leaf = Some(id);
-                    Some(())
+            None => {
+                if leaves.len() >= max_leaves {
+                    return None;
                 }
-            },
+                leaves.push(id);
+                Some(())
+            }
         }
     }
-    let mut leaf = None;
+    let mut leaves = Vec::new();
     let mut nodes = Vec::new();
-    walk(value, m, g, cfg, &mut leaf, &mut nodes)?;
-    Some((leaf?, nodes))
+    walk(
+        value,
+        m,
+        g,
+        cfg,
+        max_leaves,
+        max_tree,
+        &mut leaves,
+        &mut nodes,
+    )?;
+    if leaves.is_empty() {
+        return None;
+    }
+    Some((leaves, nodes))
 }
 
 impl Module {
@@ -1380,9 +1466,12 @@ impl Module {
                 let p = &plan.placed[pi];
                 let s = &plan.stores[p.store];
                 let (_, v) = p.copies[ci];
-                // f(v): the tree cloned with the leaf replaced.
+                // f(v): the tree cloned with the single leaf replaced (or all
+                // leaves kept intact for multi-leaf pure SSA DAGs).
                 let mut map: HashMap<u32, u32> = HashMap::new();
-                map.insert(p.leaf, v);
+                if p.leaves.len() == 1 {
+                    map.insert(p.leaves[0], v);
+                }
                 for &(node, at) in &p.tree {
                     let mut inst = self.blocks[at.b].insts[at.i].clone();
                     let id = fresh();
