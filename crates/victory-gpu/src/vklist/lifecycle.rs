@@ -43,6 +43,16 @@ impl Side {
         self.facts.clear();
         self.dispatch_facts = dispatch_facts_on() && self.opt && self.w28a;
         self.computes.clear();
+        self.pipe_tls = pipe_tls_on() && self.opt && self.w28a;
+        self.pipe_tls_epoch = if self.pipe_tls {
+            PipeTlsEpoch::capture(self.b)
+        } else {
+            PipeTlsEpoch::default()
+        };
+        self.view_cache_on = view_slot_cache_on();
+        self.view_cache.clear();
+        self.root_homes = homes::on();
+        self.alias_bound_gen = None;
         self.target_ids = target_ids_on();
         self.targets_seen.clear();
         self.number_targets();
@@ -102,12 +112,15 @@ impl Side {
         self.note_binds();
         self.flush_counts();
         self.res_flush();
-        drop(std::mem::replace(&mut self.phase, Phase::Submitted));
+        if let Phase::Open(rec) = std::mem::replace(&mut self.phase, Phase::Submitted) {
+            rec.discard_reuse();
+        }
         // An open recording's: nothing will use the textures it named.
         self.holds.clear();
         self.alias = Default::default();
         self.alias_draw_uavs.clear();
         self.alias_bound.clear();
+        self.alias_bound_gen = None;
         self.back.clear();
         self.back_bound.clear();
         // Wave 17A: nothing deferred outlives its recording.
@@ -370,12 +383,29 @@ impl Side {
         // (4 KB, which a list of barriers left as they were.)
         let as_reset = Some((self.roots_gen, self.vb_gen));
         if !barrier_list_fast() || self.unbound_at != as_reset {
-            self.memo = Default::default();
-            self.vertex = [VertexView::default(); 32];
+            if !barrier_list_fast() {
+                self.memo = Default::default();
+                self.vertex = [VertexView::default(); 32];
+            } else {
+                for i in 0..2 {
+                    if self.memo_dirty & (1 << i) != 0 || self.memo[i].base.is_some() {
+                        self.memo[i] = BindMemo::default();
+                    }
+                }
+                let mut vm = self.vertex_set;
+                while vm != 0 {
+                    let s = vm.trailing_zeros() as usize;
+                    vm &= vm - 1;
+                    self.vertex[s] = VertexView::default();
+                }
+            }
+            self.memo_dirty = 0;
+            self.vertex_set = 0;
             self.unbound_at = as_reset;
         }
         self.last_used = None;
         self.heaps = [0; 2];
+        self.heap_ranges = [(0, 0); 2];
         self.pipeline = pipeline as usize;
         self.failed = None;
         self.quad_mask = u64::MAX;
@@ -449,8 +479,15 @@ impl Side {
                 let rt = self.rt.take();
                 // Wave C: RR's images live as long.
                 let rr_keep = std::mem::take(&mut self.rr_keep);
-                let keep = Box::new((holds.clone(), rt, rr_keep));
-                Phase::Closed(self.b.submit.executable(r, Some(keep)), holds)
+                let any_keep = !(holds.held.is_empty()
+                    && holds.alias.is_empty()
+                    && holds.backs.is_none()
+                    && rt.is_none()
+                    && rr_keep.is_empty());
+                let keep = any_keep.then(|| {
+                    Box::new((holds.clone(), rt, rr_keep)) as Box<dyn std::any::Any + Send + Sync>
+                });
+                Phase::Closed(self.b.submit.executable(r, keep), holds)
             }
             Err(e) => {
                 tracing::error!(error = %e, "vk: a list recording cannot finish");

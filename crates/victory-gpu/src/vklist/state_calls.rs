@@ -24,10 +24,13 @@ impl Side {
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         let before = self.heaps;
         self.heaps = [0; 2];
+        self.heap_ranges = [(0, 0); 2];
         for &h in heaps {
             if !h.is_null() {
-                let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                let heap = crate::descriptor::heap(h);
+                let slot = usize::from(heap.samplers());
+                self.heaps[slot] = h as usize;
+                self.heap_ranges[slot] = heap.byte_range();
             }
         }
         // Wave 12B: the same heaps set again change nothing a bind reads
@@ -50,6 +53,7 @@ impl Side {
     /// A table or view root ([`put_root`]).
     fn set_plain_root(&mut self, compute: bool, slot: u32, root: Root) {
         let i = usize::from(compute);
+        self.memo_dirty |= 1 << i;
         put_root(
             RootsMut {
                 roots: &mut self.roots[i],
@@ -66,6 +70,7 @@ impl Side {
     /// `SetXRoot32BitConstant(s)` ([`put_constants`]).
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
         let i = usize::from(compute);
+        self.memo_dirty |= 1 << i;
         put_constants(
             RootsMut {
                 roots: &mut self.roots[i],
@@ -198,9 +203,16 @@ impl Side {
     /// `IASetVertexBuffers` with views.
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
         let mut changed = false;
-        for (slot, v) in self.vertex.iter_mut().skip(start as usize).zip(views) {
+        for ((i, slot), v) in self
+            .vertex
+            .iter_mut()
+            .enumerate()
+            .skip(start as usize)
+            .zip(views)
+        {
             changed |= !same_vertex(slot, v);
             *slot = *v;
+            self.vertex_set |= 1 << i;
         }
         // H23: as the index buffer's.
         if self.rec_opt && !changed {
@@ -322,6 +334,7 @@ impl Side {
         // Main 12-07: the pooled ones written through are noted at each draw
         // (`Side::alias_bound`); a read-only depth target writes nothing.
         self.alias_bound.clear();
+        self.alias_bound_gen = None;
         if !t.bad && crate::vk_alias_own::on() {
             let depth_writes = t.depth.as_ref().is_some_and(|d| !d.read_only);
             for (i, held) in made.iter().enumerate() {

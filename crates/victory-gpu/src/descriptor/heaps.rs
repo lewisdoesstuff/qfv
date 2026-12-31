@@ -73,6 +73,17 @@ impl Heap {
         };
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
+
+    /// The `[start, end)` byte range of valid descriptor handles in this heap
+    /// (exact match to [`Self::index`]: `handle >= start && handle < end`).
+    #[inline]
+    pub(crate) fn byte_range(&self) -> (u64, u64) {
+        let Some(step) = increment(self.desc.kind) else {
+            return (0, 0);
+        };
+        let bytes = u64::from(step).saturating_mul(u64::from(self.desc.count));
+        (self.start, self.start.saturating_add(bytes))
+    }
 }
 
 const VIEWS_KIND: u32 = 0;

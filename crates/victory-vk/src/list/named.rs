@@ -88,25 +88,42 @@ impl NamedPages {
 ///
 /// Invariant: a range that is here is in `Recorder::gpu_writes` and in its
 /// `WrittenPages`, which only grow while it records.
-pub(super) struct Written([Range; WRITTEN]);
+pub(super) struct Written {
+    slots: [Range; WRITTEN],
+    stamps: [u32; WRITTEN],
+    stamp: u32,
+}
 
 const WRITTEN: usize = 32;
 
 impl Written {
     pub(super) const fn new() -> Written {
-        Written([Range { start: 0, end: 0 }; WRITTEN])
+        Written {
+            slots: [Range { start: 0, end: 0 }; WRITTEN],
+            stamps: [0; WRITTEN],
+            stamp: 1,
+        }
+    }
+
+    /// O(1) reset for a recycled recorder.
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.stamp = self.stamp.checked_add(1).unwrap_or_else(|| {
+            self.stamps.fill(0);
+            1
+        });
     }
 
     /// Whether `r` was declared already; it is from now on.
     #[inline]
     pub(super) fn again(&mut self, r: Range) -> bool {
         let key = (r.start ^ r.end.rotate_left(24)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let place = &mut self.0[(key >> 59) as usize % WRITTEN];
-        // (An empty range is what a place holds at first.)
-        if *place == r && r.start < r.end {
+        let idx = (key >> 59) as usize % WRITTEN;
+        if self.stamps[idx] == self.stamp && self.slots[idx] == r && r.start < r.end {
             return true;
         }
-        *place = r;
+        self.stamps[idx] = self.stamp;
+        self.slots[idx] = r;
         false
     }
 }
@@ -297,6 +314,27 @@ mod tests {
             }
             assert_eq!(a, b, "round {round}");
         }
+    }
+
+    #[test]
+    fn vk_cpu_written_clear_resets_across_recordings_and_wraparound() {
+        let mut seen = Written::new();
+        let r1 = Range::new(0x10_0000, 0x2000);
+        let r2 = Range::new(0x20_0000, 0x4000);
+        assert!(!seen.again(r1));
+        assert!(seen.again(r1));
+        assert!(!seen.again(r2));
+        // Clearing must forget all previously seen ranges in O(1).
+        seen.clear();
+        assert!(!seen.again(r1));
+        assert!(seen.again(r1));
+        assert!(!seen.again(r2));
+        // Exercise u32 stamp wraparound cleanly.
+        seen.stamp = u32::MAX;
+        seen.clear();
+        assert_eq!(seen.stamp, 1);
+        assert!(!seen.again(r1));
+        assert!(!seen.again(r2));
     }
 
     /// Prints what the names of a dense list cost: the pushes and the end.

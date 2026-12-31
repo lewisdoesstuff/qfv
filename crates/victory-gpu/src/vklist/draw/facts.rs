@@ -31,6 +31,8 @@ pub(in crate::vklist) struct DrawFacts {
     pub(super) stages: u8,
     /// It has a mesh stage.
     pub(super) mesh: bool,
+    /// Wave 38: indirect mesh calls of an `ST_DS_…` pipeline need clamping.
+    pub(super) mesh_yz_fix: bool,
     /// It declares rectangles.
     pub(super) rect: bool,
     /// A decoration-bake shader is among its own.
@@ -71,6 +73,7 @@ impl DrawFacts {
                 .fold(0, |m, e| m | 1 << e.slot),
             stages: stages.len() as u8,
             mesh: stages.iter().any(|s| s.stage == Stage::Mesh),
+            mesh_yz_fix: crate::pipeline::mesh_yz_fix(this),
             rect: state.is_some_and(|s| crate::vkpipe::is_rect_type(s.topology)),
             bake: shaders.iter().any(|s| s.is_bake),
             mirror: mirror_cbv::is_mirror_taa(shaders),
@@ -141,6 +144,33 @@ pub(in crate::vklist) struct DrawKept {
     facts: DrawFacts,
     /// By the shaders, whatever [`stage_plan_on`] says.
     plans: Plans,
+}
+
+impl DrawKept {
+    #[inline]
+    pub(in crate::vklist) fn facts(&self) -> DrawFacts {
+        self.facts
+    }
+
+    #[cfg(test)]
+    pub(in crate::vklist) fn test_stub(used: u32) -> Self {
+        Self {
+            facts: DrawFacts {
+                used,
+                stages: 2,
+                mesh: false,
+                mesh_yz_fix: false,
+                rect: false,
+                bake: false,
+                mirror: false,
+                table_uavs: false,
+                translated: true,
+                uav_roots: Some(0),
+                shader: [0; MEMO_STAGES],
+            },
+            plans: [None; PLANNED],
+        }
+    }
 }
 
 impl Facts for DrawKept {
@@ -217,6 +247,8 @@ struct Entry<F> {
     pipeline: usize,
     facts: F,
     drawn: Option<Drawn>,
+    /// Index in `FactsCache::places` holding this entry (for O(entries) clear).
+    place: u16,
 }
 
 /// The plans of `this`'s stages, whose shaders are at `shader`.
@@ -272,22 +304,27 @@ impl<F: Facts> FactsCache<F> {
 
     pub(in crate::vklist) fn clear(&mut self) {
         if !self.entries.is_empty() {
-            self.entries.clear();
-            self.places.fill(0);
+            if self.entries.len() <= 128 {
+                for e in self.entries.drain(..) {
+                    self.places[usize::from(e.place)] = 0;
+                }
+            } else {
+                self.entries.clear();
+                self.places.fill(0);
+            }
         }
     }
 
-    /// Whether `pipeline` has facts, found now if this recording has not.
+    /// Looks up `pipeline` ONLY in this recording's cache (never chases cold
+    /// PSO objects on miss).
     #[inline]
-    pub(in crate::vklist) fn look(&mut self, pipeline: usize) -> bool {
-        // As the call before.
+    pub(in crate::vklist) fn look_cached(&mut self, pipeline: usize) -> bool {
         if let Some(e) = self.entries.get(self.at)
             && e.pipeline == pipeline
         {
             return true;
         }
         let mut p = place(pipeline);
-        // (Half of the places are empty: it ends.)
         while let Some(&n) = self.places.get(p)
             && n != 0
         {
@@ -298,11 +335,48 @@ impl<F: Facts> FactsCache<F> {
             }
             p = (p + 1) % PLACES;
         }
+        false
+    }
+
+    /// Whether `pipeline` has facts, found now if this recording has not.
+    #[inline]
+    pub(in crate::vklist) fn look(&mut self, pipeline: usize) -> bool {
+        if self.look_cached(pipeline) {
+            return true;
+        }
         let Some(facts) = facts_of(pipeline as This) else {
             return false;
         };
         self.keep(pipeline, facts);
         true
+    }
+
+    /// Inserts `facts` and its already-resolved `p` directly (from the
+    /// cross-list TLS pipeline cache).
+    #[inline]
+    pub(in crate::vklist) fn insert_drawn(
+        &mut self,
+        pipeline: usize,
+        facts: F,
+        targets: u64,
+        rects: bool,
+        p: Pipeline,
+    ) {
+        if !self.look_cached(pipeline) {
+            self.keep(pipeline, facts);
+        }
+        if let Some(e) = self.entries.get_mut(self.at)
+            && e.pipeline == pipeline
+        {
+            e.drawn = Some((targets, rects, p));
+        }
+    }
+
+    /// Copies the cached `F` of `pipeline` if it is the entry just looked up.
+    #[inline]
+    pub(in crate::vklist) fn entry_copy(&self, pipeline: usize) -> Option<F> {
+        let e = self.entries.get(self.at)?;
+        (e.pipeline == pipeline).then_some(e.facts)
     }
 
     /// The facts of the pipeline that [`Self::look`] was just asked for.
@@ -327,6 +401,7 @@ impl<F: Facts> FactsCache<F> {
             pipeline,
             facts,
             drawn: None,
+            place: p as u16,
         });
     }
 
@@ -418,6 +493,7 @@ mod tests {
             used: n as u32,
             stages: 2,
             mesh: false,
+            mesh_yz_fix: false,
             rect: false,
             bake: false,
             mirror: false,
@@ -451,5 +527,42 @@ mod tests {
             c.clear();
             assert!(c.entries.is_empty() && c.places.iter().all(|&p| p == 0));
         }
+    }
+
+    #[test]
+    fn vk_cpu_facts_cache_selective_clear_and_insert_drawn() {
+        use ash::vk::Handle;
+        let mut c = FactsCache::new();
+        let at = |n: usize| 0x7ff0_0000 + n * 0x180;
+        let pipe = |n: u64| Pipeline {
+            pipeline: vk::Pipeline::from_raw(n),
+            layout: vk::PipelineLayout::from_raw(1),
+            bind_point: vk::PipelineBindPoint::GRAPHICS,
+            optimised: true,
+            push: Default::default(),
+            push_bytes: 64,
+            robust: false,
+            strip_cut: false,
+            uav_writes: false,
+        };
+        // Small count (<= 128) uses O(entries.len()) selective clear.
+        for n in 0..16 {
+            assert!(!c.look_cached(at(n)));
+            c.insert_drawn(at(n), kept(n), 3, false, pipe(n as u64 + 1));
+            assert!(c.look_cached(at(n)));
+            assert_eq!(c.drawn(at(n), 3, false), Some(&pipe(n as u64 + 1)));
+            assert!(c.drawn(at(n), 4, false).is_none());
+            assert!(c.drawn(at(n), 3, true).is_none());
+        }
+        c.clear();
+        assert!(c.entries.is_empty() && c.places.iter().all(|&p| p == 0));
+        assert!(!c.look_cached(at(0)));
+
+        // Large count (> 128) uses full places fill.
+        for n in 0..200 {
+            c.insert_drawn(at(n), kept(n), 1, false, pipe(n as u64 + 1));
+        }
+        c.clear();
+        assert!(c.entries.is_empty() && c.places.iter().all(|&p| p == 0));
     }
 }

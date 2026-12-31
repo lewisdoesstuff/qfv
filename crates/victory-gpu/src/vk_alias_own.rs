@@ -365,6 +365,9 @@ pub(crate) struct InList<T> {
     /// earlier in the recording (taken over inside it), and their items.
     readers: Bits,
     read_order: Vec<(u32, bool, T)>,
+    /// Bumped whenever `valid` is modified (`used_kind`), so callers with
+    /// unchanging bound targets can skip redundant per-draw `alias_use` loops.
+    change_gen: u32,
 }
 
 impl<T> Default for InList<T> {
@@ -375,6 +378,7 @@ impl<T> Default for InList<T> {
             order: Vec::new(),
             readers: Bits::default(),
             read_order: Vec::new(),
+            change_gen: 0,
         }
     }
 }
@@ -382,6 +386,13 @@ impl<T> Default for InList<T> {
 impl<T> InList<T> {
     pub(crate) fn is_empty(&self) -> bool {
         self.order.is_empty() && self.read_order.is_empty()
+    }
+
+    /// Monotonic counter incremented whenever tile ownership (`valid`) changes
+    /// within this recording.
+    #[inline]
+    pub(crate) fn change_gen(&self) -> u32 {
+        self.change_gen
     }
 
     /// A barrier of the title names the image in `slot` with a read state
@@ -476,6 +487,7 @@ impl<T> InList<T> {
         self.valid.and_not(overlap);
         self.valid.set(slot);
         self.used.set(slot);
+        self.change_gen = self.change_gen.wrapping_add(1);
         if first {
             self.order.push(Use {
                 item: item(),
@@ -2184,5 +2196,29 @@ mod tests {
         assert_eq!(alias_no_dcc_text(None), "unknown");
         assert_eq!(alias_no_dcc_text(Some(true)), "true");
         assert_eq!(alias_no_dcc_text(Some(false)), "false");
+    }
+
+    #[test]
+    fn vk_cpu_inlist_change_gen_bumps_only_on_valid_mutation() {
+        let mut list: InList<u32> = InList::default();
+        let mut ov0 = Bits::default();
+        ov0.set(1);
+        let mut ov1 = Bits::default();
+        ov1.set(0);
+        let g0 = list.change_gen();
+        // First use of slot 0 bumps change_gen.
+        assert!(!list.used_with(0, &ov0, || 10));
+        let g1 = list.change_gen();
+        assert_ne!(g1, g0);
+        // Repeated use of slot 0 while valid does NOT bump change_gen.
+        assert!(!list.used_with(0, &ov0, || 10));
+        assert_eq!(list.change_gen(), g1);
+        // Overlapping slot 1 takes over -> bumps change_gen and invalidates slot 0.
+        assert!(list.used_with(1, &ov1, || 20));
+        let g2 = list.change_gen();
+        assert_ne!(g2, g1);
+        // Slot 0 now detects handover and bumps change_gen again.
+        assert!(list.used_with(0, &ov0, || 10));
+        assert_ne!(list.change_gen(), g2);
     }
 }

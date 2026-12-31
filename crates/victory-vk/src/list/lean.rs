@@ -25,6 +25,15 @@ use ash::vk;
 use super::*;
 use crate::shader::pipeline::{Pipeline, StagePush};
 
+/// `VICTORY_VK_REC_FAST_PATH` (default on; `=0` off): fast handle check in
+/// `set_pipeline`, preserved `push_whole` across identical push layouts, and
+/// 8-byte word compare/copy in `push_changed`.
+#[inline]
+pub(super) fn rec_fast_path_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_REC_FAST_PATH").map_or(true, |v| v.trim() != "0"))
+}
+
 /// `VICTORY_VK_REC_LEAN`, read once.
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -107,6 +116,20 @@ impl VertexArgs {
     #[inline]
     pub(super) fn forget(&mut self) {
         self.changed = self.set;
+    }
+
+    /// Bitmask of vertex buffer slots that have been written in this recording.
+    #[inline]
+    pub(super) fn set_mask(&self) -> u32 {
+        self.set
+    }
+
+    /// O(1) reset for a recycled recorder (caller clears `Shadow::vertex` for
+    /// all bits in [`Self::set_mask`]).
+    #[inline]
+    pub(super) fn clear_all(&mut self) {
+        self.set = 0;
+        self.changed = 0;
     }
 
     /// The next run of slots to bind, taken: its first slot and its length.
@@ -214,14 +237,7 @@ impl Recorder {
             return false;
         };
         let (mut lo, mut hi) = (usize::MAX, 0);
-        let mut put = |at: usize, v: u32| {
-            let was = &mut held[at..at + 4];
-            if *was != v.to_le_bytes() {
-                was.copy_from_slice(&v.to_le_bytes());
-                lo = lo.min(at);
-                hi = hi.max(at + 4);
-            }
-        };
+        let fast = rec_fast_path_on();
         let mut parts = st.facts[b].parts;
         while parts != 0 {
             let s = parts.trailing_zeros() as usize;
@@ -235,6 +251,59 @@ impl Recorder {
                 debug_assert!(false, "a stage part passes the push block");
                 continue;
             }
+            #[cfg(target_endian = "little")]
+            if fast {
+                let ptr = held.as_mut_ptr();
+                for (i, &v) in part.views[..views].iter().enumerate() {
+                    let at = base + i * 8;
+                    // SAFETY: `at + 8 <= user <= size == held.len()`.
+                    let old = unsafe { ptr.add(at).cast::<u64>().read_unaligned() };
+                    if old != v {
+                        // SAFETY: `at + 8 <= size == held.len()`.
+                        unsafe { ptr.add(at).cast::<u64>().write_unaligned(v) };
+                        let diff = old ^ v;
+                        let first = if (diff as u32) != 0 { at } else { at + 4 };
+                        let last = if (diff >> 32) != 0 { at + 8 } else { at + 4 };
+                        lo = lo.min(first);
+                        hi = hi.max(last);
+                    }
+                }
+                for (i, &w) in part.words[..words].iter().enumerate() {
+                    let at = user + i * 4;
+                    // SAFETY: `at + 4 <= user + words * 4 <= size == held.len()`.
+                    let old = unsafe { ptr.add(at).cast::<u32>().read_unaligned() };
+                    if old != w {
+                        // SAFETY: `at + 4 <= size == held.len()`.
+                        unsafe { ptr.add(at).cast::<u32>().write_unaligned(w) };
+                        lo = lo.min(at);
+                        hi = hi.max(at + 4);
+                    }
+                }
+                let rooms = usize::from(sp.rooms_at);
+                if sp.rooms != 0 && rooms + sp.rooms.count_ones() as usize * 4 + 8 <= size {
+                    for (i, room) in rooms_of(part, sp.rooms, limit).enumerate() {
+                        let at = rooms + i * 4;
+                        // SAFETY: `at + 4 <= rooms + count*4 <= size == held.len()`.
+                        let old = unsafe { ptr.add(at).cast::<u32>().read_unaligned() };
+                        if old != room {
+                            // SAFETY: `at + 4 <= size == held.len()`.
+                            unsafe { ptr.add(at).cast::<u32>().write_unaligned(room) };
+                            lo = lo.min(at);
+                            hi = hi.max(at + 4);
+                        }
+                    }
+                }
+                continue;
+            }
+            let _ = fast;
+            let mut put = |at: usize, v: u32| {
+                let was = &mut held[at..at + 4];
+                if *was != v.to_le_bytes() {
+                    was.copy_from_slice(&v.to_le_bytes());
+                    lo = lo.min(at);
+                    hi = hi.max(at + 4);
+                }
+            };
             for (i, &v) in part.views[..views].iter().enumerate() {
                 put(base + i * 8, v as u32);
                 put(base + i * 8 + 4, (v >> 32) as u32);

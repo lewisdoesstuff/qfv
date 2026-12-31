@@ -41,6 +41,10 @@ impl Side {
             match self.split_this() {
                 Sampling::None => self.dispatch_as(|rec| rec.dispatch(x, y, z)),
                 Sampling::Split(w) => {
+                    // Flush deferred RT structure builds BEFORE timing dispatch
+                    // pipeline lookup so `dispatch.pipe` measures only compute
+                    // pipeline resolution (not RT BLAS/TLAS decoding).
+                    self.flush_rt();
                     self.split_marks = SplitMarks {
                         on: true,
                         at: [0; 7],
@@ -178,11 +182,13 @@ impl Side {
             roots,
             pipeline,
             heaps,
+            heap_ranges,
             failed,
             alias,
             back,
             heaps_gen,
             memo,
+            memo_dirty,
             pend,
             arg_counts,
             opt,
@@ -199,6 +205,12 @@ impl Side {
             rec_opt,
             dispatch_facts,
             computes,
+            pipe_tls,
+            pipe_tls_epoch,
+            view_cache_on,
+            view_cache,
+            home_cache,
+            root_homes,
             ..
         } = self;
         let w17a = *w17a;
@@ -218,12 +230,32 @@ impl Side {
         // the environment's part as `plan` does below; one with its calls named wants
         // its shader at each.)
         let quick = *dispatch_facts && !*tagged && stage_plan_on() && !late_tables_on();
-        let known = quick && computes.look(*pipeline);
+        let known = if quick {
+            if computes.look_cached(*pipeline) {
+                true
+            } else if *pipe_tls
+                && let Some((df, vk_pipe)) = pipe_tls::get_cmp(pipe_tls_epoch, *pipeline)
+            {
+                computes.insert_drawn(*pipeline, df, 0, false, vk_pipe);
+                pend.split[SP_PIPE_CACHE] += 1;
+                true
+            } else {
+                computes.look(*pipeline)
+            }
+        } else {
+            false
+        };
         if known && computes.drawn(*pipeline, 0, false).is_none() {
-            let Some(p) = computes.last().and_then(|f| pipe_of(b, f.ticket, failed)) else {
+            let Some(f) = computes.last().copied() else {
+                return;
+            };
+            let Some(p) = pipe_of(b, f.ticket, failed) else {
                 return;
             };
             computes.drew(*pipeline, 0, false, p);
+            if *pipe_tls {
+                pipe_tls::put_cmp(*pipe_tls_epoch, *pipeline, f, p);
+            }
         }
         let known = computes
             .last()
@@ -327,20 +359,24 @@ impl Side {
         // gave the recorder what this one would, unless a root it reads was
         // set since (`BindMemo`; per-call tags want every bind).
         let memo_on = *bind_memo && !*tagged;
+        *memo_dirty |= 2;
         let memo = &mut memo[1];
         let partial = memo.start(memo_on, *pipeline, *heaps_gen, 1);
         let mut masks = memo.stages();
         if memo.keeps(partial, 0) && memo.still_unknown(0) {
             pend.kept += 1;
         } else {
-            let args = Args {
+            let mut args = Args {
                 b,
                 roots: &roots[1],
                 heaps,
+                heap_ranges: *heap_ranges,
                 bind: Bind::Compute,
                 missed: Default::default(),
                 unknown: Default::default(),
-                words: &*words,
+                words,
+                view_cache: view_cache_on.then_some(&mut *view_cache),
+                home_cache: root_homes.then_some(&mut *home_cache),
                 tagged: *tagged,
                 opt,
                 w28a,
