@@ -447,16 +447,22 @@ mod tests {
         }
         assert!(matches!(e.owners.owner(pg(0)), Owner::Fetching(_)));
         // The stream's worker: acquire, then write.
+        let started = Arc::new(AtomicBool::new(false));
         let returned = Arc::new(AtomicBool::new(false));
         let writer = {
-            let (e, mem, returned) = (e.clone(), mem.clone(), returned.clone());
+            let (e, mem, started, returned) =
+                (e.clone(), mem.clone(), started.clone(), returned.clone());
             std::thread::spawn(move || {
+                started.store(true, std::sync::atomic::Ordering::Release);
                 let r = e.acquire_for_overwrite(&[run(0, 0, PAGE as u32)]);
                 returned.store(true, Relaxed);
                 mem.stream(0, P, 0xdd);
                 r
             })
         };
+        while !started.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
         std::thread::sleep(Duration::from_millis(100));
         assert!(!returned.load(Relaxed), "the acquire waits for the fetch");
         open.send(()).unwrap();

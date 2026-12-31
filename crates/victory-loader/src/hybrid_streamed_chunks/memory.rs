@@ -44,12 +44,27 @@ fn default_cache_mb(total_phys_bytes: u64) -> usize {
 
 #[cfg(windows)]
 fn phys_memory() -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: `m` is properly sized and writable.
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    // SAFETY: `MemoryStatusEx` is plain-old-data with `dw_length` set to its exact byte size.
+    let mut m: MemoryStatusEx = unsafe { std::mem::zeroed() };
+    m.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some((m.ullAvailPhys, m.ullTotalPhys))
+    ok.then_some((m.ull_avail_phys, m.ull_total_phys))
 }
 
 #[cfg(windows)]
