@@ -370,11 +370,23 @@ pub(super) fn free(m: &mut Mips, handle: u64) -> Option<Record> {
     {
         m.store.release(name, &s.image);
     }
+    if r.loaded.is_some()
+        && let Some(vk) = &r.vk
+    {
+        // Mark before `MIPS` drops so any concurrent `begin_visit_with` that
+        // already grabbed an `Arc<VkTexture>` skips before reading placement
+        // memory.
+        vk.host_decommitted
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     Some(r)
 }
 
-/// A freed record's texture leaves the table (under the handles' lock: no
-/// worker shows anything at the handle after this) and the rest is returned.
+/// A freed record's texture leaves the table. Called outside the handles'
+/// lock to avoid `MIPS -> table` lock nesting stalls when `table` contends
+/// with `vk-pipe-submit`: `free()` already bumped `handle`'s generation, so
+/// `worker::finish` cannot insert at `handle` after `MIPS` drops, and no
+/// other thread can reuse `handle`.
 pub(super) fn unlist(handle: u64, r: &Record) {
     if r.vk.is_some() {
         super::super::global().handle_remove(TexKey::Handle(handle));
