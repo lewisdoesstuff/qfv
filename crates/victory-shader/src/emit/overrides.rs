@@ -53,6 +53,100 @@ impl Override {
     }
 }
 
+/// The override applied to every hash in [`HOT_SHADER_HASHES`] when
+/// `VICTORY_VK_HOT_SHADER_OPT` is on (`mul_legacy = "plain"`, `f16_native = true`,
+/// `robust_narrow = true`).
+const HOT_SHADER_OVERRIDE: Override = Override {
+    mul_legacy: Some(2),
+    f16_native: Some(true),
+    waterfall_local: None,
+    robust_narrow: Some(true),
+};
+
+/// Curated top-35 hot shader hashes promoted from verified driving/dense-city A/B runs
+/// (`VICTORY_VK_HOT_SHADER_OPT`, default ON; `=0` off).
+const HOT_SHADER_HASHES: &[&str] = &[
+    "19acd330dacc8f32",
+    "2af15279e972b948",
+    "a6e15c9b7799fbf5",
+    "4b3d2c8f7a15e7a1",
+    "b3d05023ed08e15e",
+    "8866d7d19733564c",
+    "99bdcd7c5640452d",
+    "d42a2d8a9d2c954a",
+    "d4f7cbbbf181e452",
+    "7bdefdfde461f6e3",
+    "43e24028d4a1faef",
+    "d9fcb8a4425fc59b",
+    "1b76a3859a228436",
+    "6590393ed93ff071",
+    "271a87c54ac648a5",
+    "6318f669e4f17d65",
+    "191ecaed66eea3b1",
+    "f133e35efed2a48a",
+    "20b78ee12ecdb57d",
+    "ce79e9eba7ae0348",
+    "348e1e8c414c7eca",
+    "fd46520032208bed",
+    "e30970f1727063fd",
+    "2dc364df5d3278b8",
+    "940c2635dc1312f4",
+    "982f3cccd5c04294",
+    "c7feccae4e01e454",
+    "e07a678d3f79d4cd",
+    "34fb51b8a0312e82",
+    "71883e40620a567a",
+    "60aa3af524b8e3d4",
+    "48e74d16cbfa45e3",
+    "c98d45f9c0757861",
+    "3ae25b11290cadde",
+    "3cf39f4495b908d0",
+];
+
+/// `VICTORY_VK_HOT_SHADER_OPT`: built-in curated top-35 hot shader overrides, on unless `0`.
+pub fn hot_shader_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        hot_shader_opt_on(std::env::var("VICTORY_VK_HOT_SHADER_OPT").ok().as_deref())
+    })
+}
+
+fn hot_shader_opt_on(v: Option<&str>) -> bool {
+    !matches!(v.map(str::trim), Some("0"))
+}
+
+/// Build the merged override table: optional built-in [`HOT_SHADER_HASHES`] followed by
+/// explicit file entries (explicit entries override matching hashes field-by-field).
+fn build_programs(hot_on: bool, explicit: Vec<(String, Override)>) -> Vec<(String, Override)> {
+    let mut programs: Vec<(String, Override)> = if hot_on {
+        HOT_SHADER_HASHES
+            .iter()
+            .map(|h| ((*h).to_owned(), HOT_SHADER_OVERRIDE))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for (hash, ov) in explicit {
+        if let Some((_, existing)) = programs.iter_mut().find(|(h, _)| h == &hash) {
+            if ov.mul_legacy.is_some() {
+                existing.mul_legacy = ov.mul_legacy;
+            }
+            if ov.f16_native.is_some() {
+                existing.f16_native = ov.f16_native;
+            }
+            if ov.waterfall_local.is_some() {
+                existing.waterfall_local = ov.waterfall_local;
+            }
+            if ov.robust_narrow.is_some() {
+                existing.robust_narrow = ov.robust_narrow;
+            }
+        } else {
+            programs.push((hash, ov));
+        }
+    }
+    programs
+}
+
 /// The file as read: the overrides by hash prefix.
 struct Loaded {
     programs: Vec<(String, Override)>,
@@ -61,21 +155,31 @@ struct Loaded {
 fn loaded() -> Option<&'static Loaded> {
     static FILE: OnceLock<Option<Loaded>> = OnceLock::new();
     FILE.get_or_init(|| {
-        let path = std::env::var_os("VICTORY_SHADER_OVERRIDES")?;
-        let Ok(bytes) = std::fs::read(&path) else {
-            eprintln!(
-                "victory-shader: VICTORY_SHADER_OVERRIDES {} unreadable: no overrides",
-                std::path::Path::new(&path).display()
-            );
-            return Some(Loaded {
-                programs: Vec::new(),
-            });
+        let explicit = match std::env::var_os("VICTORY_SHADER_OVERRIDES") {
+            Some(path) => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let (programs, problems) = parse(&String::from_utf8_lossy(&bytes));
+                    for p in &problems {
+                        eprintln!("victory-shader: VICTORY_SHADER_OVERRIDES: {p}");
+                    }
+                    programs
+                }
+                Err(_) => {
+                    eprintln!(
+                        "victory-shader: VICTORY_SHADER_OVERRIDES {} unreadable: no file overrides",
+                        std::path::Path::new(&path).display()
+                    );
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
         };
-        let (programs, problems) = parse(&String::from_utf8_lossy(&bytes));
-        for p in &problems {
-            eprintln!("victory-shader: VICTORY_SHADER_OVERRIDES: {p}");
+        let programs = build_programs(hot_shader_opt(), explicit);
+        if programs.is_empty() {
+            None
+        } else {
+            Some(Loaded { programs })
         }
-        Some(Loaded { programs })
     })
     .as_ref()
 }
@@ -291,9 +395,68 @@ mod tests {
     #[test]
     fn overrides_with_program_sets_and_restores_the_current_one() {
         assert!(current().is_none());
-        // (no file in tests: `f` runs as is)
+        // (b"DXBC" is not in the built-in table or any file: `f` runs as is)
         let seen = with_program(b"DXBC", || current().is_some());
         assert!(!seen);
         assert!(current().is_none());
+    }
+
+    #[test]
+    fn hot_shader_table_and_switch_behave_as_specified() {
+        assert!(hot_shader_opt_on(None));
+        assert!(hot_shader_opt_on(Some("1")));
+        assert!(hot_shader_opt_on(Some("")));
+        assert!(!hot_shader_opt_on(Some("0")));
+        assert!(!hot_shader_opt_on(Some(" 0 ")));
+
+        assert_eq!(HOT_SHADER_HASHES.len(), 35);
+        let mut seen = std::collections::HashSet::new();
+        for h in HOT_SHADER_HASHES {
+            assert_eq!(h.len(), 16, "hash must be 16 hex digits: {h}");
+            assert!(
+                h.chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "hash must be lowercase hex: {h}"
+            );
+            assert!(seen.insert(*h), "duplicate hash in HOT_SHADER_HASHES: {h}");
+        }
+
+        // Built-in enabled, no explicit file: hot hashes get the exact override key,
+        // untouched hashes stay bit-identically empty.
+        let p = build_programs(true, Vec::new());
+        assert_eq!(p.len(), 35);
+        assert_eq!(program_key_in(&p, "0000000000000000"), "");
+        assert_eq!(program_key_in(&p, "deadbeef01234567"), "");
+        let expected_key = " override:mul_legacy=2,f16_native=1,robust_narrow=1";
+        for h in HOT_SHADER_HASHES {
+            assert_eq!(program_key_in(&p, h), expected_key);
+        }
+
+        // Explicit env entry overrides matching built-in entry field-by-field and can add new ones.
+        let (explicit, problems) = parse(
+            "[19acd330dacc8f32]\nmul_legacy = \"exact\"\n\n[deadbeef01234567]\nf16_native = true\n",
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let merged = build_programs(true, explicit);
+        assert_eq!(merged.len(), 36);
+        assert_eq!(
+            program_key_in(&merged, "19acd330dacc8f32"),
+            " override:mul_legacy=1,f16_native=1,robust_narrow=1"
+        );
+        assert_eq!(
+            program_key_in(&merged, "deadbeef01234567"),
+            " override:f16_native=1"
+        );
+        assert_eq!(program_key_in(&merged, "0000000000000000"), "");
+
+        // With hot_shader_opt off, only explicit entries remain.
+        let (explicit_only, _) = parse("[deadbeef01234567]\nf16_native = true\n");
+        let off = build_programs(false, explicit_only);
+        assert_eq!(off.len(), 1);
+        assert_eq!(program_key_in(&off, "19acd330dacc8f32"), "");
+        assert_eq!(
+            program_key_in(&off, "deadbeef01234567"),
+            " override:f16_native=1"
+        );
     }
 }
