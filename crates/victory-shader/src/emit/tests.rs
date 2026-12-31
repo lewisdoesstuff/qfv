@@ -77,6 +77,8 @@ fn every_translation_switch_is_in_the_cache_key() {
         "VICTORY_SHADER_CENSUS",
         // T3.4 P4: keyed per program (`overrides::program_key` / `container_key`), never global.
         "VICTORY_SHADER_OVERRIDES",
+        // Built-in curated hot-shader table in `overrides` (per-program keyed, never global).
+        "VICTORY_VK_HOT_SHADER_OPT",
         "VICTORY_TRANSLATOR_FINGERPRINT",
         // Read by tests only (`pair_turns_tests.rs`).
         "VICTORY_TURNS_DIFF_LIST",

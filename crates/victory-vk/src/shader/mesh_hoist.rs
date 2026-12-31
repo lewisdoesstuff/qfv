@@ -63,7 +63,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Added to a mesh stage's translation-cache revision when the pass runs, so
 /// only mesh entries are made again.
-pub const KEY_SALT: &str = " mesh-hoist-v1";
+pub const KEY_SALT: &str = " mesh-hoist-v2";
 
 /// `VICTORY_SHADER_MESH_HOIST`: on unless `0`.
 pub fn enabled() -> bool {

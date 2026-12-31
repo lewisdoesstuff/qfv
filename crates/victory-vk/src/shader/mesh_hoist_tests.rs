@@ -878,6 +878,7 @@ fn the_switch_and_its_key() {
     assert!(!switch_on(Some("0")));
     assert!(!switch_on(Some(" 0 ")));
     assert!(KEY_SALT.starts_with(' ') && KEY_SALT.len() > 1);
+    assert_eq!(KEY_SALT, " mesh-hoist-v2");
 }
 
 /// Multi-leaf pure SSA trees (2-leaf add and 3-leaf mul+add across blocks)
