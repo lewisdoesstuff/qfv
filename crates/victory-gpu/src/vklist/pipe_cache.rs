@@ -28,6 +28,10 @@ pub(super) struct PipeCache<K, const N: usize = PIPE_CACHE> {
 /// key in their slot, or none.
 pub(super) const GFX_CACHE: usize = 64;
 
+/// Entries of the compute pipelines' cache (matching [`GFX_CACHE`] to cut
+/// thrashing in compute-heavy command lists).
+pub(super) const CMP_CACHE: usize = 64;
+
 impl<K: PartialEq + Copy, const N: usize> PipeCache<K, N> {
     pub(super) fn new() -> Self {
         PipeCache {
