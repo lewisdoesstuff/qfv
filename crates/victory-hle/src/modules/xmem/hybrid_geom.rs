@@ -38,10 +38,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
+use victory_gpu::vkrt::{HybridGeomHooks, HybridReadable};
 use victory_mem::{GpuEpoch, PhysPage, SectionId};
 #[cfg(test)]
 use windows_sys::Win32::System::Memory::MEM_RELEASE;
@@ -74,6 +75,7 @@ const GIB: u64 = 1 << 30;
 const HYDRATE_SHARDS: usize = 64;
 const SLOTS_64K_WORDS: usize = PAGES_64K_PER_SLAB / 64; // 256 (2 KiB/slab)
 const SWEEP_BATCH: usize = 512;
+const MAX_COALESCE_DECOMMIT_RUN: usize = 128;
 const SWEEP_INTERVAL_MS: u64 = 10;
 const TRIM_INTERVAL_MS: u64 = 250;
 const MIN_CACHE_MB: usize = 64;
@@ -236,6 +238,15 @@ fn adjust_effective_cache_cap(max_cap: u64) -> u64 {
 pub(crate) fn decommit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| switch_on("VICTORY_HYBRID_GEOM_DECOMMIT", true))
+}
+
+/// `VICTORY_HYBRID_COALESCE_DECOMMIT` (default ON; `=0` off): coalesce
+/// contiguous 64 KiB pages in `maybe_sweep_decommit` into one
+/// `VirtualFree(MEM_DECOMMIT)` syscall per contiguous run (instead of 1
+/// syscall + cross-core TLB shootdown per page).
+fn coalesce_decommit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on("VICTORY_HYBRID_COALESCE_DECOMMIT", true))
 }
 
 /// Minimum effective `DEVICE_LOCAL` VRAM (MiB) required to enable `finals`
@@ -830,6 +841,10 @@ struct Slab {
     decommitted_kind: Box<[AtomicU8]>,
     /// `0` = mutable, `1` = marked `FINAL`, `2` = dirtied after `FINAL`.
     final_64k: Box<[AtomicU8]>,
+    /// Monotonic per-64 KiB-page generation counter, bumped on every alloc,
+    /// free, tail-trim, `finals::released`, and write fault so `vkrt::decode`
+    /// can lock-free trust cached `FINAL` geometry without host reads/hashing.
+    final_gen_64k: Box<[AtomicU32]>,
     /// `true` while a VEH fault has `MEM_COMMIT`ed the page and is executing
     /// `copy_back_page` (tells `XPageBytes::with` to expose the committed VA).
     hydrating_64k: Box<[AtomicBool]>,
@@ -865,6 +880,10 @@ impl Slab {
                 .map(|_| AtomicU8::new(0))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            final_gen_64k: (0..PAGES_64K_PER_SLAB)
+                .map(|_| AtomicU32::new(1))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             hydrating_64k: (0..PAGES_64K_PER_SLAB)
                 .map(|_| AtomicBool::new(false))
                 .collect::<Vec<_>>()
@@ -874,6 +893,15 @@ impl Slab {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         }
+    }
+
+    /// Transitions `final_64k[p64]` to `new_state` (`0` = mutable / reset,
+    /// `2` = dirtied after `FINAL`) and bumps `final_gen_64k[p64]` so any
+    /// cached `FINAL` decode stamp covering `p64` is immediately invalidated.
+    #[inline]
+    fn invalidate_final_page(&self, p64: usize, new_state: u8) {
+        self.final_64k[p64].store(new_state, Ordering::Release);
+        self.final_gen_64k[p64].fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1048,9 +1076,31 @@ impl HydrateShard {
 static HYDRATE: [HydrateShard; HYDRATE_SHARDS] = [const { HydrateShard::new() }; HYDRATE_SHARDS];
 
 #[inline]
-fn hydrate_shard(page: PhysPage) -> &'static HydrateShard {
+fn hydrate_shard_idx(page: PhysPage) -> usize {
     let hash = (page.section.0.wrapping_mul(31)) ^ page.page;
-    &HYDRATE[hash as usize % HYDRATE_SHARDS]
+    hash as usize % HYDRATE_SHARDS
+}
+
+#[inline]
+fn hydrate_shard(page: PhysPage) -> &'static HydrateShard {
+    &HYDRATE[hydrate_shard_idx(page)]
+}
+
+/// Strictly ascending, deduplicated `HYDRATE` shard indices covering
+/// `[start_p64, start_p64 + len)` in `section` so locking multiple shards for
+/// a coalesced decommit run is mathematically deadlock-free.
+fn sorted_shard_indices(section: SectionId, start_p64: usize, len: usize) -> Vec<usize> {
+    let mut shards: Vec<usize> = (start_p64..start_p64 + len)
+        .map(|p64| {
+            hydrate_shard_idx(PhysPage {
+                section,
+                page: p64 as u32,
+            })
+        })
+        .collect();
+    shards.sort_unstable();
+    shards.dedup();
+    shards
 }
 
 // ---- post-upload MEM_DECOMMIT queue ---------------------------------------
@@ -1098,15 +1148,17 @@ fn exclusive_range_unit_mask(page_va: u64, range_start: u64, range_end: u64) -> 
 }
 
 /// Called by `xmem::finals::placed` when the streamer marks a chunk `FINAL`.
-/// Default ON on `>= 11,000 MiB` VRAM GPUs (auto-OFF on `<= 10 GB` / tight
-/// VRAM; override via `VICTORY_HYBRID_GEOM_FINALS_DECOMMIT=0|1`). Uses strict
+/// Always updates `ready_4k_mask` + `final_64k` when `HYBRID_B` slabs exist so
+/// `vkrt::decode` gets the `FINAL` fast path even on `<= 10 GB` GPUs or with
+/// `VICTORY_HYBRID_GEOM_FINALS_DECOMMIT=0`. Only queues host `MEM_DECOMMIT`
+/// when `decommit_enabled() && finals_decommit_enabled()`. Uses strict
 /// whole-4 KiB containment (`exclusive_range_unit_mask`) so shared boundary
-/// header pages are never decommitted or forced to rehydrate.
+/// header pages are never decommitted or marked `FINAL` prematurely.
 pub(crate) fn on_final_placed(chunks: &[(u64, u64)]) {
-    if !decommit_enabled() || !finals_decommit_enabled() || SLAB_COUNT.load(Ordering::Acquire) == 0
-    {
+    if SLAB_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
+    let queue_decommit = decommit_enabled() && finals_decommit_enabled();
     let mut queued = Vec::new();
     for &(at, size) in chunks {
         if size == 0 {
@@ -1133,7 +1185,7 @@ pub(crate) fn on_final_placed(chunks: &[(u64, u64)]) {
                             Ordering::AcqRel,
                             Ordering::Relaxed,
                         );
-                        if slab.final_64k[p64].load(Ordering::Acquire) == 1 {
+                        if queue_decommit && slab.final_64k[p64].load(Ordering::Acquire) == 1 {
                             queued.push(SweepEntry {
                                 page,
                                 ready_epoch: None,
@@ -1149,6 +1201,39 @@ pub(crate) fn on_final_placed(chunks: &[(u64, u64)]) {
         let mut q = SWEEP_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() < 65_536 {
             q.extend(queued);
+        }
+    }
+}
+
+/// Called by `xmem::finals::released` when the streaming pager releases a
+/// previously-placed chunk `[at, at + size)`: clears `final_64k` and bumps
+/// `final_gen_64k` on every overlapped `HYBRID_B` 64 KiB page.
+pub(crate) fn on_final_released(at: u64, size: u64) {
+    if size == 0 || SLAB_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let end = at.saturating_add(size);
+    let mut p = at & !(PAGE_64K as u64 - 1);
+    while p < end {
+        if let Some((page, _)) = phys_of(p as usize)
+            && let Some(slab) = slab_of(page.section)
+        {
+            let p64 = page.page as usize;
+            slab.invalidate_final_page(p64, 0);
+        }
+        p = p.saturating_add(PAGE_64K as u64);
+    }
+}
+
+/// Marks a `HYBRID_B` 64 KiB page dirtied by a CPU write fault (`final_64k = 2`)
+/// and bumps `final_gen_64k` so neither `maybe_sweep_decommit` nor `vkrt::decode`
+/// treats it as immutable `FINAL` geometry.
+#[inline]
+pub(crate) fn clear_final_on_write(page: PhysPage) {
+    if let Some(slab) = slab_of(page.section) {
+        let p64 = page.page as usize;
+        if p64 < PAGES_64K_PER_SLAB {
+            slab.invalidate_final_page(p64, 2);
         }
     }
 }
@@ -1408,6 +1493,218 @@ fn drain_free_decommits() {
     trim_free_committed_cushion();
 }
 
+/// A contiguous run of 64 KiB pages within one `HYBRID_B` slab ready for a
+/// coalesced `VirtualFree(MEM_DECOMMIT)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecommitRun {
+    section: SectionId,
+    start_p64: usize,
+    /// Per-page classified kind (`1` = tex_only, `2` = finals); length is the
+    /// number of contiguous 64 KiB pages in this run.
+    kinds: Vec<u8>,
+}
+
+/// Groups `(PhysPage, kind)` candidates (may be unsorted / contain duplicates)
+/// into sorted, non-overlapping contiguous runs within each slab, splitting
+/// runs at `max_run` pages (`max_run >= 1`). Duplicate pages keep the smaller
+/// kind (`1` tex_only preferred over `2` finals).
+fn group_contiguous_decommit_runs(
+    mut pages: Vec<(PhysPage, u8)>,
+    max_run: usize,
+) -> Vec<DecommitRun> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_run.max(1);
+    pages.sort_unstable_by_key(|&(p, kind)| (p.section.0, p.page, kind));
+    pages.dedup_by(|a, b| a.0 == b.0);
+    let mut runs: Vec<DecommitRun> = Vec::new();
+    for (p, kind) in pages {
+        let p64 = p.page as usize;
+        if let Some(last) = runs.last_mut()
+            && last.section == p.section
+            && last.start_p64 + last.kinds.len() == p64
+            && last.kinds.len() < cap
+        {
+            last.kinds.push(kind);
+            continue;
+        }
+        runs.push(DecommitRun {
+            section: p.section,
+            start_p64: p64,
+            kinds: vec![kind],
+        });
+    }
+    runs
+}
+
+/// Coalesced decommit of one contiguous [`DecommitRun`]: acquires unique
+/// `HYDRATE` shard `in_flight` locks in strictly ascending shard-index order
+/// (deadlock-free), marks eligible pages under one `slab.alloc` lock, drops
+/// `slab.alloc`, re-verifies sparse VRAM backing for `finals` (`kind == 2`)
+/// pages, and issues ONE `VirtualFree(MEM_DECOMMIT)` per contiguous marked
+/// sub-run under `DECOMMIT_LOCK.write()` -> `PROTECT_DECOMMIT_LOCK.write()`.
+fn try_decommit_run(run: &DecommitRun, eng: &victory_mem::Engine) -> usize {
+    let Some(slab) = slab_of(run.section) else {
+        return 0;
+    };
+    let len = run.kinds.len();
+    if len == 0 {
+        return 0;
+    }
+    let shard_indices = sorted_shard_indices(run.section, run.start_p64, len);
+    let shard_guards: Vec<_> = shard_indices
+        .iter()
+        .map(|&idx| {
+            HYDRATE[idx]
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        })
+        .collect();
+
+    let is_in_flight = |p64: usize| -> bool {
+        let page = PhysPage {
+            section: run.section,
+            page: p64 as u32,
+        };
+        let idx = hydrate_shard_idx(page);
+        let pos = shard_indices
+            .binary_search(&idx)
+            .expect("shard index present");
+        shard_guards[pos].contains(&page)
+    };
+
+    let finals_ok = finals_decommit_enabled() && !victory_gpu::vk_vram_pressure_high();
+    let mut marked = vec![0u8; len];
+    {
+        let alloc = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, &want_kind) in run.kinds.iter().enumerate() {
+            let p64 = run.start_p64 + i;
+            if is_in_flight(p64)
+                || slab.final_64k[p64].load(Ordering::Acquire) != 1
+                || slab.decommitted_4k[p64].load(Ordering::Acquire) != 0
+            {
+                continue;
+            }
+            if alloc.page_all_ready(p64, slab.tex_ready_4k_mask[p64].load(Ordering::Acquire)) {
+                slab.decommitted_kind[p64].store(1, Ordering::Release);
+                slab.decommitted_4k[p64].store(0xFFFF, Ordering::Release);
+                marked[i] = 1;
+            } else if want_kind == 2
+                && finals_ok
+                && alloc.page_all_ready(p64, slab.ready_4k_mask[p64].load(Ordering::Acquire))
+            {
+                slab.decommitted_kind[p64].store(2, Ordering::Release);
+                slab.decommitted_4k[p64].store(0xFFFF, Ordering::Release);
+                marked[i] = 2;
+            }
+        }
+    }
+
+    // Close any microsecond race with `reclaim_cold_pages`: now that
+    // `decommitted_kind = 2` is visible (`is_page_decommitted == true`),
+    // re-verify sparse VRAM backing is still present before calling
+    // `VirtualFree(MEM_DECOMMIT)`.
+    for (i, m) in marked.iter_mut().enumerate() {
+        if *m == 2 {
+            let p64 = run.start_p64 + i;
+            let page = PhysPage {
+                section: run.section,
+                page: p64 as u32,
+            };
+            if eng.pages.backing(page).is_none() {
+                slab.decommitted_4k[p64].store(0, Ordering::Release);
+                slab.decommitted_kind[p64].store(0, Ordering::Release);
+                *m = 0;
+            }
+        }
+    }
+
+    // Collect contiguous sub-runs of marked pages (`marked[i] != 0`).
+    let mut sub_runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        if marked[i] == 0 {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < len && marked[i] != 0 {
+            i += 1;
+        }
+        sub_runs.push((run.start_p64 + s, i - s));
+    }
+
+    if sub_runs.is_empty() {
+        return 0;
+    }
+
+    let mut results: Vec<(usize, usize, bool)> = Vec::with_capacity(sub_runs.len());
+    {
+        let _write = DECOMMIT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        let _prot_write = PROTECT_DECOMMIT_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for &(sub_start, sub_len) in &sub_runs {
+            for p64 in sub_start..sub_start + sub_len {
+                slab.os_committed_64k[p64].store(false, Ordering::Release);
+            }
+            let va = slab.base + sub_start * PAGE_64K;
+            let bytes = sub_len * PAGE_64K;
+            // SAFETY: contiguous 64 KiB pages inside our private `VirtualAlloc2`
+            // slab, verified ready and serialized by ascending `shard_guards`
+            // and `DECOMMIT_LOCK`.
+            let ok = unsafe { VirtualFree(va as *mut c_void, bytes, MEM_DECOMMIT) != 0 };
+            if !ok {
+                for p64 in sub_start..sub_start + sub_len {
+                    slab.os_committed_64k[p64].store(true, Ordering::Release);
+                }
+            }
+            results.push((sub_start, sub_len, ok));
+        }
+    }
+
+    for &(sub_start, sub_len, ok) in &results {
+        if !ok {
+            for p64 in sub_start..sub_start + sub_len {
+                slab.decommitted_4k[p64].store(0, Ordering::Release);
+                slab.decommitted_kind[p64].store(0, Ordering::Release);
+            }
+        }
+    }
+    drop(shard_guards);
+
+    let mut total_pages = 0usize;
+    let mut tex_pages = 0usize;
+    let mut syscalls = 0u64;
+    {
+        let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+        for &(sub_start, sub_len, ok) in &results {
+            if !ok {
+                continue;
+            }
+            a.set_64k_committed(sub_start, sub_len, false);
+            syscalls += 1;
+            total_pages += sub_len;
+            let rel_start = sub_start - run.start_p64;
+            for &m in &marked[rel_start..rel_start + sub_len] {
+                if m == 1 {
+                    tex_pages += 1;
+                }
+            }
+        }
+    }
+    if syscalls > 0 {
+        GEOM_VA_DECOMMITS.fetch_add(syscalls, Ordering::Relaxed);
+        GEOM_DECOMMITTED.fetch_add((total_pages * PAGE_64K) as u64, Ordering::Relaxed);
+        if tex_pages > 0 {
+            GEOM_TEX_DECOMMITTED.fetch_add((tex_pages * PAGE_64K) as u64, Ordering::Relaxed);
+        }
+    }
+    total_pages
+}
+
 /// Periodically drains `SWEEP_QUEUE` for `FINAL` pages whose GPU upload has
 /// completed (`epoch <= completed_epoch`). Rate-limited; never holds slab locks
 /// across engine calls.
@@ -1450,7 +1747,10 @@ pub(crate) fn maybe_sweep_decommit() {
         return;
     };
     let mut requeue = Vec::new();
+    let mut ready_pages: Vec<PhysPage> = Vec::new();
     let cur_epoch = victory_gpu::vk_submitted_epoch();
+    let coalesce = coalesce_decommit_enabled();
+    let vram_high = victory_gpu::vk_vram_pressure_high();
     for mut entry in batch {
         let Some(slab) = slab_of(entry.page.section) else {
             continue;
@@ -1461,14 +1761,11 @@ pub(crate) fn maybe_sweep_decommit() {
         }
         match entry.ready_epoch {
             None => {
-                let is_tex_only = slab_of(entry.page.section).is_some_and(|s| {
-                    let p64 = entry.page.page as usize;
-                    let a = s.alloc.lock().unwrap_or_else(|e| e.into_inner());
-                    a.page_all_ready(p64, s.tex_ready_4k_mask[p64].load(Ordering::Acquire))
-                });
-                if (is_tex_only
-                    || (!victory_gpu::vk_vram_pressure_high()
-                        && eng.pages.backing(entry.page).is_some()))
+                let is_tex_only = {
+                    let a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+                    a.page_all_ready(p64, slab.tex_ready_4k_mask[p64].load(Ordering::Acquire))
+                };
+                if (is_tex_only || (!vram_high && eng.pages.backing(entry.page).is_some()))
                     && let Some(ep) = cur_epoch
                 {
                     entry.ready_epoch = Some([ep[0].saturating_add(1), ep[1], ep[2]]);
@@ -1477,11 +1774,90 @@ pub(crate) fn maybe_sweep_decommit() {
             }
             Some(ep) => {
                 if victory_gpu::vk_completed_reached(ep) {
-                    let _ = try_decommit_page(entry.page);
+                    if coalesce {
+                        ready_pages.push(entry.page);
+                    } else {
+                        let _ = try_decommit_page(entry.page);
+                    }
                 } else {
                     requeue.push(entry);
                 }
             }
+        }
+    }
+    if !ready_pages.is_empty() {
+        ready_pages.sort_unstable_by_key(|p| (p.section.0, p.page));
+        ready_pages.dedup();
+        let finals_ok = finals_decommit_enabled() && !vram_high;
+        let mut eligible: Vec<(PhysPage, u8)> = Vec::with_capacity(ready_pages.len());
+        let mut finals_cands: Vec<PhysPage> = Vec::new();
+
+        // Batch-classify per slab under one `slab.alloc` acquisition per slab.
+        let mut i = 0usize;
+        while i < ready_pages.len() {
+            let sec = ready_pages[i].section;
+            let mut j = i + 1;
+            while j < ready_pages.len() && ready_pages[j].section == sec {
+                j += 1;
+            }
+            if let Some(slab) = slab_of(sec) {
+                let alloc = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+                for &page in &ready_pages[i..j] {
+                    let p64 = page.page as usize;
+                    if slab.final_64k[p64].load(Ordering::Acquire) != 1
+                        || slab.decommitted_4k[p64].load(Ordering::Acquire) != 0
+                    {
+                        continue;
+                    }
+                    if alloc
+                        .page_all_ready(p64, slab.tex_ready_4k_mask[p64].load(Ordering::Acquire))
+                    {
+                        eligible.push((page, 1));
+                    } else if finals_ok
+                        && alloc
+                            .page_all_ready(p64, slab.ready_4k_mask[p64].load(Ordering::Acquire))
+                    {
+                        finals_cands.push(page);
+                    }
+                }
+            }
+            i = j;
+        }
+
+        // Batch-validate `finals` candidates against `victory-mem` ONCE per sweep.
+        if !finals_cands.is_empty() {
+            let backed: Vec<PhysPage> = finals_cands
+                .into_iter()
+                .filter(|&p| eng.pages.backing(p).is_some())
+                .collect();
+            if !backed.is_empty() {
+                let unguarded = eng.guards.unguarded_many(&backed);
+                let mut pending: Vec<PhysPage> = eng
+                    .log
+                    .pending_on(&backed)
+                    .into_iter()
+                    .map(|(r, _)| r.page)
+                    .collect();
+                pending.sort_unstable();
+                pending.dedup();
+                let mut dirty_skips = 0u64;
+                for (&page, &is_unguarded) in backed.iter().zip(&unguarded) {
+                    let is_pending = pending.binary_search(&page).is_ok();
+                    if is_unguarded || is_pending {
+                        dirty_skips += 1;
+                    } else {
+                        eligible.push((page, 2));
+                    }
+                }
+                if dirty_skips > 0 {
+                    GEOM_DIRTY_SKIP.fetch_add(dirty_skips, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let runs = group_contiguous_decommit_runs(eligible, MAX_COALESCE_DECOMMIT_RUN);
+        for run in &runs {
+            let _ = try_decommit_run(run, eng);
         }
     }
     if !requeue.is_empty() {
@@ -1536,7 +1912,7 @@ pub(crate) fn alloc(size: usize) -> *mut c_void {
                     slab.tex_ready_4k_mask[p64].store(0, Ordering::Release);
                     slab.decommitted_4k[p64].store(0, Ordering::Release);
                     slab.decommitted_kind[p64].store(0, Ordering::Release);
-                    slab.final_64k[p64].store(0, Ordering::Release);
+                    slab.invalidate_final_page(p64, 0);
                 }
                 found = Some((slab, start_64k, count_64k, uncommitted));
                 break;
@@ -1557,7 +1933,7 @@ pub(crate) fn alloc(size: usize) -> *mut c_void {
                 slab.tex_ready_4k_mask[p64].store(0, Ordering::Release);
                 slab.decommitted_4k[p64].store(0, Ordering::Release);
                 slab.decommitted_kind[p64].store(0, Ordering::Release);
-                slab.final_64k[p64].store(0, Ordering::Release);
+                slab.invalidate_final_page(p64, 0);
             }
             found = Some((slab, start_64k, count_64k, uncommitted));
         }
@@ -1665,7 +2041,7 @@ pub(crate) fn free(base: usize, size: usize) -> bool {
                 }
                 slab.ready_4k_mask[p64].store(0, Ordering::Release);
                 slab.tex_ready_4k_mask[p64].store(0, Ordering::Release);
-                slab.final_64k[p64].store(0, Ordering::Release);
+                slab.invalidate_final_page(p64, 0);
             }
         } else {
             let prev = a
@@ -1763,23 +2139,14 @@ fn sub_atomic(target: &AtomicU64, delta: u64) {
 
 // ---- Safety Net 1: VEH fault re-hydration ----------------------------------
 
-/// Handles a CPU access violation on a `HYBRID_B` page.
-/// If the faulting 4 KiB unit is marked `host_decommitted`, serializes per
-/// page, re-commits the 64 KiB page, hydrates it via `CopyBack::copy_back`
-/// from GPU sparse VRAM, clears `host_decommitted`, and resumes.
-pub(crate) fn on_fault(page: PhysPage, addr: usize, write: bool) -> FaultAction {
-    if !is_hybrid_section(page.section) {
-        return FaultAction::NotDecommitted;
-    }
-    let Some(slab) = slab_of(page.section) else {
-        return FaultAction::NotDecommitted;
-    };
+/// Shared serialized rehydration helper for a `HYBRID_B` 64 KiB page.
+/// - `allow_tex`: when `true` (VEH fault path), `kind == 1` (`tex_only`) pages
+///   are zero-re-committed without sparse `CopyBack`; when `false` (`vkrt` RT
+///   geometry path), `kind == 1` pages are refused (returns `false`) so RT
+///   never reads zero-filled texture memory.
+/// - `write`: when `true`, marks `final_64k = 2` and bumps `final_gen_64k`.
+fn rehydrate_page(slab: &'static Slab, page: PhysPage, allow_tex: bool, write: bool) -> bool {
     let p64 = page.page as usize;
-    let unit = ((addr & (PAGE_64K - 1)) / PAGE_4K) as u16;
-    let bit = 1u16 << unit;
-    if (slab.decommitted_4k[p64].load(Ordering::Acquire) & bit) == 0 {
-        return FaultAction::NotDecommitted;
-    }
     let shard = hydrate_shard(page);
     {
         let mut in_flight = shard.in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -1789,8 +2156,15 @@ pub(crate) fn on_fault(page: PhysPage, addr: usize, write: bool) -> FaultAction 
                 .wait(in_flight)
                 .unwrap_or_else(|e| e.into_inner());
         }
-        if (slab.decommitted_4k[p64].load(Ordering::Acquire) & bit) == 0 {
-            return FaultAction::Rehydrated;
+        if slab.decommitted_4k[p64].load(Ordering::Acquire) == 0 {
+            if write {
+                slab.invalidate_final_page(p64, 2);
+            }
+            return slab.os_committed_64k[p64].load(Ordering::Acquire);
+        }
+        let kind = slab.decommitted_kind[p64].load(Ordering::Acquire);
+        if !allow_tex && kind != 2 {
+            return false;
         }
         in_flight.push(page);
     }
@@ -1810,7 +2184,7 @@ pub(crate) fn on_fault(page: PhysPage, addr: usize, write: bool) -> FaultAction 
             false
         }
     } else {
-        // Opt-in `finals_decommitted` page: commit and hydrate from sparse VRAM.
+        // `finals_decommitted` (`kind == 2`) page: commit and hydrate from sparse VRAM.
         // SAFETY: `page_va` is inside our private `VirtualAlloc2` slab.
         let committed =
             unsafe { VirtualAlloc(page_va as *mut c_void, PAGE_64K, MEM_COMMIT, PAGE_READWRITE) };
@@ -1844,7 +2218,7 @@ pub(crate) fn on_fault(page: PhysPage, addr: usize, write: bool) -> FaultAction 
                 }
             }
             if write {
-                slab.final_64k[p64].store(2, Ordering::Release);
+                slab.invalidate_final_page(p64, 2);
             }
             if prev_kind != 1 {
                 GEOM_REHYDRATED.fetch_add(1, Ordering::Relaxed);
@@ -1852,7 +2226,32 @@ pub(crate) fn on_fault(page: PhysPage, addr: usize, write: bool) -> FaultAction 
         }
         shard.done.notify_all();
     }
-    if ok {
+    ok
+}
+
+/// Handles a CPU access violation on a `HYBRID_B` page.
+/// If the faulting 4 KiB unit is marked `host_decommitted`, serializes per
+/// page, re-commits the 64 KiB page, hydrates it via `CopyBack::copy_back`
+/// from GPU sparse VRAM, clears `host_decommitted`, and resumes.
+/// On any write fault (even to a committed page), invalidates `final_64k` and
+/// bumps `final_gen_64k`.
+pub(crate) fn on_fault(page: PhysPage, addr: usize, write: bool) -> FaultAction {
+    if !is_hybrid_section(page.section) {
+        return FaultAction::NotDecommitted;
+    }
+    let Some(slab) = slab_of(page.section) else {
+        return FaultAction::NotDecommitted;
+    };
+    let p64 = page.page as usize;
+    let unit = ((addr & (PAGE_64K - 1)) / PAGE_4K) as u16;
+    let bit = 1u16 << unit;
+    if (slab.decommitted_4k[p64].load(Ordering::Acquire) & bit) == 0 {
+        if write {
+            clear_final_on_write(page);
+        }
+        return FaultAction::NotDecommitted;
+    }
+    if rehydrate_page(slab, page, true, write) {
         FaultAction::Rehydrated
     } else {
         tracing::warn!(
@@ -1898,7 +2297,7 @@ pub(crate) fn trim_tail(base: usize, keep_bytes: usize) -> bool {
             }
             slab.ready_4k_mask[p64].store(0, Ordering::Release);
             slab.tex_ready_4k_mask[p64].store(0, Ordering::Release);
-            slab.final_64k[p64].store(0, Ordering::Release);
+            slab.invalidate_final_page(p64, 0);
         }
         Some((tail_start, tail_len))
     };
@@ -2017,8 +2416,157 @@ pub(crate) fn page_bytes_ptr(page: PhysPage) -> Option<NonNull<u8>> {
     NonNull::new((slab.base + p64 * PAGE_64K) as *mut u8)
 }
 
+// ---- Safety Net 5: Lock-free vkrt::decode fast path & FINAL stamps ---------
+
+/// Pure per-slab implementation of [`hybrid_readable_len`] (directly testable
+/// on a standalone `Slab` without mutating process-global `SLAB_BASES`).
+fn hybrid_readable_len_in_slab(slab: &Slab, addr: u64, max_bytes: usize) -> HybridReadable {
+    let slab_base = slab.base as u64;
+    let slab_end = slab_base + SLAB_SIZE as u64;
+    if max_bytes == 0 || addr < slab_base || addr >= slab_end {
+        return HybridReadable::Committed(0);
+    }
+    let end = addr.saturating_add(max_bytes as u64).min(slab_end);
+    let first_p64 = ((addr - slab_base) as usize) / PAGE_64K;
+    let last_p64 = (((end - 1) - slab_base) as usize) / PAGE_64K;
+    let mut readable_end = addr;
+    let mut any_decommitted_final = false;
+    for p64 in first_p64..=last_p64 {
+        let decomm = slab.decommitted_4k[p64].load(Ordering::Acquire);
+        if decomm != 0 {
+            if slab.decommitted_kind[p64].load(Ordering::Acquire) == 2 {
+                any_decommitted_final = true;
+                readable_end = slab_base + ((p64 + 1) * PAGE_64K) as u64;
+            } else {
+                // `tex_only` (`kind == 1`) or unknown: stop readable run here.
+                break;
+            }
+        } else if slab.os_committed_64k[p64].load(Ordering::Acquire) {
+            readable_end = slab_base + ((p64 + 1) * PAGE_64K) as u64;
+        } else {
+            // Unallocated / uncommitted hole: stop readable run here.
+            break;
+        }
+    }
+    let len = readable_end.saturating_sub(addr).min(max_bytes as u64);
+    if any_decommitted_final {
+        HybridReadable::DecommittedFinal(len)
+    } else {
+        HybridReadable::Committed(len)
+    }
+}
+
+/// Lock-free readability query for `vkrt::decode`: returns `None` if `addr` is
+/// outside all `HYBRID_B` slabs (caller falls through to `known_committed` /
+/// `VirtualQuery`), `Some(Committed(len))` when host-committed, or
+/// `Some(DecommittedFinal(len))` when one or more 64 KiB pages in `[addr, addr
+/// + len)` are `finals_decommit`ed (`decommitted_kind == 2`).
+pub(crate) fn hybrid_readable_len(addr: u64, max_bytes: usize) -> Option<HybridReadable> {
+    if addr == 0 || max_bytes == 0 {
+        return None;
+    }
+    let (page, _) = phys_of(addr as usize)?;
+    let slab = slab_of(page.section)?;
+    Some(hybrid_readable_len_in_slab(slab, addr, max_bytes))
+}
+
+/// Synchronously rehydrates any `finals_decommit`ed 64 KiB pages overlapping
+/// `[addr, addr + len)` inside a `HYBRID_B` slab. Called by `vkrt::decode`
+/// ONLY outside `DECOMMIT_LOCK` (on a title thread inside `flush_rt`).
+pub(crate) fn hybrid_ensure_readable(addr: u64, len: usize) -> bool {
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    let Some((first_page, _)) = phys_of(addr as usize) else {
+        return false;
+    };
+    let Some(slab) = slab_of(first_page.section) else {
+        return false;
+    };
+    let slab_base = slab.base as u64;
+    let slab_end = slab_base + SLAB_SIZE as u64;
+    let Some(end) = addr.checked_add(len as u64) else {
+        return false;
+    };
+    if end > slab_end {
+        return false;
+    }
+    let first_p64 = first_page.page as usize;
+    let last_p64 = (((end - 1) - slab_base) as usize) / PAGE_64K;
+    for p64 in first_p64..=last_p64 {
+        if slab.decommitted_4k[p64].load(Ordering::Acquire) == 0 {
+            if !slab.os_committed_64k[p64].load(Ordering::Acquire) {
+                return false;
+            }
+            continue;
+        }
+        let page = PhysPage {
+            section: slab.section,
+            page: p64 as u32,
+        };
+        if !rehydrate_page(slab, page, false, false) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pure per-slab implementation of [`hybrid_final_stamp`] (directly testable
+/// on a standalone `Slab`). Returns `Some(stamp)` ONLY when every 64 KiB page
+/// covering `[addr, addr + len)` has `final_64k == 1`, mixing `(section,
+/// first_p64, page_count, final_gen_64k[..])`.
+fn hybrid_final_stamp_in_slab(slab: &Slab, addr: u64, len: usize) -> Option<u64> {
+    let slab_base = slab.base as u64;
+    let slab_end = slab_base + SLAB_SIZE as u64;
+    if len == 0 || addr < slab_base || addr >= slab_end {
+        return None;
+    }
+    let end = addr.checked_add(len as u64)?;
+    if end > slab_end {
+        return None;
+    }
+    let first_p64 = ((addr - slab_base) as usize) / PAGE_64K;
+    let last_p64 = (((end - 1) - slab_base) as usize) / PAGE_64K;
+    let page_count = (last_p64 - first_p64 + 1) as u64;
+    let mut h = (u64::from(slab.section.0) << 32)
+        ^ ((first_p64 as u64) << 16)
+        ^ page_count
+        ^ 0x9E37_79B9_7F4A_7C15;
+    for p64 in first_p64..=last_p64 {
+        if slab.final_64k[p64].load(Ordering::Acquire) != 1 {
+            return None;
+        }
+        let g = slab.final_gen_64k[p64].load(Ordering::Acquire);
+        if slab.final_64k[p64].load(Ordering::Acquire) != 1 {
+            return None;
+        }
+        h = (h ^ u64::from(g)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 31;
+    }
+    Some(h)
+}
+
+/// Lock-free `FINAL` generation stamp for `[addr, addr + len)` inside a
+/// `HYBRID_B` slab. Returns `Some(stamp)` iff every covered 64 KiB page has
+/// `final_64k == 1` (whether currently host-committed OR `finals_decommit`ed).
+pub(crate) fn hybrid_final_stamp(addr: u64, len: usize) -> Option<u64> {
+    if addr == 0 || len == 0 {
+        return None;
+    }
+    let (page, _) = phys_of(addr as usize)?;
+    let slab = slab_of(page.section)?;
+    hybrid_final_stamp_in_slab(slab, addr, len)
+}
+
+/// Holds `DECOMMIT_LOCK.read()` for the duration of `f()` so `vkrt::decode`
+/// leaf reads/hashes/decodes cannot race with `maybe_sweep_decommit`.
+fn hybrid_with_read_guard(f: &mut dyn FnMut()) {
+    let _guard = read_guard();
+    f();
+}
+
 /// Registers the `HYBRID_B` geometry slab callbacks with
-/// `victory_loader::hybrid_streamed_chunks`.
+/// `victory_loader::hybrid_streamed_chunks` and `victory_gpu::vkrt`.
 pub fn register_loader_hooks() {
     victory_loader::hybrid_streamed_chunks::register_geom_hooks(
         victory_loader::hybrid_streamed_chunks::GeomHooks {
@@ -2029,6 +2577,12 @@ pub fn register_loader_hooks() {
             decommit_range,
         },
     );
+    victory_gpu::vkrt::register_hybrid_geom_hooks(HybridGeomHooks {
+        readable_len: hybrid_readable_len,
+        ensure_readable: hybrid_ensure_readable,
+        final_stamp: hybrid_final_stamp,
+        with_read_guard: hybrid_with_read_guard,
+    });
 }
 
 #[cfg(test)]
@@ -2425,5 +2979,156 @@ mod tests {
         // Page 1 is 100% covered -> ready for host MEM_DECOMMIT.
         assert_eq!(m1, 0xFFFF);
         assert!(st.page_all_ready(1, m1));
+    }
+
+    #[test]
+    fn hybrid_readable_len_handles_committed_holes_tex_and_decommitted_final() {
+        let base = 0x5_0000_0000usize;
+        let sec = SectionId(HYBRID_B_SECTION_BASE + MAX_SLABS as u32 - 3);
+        let slab = Slab::new(base, sec);
+
+        // Page 0: committed, Page 1: finals_decommitted (kind 2), Page 2: committed,
+        // Page 3: unallocated hole, Page 4: tex_decommitted (kind 1).
+        slab.os_committed_64k[0].store(true, Ordering::Release);
+        slab.decommitted_kind[1].store(2, Ordering::Release);
+        slab.decommitted_4k[1].store(0xFFFF, Ordering::Release);
+        slab.os_committed_64k[2].store(true, Ordering::Release);
+        slab.decommitted_kind[4].store(1, Ordering::Release);
+        slab.decommitted_4k[4].store(0xFFFF, Ordering::Release);
+
+        let b = base as u64;
+        // Pure committed span within page 0.
+        assert_eq!(
+            hybrid_readable_len_in_slab(&slab, b + 0x100, 0x2000),
+            HybridReadable::Committed(0x2000)
+        );
+        // Spanning page 0 (committed) -> page 1 (DecommittedFinal) -> page 2 (committed) ->
+        // stops at page 3 (unallocated hole)!
+        assert_eq!(
+            hybrid_readable_len_in_slab(&slab, b + 0x1000, 4 * PAGE_64K),
+            HybridReadable::DecommittedFinal(3 * PAGE_64K as u64 - 0x1000)
+        );
+        // Starting directly on page 1 (DecommittedFinal), single page.
+        assert_eq!(
+            hybrid_readable_len_in_slab(&slab, b + PAGE_64K as u64, 4096),
+            HybridReadable::DecommittedFinal(4096)
+        );
+        // Starting on page 3 (unallocated hole): 0 bytes readable.
+        assert_eq!(
+            hybrid_readable_len_in_slab(&slab, b + 3 * PAGE_64K as u64, 4096),
+            HybridReadable::Committed(0)
+        );
+        // Starting on page 4 (tex_only decommitted, kind 1): 0 bytes readable (not finals).
+        assert_eq!(
+            hybrid_readable_len_in_slab(&slab, b + 4 * PAGE_64K as u64, 4096),
+            HybridReadable::Committed(0)
+        );
+        // Address outside any registered slab returns None.
+        assert_eq!(hybrid_readable_len(0x1234_5000, 4096), None);
+    }
+
+    #[test]
+    fn hybrid_final_stamp_tracks_final_state_and_generation_invalidation() {
+        let base = 0x6_0000_0000usize;
+        let sec = SectionId(HYBRID_B_SECTION_BASE + MAX_SLABS as u32 - 4);
+        let slab = Slab::new(base, sec);
+        let b = base as u64;
+
+        // Before FINAL: returns None.
+        assert_eq!(hybrid_final_stamp_in_slab(&slab, b, 2 * PAGE_64K), None);
+
+        // Only page 0 FINAL, page 1 mutable: 2-page span still returns None.
+        slab.final_64k[0].store(1, Ordering::Release);
+        assert!(hybrid_final_stamp_in_slab(&slab, b, PAGE_64K).is_some());
+        assert_eq!(hybrid_final_stamp_in_slab(&slab, b, 2 * PAGE_64K), None);
+
+        // Both pages FINAL: returns deterministic Some(stamp).
+        slab.final_64k[1].store(1, Ordering::Release);
+        let s0 = hybrid_final_stamp_in_slab(&slab, b, 2 * PAGE_64K).expect("both FINAL");
+        assert_eq!(hybrid_final_stamp_in_slab(&slab, b, 2 * PAGE_64K), Some(s0));
+
+        // Decommit + read-only rehydrate does NOT invalidate FINAL stamp!
+        slab.decommitted_kind[0].store(2, Ordering::Release);
+        slab.decommitted_4k[0].store(0xFFFF, Ordering::Release);
+        assert_eq!(hybrid_final_stamp_in_slab(&slab, b, 2 * PAGE_64K), Some(s0));
+        slab.decommitted_4k[0].store(0, Ordering::Release);
+        slab.decommitted_kind[0].store(0, Ordering::Release);
+        assert_eq!(hybrid_final_stamp_in_slab(&slab, b, 2 * PAGE_64K), Some(s0));
+
+        // Free / tail-trim / release invalidates page 1 -> returns None, and even
+        // after realloc + re-marking FINAL, the stamp MUST differ!
+        slab.invalidate_final_page(1, 0);
+        assert_eq!(hybrid_final_stamp_in_slab(&slab, b, 2 * PAGE_64K), None);
+        slab.invalidate_final_page(1, 0); // simulate realloc
+        slab.final_64k[1].store(1, Ordering::Release);
+        let s1 = hybrid_final_stamp_in_slab(&slab, b, 2 * PAGE_64K).expect("re-marked FINAL");
+        assert_ne!(s0, s1, "stamp must change after free/realloc");
+
+        // Write fault (`final_64k = 2` + gen bump) invalidates page 0 immediately.
+        slab.invalidate_final_page(0, 2);
+        assert_eq!(slab.final_64k[0].load(Ordering::Acquire), 2);
+        assert_eq!(hybrid_final_stamp_in_slab(&slab, b, 2 * PAGE_64K), None);
+        assert_eq!(hybrid_final_stamp_in_slab(&slab, b, PAGE_64K), None);
+    }
+
+    #[test]
+    fn group_contiguous_decommit_runs_and_ascending_shard_order() {
+        let s0 = SectionId(HYBRID_B_SECTION_BASE);
+        let s1 = SectionId(HYBRID_B_SECTION_BASE + 1);
+        let p = |section, page| PhysPage { section, page };
+
+        // Unsorted, with duplicates (kind 1 preferred over kind 2), gaps, and cross-slab.
+        let runs = group_contiguous_decommit_runs(
+            vec![
+                (p(s0, 5), 2),
+                (p(s0, 3), 2),
+                (p(s0, 4), 2),
+                (p(s0, 4), 1), // duplicate of page 4: kind 1 wins
+                (p(s0, 10), 1),
+                (p(s0, 11), 2),
+                (p(s1, 0), 2),
+                (p(s1, 1), 2),
+                (p(s0, 2), 1),
+            ],
+            128,
+        );
+        assert_eq!(
+            runs,
+            vec![
+                DecommitRun {
+                    section: s0,
+                    start_p64: 2,
+                    kinds: vec![1, 2, 1, 2],
+                },
+                DecommitRun {
+                    section: s0,
+                    start_p64: 10,
+                    kinds: vec![1, 2],
+                },
+                DecommitRun {
+                    section: s1,
+                    start_p64: 0,
+                    kinds: vec![2, 2],
+                },
+            ]
+        );
+
+        // Max run splitting: 5 contiguous pages with cap 2 -> [2, 2, 1].
+        let split = group_contiguous_decommit_runs((0..5).map(|i| (p(s0, i), 2)).collect(), 2);
+        assert_eq!(split.len(), 3);
+        assert_eq!((split[0].start_p64, split[0].kinds.len()), (0, 2));
+        assert_eq!((split[1].start_p64, split[1].kinds.len()), (2, 2));
+        assert_eq!((split[2].start_p64, split[2].kinds.len()), (4, 1));
+
+        // Shard lock indices MUST be strictly ascending and deduplicated (deadlock-free).
+        let shards = sorted_shard_indices(s0, 0, 100);
+        assert!(!shards.is_empty());
+        assert!(shards.len() <= HYDRATE_SHARDS);
+        for w in shards.windows(2) {
+            assert!(
+                w[0] < w[1],
+                "shard indices not strictly ascending: {shards:?}"
+            );
+        }
     }
 }

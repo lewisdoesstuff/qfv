@@ -56,6 +56,7 @@ fn placed(w: hooks::Windows, chunks: &[(usize, usize)]) {
 }
 
 fn released(w: hooks::Windows, at: usize, size: usize, in_map: bool) {
+    super::hybrid_geom::on_final_released(at as u64, size as u64);
     if let Some(e) = attached_engine() {
         let _up = ceiling::raise();
         e.streamed_released(windows(w), at as u64, size as u64, in_map);

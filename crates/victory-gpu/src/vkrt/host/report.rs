@@ -168,11 +168,14 @@ impl VkRtManager {
                 u8::from(sizes_cache_on())
             ),
             dcache = %format_args!(
-                "hit={} miss={} fallback={} vq={} kept={}/{:.0}MB/{:.0}MB",
+                "hit={} final_hit={} miss={} fallback={} vq={} vq_hybrid={} rehydrate={} kept={}/{:.0}MB/{:.0}MB",
                 c[R_DECODE_HIT],
+                c[R_DECODE_FINAL_HIT],
                 c[R_DECODE_MISS],
                 c[R_DECODE_FALLBACK],
                 c[R_VQ],
+                c[R_VQ_HYBRID],
+                c[R_HYBRID_REHYDRATE],
                 dkept,
                 mb(dbytes),
                 mb(dused)

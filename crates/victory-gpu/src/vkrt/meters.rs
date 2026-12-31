@@ -164,7 +164,16 @@ pub(crate) const R_COMPACT_SAVED_B: usize = 57;
 /// those built again from their recipes (`recipes`).
 pub(crate) const R_NAMED_AFTER_EVICT: usize = 58;
 pub(crate) const R_REBUILT_AFTER_EVICT: usize = 59;
-pub(super) const R_N: usize = 60;
+/// `DecodeCache` hits served directly from a verified `HYBRID_B` `FINAL`
+/// page-generation stamp (zero `VirtualQuery`, zero host read, zero hash).
+pub(crate) const R_DECODE_FINAL_HIT: usize = 60;
+/// `readable_len` / decode checks answered lock-free from `HYBRID_B` slab
+/// metadata (zero `VirtualQuery`).
+pub(crate) const R_VQ_HYBRID: usize = 61;
+/// `finals_decommit`ed `HYBRID_B` ranges synchronously rehydrated from sparse
+/// VRAM on `DecodeCache` miss or direct decode.
+pub(crate) const R_HYBRID_REHYDRATE: usize = 62;
+pub(super) const R_N: usize = 63;
 
 /// Cumulative bytes reclaimed by async static BLAS compaction.
 pub(super) static COMPACT_SAVED_TOTAL: AtomicU64 = AtomicU64::new(0);

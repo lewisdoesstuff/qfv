@@ -179,6 +179,28 @@ pub(crate) use host::RtKeep;
 #[cfg(windows)]
 mod decode;
 
+#[cfg(windows)]
+pub use decode::{HybridGeomHooks, HybridReadable, register_hybrid_geom_hooks};
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HybridReadable {
+    Committed(u64),
+    DecommittedFinal(u64),
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Copy)]
+pub struct HybridGeomHooks {
+    pub readable_len: fn(addr: u64, max_bytes: usize) -> Option<HybridReadable>,
+    pub ensure_readable: fn(addr: u64, len: usize) -> bool,
+    pub final_stamp: fn(addr: u64, len: usize) -> Option<u64>,
+    pub with_read_guard: fn(&mut dyn FnMut()),
+}
+
+#[cfg(not(windows))]
+pub fn register_hybrid_geom_hooks(_hooks: HybridGeomHooks) {}
+
 mod recipes;
 
 mod abi;

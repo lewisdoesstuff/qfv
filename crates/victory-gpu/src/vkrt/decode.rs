@@ -29,9 +29,142 @@ use victory_vk::rt::BuildScratch;
 use victory_vk::rt::decoded::{DecodeArena, DecodedBlock};
 
 use super::{
-    R_DECODE, R_DECODE_BAR, R_DECODE_FALLBACK, R_DECODE_HIT, R_DECODE_MISS, R_DECODE_NS, R_VQ,
-    R_VQ_MEMO, rt10,
+    R_DECODE, R_DECODE_BAR, R_DECODE_FALLBACK, R_DECODE_FINAL_HIT, R_DECODE_HIT, R_DECODE_MISS,
+    R_DECODE_NS, R_HYBRID_REHYDRATE, R_VQ, R_VQ_HYBRID, R_VQ_MEMO, rt10,
 };
+
+// ---------------------------------------------------------------------------
+// Hybrid B3 geometry slab hooks (zero-VirtualQuery + FINAL fast path)
+// ---------------------------------------------------------------------------
+
+/// Result of querying a `[addr, addr + max_bytes)` range inside a `HYBRID_B`
+/// geometry slab (`hybrid_geom`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HybridReadable {
+    /// `[addr, addr + len)` is host-committed and readable (`len` stops at any
+    /// unallocated or non-finals-decommitted hole).
+    Committed(u64),
+    /// `[addr, addr + len)` is valid `HYBRID_B` geometry, but at least one
+    /// 64 KiB page inside `[addr, addr + len)` is `finals_decommit`ed
+    /// (`decommitted_kind == 2`, `decommitted_4k != 0`) and must be rehydrated
+    /// via [`HybridGeomHooks::ensure_readable`] before CPU reads.
+    DecommittedFinal(u64),
+}
+
+/// Lock-free callbacks registered once by `victory-hle::modules::xmem::hybrid_geom`
+/// so `vkrt::decode` can query `HYBRID_B` slabs without `VirtualQuery`, trust
+/// cached `FINAL` decodes without host reads/hashing, rehydrate `finals_decommit`ed
+/// geometry on `DecodeCache` miss, and guard leaf CPU reads against concurrent
+/// `MEM_DECOMMIT`.
+#[derive(Clone, Copy)]
+pub struct HybridGeomHooks {
+    pub readable_len: fn(addr: u64, max_bytes: usize) -> Option<HybridReadable>,
+    pub ensure_readable: fn(addr: u64, len: usize) -> bool,
+    pub final_stamp: fn(addr: u64, len: usize) -> Option<u64>,
+    pub with_read_guard: fn(&mut dyn FnMut()),
+}
+
+static HYBRID_HOOKS: OnceLock<HybridGeomHooks> = OnceLock::new();
+
+/// Registers the `HYBRID_B` geometry slab callbacks (once per process).
+pub fn register_hybrid_geom_hooks(hooks: HybridGeomHooks) {
+    let _ = HYBRID_HOOKS.set(hooks);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HYBRID_HOOKS: std::cell::Cell<Option<HybridGeomHooks>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_FINAL_DCACHE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn hybrid_hooks() -> Option<HybridGeomHooks> {
+    #[cfg(test)]
+    if let Some(h) = TEST_HYBRID_HOOKS.get() {
+        return Some(h);
+    }
+    HYBRID_HOOKS.get().copied()
+}
+
+/// `VICTORY_VK_RT_HYBRID_FAST` (default ON; `=0` off): query `HYBRID_B` slab
+/// metadata directly instead of falling through to `VirtualQuery`, and
+/// synchronously rehydrate `finals_decommit`ed pages on read/decode.
+fn hybrid_fast_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_RT_HYBRID_FAST")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
+/// `VICTORY_VK_RT_FINAL_DCACHE` (default ON; `=0` off): trust cached
+/// `DecodeCache` entries for `FINAL` `HYBRID_B` geometry via lock-free
+/// per-page generation stamps (zero `VirtualQuery`, zero host RAM read,
+/// zero `XxHash3_128`, zero rehydration).
+fn final_dcache_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FINAL_DCACHE.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_RT_FINAL_DCACHE")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
+fn hybrid_probe(addr: u64, max_bytes: u64) -> Option<HybridReadable> {
+    if !hybrid_fast_on() || addr == 0 || max_bytes == 0 {
+        return None;
+    }
+    let hooks = hybrid_hooks()?;
+    let len = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    (hooks.readable_len)(addr, len)
+}
+
+fn hybrid_ensure_readable(addr: u64, len: u64) -> bool {
+    let Some(hooks) = hybrid_hooks() else {
+        return false;
+    };
+    let Ok(len) = usize::try_from(len) else {
+        return false;
+    };
+    if len == 0 {
+        return false;
+    }
+    rt10(R_HYBRID_REHYDRATE, 1);
+    (hooks.ensure_readable)(addr, len)
+}
+
+fn hybrid_final_stamp(addr: u64, len: u64) -> Option<u64> {
+    if !final_dcache_on() || addr == 0 || len == 0 {
+        return None;
+    }
+    let hooks = hybrid_hooks()?;
+    let len = usize::try_from(len).ok()?;
+    (hooks.final_stamp)(addr, len)
+}
+
+/// Runs `f` while holding `hybrid_geom::DECOMMIT_LOCK.read()` when `is_hybrid`
+/// is true. `f` must ONLY perform leaf CPU reads/hashes/decodes — NEVER
+/// `ensure_readable`, Vulkan allocations, or locks that wait on `vk-pipe-submit`.
+fn with_hybrid_read_guard<R>(is_hybrid: bool, f: impl FnOnce() -> R) -> R {
+    if !is_hybrid {
+        return f();
+    }
+    let Some(hooks) = hybrid_hooks() else {
+        return f();
+    };
+    let mut f = Some(f);
+    let mut out = None;
+    (hooks.with_read_guard)(&mut || {
+        if let Some(cb) = f.take() {
+            out = Some(cb());
+        }
+    });
+    out.expect("HybridGeomHooks::with_read_guard must invoke its closure")
+}
 
 /// `VICTORY_VK_RT_DECODE_CACHE` (default on).
 pub(super) fn cache_on() -> bool {
@@ -59,6 +192,38 @@ fn cache_cap() -> u64 {
 /// all 48 bytes can be read and every value is finite and at most `1e10` in
 /// magnitude (a matrix of garbage leaves the geometry inactive).
 pub(super) fn read_transform3x4(va: u64) -> Option<[f32; 12]> {
+    if va != 0 && hybrid_probe(va, 48).is_some() {
+        for _ in 0..3 {
+            let attempt = with_hybrid_read_guard(true, || match hybrid_probe(va, 48) {
+                Some(HybridReadable::Committed(n)) if n >= 48 => {
+                    rt10(R_VQ_HYBRID, 1);
+                    let mut m = [0f32; 12];
+                    for (i, x) in m.iter_mut().enumerate() {
+                        // SAFETY: 48 bytes at `va` are committed and protected by `DECOMMIT_LOCK.read()`.
+                        *x = unsafe { (va as *const f32).add(i).read_unaligned() };
+                    }
+                    Ok(Some(m))
+                }
+                Some(HybridReadable::DecommittedFinal(n)) if n >= 48 => Err(()),
+                _ => Ok(None),
+            });
+            match attempt {
+                Ok(Some(m)) => {
+                    return m
+                        .iter()
+                        .all(|x| x.is_finite() && x.abs() <= 1e10)
+                        .then_some(m);
+                }
+                Ok(None) => return None,
+                Err(()) => {
+                    if !hybrid_ensure_readable(va, 48) {
+                        return None;
+                    }
+                }
+            }
+        }
+        return None;
+    }
     if readable_len(va, 48) < 48 {
         return None;
     }
@@ -117,6 +282,24 @@ pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
 
     if addr == 0 || max_bytes == 0 {
         return 0;
+    }
+    if let Some(hr) = hybrid_probe(addr, max_bytes) {
+        match hr {
+            HybridReadable::Committed(len) => {
+                rt10(R_VQ_HYBRID, 1);
+                return len;
+            }
+            HybridReadable::DecommittedFinal(len) => {
+                if len == 0 || !hybrid_ensure_readable(addr, len) {
+                    return 0;
+                }
+                if let Some(HybridReadable::Committed(n)) = hybrid_probe(addr, len) {
+                    rt10(R_VQ_HYBRID, 1);
+                    return n;
+                }
+                return 0;
+            }
+        }
     }
     if fast_commit_on() && victory_mem::committed::known_committed(addr, max_bytes) {
         rt10(R_VQ_MEMO, 1);
@@ -596,6 +779,429 @@ pub(super) unsafe fn quant_hash(q: &QuantSrc) -> u128 {
 }
 
 // ---------------------------------------------------------------------------
+// Guarded HYBRID_B read / hash / decode helpers
+// ---------------------------------------------------------------------------
+
+/// Reads the 32-byte quantised header at `vb_va - 0x20` assuming `[vb_va - 0x20,
+/// vb_va + vbytes)` is already verified committed (and guarded if `HYBRID_B`).
+unsafe fn quant_header_unchecked(
+    vb_va: u64,
+    vcount: u32,
+    stride: u64,
+    vbytes: u64,
+) -> Option<QuantSrc> {
+    // SAFETY: caller verified `[vb_va - 0x20, vb_va + vbytes)` is readable.
+    let (bias, swizzle, scale) = unsafe {
+        let h = (vb_va - 0x20) as *const u32;
+        (
+            [
+                f32::from_bits(h.read_unaligned()),
+                f32::from_bits(h.add(1).read_unaligned()),
+                f32::from_bits(h.add(2).read_unaligned()),
+            ],
+            h.add(3).read_unaligned(),
+            [
+                f32::from_bits(h.add(4).read_unaligned()),
+                f32::from_bits(h.add(5).read_unaligned()),
+                f32::from_bits(h.add(6).read_unaligned()),
+            ],
+        )
+    };
+    if !bias.iter().all(|f| f.is_finite()) || !scale.iter().all(|f| f.is_finite()) {
+        return None;
+    }
+    Some(QuantSrc {
+        vb: vb_va,
+        vcount,
+        stride,
+        vbytes,
+        bias,
+        swizzle,
+        scale,
+    })
+}
+
+/// Verified `FINAL` stamp tuple: `(span_start, span_len, stamp)`.
+type FinalSpan = (u64, u64, u64);
+
+/// Reads and hashes a quantised vertex buffer living inside a `HYBRID_B` slab
+/// while holding `DECOMMIT_LOCK.read()` only across the leaf memory access.
+/// Synchronously rehydrates `DecommittedFinal` pages outside the read guard.
+fn quant_hybrid_read_and_hash(
+    vb_va: u64,
+    vcount: u32,
+    actual_stride: u64,
+    vbytes: u64,
+) -> Option<(QuantSrc, u128, Option<FinalSpan>)> {
+    let span_start = vb_va - 0x20;
+    let span_len = vbytes.checked_add(0x20)?;
+    for _ in 0..3 {
+        let stamp_before = hybrid_final_stamp(span_start, span_len);
+        let attempt = with_hybrid_read_guard(true, || match hybrid_probe(span_start, span_len) {
+            Some(HybridReadable::Committed(n)) if n >= span_len => {
+                rt10(R_VQ_HYBRID, 1);
+                // SAFETY: `[span_start, span_start + span_len)` is committed
+                // and protected by `DECOMMIT_LOCK.read()`.
+                let Some(q) =
+                    (unsafe { quant_header_unchecked(vb_va, vcount, actual_stride, vbytes) })
+                else {
+                    return Ok(None);
+                };
+                // SAFETY: same committed span under `DECOMMIT_LOCK.read()`.
+                let content = unsafe { quant_hash(&q) };
+                Ok(Some((q, content)))
+            }
+            Some(HybridReadable::DecommittedFinal(n)) if n >= span_len => Err(()),
+            _ => Ok(None),
+        });
+        match attempt {
+            Ok(Some((q, content))) => {
+                let final_span = stamp_before.and_then(|st| {
+                    (hybrid_final_stamp(span_start, span_len) == Some(st))
+                        .then_some((span_start, span_len, st))
+                });
+                return Some((q, content, final_span));
+            }
+            Ok(None) => return None,
+            Err(()) => {
+                if !hybrid_ensure_readable(span_start, span_len) {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reads the header of a quantised vertex buffer in a `HYBRID_B` slab without
+/// hashing (`VICTORY_VK_RT_DECODE_CACHE=0`).
+fn quant_hybrid_src(vb_va: u64, vcount: u32, actual_stride: u64, vbytes: u64) -> Option<QuantSrc> {
+    let span_start = vb_va - 0x20;
+    let span_len = vbytes.checked_add(0x20)?;
+    for _ in 0..3 {
+        let attempt = with_hybrid_read_guard(true, || match hybrid_probe(span_start, span_len) {
+            Some(HybridReadable::Committed(n)) if n >= span_len => {
+                rt10(R_VQ_HYBRID, 1);
+                // SAFETY: committed and guarded.
+                Ok(unsafe { quant_header_unchecked(vb_va, vcount, actual_stride, vbytes) })
+            }
+            Some(HybridReadable::DecommittedFinal(n)) if n >= span_len => Err(()),
+            _ => Ok(None),
+        });
+        match attempt {
+            Ok(res) => return res,
+            Err(()) => {
+                if !hybrid_ensure_readable(span_start, span_len) {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Decodes a `HYBRID_B` quantised vertex buffer into an already-allocated
+/// destination `dst`, holding `DECOMMIT_LOCK.read()` only across `quant_into`.
+/// Returns `Some(verified_final_span)` on success.
+///
+/// # Safety
+/// `dst` must hold `q.vcount * 3` `f32` values.
+unsafe fn quant_hybrid_decode_into(
+    q: &QuantSrc,
+    dst: *mut f32,
+    expected_stamp: Option<FinalSpan>,
+) -> Option<Option<FinalSpan>> {
+    let span_start = q.vb - 0x20;
+    let span_len = q.vbytes + 0x20;
+    for _ in 0..3 {
+        let attempt = with_hybrid_read_guard(true, || match hybrid_probe(span_start, span_len) {
+            Some(HybridReadable::Committed(n)) if n >= span_len => {
+                // SAFETY: committed under `DECOMMIT_LOCK.read()`, `dst` sized by caller.
+                unsafe { quant_into(q, dst) };
+                Ok(true)
+            }
+            Some(HybridReadable::DecommittedFinal(n)) if n >= span_len => Err(()),
+            _ => Ok(false),
+        });
+        match attempt {
+            Ok(true) => {
+                let verified = expected_stamp.and_then(|(s, l, st)| {
+                    (hybrid_final_stamp(s, l) == Some(st)).then_some((s, l, st))
+                });
+                return Some(verified);
+            }
+            Ok(false) => return None,
+            Err(()) => {
+                if !hybrid_ensure_readable(span_start, span_len) {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reads and hashes a meshlet index buffer living inside a `HYBRID_B` slab
+/// while holding `DECOMMIT_LOCK.read()` only across the leaf memory accesses.
+/// Returns `(layout, content_hash, total_span, verified_final_span)`.
+fn meshlet_hybrid_read_and_hash(
+    ib: u64,
+    icount: u32,
+    vertex_count: u32,
+    flip: bool,
+) -> Option<(MeshletLayout, u128, u64, Option<FinalSpan>)> {
+    let req_tris = icount / 3;
+    if ib == 0 || req_tris == 0 {
+        return None;
+    }
+    for _ in 0..5 {
+        let attempt: Result<Option<(MeshletLayout, u128, u64, Option<FinalSpan>)>, (u64, u64)> =
+            with_hybrid_read_guard(true, || {
+                match hybrid_probe(ib, 12) {
+                    Some(HybridReadable::Committed(n)) if n >= 12 => {
+                        rt10(R_VQ_HYBRID, 1);
+                    }
+                    Some(HybridReadable::DecommittedFinal(n)) if n >= 12 => {
+                        return Err((ib, 12));
+                    }
+                    _ => return Ok(None),
+                }
+                let s0 = hybrid_final_stamp(ib, 12);
+                // SAFETY: 12 bytes at `ib` are committed and guarded.
+                let (w0, w1) = unsafe {
+                    let p = ib as *const u32;
+                    (p.read_unaligned(), p.add(1).read_unaligned())
+                };
+                let num_meshlets = w0 & 0x1_FFFF;
+                let num_packed_tris = w1;
+                let tris = req_tris.min(num_packed_tris);
+                if num_meshlets == 0 || tris == 0 {
+                    return Ok(None);
+                }
+                let Some(packed_tris_off) = 12u64.checked_add(u64::from(num_meshlets) * 16) else {
+                    return Ok(None);
+                };
+                let Some(vertex_indices_off) =
+                    packed_tris_off.checked_add(u64::from(num_packed_tris) * 4)
+                else {
+                    return Ok(None);
+                };
+                match hybrid_probe(ib, vertex_indices_off) {
+                    Some(HybridReadable::Committed(n)) if n >= vertex_indices_off => {
+                        rt10(R_VQ_HYBRID, 1);
+                    }
+                    Some(HybridReadable::DecommittedFinal(n)) if n >= vertex_indices_off => {
+                        return Err((ib, vertex_indices_off));
+                    }
+                    _ => return Ok(None),
+                }
+                let s1 = hybrid_final_stamp(ib, vertex_indices_off);
+                let mut furthest = 0u32;
+                for m in 0..u64::from(num_meshlets) {
+                    // SAFETY: `[12, packed_tris_off)` is committed and guarded.
+                    let (m0, m1) = unsafe {
+                        let mp = (ib + 12 + m * 16) as *const u32;
+                        (mp.read_unaligned(), mp.add(1).read_unaligned())
+                    };
+                    furthest = furthest.max(meshlet_base(m0, m1));
+                }
+                let want = u64::from(furthest) + 0x80;
+                let Some(vi_addr) = ib.checked_add(vertex_indices_off) else {
+                    return Ok(None);
+                };
+                let avail = match hybrid_probe(vi_addr, want * 2) {
+                    Some(HybridReadable::Committed(n)) => {
+                        rt10(R_VQ_HYBRID, 1);
+                        n / 2
+                    }
+                    Some(HybridReadable::DecommittedFinal(n)) => {
+                        if n / 2 == 0 {
+                            return Ok(None);
+                        }
+                        return Err((vi_addr, n));
+                    }
+                    _ => return Ok(None),
+                };
+                if avail == 0 {
+                    return Ok(None);
+                }
+                let max_vi_u16s = avail.min(want);
+                let Some(total_span) = vertex_indices_off.checked_add(max_vi_u16s * 2) else {
+                    return Ok(None);
+                };
+                // Only stamp `FINAL` when the full wanted vertex-index span was
+                // readable (not truncated by an adjacent unallocated hole that
+                // could later be allocated).
+                let full_stamp_before = if avail >= want && s0.is_some() && s1.is_some() {
+                    hybrid_final_stamp(ib, total_span)
+                } else {
+                    None
+                };
+                let l = MeshletLayout {
+                    ib,
+                    num_meshlets,
+                    tris,
+                    packed_tris_off,
+                    vertex_indices_off,
+                    max_vi_u16s,
+                };
+                // SAFETY: `[ib, ib + total_span)` is committed and guarded.
+                let content = unsafe { meshlet_hash(&l, icount, vertex_count, flip) };
+                let final_span = full_stamp_before.and_then(|st| {
+                    (hybrid_final_stamp(ib, 12) == s0
+                        && hybrid_final_stamp(ib, vertex_indices_off) == s1
+                        && hybrid_final_stamp(ib, total_span) == Some(st))
+                    .then_some((ib, total_span, st))
+                });
+                Ok(Some((l, content, total_span, final_span)))
+            });
+        match attempt {
+            Ok(res) => return res,
+            Err((need_addr, need_len)) => {
+                if !hybrid_ensure_readable(need_addr, need_len) {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reads the meshlet layout in a `HYBRID_B` slab without hashing
+/// (`VICTORY_VK_RT_DECODE_CACHE=0`).
+fn meshlet_hybrid_layout(ib: u64, icount: u32) -> Option<(MeshletLayout, u64)> {
+    let req_tris = icount / 3;
+    if ib == 0 || req_tris == 0 {
+        return None;
+    }
+    for _ in 0..5 {
+        let attempt: Result<Option<(MeshletLayout, u64)>, (u64, u64)> =
+            with_hybrid_read_guard(true, || {
+                match hybrid_probe(ib, 12) {
+                    Some(HybridReadable::Committed(n)) if n >= 12 => {
+                        rt10(R_VQ_HYBRID, 1);
+                    }
+                    Some(HybridReadable::DecommittedFinal(n)) if n >= 12 => {
+                        return Err((ib, 12));
+                    }
+                    _ => return Ok(None),
+                }
+                // SAFETY: 12 bytes at `ib` are committed and guarded.
+                let (w0, w1) = unsafe {
+                    let p = ib as *const u32;
+                    (p.read_unaligned(), p.add(1).read_unaligned())
+                };
+                let num_meshlets = w0 & 0x1_FFFF;
+                let num_packed_tris = w1;
+                let tris = req_tris.min(num_packed_tris);
+                if num_meshlets == 0 || tris == 0 {
+                    return Ok(None);
+                }
+                let Some(packed_tris_off) = 12u64.checked_add(u64::from(num_meshlets) * 16) else {
+                    return Ok(None);
+                };
+                let Some(vertex_indices_off) =
+                    packed_tris_off.checked_add(u64::from(num_packed_tris) * 4)
+                else {
+                    return Ok(None);
+                };
+                match hybrid_probe(ib, vertex_indices_off) {
+                    Some(HybridReadable::Committed(n)) if n >= vertex_indices_off => {
+                        rt10(R_VQ_HYBRID, 1);
+                    }
+                    Some(HybridReadable::DecommittedFinal(n)) if n >= vertex_indices_off => {
+                        return Err((ib, vertex_indices_off));
+                    }
+                    _ => return Ok(None),
+                }
+                let Some(vi_addr) = ib.checked_add(vertex_indices_off) else {
+                    return Ok(None);
+                };
+                let max_vi_u16s = match hybrid_probe(vi_addr, (0x1_FFFF + 0x7F + 1) * 2) {
+                    Some(HybridReadable::Committed(n)) => {
+                        rt10(R_VQ_HYBRID, 1);
+                        n / 2
+                    }
+                    Some(HybridReadable::DecommittedFinal(n)) => {
+                        if n / 2 == 0 {
+                            return Ok(None);
+                        }
+                        return Err((vi_addr, n));
+                    }
+                    _ => return Ok(None),
+                };
+                if max_vi_u16s == 0 {
+                    return Ok(None);
+                }
+                let Some(total_span) = vertex_indices_off.checked_add(max_vi_u16s * 2) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    MeshletLayout {
+                        ib,
+                        num_meshlets,
+                        tris,
+                        packed_tris_off,
+                        vertex_indices_off,
+                        max_vi_u16s,
+                    },
+                    total_span,
+                )))
+            });
+        match attempt {
+            Ok(res) => return res,
+            Err((need_addr, need_len)) => {
+                if !hybrid_ensure_readable(need_addr, need_len) {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Decodes a `HYBRID_B` meshlet index buffer into an already-allocated `dst`,
+/// holding `DECOMMIT_LOCK.read()` only across `meshlet_into`.
+///
+/// # Safety
+/// `dst` must hold `l.tris * 3` `u16` values.
+unsafe fn meshlet_hybrid_decode_into(
+    l: &MeshletLayout,
+    total_span: u64,
+    vertex_count: u32,
+    flip: bool,
+    dst: *mut u16,
+    expected_stamp: Option<FinalSpan>,
+) -> Option<Option<FinalSpan>> {
+    for _ in 0..3 {
+        let attempt = with_hybrid_read_guard(true, || match hybrid_probe(l.ib, total_span) {
+            Some(HybridReadable::Committed(n)) if n >= total_span => {
+                // SAFETY: `[l.ib, l.ib + total_span)` is committed under `DECOMMIT_LOCK.read()`.
+                unsafe { meshlet_into(l, vertex_count, flip, dst) };
+                Ok(true)
+            }
+            Some(HybridReadable::DecommittedFinal(n)) if n >= total_span => Err(()),
+            _ => Ok(false),
+        });
+        match attempt {
+            Ok(true) => {
+                let verified = expected_stamp.and_then(|(s, len, st)| {
+                    (hybrid_final_stamp(s, len) == Some(st)).then_some((s, len, st))
+                });
+                return Some(verified);
+            }
+            Ok(false) => return None,
+            Err(()) => {
+                if !hybrid_ensure_readable(l.ib, total_span) {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // The cache
 // ---------------------------------------------------------------------------
 
@@ -615,9 +1221,9 @@ enum SrcKey {
     },
 }
 
-struct Kept {
+struct Kept<T> {
     content: u128,
-    block: Arc<DecodedBlock>,
+    block: T,
     /// Triangles (an index buffer's).
     tris: u32,
     last: u64,
@@ -626,18 +1232,114 @@ struct Kept {
     /// under the switch's present state, so each lap of an A/B reads its own
     /// arena's blocks.
     bar: bool,
+    /// Verified `HYBRID_B` `FINAL` span `(span_start, span_len, stamp)`: when
+    /// `hybrid_final_stamp(span_start, span_len) == Some(stamp)`, this cached
+    /// decode is valid with ZERO host-RAM read and ZERO `XxHash3_128`.
+    final_span: Option<FinalSpan>,
 }
 
-/// Decoded sources by buffer, checked by their content hash.
+/// Device-agnostic cache map (generic over `T` so CPU unit tests can exercise
+/// the exact `FINAL` fast path and invalidation logic without a Vulkan device).
+struct DecodeMap<T> {
+    map: Mutex<HashMap<SrcKey, Kept<T>>>,
+    tick: AtomicU64,
+}
+
+impl<T: Clone> DecodeMap<T> {
+    fn new() -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+            tick: AtomicU64::new(0),
+        }
+    }
+
+    /// Lock-free `FINAL` stamp fast path: if `key` is cached for `bar` with a
+    /// verified `final_span` whose `hybrid_final_stamp` still matches, returns
+    /// `(block, tris, content)` without reading host RAM or hashing.
+    fn get_final(&self, key: SrcKey, bar: bool) -> Option<(T, u32, u128)> {
+        if !final_dcache_on() {
+            return None;
+        }
+        let tick = self.tick.fetch_add(1, Ordering::Relaxed);
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let k = map.get_mut(&key).filter(|k| k.bar == bar)?;
+        let (span_start, span_len, saved_stamp) = k.final_span?;
+        if hybrid_final_stamp(span_start, span_len) == Some(saved_stamp) {
+            k.last = tick;
+            Some((k.block.clone(), k.tris, k.content))
+        } else {
+            None
+        }
+    }
+
+    fn get_or_upgrade_final(
+        &self,
+        key: SrcKey,
+        content: u128,
+        bar: bool,
+        final_span: Option<FinalSpan>,
+    ) -> Option<(T, u32)> {
+        let tick = self.tick.fetch_add(1, Ordering::Relaxed);
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let k = map
+            .get_mut(&key)
+            .filter(|k| k.content == content && k.bar == bar)?;
+        k.last = tick;
+        k.final_span = final_span;
+        Some((k.block.clone(), k.tris))
+    }
+
+    fn put(
+        &self,
+        key: SrcKey,
+        content: u128,
+        block: T,
+        tris: u32,
+        bar: bool,
+        final_span: Option<FinalSpan>,
+    ) {
+        let tick = self.tick.fetch_add(1, Ordering::Relaxed);
+        let old = self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            key,
+            Kept {
+                content,
+                block,
+                tris,
+                last: tick,
+                bar,
+                final_span,
+            },
+        );
+        // The old block goes back outside the lock (its recordings may
+        // still hold it).
+        drop(old);
+    }
+
+    fn evict_lru_quarter(&self) -> Vec<Kept<T>> {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by_age: Vec<(u64, SrcKey)> = map.iter().map(|(k, v)| (v.last, *k)).collect();
+        by_age.sort_unstable_by_key(|e| e.0);
+        let n = by_age.len().div_ceil(4);
+        by_age[..n]
+            .iter()
+            .filter_map(|(_, k)| map.remove(k))
+            .collect()
+    }
+
+    fn len(&self) -> usize {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Decoded sources by buffer, checked by their content hash (or `FINAL` stamp).
 pub(super) struct DecodeCache {
-    map: Mutex<HashMap<SrcKey, Kept>>,
+    entries: DecodeMap<Arc<DecodedBlock>>,
     arena: DecodeArena,
     /// Wave 16A (`VICTORY_VK_W16A_OPT`): blocks in card memory the host
     /// maps, so the builds read their decoded input at the card memory's
     /// speed instead of across the bus. A kept block of the other arena
     /// than the switch now wants is decoded again (an exact A/B).
     arena_bar: DecodeArena,
-    tick: AtomicU64,
 }
 
 /// Whether new decoded blocks go to card memory (`VICTORY_VK_W16A_OPT`, and
@@ -659,38 +1361,41 @@ fn want_bar(dev: &Device) -> bool {
 impl DecodeCache {
     pub(super) fn new() -> DecodeCache {
         DecodeCache {
-            map: Mutex::new(HashMap::new()),
+            entries: DecodeMap::new(),
             arena: DecodeArena::new(cache_cap()),
             arena_bar: DecodeArena::in_bar(cache_cap()),
-            tick: AtomicU64::new(0),
         }
     }
 
-    fn get(&self, key: SrcKey, content: u128, bar: bool) -> Option<(Arc<DecodedBlock>, u32)> {
-        let tick = self.tick.fetch_add(1, Ordering::Relaxed);
-        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        let k = map
-            .get_mut(&key)
-            .filter(|k| k.content == content && k.bar == bar)?;
-        k.last = tick;
-        Some((k.block.clone(), k.tris))
+    fn get_final(&self, key: SrcKey, bar: bool) -> Option<(Arc<DecodedBlock>, u32, u128)> {
+        self.entries.get_final(key, bar)
     }
 
-    fn put(&self, key: SrcKey, content: u128, block: Arc<DecodedBlock>, tris: u32, bar: bool) {
-        let tick = self.tick.fetch_add(1, Ordering::Relaxed);
-        let old = self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            key,
-            Kept {
-                content,
-                block,
-                tris,
-                last: tick,
-                bar,
-            },
-        );
-        // The old block goes back outside the lock (its recordings may
-        // still hold it).
-        drop(old);
+    fn get(&self, key: SrcKey, content: u128, bar: bool) -> Option<(Arc<DecodedBlock>, u32)> {
+        self.entries.get_or_upgrade_final(key, content, bar, None)
+    }
+
+    fn get_or_upgrade_final(
+        &self,
+        key: SrcKey,
+        content: u128,
+        bar: bool,
+        final_span: Option<FinalSpan>,
+    ) -> Option<(Arc<DecodedBlock>, u32)> {
+        self.entries
+            .get_or_upgrade_final(key, content, bar, final_span)
+    }
+
+    fn put(
+        &self,
+        key: SrcKey,
+        content: u128,
+        block: Arc<DecodedBlock>,
+        tris: u32,
+        bar: bool,
+        final_span: Option<FinalSpan>,
+    ) {
+        self.entries.put(key, content, block, tris, bar, final_span);
     }
 
     /// A block of `len` bytes in card memory if `bar` (else, or when that
@@ -713,16 +1418,7 @@ impl DecodeCache {
         if let Some(b) = arena.alloc(dev, len) {
             return Some(b);
         }
-        let dropped: Vec<Kept> = {
-            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-            let mut by_age: Vec<(u64, SrcKey)> = map.iter().map(|(k, v)| (v.last, *k)).collect();
-            by_age.sort_unstable_by_key(|e| e.0);
-            let n = by_age.len().div_ceil(4);
-            by_age[..n]
-                .iter()
-                .filter_map(|(_, k)| map.remove(k))
-                .collect()
-        };
+        let dropped = self.entries.evict_lru_quarter();
         drop(dropped);
         arena.alloc(dev, len)
     }
@@ -730,7 +1426,7 @@ impl DecodeCache {
     /// `(sources kept, bytes of chunks, bytes of blocks in use)`, both
     /// arenas.
     pub(super) fn held(&self) -> (usize, u64, u64) {
-        let n = self.map.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let n = self.entries.len();
         let (bytes, used, _) = self.arena.held();
         let (bar_bytes, bar_used, _) = self.arena_bar.held();
         (n, bytes + bar_bytes, used + bar_used)
@@ -758,7 +1454,27 @@ impl Decoder<'_> {
         stride: u64,
     ) -> Option<(vk::DeviceAddress, Option<u128>)> {
         let _t = DecodeTimer(std::time::Instant::now());
+        let actual_stride = (stride & 0x7FFF).max(8);
+        if vb_va < 0x20 || vcount == 0 {
+            return None;
+        }
+        let vbytes = u64::from(vcount.saturating_sub(1))
+            .checked_mul(actual_stride)?
+            .checked_add(8)?;
+        let span_start = vb_va - 0x20;
+        let span_len = vbytes.checked_add(0x20)?;
+
         let Some(cache) = self.cache else {
+            if hybrid_probe(span_start, span_len).is_some() {
+                let q = quant_hybrid_src(vb_va, vcount, actual_stride, vbytes)?;
+                let (at, ptr) = self
+                    .scratch
+                    .stage(self.dev, u64::from(vcount) * 12, 16)
+                    .ok()?;
+                // SAFETY: `ptr` holds `vcount * 12` bytes.
+                unsafe { quant_hybrid_decode_into(&q, ptr.cast(), None) }?;
+                return Some((at, None));
+            }
             let q = quant_src(vb_va, vcount, stride, true)?;
             let (at, ptr) = self
                 .scratch
@@ -768,15 +1484,60 @@ impl Decoder<'_> {
             unsafe { quant_into(&q, ptr.cast()) };
             return Some((at, None));
         };
-        let q = quant_src(vb_va, vcount, stride, false)?;
-        // SAFETY: `q` readable as one span.
-        let content = unsafe { quant_hash(&q) };
+
         let key = SrcKey::Vb {
             va: vb_va,
             vcount,
             stride,
         };
         let bar = want_bar(self.dev);
+        // Fast path: `FINAL` `HYBRID_B` geometry already cached with matching
+        // page-generation stamp — ZERO VirtualQuery, ZERO host read, ZERO hash,
+        // ZERO rehydration!
+        if let Some((b, _, content)) = cache.get_final(key, bar) {
+            rt10(R_DECODE_HIT, 1);
+            rt10(R_DECODE_FINAL_HIT, 1);
+            let at = b.address;
+            self.blocks.push(b);
+            return Some((at, Some(content)));
+        }
+
+        if hybrid_probe(span_start, span_len).is_some() {
+            let (q, content, final_span) =
+                quant_hybrid_read_and_hash(vb_va, vcount, actual_stride, vbytes)?;
+            if let Some((b, _)) = cache.get_or_upgrade_final(key, content, bar, final_span) {
+                rt10(R_DECODE_HIT, 1);
+                let at = b.address;
+                self.blocks.push(b);
+                return Some((at, Some(content)));
+            }
+            rt10(R_DECODE_MISS, 1);
+            let bytes = u64::from(vcount) * 12;
+            let at = match cache.alloc_in(self.dev, bytes, bar) {
+                Some(b) => {
+                    // SAFETY: `b` holds `bytes` (`vcount * 3` f32s).
+                    let verified_span =
+                        unsafe { quant_hybrid_decode_into(&q, b.ptr().cast(), final_span) }?;
+                    let b = Arc::new(b);
+                    cache.put(key, content, b.clone(), 0, bar, verified_span);
+                    let at = b.address;
+                    self.blocks.push(b);
+                    at
+                }
+                None => {
+                    rt10(R_DECODE_FALLBACK, 1);
+                    let (at, ptr) = self.scratch.stage(self.dev, bytes, 16).ok()?;
+                    // SAFETY: as above, into the scratch.
+                    unsafe { quant_hybrid_decode_into(&q, ptr.cast(), None) }?;
+                    at
+                }
+            };
+            return Some((at, Some(content)));
+        }
+
+        let q = quant_src(vb_va, vcount, stride, false)?;
+        // SAFETY: `q` readable as one span.
+        let content = unsafe { quant_hash(&q) };
         if let Some((b, _)) = cache.get(key, content, bar) {
             rt10(R_DECODE_HIT, 1);
             let at = b.address;
@@ -790,7 +1551,7 @@ impl Decoder<'_> {
                 // SAFETY: `q` readable; the block holds `bytes`.
                 unsafe { quant_into(&q, b.ptr().cast()) };
                 let b = Arc::new(b);
-                cache.put(key, content, b.clone(), 0, bar);
+                cache.put(key, content, b.clone(), 0, bar, None);
                 let at = b.address;
                 self.blocks.push(b);
                 at
@@ -832,7 +1593,25 @@ impl Decoder<'_> {
             return None;
         }
         let _t = DecodeTimer(std::time::Instant::now());
+        let ib = ib_va & !3;
+        let req_tris = icount / 3;
+        if ib == 0 || req_tris == 0 {
+            return None;
+        }
+
         let Some(cache) = self.cache else {
+            if hybrid_probe(ib, 12).is_some() {
+                let (l, total_span) = meshlet_hybrid_layout(ib, icount)?;
+                let (at, ptr) = self
+                    .scratch
+                    .stage(self.dev, u64::from(l.tris) * 6, 16)
+                    .ok()?;
+                // SAFETY: `ptr` holds `l.tris * 3` u16s.
+                unsafe {
+                    meshlet_hybrid_decode_into(&l, total_span, vertex_count, flip, ptr.cast(), None)
+                }?;
+                return Some((at, l.tris, None));
+            }
             let l = meshlet_layout(ib_va, icount)?;
             let (at, ptr) = self
                 .scratch
@@ -842,9 +1621,7 @@ impl Decoder<'_> {
             unsafe { meshlet_into(&l, vertex_count, flip, ptr.cast()) };
             return Some((at, l.tris, None));
         };
-        let l = meshlet_src(ib_va, icount)?;
-        // SAFETY: `l` is from `meshlet_src`.
-        let content = unsafe { meshlet_hash(&l, icount, vertex_count, flip) };
+
         let key = SrcKey::Ib {
             va: ib_va,
             icount,
@@ -852,6 +1629,70 @@ impl Decoder<'_> {
             flip,
         };
         let bar = want_bar(self.dev);
+        // Fast path: `FINAL` `HYBRID_B` meshlet buffer already cached with
+        // matching page-generation stamp — ZERO VirtualQuery, ZERO host read,
+        // ZERO hash, ZERO rehydration!
+        if let Some((b, tris, content)) = cache.get_final(key, bar) {
+            rt10(R_DECODE_HIT, 1);
+            rt10(R_DECODE_FINAL_HIT, 1);
+            let at = b.address;
+            self.blocks.push(b);
+            return Some((at, tris, Some(content)));
+        }
+
+        if hybrid_probe(ib, 12).is_some() {
+            let (l, content, total_span, final_span) =
+                meshlet_hybrid_read_and_hash(ib, icount, vertex_count, flip)?;
+            if let Some((b, tris)) = cache.get_or_upgrade_final(key, content, bar, final_span) {
+                rt10(R_DECODE_HIT, 1);
+                let at = b.address;
+                self.blocks.push(b);
+                return Some((at, tris, Some(content)));
+            }
+            rt10(R_DECODE_MISS, 1);
+            let bytes = u64::from(l.tris) * 6;
+            let at = match cache.alloc_in(self.dev, bytes, bar) {
+                Some(b) => {
+                    // SAFETY: `b` holds `bytes` (`l.tris * 3` u16s).
+                    let verified_span = unsafe {
+                        meshlet_hybrid_decode_into(
+                            &l,
+                            total_span,
+                            vertex_count,
+                            flip,
+                            b.ptr().cast(),
+                            final_span,
+                        )
+                    }?;
+                    let b = Arc::new(b);
+                    cache.put(key, content, b.clone(), l.tris, bar, verified_span);
+                    let at = b.address;
+                    self.blocks.push(b);
+                    at
+                }
+                None => {
+                    rt10(R_DECODE_FALLBACK, 1);
+                    let (at, ptr) = self.scratch.stage(self.dev, bytes, 16).ok()?;
+                    // SAFETY: as above, into the scratch.
+                    unsafe {
+                        meshlet_hybrid_decode_into(
+                            &l,
+                            total_span,
+                            vertex_count,
+                            flip,
+                            ptr.cast(),
+                            None,
+                        )
+                    }?;
+                    at
+                }
+            };
+            return Some((at, l.tris, Some(content)));
+        }
+
+        let l = meshlet_src(ib_va, icount)?;
+        // SAFETY: `l` is from `meshlet_src`.
+        let content = unsafe { meshlet_hash(&l, icount, vertex_count, flip) };
         if let Some((b, tris)) = cache.get(key, content, bar) {
             rt10(R_DECODE_HIT, 1);
             let at = b.address;
@@ -865,7 +1706,7 @@ impl Decoder<'_> {
                 // SAFETY: `l` readable; the block holds `bytes`.
                 unsafe { meshlet_into(&l, vertex_count, flip, b.ptr().cast()) };
                 let b = Arc::new(b);
-                cache.put(key, content, b.clone(), l.tris, bar);
+                cache.put(key, content, b.clone(), l.tris, bar, None);
                 let at = b.address;
                 self.blocks.push(b);
                 at
@@ -1146,5 +1987,329 @@ mod tests {
         b[13] ^= 1;
         assert_eq!(h0, hash(&b, 2));
         assert_ne!(h0, hash(&buf, 1));
+    }
+
+    struct MockHybridState {
+        base: u64,
+        len: u64,
+        decommitted_final: bool,
+        final_stamp: Option<u64>,
+        readable_calls: u64,
+        ensure_calls: u64,
+        guard_depth: u32,
+        ensure_while_guarded: bool,
+        fail_ensure: bool,
+    }
+
+    thread_local! {
+        static MOCK_HYBRID: std::cell::RefCell<Option<MockHybridState>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    struct MockHybridGuard;
+
+    impl MockHybridGuard {
+        fn install(state: MockHybridState) -> Self {
+            MOCK_HYBRID.with(|m| *m.borrow_mut() = Some(state));
+            TEST_HYBRID_HOOKS.set(Some(HybridGeomHooks {
+                readable_len: mock_readable_len,
+                ensure_readable: mock_ensure_readable,
+                final_stamp: mock_final_stamp,
+                with_read_guard: mock_with_read_guard,
+            }));
+            Self
+        }
+    }
+
+    impl Drop for MockHybridGuard {
+        fn drop(&mut self) {
+            TEST_HYBRID_HOOKS.set(None);
+            TEST_FINAL_DCACHE.set(None);
+            MOCK_HYBRID.with(|m| *m.borrow_mut() = None);
+        }
+    }
+
+    fn mock_readable_len(addr: u64, max_bytes: usize) -> Option<HybridReadable> {
+        MOCK_HYBRID.with(|m| {
+            let mut m = m.borrow_mut();
+            let s = m.as_mut()?;
+            let end = s.base + s.len;
+            if addr < s.base || addr >= end {
+                return None;
+            }
+            s.readable_calls += 1;
+            let avail = (end - addr).min(max_bytes as u64);
+            if s.decommitted_final {
+                Some(HybridReadable::DecommittedFinal(avail))
+            } else {
+                Some(HybridReadable::Committed(avail))
+            }
+        })
+    }
+
+    fn mock_ensure_readable(addr: u64, len: usize) -> bool {
+        MOCK_HYBRID.with(|m| {
+            let mut m = m.borrow_mut();
+            let Some(s) = m.as_mut() else {
+                return false;
+            };
+            if s.guard_depth > 0 {
+                s.ensure_while_guarded = true;
+            }
+            s.ensure_calls += 1;
+            if s.fail_ensure {
+                return false;
+            }
+            let end = s.base + s.len;
+            if addr < s.base || addr.saturating_add(len as u64) > end {
+                return false;
+            }
+            s.decommitted_final = false;
+            true
+        })
+    }
+
+    fn mock_final_stamp(addr: u64, len: usize) -> Option<u64> {
+        MOCK_HYBRID.with(|m| {
+            let m = m.borrow();
+            let s = m.as_ref()?;
+            let end = s.base + s.len;
+            if addr < s.base || addr.saturating_add(len as u64) > end {
+                return None;
+            }
+            s.final_stamp
+        })
+    }
+
+    fn mock_with_read_guard(f: &mut dyn FnMut()) {
+        MOCK_HYBRID.with(|m| {
+            if let Some(s) = m.borrow_mut().as_mut() {
+                s.guard_depth += 1;
+            }
+        });
+        f();
+        MOCK_HYBRID.with(|m| {
+            if let Some(s) = m.borrow_mut().as_mut() {
+                s.guard_depth -= 1;
+            }
+        });
+    }
+
+    #[test]
+    fn hybrid_readable_fast_path_and_decommitted_final_rehydration() {
+        let buf = vec![0u8; 8192];
+        let base = buf.as_ptr() as u64;
+        let _g = MockHybridGuard::install(MockHybridState {
+            base,
+            len: 4096,
+            decommitted_final: false,
+            final_stamp: None,
+            readable_calls: 0,
+            ensure_calls: 0,
+            guard_depth: 0,
+            ensure_while_guarded: false,
+            fail_ensure: false,
+        });
+        // Committed inside slab: returns exact clamped length without VirtualQuery.
+        assert_eq!(readable_len(base, 4096), 4096);
+        assert_eq!(readable_len(base + 1024, 8192), 3072);
+        // Outside slab: falls through to normal VirtualQuery (buf is 8192 bytes).
+        assert_eq!(readable_len(base + 4096, 4096), 4096);
+        MOCK_HYBRID.with(|m| {
+            let s = m.borrow();
+            let s = s.as_ref().unwrap();
+            assert_eq!(s.readable_calls, 2);
+            assert_eq!(s.ensure_calls, 0);
+        });
+
+        // DecommittedFinal inside slab: triggers ensure_readable and returns readable len.
+        MOCK_HYBRID.with(|m| m.borrow_mut().as_mut().unwrap().decommitted_final = true);
+        assert_eq!(readable_len(base, 2048), 2048);
+        MOCK_HYBRID.with(|m| {
+            let s = m.borrow();
+            let s = s.as_ref().unwrap();
+            assert_eq!(s.ensure_calls, 1);
+            assert!(!s.decommitted_final);
+        });
+    }
+
+    #[test]
+    fn decode_map_final_fast_path_skips_host_read_and_invalidates_on_stamp_change() {
+        // Deliberately unmapped VA: any dereference would immediately crash.
+        let unmapped_va = 0x10_0000_0000u64;
+        let _g = MockHybridGuard::install(MockHybridState {
+            base: unmapped_va,
+            len: 65536,
+            decommitted_final: true,
+            final_stamp: Some(0xCAFE_BABE_1234_5678),
+            readable_calls: 0,
+            ensure_calls: 0,
+            guard_depth: 0,
+            ensure_while_guarded: false,
+            fail_ensure: false,
+        });
+
+        let map: DecodeMap<u64> = DecodeMap::new();
+        let key = SrcKey::Vb {
+            va: unmapped_va + 0x20,
+            vcount: 3,
+            stride: 8,
+        };
+        let span = Some((unmapped_va, 0x38, 0xCAFE_BABE_1234_5678));
+        map.put(key, 0xDEAD_BEEF, 42, 0, true, span);
+
+        // Matching FINAL stamp hits immediately WITHOUT touching host VA,
+        // WITHOUT calling readable_len, and WITHOUT rehydrating!
+        assert_eq!(map.get_final(key, true), Some((42, 0, 0xDEAD_BEEF)));
+        // Wrong BAR arena must miss.
+        assert_eq!(map.get_final(key, false), None);
+        MOCK_HYBRID.with(|m| {
+            let s = m.borrow();
+            let s = s.as_ref().unwrap();
+            assert_eq!(s.readable_calls, 0);
+            assert_eq!(s.ensure_calls, 0);
+            assert!(s.decommitted_final);
+        });
+
+        // Switch off (`VICTORY_VK_RT_FINAL_DCACHE=0`): fast path bypassed.
+        TEST_FINAL_DCACHE.set(Some(false));
+        assert_eq!(map.get_final(key, true), None);
+        TEST_FINAL_DCACHE.set(Some(true));
+
+        // Stamp changes (e.g. realloc / free / write fault): must MISS!
+        MOCK_HYBRID.with(|m| {
+            m.borrow_mut().as_mut().unwrap().final_stamp = Some(0xCAFE_BABE_1234_5679);
+        });
+        assert_eq!(map.get_final(key, true), None);
+
+        // Stamp becomes None (page no longer FINAL): must MISS!
+        MOCK_HYBRID.with(|m| m.borrow_mut().as_mut().unwrap().final_stamp = None);
+        assert_eq!(map.get_final(key, true), None);
+
+        // Non-FINAL entry upgraded via get_or_upgrade_final hits FINAL fast path afterwards.
+        let new_stamp = 0x1122_3344_5566_7788u64;
+        MOCK_HYBRID.with(|m| m.borrow_mut().as_mut().unwrap().final_stamp = Some(new_stamp));
+        assert_eq!(
+            map.get_or_upgrade_final(key, 0xDEAD_BEEF, true, Some((unmapped_va, 0x38, new_stamp))),
+            Some((42, 0))
+        );
+        assert_eq!(map.get_final(key, true), Some((42, 0, 0xDEAD_BEEF)));
+    }
+
+    #[test]
+    fn hybrid_quant_meshlet_and_transform_rehydrate_outside_read_guard() {
+        let verts = [(1, 2, 3), (4, 5, 6), (7, 8, 9)];
+        let qbuf = quant_buffer(1, &verts, 3);
+        let qbase = qbuf.as_ptr() as u64;
+        let qlen = (qbuf.len() * 4) as u64;
+        {
+            let _g = MockHybridGuard::install(MockHybridState {
+                base: qbase,
+                len: qlen,
+                decommitted_final: true,
+                final_stamp: Some(0xABCD_0001),
+                readable_calls: 0,
+                ensure_calls: 0,
+                guard_depth: 0,
+                ensure_while_guarded: false,
+                fail_ensure: false,
+            });
+            let vb_va = qbase + 0x20;
+            let (q, content, final_span) = quant_hybrid_read_and_hash(vb_va, 3, 12, 32).unwrap();
+            assert_eq!(final_span, Some((qbase, 0x20 + 32, 0xABCD_0001)));
+            let mut out = vec![0f32; 9];
+            // Re-decommit before decode to prove decode also rehydrates outside read guard.
+            MOCK_HYBRID.with(|m| m.borrow_mut().as_mut().unwrap().decommitted_final = true);
+            // SAFETY: `out` holds 9 f32s.
+            let verified = unsafe { quant_hybrid_decode_into(&q, out.as_mut_ptr(), final_span) }
+                .expect("decode succeeds after rehydrate");
+            assert_eq!(verified, final_span);
+            assert_eq!(
+                out.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
+                old_quant(vb_va, 3, 12)
+                    .iter()
+                    .map(|f| f.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            let ref_src = quant_src(vb_va, 3, 12, false).unwrap();
+            assert_eq!(content, unsafe { quant_hash(&ref_src) });
+            MOCK_HYBRID.with(|m| {
+                let s = m.borrow();
+                let s = s.as_ref().unwrap();
+                assert_eq!(s.ensure_calls, 2);
+                assert!(
+                    !s.ensure_while_guarded,
+                    "must NEVER hold DECOMMIT_LOCK across rehydrate"
+                );
+                assert_eq!(s.guard_depth, 0);
+            });
+        }
+
+        // Meshlet IB rehydration + FINAL stamp verification.
+        let vis: Vec<u16> = (0..200u16).collect();
+        let tris = [[0, 1, 2, 0], [3, 4, 5, 1]];
+        let mbuf = meshlet_buffer(&[(0, 64), (50, 64)], &tris, &vis);
+        let mbase = mbuf.as_ptr() as u64;
+        let mlen = (mbuf.len() * 4) as u64;
+        {
+            let _g = MockHybridGuard::install(MockHybridState {
+                base: mbase,
+                len: mlen,
+                decommitted_final: true,
+                final_stamp: Some(0xABCD_0002),
+                readable_calls: 0,
+                ensure_calls: 0,
+                guard_depth: 0,
+                ensure_while_guarded: false,
+                fail_ensure: false,
+            });
+            let (l, content, total_span, final_span) =
+                meshlet_hybrid_read_and_hash(mbase, 6, 200, false).unwrap();
+            assert_eq!(final_span, Some((mbase, total_span, 0xABCD_0002)));
+            let mut out = vec![0u16; 6];
+            // SAFETY: `out` holds 6 u16s.
+            let verified = unsafe {
+                meshlet_hybrid_decode_into(&l, total_span, 200, false, out.as_mut_ptr(), final_span)
+            }
+            .expect("meshlet decode succeeds");
+            assert_eq!(verified, final_span);
+            assert_eq!(out, vec![0, 1, 2, 53, 54, 55]);
+            let ref_l = meshlet_src(mbase, 6).unwrap();
+            assert_eq!(content, unsafe { meshlet_hash(&ref_l, 6, 200, false) });
+            MOCK_HYBRID.with(|m| {
+                let s = m.borrow();
+                let s = s.as_ref().unwrap();
+                assert_eq!(s.ensure_calls, 1);
+                assert!(!s.ensure_while_guarded);
+                assert_eq!(s.guard_depth, 0);
+            });
+        }
+
+        // Transform3x4 rehydration outside read guard.
+        let tx = [
+            1.0f32, 0.0, 0.0, 10.0, 0.0, 1.0, 0.0, 20.0, 0.0, 0.0, 1.0, 30.0,
+        ];
+        let tbase = tx.as_ptr() as u64;
+        {
+            let _g = MockHybridGuard::install(MockHybridState {
+                base: tbase,
+                len: 48,
+                decommitted_final: true,
+                final_stamp: None,
+                readable_calls: 0,
+                ensure_calls: 0,
+                guard_depth: 0,
+                ensure_while_guarded: false,
+                fail_ensure: false,
+            });
+            assert_eq!(read_transform3x4(tbase), Some(tx));
+            MOCK_HYBRID.with(|m| {
+                let s = m.borrow();
+                let s = s.as_ref().unwrap();
+                assert_eq!(s.ensure_calls, 1);
+                assert!(!s.ensure_while_guarded);
+                assert_eq!(s.guard_depth, 0);
+            });
+        }
     }
 }
