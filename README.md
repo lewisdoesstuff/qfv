@@ -140,3 +140,5 @@ The auto-exposure histogram compute barrier (`VICTORY_VK_EXPOSURE_SUMS_BARRIER`)
 Beer RR raw RT reflections (`VICTORY_DLSS_RR_RAW`) are ported from [Bedrock](https://github.com/sanzaru-js/Bedrock) (`420813ba6`, `crates/larp-hle/src/beer.rs`, GPL-3.0-or-later; originally `larp-more-better` v0.8.1, GPL-3.0-or-later).
 
 The title binary CPU patches (`crates/victory-loader/src/peng_cpu/`, `VICTORY_PENG_CPU`) are ported from PengVIn 0.3.1 (`2aba0df`, GPL-3.0-or-later) via [Bedrock](https://github.com/sanzaru-js/Bedrock) (`420813ba`, GPL-3.0-or-later).
+
+The title binary CPU/GPU hooks (`crates/victory-loader/src/enginehook_cpu/`, `VICTORY_ENGINEHOOK_CPU`: `recorder_priority`, `first_list`, `batch_list_fill`, `wide_clear`) are ported from [EngineHook](https://git.gtahub.st/SavageCore/EngineHook) v3.3.0 (`a0f91fcef682c720306c84bc52eaa7717309973a`, GPL-3.0-or-later).
