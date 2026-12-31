@@ -194,7 +194,10 @@ pub(super) fn map_hybrid_pages(pages: &[(usize, PhysPage)]) {
 }
 
 /// Unregisters emptied 64 KiB pages of a `HYBRID_B` slab from
-/// `victory_mem::Engine` and `Views` (called on page refcount `1 -> 0`).
+/// `victory_mem::Engine` and `Views` (called on page free). For any removed
+/// view whose shadow was non-zero (`PAGE_READONLY` / `PAGE_NOACCESS`), restores
+/// `PAGE_READWRITE` so a page reused from the hot committed cushion is never
+/// handed out read-only (and `Views::insert` starts fresh with `prot = 0`).
 pub(super) fn unmap_hybrid_pages(pages: &[(usize, PhysPage)]) {
     let Some(s) = state() else {
         return;
@@ -203,8 +206,49 @@ pub(super) fn unmap_hybrid_pages(pages: &[(usize, PhysPage)]) {
     for &(va, _) in pages {
         s.engine.unmap(va as u64);
     }
-    for &(va, page) in pages {
-        s.views.remove(va, PAGE, page.section, page.page);
+    let mut need_rw: Vec<usize> = Vec::new();
+    {
+        let mut r = s.views.write();
+        for &(va, page) in pages {
+            r.views.remove(&va);
+            if let Some(at) = r.shown.get_mut(&page) {
+                if at
+                    .iter()
+                    .any(|sh| sh.at == va && sh.prot.load(Ordering::Relaxed) != 0)
+                {
+                    need_rw.push(va);
+                }
+                at.retain(|sh| sh.at != va);
+                if at.is_empty() {
+                    r.shown.remove(&page);
+                }
+            }
+        }
+    }
+    if !need_rw.is_empty() {
+        need_rw.sort_unstable();
+        let mut i = 0;
+        while i < need_rw.len() {
+            let start = need_rw[i];
+            let mut end = start + PAGE;
+            i += 1;
+            while i < need_rw.len() && need_rw[i] == end {
+                end += PAGE;
+                i += 1;
+            }
+            let mut old = 0;
+            // SAFETY: caller guarantees these pages are still committed and
+            // exclusively owned by the freeing thread (not yet returned to
+            // `slots_64k`).
+            unsafe {
+                VirtualProtect(
+                    start as *const c_void,
+                    end - start,
+                    PAGE_READWRITE,
+                    &mut old,
+                );
+            }
+        }
     }
 }
 

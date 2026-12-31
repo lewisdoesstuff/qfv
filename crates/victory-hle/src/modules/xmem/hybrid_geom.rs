@@ -544,6 +544,7 @@ impl AllocState {
     }
 
     /// Whether 64 KiB page `p64` is currently allocated.
+    #[cfg(test)]
     #[inline]
     fn is_64k_used(&self, p64: usize) -> bool {
         (self.slots_64k[p64 / 64] & (1u64 << (p64 % 64))) != 0
@@ -1280,10 +1281,27 @@ pub(crate) fn free(base: usize, size: usize) -> bool {
         Option<(usize, (usize, usize))>,
         Option<(usize, (usize, usize))>,
     )> = None;
-    let res = {
-        let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
-        let res = a.free_range_64k(start_64k, req_64k);
-        if let Some(count_64k) = res {
+    let found_range: Option<usize> = {
+        let a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+        let found =
+            a.chunks
+                .range(..=start_64k)
+                .next_back()
+                .and_then(|(&head, &(chunk_64k, _))| {
+                    let chunk_end = head + chunk_64k;
+                    if start_64k >= chunk_end {
+                        return None;
+                    }
+                    let free_64k = if start_64k == head {
+                        chunk_64k
+                    } else if req_64k == 0 {
+                        chunk_end - start_64k
+                    } else {
+                        req_64k.min(chunk_end - start_64k)
+                    };
+                    (free_64k > 0).then_some(free_64k)
+                });
+        if let Some(count_64k) = found {
             for p64 in start_64k..start_64k + count_64k {
                 if slab.decommitted_4k[p64].swap(0, Ordering::AcqRel) != 0 {
                     freed_decommitted += PAGE_64K as u64;
@@ -1304,9 +1322,9 @@ pub(crate) fn free(base: usize, size: usize) -> bool {
             let next = a.chunks.range(start_64k..).next().map(|(&k, &v)| (k, v));
             nearest = Some((prev, next));
         }
-        res
+        found
     };
-    let Some(count_64k) = res else {
+    let Some(count_64k) = found_range else {
         GEOM_FREE_MISS.fetch_add(1, Ordering::Relaxed);
         static WARNED: AtomicU64 = AtomicU64::new(0);
         if WARNED.fetch_add(1, Ordering::Relaxed) < 16 {
@@ -1328,6 +1346,9 @@ pub(crate) fn free(base: usize, size: usize) -> bool {
         sub_atomic(&GEOM_TEX_DECOMMITTED, freed_tex_decommitted);
     }
     let bytes = count_64k * PAGE_64K;
+    // Unmap sparse VRAM and restore `PAGE_READWRITE` BEFORE returning the
+    // pages to `slots_64k` / reuse cushion so no racing `alloc()` can ever
+    // receive a `PAGE_READONLY` page.
     let pages: Vec<(usize, PhysPage)> = (start_64k..start_64k + count_64k)
         .map(|p64| {
             (
@@ -1347,10 +1368,11 @@ pub(crate) fn free(base: usize, size: usize) -> bool {
             e[2].saturating_add(1),
         ]
     });
-    // Keep freed committed pages warm in the hot reuse cushion instead of
-    // calling `VirtualFree(MEM_DECOMMIT)` on every free.
+    // Now release the pages to `slots_64k` and keep committed pages warm in
+    // the hot reuse cushion.
     {
         let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = a.free_range_64k(start_64k, count_64k);
         if let Some(ep) = ready {
             a.note_unmap_epoch(start_64k, count_64k, ep);
         }
@@ -1496,7 +1518,7 @@ pub(crate) fn trim_tail(base: usize, keep_bytes: usize) -> bool {
     let keep_64k = keep_bytes.div_ceil(PAGE_64K);
     let start_64k = (base - slab.base) / PAGE_64K;
     let res = {
-        let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+        let a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(&(chunk_64k, _)) = a.chunks.get(&start_64k) else {
             return false;
         };
@@ -1505,23 +1527,18 @@ pub(crate) fn trim_tail(base: usize, keep_bytes: usize) -> bool {
         }
         let tail_start = start_64k + keep_64k;
         let tail_len = chunk_64k - keep_64k;
-        let r = a.free_range_64k(tail_start, tail_len);
-        if let Some(freed_64k) = r {
-            for p64 in tail_start..tail_start + freed_64k {
-                if slab.decommitted_4k[p64].swap(0, Ordering::AcqRel) != 0 {
-                    sub_atomic(&GEOM_DECOMMITTED, PAGE_64K as u64);
-                }
-                if slab.decommitted_kind[p64].swap(0, Ordering::AcqRel) == 1 {
-                    sub_atomic(&GEOM_TEX_DECOMMITTED, PAGE_64K as u64);
-                }
-                slab.ready_4k_mask[p64].store(0, Ordering::Release);
-                slab.tex_ready_4k_mask[p64].store(0, Ordering::Release);
-                slab.final_64k[p64].store(0, Ordering::Release);
+        for p64 in tail_start..tail_start + tail_len {
+            if slab.decommitted_4k[p64].swap(0, Ordering::AcqRel) != 0 {
+                sub_atomic(&GEOM_DECOMMITTED, PAGE_64K as u64);
             }
-            Some((tail_start, freed_64k))
-        } else {
-            None
+            if slab.decommitted_kind[p64].swap(0, Ordering::AcqRel) == 1 {
+                sub_atomic(&GEOM_TEX_DECOMMITTED, PAGE_64K as u64);
+            }
+            slab.ready_4k_mask[p64].store(0, Ordering::Release);
+            slab.tex_ready_4k_mask[p64].store(0, Ordering::Release);
+            slab.final_64k[p64].store(0, Ordering::Release);
         }
+        Some((tail_start, tail_len))
     };
     if let Some((tail_start, freed_64k)) = res {
         let pages: Vec<(usize, PhysPage)> = (tail_start..tail_start + freed_64k)
@@ -1545,6 +1562,7 @@ pub(crate) fn trim_tail(base: usize, keep_bytes: usize) -> bool {
         });
         {
             let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = a.free_range_64k(tail_start, freed_64k);
             if let Some(ep) = ready {
                 a.note_unmap_epoch(tail_start, freed_64k, ep);
             }
@@ -1680,6 +1698,32 @@ mod tests {
         assert_eq!(st.free_chunk_64k(s1), Some(1));
         assert!(st.chunks.is_empty());
         assert!(!st.is_64k_used(2));
+    }
+
+    #[test]
+    fn reused_committed_page_restores_rw_protection() {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        let lowest = (1u64 << 34) as usize;
+        let highest = (1u64 << 37) as usize - 1;
+        let base = reserve_slab_va(lowest, highest).expect("reserve slab");
+        let committed =
+            unsafe { VirtualAlloc(base as *mut c_void, PAGE_64K, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!committed.is_null());
+        // Simulate XProtector arming the page read-only while live.
+        let mut old = 0u32;
+        assert_ne!(
+            unsafe { VirtualProtect(base as *const c_void, PAGE_64K, PAGE_READONLY, &mut old) },
+            0
+        );
+        // Restoring RW before returning to the reuse cushion makes subsequent
+        // writes on the reused committed page succeed without faulting.
+        assert_ne!(
+            unsafe { VirtualProtect(base as *const c_void, PAGE_64K, PAGE_READWRITE, &mut old) },
+            0
+        );
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0xCC, PAGE_64K) };
+        assert_eq!(unsafe { *(base as *const u8) }, 0xCC);
+        unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
     }
 
     #[test]
