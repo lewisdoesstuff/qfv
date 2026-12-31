@@ -65,8 +65,9 @@ const MIB: u64 = 1 << 20;
 const HYDRATE_SHARDS: usize = 64;
 const SLOTS_64K_WORDS: usize = PAGES_64K_PER_SLAB / 64; // 256 (2 KiB/slab)
 const SWEEP_BATCH: usize = 512;
-const FREE_DRAIN_BATCH: usize = 1024;
 const SWEEP_INTERVAL_MS: u64 = 10;
+const TRIM_INTERVAL_MS: u64 = 250;
+const DEFAULT_CACHE_MB: usize = 64;
 
 /// Result of inspecting a CPU fault on a `HYBRID_B` page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +99,11 @@ static GEOM_FREES: AtomicU64 = AtomicU64::new(0);
 static GEOM_FREE_MISS: AtomicU64 = AtomicU64::new(0);
 static GEOM_DIRTY_SKIP: AtomicU64 = AtomicU64::new(0);
 static GEOM_TAIL_TRIMS: AtomicU64 = AtomicU64::new(0);
+static GEOM_VA_COMMITS: AtomicU64 = AtomicU64::new(0);
+static GEOM_VA_DECOMMITS: AtomicU64 = AtomicU64::new(0);
+static GEOM_TEX_MARKED: AtomicU64 = AtomicU64::new(0);
+static FREE_COMMITTED_PAGES: AtomicU64 = AtomicU64::new(0);
+static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 static START: OnceLock<Instant> = OnceLock::new();
@@ -121,6 +127,21 @@ fn switch_on(name: &str, default: bool) -> bool {
 pub(crate) fn geom_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| switch_on("VICTORY_HYBRID_STREAMED_GEOM", true))
+}
+
+/// Hot committed reuse cushion (default `64` MiB = `1024` × 64 KiB pages;
+/// override via `VICTORY_HYBRID_GEOM_CACHE_MB`). Freed 64 KiB pages stay
+/// committed up to this cushion so repeated alloc/free churn skips OS
+/// `VirtualAlloc(MEM_COMMIT)` / `VirtualFree(MEM_DECOMMIT)` TLB shootdowns.
+pub(crate) fn cache_cap_pages() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_HYBRID_GEOM_CACHE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_CACHE_MB);
+        ((mb << 20) / PAGE_64K) as u64
+    })
 }
 
 pub(crate) fn decommit_enabled() -> bool {
@@ -182,6 +203,12 @@ struct AllocState {
     /// and GTA 6's `strStreamingAllocator` which masks `base & !0xFFFF` on free).
     slots_64k: Box<[u64]>,
     hint_64k: usize,
+    /// 64 KiB OS-commit bitmap: tracks which 64 KiB pages are currently
+    /// `MEM_COMMIT`ed (live OR resting in the hot reuse cushion).
+    committed_64k: Box<[u64]>,
+    /// Latest GPU epoch at which a page in each 64-page word was unmapped.
+    /// The coalesced trim only `MEM_DECOMMIT`s words whose epoch has completed.
+    word_unmap_epoch: Box<[[u64; 3]]>,
     /// 4 KiB requested-content bitmap (`req_4k` bits ONLY — trailing unused
     /// padding in a chunk's last 64 KiB page stays 0 so `page_all_ready`
     /// decommits the full trailing 64 KiB page once the texture is uploaded).
@@ -195,9 +222,140 @@ impl AllocState {
         Self {
             slots_64k: vec![0u64; SLOTS_64K_WORDS].into_boxed_slice(),
             hint_64k: 0,
+            committed_64k: vec![0u64; SLOTS_64K_WORDS].into_boxed_slice(),
+            word_unmap_epoch: vec![[0u64; 3]; SLOTS_64K_WORDS].into_boxed_slice(),
             used: vec![0u64; BITMAP_WORDS].into_boxed_slice(),
             chunks: BTreeMap::new(),
         }
+    }
+
+    fn set_64k_committed(&mut self, start_64k: usize, count_64k: usize, committed: bool) {
+        let mut p = start_64k;
+        let end = start_64k + count_64k;
+        while p < end {
+            let word = p / 64;
+            let bit = p % 64;
+            let take = (64 - bit).min(end - p);
+            let mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << bit
+            };
+            if committed {
+                self.committed_64k[word] |= mask;
+            } else {
+                self.committed_64k[word] &= !mask;
+            }
+            p += take;
+        }
+    }
+
+    #[inline]
+    fn is_64k_committed(&self, p64: usize) -> bool {
+        (self.committed_64k[p64 / 64] & (1u64 << (p64 % 64))) != 0
+    }
+
+    /// Returns coalesced `(start_64k, len_64k)` runs inside
+    /// `[start_64k, start_64k + count_64k)` that are NOT yet committed,
+    /// and the count of pages already committed (reused from cushion).
+    fn take_uncommitted_runs(
+        &mut self,
+        start_64k: usize,
+        count_64k: usize,
+    ) -> (Vec<(usize, usize)>, usize) {
+        let mut runs = Vec::new();
+        let mut reused = 0usize;
+        let mut p = start_64k;
+        let end = start_64k + count_64k;
+        while p < end {
+            if self.is_64k_committed(p) {
+                reused += 1;
+                p += 1;
+                continue;
+            }
+            let r_start = p;
+            while p < end && !self.is_64k_committed(p) {
+                p += 1;
+            }
+            runs.push((r_start, p - r_start));
+        }
+        self.set_64k_committed(start_64k, count_64k, true);
+        (runs, reused)
+    }
+
+    /// Records `epoch` as the unmap epoch for all 64-page words touched by
+    /// `[start_64k, start_64k + count_64k)`.
+    fn note_unmap_epoch(&mut self, start_64k: usize, count_64k: usize, epoch: [u64; 3]) {
+        if count_64k == 0 {
+            return;
+        }
+        let first_w = start_64k / 64;
+        let last_w = (start_64k + count_64k - 1) / 64;
+        for w in first_w..=last_w {
+            let e = &mut self.word_unmap_epoch[w];
+            e[0] = e[0].max(epoch[0]);
+            e[1] = e[1].max(epoch[1]);
+            e[2] = e[2].max(epoch[2]);
+        }
+    }
+
+    /// Extracts coalesced contiguous runs of free-but-committed 64 KiB pages
+    /// up to `max_pages` (skipping words whose `word_unmap_epoch` has not yet
+    /// passed according to `epoch_done`), clearing their `committed_64k` bits.
+    fn take_free_committed_runs(
+        &mut self,
+        max_pages: usize,
+        epoch_done: impl Fn([u64; 3]) -> bool,
+    ) -> (Vec<(usize, usize)>, usize) {
+        let mut runs = Vec::new();
+        let mut total = 0usize;
+        let mut run_start: Option<usize> = None;
+        let mut run_len = 0usize;
+        for w in 0..SLOTS_64K_WORDS {
+            if total >= max_pages {
+                break;
+            }
+            let candidates = !self.slots_64k[w] & self.committed_64k[w];
+            if candidates == 0 || !epoch_done(self.word_unmap_epoch[w]) {
+                if let Some(s) = run_start.take() {
+                    runs.push((s, run_len));
+                    run_len = 0;
+                }
+                continue;
+            }
+            let mut m = candidates;
+            while m != 0 && total < max_pages {
+                let b = m.trailing_zeros() as usize;
+                let max_take = max_pages - total;
+                let avail = (m >> b).trailing_ones() as usize;
+                let take = avail.min(max_take);
+                let p64 = w * 64 + b;
+                let clear_mask = if take == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << take) - 1) << b
+                };
+                self.committed_64k[w] &= !clear_mask;
+                m &= !clear_mask;
+                match run_start {
+                    Some(s) if s + run_len == p64 => run_len += take,
+                    Some(s) => {
+                        runs.push((s, run_len));
+                        run_start = Some(p64);
+                        run_len = take;
+                    }
+                    None => {
+                        run_start = Some(p64);
+                        run_len = take;
+                    }
+                }
+                total += take;
+            }
+        }
+        if let Some(s) = run_start {
+            runs.push((s, run_len));
+        }
+        (runs, total)
     }
 
     fn is_64k_run_free(&self, start_64k: usize, count_64k: usize) -> bool {
@@ -575,6 +733,11 @@ fn maybe_log_stats() {
         class_b_geom_free_miss = GEOM_FREE_MISS.load(Ordering::Relaxed),
         class_b_geom_dirty_skip = GEOM_DIRTY_SKIP.load(Ordering::Relaxed),
         class_b_geom_tail_trims = GEOM_TAIL_TRIMS.load(Ordering::Relaxed),
+        class_b_geom_va_commits = GEOM_VA_COMMITS.load(Ordering::Relaxed),
+        class_b_geom_va_decommits = GEOM_VA_DECOMMITS.load(Ordering::Relaxed),
+        class_b_geom_cache_mb =
+            (FREE_COMMITTED_PAGES.load(Ordering::Relaxed) * PAGE_64K as u64) / MIB,
+        class_b_geom_tex_marked_mb = GEOM_TEX_MARKED.load(Ordering::Relaxed) / MIB,
         "hybrid_geom: 10s stats"
     );
 }
@@ -611,11 +774,6 @@ struct SweepEntry {
 }
 
 static SWEEP_QUEUE: LazyLock<Mutex<VecDeque<SweepEntry>>> =
-    LazyLock::new(|| Mutex::new(VecDeque::new()));
-/// Emptied (`refcount == 0`) 64 KiB pages waiting for the current GPU epoch
-/// to complete before `VirtualFree(..., MEM_DECOMMIT)` so an in-flight
-/// `vk-rel-*` upload can never fault on a freed page.
-static FREE_DECOMMIT_QUEUE: LazyLock<Mutex<VecDeque<SweepEntry>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
 
 /// Computes the 16-bit 4 KiB unit mask within 64 KiB page `page_va` covered by
@@ -756,6 +914,9 @@ pub(crate) fn decommit_range(addr: u64, bytes: u64) -> bool {
             q.extend(queued);
         }
     }
+    if any {
+        GEOM_TEX_MARKED.fetch_add(bytes, Ordering::Relaxed);
+    }
     any
 }
 
@@ -833,6 +994,11 @@ fn try_decommit_page(page: PhysPage) -> bool {
     }
     drop(in_flight);
     if ok {
+        {
+            let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+            a.set_64k_committed(p64, 1, false);
+        }
+        GEOM_VA_DECOMMITS.fetch_add(1, Ordering::Relaxed);
         GEOM_DECOMMITTED.fetch_add(PAGE_64K as u64, Ordering::Relaxed);
         if kind == 1 {
             GEOM_TEX_DECOMMITTED.fetch_add(PAGE_64K as u64, Ordering::Relaxed);
@@ -842,63 +1008,69 @@ fn try_decommit_page(page: PhysPage) -> bool {
     false
 }
 
-/// Decommits emptied (`refcount == 0`) 64 KiB pages whose unmap epoch has
-/// completed on the GPU.
-fn drain_free_decommits() {
-    let mut batch = Vec::new();
-    {
-        let mut q = FREE_DECOMMIT_QUEUE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for _ in 0..FREE_DRAIN_BATCH {
-            let Some(e) = q.pop_front() else {
-                break;
-            };
-            batch.push(e);
-        }
-    }
-    if batch.is_empty() {
+/// Coalesced trim: when the hot reuse cushion exceeds `cache_cap_pages()`
+/// (default 64 MiB), decommits contiguous runs of free-but-committed 64 KiB
+/// pages whose unmap epoch has completed — one `VirtualFree(MEM_DECOMMIT)`
+/// syscall per contiguous run instead of one per freed chunk.
+fn trim_free_committed_cushion() {
+    let cap = cache_cap_pages();
+    let cur = FREE_COMMITTED_PAGES.load(Ordering::Relaxed);
+    if cur <= cap {
         return;
     }
-    let mut requeue = Vec::new();
-    for entry in batch {
-        if let Some(ep) = entry.ready_epoch
-            && !victory_gpu::vk_completed_reached(ep)
-        {
-            requeue.push(entry);
-            continue;
+    let start = START.get_or_init(Instant::now);
+    let now_ms = start.elapsed().as_millis() as u64;
+    let last = LAST_TRIM_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < TRIM_INTERVAL_MS {
+        return;
+    }
+    if LAST_TRIM_MS
+        .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let mut need = cur.saturating_sub(cap) as usize;
+    let count = SLAB_COUNT.load(Ordering::Acquire) as usize;
+    for idx in 0..count.min(MAX_SLABS) {
+        if need == 0 {
+            break;
         }
-        let Some(slab) = slab_of(entry.page.section) else {
+        let ptr = SLAB_PTRS[idx].load(Ordering::Acquire);
+        let Some(slab) = (unsafe { ptr.as_ref() }) else {
             continue;
         };
-        let p64 = entry.page.page as usize;
-        let shard = hydrate_shard(entry.page);
-        let in_flight = shard.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        if in_flight.contains(&entry.page) {
-            requeue.push(entry);
+        let (runs, taken) = {
+            let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+            a.take_free_committed_runs(need, |ep| {
+                ep == [0; 3] || victory_gpu::vk_completed_reached(ep)
+            })
+        };
+        if taken == 0 {
             continue;
         }
-        let still_empty = {
-            let alloc = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
-            !alloc.is_64k_used(p64)
-        };
-        if still_empty {
-            let page_va = slab.base + p64 * PAGE_64K;
-            // SAFETY: page is unmapped from `victory-mem` and unused.
-            unsafe {
-                VirtualFree(page_va as *mut c_void, PAGE_64K, MEM_DECOMMIT);
+        for (run_start, run_len) in runs {
+            let va = slab.base + run_start * PAGE_64K;
+            let bytes = run_len * PAGE_64K;
+            // SAFETY: pages are free in `slots_64k`, unmapped from `victory-mem`,
+            // and their unmap GPU epoch has completed.
+            let ok = unsafe { VirtualFree(va as *mut c_void, bytes, MEM_DECOMMIT) != 0 };
+            GEOM_VA_DECOMMITS.fetch_add(1, Ordering::Relaxed);
+            if !ok {
+                let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+                a.set_64k_committed(run_start, run_len, true);
+            } else {
+                sub_atomic(&FREE_COMMITTED_PAGES, run_len as u64);
             }
         }
-        drop(in_flight);
+        need = need.saturating_sub(taken);
     }
-    if !requeue.is_empty() {
-        let mut q = FREE_DECOMMIT_QUEUE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if q.len() < 65_536 {
-            q.extend(requeue);
-        }
-    }
+}
+
+/// Legacy hook kept empty now that freed 64 KiB pages stay in the hot reuse
+/// cushion and trim in coalesced runs via `trim_free_committed_cushion()`.
+fn drain_free_decommits() {
+    trim_free_committed_cushion();
 }
 
 /// Periodically drains `SWEEP_QUEUE` for `FINAL` pages whose GPU upload has
@@ -1003,6 +1175,10 @@ pub(crate) fn alloc(size: usize) -> *mut c_void {
         for &slab in slabs.iter() {
             let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((start_64k, count_64k)) = a.alloc_64k(req_4k) {
+                let (uncommitted, reused) = a.take_uncommitted_runs(start_64k, count_64k);
+                if reused > 0 {
+                    sub_atomic(&FREE_COMMITTED_PAGES, reused as u64);
+                }
                 for p64 in start_64k..start_64k + count_64k {
                     slab.ready_4k_mask[p64].store(0, Ordering::Release);
                     slab.tex_ready_4k_mask[p64].store(0, Ordering::Release);
@@ -1010,7 +1186,7 @@ pub(crate) fn alloc(size: usize) -> *mut c_void {
                     slab.decommitted_kind[p64].store(0, Ordering::Release);
                     slab.final_64k[p64].store(0, Ordering::Release);
                 }
-                found = Some((slab, start_64k, count_64k));
+                found = Some((slab, start_64k, count_64k, uncommitted));
                 break;
             }
         }
@@ -1020,6 +1196,10 @@ pub(crate) fn alloc(size: usize) -> *mut c_void {
     {
         let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((start_64k, count_64k)) = a.alloc_64k(req_4k) {
+            let (uncommitted, reused) = a.take_uncommitted_runs(start_64k, count_64k);
+            if reused > 0 {
+                sub_atomic(&FREE_COMMITTED_PAGES, reused as u64);
+            }
             for p64 in start_64k..start_64k + count_64k {
                 slab.ready_4k_mask[p64].store(0, Ordering::Release);
                 slab.tex_ready_4k_mask[p64].store(0, Ordering::Release);
@@ -1027,22 +1207,30 @@ pub(crate) fn alloc(size: usize) -> *mut c_void {
                 slab.decommitted_kind[p64].store(0, Ordering::Release);
                 slab.final_64k[p64].store(0, Ordering::Release);
             }
-            found = Some((slab, start_64k, count_64k));
+            found = Some((slab, start_64k, count_64k, uncommitted));
         }
     }
-    let Some((slab, start_64k, count_64k)) = found else {
+    let Some((slab, start_64k, count_64k, uncommitted)) = found else {
         return std::ptr::null_mut();
     };
     let va = slab.base + start_64k * PAGE_64K;
     let bytes = count_64k * PAGE_64K;
-    // Commit the full 64 KiB page span BEFORE registering with `victory-mem`
-    // so `XPageBytes` / `vk-rel-*` never sees an uncommitted hole.
-    // SAFETY: exclusive 64 KiB-aligned range inside our private `VirtualAlloc2` slab.
-    let committed = unsafe { VirtualAlloc(va as *mut c_void, bytes, MEM_COMMIT, PAGE_READWRITE) };
-    if committed.is_null() {
-        let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = a.free_chunk_64k(start_64k);
-        return std::ptr::null_mut();
+    // Commit ONLY the coalesced runs not already warm in the reuse cushion.
+    for (i, &(r_start, r_len)) in uncommitted.iter().enumerate() {
+        let r_va = slab.base + r_start * PAGE_64K;
+        let r_bytes = r_len * PAGE_64K;
+        // SAFETY: exclusive 64 KiB-aligned range inside our private `VirtualAlloc2` slab.
+        let committed =
+            unsafe { VirtualAlloc(r_va as *mut c_void, r_bytes, MEM_COMMIT, PAGE_READWRITE) };
+        GEOM_VA_COMMITS.fetch_add(1, Ordering::Relaxed);
+        if committed.is_null() {
+            let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+            for &(f_start, f_len) in &uncommitted[i..] {
+                a.set_64k_committed(f_start, f_len, false);
+            }
+            let _ = a.free_chunk_64k(start_64k);
+            return std::ptr::null_mut();
+        }
     }
     let pages: Vec<(usize, PhysPage)> = (start_64k..start_64k + count_64k)
         .map(|p64| {
@@ -1159,15 +1347,21 @@ pub(crate) fn free(base: usize, size: usize) -> bool {
             e[2].saturating_add(1),
         ]
     });
+    // Keep freed committed pages warm in the hot reuse cushion instead of
+    // calling `VirtualFree(MEM_DECOMMIT)` on every free.
     {
-        let mut q = FREE_DECOMMIT_QUEUE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for &(_, page) in &pages {
-            q.push_back(SweepEntry {
-                page,
-                ready_epoch: ready,
-            });
+        let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ep) = ready {
+            a.note_unmap_epoch(start_64k, count_64k, ep);
+        }
+        let mut kept_committed = 0u64;
+        for p64 in start_64k..start_64k + count_64k {
+            if a.is_64k_committed(p64) {
+                kept_committed += 1;
+            }
+        }
+        if kept_committed > 0 {
+            FREE_COMMITTED_PAGES.fetch_add(kept_committed, Ordering::Relaxed);
         }
     }
     sub_atomic(&GEOM_LIVE, bytes as u64);
@@ -1350,14 +1544,18 @@ pub(crate) fn trim_tail(base: usize, keep_bytes: usize) -> bool {
             ]
         });
         {
-            let mut q = FREE_DECOMMIT_QUEUE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for &(_, p) in &pages {
-                q.push_back(SweepEntry {
-                    page: p,
-                    ready_epoch: ready,
-                });
+            let mut a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ep) = ready {
+                a.note_unmap_epoch(tail_start, freed_64k, ep);
+            }
+            let mut kept_committed = 0u64;
+            for p64 in tail_start..tail_start + freed_64k {
+                if a.is_64k_committed(p64) {
+                    kept_committed += 1;
+                }
+            }
+            if kept_committed > 0 {
+                FREE_COMMITTED_PAGES.fetch_add(kept_committed, Ordering::Relaxed);
             }
         }
         sub_atomic(&GEOM_LIVE, (freed_64k * PAGE_64K) as u64);
@@ -1482,6 +1680,33 @@ mod tests {
         assert_eq!(st.free_chunk_64k(s1), Some(1));
         assert!(st.chunks.is_empty());
         assert!(!st.is_64k_used(2));
+    }
+
+    #[test]
+    fn reuse_cushion_avoids_recommit_and_trims_excess_coalesced() {
+        let mut st = AllocState::new();
+        // First alloc of 4 x 64 KiB pages needs 1 uncommitted run of length 4.
+        let (s0, c0) = st.alloc_64k(64).unwrap();
+        let (u0, r0) = st.take_uncommitted_runs(s0, c0);
+        assert_eq!(u0, vec![(0, 4)]);
+        assert_eq!(r0, 0);
+        // Free leaves all 4 pages committed in the hot reuse cushion.
+        assert_eq!(st.free_chunk_64k(s0), Some(4));
+        // Second alloc reuses those exact 4 committed pages: ZERO commits needed!
+        let (s1, c1) = st.alloc_64k(64).unwrap();
+        let (u1, r1) = st.take_uncommitted_runs(s1, c1);
+        assert!(u1.is_empty());
+        assert_eq!(r1, 4);
+        assert_eq!(st.free_chunk_64k(s1), Some(4));
+        // Trimming up to 2 pages returns ONE coalesced run of length 2 and
+        // leaves the remaining 2 pages committed in the cushion.
+        let (runs, taken) = st.take_free_committed_runs(2, |_| true);
+        assert_eq!(runs, vec![(0, 2)]);
+        assert_eq!(taken, 2);
+        assert!(!st.is_64k_committed(0));
+        assert!(!st.is_64k_committed(1));
+        assert!(st.is_64k_committed(2));
+        assert!(st.is_64k_committed(3));
     }
 
     #[test]
