@@ -109,13 +109,11 @@ const LOCK_RECURSION: usize = 0x10;
 const LOCK_SPIN: usize = 0x1c;
 /// A free lock's owner word.
 const CS_FREE_OWNER: u64 = 0xFFFF_FFFF_0000_0000;
-/// Default cap on probes of a held lock (tuned for 6c/12t under load;
-/// overridable via `VICTORY_TITLE_SPIN_CAP`, 0..=4096).
-const SPIN_CAP: u32 = 256;
+/// Default cap on probes of a held lock (overridable via `VICTORY_TITLE_SPIN_CAP`, 0..=4096).
+const SPIN_CAP: u32 = 1024;
 
 fn default_spin_cap() -> u32 {
-    let lps = std::thread::available_parallelism().map_or(12, |n| n.get());
-    if lps <= 12 { SPIN_CAP } else { 512 }
+    SPIN_CAP
 }
 
 fn configured_spin_cap() -> u32 {

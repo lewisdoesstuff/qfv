@@ -42,13 +42,14 @@ const TRIM_STEP_BYTES: usize = 256 * MIB;
 const MEM_CHECK_INTERVAL_INSERTS: u64 = 512;
 
 /// Chooses the default cache size (in MiB) from total physical RAM.
+/// Conservative on 32 GB systems (384 MiB) so private commit stays below paging pressure.
 fn default_cache_mb(total_phys_bytes: u64) -> usize {
     if total_phys_bytes >= 60 * GIB {
-        2048
+        1024
     } else if total_phys_bytes >= 30 * GIB {
-        1536
+        384
     } else if total_phys_bytes > 16 * GIB {
-        768
+        256
     } else {
         DEFAULT_MB
     }
@@ -463,10 +464,10 @@ mod tests {
         assert_eq!(default_cache_mb(0), 192);
         assert_eq!(default_cache_mb(8 * GIB), 192);
         assert_eq!(default_cache_mb(16 * GIB), 192);
-        assert_eq!(default_cache_mb(24 * GIB), 768);
-        assert_eq!(default_cache_mb(31 * GIB), 1536);
-        assert_eq!(default_cache_mb(32 * GIB), 1536);
-        assert_eq!(default_cache_mb(64 * GIB), 2048);
+        assert_eq!(default_cache_mb(24 * GIB), 256);
+        assert_eq!(default_cache_mb(31 * GIB), 384);
+        assert_eq!(default_cache_mb(32 * GIB), 384);
+        assert_eq!(default_cache_mb(64 * GIB), 1024);
         assert_eq!(entries_per_shard(12 * MIB), MIN_ENTRIES_PER_SHARD);
         assert_eq!(entries_per_shard(96 * MIB), 24_576);
         assert_eq!(entries_per_shard(256 * MIB), MAX_ENTRIES_PER_SHARD);
