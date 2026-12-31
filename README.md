@@ -138,3 +138,5 @@ DirectStorage real-time ring FIFO scheduling with polled-status priority (`VICTO
 The auto-exposure histogram compute barrier (`VICTORY_VK_EXPOSURE_SUMS_BARRIER`), the `D16_S8` (format 118) depth-bias scaling (`VICTORY_D16_BIAS`), and the double-precision cull-area far corners (`VICTORY_FIX_CULL_AREA`) are adapted from [Bedrock](https://github.com/sanzaru-js/Bedrock) (GPL-3.0-or-later), which in turn ported them from Tequila v0.7.1, larp-more-better v0.8.1 / Beer, and PengVIn 0.3.2 (by joshdude), all GPL-3.0-or-later.
 
 Beer RR raw RT reflections (`VICTORY_DLSS_RR_RAW`) are ported from [Bedrock](https://github.com/sanzaru-js/Bedrock) (`420813ba6`, `crates/larp-hle/src/beer.rs`, GPL-3.0-or-later; originally `larp-more-better` v0.8.1, GPL-3.0-or-later).
+
+The title binary CPU patches (`crates/victory-loader/src/peng_cpu/`, `VICTORY_PENG_CPU`) are ported from PengVIn 0.3.1 (`2aba0df`, GPL-3.0-or-later) via [Bedrock](https://github.com/sanzaru-js/Bedrock) (`420813ba`, GPL-3.0-or-later).

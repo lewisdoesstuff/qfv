@@ -42,6 +42,9 @@ pub mod mips_tex_hooks;
 /// The title's fixed-size memory that the output size decides.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod output_memory;
+/// Title binary CPU patches (PengVIn 0.3.1 / Bedrock `420813ba`, GPL-3.0-or-later).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod peng_cpu;
 pub mod prepare;
 pub mod resolution;
 pub mod resolve;

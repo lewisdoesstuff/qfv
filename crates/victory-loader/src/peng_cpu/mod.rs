@@ -1,0 +1,215 @@
+//! Title binary CPU patches ported from PengVIn 0.3.1 (`2aba0df`,
+//! GPL-3.0-or-later) via `sanzaru-js/Bedrock` (`420813ba`, GPL-3.0-or-later).
+//!
+//! Every site compares its exact bytes (and BLAKE3 digest for larger loop
+//! replacements) against retail `1.0.2.1` before writing anything, and leaves
+//! the title's code untouched when anything differs.
+//!
+//! **Switches:**
+//! - `VICTORY_PENG_CPU=0` turns all patches off (default: on when built in;
+//!   individual sub-patches also check their own switch).
+//! - `VICTORY_PENG_STREAM=0` leaves `vic_MarkStreamingBitRaw` test-before-lock
+//!   and `tupdate_prefetch` out.
+//! - `VICTORY_PENG_WORKERS=0` leaves worker idle-before-both-polls out.
+//! - `VICTORY_PENG_JOBS=0` leaves AVX2 `sphere_select` and `recycle_buckets` out.
+//! - `VICTORY_PENG_DEPS=0` leaves AVX2 job dependency bitplane updates out.
+//! - `VICTORY_PENG_VISIBILITY=0` leaves AVX2 visibility select/scatter out.
+//! - `VICTORY_PENG_SIM=0` leaves batched simulation updates/links/ranges out.
+//! - `VICTORY_PENG_WAKES=0` leaves chained worker waking out (`VICTORY_PENG_WAKES_MAX`,
+//!   default `2`, caps wakes per call).
+//!
+//! Existing `spin_fixes` (`+0x4B40` TTAS lock, `+0x4D9_DA60` MPMC pop pause) live
+//! in `crate::spin_fixes` and are NOT duplicated here.
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod dependencies;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod job_wakes;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod jobs;
+pub mod patch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod simulation;
+pub mod stream;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod visibility;
+pub mod workers;
+
+#[cfg(test)]
+mod tests;
+
+/// The retail `1.0.2.1` executable BLAKE3 prefix (same as `title_hooks::BUILD`).
+pub const BUILD: &str = "b99f876b74d4a77f";
+
+fn is_off(v: &str) -> bool {
+    ["0", "off", "false", "no"]
+        .iter()
+        .any(|o| v.trim().eq_ignore_ascii_case(o))
+}
+
+fn switch_on(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => {
+            let v = v.trim();
+            if v.is_empty() { default } else { !is_off(v) }
+        }
+        Err(_) => default,
+    }
+}
+
+/// Which sub-patches are enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enabled {
+    pub stream: bool,
+    pub workers: bool,
+    pub jobs: bool,
+    pub deps: bool,
+    pub visibility: bool,
+    pub sim: bool,
+    pub wakes: bool,
+}
+
+impl Enabled {
+    /// Read from environment variables.
+    ///
+    /// Note: all sub-patches default ON once `VICTORY_PENG_CPU` is not `0`, and
+    /// each can be disabled individually with `=0`.
+    pub fn from_env() -> Option<Self> {
+        if !switch_on("VICTORY_PENG_CPU", true) {
+            return None;
+        }
+        Some(Self {
+            stream: switch_on("VICTORY_PENG_STREAM", true),
+            workers: switch_on("VICTORY_PENG_WORKERS", true),
+            jobs: switch_on("VICTORY_PENG_JOBS", true),
+            deps: switch_on("VICTORY_PENG_DEPS", true),
+            visibility: switch_on("VICTORY_PENG_VISIBILITY", true),
+            sim: switch_on("VICTORY_PENG_SIM", true),
+            wakes: switch_on("VICTORY_PENG_WAKES", true),
+        })
+    }
+}
+
+/// Installs the enabled PengVIn CPU patches into the mapped title image at
+/// `base` (`size` bytes).
+///
+/// # Safety
+/// The title's image of `size` bytes is mapped at `base`, its imports are bound,
+/// and no title thread runs its code yet.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
+    let Some(enabled) = Enabled::from_env() else {
+        tracing::info!("peng_cpu: all off (VICTORY_PENG_CPU=0)");
+        return;
+    };
+    if !hash.starts_with(BUILD) {
+        tracing::info!("peng_cpu: skipped (build mismatch)");
+        return;
+    }
+    let Some(mut arena) = patch::Arena::near(base, size) else {
+        tracing::warn!("peng_cpu: no executable memory within rel32 reach; skipped");
+        return;
+    };
+
+    let mut installed = Vec::new();
+    let mut skipped = Vec::new();
+
+    // SAFETY: caller guarantees mapped image and no title threads running yet.
+    unsafe {
+        if enabled.workers {
+            match workers::install(base, size) {
+                Ok(()) => installed.push("workers"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu workers: skipped");
+                    skipped.push("workers");
+                }
+            }
+        }
+        if enabled.wakes {
+            match job_wakes::install(base, size, &mut arena) {
+                Ok(()) => installed.push("wakes"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu wakes: skipped");
+                    skipped.push("wakes");
+                }
+            }
+        }
+        if enabled.sim {
+            match simulation::install(base, size, &mut arena) {
+                Ok(n) => {
+                    if n > 0 {
+                        installed.push("sim");
+                    } else {
+                        skipped.push("sim");
+                    }
+                }
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu sim: skipped");
+                    skipped.push("sim");
+                }
+            }
+        }
+        if enabled.jobs {
+            match jobs::install(base, size, &mut arena) {
+                Ok(n) => {
+                    if n > 0 {
+                        installed.push("jobs");
+                    } else {
+                        skipped.push("jobs");
+                    }
+                }
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu jobs: skipped");
+                    skipped.push("jobs");
+                }
+            }
+        }
+        if enabled.deps {
+            match dependencies::install(base, size, &mut arena) {
+                Ok(n) => {
+                    if n > 0 {
+                        installed.push("deps");
+                    } else {
+                        skipped.push("deps");
+                    }
+                }
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu deps: skipped");
+                    skipped.push("deps");
+                }
+            }
+        }
+        if enabled.visibility {
+            match visibility::install(base, size, &mut arena) {
+                Ok(()) => installed.push("visibility"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu visibility: skipped");
+                    skipped.push("visibility");
+                }
+            }
+        }
+        // `stream` runs after `sim`: `tupdate_prefetch` patches `+0x4EE_A9A0`,
+        // whose callers `sim` redirects to `updates::drain`.
+        if enabled.stream {
+            let (bit_ok, prefetch_ok) = stream::install(base, size, !enabled.sim);
+            if bit_ok || prefetch_ok {
+                installed.push("stream");
+            } else {
+                skipped.push("stream");
+            }
+        }
+    }
+
+    if let Err(why) = arena.seal() {
+        tracing::error!(why, "peng_cpu: failed to seal trampoline arena");
+    }
+    tracing::info!(
+        ?installed,
+        ?skipped,
+        ?enabled,
+        "peng_cpu: installed (PengVIn 0.3.1 / Bedrock 420813ba, GPL-3.0-or-later)"
+    );
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub unsafe fn install_asked(_base: usize, _size: usize, _hash: &str) {}
