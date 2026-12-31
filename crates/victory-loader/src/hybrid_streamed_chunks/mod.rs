@@ -130,6 +130,7 @@ pub struct Enabled {
 pub struct GeomHooks {
     pub alloc: fn(size: usize) -> *mut std::ffi::c_void,
     pub free: fn(base: usize, size: usize) -> bool,
+    pub trim_tail: fn(base: usize, keep_bytes: usize) -> bool,
     pub contains: fn(addr: usize) -> bool,
     pub decommit_range: fn(addr: u64, bytes: u64) -> bool,
 }
@@ -903,7 +904,36 @@ mod imp {
         }
         // SAFETY: live map passed by the engine.
         let read = unsafe { page_count::Map::at(map) };
-        let any_ours = read.entries[..read.listed()]
+        let listed = read.listed();
+        if let Some(hooks) = GEOM_HOOKS.get()
+            && read.entries[..listed]
+                .iter()
+                .any(|e| e.base != 0 && (hooks.contains)(e.base))
+        {
+            let keep = usize::from(read.pages) * PAGE;
+            let mut handled = false;
+            if listed > 0 {
+                let last_idx = listed - 1;
+                for (i, e) in read.entries[..listed].iter().enumerate() {
+                    if e.base == 0 || !(hooks.contains)(e.base) {
+                        continue;
+                    }
+                    if i == last_idx && keep > 0 && keep < e.size {
+                        if (hooks.trim_tail)(e.base, keep) {
+                            handled = true;
+                        }
+                    } else if (hooks.free)(e.base, e.size) {
+                        FREES.fetch_add(1, Ordering::Relaxed);
+                        handled = true;
+                    }
+                }
+            }
+            if handled {
+                maybe_log_stats();
+                return;
+            }
+        }
+        let any_ours = read.entries[..listed]
             .iter()
             .any(|e| e.base != 0 && INDEX.find(e.base).is_some());
         if !any_ours {
