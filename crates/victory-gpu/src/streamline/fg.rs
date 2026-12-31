@@ -941,7 +941,7 @@ pub(crate) fn composite_slots(
                     &mut s.ui,
                     &mut s.graveyard,
                     u.format,
-                    u.extent,
+                    target.extent,
                     usage,
                     vk::ImageAspectFlags::COLOR,
                     RING,
@@ -1023,7 +1023,7 @@ pub(crate) fn hdr_ui_scratch_planes(
                 &mut s.hdr_ui_scratch,
                 &mut s.graveyard,
                 u.format,
-                u.extent,
+                scene.extent,
                 COPY_DST,
                 vk::ImageAspectFlags::COLOR,
             )

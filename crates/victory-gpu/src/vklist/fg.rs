@@ -24,21 +24,25 @@ fn view_aspect(all: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
     }
 }
 
-/// Records `src` (its region of `dst`'s size from the origin, mip 0, layer
-/// 0) copied into `dst`, what was written before seen, `dst` from
-/// `UNDEFINED`.
+/// Records `src` (mip 0, layer 0) copied into `dst`, what was written before
+/// seen, `dst` from `UNDEFINED`. Uses `cmd_copy_image` when the extents match
+/// (or for depth/stencil), and bilinear `cmd_blit_image` when a full-screen
+/// colour UI layer (e.g. 3840x2160 in Series X mode at 1440p) must be scaled
+/// to `dst`'s extent.
 fn record_copy(d: &ash::Device, cb: vk::CommandBuffer, src: &fg::CopyFrom, dst: &fg::Plane) {
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
+    let blit = src.extent != dst.extent && src.aspect == vk::ImageAspectFlags::COLOR;
+    let stage = if blit { S::BLIT } else { S::COPY };
     let before = [vk::MemoryBarrier2::default()
         .src_stage_mask(S::ALL_COMMANDS)
         .src_access_mask(A::MEMORY_WRITE)
-        .dst_stage_mask(S::COPY)
+        .dst_stage_mask(stage)
         .dst_access_mask(A::TRANSFER_READ)];
     let take = [vk::ImageMemoryBarrier2::default()
         .src_stage_mask(S::ALL_COMMANDS)
         .src_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)
-        .dst_stage_mask(S::COPY)
+        .dst_stage_mask(stage)
         .dst_access_mask(A::TRANSFER_WRITE)
         .old_layout(vk::ImageLayout::UNDEFINED)
         .new_layout(vk::ImageLayout::GENERAL)
@@ -54,21 +58,13 @@ fn record_copy(d: &ash::Device, cb: vk::CommandBuffer, src: &fg::CopyFrom, dst: 
     let layer = vk::ImageSubresourceLayers::default()
         .aspect_mask(view_aspect(src.aspect))
         .layer_count(1);
-    let region = vk::ImageCopy::default()
-        .src_subresource(layer)
-        .dst_subresource(layer)
-        .extent(vk::Extent3D {
-            width: dst.extent[0],
-            height: dst.extent[1],
-            depth: 1,
-        });
     let after = [vk::MemoryBarrier2::default()
-        .src_stage_mask(S::COPY)
+        .src_stage_mask(stage)
         .src_access_mask(A::TRANSFER_WRITE)
         .dst_stage_mask(S::ALL_COMMANDS)
         .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
     // SAFETY: a recording command buffer outside a pass; `src` is live and
-    // in GENERAL, at least `dst`'s size; `dst` is ours.
+    // in GENERAL; `dst` is ours.
     unsafe {
         d.cmd_pipeline_barrier2(
             cb,
@@ -76,14 +72,53 @@ fn record_copy(d: &ash::Device, cb: vk::CommandBuffer, src: &fg::CopyFrom, dst: 
                 .memory_barriers(&before)
                 .image_memory_barriers(&take),
         );
-        d.cmd_copy_image(
-            cb,
-            src.image,
-            vk::ImageLayout::GENERAL,
-            dst.image,
-            vk::ImageLayout::GENERAL,
-            &[region],
-        );
+        if blit {
+            let region = vk::ImageBlit::default()
+                .src_subresource(layer)
+                .src_offsets([
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: src.extent[0] as i32,
+                        y: src.extent[1] as i32,
+                        z: 1,
+                    },
+                ])
+                .dst_subresource(layer)
+                .dst_offsets([
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: dst.extent[0] as i32,
+                        y: dst.extent[1] as i32,
+                        z: 1,
+                    },
+                ]);
+            d.cmd_blit_image(
+                cb,
+                src.image,
+                vk::ImageLayout::GENERAL,
+                dst.image,
+                vk::ImageLayout::GENERAL,
+                &[region],
+                vk::Filter::LINEAR,
+            );
+        } else {
+            let region = vk::ImageCopy::default()
+                .src_subresource(layer)
+                .dst_subresource(layer)
+                .extent(vk::Extent3D {
+                    width: dst.extent[0],
+                    height: dst.extent[1],
+                    depth: 1,
+                });
+            d.cmd_copy_image(
+                cb,
+                src.image,
+                vk::ImageLayout::GENERAL,
+                dst.image,
+                vk::ImageLayout::GENERAL,
+                &[region],
+            );
+        }
         d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
     }
 }
@@ -146,6 +181,49 @@ fn ui_format(f: vk::Format) -> bool {
             | vk::Format::B8G8R8A8_UNORM
             | vk::Format::B8G8R8A8_SRGB
     )
+}
+
+/// Picks the index of the full-screen 8-bit UI layer among `(format, extent,
+/// first_level)` candidates. Prefers an exact size match with `target_extent`;
+/// falls back to the largest full-screen UI render target (`>= 1280x720`, e.g.
+/// `3840x2160` in Series X mode when outputting `2560x1440`) while ignoring
+/// small LUTs/masks (e.g. `64x64`).
+fn pick_ui_index(
+    candidates: &[(vk::Format, [u32; 2], u32)],
+    target_extent: [u32; 2],
+) -> Option<usize> {
+    if let Some(idx) = candidates
+        .iter()
+        .position(|&(fmt, ext, lvl)| ui_format(fmt) && lvl == 0 && ext == target_extent)
+    {
+        return Some(idx);
+    }
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(fmt, ext, lvl))| {
+            ui_format(fmt) && lvl == 0 && ext[0] >= 1280 && ext[1] >= 720
+        })
+        .max_by_key(|&(_, &(_, ext, _))| u64::from(ext[0]) * u64::from(ext[1]))
+        .map(|(i, _)| i)
+}
+
+fn pick_ui_tex(
+    srvs: &[Arc<crate::vk_tex::VkTexture>],
+    target_extent: [u32; 2],
+) -> Option<Arc<crate::vk_tex::VkTexture>> {
+    let meta: Vec<_> = srvs
+        .iter()
+        .map(|tx| {
+            let i = tx.texture();
+            (
+                i.format,
+                [i.desc.extent.width, i.desc.extent.height],
+                i.first_level,
+            )
+        })
+        .collect();
+    pick_ui_index(&meta, target_extent).map(|i| srvs[i].clone())
 }
 
 /// Copies `src` (`GENERAL`, the fixed GPU scratch written by `HDR_UI_COMPOSITE`
@@ -337,18 +415,12 @@ impl Side {
             .get(1)
             .and_then(|ps| super::srv_textures(&self.roots[0], ps))
             .unwrap_or_default();
-        let ui_tex: Option<Arc<crate::vk_tex::VkTexture>> = srvs.into_iter().find(|tx| {
-            let i = tx.texture();
-            ui_format(i.format)
-                && i.desc.extent.width == t.extent.width
-                && i.desc.extent.height == t.extent.height
-                && i.first_level == 0
-        });
+        let ui_tex = pick_ui_tex(&srvs, scene.extent);
         let ui_held = ui_tex.as_ref().map(Held::new);
         let ui = ui_held.as_ref().map(|h| fg::CopyFrom {
             image: h.snap.image,
             format: h.snap.format,
-            extent: [t.extent.width, t.extent.height],
+            extent: [h.snap.desc.extent.width, h.snap.desc.extent.height],
             aspect: vk::ImageAspectFlags::COLOR,
         });
         if ui.is_none() {
@@ -361,7 +433,7 @@ impl Side {
                     .get(1)
                     .map(|ps| describe_reads(&self.roots[0], ps, t.image))
                     .unwrap_or_default(),
-                "DLSS-G: HDR10 UI composite sampled no 8-bit UI layer of the target's size (said once)"
+                "DLSS-G: HDR10 UI composite sampled no 8-bit UI layer (said once)"
             );
         }
         let Some((sc, u)) = fg::hdr_ui_scratch_planes(b, &scene, scene_id, ui.as_ref()) else {
@@ -373,6 +445,7 @@ impl Side {
             width = scene.extent[0],
             height = scene.extent[1],
             ui = ?ui.as_ref().map(|u| u.format),
+            ui_extent = ?ui.as_ref().map(|u| u.extent),
             "DLSS-G: HDR10 UI composite seen: saving HUD-less linear scene and UI"
         );
         if let Some(h) = ui_held {
@@ -539,18 +612,12 @@ impl Side {
             .get(1)
             .and_then(|ps| super::srv_textures(&self.roots[0], ps))
             .unwrap_or_default();
-        let ui_tex: Option<Arc<crate::vk_tex::VkTexture>> = srvs.into_iter().find(|tx| {
-            let i = tx.texture();
-            ui_format(i.format)
-                && i.desc.extent.width == t.extent.width
-                && i.desc.extent.height == t.extent.height
-                && i.first_level == 0
-        });
+        let ui_tex = pick_ui_tex(&srvs, target.extent);
         let ui_held = ui_tex.as_ref().map(Held::new);
         let ui = ui_held.as_ref().map(|h| fg::CopyFrom {
             image: h.snap.image,
             format: h.snap.format,
-            extent: [t.extent.width, t.extent.height],
+            extent: [h.snap.desc.extent.width, h.snap.desc.extent.height],
             aspect: vk::ImageAspectFlags::COLOR,
         });
         if ui.is_none() {
@@ -563,7 +630,7 @@ impl Side {
                     .get(1)
                     .map(|ps| describe_reads(&self.roots[0], ps, t.image))
                     .unwrap_or_default(),
-                "DLSS-G: the composite samples no UI layer of the target's size (through a table): the generated frames are shown without the HUD (said once)"
+                "DLSS-G: the composite samples no UI layer (through a table): the generated frames are shown without the HUD (said once)"
             );
         }
         let Some((h, u)) = fg::composite_slots(b, &target, target_id, ui.as_ref()) else {
@@ -575,6 +642,7 @@ impl Side {
             width = target.extent[0],
             height = target.extent[1],
             ui = ?ui.as_ref().map(|u| u.format),
+            ui_extent = ?ui.as_ref().map(|u| u.extent),
             "DLSS-G: the first interface composite seen: HUD-less and UI copies taken from here"
         );
         if let Some(h) = ui_held {
@@ -667,5 +735,29 @@ impl Side {
                 record_copy(dev, cb, &mv, &mp);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_ui_index_prefers_exact_and_falls_back_to_scaled_fullscreen_ui() {
+        let lut = (vk::Format::R16_UNORM, [64, 64], 0);
+        let small_rgba = (vk::Format::R8G8B8A8_UNORM, [256, 256], 0);
+        let ui_4k = (vk::Format::R8G8B8A8_UNORM, [3840, 2160], 0);
+        let ui_1440 = (vk::Format::R8G8B8A8_UNORM, [2560, 1440], 0);
+        let ui_mip1 = (vk::Format::R8G8B8A8_UNORM, [3840, 2160], 1);
+
+        // Series X 1440p HDR10: 64x64 LUT + 3840x2160 UI SRV -> picks 4K UI.
+        assert_eq!(pick_ui_index(&[lut, ui_4k], [2560, 1440]), Some(1));
+        // Exact target match wins over a larger 4K candidate.
+        assert_eq!(pick_ui_index(&[lut, ui_4k, ui_1440], [2560, 1440]), Some(2));
+        // Small RGBA textures and non-zero mip levels are rejected.
+        assert_eq!(
+            pick_ui_index(&[lut, small_rgba, ui_mip1], [2560, 1440]),
+            None
+        );
     }
 }
