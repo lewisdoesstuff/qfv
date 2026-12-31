@@ -93,6 +93,12 @@ impl Textures {
             return Begun::Skip;
         };
         TEX_HOOK_STATS.visits.fetch_add(1, Relaxed);
+        if t.handle
+            && t.host_decommitted
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Begun::Skip;
+        }
         // WP-M20b: the source's guard goes back on **before any byte of
         // it is read** (the detile in the upload below). A store before the
         // re-arm is in what is read; one after faults and marks the texture
@@ -505,7 +511,7 @@ impl Textures {
         }
         if rest.is_empty() {
             if t.handle
-                && !t.host_decommitted.load(Relaxed)
+                && !t.host_decommitted.load(Acquire)
                 && let Some(src) = cur.desc.source.as_ref()
                 && src.address != 0
             {

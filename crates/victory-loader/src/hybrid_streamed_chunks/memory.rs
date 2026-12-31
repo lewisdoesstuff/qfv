@@ -15,11 +15,13 @@
 use std::ffi::c_void;
 #[cfg(windows)]
 use std::sync::Mutex;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const PAGE: usize = 0x1000;
 const GRANULE_PAGES: usize = 16;
 const MAX_CLASS_PAGES: usize = 1024;
-pub const MAX_CACHED_BYTES: usize = 64 << 20;
+pub const MAX_CACHED_BYTES: usize = 128 << 20;
 /// Blocks up to 15 pages are reused as-is, matching the console arena's
 /// sub-64 KiB reuse semantics. Larger reused blocks are zeroed.
 pub const REUSED_AS_IS_PAGES: usize = 15;
@@ -62,6 +64,18 @@ impl Cache {
 
 #[cfg(windows)]
 static CACHE: Mutex<Cache> = Mutex::new(Cache::new());
+#[cfg(windows)]
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static OS_ALLOCS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(super) fn stats() -> (u64, u64) {
+    (
+        CACHE_HITS.load(Ordering::Relaxed),
+        OS_ALLOCS.load(Ordering::Relaxed),
+    )
+}
 
 /// Allocates or reuses a committed `PAGE_READWRITE` block for `pages` 4 KiB
 /// pages. Returns `(base, committed_pages)`.
@@ -85,6 +99,7 @@ pub(super) fn take(pages: usize, loaded_bytes: usize) -> Option<(usize, usize)> 
             base
         };
         if let Some(base) = reused {
+            CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             if class > REUSED_AS_IS_PAGES {
                 let loaded = loaded_bytes.min(pages * PAGE);
                 let rest = pages * PAGE - loaded;
@@ -108,6 +123,7 @@ pub(super) fn take(pages: usize, loaded_bytes: usize) -> Option<(usize, usize)> 
     if base.is_null() {
         return None;
     }
+    OS_ALLOCS.fetch_add(1, Ordering::Relaxed);
     Some((base as usize, class))
 }
 

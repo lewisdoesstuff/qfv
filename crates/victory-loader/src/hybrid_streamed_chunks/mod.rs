@@ -79,11 +79,13 @@ pub(crate) const SITE_MAP_ALLOC: Site = Site {
     bytes: &[0xe8, 0xbc, 0x2e, 0xa8, 0x02],
 };
 
-/// Registry & store vtable RVAs from EngineHook `sites/streamed-chunks.toml`.
+/// Registry & store vtable RVAs (verified against retail `1.0.2.1`).
+/// `0x61c_f7c0` is `TxdStore` (slot 3 at `+0x18` is `0x23c5540` = `TxdStore::Place`).
+/// Do NOT use `0x630_6520` — that is `ParticleStore`, which holds small constant buffers.
 pub(crate) const LOOKUP_RVA: usize = 0x4da_2430;
 pub(crate) const REGISTRY_RVA: usize = 0xabc_d200;
 pub(crate) const REGISTRY_COUNT_RVA: usize = 0xabc_d208;
-pub(crate) const TXD_STORE_VTABLE_RVA: usize = 0x630_6520;
+pub(crate) const TXD_STORE_VTABLE_RVA: usize = 0x61c_f7c0;
 
 #[cfg(test)]
 pub(crate) const ALL_SITES: &[Site] = &[
@@ -228,6 +230,8 @@ mod imp {
     static CLASS_A_PEAK: AtomicU64 = AtomicU64::new(0);
     static TXD_LIVE: AtomicU64 = AtomicU64::new(0);
     static TXD_DECOMMITTED: AtomicU64 = AtomicU64::new(0);
+    static TXD_DECOMMIT_CALLS: AtomicU64 = AtomicU64::new(0);
+    static TXD_DECOMMIT_MISS: AtomicU64 = AtomicU64::new(0);
     static CLASS_B_PASSTHROUGH: AtomicU64 = AtomicU64::new(0);
     static ALLOC_A: AtomicU64 = AtomicU64::new(0);
     static ALLOC_B_TXD: AtomicU64 = AtomicU64::new(0);
@@ -247,7 +251,7 @@ mod imp {
     type MapAllocFn = unsafe extern "system" fn(usize, usize, usize) -> u8;
     type LookupFn = unsafe extern "system" fn(u64, u64, u32) -> usize;
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Debug)]
     pub(super) struct Block {
         pub size: usize,
         pub committed: usize,
@@ -255,11 +259,82 @@ mod imp {
         pub kind: Kind,
         pub whole: bool,
         pub decommitted_bytes: usize,
+        /// Sorted, non-overlapping `[start, end)` page-aligned ranges already
+        /// decommitted inside this block, preventing double-decommit and
+        /// double-counted telemetry on overlapping subresource calls.
+        pub decommitted_ranges: Vec<(usize, usize)>,
     }
 
     impl Block {
         fn live_bytes(&self) -> u64 {
             (self.committed * PAGE).saturating_sub(self.decommitted_bytes) as u64
+        }
+
+        /// Claims the not-yet-decommitted sub-intervals of `[first, last)`,
+        /// merges `[first, last)` into `self.decommitted_ranges`, updates
+        /// `self.decommitted_bytes` and `self.whole`, and returns
+        /// `((at, bytes) ranges to pass to VirtualFree, newly_claimed_bytes)`.
+        fn claim_decommit(&mut self, first: usize, last: usize) -> (Vec<(usize, usize)>, usize) {
+            if last <= first {
+                return (Vec::new(), 0);
+            }
+            let mut fresh = Vec::new();
+            let mut cur = first;
+            for &(a, b) in &self.decommitted_ranges {
+                if b <= cur {
+                    continue;
+                }
+                if a >= last {
+                    break;
+                }
+                if a > cur {
+                    fresh.push((cur, a - cur));
+                }
+                cur = cur.max(b);
+                if cur >= last {
+                    break;
+                }
+            }
+            if cur < last {
+                fresh.push((cur, last - cur));
+            }
+            if fresh.is_empty() {
+                return (Vec::new(), 0);
+            }
+            let mut newly_claimed = 0usize;
+            for &(_, len) in &fresh {
+                newly_claimed = newly_claimed.saturating_add(len);
+            }
+            self.whole = false;
+            self.decommitted_bytes = self
+                .decommitted_bytes
+                .saturating_add(newly_claimed)
+                .min(self.committed * PAGE);
+            // Insert and coalesce [first, last).
+            let mut merged = Vec::with_capacity(self.decommitted_ranges.len() + 1);
+            let mut ins = Some((first, last));
+            for (a, b) in self.decommitted_ranges.drain(..) {
+                if let Some((mut nf, mut nl)) = ins {
+                    if b < nf {
+                        merged.push((a, b));
+                    } else if nl < a {
+                        merged.push((nf, nl));
+                        ins = None;
+                        merged.push((a, b));
+                    } else {
+                        nf = nf.min(a);
+                        nl = nl.max(b);
+                        ins = Some((nf, nl));
+                    }
+                } else {
+                    merged.push((a, b));
+                }
+            }
+            if let Some(range) = ins {
+                merged.push(range);
+            }
+            self.decommitted_ranges = merged;
+            (fresh, newly_claimed)
         }
     }
 
@@ -364,15 +439,20 @@ mod imp {
         {
             return;
         }
+        let (cache_hits, os_allocs) = memory::stats();
         tracing::info!(
             class_a_live_mb = CLASS_A_LIVE.load(Ordering::Relaxed) / MIB,
             class_a_peak_mb = CLASS_A_PEAK.load(Ordering::Relaxed) / MIB,
             class_b_txd_live_mb = TXD_LIVE.load(Ordering::Relaxed) / MIB,
             class_b_txd_decommitted_mb = TXD_DECOMMITTED.load(Ordering::Relaxed) / MIB,
+            txd_decommit_calls = TXD_DECOMMIT_CALLS.load(Ordering::Relaxed),
+            txd_decommit_miss = TXD_DECOMMIT_MISS.load(Ordering::Relaxed),
             class_b_passthrough_mb = CLASS_B_PASSTHROUGH.load(Ordering::Relaxed) / MIB,
             alloc_a = ALLOC_A.load(Ordering::Relaxed),
             alloc_b_txd = ALLOC_B_TXD.load(Ordering::Relaxed),
             alloc_b_pass = ALLOC_B_PASS.load(Ordering::Relaxed),
+            cache_hits,
+            os_allocs,
             frees = FREES.load(Ordering::Relaxed),
             tail_decommit_mb = TAIL_DECOMMIT.load(Ordering::Relaxed) / MIB,
             "hybrid_streamed_chunks: 10s stats"
@@ -408,6 +488,7 @@ mod imp {
                     kind,
                     whole: true,
                     decommitted_bytes: 0,
+                    decommitted_ranges: Vec::new(),
                 },
             );
             true
@@ -447,12 +528,12 @@ mod imp {
         unsafe { std::mem::transmute::<usize, PageCountMapFn>(orig)(map) };
     }
 
-    fn holder(book: &Book, address: usize) -> Option<(usize, Block)> {
+    fn holder(book: &Book, address: usize) -> Option<(usize, usize, usize, Class, Kind)> {
         book.live
             .range(..address)
             .next_back()
             .filter(|(base, block)| address < page_end(**base, block.size))
-            .map(|(base, block)| (*base, *block))
+            .map(|(base, block)| (*base, block.size, block.committed, block.class, block.kind))
     }
 
     enum ReleaseAction {
@@ -466,7 +547,7 @@ mod imp {
         },
         Tail {
             head: usize,
-            first: usize,
+            ranges: Vec<(usize, usize)>,
             bytes: usize,
             class: Class,
         },
@@ -478,7 +559,7 @@ mod imp {
             return ReleaseAction::NotOurs;
         }
         with_book_settled(&[base], |book| {
-            if let Some(block) = book.live.get(&base).copied() {
+            if let Some(block) = book.live.get(&base) {
                 if block.kind != kind || pages(block.size) != pages(size) {
                     tracing::warn!(
                         base = format_args!("{base:#x}"),
@@ -491,23 +572,27 @@ mod imp {
                     return ReleaseAction::TailNoDecommit;
                 }
                 let live_bytes = block.live_bytes();
+                let committed = block.committed;
+                let whole = block.whole;
+                let class = block.class;
                 book.live.remove(&base);
-                INDEX.clear(base, block.committed * PAGE);
+                INDEX.clear(base, committed * PAGE);
                 return ReleaseAction::Whole {
                     base,
-                    committed: block.committed,
-                    whole: block.whole,
-                    class: block.class,
+                    committed,
+                    whole,
+                    class,
                     live_bytes,
                 };
             }
-            let Some((head, block)) = holder(book, base) else {
+            let Some((head, block_size, _committed, block_class, block_kind)) = holder(book, base)
+            else {
                 return ReleaseAction::NotOurs;
             };
-            if block.kind != Kind::Chunk || kind != Kind::Chunk {
+            if block_kind != Kind::Chunk || kind != Kind::Chunk {
                 return ReleaseAction::TailNoDecommit;
             }
-            let end = page_end(head, block.size);
+            let end = page_end(head, block_size);
             if size == 0 || base.checked_add(size) != Some(end) {
                 tracing::warn!(
                     base = format_args!("{base:#x}"),
@@ -519,12 +604,10 @@ mod imp {
                 return ReleaseAction::TailNoDecommit;
             }
             let first = base.next_multiple_of(PAGE);
-            let decommit_bytes = end.saturating_sub(first);
             let new_size = base - head;
-            if let Some(live) = book.live.get_mut(&head) {
+            let (ranges, decommit_bytes) = if let Some(live) = book.live.get_mut(&head) {
                 live.size = new_size;
-                live.whole &= first >= end;
-                live.decommitted_bytes += decommit_bytes;
+                let (ranges, newly) = live.claim_decommit(first, end);
                 let span = live.committed * PAGE;
                 let new_end = page_end(head, live.size);
                 if new_end > head {
@@ -532,16 +615,19 @@ mod imp {
                 } else {
                     INDEX.clear(head, span);
                 }
-            }
+                (ranges, newly)
+            } else {
+                (Vec::new(), 0)
+            };
             if decommit_bytes == 0 {
                 return ReleaseAction::TailNoDecommit;
             }
             book.leaving.push(head);
             ReleaseAction::Tail {
                 head,
-                first,
+                ranges,
                 bytes: decommit_bytes,
-                class: block.class,
+                class: block_class,
             }
         })
     }
@@ -564,11 +650,11 @@ mod imp {
             }
             ReleaseAction::Tail {
                 head,
-                first,
+                ranges,
                 bytes,
                 class,
             } => {
-                return_pages(head, &[(first, bytes)]);
+                return_pages(head, &ranges);
                 sub_live(class, bytes as u64);
                 TAIL_DECOMMIT.fetch_add(bytes as u64, Ordering::Relaxed);
                 FREES.fetch_add(1, Ordering::Relaxed);
@@ -580,17 +666,22 @@ mod imp {
     }
 
     pub(super) fn decommit_range(addr: u64, bytes: u64) -> bool {
+        TXD_DECOMMIT_CALLS.fetch_add(1, Ordering::Relaxed);
         if bytes == 0 || addr == 0 {
+            TXD_DECOMMIT_MISS.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let addr = addr as usize;
         let Some(((_base, _end, class), is_slab)) = INDEX.find_block(addr) else {
+            TXD_DECOMMIT_MISS.fetch_add(1, Ordering::Relaxed);
             return false;
         };
         if class != Class::TxdStaging || is_slab {
+            TXD_DECOMMIT_MISS.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let Some(req_end) = addr.checked_add(bytes as usize) else {
+            TXD_DECOMMIT_MISS.fetch_add(1, Ordering::Relaxed);
             return false;
         };
         let planned = with_book(|book| {
@@ -611,18 +702,22 @@ mod imp {
             if last <= first {
                 return None;
             }
-            let decommit_bytes = last - first;
-            if let Some(live) = book.live.get_mut(&head) {
-                live.whole = false;
-                live.decommitted_bytes += decommit_bytes;
+            let (ranges, decommit_bytes) = if let Some(live) = book.live.get_mut(&head) {
+                live.claim_decommit(first, last)
+            } else {
+                return None;
+            };
+            if decommit_bytes == 0 {
+                return None;
             }
             book.leaving.push(head);
-            Some((head, first, decommit_bytes))
+            Some((head, ranges, decommit_bytes))
         });
-        let Some((head, first, decommit_bytes)) = planned else {
+        let Some((head, ranges, decommit_bytes)) = planned else {
+            TXD_DECOMMIT_MISS.fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        let ok = return_pages(head, &[(first, decommit_bytes)]);
+        let ok = return_pages(head, &ranges);
         sub_live(Class::TxdStaging, decommit_bytes as u64);
         TXD_DECOMMITTED.fetch_add(decommit_bytes as u64, Ordering::Relaxed);
         maybe_log_stats();
@@ -757,17 +852,19 @@ mod imp {
                     return None;
                 }
             }
-            let cut_block = *book.live.get(&plan.cut.base)?;
+            let Some(cut_block) = book.live.get(&plan.cut.base) else {
+                return None;
+            };
             if cut_block.kind != Kind::Chunk || pages(cut_block.size) != pages(plan.cut.size) {
                 return None;
             }
-            let end = page_end(plan.cut.base, cut_block.size);
+            let cut_size = cut_block.size;
+            let cut_class = cut_block.class;
+            let end = page_end(plan.cut.base, cut_size);
             let first = plan.cut.base + plan.keep;
-            let cut_bytes = end.saturating_sub(first);
-            if let Some(live) = book.live.get_mut(&plan.cut.base) {
+            let (cut_ranges, cut_bytes) = if let Some(live) = book.live.get_mut(&plan.cut.base) {
                 live.size = plan.keep;
-                live.whole = false;
-                live.decommitted_bytes += cut_bytes;
+                let (ranges, newly) = live.claim_decommit(first, end);
                 INDEX.publish_block(
                     plan.cut.base,
                     page_end(plan.cut.base, live.size),
@@ -775,7 +872,10 @@ mod imp {
                     live.class,
                     false,
                 );
-            }
+                (ranges, newly)
+            } else {
+                (Vec::new(), 0)
+            };
             for (slot, e) in gone.iter_mut().zip(&plan.whole[..plan.whole_count]) {
                 let b = book.live.remove(&e.base)?;
                 INDEX.clear(e.base, b.committed * PAGE);
@@ -784,14 +884,14 @@ mod imp {
             if cut_bytes > 0 {
                 book.leaving.push(plan.cut.base);
             }
-            Some((plan.cut.base, first, cut_bytes, cut_block.class))
+            Some((plan.cut.base, cut_ranges, cut_bytes, cut_class))
         });
-        let Some((cut_head, first, cut_bytes, cut_class)) = cut_res else {
+        let Some((cut_head, cut_ranges, cut_bytes, cut_class)) = cut_res else {
             unsafe { call_orig_page_count(map) };
             return;
         };
         if cut_bytes > 0 {
-            return_pages(cut_head, &[(first, cut_bytes)]);
+            return_pages(cut_head, &cut_ranges);
             sub_live(cut_class, cut_bytes as u64);
             TAIL_DECOMMIT.fetch_add(cut_bytes as u64, Ordering::Relaxed);
             FREES.fetch_add(1, Ordering::Relaxed);
@@ -1020,6 +1120,14 @@ mod imp {
         assert!(INDEX.find(base).is_some());
         // Partial interior range rounds inward to whole 4 KiB pages.
         assert!(decommit_range((base + 123) as u64, 64 * 1024));
+        // Calling again on the exact same range must be a no-op (no double-decommit).
+        let before = TXD_DECOMMITTED.load(Ordering::Relaxed);
+        assert!(!decommit_range((base + 123) as u64, 64 * 1024));
+        assert_eq!(TXD_DECOMMITTED.load(Ordering::Relaxed), before);
+        // Overlapping range only decommits the newly covered pages.
+        assert!(decommit_range((base + 32 * 1024) as u64, 64 * 1024));
+        let delta = TXD_DECOMMITTED.load(Ordering::Relaxed) - before;
+        assert_eq!(delta, 32 * 1024);
         assert!(finish_release(release_mine(base, 256 * 1024, Kind::Chunk)));
         assert!(INDEX.find(base).is_none());
     }
