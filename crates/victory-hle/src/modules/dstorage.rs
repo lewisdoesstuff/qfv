@@ -2035,7 +2035,7 @@ fn early_title_write(va: usize, bytes: &[u8]) -> bool {
     // SAFETY: an early destination is a plain title range a request
     // covered whole; the title holds it while it holds the texture there
     // (a write or a remap there copied it back or dropped it first).
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), va as *mut u8, bytes.len()) };
+    unsafe { victory_mem::fast_copy::copy_fast_avx2(va as *mut u8, bytes.as_ptr(), bytes.len()) };
     victory_gpu::title_memory_written(va, bytes.len());
     drop(writing);
     true
@@ -2070,7 +2070,9 @@ fn raw_early(request: &Request, buffers: &mut io::Buffers) -> Result<bool, HRESU
         }
     }
     into_destination(request, size, |out| {
-        prof::timed(Phase::Copy, size, || out.copy_from_slice(data));
+        prof::timed(Phase::Copy, size, || {
+            victory_mem::fast_copy::copy_slice_avx2(out, data)
+        });
         Ok(size)
     })?;
     Ok(true)
@@ -2892,7 +2894,9 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
             // (Bytes read ahead are copied in from their read's buffer.)
             let mut held = None;
             let data = read_source(request, &mut buffers.source, &mut held)?;
-            prof::timed(Phase::Copy, size, || out.copy_from_slice(data));
+            prof::timed(Phase::Copy, size, || {
+                victory_mem::fast_copy::copy_slice_avx2(out, data)
+            });
             Ok(size)
         })
         .map_err(|hr| fail(hr, "copying"))?;
@@ -2931,7 +2935,9 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
         );
         let n = cached.len().min(size);
         into_destination(request, size, |out| {
-            prof::timed(Phase::Copy, n, || out[..n].copy_from_slice(&cached[..n]));
+            prof::timed(Phase::Copy, n, || {
+                victory_mem::fast_copy::copy_slice_avx2(&mut out[..n], &cached[..n])
+            });
             super::prompts::at_read(&mut out[..n]);
             Ok(n)
         })
@@ -3088,7 +3094,7 @@ fn inflate_to_destination_cached(
             if let Some(key) = cache_key {
                 inflate_cache::insert(key, &scratch[..n]);
             }
-            out[..n].copy_from_slice(&scratch[..n]);
+            victory_mem::fast_copy::copy_slice_avx2(&mut out[..n], &scratch[..n]);
         })
     };
     let staged = if bytes <= STAGE_KEPT_BYTES {
@@ -3364,7 +3370,7 @@ fn read_source<'a>(
     }
     let bytes = io::reused_prefix(buffer, size);
     let n = got.len().min(size);
-    bytes[..n].copy_from_slice(&got.bytes()[..n]);
+    victory_mem::fast_copy::copy_slice_avx2(&mut bytes[..n], &got.bytes()[..n]);
     drop(got);
     read_file(request, bytes, n, started)?;
     Ok(bytes)
@@ -3378,7 +3384,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         prof::timed(Phase::Read, out.len(), || {
-            out.copy_from_slice(unsafe {
+            victory_mem::fast_copy::copy_slice_avx2(out, unsafe {
                 std::slice::from_raw_parts(request.source.cast(), out.len())
             })
         });
@@ -3389,7 +3395,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let mut done = 0;
     if let Some(got) = batch::take_for(request.offset, request.source as usize) {
         done = got.len().min(out.len());
-        out[..done].copy_from_slice(&got.bytes()[..done]);
+        victory_mem::fast_copy::copy_slice_avx2(&mut out[..done], &got.bytes()[..done]);
     }
     read_file(request, out, done, started)
 }

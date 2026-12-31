@@ -2537,7 +2537,7 @@ impl Sink<'_> {
         };
         // SAFETY: `ptr` has `src.len()` writable bytes (ring piece or overflow
         // slice we alone hold); `src` is a separate allocation or title page.
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len()) };
+        unsafe { victory_mem::fast_copy::copy_fast_wc_nt(ptr, src.as_ptr(), src.len()) };
     }
 
     /// Gives back what a failed `before` took (nothing was recorded yet).
@@ -3259,9 +3259,9 @@ impl MemRelease {
                     // SAFETY: each `src` is a pinned `PAGE` title page,
                     // each `dst` is a disjoint reserved staging slice.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            src as *const u8,
+                        victory_mem::fast_copy::copy_fast_wc_nt(
                             dst as *mut u8,
+                            src as *const u8,
                             PAGE as usize,
                         );
                     }
@@ -3486,9 +3486,9 @@ impl MemRelease {
                                             // SAFETY: `src` is a pinned title page slice,
                                             // `dst` is a disjoint reserved staging slice.
                                             unsafe {
-                                                std::ptr::copy_nonoverlapping(
-                                                    src as *const u8,
+                                                victory_mem::fast_copy::copy_fast_wc_nt(
                                                     dst as *mut u8,
+                                                    src as *const u8,
                                                     len,
                                                 );
                                             }
@@ -3656,10 +3656,10 @@ impl MemRelease {
                     for (i, p) in ptrs.iter().enumerate() {
                         match p {
                             // SAFETY: `PAGE` readable bytes for this call.
-                            Some(p) => cpu[i * PAGE as usize..(i + 1) * PAGE as usize]
-                                .copy_from_slice(unsafe {
-                                    std::slice::from_raw_parts(p.as_ptr(), PAGE as usize)
-                                }),
+                            Some(p) => victory_mem::fast_copy::copy_slice_avx2(
+                                &mut cpu[i * PAGE as usize..(i + 1) * PAGE as usize],
+                                unsafe { std::slice::from_raw_parts(p.as_ptr(), PAGE as usize) },
+                            ),
                             None => ok = false,
                         }
                     }

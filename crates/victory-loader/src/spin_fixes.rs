@@ -178,6 +178,7 @@ struct State {
 }
 
 static STATE: std::sync::OnceLock<State> = std::sync::OnceLock::new();
+static LOCK_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Locks taken through the replacement's slow waiter, and pops retried
 /// (counters for the log; relaxed).
@@ -397,6 +398,49 @@ pub struct Installed {
     pub pop: Patched,
 }
 
+/// Installs only the `+0x4b40` TTAS critical-section lock fix (used by
+/// `uprof_spins` as well as [`install`]). Safe to call repeatedly: if
+/// already installed, returns `Patched::Done` without re-reading the patched
+/// entry bytes.
+///
+/// # Safety
+/// Same contract as [`install`].
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub unsafe fn install_lock_only(base: usize, size: usize) -> Patched {
+    use std::sync::atomic::Ordering;
+    if LOCK_INSTALLED.load(Ordering::Acquire) {
+        return Patched::Done;
+    }
+    if !switch_on("VICTORY_TITLE_SPINFIX_LOCK") {
+        return Patched::Failed("off (VICTORY_TITLE_SPINFIX_LOCK=0)");
+    }
+    let _ = STATE.set(State {
+        base,
+        tls_index: crate::tls::title_tls_index(),
+    });
+    // SAFETY: the caller's promise, for every check below.
+    let ok = unsafe {
+        matches(base, size, &LOCK)
+            && matches(base, size, &UNLOCK)
+            && matches(base, size, &GET_TID)
+            && slow_wait_matches(base, size)
+    };
+    if !ok {
+        return Patched::Differs;
+    }
+    if LOCK.at + 14 > size {
+        return Patched::Failed("outside the image");
+    }
+    // SAFETY: inside the image (checked); the caller's promise.
+    let done = unsafe {
+        crate::resolution::poke(base + LOCK.at, &jump_to(lock_hook as *const () as usize))
+    };
+    if done == Patched::Done {
+        LOCK_INSTALLED.store(true, Ordering::Release);
+    }
+    done
+}
+
 /// Places the fixes the switches ask for in the image at `base` (`size`
 /// bytes), each only when every function it relies on hashes as expected.
 /// `None` when `VICTORY_TITLE_SPINFIX` is off (the default).
@@ -408,7 +452,7 @@ pub struct Installed {
 pub unsafe fn install(base: usize, size: usize) -> Option<Installed> {
     if !asked_on("VICTORY_TITLE_SPINFIX") {
         tracing::info!(
-            "title spin fix: off (VICTORY_TITLE_SPINFIX=1 places it), the title's lock and job pop stay"
+            "title spin fix: off (VICTORY_TITLE_SPINFIX=1 places it), the title's job pop stays"
         );
         return None;
     }
@@ -416,36 +460,18 @@ pub unsafe fn install(base: usize, size: usize) -> Option<Installed> {
         base,
         tls_index: crate::tls::title_tls_index(),
     });
-    let write_jump = |sig: &Sig, hook: usize| -> Patched {
-        let at = base + sig.at;
-        if sig.at + 14 > size {
-            return Patched::Failed("outside the image");
-        }
-        // SAFETY: inside the image (checked); the caller's promise.
-        unsafe { crate::resolution::poke(at, &jump_to(hook)) }
-    };
-    // SAFETY: the caller's promise, for every check below.
-    let lock = unsafe {
-        if !switch_on("VICTORY_TITLE_SPINFIX_LOCK") {
-            Patched::Failed("off (VICTORY_TITLE_SPINFIX_LOCK=0)")
-        } else if !(matches(base, size, &LOCK)
-            && matches(base, size, &UNLOCK)
-            && matches(base, size, &GET_TID)
-            && slow_wait_matches(base, size))
-        {
-            Patched::Differs
-        } else {
-            write_jump(&LOCK, lock_hook as *const () as usize)
-        }
-    };
+    // SAFETY: the caller's promise.
+    let lock = unsafe { install_lock_only(base, size) };
     // SAFETY: as above.
     let pop = unsafe {
         if !switch_on("VICTORY_TITLE_SPINFIX_POP") {
             Patched::Failed("off (VICTORY_TITLE_SPINFIX_POP=0)")
         } else if !matches(base, size, &POP) {
             Patched::Differs
+        } else if POP.at + 14 > size {
+            Patched::Failed("outside the image")
         } else {
-            write_jump(&POP, pop_hook as *const () as usize)
+            crate::resolution::poke(base + POP.at, &jump_to(pop_hook as *const () as usize))
         }
     };
     let done = Installed { lock, pop };

@@ -1328,9 +1328,9 @@ fn move_pieces(
             let page = ptr.as_ptr().add(p.from);
             let mine = scratch.as_mut_ptr().add(at);
             if to_pages {
-                std::ptr::copy_nonoverlapping(mine, page, len);
+                victory_mem::fast_copy::copy_fast_avx2(page, mine, len);
             } else {
-                std::ptr::copy_nonoverlapping(page, mine, len);
+                victory_mem::fast_copy::copy_fast_avx2(mine, page, len);
             }
         }
     }
@@ -2630,7 +2630,7 @@ fn copy_job_pieces(
             let mine = dst.as_mut_ptr().add(at);
             match hashes.as_deref_mut() {
                 Some(h) => h.push(stripe_hash::copy_hash(mine, page, len)),
-                None => std::ptr::copy_nonoverlapping(page, mine, len),
+                None => victory_mem::fast_copy::copy_fast_avx2(mine, page, len),
             }
         }
     }
@@ -2668,7 +2668,11 @@ fn copy_span_from_pages(
         // call this runs in, `from + n <= PAGE`; `done + n <= len` of `dst`;
         // different allocations.
         unsafe {
-            std::ptr::copy_nonoverlapping(ptr.as_ptr().add(from), dst.as_mut_ptr().add(done), n)
+            victory_mem::fast_copy::copy_fast_avx2(
+                dst.as_mut_ptr().add(done),
+                ptr.as_ptr().add(from),
+                n,
+            )
         };
         done += n;
     }
