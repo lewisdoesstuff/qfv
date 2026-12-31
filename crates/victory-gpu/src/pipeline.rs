@@ -507,6 +507,25 @@ struct Pipeline {
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
+/// Monotonic generation bumped whenever any title [`Pipeline`] COM object is
+/// dropped. Cross-list recording caches key on this so a freed PSO pointer
+/// reused by a new allocation can never alias a stale entry.
+#[cfg(windows)]
+static PSO_DESTROY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn destroy_gen() -> u64 {
+    PSO_DESTROY_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        PSO_DESTROY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The vk side of the title's pipeline `this` (`None`: not made under vk).
 #[cfg_attr(not(test), allow(dead_code))] // P5's recorder is its caller
 pub(crate) fn vk_of<'a>(this: This) -> Option<&'a crate::vkpipe::VkPso> {

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use victory_vk::addr::{AddrTable, Miss, Resolved};
 use victory_vk::backend::Backend;
 
-fn on() -> bool {
+pub(super) fn on() -> bool {
     #[cfg(test)]
     if tests::OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return false;

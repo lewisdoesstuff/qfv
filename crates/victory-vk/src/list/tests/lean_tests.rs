@@ -391,3 +391,117 @@ fn vk_gpu_p99_a_lean_list_leaves_the_same_state_at_every_call() {
     }
     k.vvl_check().unwrap();
 }
+
+#[test]
+fn vk_cpu_shadow_reset_for_reuse_clears_all_touched_state() {
+    use ash::vk::Handle;
+    let mut rooms = rooms::take();
+    let mut st = Shadow::new(&mut rooms);
+    let mut rv = [RvRec::new(Vec::new()), RvRec::new(Vec::new())];
+    let mut wp = WrittenPages::new();
+
+    // Dirty every shadowed field.
+    st.pipeline[GFX] = Some(Pipeline {
+        pipeline: vk::Pipeline::from_raw(42),
+        layout: vk::PipelineLayout::from_raw(7),
+        bind_point: vk::PipelineBindPoint::GRAPHICS,
+        optimised: true,
+        push: Default::default(),
+        push_bytes: 64,
+        robust: false,
+        strip_cut: true,
+        uav_writes: true,
+    });
+    st.args.stage(GFX, Stage::Vertex as usize).words[0] = 0x1234;
+    st.args.stage(CMP, Stage::Compute as usize).views[2] = 0xDEAD_BEEF;
+    st.colors.push(ColorTarget {
+        view: vk::ImageView::from_raw(1),
+        image: vk::Image::from_raw(2),
+        format: vk::Format::R8G8B8A8_UNORM,
+        extent: vk::Extent2D {
+            width: 64,
+            height: 64,
+        },
+        layers: 1,
+        mip: 0,
+        first_layer: 0,
+    });
+    st.viewports.push(vk::Viewport::default());
+    st.scissors.push(vk::Rect2D::default());
+    st.topology = vk::PrimitiveTopology::LINE_STRIP;
+    st.blend = [0.1, 0.2, 0.3, 0.4];
+    st.stencil_ref = 9;
+    st.depth_bounds = (0.25, 0.75);
+    st.index = Some((vk::Buffer::from_raw(3), 16, 256, vk::IndexType::UINT32));
+    for slot in [0usize, 5, 17, 31] {
+        let v = (vk::Buffer::from_raw(10 + slot as u64), 64, 1024, 32);
+        st.vertex[slot] = Some(v);
+        st.vertex_args.put(slot, v);
+    }
+    st.push_whole = [false; 2];
+    st.pipe_dirty = [false; 2];
+    st.args_dirty = [false; 2];
+    st.push_owner = Some(GFX);
+    st.push_memo
+        .hold(vk::PipelineLayout::from_raw(7), &[1, 2, 3, 4]);
+    st.heap_layout = [Some(vk::PipelineLayout::from_raw(7)); 2];
+    st.rv_buf = Some(0x9000);
+    st.rv_bound = [Some((vk::PipelineLayout::from_raw(7), 64)); 2];
+    st.restart = Some(true);
+    st.dirty = 0;
+
+    rv[0].have = true;
+    rv[0].ring = 3;
+    rv[0].at = 128;
+    rv[0].valid = (1 << 0) | (1 << 7) | (1 << 15);
+    rv[0].content[0] = (0x1000, 64);
+    rv[0].content[7] = (0x2000, 128);
+    rv[0].content[15] = (0x3000, 256);
+    rv[0].shadow.resize(128, 0xAA);
+
+    wp.add(victory_mem::Range::new(0x10_0000, 0x4000));
+    assert!(!wp.is_empty());
+
+    // Reset in place.
+    st.reset_for_reuse();
+    for r in &mut rv {
+        r.reset();
+    }
+    wp.clear();
+
+    // Verify 100% equivalence to a freshly constructed Shadow / RvRec / WrittenPages.
+    assert!(st.pipeline.iter().all(Option::is_none));
+    assert!(st.colors.is_empty() && st.depth.is_none());
+    assert!(st.viewports.is_empty() && st.scissors.is_empty());
+    assert_eq!(st.topology, vk::PrimitiveTopology::TRIANGLE_LIST);
+    assert_eq!(st.blend, [1.0; 4]);
+    assert_eq!(st.stencil_ref, 0);
+    assert_eq!(st.depth_bounds, (0.0, 1.0));
+    assert!(st.index.is_none());
+    assert!(st.vertex.iter().all(Option::is_none));
+    assert_eq!(st.vertex_args.set_mask(), 0);
+    assert_eq!(st.push_whole, [true; 2]);
+    assert_eq!(st.pipe_dirty, [true; 2]);
+    assert_eq!(st.args_dirty, [true; 2]);
+    assert!(st.push_owner.is_none());
+    assert!(
+        !st.push_memo
+            .holds(vk::PipelineLayout::from_raw(7), &[1, 2, 3, 4])
+    );
+    assert_eq!(st.heap_layout, [None; 2]);
+    assert!(st.rv_buf.is_none());
+    assert_eq!(st.rv_bound, [None; 2]);
+    assert!(st.restart.is_none());
+    assert_eq!(st.dirty, D_ALL);
+    let fresh_args = StageArgs::default();
+    for b in 0..2 {
+        for s in 0..6 {
+            assert_eq!(st.args[b][s].views, fresh_args.views);
+            assert_eq!(st.args[b][s].ranges, fresh_args.ranges);
+            assert_eq!(st.args[b][s].words, fresh_args.words);
+        }
+    }
+    assert!(!rv[0].have && rv[0].valid == 0 && rv[0].shadow.is_empty());
+    assert!(rv[0].content.iter().all(|&c| c == (0, 0)));
+    assert!(wp.is_empty());
+}

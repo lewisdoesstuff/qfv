@@ -47,6 +47,9 @@ pub(crate) struct Side {
     pub(super) pipeline: usize,
     /// The bound heaps (views, samplers): title descriptor heap objects.
     pub(super) heaps: [usize; 2],
+    /// Cached `[start, end)` byte ranges of `heaps` (updated in `set_heaps`,
+    /// avoiding pointer chases into title heap COM objects on every table bind).
+    pub(super) heap_ranges: [(u64, u64); 2],
     /// Why the recording failed, set by a call and kept for Close.
     pub(super) failed: Option<String>,
     /// The title's mask of samples for each pixel of a quad: sixteen bits a
@@ -57,6 +60,8 @@ pub(crate) struct Side {
     /// The index buffer view and the vertex buffer views the title set.
     pub(super) index: IndexView,
     pub(super) vertex: [VertexView; 32],
+    /// Bitmask of vertex buffer slots set since the last reset (for O(popcount) clear).
+    pub(super) vertex_set: u32,
     pub(super) targets: Targets,
     /// The room of the set bound before `targets`, and of the textures a set
     /// is made of, empty between calls ([`Side::set_targets`]).
@@ -77,6 +82,9 @@ pub(crate) struct Side {
     /// bound read-only): noted at each draw, not at the bind (main 12-07: a
     /// bind no draw writes through took tiles it never wrote).
     pub(super) alias_bound: Vec<Arc<crate::vk_tex::TexImage>>,
+    /// `alias.change_gen()` after `alias_bound` was last noted on a draw;
+    /// cleared on `set_targets`, `reset`, and `discard`.
+    pub(super) alias_bound_gen: Option<u32>,
     /// The texback textures this recording writes (`crate::vk_texback`),
     /// each once: read back into the down ring at Close.
     pub(super) back: Vec<Arc<VkTexture>>,
@@ -109,6 +117,9 @@ pub(crate) struct Side {
     /// ([`BindMemo`]): a bind of the same pipeline under the same heaps
     /// gives the recorder again only the stages whose roots changed.
     pub(super) memo: [BindMemo; 2],
+    /// Bitmask of bind points (`1 << 0` graphics, `1 << 1` compute) whose
+    /// `memo` was touched since the last reset.
+    pub(super) memo_dirty: u8,
     /// `memo` and `vertex` are as a reset leaves them while these generations
     /// (roots, vertex buffers) stand ([`Side::note_binds`]).
     pub(super) unbound_at: Option<([u64; 2], u64)>,
@@ -167,6 +178,16 @@ pub(crate) struct Side {
     /// dispatched with.
     pub(super) dispatch_facts: bool,
     pub(super) computes: FactsCache<DispatchFacts>,
+    /// Cross-list TLS pipeline cache switch and epoch captured at `begin()`.
+    pub(super) pipe_tls: bool,
+    pub(super) pipe_tls_epoch: PipeTlsEpoch,
+    /// Per-recording resolved root-view slot cache (`VICTORY_VK_VIEW_SLOT_CACHE`).
+    pub(super) view_cache_on: bool,
+    pub(super) view_cache: ViewSlotCache,
+    /// Per-`Side` 4-entry address-table home cache (avoids TLS lookups per view).
+    pub(super) home_cache: HomeCache,
+    /// `VICTORY_VK_ROOT_HOMES` read once at `begin()`.
+    pub(super) root_homes: bool,
     /// [`bind_memo_on`] for this recording (it was asked at every root call).
     pub(super) bind_memo: bool,
     /// The calls of this recording are named one by one: breadcrumbs
@@ -209,7 +230,7 @@ pub(crate) struct Side {
     /// H23: the split's marks of the draw being sampled ([`SplitMarks`]).
     pub(super) split_marks: SplitMarks,
     /// Room for a stage's user-data words ([`user_words_into`]).
-    pub(super) words: std::cell::RefCell<Words>,
+    pub(super) words: Words,
     /// H23: split samples taken, for the on-processor sample (1 in 8).
     pub(super) cpu_n: u32,
     /// Wave C (DLSS RR): the G-buffer pass whose targets are copied when
@@ -273,11 +294,13 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         roots: [Vec::new(), Vec::new()],
         pipeline: pipeline as usize,
         heaps: [0; 2],
+        heap_ranges: [(0, 0); 2],
         failed: None,
         quad_mask: u64::MAX,
         topology: 0,
         index: IndexView::default(),
         vertex: [VertexView::default(); 32],
+        vertex_set: 0,
         targets: Targets::default(),
         targets_spare: Targets::default(),
         targets_made: Vec::new(),
@@ -285,6 +308,7 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         alias: Default::default(),
         alias_draw_uavs: Vec::new(),
         alias_bound: Vec::new(),
+        alias_bound_gen: None,
         back: Vec::new(),
         back_bound: Vec::new(),
         ran: false,
@@ -299,6 +323,7 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         last_vb_bound: None,
         last_ib_bound: None,
         memo: Default::default(),
+        memo_dirty: 0,
         unbound_at: None,
         last_used: None,
         spare_constants: Vec::new(),
@@ -319,6 +344,12 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         facts: FactsCache::new(),
         dispatch_facts: false,
         computes: FactsCache::new(),
+        pipe_tls: false,
+        pipe_tls_epoch: PipeTlsEpoch::default(),
+        view_cache_on: false,
+        view_cache: ViewSlotCache::new(),
+        home_cache: HomeCache::new(),
+        root_homes: false,
         bind_memo: false,
         tagged: false,
         cmp_pipes: PipeCache::new(),

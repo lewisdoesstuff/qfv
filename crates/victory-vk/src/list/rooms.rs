@@ -43,6 +43,11 @@ impl ArgsTable {
         }
     }
 
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
     /// The arguments of a stage, to be changed.
     #[inline]
     pub(super) fn stage(&mut self, b: usize, stage: usize) -> &mut StageArgs {
@@ -50,7 +55,7 @@ impl ArgsTable {
         &mut self.all[b][stage]
     }
 
-    fn renew(&mut self) {
+    pub(super) fn renew(&mut self) {
         for (all, touched) in self.all.iter_mut().zip(&mut self.touched) {
             for s in (0..STAGES).filter(|s| *touched >> s & 1 != 0) {
                 all[s] = StageArgs::default();

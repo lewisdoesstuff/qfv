@@ -125,6 +125,29 @@ fn runs_of(user_data: &[UserData]) -> Option<Vec<Run>> {
 }
 
 impl StagePlan {
+    #[cfg(test)]
+    pub(super) fn empty_for_test() -> StagePlan {
+        StagePlan {
+            roots: 0,
+            words: 0,
+            runs: 0,
+            views: 0,
+            view: [View {
+                kind: RootViewKind::Cbv,
+                slot: 0,
+                index: 0,
+                biased: false,
+            }; VIEWS],
+            run: [Run {
+                dword: 0,
+                at: 0,
+                len: 0,
+                slot: 0,
+                from: From::Constants,
+            }; RUNS],
+        }
+    }
+
     /// The plan of a stage of `host`, whose facts are `facts`, or `None` for one
     /// that reads what is not of its roots and heaps, or more than a plan holds.
     pub(super) fn of(host: &HostShader, facts: &StageFacts) -> Option<&'static StagePlan> {
@@ -226,9 +249,8 @@ impl StagePlan {
                 (From::Constants, Some(Root::Constants(c))) => {
                     // (Past the constants that are set: 0, as cleared.)
                     let from = c.get(r.dword as usize..).unwrap_or_default();
-                    for (to, from) in to.iter_mut().zip(from) {
-                        *to = *from;
-                    }
+                    let n = to.len().min(from.len());
+                    to[..n].copy_from_slice(&from[..n]);
                 }
                 (From::Table, Some(&Root::Table(handle))) => match heap_start(handle) {
                     Some(start) => to[0] = handle.wrapping_sub(start) as u32,
@@ -273,24 +295,22 @@ impl Args<'_> {
     /// [`Args::bind_stage`] of a stage with a plan. `shader`: the stage's, asked
     /// for only where a view lies in no known buffer.
     pub(super) fn bind_plan<'s>(
-        &self,
+        &mut self,
         snap: &mut Arc<AddrTable>,
         rec: &mut Recorder,
         stage: Stage,
         plan: &StagePlan,
         shader: impl Fn() -> &'s str,
     ) {
-        {
-            let mut words = self.words.borrow_mut();
-            plan.words(
-                &mut words,
-                self.roots,
-                |h| self.heap_start(h),
-                Self::buffer_address,
-            );
-            self.note_missing(&words);
-            rec.set_user_data(self.bind, stage, 0, &words.words);
-        }
+        let heap_ranges = self.heap_ranges;
+        plan.words(
+            self.words,
+            self.roots,
+            |h| Self::heap_start_in(heap_ranges, h),
+            Self::buffer_address,
+        );
+        Self::note_missing_into(self.counts, &self.missed, self.words);
+        rec.set_user_data(self.bind, stage, 0, &self.words.words);
         self.planned.set(self.planned.get() + 1);
         for v in plan.views() {
             let index = u32::from(v.index);

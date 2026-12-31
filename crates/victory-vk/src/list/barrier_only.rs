@@ -24,7 +24,17 @@ use std::cell::RefCell;
 use super::*;
 
 /// Recorders a thread keeps (it records few lists at a time).
-const SPARES: usize = 2;
+const SPARES: usize = 4;
+
+/// `VICTORY_VK_REC_REUSE` (default on; `=0` off): recycle `Box<Recorder>` on
+/// EVERY finished/discarded recording (not only pristine barrier-only lists),
+/// avoiding per-list ~14 KB `Box::new` + >3 KB `ash::Device::clone()` +
+/// `rooms` TLS bounce on `rec_reset`/`rec_close`.
+#[inline]
+pub(super) fn rec_reuse_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_REC_REUSE").map_or(true, |v| v.trim() != "0"))
+}
 
 std::thread_local! {
     /// Recorders with no arena and nothing in them.
@@ -112,21 +122,25 @@ impl Recorder {
         self.rv_fast = w28a_default() && rv_fast_ok(&heaps.root_views);
         self.w30 = crate::shader::layout::w30_bda_roots() != 0 && heaps.root_views.sink != 0;
         self.clear_fence = crate::sync::clear_fence_on();
+        self.hoist_ranges = hoist_ranges_on();
+        self.hoist_mesh = hoist_mesh_on();
         self.st.reemit_all();
         #[cfg(test)]
         {
             self.fence_log.clear();
             self.exact_log.clear();
         }
-        let mut rooms = rooms::take();
-        self.named_pages = std::mem::take(&mut rooms.named);
-        for (rv, shadow) in self.rv.iter_mut().zip(&mut rooms.shadows) {
-            rv.shadow = std::mem::take(shadow);
+        if self.st.args.is_empty() {
+            let mut rooms = rooms::take();
+            self.named_pages = std::mem::take(&mut rooms.named);
+            for (rv, shadow) in self.rv.iter_mut().zip(&mut rooms.shadows) {
+                rv.shadow = std::mem::take(shadow);
+            }
+            self.st.args = std::mem::take(&mut rooms.args);
+            self.st.colors = std::mem::take(&mut rooms.colors);
+            self.st.viewports = std::mem::take(&mut rooms.viewports);
+            self.st.scissors = std::mem::take(&mut rooms.scissors);
         }
-        self.st.args = std::mem::take(&mut rooms.args);
-        self.st.colors = std::mem::take(&mut rooms.colors);
-        self.st.viewports = std::mem::take(&mut rooms.viewports);
-        self.st.scissors = std::mem::take(&mut rooms.scissors);
     }
 
     /// Whether all that was recorded went straight into the one command buffer:
@@ -220,25 +234,71 @@ impl Recorder {
         };
         if self.pristine() {
             self.keep();
+        } else if rec_reuse_on() {
+            self.reset_and_keep();
         }
         Ok(done)
     }
 
+    /// Discards an open recording and recycles its `Box<Recorder>` into the
+    /// thread-local spare pool (giving back its arena first).
+    pub fn discard_reuse(mut self: Box<Self>) {
+        if let Some(mut a) = self.arena.take() {
+            a.recorded = self.calls;
+            self.pool.give_back(a);
+        }
+        if rec_reuse_on() {
+            self.reset_and_keep();
+        }
+    }
+
+    /// Resets all per-recording state in place (keeping `dev`, `dbuf`, and
+    /// `rooms` buffers alive inside the box) and pushes `self` to `SPARE`.
+    pub(super) fn reset_and_keep(mut self: Box<Self>) {
+        debug_assert!(self.arena.is_none(), "arena must be taken before reuse");
+        self.flush_counters();
+        self.calls = 0;
+        self.call_tag = 0;
+        self.call_ctx = 0;
+        self.fail = None;
+        self.segments.clear();
+        self.wait = None;
+        self.writes.clear();
+        self.clamps.clear();
+        self.parts.clear();
+        self.gpu_writes.clear();
+        self.named.clear();
+        self.named_weak.clear();
+        self.named_unknown.clear();
+        self.staged.clear();
+        self.deferred_values.clear();
+        self.pending_clears.clear();
+        self.written.clear();
+        self.writes_seen.clear();
+        self.named_pages.renew();
+        for rv in &mut self.rv {
+            rv.reset();
+        }
+        self.rv_clean = [false; 2];
+        self.st.reset_for_reuse();
+        self.pass_open = false;
+        self.open_queries = 0;
+        self.last_emitted_barrier = None;
+        self.trip = None;
+        self.trip_used = false;
+        let _ = SPARE.try_with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut()
+                && s.len() < SPARES
+            {
+                s.push(self);
+            }
+        });
+    }
+
     /// Ends it as its drop would, but keeps it for the thread's next recording.
     fn keep(mut self: Box<Self>) {
-        self.counts.add();
-        self.counts = lean::Counts::new();
-        {
-            use std::mem::take;
-            rooms::give_back(rooms::Rooms {
-                args: take(&mut self.st.args),
-                named: take(&mut self.named_pages),
-                shadows: self.rv.each_mut().map(|r| take(&mut r.shadow)),
-                colors: take(&mut self.st.colors),
-                viewports: take(&mut self.st.viewports),
-                scissors: take(&mut self.st.scissors),
-            });
-        }
+        self.flush_counters();
+        self.named_pages.renew();
         let _ = SPARE.try_with(|s| {
             if let Ok(mut s) = s.try_borrow_mut()
                 && s.len() < SPARES

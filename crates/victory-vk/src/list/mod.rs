@@ -2067,6 +2067,7 @@ pub struct CmdArenaPool {
     /// Wave 18A: views of arenas given back (their lists have run),
     /// destroyed at the next checkout (which has the device) or `destroy`.
     dead_views: Mutex<Vec<vk::ImageView>>,
+    dead_views_n: AtomicUsize,
     /// The queue family of this pool's command pools.
     family: u32,
     /// Wave 17B (`async_compute`): the pool of the compute-only family the
@@ -2144,6 +2145,7 @@ impl CmdArenaPool {
             clamp_slot: clamp_pool::Slot::default(),
             trips: Mutex::new(Vec::new()),
             dead_views: Mutex::new(Vec::new()),
+            dead_views_n: AtomicUsize::new(0),
             family,
             compute: OnceLock::new(),
             rv_shared,
@@ -2255,8 +2257,9 @@ impl CmdArenaPool {
     /// behind) or makes one.
     pub fn checkout(&self, dev: &crate::device::Device) -> Result<CmdArena> {
         self.tick();
-        {
+        if self.dead_views_n.load(Ordering::Relaxed) != 0 {
             let dead = std::mem::take(&mut *lock(&self.dead_views));
+            self.dead_views_n.fetch_sub(dead.len(), Ordering::Relaxed);
             destroy_views(dev, dead);
         }
         if self.doomed_n.load(Ordering::Relaxed) != 0 {
@@ -2437,7 +2440,11 @@ impl CmdArenaPool {
                     a.rv_return_chunks();
                     a.begun = None;
                     lock(&self.trips).append(&mut a.trips);
-                    lock(&self.dead_views).append(&mut a.views);
+                    let nv = a.views.len();
+                    if nv != 0 {
+                        lock(&self.dead_views).append(&mut a.views);
+                        self.dead_views_n.fetch_add(nv, Ordering::Relaxed);
+                    }
                     lock(&self.doomed).push(a);
                     self.doomed_n.fetch_add(1, Ordering::Relaxed);
                     self.made.fetch_add(1, Ordering::Relaxed);
@@ -2454,8 +2461,10 @@ impl CmdArenaPool {
             lock(&self.trips).append(&mut a.trips);
         }
         // And its views (Wave 18A).
-        if !a.views.is_empty() {
+        let nv = a.views.len();
+        if nv != 0 {
             lock(&self.dead_views).append(&mut a.views);
+            self.dead_views_n.fetch_add(nv, Ordering::Relaxed);
         }
         a.begun = None;
         self.live.fetch_sub(1, Ordering::Relaxed);
@@ -2920,6 +2929,15 @@ impl WrittenPages {
         !self.all && self.bits.iter().all(|&b| b == 0)
     }
 
+    /// Resets for a recycled recorder.
+    #[inline]
+    fn clear(&mut self) {
+        if self.all || self.bits.iter().any(|&b| b != 0) {
+            self.bits = [0; 16];
+            self.all = false;
+        }
+    }
+
     #[inline]
     fn slot(page: u64) -> (usize, u64) {
         let h = (page.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
@@ -2993,6 +3011,21 @@ impl RvRec {
             content: [(0, 0); crate::shader::layout::ROOT_VIEW_BINDINGS as usize],
             shadow,
         }
+    }
+
+    /// Resets for a recycled recorder, clearing only the bindings touched.
+    fn reset(&mut self) {
+        self.have = false;
+        self.ring = 0;
+        self.at = 0;
+        let mut m = self.valid;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            self.content[i] = (0, 0);
+        }
+        self.valid = 0;
+        self.shadow.clear();
     }
 }
 
@@ -3089,6 +3122,33 @@ impl Shadow {
         self.restart = None;
         self.dirty = D_ALL;
         self.vertex_args.forget();
+    }
+
+    /// Resets all shadowed title and command-buffer state for a recycled
+    /// recorder, preserving allocated buffers (`args`, `colors`, `viewports`,
+    /// `scissors`) and clearing only touched vertex slots.
+    fn reset_for_reuse(&mut self) {
+        self.pipeline = [None; 2];
+        self.args.renew();
+        self.colors.clear();
+        self.depth = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+        self.blend = [1.0; 4];
+        self.stencil_ref = 0;
+        self.depth_bounds = (0.0, 1.0);
+        self.index = None;
+        let mut vm = self.vertex_args.set_mask();
+        while vm != 0 {
+            let i = vm.trailing_zeros() as usize;
+            vm &= vm - 1;
+            self.vertex[i] = None;
+        }
+        self.vertex_args.clear_all();
+        self.facts = [lean::Facts::default(); 2];
+        self.push_whole = [true; 2];
+        self.reemit_all();
     }
 }
 
@@ -3604,6 +3664,9 @@ pub struct Recorder {
     /// clear recorded outside the title's pass queues a barrier for what
     /// follows ([`Self::fence_clears`]).
     clear_fence: bool,
+    /// Cached `hoist_ranges_on()` and `hoist_mesh_on()` for the hot draw/dispatch paths.
+    hoist_ranges: bool,
+    hoist_mesh: bool,
     /// Tests: what the recorder recorded, in order ([`FenceEv`]).
     #[cfg(test)]
     fence_log: Vec<FenceEv>,
@@ -3752,13 +3815,16 @@ pub fn take_w30_counts() -> [u64; W30_N] {
 pub static HEAP_BIND_COUNTERS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-impl Drop for Recorder {
-    fn drop(&mut self) {
+impl Recorder {
+    /// Adds this recording's batched counters to the shared atomics and zeroes
+    /// them (called both on drop and when recycling a finished recorder).
+    pub(super) fn flush_counters(&mut self) {
         for (c, n) in HEAP_BIND_COUNTERS.iter().zip(self.heap_binds) {
             if n != 0 {
                 c.fetch_add(u64::from(n), Ordering::Relaxed);
             }
         }
+        self.heap_binds = [0; 2];
         // Wave 28A: one add a recording (they were one shared add a set-2
         // record, from every recording thread).
         for (c, &n) in W28A_COUNTS.iter().zip(&self.w28a_counts) {
@@ -3770,19 +3836,36 @@ impl Drop for Recorder {
         if reserved != 0 {
             rv_ring::RECORD_BYTES.fetch_add(reserved, Ordering::Relaxed);
         }
+        self.w28a_counts = [0; W28A_N];
         // Wave 30: one add a recording.
         for (c, &n) in W30_COUNTS.iter().zip(&self.w30_counts) {
             if n != 0 {
                 c.fetch_add(n, Ordering::Relaxed);
             }
         }
+        self.w30_counts = [0; W30_N];
         // Wave 35: one add a recording.
         for (c, &n) in w35::COUNTS.iter().zip(&self.w35_counts) {
             if n != 0 {
                 c.fetch_add(n, Ordering::Relaxed);
             }
         }
+        self.w35_counts = [0; w35::N];
         self.counts.add();
+        self.counts = lean::Counts::new();
+    }
+
+    /// Whether all per-call diagnostic hooks (`named_sites`, `cb_verify`,
+    /// `watch_write`, `card_time`, `chain_trace`) are off for this recording.
+    #[inline]
+    pub fn is_quiet(&self) -> bool {
+        self.quiet
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.flush_counters();
         {
             use std::mem::take;
             rooms::give_back(rooms::Rooms {
@@ -3964,6 +4047,8 @@ impl Recorder {
             compute_only,
             pending_clears: Vec::new(),
             clear_fence: crate::sync::clear_fence_on(),
+            hoist_ranges: hoist_ranges_on(),
+            hoist_mesh: hoist_mesh_on(),
             #[cfg(test)]
             fence_log: Vec::new(),
             #[cfg(test)]
@@ -5373,10 +5458,22 @@ impl Recorder {
             vk::PipelineBindPoint::COMPUTE => Bind::Compute,
             _ => Bind::Graphics,
         });
-        if self.st.pipeline[b].as_ref() != Some(p) {
+        let fast = lean::rec_fast_path_on();
+        let same = match &self.st.pipeline[b] {
+            Some(cur) if fast && p.pipeline != vk::Pipeline::null() => cur.pipeline == p.pipeline,
+            Some(cur) => cur == p,
+            None => false,
+        };
+        if !same {
+            let same_push_shape = fast
+                && self.st.pipeline[b].as_ref().is_some_and(|cur| {
+                    cur.layout == p.layout && cur.push_bytes == p.push_bytes && cur.push == p.push
+                });
             self.st.pipeline[b] = Some(*p);
             self.st.facts[b] = lean::Facts::of(p, self.needs_rv(p));
-            self.st.push_whole[b] = true;
+            if !same_push_shape {
+                self.st.push_whole[b] = true;
+            }
             self.st.pipe_dirty[b] = true;
             // Another pipeline: its layout and part offsets may differ.
             self.st.args_dirty[b] = true;
@@ -5867,7 +5964,7 @@ impl Recorder {
 
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         live!(self);
-        if !hoist_ranges_on() {
+        if !self.hoist_ranges {
             self.may_write = true;
         }
         if self.flush_compute() {
@@ -5885,18 +5982,19 @@ impl Recorder {
 
     pub fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) {
         live!(self);
-        if !hoist_mesh_on() {
+        if !self.hoist_mesh {
             self.may_write = true;
         }
-        let Some(mesh) = self.pool.mesh.as_ref() else {
+        if self.pool.mesh.is_none() {
             debug_assert!(false, "dispatch_mesh on a card without mesh shaders");
             return;
-        };
-        let mesh = mesh.clone();
+        }
         if self.flush_graphics(false) {
             self.crumb();
-            // SAFETY: recording inside the pass with the state emitted above.
-            unsafe { mesh.cmd_draw_mesh_tasks(self.cb, x, y, z) };
+            if let Some(mesh) = self.pool.mesh.as_ref() {
+                // SAFETY: recording inside the pass with the state emitted above.
+                unsafe { mesh.cmd_draw_mesh_tasks(self.cb, x, y, z) };
+            }
         }
     }
 
@@ -5987,16 +6085,13 @@ impl Recorder {
         self.seg_work += 1;
         // T2.6b: arguments may come from a value write just before (the
         // console's command processor runs both in order).
-        self.flush_values(FlushWhy::Indirect);
-        let mesh = if kind == Indirect::DispatchMesh {
-            let Some(mesh) = self.pool.mesh.as_ref() else {
-                debug_assert!(false, "indirect mesh call on a card without mesh shaders");
-                return;
-            };
-            Some(mesh.clone())
-        } else {
-            None
-        };
+        if !self.deferred_values.is_empty() {
+            self.flush_values(FlushWhy::Indirect);
+        }
+        if kind == Indirect::DispatchMesh && self.pool.mesh.is_none() {
+            debug_assert!(false, "indirect mesh call on a card without mesh shaders");
+            return;
+        }
         // (Counts of 10 s lines, added when the recording ends.)
         self.counts.direct += 1;
         self.crumb();
@@ -6025,17 +6120,17 @@ impl Recorder {
                 }
             }
             Indirect::DispatchMesh => {
-                if let Some(mesh) = mesh {
-                    if self.flush_graphics(false) {
-                        unsafe {
-                            match count {
-                                Some((cbuf, coff)) => mesh.cmd_draw_mesh_tasks_indirect_count(
-                                    self.cb, args_buf, args_off, cbuf, coff, max_count, stride,
-                                ),
-                                None => mesh.cmd_draw_mesh_tasks_indirect(
-                                    self.cb, args_buf, args_off, max_count, stride,
-                                ),
-                            }
+                if self.flush_graphics(false)
+                    && let Some(mesh) = self.pool.mesh.as_ref()
+                {
+                    unsafe {
+                        match count {
+                            Some((cbuf, coff)) => mesh.cmd_draw_mesh_tasks_indirect_count(
+                                self.cb, args_buf, args_off, cbuf, coff, max_count, stride,
+                            ),
+                            None => mesh.cmd_draw_mesh_tasks_indirect(
+                                self.cb, args_buf, args_off, max_count, stride,
+                            ),
                         }
                     }
                 }
@@ -6056,7 +6151,7 @@ impl Recorder {
                         };
                     }
                 }
-                if !hoist_ranges_on() {
+                if !self.hoist_ranges {
                     self.may_write = true;
                 }
             }
@@ -7721,7 +7816,11 @@ impl Recorder {
     }
 
     pub fn finish(mut self: Box<Self>) -> Result<Recorded> {
-        self.finish_inner()
+        let res = self.finish_inner();
+        if res.is_ok() && barrier_only::rec_reuse_on() {
+            self.reset_and_keep();
+        }
+        res
     }
 
     fn finish_inner(&mut self) -> Result<Recorded> {

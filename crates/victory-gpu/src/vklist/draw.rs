@@ -6,7 +6,7 @@ use super::*;
 mod facts;
 
 pub(crate) use facts::KeptFacts;
-pub(super) use facts::{FactsCache, draw_facts_on};
+pub(super) use facts::{DrawKept, FactsCache, draw_facts_on};
 #[cfg(test)]
 pub(super) use facts::{KEPT, kept_is_found};
 
@@ -127,6 +127,7 @@ impl Side {
             roots,
             pipeline,
             heaps,
+            heap_ranges,
             failed,
             quad_mask,
             topology,
@@ -145,9 +146,11 @@ impl Side {
             alias,
             alias_draw_uavs,
             alias_bound,
+            alias_bound_gen,
             back,
             back_bound,
             memo,
+            memo_dirty,
             last_used,
             pend,
             arg_counts,
@@ -166,6 +169,12 @@ impl Side {
             words,
             draw_facts,
             facts,
+            pipe_tls,
+            pipe_tls_epoch,
+            view_cache_on,
+            view_cache,
+            home_cache,
+            root_homes,
             bind_memo,
             tagged,
             ..
@@ -213,8 +222,25 @@ impl Side {
         // The pipeline itself is not looked at where its facts say enough: it, its
         // stages and its shaders lie in lines that the caches seldom hold.
         let this = *pipeline as This;
+        let ia_rects = !draw.is_mesh() && *topology == RECTANGLES;
+        let targets_key = target_ids
+            .then(|| targets_seen.get(*targets_gen as usize).copied())
+            .flatten();
+        let mut from_tls = false;
         let known = if *draw_facts {
-            facts.get(*pipeline)
+            if facts.look_cached(*pipeline) {
+                facts.last().map(|k| k.facts())
+            } else if *pipe_tls
+                && let Some(tkey) = targets_key
+                && let Some((kept, vk_pipe)) =
+                    pipe_tls::get_gfx(pipe_tls_epoch, *pipeline, &tkey, ia_rects)
+            {
+                facts.insert_drawn(*pipeline, kept, *targets_gen, ia_rects, vk_pipe);
+                from_tls = true;
+                Some(kept.facts())
+            } else {
+                facts.get(*pipeline)
+            }
         } else {
             None
         };
@@ -232,7 +258,6 @@ impl Side {
         }
         // r1z4: a rectangle-list draw, by the draw's topology or by the type
         // the pipeline declares; it needs the rectangle geometry stage.
-        let ia_rects = !draw.is_mesh() && *topology == RECTANGLES;
         let rect = ia_rects
             || match known {
                 Some(k) => k.rect,
@@ -294,7 +319,11 @@ impl Side {
         };
         let pipe = if drawn {
             // (Set from its place, below.)
-            pend.split[SP_PIPE_FAST] += 1;
+            pend.split[if from_tls {
+                SP_PIPE_CACHE
+            } else {
+                SP_PIPE_FAST
+            }] += 1;
             None
         } else if let Some(p) = faded {
             rec.set_user_data(Bind::Graphics, Stage::Compute, 0, &[pixels]);
@@ -306,6 +335,20 @@ impl Side {
         {
             pend.split[SP_PIPE_FAST] += 1;
             Some(*cached)
+        } else if known.is_some()
+            && *pipe_tls
+            && let Some(tkey) = targets_key
+            && let Some((_, p)) = pipe_tls::get_gfx(pipe_tls_epoch, *pipeline, &tkey, ia_rects)
+        {
+            pend.split[SP_PIPE_CACHE] += 1;
+            if let Some((n, rects, old)) = facts.drew(*pipeline, *targets_gen, ia_rects, p)
+                && opt
+                && let Some(&(formats, len, depth, samples)) = targets_seen.get(n as usize)
+            {
+                let key: GfxKey = (*pipeline, formats, len, depth, samples, rects);
+                gfx_pipes.put(gfx_slot(&key), key, old);
+            }
+            Some(p)
         } else {
             let asked = Asked {
                 b,
@@ -323,6 +366,11 @@ impl Side {
             };
             if known.is_none() {
                 *last_gfx_fast = Some((*pipeline, *targets_gen, ia_rects, p));
+            } else if *pipe_tls
+                && let Some(tkey) = targets_key
+                && let Some(entry) = facts.entry_copy(*pipeline)
+            {
+                pipe_tls::put_gfx(*pipe_tls_epoch, *pipeline, tkey, ia_rects, entry, p);
             }
             Some(p)
         };
@@ -357,6 +405,7 @@ impl Side {
         let mut masks = [None; MEMO_STAGES];
         if !same_bind {
             *last_gfx_bind = None;
+            *memo_dirty |= 1;
             let memo_on = *bind_memo && !*tagged;
             // H23: the per-stage keep across pipelines (`BindMemo::stage_keeps`).
             let keep_on = rec_opt && memo_on;
@@ -364,14 +413,17 @@ impl Side {
             if partial {
                 masks = memo.stages();
             }
-            let args = Args {
+            let mut args = Args {
                 b,
                 roots: &roots[0],
                 heaps,
+                heap_ranges: *heap_ranges,
                 bind: Bind::Graphics,
                 missed: Default::default(),
                 unknown: Default::default(),
-                words: &*words,
+                words,
+                view_cache: view_cache_on.then_some(&mut *view_cache),
+                home_cache: root_homes.then_some(&mut *home_cache),
                 tagged: *tagged,
                 opt,
                 w28a,
@@ -521,7 +573,13 @@ impl Side {
                 *last_vb_bound = None;
                 for slot in (0..32usize).filter(|s| used & 1 << s != 0) {
                     let v = vertex[slot];
-                    let Some(r) = resolve_view(b, snap, v.address, u64::from(v.size)) else {
+                    let Some(r) = resolve_view(
+                        b,
+                        snap,
+                        v.address,
+                        u64::from(v.size),
+                        root_homes.then_some(&mut *home_cache),
+                    ) else {
                         skip(Skip::NoBuffers, "a vertex buffer the draw reads");
                         return;
                     };
@@ -544,7 +602,13 @@ impl Side {
                         return;
                     }
                 };
-                let Some(r) = resolve_view(b, snap, index.address, u64::from(index.size)) else {
+                let Some(r) = resolve_view(
+                    b,
+                    snap,
+                    index.address,
+                    u64::from(index.size),
+                    root_homes.then_some(&mut *home_cache),
+                ) else {
                     skip(Skip::NoBuffers, "the index buffer");
                     return;
                 };
@@ -598,8 +662,11 @@ impl Side {
         for p in alias_draw_uavs.iter() {
             alias_use(alias, rec, p, crate::vk_alias_own::kind::UAV);
         }
-        for p in alias_bound.iter() {
-            alias_use(alias, rec, p, crate::vk_alias_own::kind::TARGET);
+        if !alias_bound.is_empty() && *alias_bound_gen != Some(alias.change_gen()) {
+            for p in alias_bound.iter() {
+                alias_use(alias, rec, p, crate::vk_alias_own::kind::TARGET);
+            }
+            *alias_bound_gen = Some(alias.change_gen());
         }
         if !same_bind {
             // (`tagged` is on wherever breadcrumbs are.)
@@ -705,7 +772,11 @@ impl Side {
             // calls only. `VICTORY_VK_MESH_YZ_AUDIT`: every indirect mesh
             // call is clamped and audited, tagged with its shaders.
             Draw::Indirect(call) => {
-                let yz_fix = call.is_mesh() && crate::pipeline::mesh_yz_fix(this);
+                let yz_fix = call.is_mesh()
+                    && match known {
+                        Some(k) => k.mesh_yz_fix,
+                        None => crate::pipeline::mesh_yz_fix(this),
+                    };
                 let audit = (call.is_mesh() && !call.forces_clamp() && mesh_audit::on())
                     .then(|| mesh_audit::tag(shaders_of()));
                 call.record(rec, yz_fix, audit)
@@ -775,7 +846,7 @@ impl Side {
                     );
                     if want
                         && n > 0
-                        && let Some(r) = resolve_view(b, snap, v.address, n)
+                        && let Some(r) = resolve_view(b, snap, v.address, n, None)
                         && let Ok(buf) = b.dev.buffer(
                             n,
                             vk::BufferUsageFlags::TRANSFER_DST,

@@ -22,11 +22,16 @@ pub(super) fn resolve_view(
     snap: &mut Arc<AddrTable>,
     address: u64,
     len: u64,
+    home_cache: Option<&mut HomeCache>,
 ) -> Option<victory_vk::addr::Resolved> {
     if address == 0 || len == 0 {
         return None;
     }
-    match homes::resolve(b, snap, address, Some(len)) {
+    let res = match home_cache {
+        Some(hc) => hc.resolve(b, snap, address, Some(len)),
+        None => homes::resolve(b, snap, address, Some(len)),
+    };
+    match res {
         Ok(r) => Some(r),
         Err(_) => {
             count(C::ViewMisses, 1);
@@ -41,6 +46,8 @@ pub(super) struct Args<'a> {
     /// The title's root array of the stage's bind point.
     pub(super) roots: &'a [Root],
     pub(super) heaps: &'a [usize; 2],
+    /// Cached `[start, end)` byte ranges of `heaps` (populated on `set_heaps`).
+    pub(super) heap_ranges: [(u64, u64); 2],
     pub(super) bind: Bind,
     /// T2.7: set when a stage's binding found something it could not
     /// resolve (a table outside the heaps, a buffer view or a root view
@@ -51,7 +58,11 @@ pub(super) struct Args<'a> {
     /// kept while that is so ([`Unknown`]).
     pub(super) unknown: std::cell::Cell<Unknown>,
     /// Room for the stage's user-data words.
-    pub(super) words: &'a std::cell::RefCell<Words>,
+    pub(super) words: &'a mut Words,
+    /// Per-recording resolved root-view slot cache (`VICTORY_VK_VIEW_SLOT_CACHE`).
+    pub(super) view_cache: Option<&'a mut ViewSlotCache>,
+    /// Per-`Side` home cache (when `VICTORY_VK_ROOT_HOMES` is on).
+    pub(super) home_cache: Option<&'a mut HomeCache>,
     /// The recording's [`Side::tagged`].
     pub(super) tagged: bool,
     /// Wave 12B: the recording's [`record_opt_on`] (the shader's
@@ -99,14 +110,19 @@ pub(super) fn late_tables_on() -> bool {
 }
 
 impl Args<'_> {
-    /// The start of the bound heap that holds `handle`.
-    pub(super) fn heap_start(&self, handle: u64) -> Option<u64> {
-        self.heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| h.index(handle).is_some())
-            .map(|h| h.start)
+    /// The start of the bound heap that holds `handle` (fast path via cached
+    /// `[start, end)` ranges from `set_heaps`, zero COM pointer dereference).
+    #[inline]
+    pub(super) fn heap_start_in(ranges: [(u64, u64); 2], handle: u64) -> Option<u64> {
+        let (s0, e0) = ranges[0];
+        if handle >= s0 && handle < e0 {
+            return Some(s0);
+        }
+        let (s1, e1) = ranges[1];
+        if handle >= s1 && handle < e1 {
+            return Some(s1);
+        }
+        None
     }
 
     /// The title address of the buffer view the descriptor at `entry`
@@ -170,17 +186,21 @@ impl Args<'_> {
 
     /// Counts what `words` did not find as the title should have set it.
     #[inline]
-    pub(super) fn note_missing(&self, words: &Words) {
+    pub(super) fn note_missing_into(
+        counts: &ArgCounts,
+        missed: &std::cell::Cell<bool>,
+        words: &Words,
+    ) {
         if words.unset | words.outside | words.no_address | words.unknown == 0 {
             return;
         }
         let found = [words.unset, words.outside, words.no_address, words.unknown];
         for (at, n) in found.into_iter().enumerate() {
-            add_arg(self.counts, at, n);
+            add_arg(counts, at, n);
         }
         // (Unset arguments follow from the roots: not a miss.)
         if words.outside != 0 || words.no_address != 0 || words.unknown != 0 {
-            self.missed.set(true);
+            missed.set(true);
         }
     }
 
@@ -188,7 +208,7 @@ impl Args<'_> {
     /// arguments: its user-data words, then its root views. `Err` skips the
     /// draw or dispatch; nothing was given to the recorder then.
     pub(super) fn bind_stage(
-        &self,
+        &mut self,
         snap: &mut Arc<AddrTable>,
         rec: &mut Recorder,
         stage: Stage,
@@ -230,19 +250,19 @@ impl Args<'_> {
                 victory_vk::list::card_time::name_with(tag, || shader.program_name());
             }
         }
-        let mut words = self.words.borrow_mut();
+        let heap_ranges = self.heap_ranges;
         user_words_by(
-            &mut words,
+            self.words,
             &host.user_data,
             facts.map(|f| &f.runs[..]),
             layout.user_data_words as usize,
             self.roots,
-            |h| self.heap_start(h),
+            |h| Self::heap_start_in(heap_ranges, h),
             Self::buffer_address,
             memory.map(|m| m.base),
         )?;
-        self.note_missing(&words);
-        rec.set_user_data(self.bind, stage, 0, &words.words);
+        Self::note_missing_into(self.counts, &self.missed, self.words);
+        rec.set_user_data(self.bind, stage, 0, &self.words.words);
         if let Some(f) = plan {
             // Wave 28A: the shader's root views as found once: a title root
             // view goes straight to `bind_view` with its bias; the others
@@ -406,7 +426,7 @@ impl Args<'_> {
     /// null.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bind_view<'s>(
-        &self,
+        &mut self,
         snap: &mut Arc<AddrTable>,
         rec: &mut Recorder,
         stage: Stage,
@@ -425,7 +445,40 @@ impl Args<'_> {
             null(rec);
             return;
         };
-        let Ok(r) = homes::resolve(self.b, snap, address, None) else {
+        let can_cache = self.view_cache.is_some()
+            && !matches!(kind, RootViewKind::Cbv)
+            && rec.is_quiet()
+            && !crate::vk_tex::sparse_dup::on();
+        let (snap_seq, buffers_gen) = if can_cache {
+            let seq = snap.seq();
+            let bgen = crate::title_buffers::generation();
+            if let Some(vc) = self.view_cache.as_deref()
+                && let Some(hit) = vc.get(self.bind, slot, address, kind, biased, seq, bgen)
+            {
+                if hit.unknown_addr != 0 {
+                    let mut unknown = self.unknown.get();
+                    if unknown.add(hit.unknown_addr) {
+                        self.unknown.set(unknown);
+                    } else {
+                        self.missed.set(true);
+                    }
+                }
+                if hit.is_null {
+                    null(rec);
+                } else {
+                    rec.set_root_view_range(self.bind, stage, index, hit.at, hit.room);
+                }
+                return;
+            }
+            (seq, bgen)
+        } else {
+            (0, 0)
+        };
+        let resolved = match self.home_cache.as_deref_mut() {
+            Some(hc) => hc.resolve(self.b, snap, address, None),
+            None => homes::resolve(self.b, snap, address, None),
+        };
+        let Ok(r) = resolved else {
             add_arg(self.counts, VIEW_MISSES, 1);
             self.missed.set(true);
             null(rec);
@@ -520,6 +573,7 @@ impl Args<'_> {
                 );
             }
         }
+        let mut is_null = false;
         match kind {
             RootViewKind::Cbv => rec.set_root_view(self.bind, stage, index, at),
             RootViewKind::Srv => rec.set_root_view_range(self.bind, stage, index, at, room),
@@ -563,7 +617,10 @@ impl Args<'_> {
                     }
                 }
                 match (known, on.uav_unknown) {
-                    (false, 2) => null(rec),
+                    (false, 2) => {
+                        is_null = true;
+                        null(rec);
+                    }
                     (false, 1) => {
                         // Written, not claimed: later clamps stay inline.
                         rec.note_unknown_writer();
@@ -578,6 +635,26 @@ impl Args<'_> {
                     }
                 }
             }
+        }
+        if can_cache
+            && snap.seq() == snap_seq
+            && let Some(vc) = self.view_cache.as_deref_mut()
+        {
+            vc.put(
+                self.bind,
+                slot,
+                address,
+                kind,
+                biased,
+                snap_seq,
+                buffers_gen,
+                CachedView {
+                    at,
+                    room,
+                    unknown_addr: if known { 0 } else { address },
+                    is_null,
+                },
+            );
         }
     }
 }

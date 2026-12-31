@@ -30,6 +30,13 @@ static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> =
 /// end) enters or leaves it: what [`extent`]'s snapshot is keyed by.
 static BUFFERS_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// Current title-buffer table generation (changes whenever a buffer is
+/// registered or unregistered).
+#[inline]
+pub(crate) fn generation() -> u64 {
+    BUFFERS_GEN.load(Ordering::Acquire)
+}
+
 /// [`extent`]'s shared snapshot of [`BUFFERS`] (`extent_snap::Snap`), the
 /// count it is of ([`BUFFERS_GEN`]; `u64::MAX` before the first), how many
 /// buffers it holds, and the asks answered by the walk since it went stale.

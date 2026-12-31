@@ -116,4 +116,22 @@ impl DispatchFacts {
             .copied()
             .zip(self.offset[..n].iter().copied())
     }
+
+    #[cfg(test)]
+    pub(in crate::vklist) fn test_stub(ticket: u64) -> Self {
+        let plan: &'static StagePlan = Box::leak(Box::new(StagePlan::empty_for_test()));
+        DispatchFacts {
+            ticket: Ticket(ticket),
+            plan,
+            uav_roots: 0,
+            shader: 0,
+            stores: false,
+            temporal: false,
+            exposure_sums: false,
+            reflections: false,
+            uavs: 0,
+            slot: [0; MOST],
+            offset: [0; MOST],
+        }
+    }
 }

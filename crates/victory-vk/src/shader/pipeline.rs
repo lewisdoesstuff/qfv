@@ -1385,6 +1385,11 @@ struct Shared {
     queues: Mutex<Queues>,
     /// Latest presented frame number, updated by `CompilePool::on_frame`.
     frame: Apart<AtomicU64>,
+    /// Incremented whenever any live `VkPipeline` is replaced (`publish_live`
+    /// superseding a prior/fast pipeline) or evicted (`on_frame` sweep).
+    /// Cross-list recording caches key on this generation so no evicted or
+    /// superseded pipeline handle can ever be reused.
+    live_gen: Apart<AtomicU64>,
     /// Superseded `slot.fast` pipelines awaiting deferred `vkDestroyPipeline`:
     /// `(published_at_frame, handle)`.
     retire_fast: Mutex<Vec<(u64, vk::Pipeline)>>,
@@ -1529,13 +1534,19 @@ impl Shared {
             let prev = slot.made.publish(&p, f);
             slot.recreating.store(false, Ordering::Release);
             slot.waited.clear();
+            let mut retired = false;
             if let Some(prev) = prev {
                 lock(&self.retire_fast).push((f, prev));
+                retired = true;
             }
             if let Some(Ok(fast_p)) = slot.fast.get()
                 && !slot.fast_retired.swap(true, Ordering::AcqRel)
             {
                 lock(&self.retire_fast).push((f, fast_p.pipeline));
+                retired = true;
+            }
+            if retired {
+                self.live_gen.fetch_add(1, Ordering::Release);
             }
         }
         self.wake();
@@ -1847,6 +1858,7 @@ impl CompilePool {
             primed: Mutex::new(PrimeSeen::default()),
             queues: Mutex::new(Queues::default()),
             frame: Apart(AtomicU64::new(0)),
+            live_gen: Apart(AtomicU64::new(1)),
             retire_fast: Mutex::new(Vec::new()),
             clock: Mutex::default(),
             in_world: AtomicBool::new(false),
@@ -2033,6 +2045,19 @@ impl CompilePool {
             return Some(Ok(p));
         }
         self.get_other(t)
+    }
+
+    /// Monotonic generation bumped whenever any live pipeline is evicted or
+    /// superseded. Cross-list pipeline caches invalidate whenever this moves.
+    #[inline]
+    pub fn live_gen(&self) -> u64 {
+        self.shared.live_gen.load(Ordering::Acquire)
+    }
+
+    /// Latest presented frame number observed by the pool (`on_frame`).
+    #[inline]
+    pub fn current_frame(&self) -> u64 {
+        self.shared.frame.load(Ordering::Relaxed)
     }
 
     /// [`Self::get`] of a pipeline that has no live optimised form.
@@ -2329,6 +2354,7 @@ impl CompilePool {
                 );
             }
             if !to_retire.is_empty() {
+                sh.live_gen.fetch_add(1, Ordering::Release);
                 newly_evicted = to_retire.len() as u64;
                 lock(&sh.retire_fast).extend(to_retire);
             }
