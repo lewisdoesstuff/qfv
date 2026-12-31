@@ -2,6 +2,45 @@
 
 All notable changes to QFV are documented in this file.
 
+## v0.5.0 — 2026-12-31
+
+Hybrid No-UMA memory architecture cutting RAM usage by **2.7–4.4 GB** and OS hard page faults by **97–99%**, dynamic RAM-aware host cache & cushion sizing, EngineHook/PengVIn/uProf CPU optimizations, zero-rewarm Vulkan RT & hot-shader improvements, and visual/video fixes.
+
+### Hybrid No-UMA Memory Architecture
+- **Pure-CPU heaps off `xmem` (`VICTORY_HYBRID_CPU_HEAPS`, Layer B1):** routes pure-CPU allocations onto plain Windows `VirtualAlloc` instead of double-mapped write-watch sections, cutting working set by ~2.7 GB and eliminating hundreds of thousands of write-watch faults. Adapted from EngineHook v3.3.0 (GPL-3.0-or-later).
+- **Streamed chunks & private `VirtualAlloc2` geometry slabs (`VICTORY_HYBRID_STREAMED_CHUNKS`, `VICTORY_HYBRID_STREAMED_GEOM`, Layers B3/B4):** serves Class-A (`Objects`) chunks from plain `VirtualAlloc` with a size-class reuse cache and Class-B streamed geometry + `TxdStore` chunks from private `VirtualAlloc2` slabs inside `[PLACEHOLDER_FLOOR, POOL_END)` with full `MEM_COMMIT`/`MEM_DECOMMIT` control, zero sparse-BDA regressions, and `homeless_uploads=0`. Cuts steady-state RAM working set by **2.6–4.4 GB** and OS hard page faults from `71–357/s` down to **`2/s`** while keeping `0` VRAM spills and `0` frames `>125 ms`.
+
+### Dynamic RAM-Aware Host Caches & Reuse Cushions
+Leverages the freed RAM headroom on 24/32/48/64 GB+ PCs while keeping conservative defaults on ≤16 GB systems; all caches monitor live free physical RAM (`GlobalMemoryStatusEx`) and automatically trim down when free RAM dips below `4 GiB` (regrowing above `5 GiB`):
+- **DirectStorage inflate cache (`VICTORY_DSTORAGE_INFLATE_CACHE_MB`):** scales `192 / 768 / 2048 / 3072 / 4096 MiB` (`16 / 24 / 32 / 48 / 64+ GB`; `MAX_ENTRIES_PER_SHARD=65536`), lifting dense-city driving hit rates from `8–12%` to **`28–32%`** (`38–46%` calm) and skipping ~`5,000–8,000` unbuffered NVMe reads + `libdeflate` inflates every 10 s.
+- **`hybrid_geom` hot reuse cushion + committed-first allocation (`VICTORY_HYBRID_GEOM_CACHE_MB`):** scales `64 / 256 / 512 / 1024 MiB` with a committed-first bitmap pass in `alloc_64k`, achieving **>99.8% reuse** in steady driving and eliminating thousands of `VirtualAlloc`/`VirtualFree` TLB shootdowns per 10 s (`city-drive` p99 `−3.3 ms`, `city-dense-drive` p99 `−2.6 ms`).
+- **Class-A streamed-chunk reuse cache (`VICTORY_HYBRID_CHUNKS_CACHE_MB`):** scales `128 / 192 / 384 / 512 MiB` with out-of-lock `MEM_RELEASE` trimming, raising steady-state hit rates from `63.4%` to **`95.1%`**.
+- **Audio decode caches (`VICTORY_APU_CACHE_MB`, `VICTORY_XMA_CACHE_MB`):** scale `1× / 1.5× / 2× / 3×` (`512 / 256 MiB` on 32 GB), reducing Opus decode CPU by ~20% and XMA by ~50%.
+
+### CPU & Engine Optimizations
+- **EngineHook v3.3.0 & PengVIn/Bedrock title binary hooks (`VICTORY_ENGINEHOOK_CPU`, `VICTORY_PENG_CPU`):** ports `recorder_priority`, `first_list`, `batch_list_fill`, `wide_clear`, `rt_gather`, `sound_commands`, `file_handles`, `job_workers` (`5 → 8`), plus 10 AMD uProf-guided title CPU hot-loop patches (prefetching, branchless distance checks, hash lookup/binary-search optimizations) and tuned `phase_order` heavy threshold (`3000 → 1200 µs`).
+- **QFV host hot-path optimizations:**
+  - `tex_hook` CPU cut by **94%** (`3,485 → 186–239 ms/10 s`), cutting `vk-pipe-submit` from `11–14` to `3.9–5.9 ms/f`.
+  - Peak MIPS lock hold cut by **61%** (`80.4 → 31.0 ms`), descriptor/arch_a fast paths, AVX2/NT copies (`hash_unit_vaes`, `mac_chunk32`), lock-hook atomic fast path, and L1-miss reductions across `select_batches`/`drain`/`take`/`rt_gather`.
+
+### GPU & Shader Optimizations
+- **Per-program keyed shader overrides & multi-leaf `mesh_hoist` v2:** `VICTORY_SHADER_OVERRIDES` now keys per program (avoiding whole-cache invalidation), paired with multi-leaf `mesh_hoist` DAGs and a built-in top-173 hot city shader table.
+- **Zero-rewarm Vulkan RT optimizations:** `uvec4` remap with liveness gating (skipping 63/64 BAR RMWs), 64-thread batched slot refresh, narrow RT barriers, and deferred compact queries.
+
+### Visual, Video & Resolution Fixes
+- **1440p Series X loading screen scaling fix:** composite projection hook now matches both `2/3840` and `-2/2160`, fixing unscaled loading videos and images at 1440p.
+- **Picture-in-picture TV / phone video lag fix:** stops counting all-hash-skipped tiled subresources as uploads in `vk_tex`, eliminating severe frame-rate stutter on in-world TVs and phone video cutscenes.
+- **Bedrock picture fixes & Beer raw RT reflections:** ports auto-exposure histogram compute barrier (`VICTORY_VK_EXPOSURE_SUMS_BARRIER`), `D16_S8` depth-bias scaling (`VICTORY_D16_BIAS`), double-precision cull-area far corners (`VICTORY_FIX_CULL_AREA`), and opt-in Beer raw RT reflections for DLSS RR (`VICTORY_DLSS_RR_RAW`).
+
+### Benchmarks (4K DLSS Performance + HW RT, NO Frame Generation — Ryzen 5 5600X / RTX 5070 Ti 16 GB)
+Measured on the new single-boot `baseline-pack` (`3207`, 6 scenes, 2 scored laps, **0 VRAM spills**, **0 frames >125 ms**, **`2/s` hard faults**, **`7.7–10.4 GB` free RAM** vs `6.2–6.7 GB` on `v0.4.4`):
+- `city-dense-drive`: **p50 29.4 / p99 43.6 ms** (Lap 1 **28.8 / 42.9 ms**, down from `30.1 / 44.8 ms` on `v0.4.4`)
+- `city-drive`: **p50 25.1 / p99 35.7 ms** (`+10.6 ms` spread, down from `+11.7 ms` on `v0.4.4`)
+- `house-still`: **p50 23.3 / p99 26.4 ms** (`+3.1 ms` spread, `28 ms` max)
+- `downtown-still`: **p50 25.1 / p99 30.0 ms** (Lap 2 **24.9 / 29.7 ms**)
+
+> **Upgrade note:** Upgrading from `v0.4.x` requires **no** cache wipe or full shader rewarm. Only the newly optimized hot/mesh shaders (<1% of the ~26,000-pipeline cache) recompile automatically in a few seconds; all untouched shaders and pipelines reuse your existing cache directly.
+
 ## v0.4.4 — 2026-12-30
 
 DirectStorage driving stall fixes, major frametime variance (`p50 → p99`) reductions across static scenes, city walking, and driving, and a separate opt-in mip cap for whole-loaded textures.
