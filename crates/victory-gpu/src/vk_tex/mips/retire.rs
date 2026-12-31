@@ -296,6 +296,7 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             "loaded handle must mark host_decommitted before retire queues"
         );
+        drop(vk);
         assert!(
             super::super::super::global()
                 .lookup(&TexKey::Handle(h))
