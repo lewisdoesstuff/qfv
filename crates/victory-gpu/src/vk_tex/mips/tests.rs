@@ -1280,6 +1280,47 @@ fn clamped_first_drops_finest_mips_for_large_sampled_2d_only() {
     assert_eq!(clamped_first(&rgba, 0, 1024), 0);
 }
 
+#[test]
+fn loaded_mips_default_unclamped_even_on_tight_vram() {
+    // Streamed mips default to 512 on tight VRAM and 0 (unclamped) on 16 GB+.
+    assert_eq!(mips_max_dim_from(None, true), 512);
+    assert_eq!(mips_max_dim_from(None, false), 0);
+    assert_eq!(mips_max_dim_from(Some("1024"), true), 1024);
+    assert_eq!(mips_max_dim_from(Some("0"), true), 0);
+    // Whole-loaded textures (loading screens) stay unclamped by default so
+    // tight-VRAM / Series S GPUs keep sharp loading artwork; explicit env
+    // overrides still apply.
+    assert_eq!(loaded_mips_max_dim_from(None), 0);
+    assert_eq!(loaded_mips_max_dim_from(Some("")), 0);
+    assert_eq!(loaded_mips_max_dim_from(Some("bad")), 0);
+    assert_eq!(loaded_mips_max_dim_from(Some("0")), 0);
+    assert_eq!(loaded_mips_max_dim_from(Some(" 1024 ")), 1024);
+
+    let sampled = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+    let loading_screen = tex::TextureDesc {
+        dxgi: 98,
+        image_type: vk::ImageType::TYPE_2D,
+        extent: vk::Extent3D {
+            width: 3840,
+            height: 2160,
+            depth: 1,
+        },
+        mips: 12,
+        layers: 1,
+        samples: vk::SampleCountFlags::TYPE_1,
+        usage: sampled,
+        source: None,
+    };
+    assert_eq!(
+        clamped_first(&loading_screen, 0, loaded_mips_max_dim_from(None)),
+        0
+    );
+    assert_eq!(
+        clamped_first(&loading_screen, 0, loaded_mips_max_dim_from(Some("512"))),
+        3
+    );
+}
+
 /// xorshift64*: the random tests' numbers, the same in every run.
 struct Rng(u64);
 

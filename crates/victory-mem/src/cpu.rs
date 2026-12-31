@@ -31,7 +31,7 @@
 //! | [`Pool::MipStage`] | `(stream / 2).clamp(2, 4)` |
 //! | [`Pool::Compile`] | `(BG - 2).clamp(4, 16)` |
 //! | [`Pool::WarmCompile`] | `L.clamp(4, 24)` |
-//! | [`Pool::DstorageWorkers`] | `BG.clamp(4, 16)` |
+//! | [`Pool::DstorageWorkers`] | `BG.min(C.max(L/2)).clamp(4, 6)` on `L <= 12`, else `BG.clamp(4, 16)` |
 //! | [`Pool::DstorageActiveMax`] | `((2C + 1) / 3).clamp(3, 8)` |
 //!
 //! A pool's own environment switch ([`Pool::env`]) wins over its formula.
@@ -309,7 +309,13 @@ fn formula(t: &Topology, b: (usize, usize), pool: Pool, dep: &dyn Fn(Pool) -> us
         Pool::MipStage => (stream / 2).clamp(2, 4),
         Pool::Compile => t.bg_lps.saturating_sub(2).clamp(4, 16),
         Pool::WarmCompile => t.lps.clamp(4, 24),
-        Pool::DstorageWorkers => t.bg_lps.clamp(4, 16),
+        Pool::DstorageWorkers => {
+            if t.lps <= 12 {
+                t.bg_lps.min(t.fast_cores.max(t.lps / 2)).clamp(4, 6)
+            } else {
+                t.bg_lps.clamp(4, 16)
+            }
+        }
         Pool::DstorageActiveMax => ((2 * t.fast_cores + 1) / 3).clamp(3, 8),
     }
 }
@@ -531,8 +537,8 @@ mod tests {
         assert_eq!(compute(&t, Pool::WarmCompile), 12, "available");
         assert_eq!(
             compute(&t, Pool::DstorageWorkers),
-            12,
-            "one a logical processor"
+            6,
+            "capped to physical cores on 6c/12t to prevent oversubscription"
         );
         assert_eq!(compute(&t, Pool::DstorageActiveMax), 4, "ACTIVE_MAX 4");
     }
@@ -546,14 +552,14 @@ mod tests {
                 topo(8, 4, 4, 1, false, 8),
                 4,
                 4,
-                [5, 4, 3, 2, 4, 4, 3, 2, 6, 8, 8, 3],
+                [5, 4, 3, 2, 4, 4, 3, 2, 6, 8, 4, 3],
             ),
             (
                 "12T",
                 topo(12, 6, 6, 1, false, 12),
                 6,
                 6,
-                [7, 6, 5, 2, 6, 6, 5, 3, 10, 12, 12, 4],
+                [7, 6, 5, 2, 6, 6, 5, 3, 10, 12, 6, 4],
             ),
             (
                 "16T",
@@ -658,6 +664,43 @@ mod tests {
             assert!(compute(&t, Pool::DstorageWorkers) <= 16, "{lps}");
             assert!(compute(&t, Pool::DstorageActiveMax) <= 8, "{lps}");
         }
+    }
+
+    #[test]
+    fn dstorage_workers_capped_on_six_core_and_smaller_cpus() {
+        // 4c/8t (e.g. i3 / Ryzen 3): 4 workers (matches physical cores).
+        assert_eq!(
+            compute(&topo(8, 4, 4, 1, false, 8), Pool::DstorageWorkers),
+            4
+        );
+        // 6c/12t 1-CCD (Ryzen 5 5600X): 6 workers instead of 12.
+        assert_eq!(
+            compute(&topo(12, 6, 6, 1, false, 12), Pool::DstorageWorkers),
+            6
+        );
+        // 6c/12t 2-CCX (Ryzen 5 2600, bg on CCX1): 6 workers.
+        assert_eq!(
+            compute(&topo(12, 6, 3, 2, false, 6), Pool::DstorageWorkers),
+            6
+        );
+        // 2P+8E hybrid (12 LPs, bg on 8 E-cores): capped at 6.
+        assert_eq!(
+            compute(&topo(12, 2, 2, 1, false, 8), Pool::DstorageWorkers),
+            6
+        );
+        // 8c/16t+ unchanged (uses bg_lps clamped to 4..=16).
+        assert_eq!(
+            compute(&topo(16, 8, 8, 1, false, 14), Pool::DstorageWorkers),
+            14
+        );
+        assert_eq!(
+            compute(&topo(24, 12, 6, 2, false, 12), Pool::DstorageWorkers),
+            12
+        );
+        assert_eq!(
+            compute(&topo(32, 16, 8, 2, true, 16), Pool::DstorageWorkers),
+            16
+        );
     }
 
     #[test]

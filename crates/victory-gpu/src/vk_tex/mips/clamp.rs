@@ -12,28 +12,35 @@ use super::*;
 pub(super) static CLAMPED_STREAMED: AtomicU64 = AtomicU64::new(0);
 pub(super) static CLAMPED_LOADED: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn mips_max_dim_from(env: Option<&str>, tight: bool) -> u32 {
+    parse_max_dim(env).unwrap_or(if tight { 512 } else { 0 })
+}
+
 pub(super) fn mips_max_dim() -> u32 {
-    static ENV: OnceLock<Option<u32>> = OnceLock::new();
-    let env = *ENV.get_or_init(|| read_max_dim("VICTORY_VK_MIPS_MAX_DIM"));
-    env.unwrap_or_else(|| {
-        if victory_vk::mem::tight_vram() {
-            512
-        } else {
-            0
-        }
-    })
+    static ENV: OnceLock<Option<String>> = OnceLock::new();
+    let env = ENV.get_or_init(|| std::env::var("VICTORY_VK_MIPS_MAX_DIM").ok());
+    mips_max_dim_from(env.as_deref(), victory_vk::mem::tight_vram())
 }
 
 /// A separate cap for textures placed with all their mip data already loaded.
-/// The title can use this path for loading artwork.
-pub(super) fn loaded_mips_max_dim() -> u32 {
-    static ENV: OnceLock<Option<u32>> = OnceLock::new();
-    ENV.get_or_init(|| read_max_dim("VICTORY_VK_LOADED_MIPS_MAX_DIM"))
-        .unwrap_or_else(mips_max_dim)
+/// The title uses this path for loading screens and splash artwork (~46
+/// textures over a full session), so by default it stays unclamped (`0`) even
+/// on tight-VRAM / Series S GPUs unless `VICTORY_VK_LOADED_MIPS_MAX_DIM` is
+/// explicitly set.
+pub(super) fn loaded_mips_max_dim_from(env: Option<&str>) -> u32 {
+    parse_max_dim(env).unwrap_or(0)
 }
 
-fn read_max_dim(key: &str) -> Option<u32> {
-    std::env::var(key).ok()?.trim().parse().ok()
+pub(super) fn loaded_mips_max_dim() -> u32 {
+    static ENV: OnceLock<u32> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        let env = std::env::var("VICTORY_VK_LOADED_MIPS_MAX_DIM").ok();
+        loaded_mips_max_dim_from(env.as_deref())
+    })
+}
+
+fn parse_max_dim(v: Option<&str>) -> Option<u32> {
+    v?.trim().parse().ok()
 }
 
 fn is_bc_dxgi(dxgi: u32) -> bool {

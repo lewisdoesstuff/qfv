@@ -563,6 +563,124 @@ fn parse_early(line: Option<&str>, frames: Option<&str>) -> Option<(f64, u32)> {
     (percent > 0.0 && percent < 100.0).then_some((percent / 100.0, frames))
 }
 
+/// Tight-VRAM sparse reclaim hysteresis parameters, computed from the pool's
+/// reserve, free-list size, and pressure state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReclaimPlan {
+    /// Free-list threshold below which reclaim triggers.
+    trigger: u64,
+    /// Target free-list bytes to refill up to once triggered (always leaves a
+    /// healthy headroom band above `trigger`).
+    cap: u64,
+    /// Cold-page age (frames) required for this reclaim pass.
+    frames: u32,
+    /// Max pages reclaimed per release chunk (`0`: one-shot reclaim).
+    chunk: usize,
+    /// Minimum bytes requested once pressure triggers (avoids tiny dribbles on
+    /// `tight_vram()` cards).
+    min_bytes: u64,
+    /// Base interval (ms) between reclaim scans.
+    interval_ms: u64,
+}
+
+/// Computes the reclaim trigger, refill target, chunk size, minimum step, and
+/// base interval. On `tight_vram()` (<= 13 GiB GPUs), adds a 256 MiB headroom
+/// step and calmer scan intervals while keeping chunk size bounded so budget
+/// reclaims do not thrash every 250 ms or spike `mem_before`.
+fn reclaim_plan(
+    reserve: u64,
+    max_pages: usize,
+    base_frames: u32,
+    base_chunk: usize,
+    pool_free: u64,
+    tight_vram: bool,
+    pressure_drain: bool,
+) -> ReclaimPlan {
+    let base_trigger = if reserve > 0 {
+        reserve
+    } else {
+        (max_pages as u64 * PAGE) * 2
+    };
+    let trigger = if pressure_drain {
+        base_trigger.max(512 << 20)
+    } else {
+        base_trigger
+    };
+    let cap = if pressure_drain {
+        let headroom = if tight_vram { 256 << 20 } else { 128 << 20 };
+        trigger.saturating_add(headroom)
+    } else if reserve > 0 {
+        if tight_vram {
+            reserve.saturating_add(256 << 20)
+        } else {
+            2 * reserve
+        }
+    } else {
+        u64::MAX
+    };
+    let frames = if pressure_drain && pool_free >= base_trigger {
+        base_frames.max(120)
+    } else {
+        base_frames
+    };
+    let chunk = if base_chunk == 0 {
+        0
+    } else if pressure_drain && pool_free < base_trigger / 2 {
+        base_chunk.max(256)
+    } else {
+        base_chunk
+    };
+    let min_bytes = if tight_vram { 128 << 20 } else { 0 };
+    let interval_ms = if tight_vram {
+        if pool_free >= base_trigger {
+            1000
+        } else if pool_free >= base_trigger / 4 {
+            500
+        } else {
+            250
+        }
+    } else {
+        250
+    };
+    ReclaimPlan {
+        trigger,
+        cap,
+        frames,
+        chunk,
+        min_bytes,
+        interval_ms,
+    }
+}
+
+/// Cooldown (ms) after a finished cold-page scan. Under `tight_vram()`, rests
+/// longer once the pool holds a healthy free list or just queued >= 128 MiB so
+/// 8-12 GB cards do not re-scan every 250 ms.
+fn reclaim_scan_rest_ms(
+    found: usize,
+    want: usize,
+    over: bool,
+    tight_vram: bool,
+    pool_free: u64,
+    base_trigger: u64,
+) -> u64 {
+    let base = scan::rest_ms(found, want, over);
+    if !tight_vram {
+        return base;
+    }
+    if pool_free >= base_trigger {
+        if found < want / 4 { 2000 } else { 1000 }
+    } else if pool_free >= base_trigger / 4 {
+        let healthy_batch = ((128 << 20) / PAGE) as usize;
+        if found >= healthy_batch || found < want / 4 {
+            1000
+        } else {
+            base.max(500)
+        }
+    } else {
+        base
+    }
+}
+
 /// What a reclaim with the card at `fill` (of its budget) may do: the cold age
 /// of its pages and the fill it goes down to. `None`: the pool may grow.
 /// `frames` and `target` are those over `ceiling`.
@@ -761,38 +879,40 @@ fn reclaim_cold(
     let ceiling = super::grow_reserve::sparse_ceiling(&cfg.marks, now_g);
     let lowered = ceiling < cfg.marks.high;
     super::grow_reserve::set_lowered(lowered);
-    // On tight-VRAM cards under High/Over pressure (>= 95% budget), don't stop
-    // reclaiming once `pool_free` reaches 128 MiB: scattered cold pages pin
-    // partially-empty sparse blocks from returning to WDDM. Drain genuinely
-    // cold pages (age >= 120 frames) up to 512 MiB of free list so empty
-    // blocks `vkFreeMemory` back to the OS.
+    // On tight-VRAM / mid-VRAM cards under High/Over pressure (>= 95% budget),
+    // don't stop reclaiming once `pool_free` reaches 128 MiB: scattered cold
+    // pages pin partially-empty sparse blocks from returning to WDDM. Drain
+    // genuinely cold pages (age >= 120 frames) with hysteresis headroom so we
+    // free a healthy chunk instead of thrashing every 250 ms.
+    let tight = super::tight_vram();
     static PRESSURE_DRAIN_ON: OnceLock<bool> = OnceLock::new();
     let pressure_drain = *PRESSURE_DRAIN_ON.get_or_init(|| {
         std::env::var("VICTORY_VK_RECLAIM_PRESSURE_DRAIN").map_or(true, |v| {
             v.trim() != "0" && !v.trim().eq_ignore_ascii_case("off")
         })
-    }) && (super::tight_vram() || super::mid_vram())
+    }) && (tight || super::mid_vram())
         && super::vram_pressure() >= super::VramPressure::High;
-    let eff_trigger = if pressure_drain {
-        trigger.max(512 << 20)
+    let plan = reclaim_plan(
+        cfg.reserve,
+        cfg.max_pages,
+        cfg.frames,
+        reclaim_chunk_pages(),
+        pool_free,
+        tight,
+        pressure_drain,
+    );
+    let eff_trigger = plan.trigger;
+    let eff_frames = plan.frames;
+    let eff_chunk = plan.chunk;
+    let stop_free = if pressure_drain || cfg.reserve > 0 {
+        plan.cap
     } else {
-        trigger
-    };
-    let eff_frames = if pressure_drain && pool_free >= trigger {
-        cfg.frames.max(120)
-    } else {
-        cfg.frames
-    };
-    // H29: a scan's cold pages are reclaimed a chunk a release.
-    let chunk = reclaim_chunk_pages();
-    let eff_chunk = if chunk > 0 && pressure_drain {
-        chunk.max(512)
-    } else {
-        chunk
+        2 * eff_trigger
     };
     if eff_chunk > 0
-        && let Some(freed) =
-            reclaim_chunk(engine, frame, eff_frames, pool_free, eff_trigger, eff_chunk)
+        && let Some(freed) = reclaim_chunk(
+            engine, frame, eff_frames, pool_free, trigger, stop_free, eff_chunk,
+        )
     {
         let n = freed.len() as u64;
         PAGES.fetch_add(n, Ordering::Relaxed);
@@ -811,18 +931,13 @@ fn reclaim_cold(
         scan::Taken::Idle => {}
         scan::Taken::Running => return Vec::new(),
         scan::Taken::Done(s) => {
-            let rest = scan::rest_ms(s.cold.len(), s.want, s.over);
+            let rest =
+                reclaim_scan_rest_ms(s.cold.len(), s.want, s.over, tight, pool_free, trigger);
             if rest > 250 {
                 NEXT_MS.store(now_ms + rest, Ordering::Relaxed);
             }
             let freed = keep_scan(
-                engine,
-                s,
-                frame,
-                eff_frames,
-                pool_free,
-                eff_trigger,
-                eff_chunk,
+                engine, s, frame, eff_frames, pool_free, trigger, stop_free, eff_chunk,
             );
             // (None: nothing is cold, not again at once by `rest_ms`.)
             if let Some(f) = &freed {
@@ -835,8 +950,8 @@ fn reclaim_cold(
     if now_ms < next {
         return Vec::new();
     }
-    // Wave D: the interval doubles per backoff level (250 ms .. 4 s).
-    let every = super::grow_reserve::interval_ms(250);
+    // Wave D: the interval doubles per backoff level (base .. 16x).
+    let every = super::grow_reserve::interval_ms(plan.interval_ms);
     if NEXT_MS
         .compare_exchange(next, now_ms + every, Ordering::Relaxed, Ordering::Relaxed)
         .is_err()
@@ -887,14 +1002,14 @@ fn reclaim_cold(
         super::grow_reserve::STATS[3].fetch_add(1, Ordering::Relaxed);
     }
     let r = b.reclaim(target, u64::MAX, 0);
-    let mut want = (r.section_bytes / PAGE).clamp(1, cfg.max_pages as u64) as usize;
+    let ask_bytes = if r.section_bytes > 0 {
+        r.section_bytes.max(plan.min_bytes)
+    } else {
+        0
+    };
+    let mut want = (ask_bytes / PAGE).clamp(1, cfg.max_pages as u64) as usize;
     if cfg.reserve > 0 {
-        let cap = if pressure_drain {
-            eff_trigger
-        } else {
-            2 * cfg.reserve
-        };
-        let refill = (cap.saturating_sub(pool_free) / PAGE).max(1) as usize;
+        let refill = (plan.cap.saturating_sub(pool_free) / PAGE).max(1) as usize;
         want = want.min(refill);
     }
     if eff_chunk > 0 {
@@ -918,16 +1033,14 @@ fn reclaim_cold(
         let scan::Taken::Done(s) = COLD_SCAN.take() else {
             return Vec::new();
         };
+        let rest = reclaim_scan_rest_ms(s.cold.len(), s.want, s.over, tight, pool_free, trigger);
+        if rest > 250 {
+            NEXT_MS.store(now_ms + rest, Ordering::Relaxed);
+        }
         let Some(freed) = keep_scan(
-            engine,
-            s,
-            frame,
-            eff_frames,
-            pool_free,
-            eff_trigger,
-            eff_chunk,
+            engine, s, frame, eff_frames, pool_free, trigger, stop_free, eff_chunk,
         ) else {
-            NEXT_MS.store(now_ms + 1000, Ordering::Relaxed);
+            NEXT_MS.store(now_ms + rest.max(1000), Ordering::Relaxed);
             return Vec::new();
         };
         PAGES.fetch_add(freed.len() as u64, Ordering::Relaxed);
@@ -957,13 +1070,15 @@ fn reclaim_cold(
 
 /// A finished cold scan's pages, kept for the releases' chunks, and this
 /// release's own chunk of them (`None`: the scan found nothing).
+#[allow(clippy::too_many_arguments)]
 fn keep_scan(
     engine: &victory_mem::Engine,
     s: ColdScan,
     frame: u32,
     frames: u32,
     pool_free: u64,
-    trigger: u64,
+    urgent_trigger: u64,
+    stop_free: u64,
     chunk: usize,
 ) -> Option<Vec<(PhysPage, Backing)>> {
     tracing::info!(
@@ -989,7 +1104,18 @@ fn keep_scan(
         c.frame = s.frame;
         c.frames = s.frames;
     }
-    Some(reclaim_chunk(engine, frame, frames, pool_free, trigger, chunk).unwrap_or_default())
+    Some(
+        reclaim_chunk(
+            engine,
+            frame,
+            frames,
+            pool_free,
+            urgent_trigger,
+            stop_free,
+            chunk,
+        )
+        .unwrap_or_default(),
+    )
 }
 
 /// H29 (`VICTORY_VK_BIND_AFTER_DMA`, on by default; `=0` / `off` off): a
@@ -1117,7 +1243,8 @@ fn reclaim_chunk(
     frame: u32,
     frames: u32,
     pool_free: u64,
-    trigger: u64,
+    urgent_trigger: u64,
+    stop_free: u64,
     chunk: usize,
 ) -> Option<Vec<(PhysPage, Backing)>> {
     let mut c = lock_chunk_cache();
@@ -1126,14 +1253,23 @@ fn reclaim_chunk(
     }
     let age = frame.wrapping_sub(c.frame);
     // (A scan made beside the releases may be a frame ahead of a late one.)
-    if age as i32 > CHUNK_MAX_FRAMES as i32 || pool_free >= 2 * trigger {
+    if age as i32 > CHUNK_MAX_FRAMES as i32 || pool_free >= stop_free {
         CHUNK_STATS[7].fetch_add(1, Ordering::Relaxed);
         c.pages.clear();
         return None;
     }
     let held = crate::mem::sparse::hold::sparse_hold_on();
-    let urgent = pool_free < if held { trigger } else { trigger / 4 };
-    let tight = slice::tight(pool_free, trigger, super::last_device_fill_permille());
+    let urgent = pool_free
+        < if held {
+            urgent_trigger
+        } else {
+            urgent_trigger / 4
+        };
+    let tight = slice::tight(
+        pool_free,
+        urgent_trigger,
+        super::last_device_fill_permille(),
+    );
     let rode = engine.remap_queued();
     if !rode && !urgent {
         CHUNK_STATS[6].fetch_add(1, Ordering::Relaxed);
@@ -5568,6 +5704,7 @@ pub(crate) mod tests {
         e.take_binds();
 
         let trigger = 128u64 << 20;
+        let stop = 2 * trigger;
         let cold = e.pages.cold(100, 30, 8);
         assert_eq!(cold.len(), 7, "pages 0-6 are cold");
         {
@@ -5578,7 +5715,7 @@ pub(crate) mod tests {
         }
         // No remap queued, free list not low: the release is not the one.
         assert_eq!(
-            reclaim_chunk(&e, 100, 30, trigger, trigger, 3),
+            reclaim_chunk(&e, 100, 30, trigger, trigger, stop, 3),
             Some(vec![])
         );
         assert_eq!(lock_chunk_cache().pages.len(), 7);
@@ -5586,11 +5723,11 @@ pub(crate) mod tests {
         // batch waits for its zero binds.
         let held = crate::mem::sparse::hold::sparse_hold_on();
         let low = if held { trigger - PAGE } else { trigger / 8 };
-        let got = reclaim_chunk(&e, 100, 30, low, trigger, 3).expect("kept");
+        let got = reclaim_chunk(&e, 100, 30, low, trigger, stop, 3).expect("kept");
         assert_eq!(got.len(), 3);
         // Its zero binds are remaps: the next chunk rides them.
         assert!(e.remap_queued());
-        let got = reclaim_chunk(&e, 101, 30, trigger, trigger, 3).expect("kept");
+        let got = reclaim_chunk(&e, 101, 30, trigger, trigger, stop, 3).expect("kept");
         assert_eq!(got.len(), 3);
         let binds = e.take_binds();
         assert_eq!(
@@ -5601,11 +5738,11 @@ pub(crate) mod tests {
         assert!(!e.remap_queued(), "the take clears it");
         // Page 6, named meanwhile, is not reclaimed from the kept list.
         let _ = e.begin_submission(102, &[Range::new(A + 6 * PAGE, 4)]);
-        let got = reclaim_chunk(&e, 102, 30, trigger / 8, trigger, 3).expect("kept");
+        let got = reclaim_chunk(&e, 102, 30, trigger / 8, trigger, stop, 3).expect("kept");
         assert!(got.is_empty(), "page 6 is not cold now: {got:?}");
         assert!(lock_chunk_cache().pages.is_empty());
         assert_eq!(
-            reclaim_chunk(&e, 103, 30, 0, trigger, 3),
+            reclaim_chunk(&e, 103, 30, 0, trigger, stop, 3),
             None,
             "nothing kept"
         );
@@ -5616,7 +5753,7 @@ pub(crate) mod tests {
             c.frame = 103;
         }
         assert_eq!(
-            reclaim_chunk(&e, 103 + CHUNK_MAX_FRAMES + 1, 30, 0, trigger, 3),
+            reclaim_chunk(&e, 103 + CHUNK_MAX_FRAMES + 1, 30, 0, trigger, stop, 3),
             None
         );
         assert!(lock_chunk_cache().pages.is_empty());
@@ -5625,8 +5762,77 @@ pub(crate) mod tests {
             c.pages = vec![pg(0)].into();
             c.frame = 103;
         }
-        assert_eq!(reclaim_chunk(&e, 104, 30, 2 * trigger, trigger, 3), None);
+        assert_eq!(reclaim_chunk(&e, 104, 30, stop, trigger, stop, 3), None);
         assert!(lock_chunk_cache().pages.is_empty());
+    }
+
+    #[test]
+    fn vk_cpu_tight_vram_reclaim_hysteresis_and_headroom() {
+        const MB: u64 = 1 << 20;
+        let reserve = 128 * MB;
+        let max_pages = ((512 * MB) / PAGE) as usize;
+
+        // 16 GB+ (!tight, !pressure_drain): unchanged baseline behavior.
+        let p = reclaim_plan(reserve, max_pages, 30, 128, 64 * MB, false, false);
+        assert_eq!(p.trigger, 128 * MB);
+        assert_eq!(p.cap, 256 * MB);
+        assert_eq!(p.chunk, 128);
+        assert_eq!(p.min_bytes, 0);
+        assert_eq!(p.interval_ms, 250);
+
+        // Tight VRAM normal reclaim: 256 MiB headroom above reserve, 128 MiB min
+        // ask, calmer 500 ms interval when free list is 32..128 MiB.
+        let p = reclaim_plan(reserve, max_pages, 30, 128, 64 * MB, true, false);
+        assert_eq!(p.trigger, 128 * MB);
+        assert_eq!(p.cap, 384 * MB);
+        assert_eq!(p.min_bytes, 128 * MB);
+        assert_eq!(p.interval_ms, 500);
+        assert_eq!(p.chunk, 128);
+
+        // Tight VRAM pressure drain with healthy free list (>= 128 MiB):
+        // cap > trigger (256 MiB hysteresis band), 1000 ms interval, 128p chunk
+        // (no 512p mem_before spikes!).
+        let p = reclaim_plan(reserve, max_pages, 30, 128, 200 * MB, true, true);
+        assert_eq!(p.trigger, 512 * MB);
+        assert_eq!(p.cap, 768 * MB);
+        assert_eq!(p.frames, 120);
+        assert_eq!(p.chunk, 128);
+        assert_eq!(p.interval_ms, 1000);
+
+        // Tight VRAM emergency (< 32 MiB free) under pressure drain: stays fast
+        // at 250 ms and caps chunk at 256p (still half of old 512p spike).
+        let p = reclaim_plan(reserve, max_pages, 30, 128, 16 * MB, true, true);
+        assert_eq!(p.interval_ms, 250);
+        assert_eq!(p.chunk, 256);
+        assert_eq!(p.frames, 30);
+
+        // Scan cooldowns under tight VRAM: healthy free list rests 1000 ms
+        // (or 2000 ms if scan found little), emergency <32 MiB stays 250 ms.
+        let batch_128m = ((128 * MB) / PAGE) as usize;
+        assert_eq!(
+            reclaim_scan_rest_ms(batch_128m, 4096, true, true, 200 * MB, reserve),
+            1000
+        );
+        assert_eq!(
+            reclaim_scan_rest_ms(64, 4096, true, true, 200 * MB, reserve),
+            2000
+        );
+        assert_eq!(
+            reclaim_scan_rest_ms(batch_128m, 4096, true, true, 64 * MB, reserve),
+            1000
+        );
+        assert_eq!(
+            reclaim_scan_rest_ms(1200, 4096, true, true, 64 * MB, reserve),
+            500
+        );
+        assert_eq!(
+            reclaim_scan_rest_ms(batch_128m, 4096, true, true, 16 * MB, reserve),
+            250
+        );
+        assert_eq!(
+            reclaim_scan_rest_ms(batch_128m, 4096, true, false, 200 * MB, reserve),
+            250
+        );
     }
 
     /// `mem::sparse::hold` through the release: a dropped section's zero bind

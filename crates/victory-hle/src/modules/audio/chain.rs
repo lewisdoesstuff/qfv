@@ -30,6 +30,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Whether the cache is used now (the wave's switch; it flips by lap).
 pub(crate) fn opt() -> bool {
@@ -127,8 +128,14 @@ const GIB: u64 = 1 << 30;
 const MIB: usize = 1 << 20;
 const LOW_FREE_BYTES: u64 = 4 * GIB;
 const RECOVER_FREE_BYTES: u64 = 5 * GIB;
+/// Critical low-RAM hysteresis for 16 GB PCs: trim APU/XMA caches down to a
+/// quarter of their baseline (64 MiB / 32 MiB) below 1.5 GiB available RAM,
+/// and recover above 2.5 GiB.
+const CRITICAL_LOW_FREE_BYTES: u64 = 1536 * (MIB as u64);
+const CRITICAL_RECOVER_FREE_BYTES: u64 = 2560 * (MIB as u64);
 const TRIM_STEP_BYTES: usize = 64 * MIB;
-const MEM_CHECK_INTERVAL_OFFERS: u64 = 2048;
+const MEM_CHECK_INTERVAL_OFFERS: u64 = 256;
+const MEM_CHECK_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
 fn scaled_default_mb(base_mb: usize, total_phys_bytes: u64) -> usize {
     if total_phys_bytes >= 60 * GIB {
@@ -139,6 +146,63 @@ fn scaled_default_mb(base_mb: usize, total_phys_bytes: u64) -> usize {
         base_mb.saturating_mul(3) / 2
     } else {
         base_mb
+    }
+}
+
+/// Floor cap (in MiB) under critical low-RAM pressure (< 1.5 GiB free):
+/// a quarter of the baseline (64 MiB for APU 256 MiB, 32 MiB for XMA 128 MiB).
+fn critical_floor_mb(base_mb: usize, max_mb: usize) -> usize {
+    if max_mb == 0 {
+        0
+    } else {
+        (base_mb / 4).max(1).min(max_mb)
+    }
+}
+
+/// Next cache cap (bytes) given current cap, high-RAM ceiling `max_cap`,
+/// normal baseline `base_cap`, critical low-RAM floor `critical_cap`, and
+/// live available physical RAM `avail_bytes`.
+fn target_cap_for_memory(
+    cur_cap: usize,
+    max_cap: usize,
+    base_cap: usize,
+    critical_cap: usize,
+    avail_bytes: u64,
+) -> usize {
+    if max_cap <= critical_cap {
+        return cur_cap;
+    }
+    if avail_bytes < CRITICAL_LOW_FREE_BYTES {
+        critical_cap
+    } else if avail_bytes < CRITICAL_RECOVER_FREE_BYTES {
+        // Hysteresis between 1.5 and 2.5 GiB: never grow back from critical,
+        // while still stepping down above `base_cap` on 24/32 GB+ systems.
+        if cur_cap > base_cap {
+            cur_cap.saturating_sub(TRIM_STEP_BYTES).max(base_cap)
+        } else {
+            cur_cap
+        }
+    } else if avail_bytes < LOW_FREE_BYTES {
+        // Between 2.5 and 4 GiB: recover from critical up to `base_cap`, or
+        // step down from `max_cap` toward `base_cap`.
+        if cur_cap < base_cap {
+            cur_cap.saturating_add(TRIM_STEP_BYTES).min(base_cap)
+        } else if cur_cap > base_cap {
+            cur_cap.saturating_sub(TRIM_STEP_BYTES).max(base_cap)
+        } else {
+            cur_cap
+        }
+    } else if avail_bytes < RECOVER_FREE_BYTES {
+        // Hysteresis between 4 and 5 GiB: recover up to `base_cap` if below it,
+        // otherwise stay put.
+        if cur_cap < base_cap {
+            cur_cap.saturating_add(TRIM_STEP_BYTES).min(base_cap)
+        } else {
+            cur_cap
+        }
+    } else {
+        // >= 5 GiB free: recover smoothly up to `max_cap`.
+        cur_cap.saturating_add(TRIM_STEP_BYTES).min(max_cap)
     }
 }
 
@@ -160,13 +224,89 @@ fn phys_memory() -> Option<(u64, u64)> {
 struct Inner<T> {
     cap: usize,
     max_cap: usize,
-    min_cap: usize,
+    base_cap: usize,
+    critical_cap: usize,
     offers_since_check: u64,
+    last_mem_check: Option<Instant>,
     map: HashMap<u128, Entry<T>, Keyed>,
     clock: VecDeque<u128>,
     bytes: usize,
     seen: HashSet<u64, Keyed>,
     seen_old: HashSet<u64, Keyed>,
+}
+
+impl<T: Copy> Inner<T> {
+    fn evict_to_cap(&mut self, retired: &mut Vec<Arc<[T]>>) -> usize {
+        let before = self.bytes;
+        while self.bytes > self.cap {
+            let Some(old) = self.clock.pop_front() else {
+                break;
+            };
+            match self.map.get_mut(&old) {
+                Some(e) if e.used => {
+                    e.used = false;
+                    self.clock.push_back(old);
+                }
+                Some(_) => {
+                    if let Some(e) = self.map.remove(&old) {
+                        self.bytes -= size_of_val(&*e.data);
+                        retired.push(e.data);
+                    }
+                }
+                None => {}
+            }
+        }
+        before.saturating_sub(self.bytes)
+    }
+
+    fn adjust_for_memory(
+        &mut self,
+        cap_env: &'static str,
+        avail_bytes: u64,
+        retired: &mut Vec<Arc<[T]>>,
+    ) {
+        let next = target_cap_for_memory(
+            self.cap,
+            self.max_cap,
+            self.base_cap,
+            self.critical_cap,
+            avail_bytes,
+        );
+        if next == self.cap {
+            return;
+        }
+        let shrinking = next < self.cap;
+        self.cap = next;
+        if shrinking {
+            let freed = self.evict_to_cap(retired);
+            if freed > 0 {
+                tracing::info!(
+                    cache = cap_env,
+                    avail_mb = avail_bytes / (MIB as u64),
+                    new_cap_mb = self.cap / MIB,
+                    freed_mb = freed / MIB,
+                    "audio decode cache trimmed for low free physical RAM"
+                );
+            }
+        }
+    }
+
+    fn maybe_adjust_for_memory(&mut self, cap_env: &'static str, retired: &mut Vec<Arc<[T]>>) {
+        if self.max_cap <= self.critical_cap {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_mem_check
+            .is_some_and(|t| now.saturating_duration_since(t) < MEM_CHECK_MIN_INTERVAL)
+        {
+            return;
+        }
+        self.last_mem_check = Some(now);
+        if let Some((avail, _)) = phys_memory() {
+            self.adjust_for_memory(cap_env, avail, retired);
+        }
+    }
 }
 
 /// One decoder kind's cache (see the module's notes).
@@ -237,14 +377,20 @@ impl<T: Copy + 'static> Cache<T> {
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok());
             let mb = env_set.unwrap_or(auto_mb);
-            let min_mb = if self.ram_scaled && env_set.is_none() {
+            let base_mb = if self.ram_scaled && env_set.is_none() {
                 self.default_mb.min(mb)
+            } else {
+                mb
+            };
+            let critical_mb = if self.ram_scaled && env_set.is_none() {
+                critical_floor_mb(self.default_mb, mb)
             } else {
                 mb
             };
             tracing::info!(
                 cap_mb = mb,
-                min_mb,
+                base_mb,
+                critical_mb,
                 total_phys_gb = total_phys / GIB,
                 "audio decode cache ({}; VICTORY_W20B_BGCPU_OPT)",
                 self.cap_env
@@ -252,8 +398,10 @@ impl<T: Copy + 'static> Cache<T> {
             Inner {
                 cap: mb << 20,
                 max_cap: mb << 20,
-                min_cap: min_mb << 20,
+                base_cap: base_mb << 20,
+                critical_cap: critical_mb << 20,
                 offers_since_check: 0,
+                last_mem_check: None,
                 map: HashMap::default(),
                 clock: VecDeque::new(),
                 bytes: 0,
@@ -283,18 +431,14 @@ impl<T: Copy + 'static> Cache<T> {
     pub(crate) fn offer(&self, key: u128, data: &[T]) {
         self.misses.fetch_add(1, Relaxed);
         let size = size_of_val(data);
+        let mut retired = Vec::new();
         let admitted = self.with(|c| {
-            if c.max_cap > c.min_cap {
+            if c.max_cap > c.critical_cap {
                 c.offers_since_check = c.offers_since_check.wrapping_add(1);
                 if c.offers_since_check
                     .is_multiple_of(MEM_CHECK_INTERVAL_OFFERS)
-                    && let Some((avail, _)) = phys_memory()
                 {
-                    if avail < LOW_FREE_BYTES && c.cap > c.min_cap {
-                        c.cap = c.cap.saturating_sub(TRIM_STEP_BYTES).max(c.min_cap);
-                    } else if avail >= RECOVER_FREE_BYTES && c.cap < c.max_cap {
-                        c.cap = c.cap.saturating_add(TRIM_STEP_BYTES).min(c.max_cap);
-                    }
+                    c.maybe_adjust_for_memory(self.cap_env, &mut retired);
                 }
             }
             if size == 0 || size > c.cap {
@@ -323,25 +467,10 @@ impl<T: Copy + 'static> Cache<T> {
             );
             c.clock.push_back(key);
             c.bytes += size;
-            while c.bytes > c.cap {
-                let Some(old) = c.clock.pop_front() else {
-                    break;
-                };
-                match c.map.get_mut(&old) {
-                    Some(e) if e.used => {
-                        e.used = false;
-                        c.clock.push_back(old);
-                    }
-                    Some(_) => {
-                        if let Some(e) = c.map.remove(&old) {
-                            c.bytes -= size_of_val(&*e.data);
-                        }
-                    }
-                    None => {}
-                }
-            }
+            c.evict_to_cap(&mut retired);
             true
         });
+        drop(retired);
         if admitted {
             self.admitted.fetch_add(1, Relaxed);
         }
@@ -352,12 +481,18 @@ impl<T: Copy + 'static> Cache<T> {
     }
 
     pub(crate) fn take_stats(&self) -> Stats {
+        let mut retired = Vec::new();
+        let kept_mb = self.with(|c| {
+            c.maybe_adjust_for_memory(self.cap_env, &mut retired);
+            c.bytes as f64 / (1 << 20) as f64
+        });
+        drop(retired);
         Stats {
             hits: self.hits.swap(0, Relaxed),
             misses: self.misses.swap(0, Relaxed),
             admitted: self.admitted.swap(0, Relaxed),
             replayed: self.replayed.swap(0, Relaxed),
-            kept_mb: self.with(|c| c.bytes as f64 / (1 << 20) as f64),
+            kept_mb,
         }
     }
 }
@@ -539,5 +674,117 @@ mod tests {
         assert_eq!(scaled_default_mb(256, 32 * GIB), 512);
         assert_eq!(scaled_default_mb(256, 64 * GIB), 768);
         assert_eq!(scaled_default_mb(128, 32 * GIB), 256);
+        assert_eq!(critical_floor_mb(256, 256), 64);
+        assert_eq!(critical_floor_mb(128, 128), 32);
+        assert_eq!(critical_floor_mb(256, 0), 0);
+        assert_eq!(critical_floor_mb(1, 1), 1);
+    }
+
+    #[test]
+    fn low_ram_trim_hysteresis_16gb_and_32gb_and_env_override() {
+        let mb = |n: usize| n * MIB;
+        let gb_m = |mib: u64| mib * (MIB as u64);
+
+        // 16 GB PC APU cache: 256 MiB baseline, 64 MiB critical floor.
+        assert_eq!(
+            target_cap_for_memory(mb(256), mb(256), mb(256), mb(64), gb_m(2048)),
+            mb(256),
+            "above 1.5 GiB stays at 256 MiB"
+        );
+        assert_eq!(
+            target_cap_for_memory(mb(256), mb(256), mb(256), mb(64), gb_m(1400)),
+            mb(64),
+            "below 1.5 GiB drops straight to 64 MiB"
+        );
+        assert_eq!(
+            target_cap_for_memory(mb(64), mb(256), mb(256), mb(64), gb_m(2000)),
+            mb(64),
+            "hysteresis holds 64 MiB between 1.5 and 2.5 GiB"
+        );
+        assert_eq!(
+            target_cap_for_memory(mb(64), mb(256), mb(256), mb(64), gb_m(2600)),
+            mb(128),
+            "above 2.5 GiB steps back up toward 256 MiB"
+        );
+
+        // 16 GB PC XMA cache: 128 MiB -> 32 MiB -> recovers above 2.5 GiB.
+        assert_eq!(
+            target_cap_for_memory(mb(128), mb(128), mb(128), mb(32), gb_m(1000)),
+            mb(32)
+        );
+        assert_eq!(
+            target_cap_for_memory(mb(32), mb(128), mb(128), mb(32), gb_m(2400)),
+            mb(32)
+        );
+        assert_eq!(
+            target_cap_for_memory(mb(32), mb(128), mb(128), mb(32), gb_m(2600)),
+            mb(96)
+        );
+
+        // 32 GB PC APU cache: 512 MiB max, 256 MiB base, 64 MiB critical.
+        assert_eq!(
+            target_cap_for_memory(mb(512), mb(512), mb(256), mb(64), gb_m(3500)),
+            mb(448),
+            "< 4 GiB steps down toward 256 MiB"
+        );
+        assert_eq!(
+            target_cap_for_memory(mb(512), mb(512), mb(256), mb(64), gb_m(1200)),
+            mb(64),
+            "< 1.5 GiB drops to critical floor"
+        );
+        assert_eq!(
+            target_cap_for_memory(mb(64), mb(512), mb(256), mb(64), gb_m(3000)),
+            mb(128),
+            "2.5..4 GiB recovers toward base 256 MiB"
+        );
+        assert_eq!(
+            target_cap_for_memory(mb(256), mb(512), mb(256), mb(64), gb_m(4500)),
+            mb(256),
+            "4..5 GiB holds at base 256 MiB"
+        );
+        assert_eq!(
+            target_cap_for_memory(mb(256), mb(512), mb(256), mb(64), gb_m(5500)),
+            mb(320),
+            ">= 5 GiB recovers toward 512 MiB"
+        );
+
+        // Env override (max == base == critical): never trimmed even at 100 MiB free.
+        assert_eq!(
+            target_cap_for_memory(mb(100), mb(100), mb(100), mb(100), gb_m(100)),
+            mb(100)
+        );
+    }
+
+    #[test]
+    fn adjust_for_memory_evicts_cached_entries_immediately() {
+        let mut inner = Inner::<u8> {
+            cap: 4 * MIB,
+            max_cap: 4 * MIB,
+            base_cap: 4 * MIB,
+            critical_cap: MIB,
+            offers_since_check: 0,
+            last_mem_check: None,
+            map: HashMap::default(),
+            clock: VecDeque::new(),
+            bytes: 0,
+            seen: HashSet::default(),
+            seen_old: HashSet::default(),
+        };
+        for k in 1..=4u128 {
+            inner.map.insert(
+                k,
+                Entry {
+                    data: vec![k as u8; MIB].into(),
+                    used: false,
+                },
+            );
+            inner.clock.push_back(k);
+            inner.bytes += MIB;
+        }
+        let mut retired = Vec::new();
+        inner.adjust_for_memory("VICTORY_TEST", 512 * (MIB as u64), &mut retired);
+        assert_eq!(inner.cap, MIB);
+        assert_eq!(inner.bytes, MIB);
+        assert_eq!(retired.len(), 3);
     }
 }

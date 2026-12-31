@@ -329,6 +329,7 @@ pub(crate) fn role_of(name: &str) -> Option<(Role, bool)> {
     const HELPERS: &[&str] = &[
         "vk-rel-",
         "vk-par-",
+        "vk-texp-",
         "vk-ring-ww",
         "vk-arm",
         "vk-pipeline-urgent",
@@ -357,6 +358,11 @@ pub(crate) fn role_of(name: &str) -> Option<(Role, bool)> {
         "vk-submit-watch",
         "vk-reclaim-scan",
         "vk-ecl-stall",
+        "vk-sparse-spare",
+        "vk-staging",
+        "vk-spill-watch",
+        "vk-spirv-zip",
+        "victory-drvcache",
         "victory-stats",
         "victory-budget-sampler",
         "victory-threads",
@@ -461,9 +467,25 @@ pub(crate) fn plan(m: &Machine, mode: u8, helpers_home: bool) -> Plan {
     let fast = m.fast();
     let slower = all & !fast;
     if m.small() {
-        // Priorities only; the background on the slower cores if any.
+        // Under 16 logical processors we never reserve a core away from the
+        // title or narrow the title's own threads (the title needs 8-10 LPs).
+        // However, on 2-CCX 6-core chips (e.g. Ryzen 5 1600/2600/3600: two
+        // domains of >= 3 cores each), keeping hot submit + shared sync on the
+        // home CCX and background I/O (dstorage, mips, compile, logs) on the
+        // other CCX avoids cross-CCX L3 cache thrash without starving the title.
         p.mode = 1;
         p.fell_back = mode == 2;
+        if m.domains().len() >= 2 {
+            let hb = m.home_bits();
+            let hf = hb & fast;
+            let others = all & !hb & !m.bare();
+            if m.cores_in(hf).len() >= 3 && m.cores_in(others).len() >= 3 {
+                p.submit = keep(hf, all);
+                p.shared = keep(hf, all);
+                p.background = keep(others | m.bare(), all);
+                return p;
+            }
+        }
         p.background = keep(slower, all);
         return p;
     }
@@ -1322,13 +1344,24 @@ mod tests {
             assert!(v != 0 && v & !all == 0 && v != all, "{v:#x} of {all:#x}");
         }
         if let Some(s) = p.submit {
-            for v in [p.title, p.helpers, p.shared, p.background, p.host]
-                .into_iter()
-                .flatten()
-            {
-                assert_eq!(v & s, 0, "{} on the submit core", processors(v));
+            if m.small() {
+                // On small 2-CCX chips (e.g. 2x3c Ryzen 5 2600), submit and
+                // shared sync share the home CCX while background goes to the
+                // other CCX, and the title is never narrowed.
+                assert_eq!(p.title, None, "title must never be narrowed on small CPUs");
+                assert_eq!(p.shared, Some(s), "shared sync stays on submit's CCX");
+                if let Some(bg) = p.background {
+                    assert_eq!(bg & s, 0, "background must be off submit's CCX");
+                }
+            } else {
+                for v in [p.title, p.helpers, p.shared, p.background, p.host]
+                    .into_iter()
+                    .flatten()
+                {
+                    assert_eq!(v & s, 0, "{} on the submit core", processors(v));
+                }
+                assert_eq!(m.cores_in(s).len(), 1, "one whole core");
             }
-            assert_eq!(m.cores_in(s).len(), 1, "one whole core");
         }
     }
 
@@ -1603,9 +1636,45 @@ mod tests {
         // `HELPERS_HOME` narrows the helpers already: the same.
         let p = plan(&m, 1, true);
         assert_eq!(p.shared, p.helpers);
-        // Two small domains under 16 logical processors: left alone.
+        // Two small domains under 16 logical processors:
+        // - 2x2-core CCX (4c/8t): left alone so 2-core CCXs aren't cramped.
         let m = machine(4, 2, |_| 0, |c| usize::from(c >= 2), &[8 * MB, 8 * MB]);
+        assert_eq!(placed(&m, 1, false), strs(["-"; 5]));
         assert_eq!(plan(&m, 1, false).shared, None);
+        // - 2x3-core CCX (Ryzen 5 2600, 6c/12t): hot submit + shared sync on
+        //   CCX0 (0-5), background I/O on CCX1 (6-11), title & helpers across
+        //   all 12 LPs so the game is never starved on 3 cores.
+        let m = machine(6, 2, |_| 0, |c| usize::from(c >= 3), &[8 * MB, 8 * MB]);
+        assert!(m.small());
+        assert_eq!(m.home(), Some(0));
+        assert_eq!(placed(&m, 1, false), strs(["0-5", "-", "-", "6-11", "-"]));
+        let p = plan(&m, 1, false);
+        assert_eq!(p.shared.map(processors).as_deref(), Some("0-5"));
+        assert!(p.raise);
+        // Mode 2 still falls back to mode 1 on 2x3c (never pins title to 3 cores).
+        let p2 = plan(&m, 2, false);
+        assert_eq!((p2.mode, p2.fell_back, p2.title), (1, true, None));
+        assert_eq!(placed(&m, 2, false), placed(&m, 1, false));
+        // Topology published for 2600 sizes Sync=3 (home CCX), bg_lps=6 (CCX1),
+        // DstorageWorkers=6, Compile=4.
+        let t = shape(&m, 0);
+        assert_eq!(t, topo(12, 6, 3, 2, false, 6));
+        assert_eq!(
+            victory_mem::cpu::compute(&t, victory_mem::cpu::Pool::Sync),
+            3
+        );
+        assert_eq!(
+            victory_mem::cpu::compute(&t, victory_mem::cpu::Pool::SyncJoin),
+            2
+        );
+        assert_eq!(
+            victory_mem::cpu::compute(&t, victory_mem::cpu::Pool::DstorageWorkers),
+            6
+        );
+        assert_eq!(
+            victory_mem::cpu::compute(&t, victory_mem::cpu::Pool::Compile),
+            4
+        );
     }
 
     #[test]
@@ -1618,6 +1687,7 @@ mod tests {
         assert_eq!(role_of("vk-heap-sync-1"), Some((Role::SharedHelper, true)));
         assert_eq!(role_of("vk-sync-join-4"), Some((Role::SharedHelper, false)));
         assert_eq!(role_of("vk-rel-0"), Some((Role::Helper, false)));
+        assert_eq!(role_of("vk-texp-0"), Some((Role::Helper, false)));
         assert_eq!(role_of("vk-pipeline-urgent"), Some((Role::Helper, false)));
         assert_eq!(role_of("vk-pipeline-3"), Some((Role::Background, false)));
         assert_eq!(role_of("dstorage 11"), Some((Role::Background, false)));
@@ -1628,6 +1698,11 @@ mod tests {
         assert_eq!(role_of("vk-mips"), Some((Role::Background, false)));
         assert_eq!(role_of("vk-texback"), Some((Role::Background, false)));
         assert_eq!(role_of("vk-arena-reset"), Some((Role::Background, false)));
+        assert_eq!(role_of("vk-sparse-spare"), Some((Role::Background, false)));
+        assert_eq!(role_of("vk-staging"), Some((Role::Background, false)));
+        assert_eq!(role_of("vk-spill-watch"), Some((Role::Background, false)));
+        assert_eq!(role_of("vk-spirv-zip"), Some((Role::Background, false)));
+        assert_eq!(role_of("victory-drvcache"), Some((Role::Background, false)));
         assert_eq!(role_of("victory apu 2"), Some((Role::Host, false)));
         assert_eq!(role_of("vk-pipe-watch"), Some((Role::Background, false)));
         for left in [

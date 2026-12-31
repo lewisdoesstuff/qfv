@@ -837,10 +837,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        // `VICTORY_DSTORAGE_WORKERS=n`: n workers (1-64) instead of one a
-        // logical processor of the background's (4 to 16: 12 on a
-        // 12-thread CPU; `victory_mem::cpu`), to measure whether more of
-        // them only contend.
+        // `VICTORY_DSTORAGE_WORKERS=n`: n workers (1-64) instead of the
+        // topology formula (capped to 4..=6 on <=12-LP CPUs to prevent
+        // 6-core oversubscription, `bg_lps` 4..=16 on 8c+; `victory_mem::cpu`).
         victory_gpu::init_cpu_topology();
         let workers = victory_mem::cpu::threads(victory_mem::cpu::Pool::DstorageWorkers);
         let started = (0..workers)
