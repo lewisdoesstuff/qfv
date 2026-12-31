@@ -179,6 +179,14 @@ pub(super) struct Known<'a> {
     ring: (u32, u32),
 }
 
+/// `VICTORY_VK_ARCH_A_PREFETCH` (on; `=0` off): look ahead in [`Known::owned`]
+/// and prefetch the next non-texture entry lane's `dict_state` and `dict_use`
+/// lines while validating the current entry.
+#[inline]
+pub(super) fn prefetch_on() -> bool {
+    crate::toggled!("VICTORY_VK_ARCH_A_PREFETCH", on)
+}
+
 impl<'a> Known<'a> {
     pub(super) fn new(cx: Cx<'_>, w: &Writer<'_>, x: &'a XCore, ring: (u32, u32)) -> Self {
         Known {
@@ -189,6 +197,38 @@ impl<'a> Known<'a> {
             v5: cx.v5,
             ring,
         }
+    }
+
+    /// Prefetch `dict_state` and `dict_use` for the next non-texture entry
+    /// lane still set in `left` (hides L3/DRAM latency across dense descriptor
+    /// pages without changing ownership or lock ordering).
+    #[inline(always)]
+    fn prefetch_next(&self, recs: &[[u8; 32]], lane0: u32, half: u32, left: u64, textures: u64) {
+        #[cfg(target_arch = "x86_64")]
+        if left != 0 {
+            let next_bit = left.trailing_zeros();
+            if textures >> next_bit & 1 == 0 {
+                let next_lane = half * 64 + next_bit;
+                let key = key_at(&recs[(next_lane - lane0) as usize]);
+                let i = key as u32 as usize;
+                let generation = (key >> 32) as u32;
+                if i < img::placed::OWN_BASE {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    // SAFETY: `i < OWN_BASE` guarantees valid bounds for `dict_state`
+                    // and `dict_use`, and `_mm_prefetch` is a non-faulting hint.
+                    unsafe {
+                        if let Some(st) = self.x.dict_state.get(i) {
+                            _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(st).cast());
+                        }
+                        if let Some(du) = self.x.dict_use.get(i * 2 + (generation & 1) as usize) {
+                            _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(du).cast());
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (recs, lane0, half, left, textures);
     }
 
     /// Of `lanes` (a word of the group whose first slot is `slot`: the card's
@@ -210,10 +250,14 @@ impl<'a> Known<'a> {
         tally: &mut Tally,
     ) -> u64 {
         let first = slot + half * 64;
+        let prefetch = prefetch_on();
         let (mut left, mut done, mut images) = (lanes, 0u64, 0u64);
         while left != 0 {
             let bit = left.trailing_zeros();
             left &= left - 1;
+            if prefetch {
+                self.prefetch_next(recs, lane0, half, left, textures);
+            }
             let lane = half * 64 + bit;
             let key = key_at(&recs[(lane - lane0) as usize]);
             let s = first + bit;

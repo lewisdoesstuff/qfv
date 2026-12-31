@@ -173,7 +173,7 @@ pub(crate) struct Side {
     /// (`Recorder::crumbs_on`) or `victory_vk::list::card_time`. (Both are of the
     /// process; they were asked at every bind.)
     pub(super) tagged: bool,
-    pub(super) cmp_pipes: PipeCache<usize>,
+    pub(super) cmp_pipes: PipeCache<usize, CMP_CACHE>,
     /// Wave 12B: per stage of pipeline `.0` (its `VkPso::stages` order), the
     /// index of its shader among `shaders_of` (`u8::MAX`: none), found when
     /// the pipeline changes and not at every bind (with `opt`).
