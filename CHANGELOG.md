@@ -2,6 +2,23 @@
 
 All notable changes to QFV are documented in this file.
 
+## v0.5.1 — 2026-12-31
+
+Bugfix and low-spec polish release fixing `hybrid_geom` page-reuse vertex/texture corruption, 1440p DLSS Frame Generation HUD flicker, DLSS Ray Reconstruction rain puddle graininess, Series S loading screen clamping, and 8 GB / 16 GB / 6-core Ryzen performance.
+
+### Stability & Visual Fixes
+- **Fixed `hybrid_geom` page-reuse corruption (stretched car vertices, garbled vehicle-scan/UI/phone textures):** properly drops recycled slab pages from `victory_mem::Engine`, enforces GPU epoch quarantine before reuse, invalidates GPU caches, and validates `page_count_map` before recycling.
+- **Fixed 1440p Series X DLSS Frame Generation HUD flicker:** picks up and blits the scaled 4K UI layer on non-native output resolutions so HUD compositing runs cleanly on top of FG frames.
+- **Fixed DLSS-RR + Beer RR (`VICTORY_DLSS_RR_RAW=1`) grainy rain puddles & wet-ground reflections:** snapshots full-res `R32_SFLOAT` specular hit distance (`hit_fresh` 0 → 100% of steady frames), re-copies post-weathering G-buffer `RT0..2` right before the reflection pass (`VICTORY_RR_CAPTURE_AT_REFLECT`), and suppresses `F_LUMA` current-color bias under Beer RR raw traces (`VICTORY_RR_NO_LUMA_BIAS`).
+- **Fixed Series S / tight-VRAM low-resolution loading screens:** whole-loaded textures now default unclamped (`loaded_mips_max_dim = 0`) even on 8 GB GPUs.
+
+### Low-Spec & 6-Core / 8 GB VRAM Optimizations
+- **Tight-VRAM sparse reclaim hysteresis:** adds a `256 MiB` headroom band, `128 MiB` minimum reclaim ask, scan cooldown pacing, and `128`-page chunk cap on `<=13 GiB` GPUs to stop per-frame reclaim thrashing.
+- **Low-RAM audio cache trim:** trims Opus/XMA decode caches down to `64 / 32 MiB` when free system RAM drops below `1.5 GiB` (with `1.5–2.5 GiB` hysteresis).
+- **6-core DirectStorage & 2-CCX placement:** caps `dstorage` workers to `6` on `<=6c/12t` CPUs and adds 2×3c CCX-aware thread placement for Ryzen 5 1600/2600/3600 systems.
+
+> **Upgrade note:** No shader cache wipe or full rewarm required from `v0.5.0`.
+
 ## v0.5.0 — 2026-12-31
 
 Hybrid No-UMA memory architecture cutting RAM usage by **2.7–4.4 GB** and OS hard page faults by **97–99%**, dynamic RAM-aware host cache & cushion sizing, EngineHook/PengVIn/uProf CPU optimizations, zero-rewarm Vulkan RT & hot-shader improvements, and visual/video fixes.
