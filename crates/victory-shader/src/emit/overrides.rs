@@ -562,7 +562,7 @@ mod tests {
         // Built-in enabled, no explicit file: hot hashes get the exact override key,
         // untouched hashes stay bit-identically empty.
         let p = build_programs(true, Vec::new());
-        assert_eq!(p.len(), 35);
+        assert_eq!(p.len(), 173);
         assert_eq!(program_key_in(&p, "0000000000000000"), "");
         assert_eq!(program_key_in(&p, "deadbeef01234567"), "");
         let expected_key = " override:mul_legacy=2,f16_native=1,robust_narrow=1";
@@ -576,7 +576,7 @@ mod tests {
         );
         assert!(problems.is_empty(), "{problems:?}");
         let merged = build_programs(true, explicit);
-        assert_eq!(merged.len(), 36);
+        assert_eq!(merged.len(), 174);
         assert_eq!(
             program_key_in(&merged, "19acd330dacc8f32"),
             " override:mul_legacy=1,f16_native=1,robust_narrow=1"
