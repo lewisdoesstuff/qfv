@@ -1078,7 +1078,12 @@ fn rr_device_made(sl: &Sl, dev: &victory_vk::device::Device, ai: &abi::AdapterIn
                 "DLSS RR ready: Ray Reconstruction takes the upscalings it has guides for (VICTORY_DLSS_RR)"
             );
         }
-        Err(why) => tracing::warn!("DLSS RR off: {why}; SR runs"),
+        Err(why) => {
+            tracing::warn!("DLSS RR off: {why}; SR runs");
+            if let Some(cb) = RR_STAND_DOWN.get() {
+                cb(false);
+            }
+        }
     }
 }
 
@@ -1209,12 +1214,31 @@ pub fn set_sr_preset_live(preset: u32) {
     DLSS_LIVE_PRESET.store(preset, Relaxed);
 }
 
+/// Whether DLSS Ray Reconstruction was requested and accepted at `init()`
+/// (before the Vulkan device is created, for boot-time loader patches such
+/// as Beer raw reflections). If `device_made()` later fails to load RR's
+/// functions, the [`on_rr_stand_down`] callback is invoked with `false`.
+pub fn rr_planned() -> bool {
+    PLAN.get().is_some_and(|p| p.asked.dlss && p.asked.rr)
+}
+
 pub fn rr_ready() -> bool {
     RR_READY.load(Relaxed)
 }
 
+/// Optional callback invoked when DLSS RR stands down (`false`) or is
+/// re-enabled live (`true`), used by Beer raw reflections to toggle stubs.
+static RR_STAND_DOWN: OnceLock<fn(bool)> = OnceLock::new();
+
+pub fn on_rr_stand_down(cb: fn(bool)) {
+    let _ = RR_STAND_DOWN.set(cb);
+}
+
 pub fn set_rr_live_enabled(on: bool) {
     RR_LIVE_STATE.store(if on { 2 } else { 1 }, Relaxed);
+    if let Some(cb) = RR_STAND_DOWN.get() {
+        cb(on);
+    }
     rr_retry();
 }
 
@@ -1539,6 +1563,9 @@ pub(crate) fn turn(up: &Upscale, want: switch::Want) -> (switch::Go, Option<std:
 /// `freed`: what SR would have given back.
 fn refuse_rr(why: switch::Refused, need: u64, freed: u64, card: Option<victory_mem::Budget>) {
     RR_REFUSED.store(true, Relaxed);
+    if let Some(cb) = RR_STAND_DOWN.get() {
+        cb(false);
+    }
     let card = card.unwrap_or_default();
     tracing::warn!(
         need_mb = need >> 20,

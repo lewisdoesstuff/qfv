@@ -306,6 +306,15 @@ fn rendering(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
             st.dlss_rr,
             |s| s.s.dlss_rr = !s.s.dlss_rr,
         ));
+        if st.dlss_rr {
+            rows.push(toggle_row(
+                "dlss-rr-raw",
+                "Raw RT reflections (Beer RR)",
+                app::RR_RAW_NOTE,
+                st.dlss_rr_raw,
+                |s| s.s.dlss_rr_raw = !s.s.dlss_rr_raw,
+            ));
+        }
         rows.push(setting(
             "dlss-fg-row",
             "DLSS Frame Generation",

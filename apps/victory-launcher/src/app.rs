@@ -1612,6 +1612,8 @@ pub const DLAA_NOTE: &str = "Native 100% scale. At 4K, overflows 16 GB VRAM over
 pub const RR_NOTE: &str =
     "Denoises and upscales in one pass. Falls back to Super Resolution where unsupported.";
 
+pub const RR_RAW_NOTE: &str = "Traces reflections at full render resolution without the title's spatial/temporal/SSR filter, for DLSS Ray Reconstruction to denoise directly (higher GPU and VRAM cost).";
+
 pub const RR_MISSING: &str =
     "Ray Reconstruction files are missing, so Super Resolution will be used.";
 pub const FG_MISSING: &str =

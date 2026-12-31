@@ -136,3 +136,5 @@ The weather, rain, season, and rain height range fixes are ported from [PengVIn]
 DirectStorage real-time ring FIFO scheduling with polled-status priority (`VICTORY_DSTORAGE_RING_FIFO`) and the sharded inflated-zlib RAM cache (`VICTORY_DSTORAGE_INFLATE_CACHE`) follow [VODKA](https://git.gtahub.st/skuzadev/vodka) (`e06be48`), LarpCity (`#3791`), and [Suspect](https://github.com/DKSus17/Suspect) (`a7c7a11`), all GPL-3.0-or-later.
 
 The auto-exposure histogram compute barrier (`VICTORY_VK_EXPOSURE_SUMS_BARRIER`), the `D16_S8` (format 118) depth-bias scaling (`VICTORY_D16_BIAS`), and the double-precision cull-area far corners (`VICTORY_FIX_CULL_AREA`) are adapted from [Bedrock](https://github.com/sanzaru-js/Bedrock) (GPL-3.0-or-later), which in turn ported them from Tequila v0.7.1, larp-more-better v0.8.1 / Beer, and PengVIn 0.3.2 (by joshdude), all GPL-3.0-or-later.
+
+Beer RR raw RT reflections (`VICTORY_DLSS_RR_RAW`) are ported from [Bedrock](https://github.com/sanzaru-js/Bedrock) (`420813ba6`, `crates/larp-hle/src/beer.rs`, GPL-3.0-or-later; originally `larp-more-better` v0.8.1, GPL-3.0-or-later).
