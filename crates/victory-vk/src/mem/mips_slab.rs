@@ -44,12 +44,22 @@ pub const MIPS_SLAB_SIZE: usize = 16 << 20;
 /// alignment, `gpu_detile` 4-byte word BDA loads, and 256-byte buffer alignment).
 pub const MIPS_BLOCK_ALIGN: usize = 4096;
 
-/// Empty slabs retained when host RAM is not under pressure (32 MiB).
-const IDLE_SLAB_FLOOR: usize = 2;
+/// Empty slabs retained when host RAM is not under pressure (64 MiB).
+const IDLE_SLAB_FLOOR: usize = 4;
 
 /// Minimum idle duration before an empty slab above [`IDLE_SLAB_FLOOR`] is
 /// freed back to Vulkan under normal memory conditions.
-const IDLE_SLAB_AGE: Duration = Duration::from_secs(10);
+const IDLE_SLAB_AGE: Duration = Duration::from_secs(15);
+
+/// Empty slabs retained even under host memory pressure (32 MiB) so active
+/// streaming never thrashes `VirtualAlloc2` + `vkImportMemoryHostPointerInfoEXT`.
+const PRESSED_SLAB_FLOOR: usize = 2;
+
+/// Minimum idle duration before freeing excess slabs under host memory pressure.
+const PRESSED_SLAB_AGE: Duration = Duration::from_secs(5);
+
+/// Minimum interval between `trim()` scans from `pool_service()`.
+const TRIM_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Backoff schedule after a `make_slab` failure so repeated `alloc()` calls
 /// never hammer Vulkan synchronously on title/streaming threads.
@@ -234,6 +244,8 @@ struct SlabCore<B> {
     consecutive_failures: u32,
     /// Cooldown deadline after a transient `make_slab` failure.
     backoff_until: Option<Instant>,
+    /// Last time `MipsSlabPool::trim` scanned for idle slabs.
+    last_trim: Option<Instant>,
 }
 
 impl<B> SlabCore<B> {
@@ -249,6 +261,7 @@ impl<B> SlabCore<B> {
             disabled: false,
             consecutive_failures: 0,
             backoff_until: None,
+            last_trim: None,
         }
     }
 
@@ -608,17 +621,28 @@ impl MipsSlabPool {
         debug_assert!(ok, "mips slab free of unknown block {block:?}");
     }
 
-    /// Frees completely empty slabs above the idle floor back to Vulkan.
-    /// Under host memory pressure (`staging::host_pressure()`), releases all
-    /// empty slabs immediately.
+    /// Frees completely empty slabs above the idle floor back to Vulkan,
+    /// rate-limited to [`TRIM_INTERVAL`] and always keeping a warm floor with
+    /// a non-zero idle age so active streaming never thrashes host-imported
+    /// slabs under `host_pressure()`.
     pub fn trim(&self) {
+        let now = Instant::now();
         let pressed = super::staging::host_pressure();
         let (floor, age) = if pressed {
-            (0, Duration::ZERO)
+            (PRESSED_SLAB_FLOOR, PRESSED_SLAB_AGE)
         } else {
             (IDLE_SLAB_FLOOR, IDLE_SLAB_AGE)
         };
-        let to_free = self.lock().take_trimmable(floor, age, Instant::now());
+        let to_free = {
+            let mut g = self.lock();
+            if g.last_trim
+                .is_some_and(|t| now.saturating_duration_since(t) < TRIM_INTERVAL)
+            {
+                return;
+            }
+            g.last_trim = Some(now);
+            g.take_trimmable(floor, age, now)
+        };
         for backing in to_free {
             self.free_slab(backing);
             self.slabs_freed.fetch_add(1, Ordering::Relaxed);
