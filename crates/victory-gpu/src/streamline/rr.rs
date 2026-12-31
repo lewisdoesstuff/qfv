@@ -35,6 +35,12 @@ pub const RAW_TRACE_PIXELS: [&str; 2] = ["b0b1393933688a5a", "791a92afb55bdaf6"]
 /// The raw trace camera view block: graphics root table 1, 96 dwords in.
 pub const RAW_TRACE_VIEW_TABLE: usize = 1;
 pub const RAW_TRACE_VIEW_DWORDS: u64 = 96;
+/// The raw trace specular hit-distance SRV (`R32_SFLOAT`, full render res,
+/// written by `CS_RayPrePass_Opaque` and bound at graphics root table 1 + 56
+/// dwords on `791a92afb55bdaf6` / `b0b1393933688a5a` — same slot as
+/// `CS_SpatialFilter_Std` `63381c3250b287fa`).
+pub const RAW_TRACE_HIT_TABLE: usize = 1;
+pub const RAW_TRACE_HIT_DWORDS: u64 = 56;
 /// The view block: compute root table 1, this many dwords in.
 pub const VIEW_TABLE: usize = 1;
 pub const VIEW_DWORDS: u64 = 152;
@@ -205,6 +211,19 @@ fn notes() -> std::sync::MutexGuard<'static, Notes> {
 static COPIES: AtomicU32 = AtomicU32::new(0);
 static HITS: AtomicU32 = AtomicU32::new(0);
 static EVALS: AtomicU32 = AtomicU32::new(0);
+/// Last frame on which the Beer RR drawn raw-reflection trace ran (`u64::MAX`: never).
+static RAW_TRACE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Records that Beer RR's drawn raw-reflection trace ran on `frame`.
+pub fn note_raw_trace(frame: u64) {
+    RAW_TRACE_FRAME.store(frame, Relaxed);
+}
+
+/// Whether Beer RR's drawn raw-reflection trace ran within the last 2 frames.
+pub fn raw_trace_recent(frame: u64) -> bool {
+    let last = RAW_TRACE_FRAME.load(Relaxed);
+    last != u64::MAX && frame.saturating_sub(last) <= 2
+}
 
 /// A counter's next number, never 0 (0 is "never" in the stamps).
 fn next(c: &AtomicU32) -> u32 {

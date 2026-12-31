@@ -22,7 +22,8 @@
 //! `observe_rr_dispatch`) and vodka (`skuza-oss/vodka`, GPL-3.0; `779af6e`,
 //! `08aa0a4`, `8c65543`: `rr/gbuffer.rs`).
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, Weak};
 
 use ash::vk;
 use ash::vk::Handle;
@@ -33,6 +34,62 @@ use super::{Phase, Side, Targets, copies::aspects_of, dlss};
 use crate::streamline::rr_images::{self, Img};
 use crate::streamline::{self as sl, Upscale, abi, plan, rr};
 use crate::vk_tex::TexImage;
+
+/// `VICTORY_RR_CAPTURE_AT_REFLECT` (default ON; `=0` off): re-copy tracked
+/// 6-RT G-buffer `RT0..2` once per frame right before the reflection pass so
+/// post-G-buffer deferred weathering/wetness UAV writes
+/// (`PS_TiledWeathering_WEATHERING_TILETYPE_ID_*`) reach DLSS-RR's guides.
+fn capture_at_reflect_on() -> bool {
+    crate::toggled!("VICTORY_RR_CAPTURE_AT_REFLECT", on)
+}
+
+/// `VICTORY_RR_NO_LUMA_BIAS` (default ON under Beer RR raw reflections, off
+/// otherwise; `=0`/`=1` override): suppresses `rr_prep`'s `F_LUMA` fallback so
+/// bright 1-spp reflections in wet puddles keep temporal history instead of
+/// receiving `BIAS_CURRENT_COLOR_HINT = 0.85`.
+fn no_luma_bias_on(frame: u64) -> bool {
+    match std::env::var("VICTORY_RR_NO_LUMA_BIAS").ok().as_deref() {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => rr::raw_trace_recent(frame),
+    }
+}
+
+/// Last 6-RT G-buffer pass's RT0..2 (weak holds so we never extend VRAM life).
+#[derive(Clone)]
+struct TrackedGb {
+    rts: [Weak<TexImage>; 3],
+    resources: [usize; 3],
+    extent: [u32; 2],
+    srgb: bool,
+    frame: u64,
+}
+
+static LAST_GB: Mutex<Option<TrackedGb>> = Mutex::new(None);
+
+fn note_tracked_gb(
+    rts: &[Arc<TexImage>; 3],
+    resources: [usize; 3],
+    extent: [u32; 2],
+    srgb: bool,
+    frame: u64,
+) {
+    *LAST_GB.lock().unwrap_or_else(|e| e.into_inner()) = Some(TrackedGb {
+        rts: [
+            Arc::downgrade(&rts[0]),
+            Arc::downgrade(&rts[1]),
+            Arc::downgrade(&rts[2]),
+        ],
+        resources,
+        extent,
+        srgb,
+        frame,
+    });
+}
+
+fn tracked_gb() -> Option<TrackedGb> {
+    LAST_GB.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// A G-buffer pass armed: its RT0..2 and their title resources, the size,
 /// whether RT0 is sRGB.
@@ -141,15 +198,19 @@ impl Side {
             return;
         }
         let extent = [t.notes[0].extent.0, t.notes[0].extent.1];
+        let rts = [colors[0].clone(), colors[1].clone(), colors[2].clone()];
+        let resources = [
+            t.notes[0].resource,
+            t.notes[1].resource,
+            t.notes[2].resource,
+        ];
+        let srgb = t.notes[0].dxgi == 29;
+        note_tracked_gb(&rts, resources, extent, srgb, crate::frame::current());
         let p = Pending {
-            rts: [colors[0].clone(), colors[1].clone(), colors[2].clone()],
-            resources: [
-                t.notes[0].resource,
-                t.notes[1].resource,
-                t.notes[2].resource,
-            ],
+            rts,
+            resources,
             extent,
-            srgb: t.notes[0].dxgi == 29,
+            srgb,
         };
         sl::once!(
             info,
@@ -310,6 +371,7 @@ impl Side {
             return;
         }
         let frame = crate::frame::current();
+        rr::note_raw_trace(frame);
         if let Some(v) = self.read_view_from(
             0,
             rr::RAW_TRACE_VIEW_TABLE,
@@ -322,6 +384,59 @@ impl Side {
                 crate::streamline::fg::note_view(v);
             }
         }
+        if capture_at_reflect_on() {
+            self.rr_copy_gb_at_reflect(frame, "drawn raw reflection trace");
+        }
+        static LAST_RAW_HIT_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        if LAST_RAW_HIT_FRAME.swap(frame, Relaxed) != frame {
+            self.flush_deferred();
+            if self.failed.is_none() && matches!(self.phase, Phase::Open(_)) {
+                self.rr_snapshot_hits_from(
+                    frame,
+                    0,
+                    rr::RAW_TRACE_HIT_TABLE,
+                    rr::RAW_TRACE_HIT_DWORDS,
+                );
+            }
+        }
+    }
+
+    /// Re-copies the tracked 6-RT G-buffer `RT0..2` once per frame right before
+    /// the reflection pass so post-G-buffer deferred weathering/wetness UAV
+    /// writes (`PS_TiledWeathering_WEATHERING_TILETYPE_ID_*`) are included in
+    /// DLSS-RR's albedo/roughness/normal guides.
+    fn rr_copy_gb_at_reflect(&mut self, frame: u64, source: &'static str) {
+        static LAST_GB_REFLECT_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        if LAST_GB_REFLECT_FRAME.swap(frame, Relaxed) == frame {
+            return;
+        }
+        let Some(gb) = tracked_gb() else {
+            return;
+        };
+        if frame.saturating_sub(gb.frame) > 1 {
+            return;
+        }
+        let (Some(r0), Some(r1), Some(r2)) = (
+            gb.rts[0].upgrade(),
+            gb.rts[1].upgrade(),
+            gb.rts[2].upgrade(),
+        ) else {
+            return;
+        };
+        self.flush_deferred();
+        sl::once!(
+            info,
+            source,
+            width = gb.extent[0],
+            height = gb.extent[1],
+            "DLSS RR: capturing post-weathering G-buffer RT0..2 at reflection pass"
+        );
+        self.record_gbuffer_copy(Pending {
+            rts: [r0, r1, r2],
+            resources: gb.resources,
+            extent: gb.extent,
+            srgb: gb.srgb,
+        });
     }
 
     /// At the reflections' resolve (`71883e40620a567a`): the camera of this
@@ -339,7 +454,10 @@ impl Side {
                 crate::streamline::fg::note_view(v);
             }
         }
-        self.rr_snapshot_hits(frame);
+        if capture_at_reflect_on() {
+            self.rr_copy_gb_at_reflect(frame, "reflections resolve");
+        }
+        self.rr_snapshot_hits_from(frame, 1, rr::HIT_TABLE, rr::HIT_DWORDS);
     }
 
     /// DLSS Frame Generation without RR: the reflections' camera only.
@@ -418,10 +536,12 @@ impl Side {
         out
     }
 
-    /// The hit-distance snapshot of [`Self::rr_on_reflections`].
-    fn rr_snapshot_hits(&mut self, frame: u64) {
+    /// The hit-distance snapshot of [`Self::rr_on_reflections`] (`kind=1`,
+    /// compute table 1 + 16) or [`Self::rr_on_draw`] (`kind=0`, graphics table
+    /// 1 + 56 under Beer RR).
+    fn rr_snapshot_hits_from(&mut self, frame: u64, kind: usize, table: usize, dwords: u64) {
         let b = self.b;
-        let Some(view) = self.rr_view_at(rr::HIT_TABLE, rr::HIT_DWORDS) else {
+        let Some(view) = self.rr_view_at_kind(kind, table, dwords) else {
             return;
         };
         let resource = view.resources()[0];
@@ -444,18 +564,23 @@ impl Side {
             return;
         }
         let extent = [src.desc.extent.width, src.desc.extent.height];
-        // The active region: table 0 + 1032 dwords, `[w, h]` as f32.
-        let active = match self.rr_view_at(rr::ACTIVE_TABLE, rr::ACTIVE_DWORDS) {
-            Some(crate::descriptor::View::Constant(addr, size)) if size >= 8 && addr != 0 => {
-                let mut wh = [0u8; 8];
-                crate::title_mem::read_into(addr as usize as *const u8, &mut wh).then(|| {
-                    [
-                        f32::from_le_bytes([wh[0], wh[1], wh[2], wh[3]]),
-                        f32::from_le_bytes([wh[4], wh[5], wh[6], wh[7]]),
-                    ]
-                })
+        // The active region: compute table 0 + 1032 dwords, `[w, h]` as f32
+        // (reflections resolve only; Beer RR raw trace covers full render res).
+        let active = if kind == 1 {
+            match self.rr_view_at(rr::ACTIVE_TABLE, rr::ACTIVE_DWORDS) {
+                Some(crate::descriptor::View::Constant(addr, size)) if size >= 8 && addr != 0 => {
+                    let mut wh = [0u8; 8];
+                    crate::title_mem::read_into(addr as usize as *const u8, &mut wh).then(|| {
+                        [
+                            f32::from_le_bytes([wh[0], wh[1], wh[2], wh[3]]),
+                            f32::from_le_bytes([wh[4], wh[5], wh[6], wh[7]]),
+                        ]
+                    })
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
         let integral = |v: f32, max: u32| {
             v.is_finite() && v >= 1.0 && (v - v.round()).abs() < 1e-3 && v.round() as u32 <= max
@@ -466,9 +591,12 @@ impl Side {
             }
             _ => {
                 // Tequila's fallback: a source of half the render size is
-                // all active.
+                // all active. Under Beer RR (`VICTORY_DLSS_RR_RAW=1`),
+                // reflections trace at full render size, so accept that too.
                 let render = rr::render_size();
-                if render.is_some_and(|r| r[0] == extent[0] * 2 && r[1] == extent[1] * 2) {
+                if render.is_some_and(|r| {
+                    r == extent || (r[0] == extent[0] * 2 && r[1] == extent[1] * 2)
+                }) {
                     extent
                 } else {
                     sl::once!(
@@ -713,7 +841,10 @@ impl Side {
                 flags |= guides::F_TRANSP_ALPHA;
             }
         }
-        if reactive_view.is_none() && transp_view.is_none() {
+        if reactive_view.is_none()
+            && transp_view.is_none()
+            && !no_luma_bias_on(crate::frame::current())
+        {
             flags |= guides::F_LUMA;
         }
         if cam.reset || hits.is_none() {
