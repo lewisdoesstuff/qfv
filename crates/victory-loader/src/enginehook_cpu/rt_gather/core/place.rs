@@ -195,6 +195,7 @@ pub fn near_test<M: Memory>(
         return false;
     }
     let kind = m.u8(entity + at::KIND);
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     if !(radius + margin >= distance) && kind != 0x1B && kind != 6 {
         return false;
     }

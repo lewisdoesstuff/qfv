@@ -21,14 +21,14 @@ use crate::resolution::Patched;
 use crate::spin_fixes::fnv1a;
 
 /// Context range verified by FNV-1a before patching the `cmpxchg16b` ring spin.
-pub const RING_CTX_START: usize = 0x4f2a_b0f;
-pub const RING_CTX_END: usize = 0x4f2a_b49;
+pub const RING_CTX_START: usize = 0x04f2_ab0f;
+pub const RING_CTX_END: usize = 0x04f2_ab49;
 pub const RING_CTX_FNV: u64 = 0x1906_f9dc_3962_1d6a;
 
 /// Exact 16-byte span overwritten with `jmp rel32` + 11 NOPs.
-pub const RING_SITE_RVA: usize = 0x4f2a_b2f;
-pub const RING_RETRY_RVA: usize = 0x4f2a_b0f;
-pub const RING_AFTER_RVA: usize = 0x4f2a_b3f;
+pub const RING_SITE_RVA: usize = 0x04f2_ab2f;
+pub const RING_RETRY_RVA: usize = 0x04f2_ab0f;
+pub const RING_AFTER_RVA: usize = 0x04f2_ab3f;
 pub const RING_SITE_BYTES: [u8; 16] = [
     0x48, 0x87, 0xf3, // xchg rbx, rsi
     0xf0, 0x48, 0x0f, 0xc7, 0x0f, // lock cmpxchg16b [rdi]

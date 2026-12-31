@@ -57,6 +57,7 @@ pub struct Seen {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Look {
     /// Not of this frame's scene, or nothing to do for it.
     Nothing,

@@ -151,10 +151,7 @@ pub fn prep<M: Memory, T: Title>(
     near: bool,
 ) -> Option<Prep> {
     let second = if e.kind9 {
-        match crate::enginehook_cpu::rt_gather::core::kind9::second_list(m, title, e) {
-            Some(list) => list,
-            None => return None,
-        }
+        crate::enginehook_cpu::rt_gather::core::kind9::second_list(m, title, e)?
     } else {
         0
     };

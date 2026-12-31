@@ -33,6 +33,7 @@ pub fn trunc_i64(x: f32) -> i64 {
 
 /// `cvttsd2si r64, x`.
 #[inline(always)]
+#[allow(clippy::excessive_precision)]
 pub fn trunc_i64_f64(x: f64) -> i64 {
     if x.is_nan() || x >= 9.223_372_036_854_775_8e18 || x < -9.223_372_036_854_775_8e18 {
         i64::MIN
@@ -77,10 +78,12 @@ pub fn fma(a: f32, b: f32, acc: f32) -> f32 {
         // SAFETY: guarded at install time by `is_x86_feature_detected!("fma")`;
         // matches hardware `vfmadd213ps` NaN bits even when compiled without
         // `-Ctarget-cpu=x86-64-v3`.
-        return unsafe { fmadd_ss(a, b, acc) };
+        unsafe { fmadd_ss(a, b, acc) }
     }
     #[cfg(not(target_arch = "x86_64"))]
-    a.mul_add(b, acc)
+    {
+        a.mul_add(b, acc)
+    }
 }
 
 /// Lane-wise helpers over four floats.

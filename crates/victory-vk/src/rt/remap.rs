@@ -1661,7 +1661,7 @@ mod tests {
         for (op, o) in &ops {
             if *op == OP_STORE && o.len() == 4 {
                 assert!(
-                    &o[2..] == &[MEM_ALIGNED, 4] || &o[2..] == &[MEM_ALIGNED, 16],
+                    o[2..] == [MEM_ALIGNED, 4] || o[2..] == [MEM_ALIGNED, 16],
                     "unexpected store memory access: {:?}",
                     &o[2..]
                 );

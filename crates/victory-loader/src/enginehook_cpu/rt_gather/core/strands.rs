@@ -138,6 +138,7 @@ pub fn strands<M: Memory>(
     if m.u8(s + at::MERGE) == 0 {
         return Some(apart);
     }
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     if !(head.v4e8 >= WIDE) && flags & 8 == 0 && !(distance * head.v4ec > size) {
         return Some(apart);
     }

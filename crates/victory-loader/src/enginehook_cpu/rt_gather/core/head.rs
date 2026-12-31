@@ -120,6 +120,7 @@ impl HeadRecords {
 }
 
 /// One clamped angle: `scale * degrees`, 0 when negative, at most 8.
+#[allow(clippy::if_same_then_else)]
 fn clamped(scale: f32, degrees: f32, scale_first: bool) -> f32 {
     // The two call sites multiply in opposite operand order; the product of
     // two floats does not depend on it, the NaN payload could: kept anyway.

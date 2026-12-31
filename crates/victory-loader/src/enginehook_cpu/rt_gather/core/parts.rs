@@ -105,6 +105,7 @@ pub fn parts<M: Memory>(
             };
             if taken {
                 // Too thin for the entity's reach: no instance at all.
+                #[allow(clippy::neg_cmp_op_on_partial_ord)]
                 if !(d2 * t > size * size) {
                     out.given += 1;
                     let level = if level == 0xFF { e.level } else { level.into() };

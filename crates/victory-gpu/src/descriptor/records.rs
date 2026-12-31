@@ -26,13 +26,12 @@ pub(super) unsafe fn store_record<const N: usize>(handle: u64, words: [u32; N]) 
             // SAFETY: the caller's.
             unsafe { (handle as *mut [u32; N]).write_unaligned(words) };
         });
-        return;
     }
     #[cfg(not(windows))]
-    // SAFETY: the caller's.
-    unsafe {
-        (handle as *mut [u32; N]).write_unaligned(words)
-    };
+    {
+        // SAFETY: the caller's.
+        unsafe { (handle as *mut [u32; N]).write_unaligned(words) };
+    }
 }
 
 pub(super) fn record(handle: u64, view: View) {

@@ -745,9 +745,7 @@ mod imp {
         let mut subpage = false;
         let mut already = false;
         let planned = with_book(|book| {
-            let Some((&head, block)) = book.live.range(..=addr).next_back() else {
-                return None;
-            };
+            let (&head, block) = book.live.range(..=addr).next_back()?;
             if block.class != Class::TxdStaging || block.kind != Kind::Chunk {
                 return None;
             }
@@ -763,11 +761,7 @@ mod imp {
                 subpage = true;
                 return None;
             }
-            let (ranges, decommit_bytes) = if let Some(live) = book.live.get_mut(&head) {
-                live.claim_decommit(first, last)
-            } else {
-                return None;
-            };
+            let (ranges, decommit_bytes) = book.live.get_mut(&head)?.claim_decommit(first, last);
             if decommit_bytes == 0 {
                 already = true;
                 return None;
@@ -959,16 +953,12 @@ mod imp {
         let mut gone = [(0usize, 0usize, false, Class::Objects, 0u64); page_count::MAX_ENTRIES - 1];
         let cut_res = with_book_settled(&whole_bases[..plan.whole_count], |book| {
             for e in &plan.whole[..plan.whole_count] {
-                let Some(b) = book.live.get(&e.base) else {
-                    return None;
-                };
+                let b = book.live.get(&e.base)?;
                 if b.kind != Kind::Chunk || pages(b.size) != pages(e.size) {
                     return None;
                 }
             }
-            let Some(cut_block) = book.live.get(&plan.cut.base) else {
-                return None;
-            };
+            let cut_block = book.live.get(&plan.cut.base)?;
             if cut_block.kind != Kind::Chunk || pages(cut_block.size) != pages(plan.cut.size) {
                 return None;
             }
@@ -1021,10 +1011,8 @@ mod imp {
     extern "system" fn heap_free_unowned_hook(pointer: usize, _returns: *const usize) {
         // Console free returns cleanly for pointers inside resource chunks
         // (e.g. an in-place `atArray` growing/resetting inside a Class-A chunk).
-        if INDEX.find(pointer).is_some() || GEOM_HOOKS.get().is_some_and(|h| (h.contains)(pointer))
-        {
-            return;
-        }
+        let _ = INDEX.find(pointer).is_some()
+            || GEOM_HOOKS.get().is_some_and(|h| (h.contains)(pointer));
     }
 
     fn heap_free_stub(release: usize, hook: usize, resume: usize) -> Vec<u8> {

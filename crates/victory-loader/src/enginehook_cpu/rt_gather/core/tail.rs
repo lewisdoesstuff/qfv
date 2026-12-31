@@ -235,6 +235,7 @@ pub fn cell_holds<M: Memory>(m: &M, s: u64, cell: u32, size: f32) -> u8 {
         return 0;
     }
     let held = m.f32(m.u64(s + at::CELL_TABLE) + u64::from(cell) * 8);
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     u8::from(!(size > held))
 }
 
