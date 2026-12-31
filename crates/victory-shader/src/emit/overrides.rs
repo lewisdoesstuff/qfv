@@ -8,10 +8,12 @@
 //! mul_legacy = "plain"     # "exact" | "plain" | "auto" (VICTORY_MUL_LEGACY's values)
 //! f16_native = true        # P2 for this program (VICTORY_SHADER_F16_NATIVE)
 //! waterfall_local = true   # P1 for this program (VICTORY_WAVE_WATERFALL_LOCAL)
+//! robust_narrow = true     # P3 for this program (VICTORY_VK_ROBUST_NARROW)
 //! ```
 //!
-//! An override wins over the switch for its program only. The file's content hash is part of
-//! [`super::translation_settings`] ([`settings_key`]), so a changed file is a new cache key.
+//! An override wins over the switch for its program only. Cache keys mix in
+//! [`program_key`] / [`container_key`] per program (empty when that program has no
+//! override), so editing one entry leaves every other shader's cache key bit-identical.
 //! Unknown keys and unreadable lines are said once on stderr and left out.
 
 use std::cell::Cell;
@@ -24,11 +26,35 @@ pub(crate) struct Override {
     pub mul_legacy: Option<u8>,
     pub f16_native: Option<bool>,
     pub waterfall_local: Option<bool>,
+    pub robust_narrow: Option<bool>,
 }
 
-/// The file as read: its content hash, and the overrides by hash prefix.
+impl Override {
+    /// Deterministic per-program cache-key suffix (empty when no field is set).
+    fn cache_key(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(m) = self.mul_legacy {
+            parts.push(format!("mul_legacy={m}"));
+        }
+        if let Some(f) = self.f16_native {
+            parts.push(format!("f16_native={}", u8::from(f)));
+        }
+        if let Some(w) = self.waterfall_local {
+            parts.push(format!("waterfall_local={}", u8::from(w)));
+        }
+        if let Some(r) = self.robust_narrow {
+            parts.push(format!("robust_narrow={}", u8::from(r)));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" override:{}", parts.join(","))
+        }
+    }
+}
+
+/// The file as read: the overrides by hash prefix.
 struct Loaded {
-    key: String,
     programs: Vec<(String, Override)>,
 }
 
@@ -42,7 +68,6 @@ fn loaded() -> Option<&'static Loaded> {
                 std::path::Path::new(&path).display()
             );
             return Some(Loaded {
-                key: "unreadable".into(),
                 programs: Vec::new(),
             });
         };
@@ -50,10 +75,7 @@ fn loaded() -> Option<&'static Loaded> {
         for p in &problems {
             eprintln!("victory-shader: VICTORY_SHADER_OVERRIDES: {p}");
         }
-        Some(Loaded {
-            key: blake3::hash(&bytes).to_hex()[..16].to_owned(),
-            programs,
-        })
+        Some(Loaded { programs })
     })
     .as_ref()
 }
@@ -112,6 +134,10 @@ pub(crate) fn parse(text: &str) -> (Vec<(String, Override)>, Vec<String>) {
                 o.waterfall_local = flag(value);
                 o.waterfall_local.is_some()
             }
+            "robust_narrow" => {
+                o.robust_narrow = flag(value);
+                o.robust_narrow.is_some()
+            }
             _ => false,
         };
         if !ok {
@@ -134,10 +160,34 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// ` overrides=<16 hex of the file's BLAKE3>` when the switch is set, else nothing (every
-/// other key unchanged).
-pub fn settings_key() -> String {
-    loaded().map_or(String::new(), |l| format!(" overrides={}", l.key))
+/// Per-program cache-key suffix for title hash `hash` (empty string `""` when that program
+/// has no override in `VICTORY_SHADER_OVERRIDES`, so untouched shaders keep their exact key).
+pub fn program_key(hash: &str) -> String {
+    let Some(l) = loaded().filter(|l| !l.programs.is_empty()) else {
+        return String::new();
+    };
+    program_key_in(&l.programs, hash)
+}
+
+/// Per-program cache-key suffix for raw console `container` bytes (empty string `""` when
+/// that program has no override in `VICTORY_SHADER_OVERRIDES`).
+pub fn container_key(container: &[u8]) -> String {
+    let Some(l) = loaded().filter(|l| !l.programs.is_empty()) else {
+        return String::new();
+    };
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    program_key_in(&l.programs, &hash)
+}
+
+/// Pure helper for [`program_key`] / [`container_key`] (used in unit tests).
+fn program_key_in(programs: &[(String, Override)], hash: &str) -> String {
+    let hash = hash.to_ascii_lowercase();
+    find(programs, &hash).map_or(String::new(), Override::cache_key)
+}
+
+/// Whether any loaded override enables `f16_native`.
+pub(crate) fn any_f16_native() -> bool {
+    loaded().is_some_and(|l| l.programs.iter().any(|(_, o)| o.f16_native == Some(true)))
 }
 
 thread_local! {
@@ -194,18 +244,48 @@ mod tests {
     fn overrides_parse_per_program_choices() {
         let (p, problems) = parse(
             "# hot programs\n[e4a9f58e3acfcf7b]\nmul_legacy = \"plain\" # A/B'd\n\
-             f16_native = true\n\n[191ECAED]\nwaterfall_local = 1\nwave = 32\n[nothex]\nx = 1\n",
+             f16_native = true\nrobust_narrow = true\n\n[191ECAED]\nwaterfall_local = 1\nwave = 32\n[nothex]\nx = 1\n",
         );
         assert_eq!(p.len(), 2, "{p:?}");
         assert_eq!(p[0].0, "e4a9f58e3acfcf7b");
         assert_eq!(p[0].1.mul_legacy, Some(2));
         assert_eq!(p[0].1.f16_native, Some(true));
+        assert_eq!(p[0].1.robust_narrow, Some(true));
         assert_eq!(p[1].0, "191ecaed");
         assert_eq!(p[1].1.waterfall_local, Some(true));
+        assert_eq!(p[1].1.robust_narrow, None);
         // `wave` is not a choice here, and a bad header is said
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(find(&p, "191ecaed66eea3b1").is_some());
         assert!(find(&p, "0000000000000000").is_none());
+    }
+
+    #[test]
+    fn overrides_program_key_is_empty_for_untouched_and_distinct_for_overridden() {
+        let (p, problems) = parse(
+            "[e4a9f58e3acfcf7b]\nmul_legacy = \"plain\"\nf16_native = true\n\n\
+             [191ecaed]\nrobust_narrow = true\n\n\
+             [deadbeef]\n",
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        // Untouched program: exact empty string, identical to no overrides file.
+        assert_eq!(program_key_in(&p, "0000000000000000"), "");
+        assert_eq!(
+            program_key_in(&p, "0000000000000000"),
+            program_key_in(&[], "0000000000000000")
+        );
+        // Empty section: also empty string.
+        assert_eq!(program_key_in(&p, "deadbeef01234567"), "");
+        // Overridden programs: distinct non-empty keys.
+        let k1 = program_key_in(&p, "e4a9f58e3acfcf7b");
+        let k2 = program_key_in(&p, "191ecaed66eea3b1");
+        assert!(!k1.is_empty());
+        assert!(!k2.is_empty());
+        assert_ne!(k1, k2);
+        // Changing one field changes only that program's key.
+        let (p2, _) = parse("[e4a9f58e3acfcf7b]\nmul_legacy = \"exact\"\nf16_native = true\n");
+        assert_ne!(program_key_in(&p2, "e4a9f58e3acfcf7b"), k1);
+        assert_eq!(program_key_in(&p2, "0000000000000000"), "");
     }
 
     #[test]

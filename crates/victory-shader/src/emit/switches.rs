@@ -287,7 +287,7 @@ pub fn translation_settings() -> String {
         " hw-rt-min-t=1"
     } else {
         ""
-    } + &overrides::settings_key()
+    }
         // On by default, so unset keys apart from before; `=0` adds nothing.
         + lower::class_slice::settings_key()
         + bitcode::legacy::settings_key()

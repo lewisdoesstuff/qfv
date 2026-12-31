@@ -183,12 +183,27 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
+/// Mixes this container's per-program override key into `build`. Returns `*build`
+/// bit-identically when the program has no override in `VICTORY_SHADER_OVERRIDES`.
+fn program_build(build: &[u8; 32], container: &[u8]) -> [u8; 32] {
+    let ov = victory_shader::emit::overrides::container_key(container);
+    if ov.is_empty() {
+        return *build;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(build);
+    h.update(&(ov.len() as u64).to_le_bytes());
+    h.update(ov.as_bytes());
+    *h.finalize().as_bytes()
+}
+
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    let build = program_build(build, container);
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,

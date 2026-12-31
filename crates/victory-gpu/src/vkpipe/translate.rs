@@ -117,13 +117,28 @@ pub(super) fn convert(
     // stage it changes goes by another key, and the cache keeps the
     // emitter's SPIR-V under this one.
     let simplify = victory_vk::shader::guard_simplify::enabled();
-    let key_of = |rev: &str| match source {
-        Source::Title {
-            program: Some(program),
-            ..
-        } => Key::of_program(program, stage, root, target, rev),
-        Source::Title { dxil, .. } => Key::new(dxil, stage, root, target, rev),
-        Source::Rect { vs, ps } => Key::new(&rect_key_program(vs, ps), stage, root, target, rev),
+    let ov = match source {
+        Source::Title { container, .. } => {
+            victory_shader::emit::overrides::container_key(container)
+        }
+        Source::Rect { .. } => String::new(),
+    };
+    let key_of = |rev: &str| {
+        let rev = if ov.is_empty() {
+            std::borrow::Cow::Borrowed(rev)
+        } else {
+            std::borrow::Cow::Owned(format!("{rev}{ov}"))
+        };
+        match source {
+            Source::Title {
+                program: Some(program),
+                ..
+            } => Key::of_program(program, stage, root, target, &rev),
+            Source::Title { dxil, .. } => Key::new(dxil, stage, root, target, &rev),
+            Source::Rect { vs, ps } => {
+                Key::new(&rect_key_program(vs, ps), stage, root, target, &rev)
+            }
+        }
     };
     // The emitter's key to the stage and the key it goes by.
     type Interned = HashMap<[u8; 32], (Weak<Spirv>, [u8; 32])>;

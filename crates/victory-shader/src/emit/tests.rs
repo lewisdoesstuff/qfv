@@ -45,8 +45,6 @@ fn every_translation_switch_is_in_the_cache_key() {
         "VICTORY_HW_RT_LIFT",
         // ` hw-rt-min-t=1` when on with lifting (`hw_rt_min_t`).
         "VICTORY_HWRT_MIN_T",
-        // T3.4 P4: ` overrides=<hash of the file>` (`overrides::settings_key`).
-        "VICTORY_SHADER_OVERRIDES",
         // Wave 13B: ` nan-scrub=1` when on (`lower::nan_scrub::settings_key`).
         "VICTORY_SHADER_NAN_SCRUB",
         // Wave 21A: ` fctrl=<mask>` when not the default (`emit_spirv::options_key`).
@@ -77,6 +75,8 @@ fn every_translation_switch_is_in_the_cache_key() {
         "VICTORY_HW_RT_WHY",
         "VICTORY_CFG_DUMP_DIR",
         "VICTORY_SHADER_CENSUS",
+        // T3.4 P4: keyed per program (`overrides::program_key` / `container_key`), never global.
+        "VICTORY_SHADER_OVERRIDES",
         "VICTORY_TRANSLATOR_FINGERPRINT",
         // Read by tests only (`pair_turns_tests.rs`).
         "VICTORY_TURNS_DIFF_LIST",

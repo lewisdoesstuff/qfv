@@ -133,7 +133,7 @@ mod nan_scrub_tests;
 mod pair_turns_tests;
 // T3.4 P4: per-program overrides (`VICTORY_SHADER_OVERRIDES`).
 pub(crate) mod kept;
-pub(crate) mod overrides;
+pub mod overrides;
 mod own_bits;
 #[cfg(test)]
 mod point_round_tests;
