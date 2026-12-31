@@ -65,12 +65,44 @@ const PAGES_4K_PER_SLAB: usize = SLAB_SIZE / PAGE_4K; // 262_144
 const PAGES_64K_PER_SLAB: usize = SLAB_SIZE / PAGE_64K; // 16_384
 const BITMAP_WORDS: usize = PAGES_4K_PER_SLAB / 64; // 4_096
 const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
 const HYDRATE_SHARDS: usize = 64;
 const SLOTS_64K_WORDS: usize = PAGES_64K_PER_SLAB / 64; // 256 (2 KiB/slab)
 const SWEEP_BATCH: usize = 512;
 const SWEEP_INTERVAL_MS: u64 = 10;
 const TRIM_INTERVAL_MS: u64 = 250;
-const DEFAULT_CACHE_MB: usize = 64;
+const MIN_CACHE_MB: usize = 64;
+const MAX_CACHE_MB: usize = 2048;
+const LOW_FREE_BYTES: u64 = 4 * GIB;
+const RECOVER_FREE_BYTES: u64 = 5 * GIB;
+const TRIM_STEP_PAGES: u64 = (64 * MIB) / PAGE_64K as u64;
+
+/// Chooses the default hot reuse cushion (in MiB) from total physical RAM.
+/// On 32 GB+ systems, 512 MiB covers the ~380-450 MiB driving live-set swing
+/// so repeated alloc/free churn avoids `VirtualAlloc`/`VirtualFree` TLB
+/// shootdowns; under low free RAM (<4 GiB) the cushion dynamically trims back
+/// toward `MIN_CACHE_MB` (64 MiB).
+fn default_cache_mb(total_phys_bytes: u64) -> usize {
+    if total_phys_bytes >= 60 * GIB {
+        1024
+    } else if total_phys_bytes >= 30 * GIB {
+        512
+    } else if total_phys_bytes >= 22 * GIB {
+        256
+    } else {
+        MIN_CACHE_MB
+    }
+}
+
+/// `(avail_phys_bytes, total_phys_bytes)` via `GlobalMemoryStatusEx`.
+fn phys_memory() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `m` is properly sized and writable.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some((m.ullAvailPhys, m.ullTotalPhys))
+}
 
 /// Result of inspecting a CPU fault on a `HYBRID_B` page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +138,7 @@ static GEOM_VA_COMMITS: AtomicU64 = AtomicU64::new(0);
 static GEOM_VA_DECOMMITS: AtomicU64 = AtomicU64::new(0);
 static GEOM_TEX_MARKED: AtomicU64 = AtomicU64::new(0);
 static FREE_COMMITTED_PAGES: AtomicU64 = AtomicU64::new(0);
+static EFFECTIVE_CACHE_CAP_PAGES: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
@@ -132,19 +165,70 @@ pub(crate) fn geom_enabled() -> bool {
     *ON.get_or_init(|| switch_on("VICTORY_HYBRID_STREAMED_GEOM", true))
 }
 
-/// Hot committed reuse cushion (default `64` MiB = `1024` × 64 KiB pages;
-/// override via `VICTORY_HYBRID_GEOM_CACHE_MB`). Freed 64 KiB pages stay
-/// committed up to this cushion so repeated alloc/free churn skips OS
-/// `VirtualAlloc(MEM_COMMIT)` / `VirtualFree(MEM_DECOMMIT)` TLB shootdowns.
+/// Hot committed reuse cushion ceiling (RAM-aware default: 64 MiB on <=16 GiB,
+/// 256 MiB on 24 GiB, 512 MiB on 32 GiB, 1024 MiB on 64 GiB+; override via
+/// `VICTORY_HYBRID_GEOM_CACHE_MB`). Freed 64 KiB pages stay committed up to
+/// this cushion so repeated alloc/free churn skips OS `VirtualAlloc(MEM_COMMIT)`
+/// / `VirtualFree(MEM_DECOMMIT)` TLB shootdowns.
 pub(crate) fn cache_cap_pages() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
     *CAP.get_or_init(|| {
+        let total_phys = phys_memory().map_or(0, |(_, total)| total);
+        let default_mb = default_cache_mb(total_phys);
         let mb = std::env::var("VICTORY_HYBRID_GEOM_CACHE_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_CACHE_MB);
-        ((mb << 20) / PAGE_64K) as u64
+            .map_or(default_mb, |n| n.min(MAX_CACHE_MB));
+        let pages = ((mb as u64) << 20) / PAGE_64K as u64;
+        EFFECTIVE_CACHE_CAP_PAGES.store(pages, Ordering::Relaxed);
+        tracing::info!(
+            cache_mb = mb,
+            total_phys_gb = total_phys / GIB,
+            "hybrid_geom: hot reuse cushion cap configured (VICTORY_HYBRID_GEOM_CACHE_MB)"
+        );
+        pages
     })
+}
+
+/// Adjusts the live reuse cushion cap based on free physical RAM.
+fn adjust_effective_cache_cap(max_cap: u64) -> u64 {
+    let min_cap = (((MIN_CACHE_MB as u64) << 20) / PAGE_64K as u64).min(max_cap);
+    let cur = EFFECTIVE_CACHE_CAP_PAGES
+        .load(Ordering::Relaxed)
+        .min(max_cap);
+    if max_cap <= min_cap {
+        return max_cap;
+    }
+    let Some((avail, _)) = phys_memory() else {
+        return cur;
+    };
+    if avail < LOW_FREE_BYTES && cur > min_cap {
+        let deficit_pages = (LOW_FREE_BYTES - avail) / PAGE_64K as u64;
+        let drop_pages = deficit_pages.max(TRIM_STEP_PAGES);
+        let next = cur.saturating_sub(drop_pages).max(min_cap);
+        if EFFECTIVE_CACHE_CAP_PAGES
+            .compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            tracing::info!(
+                avail_mb = avail / MIB,
+                new_cap_mb = (next * PAGE_64K as u64) / MIB,
+                "hybrid_geom: cushion cap trimmed for low free physical RAM"
+            );
+            return next;
+        }
+    } else if avail >= RECOVER_FREE_BYTES && cur < max_cap {
+        let next = cur.saturating_add(TRIM_STEP_PAGES).min(max_cap);
+        if EFFECTIVE_CACHE_CAP_PAGES
+            .compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return next;
+        }
+    }
+    EFFECTIVE_CACHE_CAP_PAGES
+        .load(Ordering::Relaxed)
+        .min(max_cap)
 }
 
 pub(crate) fn decommit_enabled() -> bool {
@@ -446,6 +530,60 @@ impl AllocState {
         }
     }
 
+    fn is_64k_run_free_and_committed(&self, start_64k: usize, count_64k: usize) -> bool {
+        if start_64k + count_64k > PAGES_64K_PER_SLAB {
+            return false;
+        }
+        let mut p = start_64k;
+        let end = start_64k + count_64k;
+        while p < end {
+            let word = p / 64;
+            let bit = p % 64;
+            let take = (64 - bit).min(end - p);
+            let mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << bit
+            };
+            if ((self.slots_64k[word] | !self.committed_64k[word]) & mask) != 0 {
+                return false;
+            }
+            p += take;
+        }
+        true
+    }
+
+    fn find_committed_64k_run(
+        &self,
+        count_64k: usize,
+        from_word: usize,
+        to_word: usize,
+    ) -> Option<usize> {
+        let mut w = from_word;
+        while w < to_word {
+            let mut free = (!self.slots_64k[w]) & self.committed_64k[w];
+            while free != 0 {
+                let b = free.trailing_zeros() as usize;
+                let candidate = w * 64 + b;
+                if candidate + count_64k > PAGES_64K_PER_SLAB {
+                    return None;
+                }
+                if self.is_64k_run_free_and_committed(candidate, count_64k) {
+                    return Some(candidate);
+                }
+                let zeros = (free >> b).trailing_ones() as usize;
+                let skip = if zeros >= 64 - b {
+                    break;
+                } else {
+                    ((1u64 << zeros) - 1) << b
+                };
+                free &= !skip;
+            }
+            w += 1;
+        }
+        None
+    }
+
     fn find_64k_run(&self, count_64k: usize, from_word: usize, to_word: usize) -> Option<usize> {
         let mut w = from_word;
         while w < to_word {
@@ -489,7 +627,9 @@ impl AllocState {
             return None;
         }
         let start_64k = self
-            .find_64k_run(count_64k, self.hint_64k, SLOTS_64K_WORDS)
+            .find_committed_64k_run(count_64k, self.hint_64k, SLOTS_64K_WORDS)
+            .or_else(|| self.find_committed_64k_run(count_64k, 0, self.hint_64k))
+            .or_else(|| self.find_64k_run(count_64k, self.hint_64k, SLOTS_64K_WORDS))
             .or_else(|| self.find_64k_run(count_64k, 0, self.hint_64k))?;
         self.set_64k_run(start_64k, count_64k, true);
         self.set_4k_run(start_64k * PAGES_4K_PER_64K, req_4k, true);
@@ -1058,14 +1198,15 @@ fn try_decommit_page(page: PhysPage) -> bool {
     false
 }
 
-/// Coalesced trim: when the hot reuse cushion exceeds `cache_cap_pages()`
-/// (default 64 MiB), decommits contiguous runs of free-but-committed 64 KiB
+/// Coalesced trim: when the hot reuse cushion exceeds the live RAM-aware
+/// cushion cap, decommits contiguous runs of free-but-committed 64 KiB
 /// pages whose unmap epoch has completed — one `VirtualFree(MEM_DECOMMIT)`
 /// syscall per contiguous run instead of one per freed chunk.
 fn trim_free_committed_cushion() {
-    let cap = cache_cap_pages();
+    let max_cap = cache_cap_pages();
+    let min_cap = (((MIN_CACHE_MB as u64) << 20) / PAGE_64K as u64).min(max_cap);
     let cur = FREE_COMMITTED_PAGES.load(Ordering::Relaxed);
-    if cur <= cap {
+    if cur <= min_cap {
         return;
     }
     let start = START.get_or_init(Instant::now);
@@ -1078,6 +1219,11 @@ fn trim_free_committed_cushion() {
         .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
     {
+        return;
+    }
+    let cap = adjust_effective_cache_cap(max_cap);
+    let cur = FREE_COMMITTED_PAGES.load(Ordering::Relaxed);
+    if cur <= cap {
         return;
     }
     let mut need = cur.saturating_sub(cap) as usize;
@@ -1949,5 +2095,34 @@ mod tests {
         a.finish_trim_runs(&[(0, 2, true)]);
         let (s2, n2) = a.alloc_64k(32).expect("alloc after trim finished");
         assert_eq!((s2, n2), (0, 2));
+    }
+
+    #[test]
+    fn default_cache_mb_scales_with_physical_ram() {
+        assert_eq!(default_cache_mb(0), 64);
+        assert_eq!(default_cache_mb(16 * GIB), 64);
+        assert_eq!(default_cache_mb(24 * GIB), 256);
+        assert_eq!(default_cache_mb(32 * GIB), 512);
+        assert_eq!(default_cache_mb(64 * GIB), 1024);
+    }
+
+    #[test]
+    fn alloc_prefers_committed_free_run() {
+        let mut a = AllocState::new();
+        // Allocate two chunks at pages 0..2 and 2..4; commit only 2..4.
+        let (s0, n0) = a.alloc_64k(32).expect("alloc 0");
+        let (s1, n1) = a.alloc_64k(32).expect("alloc 1");
+        assert_eq!((s0, n0), (0, 2));
+        assert_eq!((s1, n1), (2, 2));
+        a.set_64k_committed(s1, n1, true);
+        // Free both chunks (0..2 is uncommitted, 2..4 is warm committed).
+        assert_eq!(a.free_range_64k(s0, n0), Some(2));
+        assert_eq!(a.free_range_64k(s1, n1), Some(2));
+        // Next 2-page alloc MUST pick the warm committed 2..4 run first!
+        let (s2, n2) = a.alloc_64k(32).expect("alloc 2");
+        assert_eq!((s2, n2), (2, 2));
+        let (uncommitted, reused) = a.take_uncommitted_runs(s2, n2);
+        assert!(uncommitted.is_empty());
+        assert_eq!(reused, 2);
     }
 }

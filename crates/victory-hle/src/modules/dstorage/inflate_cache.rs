@@ -1,7 +1,7 @@
 //! Bounded in-memory cache of inflated zlib DirectStorage blocks
 //! (`VICTORY_DSTORAGE_INFLATE_CACHE`, on unless `0`; `VICTORY_DSTORAGE_INFLATE_CACHE_MB`,
-//! default RAM-aware: 192 MiB on <=16 GiB, 768 MiB on 24 GiB, 1536 MiB on 32 GiB,
-//! 2048 MiB on 64 GiB+).
+//! default RAM-aware: 192 MiB on <=16 GiB, 768 MiB on 24 GiB, 2048 MiB on 32 GiB,
+//! 3072 MiB on 48 GiB, 4096 MiB on 64 GiB+).
 //!
 //! **Why.** `io_batch` opens game archives with `FILE_FLAG_NO_BUFFERING` so
 //! overlapped NVMe reads actually queue asynchronously instead of blocking
@@ -28,12 +28,12 @@ const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const GIB: u64 = 1 << 30;
 const DEFAULT_MB: usize = 192;
-const MAX_MB: usize = 4096;
+const MAX_MB: usize = 8192;
 /// Largest single inflated block admitted (keeps one huge blob from wiping a shard).
 const MAX_ENTRY_BYTES: usize = 2 << 20;
 /// Bounds on per-shard entry cap scaled with shard budget.
 const MIN_ENTRIES_PER_SHARD: usize = 4096;
-const MAX_ENTRIES_PER_SHARD: usize = 32_768;
+const MAX_ENTRIES_PER_SHARD: usize = 65_536;
 /// Dynamic free-RAM guardrails (hysteresis prevents thrashing around the floor).
 const LOW_FREE_BYTES: u64 = 4 * GIB;
 const RECOVER_FREE_BYTES: u64 = 5 * GIB;
@@ -42,14 +42,18 @@ const TRIM_STEP_BYTES: usize = 256 * MIB;
 const MEM_CHECK_INTERVAL_INSERTS: u64 = 512;
 
 /// Chooses the default cache size (in MiB) from total physical RAM.
-/// Conservative on 32 GB systems (384 MiB) so private commit stays below paging pressure.
+/// With Hybrid no-UMA freeing 3-4.4 GiB of working set on 32 GB+ systems,
+/// larger caches capture the 30-59% <=4 GiB archive reuse window while
+/// `maybe_adjust_for_memory()` trims dynamically if free RAM drops below 4 GiB.
 fn default_cache_mb(total_phys_bytes: u64) -> usize {
     if total_phys_bytes >= 60 * GIB {
-        1024
+        4096
+    } else if total_phys_bytes >= 44 * GIB {
+        3072
     } else if total_phys_bytes >= 30 * GIB {
-        384
-    } else if total_phys_bytes > 16 * GIB {
-        256
+        2048
+    } else if total_phys_bytes >= 22 * GIB {
+        768
     } else {
         DEFAULT_MB
     }
@@ -464,12 +468,14 @@ mod tests {
         assert_eq!(default_cache_mb(0), 192);
         assert_eq!(default_cache_mb(8 * GIB), 192);
         assert_eq!(default_cache_mb(16 * GIB), 192);
-        assert_eq!(default_cache_mb(24 * GIB), 256);
-        assert_eq!(default_cache_mb(31 * GIB), 384);
-        assert_eq!(default_cache_mb(32 * GIB), 384);
-        assert_eq!(default_cache_mb(64 * GIB), 1024);
+        assert_eq!(default_cache_mb(24 * GIB), 768);
+        assert_eq!(default_cache_mb(31 * GIB), 2048);
+        assert_eq!(default_cache_mb(32 * GIB), 2048);
+        assert_eq!(default_cache_mb(48 * GIB), 3072);
+        assert_eq!(default_cache_mb(64 * GIB), 4096);
         assert_eq!(entries_per_shard(12 * MIB), MIN_ENTRIES_PER_SHARD);
         assert_eq!(entries_per_shard(96 * MIB), 24_576);
+        assert_eq!(entries_per_shard(128 * MIB), 32_768);
         assert_eq!(entries_per_shard(256 * MIB), MAX_ENTRIES_PER_SHARD);
     }
 

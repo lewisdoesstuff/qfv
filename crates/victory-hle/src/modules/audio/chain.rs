@@ -123,8 +123,45 @@ struct Entry<T> {
     used: bool,
 }
 
+const GIB: u64 = 1 << 30;
+const MIB: usize = 1 << 20;
+const LOW_FREE_BYTES: u64 = 4 * GIB;
+const RECOVER_FREE_BYTES: u64 = 5 * GIB;
+const TRIM_STEP_BYTES: usize = 64 * MIB;
+const MEM_CHECK_INTERVAL_OFFERS: u64 = 2048;
+
+fn scaled_default_mb(base_mb: usize, total_phys_bytes: u64) -> usize {
+    if total_phys_bytes >= 60 * GIB {
+        base_mb.saturating_mul(3)
+    } else if total_phys_bytes >= 30 * GIB {
+        base_mb.saturating_mul(2)
+    } else if total_phys_bytes >= 22 * GIB {
+        base_mb.saturating_mul(3) / 2
+    } else {
+        base_mb
+    }
+}
+
+#[cfg(windows)]
+fn phys_memory() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `m` is properly sized and writable.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some((m.ullAvailPhys, m.ullTotalPhys))
+}
+
+#[cfg(not(windows))]
+fn phys_memory() -> Option<(u64, u64)> {
+    None
+}
+
 struct Inner<T> {
     cap: usize,
+    max_cap: usize,
+    min_cap: usize,
+    offers_since_check: u64,
     map: HashMap<u128, Entry<T>, Keyed>,
     clock: VecDeque<u128>,
     bytes: usize,
@@ -136,6 +173,7 @@ struct Inner<T> {
 pub(crate) struct Cache<T: Copy + 'static> {
     cap_env: &'static str,
     default_mb: usize,
+    ram_scaled: bool,
     inner: Mutex<Option<Inner<T>>>,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -156,10 +194,28 @@ pub(crate) struct Stats {
 
 impl<T: Copy + 'static> Cache<T> {
     /// `cap_env`: the variable that sets the cap in MB (`0`: nothing kept).
+    #[cfg(test)]
     pub(crate) const fn new(cap_env: &'static str, default_mb: usize) -> Self {
         Cache {
             cap_env,
             default_mb,
+            ram_scaled: false,
+            inner: Mutex::new(None),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            admitted: AtomicU64::new(0),
+            replayed: AtomicU64::new(0),
+        }
+    }
+
+    /// Like [`Self::new`], but scales `default_mb` (the <=16 GiB baseline)
+    /// upward on 24/32/64 GiB+ machines and trims dynamically back toward
+    /// `default_mb` if free physical RAM drops below 4 GiB.
+    pub(crate) const fn new_ram_scaled(cap_env: &'static str, default_mb: usize) -> Self {
+        Cache {
+            cap_env,
+            default_mb,
+            ram_scaled: true,
             inner: Mutex::new(None),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -171,17 +227,33 @@ impl<T: Copy + 'static> Cache<T> {
     fn with<R>(&self, f: impl FnOnce(&mut Inner<T>) -> R) -> R {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = guard.get_or_insert_with(|| {
-            let mb = std::env::var(self.cap_env)
+            let total_phys = phys_memory().map_or(0, |(_, total)| total);
+            let auto_mb = if self.ram_scaled {
+                scaled_default_mb(self.default_mb, total_phys)
+            } else {
+                self.default_mb
+            };
+            let env_set = std::env::var(self.cap_env)
                 .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(self.default_mb);
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            let mb = env_set.unwrap_or(auto_mb);
+            let min_mb = if self.ram_scaled && env_set.is_none() {
+                self.default_mb.min(mb)
+            } else {
+                mb
+            };
             tracing::info!(
                 cap_mb = mb,
+                min_mb,
+                total_phys_gb = total_phys / GIB,
                 "audio decode cache ({}; VICTORY_W20B_BGCPU_OPT)",
                 self.cap_env
             );
             Inner {
                 cap: mb << 20,
+                max_cap: mb << 20,
+                min_cap: min_mb << 20,
+                offers_since_check: 0,
                 map: HashMap::default(),
                 clock: VecDeque::new(),
                 bytes: 0,
@@ -212,6 +284,19 @@ impl<T: Copy + 'static> Cache<T> {
         self.misses.fetch_add(1, Relaxed);
         let size = size_of_val(data);
         let admitted = self.with(|c| {
+            if c.max_cap > c.min_cap {
+                c.offers_since_check = c.offers_since_check.wrapping_add(1);
+                if c.offers_since_check
+                    .is_multiple_of(MEM_CHECK_INTERVAL_OFFERS)
+                    && let Some((avail, _)) = phys_memory()
+                {
+                    if avail < LOW_FREE_BYTES && c.cap > c.min_cap {
+                        c.cap = c.cap.saturating_sub(TRIM_STEP_BYTES).max(c.min_cap);
+                    } else if avail >= RECOVER_FREE_BYTES && c.cap < c.max_cap {
+                        c.cap = c.cap.saturating_add(TRIM_STEP_BYTES).min(c.max_cap);
+                    }
+                }
+            }
             if size == 0 || size > c.cap {
                 return false;
             }
@@ -444,5 +529,15 @@ mod tests {
         assert!(cache.get(5).is_some());
         let s = cache.take_stats();
         assert!(s.kept_mb <= 1.0);
+    }
+
+    #[test]
+    fn scaled_default_mb_scales_with_physical_ram() {
+        assert_eq!(scaled_default_mb(256, 0), 256);
+        assert_eq!(scaled_default_mb(256, 16 * GIB), 256);
+        assert_eq!(scaled_default_mb(256, 24 * GIB), 384);
+        assert_eq!(scaled_default_mb(256, 32 * GIB), 512);
+        assert_eq!(scaled_default_mb(256, 64 * GIB), 768);
+        assert_eq!(scaled_default_mb(128, 32 * GIB), 256);
     }
 }

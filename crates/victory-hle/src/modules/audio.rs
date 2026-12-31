@@ -369,7 +369,7 @@ fn xma_count(channels: usize, samples: usize, took: std::time::Duration, cycles:
 
 /// Decoded XMA frames by chain (Wave 20B; `VICTORY_XMA_CACHE_MB`, default
 /// 128: ~131k mono frames of 512 samples).
-static XMA_CACHE: chain::Cache<i16> = chain::Cache::new("VICTORY_XMA_CACHE_MB", 128);
+static XMA_CACHE: chain::Cache<i16> = chain::Cache::new_ram_scaled("VICTORY_XMA_CACHE_MB", 128);
 
 /// Where a voice's chain starts: a fresh decoder of `channels` at `rate`.
 fn xma_seed(channels: usize, rate: u32) -> u128 {

@@ -304,7 +304,7 @@ impl Drop for Stream {
 
 /// Decoded Opus packets by chain (`VICTORY_APU_CACHE_MB`, default 256: ~68k
 /// mono 20 ms packets).
-static OPUS_CACHE: chain::Cache<f32> = chain::Cache::new("VICTORY_APU_CACHE_MB", 256);
+static OPUS_CACHE: chain::Cache<f32> = chain::Cache::new_ram_scaled("VICTORY_APU_CACHE_MB", 256);
 
 /// Where a stream's chain starts: a fresh decoder of `channels`.
 fn opus_seed(channels: usize) -> u128 {
