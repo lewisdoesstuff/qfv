@@ -3040,9 +3040,19 @@ pub(crate) fn has_narrow_marker(words: &[u32]) -> bool {
     false
 }
 
-/// Whether P3 narrows `spirv`'s stage (the switch and the program's marker).
+/// Whether P3 narrowing is explicitly disabled via `VICTORY_VK_ROBUST_NARROW=0`.
+fn robust_narrow_disabled() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("VICTORY_VK_ROBUST_NARROW").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether P3 narrows `spirv`'s stage. `victory-shader` only emits
+/// [`NARROW_MARKER`] when `options::robust_narrow()` is true for that program
+/// (either globally via `VICTORY_VK_ROBUST_NARROW=1` or per-program via
+/// `VICTORY_SHADER_OVERRIDES`), so a module carrying the marker was explicitly
+/// opted in unless `VICTORY_VK_ROBUST_NARROW=0` disables it.
 fn narrowed(spirv: &Spirv) -> bool {
-    robust_narrow() && has_narrow_marker(&spirv.words)
+    !robust_narrow_disabled() && has_narrow_marker(&spirv.words)
 }
 
 /// [`stage_robust`] after P3: a narrowed program's stage is not robust.

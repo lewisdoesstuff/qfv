@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use super::{KEY_SALT, Stats, place, switch_on};
+use super::{KEY_SALT, Stats, place, place_with_multi, switch_on};
 
 // ------------------------------------------------------------ assembler
 
@@ -878,4 +878,162 @@ fn the_switch_and_its_key() {
     assert!(!switch_on(Some("0")));
     assert!(!switch_on(Some(" 0 ")));
     assert!(KEY_SALT.starts_with(' ') && KEY_SALT.len() > 1);
+}
+
+/// Multi-leaf pure SSA trees (2-leaf add and 3-leaf mul+add across blocks)
+/// hoist above a barrier when `multi = true` and stay pinned when `multi = false`.
+#[test]
+fn multi_leaf_two_and_three_leaf_trees_hoist_above_barrier() {
+    let before = mesh(
+        64,
+        64,
+        r#"
+%entry = OpLabel
+%l = OpLoad %uint %lii
+OpSetMeshOutputsEXT %c64 %c64
+%a = OpLoad %uint %in
+%b = OpLoad %uint %mem
+%sum2 = OpIAdd %uint %a %b
+%prod = OpIMul %uint %sum2 %l
+%sum3 = OpIAdd %uint %prod %c7
+OpBranch %mid
+%mid = OpLabel
+OpControlBarrier %c2 %c2 %c264
+OpBranch %tail
+%tail = OpLabel
+%ac = OpAccessChain %p_out_uint %attr %l
+OpStore %ac %sum3
+OpReturn
+"#,
+    );
+    // Single-leaf mode refuses the 3-leaf tree.
+    assert!(place_with_multi(&before, false).is_none());
+    // Multi-leaf mode hoists it before the barrier (into %entry).
+    let (after, stats) = place_with_multi(&before, true).expect("multi-leaf hoisted");
+    assert_eq!((stats.stores, stats.placements), (1, 1));
+    let bar = find(&after, 224)[0];
+    let store = output_stores(&after)[0];
+    assert!(
+        store < bar,
+        "store ({store}) should precede barrier ({bar})"
+    );
+    same_outputs(&before, &after, 64, INPUTS);
+}
+
+/// Diamond DAG sharing a sub-expression `%s = OpIAdd %a %b` clones `%s` once,
+/// without duplicating instructions.
+#[test]
+fn multi_leaf_dag_diamond_deduplicates_shared_nodes() {
+    let before = mesh(
+        64,
+        64,
+        r#"
+%entry = OpLabel
+%l = OpLoad %uint %lii
+OpSetMeshOutputsEXT %c64 %c64
+%a = OpLoad %uint %in
+%s = OpIAdd %uint %a %l
+%r = OpIMul %uint %s %s
+OpBranch %tail
+%tail = OpLabel
+OpControlBarrier %c2 %c2 %c264
+%ac = OpAccessChain %p_out_uint %attr %l
+OpStore %ac %r
+OpReturn
+"#,
+    );
+    assert!(place_with_multi(&before, false).is_none());
+    let (after, stats) = place_with_multi(&before, true).expect("diamond hoisted");
+    assert_eq!((stats.stores, stats.placements), (1, 1));
+    // Original OpIAdd stays + 1 cloned OpIAdd in hoisted copy = 2 total (not 3).
+    assert_eq!(
+        find(&after, 128).len(),
+        2,
+        "diamond OpIAdd must not be duplicated"
+    );
+    let bar = find(&after, 224)[0];
+    let store = output_stores(&after)[0];
+    assert!(store < bar, "store should precede barrier");
+    same_outputs(&before, &after, 64, INPUTS);
+}
+
+/// A multi-leaf store places after the deepest leaf (by dominator depth) and
+/// respects `OpSetMeshOutputsEXT` ordering.
+#[test]
+fn multi_leaf_clamps_to_deepest_leaf_and_after_set_mesh_outputs() {
+    // Leaf 1 (%a) in %entry (depth 0), leaf 2 (%b) in %b1 (depth 1),
+    // barrier in %b2 (depth 2), store in %b3 (depth 3): must hoist to %b1
+    // (after %b, before %b2's barrier).
+    let hoist_to_b1 = mesh(
+        64,
+        64,
+        r#"
+%entry = OpLabel
+%l = OpLoad %uint %lii
+OpSetMeshOutputsEXT %c64 %c64
+%a = OpLoad %uint %in
+OpBranch %b1
+%b1 = OpLabel
+%b = OpLoad %uint %mem
+%v = OpIAdd %uint %a %b
+OpBranch %b2
+%b2 = OpLabel
+OpControlBarrier %c2 %c2 %c264
+OpBranch %b3
+%b3 = OpLabel
+%ac = OpAccessChain %p_out_uint %attr %l
+OpStore %ac %v
+OpReturn
+"#,
+    );
+    let (after, stats) = place_with_multi(&hoist_to_b1, true).expect("hoisted to b1");
+    assert_eq!((stats.stores, stats.placements), (1, 1));
+    let m = split(&after);
+    assert!(
+        m.blocks[1].1.iter().any(|i| i[0] & 0xffff == 62),
+        "store must land in deepest leaf block %b1"
+    );
+    assert!(
+        !m.blocks[0].1.iter().any(|i| i[0] & 0xffff == 62),
+        "store must not hoist above %b1 where leaf %b is defined"
+    );
+    same_outputs(&hoist_to_b1, &after, 64, INPUTS);
+
+    // `OpSetMeshOutputsEXT` uses `%b` (made in %b1): `move_set` hoists it to
+    // %b1 right after `%b`, and the multi-leaf store clamps to %b1 after it
+    // (never into %entry above `%b` or before `OpSetMeshOutputsEXT`).
+    let pinned_by_set = mesh(
+        64,
+        64,
+        r#"
+%entry = OpLabel
+%l = OpLoad %uint %lii
+%a = OpLoad %uint %in
+OpBranch %b1
+%b1 = OpLabel
+%b = OpLoad %uint %mem
+%v = OpIAdd %uint %a %b
+OpBranch %b2
+%b2 = OpLabel
+OpSetMeshOutputsEXT %b %c64
+%ac = OpAccessChain %p_out_uint %attr %l
+OpStore %ac %v
+OpReturn
+"#,
+    );
+    let (after, stats) = place_with_multi(&pinned_by_set, true).expect("hoisted after moved set");
+    assert!(stats.set_moved);
+    assert_eq!((stats.stores, stats.placements), (1, 1));
+    let set_pos = find(&after, 5295)[0];
+    let store_pos = output_stores(&after)[0];
+    assert!(
+        store_pos > set_pos,
+        "store ({store_pos}) must remain after OpSetMeshOutputsEXT ({set_pos})"
+    );
+    let m = split(&after);
+    assert!(
+        !m.blocks[0].1.iter().any(|i| i[0] & 0xffff == 62),
+        "store must not hoist above %b1"
+    );
+    same_outputs(&pinned_by_set, &after, 64, INPUTS);
 }

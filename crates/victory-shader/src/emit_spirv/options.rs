@@ -36,14 +36,19 @@ thread_local! {
     pub(crate) static TEST_NARROW: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORY_VK_ROBUST_NARROW=1` (P3; `victory-vk` reads it too, for the pipeline).
+/// `VICTORY_VK_ROBUST_NARROW=1` (P3; `victory-vk` reads it too, for the pipeline), or this
+/// program's override (P4).
 pub fn robust_narrow() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_NARROW.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_ROBUST_NARROW").is_ok_and(|v| v.trim() == "1"))
+    let global = *ON
+        .get_or_init(|| std::env::var("VICTORY_VK_ROBUST_NARROW").is_ok_and(|v| v.trim() == "1"));
+    crate::emit::overrides::current()
+        .and_then(|o| o.robust_narrow)
+        .unwrap_or(global)
 }
 
 #[cfg(test)]
@@ -81,13 +86,12 @@ pub fn options_key() -> String {
     if skip_edges() {
         k.push_str(" skip-edges=1");
     }
-    if f16_native_any() {
+    if f16_native_global() {
         k.push_str(" f16-native=1");
     }
     if robust_narrow() {
         k.push_str(" robust-narrow=1");
     }
-    k.push_str(&crate::emit::overrides::settings_key());
     // Wave 19C (`emit::w19c`): on by default; `=0` keeps every key.
     match crate::emit::w19c::opt() {
         0 => {}
@@ -237,7 +241,42 @@ pub fn ray_guard() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_SHADER_RAY_GUARD").map_or(true, |v| v.trim() != "0"))
 }
 
-/// Whether native f16 may be on for some program (the switch, or any override).
-fn f16_native_any() -> bool {
+/// Whether the global `VICTORY_SHADER_F16_NATIVE=1` switch is set.
+fn f16_native_global() -> bool {
     std::env::var("VICTORY_SHADER_F16_NATIVE").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Whether native f16 may be on for some program (the global switch, or any per-program
+/// override in `VICTORY_SHADER_OVERRIDES`).
+#[allow(dead_code)]
+pub(crate) fn f16_native_any() -> bool {
+    f16_native_global() || crate::emit::overrides::any_f16_native()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::overrides::{Override, with_override};
+
+    #[test]
+    fn f16_native_and_robust_narrow_respect_per_program_overrides() {
+        let base_f16 = f16_native();
+        let base_narrow = robust_narrow();
+
+        with_override(
+            Override {
+                f16_native: Some(!base_f16),
+                robust_narrow: Some(!base_narrow),
+                ..Default::default()
+            },
+            || {
+                assert_eq!(f16_native(), !base_f16);
+                assert_eq!(robust_narrow(), !base_narrow);
+            },
+        );
+
+        // Restored after override scope exits.
+        assert_eq!(f16_native(), base_f16);
+        assert_eq!(robust_narrow(), base_narrow);
+    }
 }
