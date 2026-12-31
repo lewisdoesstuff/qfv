@@ -437,6 +437,23 @@ impl Side {
         };
         if fence_before {
             rec.full_barrier();
+        } else if exposure_sums_barrier(match known {
+            Some(f) => f.exposure_sums,
+            None => is_exposure_sums(&shader().hash),
+        }) {
+            // ComputeSceneHistogramDepthWeightedCS (214cae4f6e1ef745) sums
+            // into the exposure histogram cleared immediately beforehand by
+            // d511f57ab09c0a90 with no compute UAV -> UAV barrier between
+            // them (adapted from sanzaru-js/Bedrock `barriers.rs`
+            // `Wait::ExposureSums`, GPL-3.0-or-later).
+            use vk::AccessFlags2 as A;
+            use vk::PipelineStageFlags2 as S;
+            rec.own_barrier(
+                S::COMPUTE_SHADER,
+                A::SHADER_STORAGE_WRITE,
+                S::COMPUTE_SHADER,
+                A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
+            );
         }
         record(rec);
         if fence_after {
