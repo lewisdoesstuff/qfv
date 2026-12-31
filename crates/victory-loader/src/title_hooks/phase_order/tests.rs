@@ -98,9 +98,9 @@ fn a_pop_takes_a_longer_ready_phase_first() {
         pop(&[10, 2, 40, 3, 0]),
         (Taken::Moved, vec![40, 10, 2, 3, 0])
     );
-    // Under 3 ms, not longer than the front one, not ready, past a null.
+    // Under 1.2 ms, not longer than the front one, not ready, past a null.
     for left in [
-        &[10, 2, 29, 0][..],
+        &[10, 2, 11, 0][..],
         &[45, 40, 0],
         &[10, 1040, 0],
         &[10, 2, 0, 60],

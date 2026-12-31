@@ -125,8 +125,22 @@ const FIFO_LANES: usize = 2;
 /// The most phases taken ahead that run at once.
 const AHEAD: usize = 3;
 /// What a phase takes, at least, to go ahead at a batch's start, and later.
+/// Lowering `POP_HEAVY_US` from 3,000 -> 1,200 lets ready medium phases near
+/// the tail of the batch (notably phase 15 @ 2.2-2.4 ms, pos 54/57) and newly
+/// unblocked ~2-2.8 ms phases promote ahead of sub-ms FIFO tasks (overridable
+/// via `VICTORY_PHASE_POP_HEAVY_US`).
 const HEAVY_US: u32 = 1_200;
-const POP_HEAVY_US: u32 = 3_000;
+const POP_HEAVY_US: u32 = 1_200;
+
+fn configured_pop_heavy_us() -> u32 {
+    static VAL: OnceLock<u32> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("VICTORY_PHASE_POP_HEAVY_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(POP_HEAVY_US)
+    })
+}
 /// Tasks in the ring from which on the recorders are not held back.
 const NEARLY_FULL: usize = 100;
 
@@ -305,10 +319,11 @@ impl Lanes {
                 (best, best_us) = (i, us);
             }
         }
+        let pop_heavy_us = configured_pop_heavy_us();
         let better = match (best_us, weigh(front)) {
             (None, _) => false,
             (Some(_), None) => true,
-            (Some(us), Some(front)) => us >= POP_HEAVY_US && us > front,
+            (Some(us), Some(front)) => us >= pop_heavy_us && us > front,
         };
         if !better {
             return Taken::Oldest;
