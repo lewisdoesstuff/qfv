@@ -674,7 +674,23 @@ pub(super) fn mac_chunk32(
     debug_assert_eq!(x_chunk.len(), parts * CHUNK_PAIR);
     debug_assert_eq!(h_chunk.len(), h_active.len() * CHUNK_PAIR);
     debug_assert_eq!(x_nonzero.len(), parts);
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    {
+        // SAFETY: AVX2 and FMA are enabled at compile time, and all slice
+        // lengths match `CHUNK`, `parts`, and `h_active.len()`.
+        unsafe {
+            mac_chunk32_avx2(yr, yi, x_chunk, h_chunk, h_active, x_nonzero, head, parts);
+        }
+        return;
+    }
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(all(target_feature = "avx2", target_feature = "fma"))
+    ))]
     if avx2_fma() {
         // SAFETY: `avx2_fma()` verified both AVX2 and FMA at runtime, and all
         // slice lengths match `CHUNK`, `parts`, and `h_active.len()`.
@@ -683,6 +699,11 @@ pub(super) fn mac_chunk32(
         }
         return;
     }
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "avx2",
+        target_feature = "fma"
+    )))]
     mac_chunk32_scalar(yr, yi, x_chunk, h_chunk, h_active, x_nonzero, head, parts);
 }
 
@@ -763,13 +784,38 @@ unsafe fn mac_chunk32_avx2(
         let mut yi2 = _mm256_setzero_ps();
         let mut yi3 = _mm256_setzero_ps();
 
+        // Prime the first 4 active partitions for both `x_chunk` and `h_chunk`.
+        let prime = n_act.min(4);
+        let mut p = 0usize;
+        while p < prime {
+            let pk = *act_p.add(p);
+            let px_idx = if head >= pk {
+                head - pk
+            } else {
+                head + parts - pk
+            };
+            if *nz_p.add(px_idx) {
+                let px = x_base.add(px_idx * CHUNK_PAIR).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_NTA>(px);
+                _mm_prefetch::<_MM_HINT_NTA>(px.add(64));
+                _mm_prefetch::<_MM_HINT_NTA>(px.add(128));
+                _mm_prefetch::<_MM_HINT_NTA>(px.add(192));
+                let ph = h_base.add(p * CHUNK_PAIR).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_NTA>(ph);
+                _mm_prefetch::<_MM_HINT_NTA>(ph.add(64));
+                _mm_prefetch::<_MM_HINT_NTA>(ph.add(128));
+                _mm_prefetch::<_MM_HINT_NTA>(ph.add(192));
+            }
+            p += 1;
+        }
+
         let mut j = 0usize;
         while j < n_act {
             // Each chunk pair is 64 floats = 256 bytes = 4 cache lines
-            // (offsets 0, 64, 128, 192). Prefetch all 4 lines with NTA 4
-            // partitions ahead so the non-linear descending ring index stays
-            // fed without polluting L3 (5600X microbench: +9.4%).
-            let pf = j + 4;
+            // (offsets 0, 64, 128, 192). Prefetch both `x_chunk` and `h_chunk`
+            // 6 partitions ahead with NTA so non-linear ring jumps and large IR
+            // chunks stay fed without polluting L3.
+            let pf = j + 6;
             if pf < n_act {
                 let pk = *act_p.add(pf);
                 let px_idx = if head >= pk {
@@ -783,6 +829,11 @@ unsafe fn mac_chunk32_avx2(
                     _mm_prefetch::<_MM_HINT_NTA>(px.add(64));
                     _mm_prefetch::<_MM_HINT_NTA>(px.add(128));
                     _mm_prefetch::<_MM_HINT_NTA>(px.add(192));
+                    let ph = h_base.add(pf * CHUNK_PAIR).cast::<i8>();
+                    _mm_prefetch::<_MM_HINT_NTA>(ph);
+                    _mm_prefetch::<_MM_HINT_NTA>(ph.add(64));
+                    _mm_prefetch::<_MM_HINT_NTA>(ph.add(128));
+                    _mm_prefetch::<_MM_HINT_NTA>(ph.add(192));
                 }
             }
             let k = *act_p.add(j);

@@ -102,15 +102,26 @@ unsafe fn compact<const N: u32>(
         let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let mut ids = _mm256_or_si256(_mm256_set1_epi32((first << 3) as i32), lanes);
         let blocks = if N == 0 { end - first } else { N };
+        let x_ptr = spheres.x;
+        let y_ptr = spheres.y;
+        let z_ptr = spheres.z;
+        let r_ptr = spheres.radius_squared;
         for i in 0..blocks {
             let block = first + i;
             let start = block as usize * 8;
-            let dx = _mm256_sub_ps(_mm256_loadu_ps(spheres.x.add(start)), x);
-            let dy = _mm256_sub_ps(_mm256_loadu_ps(spheres.y.add(start)), y);
-            let dz = _mm256_sub_ps(_mm256_loadu_ps(spheres.z.add(start)), z);
+            if N == 0 && (i & 1) == 0 && i + 4 < blocks {
+                let pf = start + 32;
+                _mm_prefetch::<_MM_HINT_T0>(x_ptr.add(pf).cast());
+                _mm_prefetch::<_MM_HINT_T0>(y_ptr.add(pf).cast());
+                _mm_prefetch::<_MM_HINT_T0>(z_ptr.add(pf).cast());
+                _mm_prefetch::<_MM_HINT_T0>(r_ptr.add(pf).cast());
+            }
+            let dx = _mm256_sub_ps(_mm256_loadu_ps(x_ptr.add(start)), x);
+            let dy = _mm256_sub_ps(_mm256_loadu_ps(y_ptr.add(start)), y);
+            let dz = _mm256_sub_ps(_mm256_loadu_ps(z_ptr.add(start)), z);
             let xy = _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx));
             let d2 = _mm256_fmadd_ps(dz, dz, xy);
-            let radius = _mm256_loadu_ps(spheres.radius_squared.add(start));
+            let radius = _mm256_loadu_ps(r_ptr.add(start));
             let inside = _mm256_cmp_ps::<_CMP_LE_OS>(d2, radius);
             let valid = _mm256_and_ps(inside, _mm256_castsi256_ps(_mm256_cmpgt_epi32(count, ids)));
             let mask = _mm256_movemask_ps(valid) as u8;
