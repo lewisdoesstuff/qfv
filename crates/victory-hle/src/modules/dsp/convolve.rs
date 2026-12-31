@@ -715,6 +715,14 @@ pub(super) fn avx2_fma() -> bool {
     })
 }
 
+#[cfg_attr(
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "avx2",
+        target_feature = "fma"
+    ),
+    allow(dead_code)
+)]
 #[allow(clippy::too_many_arguments)]
 fn mac_chunk32_scalar(
     yr: &mut [f32],
