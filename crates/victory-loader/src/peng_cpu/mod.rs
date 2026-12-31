@@ -19,14 +19,34 @@
 //!   default `2`, caps wakes per call).
 //! - `VICTORY_PENG_ENTITY_PREFETCH=0` leaves the uProf-guided `0x227A3B0`
 //!   entity-pointer `prefetcht0` patch out.
+//! - `VICTORY_PENG_HOT_ENTITY_PREFETCH=0` leaves the `0x4F2ACA9` entity-pointer
+//!   `prefetchw`/`prefetcht0` patch out (`0x4F2ACFB` hotspot).
+//! - `VICTORY_PENG_COMP_FIND=0` leaves the 4-way MLP `0x50705D0` component
+//!   lookup replacement out (`0x50705FF` hotspot).
+//! - `VICTORY_PENG_AABB_PREFETCH=0` leaves the `0x5383480` backwards AABB/OBB
+//!   `prefetcht0` patch out (`0x53834EC` hotspot).
+//! - `VICTORY_PENG_DEAD_YMM_PREFETCH=0` leaves the `0x0075809` dead YMM zero-store
+//!   removal + `prefetcht0` patch out (`0x0075813` hotspot).
+//! - `VICTORY_PENG_GETDEF_INLINE=0` leaves the `0x4DA2450` leaf-inlined
+//!   `strStreamingModule::GetDefPtr` replacement out (`0x4DA245C` hotspot).
 //!
 //! Existing `spin_fixes` (`+0x4B40` TTAS lock, `+0x4D9_DA60` MPMC pop pause) live
 //! in `crate::spin_fixes` and are NOT duplicated here.
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod aabb_prefetch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod comp_find;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod dead_ymm_prefetch;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod dependencies;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod entity_prefetch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod getdef_inline;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod hot_entity_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod job_wakes;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -72,6 +92,11 @@ pub struct Enabled {
     pub sim: bool,
     pub wakes: bool,
     pub entity_prefetch: bool,
+    pub hot_entity_prefetch: bool,
+    pub comp_find: bool,
+    pub aabb_prefetch: bool,
+    pub dead_ymm_prefetch: bool,
+    pub getdef_inline: bool,
 }
 
 impl Enabled {
@@ -92,6 +117,11 @@ impl Enabled {
             sim: switch_on("VICTORY_PENG_SIM", true),
             wakes: switch_on("VICTORY_PENG_WAKES", true),
             entity_prefetch: switch_on("VICTORY_PENG_ENTITY_PREFETCH", true),
+            hot_entity_prefetch: switch_on("VICTORY_PENG_HOT_ENTITY_PREFETCH", true),
+            comp_find: switch_on("VICTORY_PENG_COMP_FIND", true),
+            aabb_prefetch: switch_on("VICTORY_PENG_AABB_PREFETCH", true),
+            dead_ymm_prefetch: switch_on("VICTORY_PENG_DEAD_YMM_PREFETCH", true),
+            getdef_inline: switch_on("VICTORY_PENG_GETDEF_INLINE", true),
         })
     }
 }
@@ -210,6 +240,51 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "peng_cpu entity_prefetch: skipped");
                     skipped.push("entity_prefetch");
+                }
+            }
+        }
+        if enabled.hot_entity_prefetch {
+            match hot_entity_prefetch::install(base, size, &mut arena) {
+                Ok(()) => installed.push("hot_entity_prefetch"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu hot_entity_prefetch: skipped");
+                    skipped.push("hot_entity_prefetch");
+                }
+            }
+        }
+        if enabled.comp_find {
+            match comp_find::install(base, size, &mut arena) {
+                Ok(()) => installed.push("comp_find"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu comp_find: skipped");
+                    skipped.push("comp_find");
+                }
+            }
+        }
+        if enabled.aabb_prefetch {
+            match aabb_prefetch::install(base, size, &mut arena) {
+                Ok(()) => installed.push("aabb_prefetch"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu aabb_prefetch: skipped");
+                    skipped.push("aabb_prefetch");
+                }
+            }
+        }
+        if enabled.dead_ymm_prefetch {
+            match dead_ymm_prefetch::install(base, size, &mut arena) {
+                Ok(()) => installed.push("dead_ymm_prefetch"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu dead_ymm_prefetch: skipped");
+                    skipped.push("dead_ymm_prefetch");
+                }
+            }
+        }
+        if enabled.getdef_inline {
+            match getdef_inline::install(base, size, &mut arena) {
+                Ok(()) => installed.push("getdef_inline"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu getdef_inline: skipped");
+                    skipped.push("getdef_inline");
                 }
             }
         }

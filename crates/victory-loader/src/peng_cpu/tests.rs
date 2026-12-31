@@ -174,6 +174,62 @@ fn every_peng_cpu_site_matches_retail_title() {
                 &entity_prefetch::FILTER_BYTES,
             )
             .expect("entity_prefetch filter");
+
+            // hot_entity_prefetch (0x4f2aca9 / hot PC 0x4f2acfb)
+            patch::check_bytes(
+                base,
+                size,
+                hot_entity_prefetch::CTX_RVA,
+                &hot_entity_prefetch::CTX_BYTES,
+            )
+            .expect("hot_entity_prefetch ctx");
+            patch::check_bytes(
+                base,
+                size,
+                hot_entity_prefetch::SITE_RVA,
+                &hot_entity_prefetch::SITE_BYTES,
+            )
+            .expect("hot_entity_prefetch site");
+
+            // comp_find (0x50705d0 / hot PC 0x50705ff)
+            patch::check_bytes(base, size, comp_find::FN_RVA, &comp_find::FN_BYTES)
+                .expect("comp_find fn");
+
+            // aabb_prefetch (0x5383480 / hot PC 0x53834ec)
+            patch::check_bytes(
+                base,
+                size,
+                aabb_prefetch::LOOP_RVA,
+                &aabb_prefetch::CTX_BYTES,
+            )
+            .expect("aabb_prefetch ctx");
+
+            // dead_ymm_prefetch (0x0075809 / hot PC 0x0075813)
+            patch::check_bytes(
+                base,
+                size,
+                dead_ymm_prefetch::LOOP_RVA,
+                &dead_ymm_prefetch::LOOP_BYTES,
+            )
+            .expect("dead_ymm_prefetch loop");
+            patch::check_bytes(
+                base,
+                size,
+                dead_ymm_prefetch::CALL_RVA,
+                &dead_ymm_prefetch::CALL_BYTES,
+            )
+            .expect("dead_ymm_prefetch overwrite call");
+
+            // getdef_inline (0x4da2450 / hot PC 0x4da245c)
+            patch::check_bytes(base, size, getdef_inline::FN_RVA, &getdef_inline::FN_BYTES)
+                .expect("getdef_inline wrapper");
+            patch::check_bytes(
+                base,
+                size,
+                getdef_inline::CALLEE_RVA,
+                &getdef_inline::CALLEE_BYTES,
+            )
+            .expect("getdef_inline callee");
         }
     }
 }
@@ -191,4 +247,50 @@ fn entity_prefetch_trampoline_branch_targets_match() {
     assert_eq!(p[37], 0x59);
     // REX.W | REX.X prefix for `[rax + r13*8 + 0x20]`.
     assert_eq!(p[17], 0x4A);
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn uprof_opt_trampoline_branch_targets_match() {
+    // hot_entity_prefetch: all three short jumps land on pop rcx at 55.
+    let h = &hot_entity_prefetch::TRAMPOLINE_PREFIX_PFW;
+    assert_eq!(23 + h[22] as usize, 55);
+    assert_eq!(38 + h[37] as usize, 55);
+    assert_eq!(48 + h[47] as usize, 55);
+    assert_eq!(h[55], 0x59);
+    assert_eq!(h[49], 0x0D); // prefetchw opcode byte (patched to 0x18 if unsupported)
+
+    // aabb_prefetch: jb lands on test r10,r10 (29), jz lands on pop r11 (27).
+    let a = &aabb_prefetch::TRAMPOLINE_PREFIX;
+    assert_eq!(10 + a[9] as usize, 29);
+    assert_eq!(22 + a[21] as usize, 27);
+    assert_eq!(a[27], 0x41);
+    assert_eq!(a[28], 0x5B);
+
+    // dead_ymm_prefetch: jbe lands on pop rcx (35).
+    let d = &dead_ymm_prefetch::TRAMPOLINE_PREFIX;
+    assert_eq!(26 + d[25] as usize, 35);
+    assert_eq!(d[35], 0x59);
+
+    // getdef_inline: jne lands at 19, jae lands at 60 (.null).
+    let g = &getdef_inline::REPLACEMENT;
+    assert_eq!(14 + g[13] as usize, 19);
+    assert_eq!(48 + g[47] as usize, 60);
+    assert_eq!(g[59], 0xC3);
+    assert_eq!(g[65], 0xC3);
+
+    // comp_find: branch targets inside 150-byte replacement.
+    let c = &comp_find::REPLACEMENT;
+    assert_eq!(24 + c[23] as usize, 147);
+    assert_eq!(33 + c[32] as usize, 147);
+    assert_eq!(52 + c[51] as usize, 125);
+    assert_eq!(91 + c[90] as usize, 149);
+    assert_eq!(101 + c[100] as usize, 149);
+    assert_eq!(111 + c[110] as usize, 149);
+    assert_eq!(119 + c[118] as usize, 149);
+    assert_eq!((125i32 + (c[124] as i8) as i32) as usize, 40);
+    assert_eq!(130 + c[129] as usize, 147);
+    assert_eq!(139 + c[138] as usize, 149);
+    assert_eq!((147i32 + (c[146] as i8) as i32) as usize, 130);
+    assert_eq!(c[149], 0xC3);
 }
