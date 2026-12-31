@@ -22,15 +22,17 @@ pub(super) unsafe fn store_record<const N: usize>(handle: u64, words: [u32; N]) 
                 return;
             }
         }
+        crate::desc_ring_hook::api_write(handle, (N * 4) as u64, || {
+            // SAFETY: the caller's.
+            unsafe { (handle as *mut [u32; N]).write_unaligned(words) };
+        });
+        return;
     }
-    #[cfg(windows)]
-    crate::desc_ring_hook::api_will_write(handle, (N * 4) as u64);
+    #[cfg(not(windows))]
     // SAFETY: the caller's.
-    unsafe { (handle as *mut [u32; N]).write_unaligned(words) };
-    // The descriptor-table hooks' page marks (`crate::desc_ring_hook`),
-    // after the bytes.
-    #[cfg(windows)]
-    crate::desc_ring_hook::api_wrote(handle, (N * 4) as u64);
+    unsafe {
+        (handle as *mut [u32; N]).write_unaligned(words)
+    };
 }
 
 pub(super) fn record(handle: u64, view: View) {

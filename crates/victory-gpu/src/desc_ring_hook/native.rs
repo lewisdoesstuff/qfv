@@ -397,18 +397,52 @@ impl Title {
             }
 
             let end = entry + count(0xd) * 4;
-            while entry != end {
-                let e: u32 = get(entry);
-                let place = place_of(e);
-                let view: usize = get(context + RESOURCES + slot_of(e) * 8);
-                let from = if view != 0 {
-                    get(view + DESCRIPTOR)
-                } else {
-                    get(self.nulls[1] + null_of(e) * 8)
-                };
-                copy_descriptor(table + place, from);
-                wrote(place);
-                entry += 4;
+            if crate::toggled!("VICTORY_DESC_RING_NATIVE_PIPE", on) {
+                // Two-stage pipelined section 2 (resources have no `refresh()`
+                // calls and never mutate `context`): `expect()` already
+                // prefetched `view + DESCRIPTOR` before section 1 ran. Resolve
+                // `from = *(view + DESCRIPTOR)` and prefetch `*from` for up to
+                // 64 entries in parallel before executing the 32-byte AVX
+                // copies, breaking the `view -> from -> *from` serial miss.
+                const CHUNK: usize = 64;
+                let mut places = [0usize; CHUNK];
+                let mut froms = [0usize; CHUNK];
+                while entry != end {
+                    let rem = (end - entry) / 4;
+                    let chunk = rem.min(CHUNK);
+                    for k in 0..chunk {
+                        let e: u32 = get(entry + k * 4);
+                        let view: usize = get(context + RESOURCES + slot_of(e) * 8);
+                        let from = if view != 0 {
+                            get(view + DESCRIPTOR)
+                        } else {
+                            get(self.nulls[1] + null_of(e) * 8)
+                        };
+                        soon(from);
+                        places[k] = place_of(e);
+                        froms[k] = from;
+                    }
+                    for k in 0..chunk {
+                        let place = places[k];
+                        copy_descriptor(table + place, froms[k]);
+                        wrote(place);
+                    }
+                    entry += chunk * 4;
+                }
+            } else {
+                while entry != end {
+                    let e: u32 = get(entry);
+                    let place = place_of(e);
+                    let view: usize = get(context + RESOURCES + slot_of(e) * 8);
+                    let from = if view != 0 {
+                        get(view + DESCRIPTOR)
+                    } else {
+                        get(self.nulls[1] + null_of(e) * 8)
+                    };
+                    copy_descriptor(table + place, from);
+                    wrote(place);
+                    entry += 4;
+                }
             }
 
             let end = entry + count(0xf) * 4;

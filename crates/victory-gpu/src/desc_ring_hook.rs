@@ -478,6 +478,7 @@ unsafe fn count_entries(record: *const u8, span: Span) {
 
 /// Pre-marks the pages of `[at, at + len)` before one of our own stores lands.
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn api_will_write(at: u64, len: u64) {
     if let Some(r) = REGION.get() {
         r.mark_early(at as usize, len as usize);
@@ -493,6 +494,29 @@ pub(crate) fn api_wrote(at: u64, len: u64) {
     {
         crate::hot_count::add(&API_WRITES, 1);
     }
+}
+
+/// Runs `store` wrapped in pre- and post-marks if `[at, at + len)` overlaps
+/// the followed placed view heap, computing `REGION.get()` and `page_range`
+/// once instead of twice.
+#[inline]
+pub(crate) fn api_write<T>(at: u64, len: u64, store: impl FnOnce() -> T) -> T {
+    let Some(r) = REGION.get() else {
+        return store();
+    };
+    let Some((p0, p1)) = r.page_range(at as usize, (at as usize).saturating_add(len as usize))
+    else {
+        return store();
+    };
+    for (w, m) in word_masks(p0, p1) {
+        if !r.lazy || r.words[w].load(Relaxed) & m != m {
+            r.words[w].fetch_or(m, Release);
+        }
+    }
+    let out = store();
+    r.set_range(p0, p1);
+    crate::hot_count::add(&API_WRITES, 1);
+    out
 }
 
 // ---- the bitset --------------------------------------------------------------
@@ -571,31 +595,41 @@ impl Region {
         self.base + p * PAGE
     }
 
-    /// Sets `bits` of word `w`, after the bytes they stand for were stored.
-    ///
-    /// A page holds a dozen tables, and a line of these words the marks of 2 MiB:
-    /// nearly every mark is there already, and yet each took the line from the
-    /// other recording threads. So it is looked at first.
-    ///
-    /// No mark is lost: the bytes' stores, a full fence, then the look, against a
-    /// drain's clearing of the bit, a full fence, then its reads of the bytes. If
-    /// the look finds a bit that a drain then clears, that drain reads the bytes.
+    /// Sets `bits` of word `w`, after the bytes they stand for were stored
+    /// and (when `self.lazy`) after a full `SeqCst` fence has already run.
     #[inline]
-    fn set(&self, w: usize, bits: u64) {
+    fn set_after_fence(&self, w: usize, bits: u64) {
         let word = &self.words[w];
-        if self.lazy {
-            std::sync::atomic::fence(SeqCst);
-            if word.load(Relaxed) & bits == bits {
-                return;
-            }
+        if self.lazy && word.load(Relaxed) & bits == bits {
+            return;
         }
         word.fetch_or(bits, Release);
     }
 
+    /// Sets the bits for page range `[p0, p1)`, issuing at most one `SeqCst`
+    /// fence across all touched 64-page words.
+    #[inline]
+    fn set_range(&self, p0: usize, p1: usize) {
+        if self.lazy {
+            std::sync::atomic::fence(SeqCst);
+        }
+        for (w, m) in word_masks(p0, p1) {
+            self.set_after_fence(w, m);
+        }
+    }
+
     /// Marks the pages `first + i * 4096` of `mask`'s bits; false if none
     /// of them is in the region.
+    ///
+    /// No mark is lost: the bytes' stores, a single full fence (hoisted out
+    /// of the per-word loop), then the look at each word, against a drain's
+    /// clearing of the bit, a full fence, then its reads of the bytes.
     pub(crate) fn mark_pages(&self, first: usize, mask: u16) -> bool {
+        if mask == 0 {
+            return false;
+        }
         let (mut word, mut bits, mut any) = (usize::MAX, 0u64, false);
+        let mut fenced = !self.lazy;
         let mut m = mask;
         while m != 0 {
             let i = m.trailing_zeros() as usize;
@@ -607,7 +641,11 @@ impl Region {
             let p = (va - self.base) / PAGE;
             if p >> 6 != word {
                 if bits != 0 {
-                    self.set(word, bits);
+                    if !fenced {
+                        std::sync::atomic::fence(SeqCst);
+                        fenced = true;
+                    }
+                    self.set_after_fence(word, bits);
                 }
                 (word, bits) = (p >> 6, 0);
             }
@@ -615,7 +653,10 @@ impl Region {
             any = true;
         }
         if bits != 0 {
-            self.set(word, bits);
+            if !fenced {
+                std::sync::atomic::fence(SeqCst);
+            }
+            self.set_after_fence(word, bits);
         }
         any
     }
@@ -625,14 +666,13 @@ impl Region {
         let Some((p0, p1)) = self.page_range(at, at.saturating_add(len)) else {
             return false;
         };
-        for (w, m) in word_masks(p0, p1) {
-            self.set(w, m);
-        }
+        self.set_range(p0, p1);
         true
     }
 
     /// [`Region::mark_range`] ahead of the stores. No fence: a drain that takes a
     /// mark seen here meets the one after the stores, or that one is made anew.
+    #[allow(dead_code)]
     fn mark_early(&self, at: usize, len: usize) {
         let Some((p0, p1)) = self.page_range(at, at.saturating_add(len)) else {
             return;

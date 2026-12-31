@@ -142,7 +142,7 @@ fn key_at(r: &[u8; 32]) -> u64 {
 /// A mask by place as one by lane, for records from `lane0` on.
 #[inline(always)]
 pub(super) fn by_lane(m: u128, lane0: u32) -> [u64; 2] {
-    let m = m << lane0;
+    let m = if lane0 == 0 { m } else { m << lane0 };
     [m as u64, (m >> 64) as u64]
 }
 
@@ -157,6 +157,18 @@ impl Sorted {
             while left != 0 {
                 let bit = left.trailing_zeros();
                 left &= left - 1;
+                #[cfg(target_arch = "x86_64")]
+                if left != 0 {
+                    let next_bit = left.trailing_zeros();
+                    let next_payload =
+                        key_at(&recs[half * 64 + next_bit as usize]) & ((1 << 62) - 1);
+                    let next_shape = next_payload >> 40;
+                    if let Some(st) = x.shape_state.get(next_shape as usize) {
+                        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                        // SAFETY: non-faulting prefetch hint for valid slice element.
+                        unsafe { _mm_prefetch::<{ _MM_HINT_T0 }>(std::ptr::from_ref(st).cast()) };
+                    }
+                }
                 let payload = key_at(&recs[half * 64 + bit as usize]) & ((1 << 62) - 1);
                 let (base, shape) = (payload & ((1 << 40) - 1), payload >> 40);
                 let known = base != 0
@@ -263,7 +275,10 @@ impl<'a> Known<'a> {
             let s = first + bit;
             let ring = s >= self.ring.0 && s < self.ring.1;
             let image = if textures >> bit & 1 != 0 {
-                let Some((i, generation)) = self.keys.find(key).filter(|_| ring && self.v5) else {
+                if !(ring && self.v5) {
+                    continue;
+                }
+                let Some((i, generation)) = self.keys.find(key) else {
                     continue;
                 };
                 let st = self.x.dict_state[i as usize].load(Acquire);
