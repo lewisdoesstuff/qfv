@@ -245,10 +245,15 @@ impl VkRtManager {
             }
             Err(_) => (0, std::ptr::null_mut()),
         };
+        let remap_flags = if sample_liveness {
+            rt::remap::FLAG_SAMPLE_LIVENESS
+        } else {
+            0
+        };
         let mut i = 0;
         while i < pending.len() {
             let p = &pending[i];
-            if let Err(e) = self.remap.record_with_stats(
+            if let Err(e) = self.remap.record_with_stats_and_flags(
                 dev,
                 cb,
                 p.src,
@@ -257,6 +262,7 @@ impl VkRtManager {
                 stats_va,
                 table.mask(),
                 p.b.num_descs,
+                remap_flags,
             ) {
                 tracing::warn!(error = %e, dest = %format_args!("{:#x}", p.b.dest_va), "vk RT: a TLAS build failed");
                 SKIP_WHY[W_TLAS_ERR].fetch_add(1, Ordering::Relaxed);
@@ -324,7 +330,7 @@ impl VkRtManager {
             count(S_TLAS, "TLAS builds");
             rt10(R_TLAS, 1);
         }
-        self.refresh_slots_batch(cb, &slots);
+        self.refresh_slots_batch(cb, scratch, &slots);
         self.maybe_evict_idle();
         self.maybe_log_memory();
     }

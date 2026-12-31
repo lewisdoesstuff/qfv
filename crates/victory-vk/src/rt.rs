@@ -1205,10 +1205,26 @@ pub fn destroy(dev: &Device, a: Accel) {
     free_store(dev, a.store);
 }
 
+/// `VICTORY_VK_RT_BARRIER_NARROW` (default on; `=0` legacy `ALL_COMMANDS`
+/// barriers and mid-op `compact_size_queries`): narrows RT build / compact /
+/// slot-refresh barriers from `ALL_COMMANDS` to the exact AS + shader stages
+/// that consume them, and defers `record_compact_size_queries` until after
+/// the TLAS remap + build.
+pub fn barrier_narrow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RT_BARRIER_NARROW").map_or(true, |v| v != "0"))
+}
+
 /// Makes builds and refits before it visible to later builds and to ray
-/// queries after it (any stage).
+/// queries after it (any stage when `VICTORY_VK_RT_BARRIER_NARROW=0`, or AS
+/// build + compute + all graphics shader stages when on).
 pub fn barrier(dev: &Device, cb: vk::CommandBuffer) {
-    record_dep(dev, cb, BUILD_BARRIER);
+    let dep = if barrier_narrow() {
+        BUILD_BARRIER_NARROW
+    } else {
+        BUILD_BARRIER
+    };
+    record_dep(dev, cb, dep);
 }
 
 /// A memory dependency: (source stages, source accesses, destination
@@ -1220,13 +1236,30 @@ pub type Dep = (
     vk::AccessFlags2,
 );
 
-/// [`barrier`]'s dependency.
+/// [`barrier`]'s dependency (legacy `ALL_COMMANDS` mask).
 pub const BUILD_BARRIER: Dep = (
     vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
     vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
     vk::PipelineStageFlags2::from_raw(
         vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw()
             | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
+    ),
+    vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR.as_raw()
+            | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw(),
+    ),
+);
+
+/// [`barrier`]'s narrowed dependency (`VICTORY_VK_RT_BARRIER_NARROW`): covers
+/// later AS builds/refits/copies and all compute + graphics shader stages
+/// (ray queries) without stalling transfers, copies, or unrelated stages.
+pub const BUILD_BARRIER_NARROW: Dep = (
+    vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+    vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+    vk::PipelineStageFlags2::from_raw(
+        vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw()
+            | vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw()
+            | vk::PipelineStageFlags2::ALL_GRAPHICS.as_raw(),
     ),
     vk::AccessFlags2::from_raw(
         vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR.as_raw()
@@ -1243,6 +1276,18 @@ pub const W36_MERGED_BARRIER: Dep = (
     vk::AccessFlags2::from_raw(BUILD_BARRIER.1.as_raw() | remap::REMAP_BARRIER.1.as_raw()),
     vk::PipelineStageFlags2::from_raw(BUILD_BARRIER.2.as_raw() | remap::REMAP_BARRIER.2.as_raw()),
     vk::AccessFlags2::from_raw(BUILD_BARRIER.3.as_raw() | remap::REMAP_BARRIER.3.as_raw()),
+);
+
+/// Narrowed [`W36_MERGED_BARRIER`] (`VICTORY_VK_RT_BARRIER_NARROW`).
+pub const W36_MERGED_BARRIER_NARROW: Dep = (
+    vk::PipelineStageFlags2::from_raw(
+        BUILD_BARRIER_NARROW.0.as_raw() | remap::REMAP_BARRIER.0.as_raw(),
+    ),
+    vk::AccessFlags2::from_raw(BUILD_BARRIER_NARROW.1.as_raw() | remap::REMAP_BARRIER.1.as_raw()),
+    vk::PipelineStageFlags2::from_raw(
+        BUILD_BARRIER_NARROW.2.as_raw() | remap::REMAP_BARRIER.2.as_raw(),
+    ),
+    vk::AccessFlags2::from_raw(BUILD_BARRIER_NARROW.3.as_raw() | remap::REMAP_BARRIER.3.as_raw()),
 );
 
 /// The barrier a TLAS run records before its remap dispatches with Wave 36
@@ -1274,10 +1319,13 @@ pub enum OpBarrier {
 
 impl OpBarrier {
     pub fn dep(self) -> Dep {
+        let narrow = barrier_narrow();
         match self {
+            OpBarrier::Build if narrow => BUILD_BARRIER_NARROW,
             OpBarrier::Build => BUILD_BARRIER,
             OpBarrier::PreRemap => PRE_REMAP_BARRIER,
             OpBarrier::Remap => remap::REMAP_BARRIER,
+            OpBarrier::Merged if narrow => W36_MERGED_BARRIER_NARROW,
             OpBarrier::Merged => W36_MERGED_BARRIER,
         }
     }
@@ -2440,18 +2488,12 @@ pub fn compact_blas_batch(
         // has size >= compacted size and is kept alive by the caller.
         unsafe { f.cmd_copy_acceleration_structure(cb, &info) };
     }
-    record_dep(
-        dev,
-        cb,
-        (
-            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
-            vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
-            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
-                | vk::PipelineStageFlags2::ALL_COMMANDS,
-            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
-        ),
-    );
+    let dep = if barrier_narrow() {
+        BUILD_BARRIER_NARROW
+    } else {
+        BUILD_BARRIER
+    };
+    record_dep(dev, cb, dep);
     Ok(dests)
 }
 
@@ -2777,6 +2819,38 @@ mod tests {
         assert!(!ss.contains(S::ALL_COMMANDS));
     }
 
+    /// `VICTORY_VK_RT_BARRIER_NARROW`: narrowed RT build and merged barriers
+    /// cover AS builds/refits and compute + graphics shader stages without
+    /// using `ALL_COMMANDS`.
+    #[test]
+    fn vk_cpu_rt_barrier_narrow_covers_as_and_shaders() {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        for (name, (ss, sa, ds, da)) in [
+            ("build", BUILD_BARRIER_NARROW),
+            ("merged", W36_MERGED_BARRIER_NARROW),
+        ] {
+            assert!(!ss.contains(S::ALL_COMMANDS), "{name}: src ALL_COMMANDS");
+            assert!(!ds.contains(S::ALL_COMMANDS), "{name}: dst ALL_COMMANDS");
+            assert!(
+                ds.contains(
+                    S::ACCELERATION_STRUCTURE_BUILD_KHR | S::COMPUTE_SHADER | S::ALL_GRAPHICS
+                ),
+                "{name}: missing consumer stages {ds:?}"
+            );
+            assert!(
+                da.contains(
+                    A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR
+                ),
+                "{name}: missing AS accesses {da:?}"
+            );
+            assert!(
+                sa.contains(A::ACCELERATION_STRUCTURE_WRITE_KHR),
+                "{name}: missing AS write src {sa:?}"
+            );
+        }
+    }
+
     /// What a structure build op records, for [`op_trace`].
     #[derive(Clone, Copy, Debug)]
     enum Part {
@@ -2844,9 +2918,18 @@ mod tests {
         fn seen(ws: &[Write], stage: vk::PipelineStageFlags2, access: vk::AccessFlags2) -> bool {
             use vk::AccessFlags2 as A;
             use vk::PipelineStageFlags2 as S;
+            let graphics = S::VERTEX_SHADER
+                | S::TESSELLATION_CONTROL_SHADER
+                | S::TESSELLATION_EVALUATION_SHADER
+                | S::GEOMETRY_SHADER
+                | S::FRAGMENT_SHADER
+                | S::TASK_SHADER_EXT
+                | S::MESH_SHADER_EXT;
             ws.iter().all(|w| {
                 w.seen_by.iter().any(|&(ds, da)| {
-                    (ds.contains(S::ALL_COMMANDS) || ds.contains(stage))
+                    (ds.contains(S::ALL_COMMANDS)
+                        || ds.contains(stage)
+                        || (ds.contains(S::ALL_GRAPHICS) && graphics.contains(stage)))
                         && (da.contains(A::MEMORY_READ) || da.contains(access))
                 })
             })
