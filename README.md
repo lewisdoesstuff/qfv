@@ -140,3 +140,5 @@ The auto-exposure histogram compute barrier (`VICTORY_VK_EXPOSURE_SUMS_BARRIER`)
 Beer RR raw RT reflections (`VICTORY_DLSS_RR_RAW`) are ported from [Bedrock](https://github.com/sanzaru-js/Bedrock) (`420813ba6`, `crates/larp-hle/src/beer.rs`, GPL-3.0-or-later; originally `larp-more-better` v0.8.1, GPL-3.0-or-later).
 
 The title binary CPU patches (`crates/victory-loader/src/peng_cpu/`, `VICTORY_PENG_CPU`) are ported from PengVIn 0.3.1 (`2aba0df`, GPL-3.0-or-later) via [Bedrock](https://github.com/sanzaru-js/Bedrock) (`420813ba`, GPL-3.0-or-later).
+
+The Hybrid No-UMA Layer B1 pure-CPU allocation hooks (`crates/victory-loader/src/hybrid_cpu_heaps/`, `VICTORY_HYBRID_CPU_HEAPS`) are adapted from [EngineHook](https://git.gtahub.st/SavageCore/EngineHook) (`a0f91fcef`, GPL-3.0-or-later).

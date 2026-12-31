@@ -235,7 +235,15 @@ fn take_early() {
         }
         let began = std::time::Instant::now();
         let mut held = held_early();
-        held.fill(&EARLY, |size, (lowest, highest)| {
+        // Layer B1: when slot 4 (596 MiB) is reserved on-demand by
+        // `hybrid_cpu_heaps`, skip pre-allocating its locked 2 MiB early pool.
+        let skip_596 = victory_loader::hybrid_cpu_heaps::slot4_first_use_active();
+        let sizes: &[usize] = if skip_596 {
+            &[1172 * MIB, 32 * MIB]
+        } else {
+            &EARLY
+        };
+        held.fill(sizes, |size, (lowest, highest)| {
             let mut requirements = MEM_ADDRESS_REQUIREMENTS {
                 LowestStartingAddress: lowest as *mut c_void,
                 HighestEndingAddress: highest as *mut c_void,
