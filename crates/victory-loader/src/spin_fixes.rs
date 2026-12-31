@@ -109,8 +109,21 @@ const LOCK_RECURSION: usize = 0x10;
 const LOCK_SPIN: usize = 0x1c;
 /// A free lock's owner word.
 const CS_FREE_OWNER: u64 = 0xFFFF_FFFF_0000_0000;
-/// The fork's cap on probes of a held lock (the lock's own count is ~1,000).
-const SPIN_CAP: u32 = 1024;
+/// Default cap on probes of a held lock (tuned for 6c/12t under load;
+/// overridable via `VICTORY_TITLE_SPIN_CAP`, 0..=4096).
+const SPIN_CAP: u32 = 256;
+
+fn default_spin_cap() -> u32 {
+    let lps = std::thread::available_parallelism().map_or(12, |n| n.get());
+    if lps <= 12 { SPIN_CAP } else { 512 }
+}
+
+fn configured_spin_cap() -> u32 {
+    std::env::var("VICTORY_TITLE_SPIN_CAP")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or_else(default_spin_cap, |n| n.min(4096))
+}
 
 /// FNV-1a, 64 bits.
 pub fn fnv1a(chunks: &[&[u8]]) -> u64 {
@@ -171,14 +184,21 @@ unsafe fn slow_wait_matches(base: usize, size: usize) -> bool {
     }
 }
 
-/// What the hooks need, published before the title runs.
-struct State {
-    base: usize,
-    tls_index: Option<u32>,
-}
-
-static STATE: std::sync::OnceLock<State> = std::sync::OnceLock::new();
+/// Hook parameters published before the patch jump is written.
+/// Stored as plain atomics so `lock_hook` avoids `OnceLock` state checks and
+/// panic landing pads on every critical-section acquisition.
+static LOCK_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LOCK_TLS_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+static EFFECTIVE_SPIN_CAP: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(SPIN_CAP);
 static LOCK_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn publish_state(base: usize, tls_index: Option<u32>) {
+    use std::sync::atomic::Ordering;
+    LOCK_TLS_INDEX.store(tls_index.unwrap_or(u32::MAX), Ordering::Relaxed);
+    EFFECTIVE_SPIN_CAP.store(configured_spin_cap(), Ordering::Relaxed);
+    LOCK_BASE.store(base, Ordering::Release);
+}
 
 /// Locks taken through the replacement's slow waiter, and pops retried
 /// (counters for the log; relaxed).
@@ -220,19 +240,19 @@ fn tls_array() -> usize {
 /// The title's id for this thread, as +0x4b40 gets it.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[inline]
-fn title_tid(s: &State) -> u32 {
+fn title_tid(base: usize, tls_index: u32) -> u32 {
     // SAFETY: the title's `GetCurrentThreadId` thunk (checked at install).
-    let get_tid: extern "system" fn() -> u32 = unsafe { std::mem::transmute(s.base + GET_TID.at) };
-    let Some(index) = s.tls_index else {
+    let get_tid: extern "system" fn() -> u32 = unsafe { std::mem::transmute(base + GET_TID.at) };
+    if tls_index == u32::MAX {
         return get_tid();
-    };
+    }
     let array = tls_array();
     if array == 0 {
         return get_tid();
     }
-    // SAFETY: slot `index` is the title's static TLS block (the loader's
+    // SAFETY: slot `tls_index` is the title's static TLS block (the loader's
     // `tls::redirect` points the title's own loads there).
-    let block = unsafe { *((array as *const usize).add(index as usize)) };
+    let block = unsafe { *((array as *const usize).add(tls_index as usize)) };
     if block == 0 {
         return get_tid();
     }
@@ -256,20 +276,43 @@ pub fn acquire_ttas(
     lock: usize,
     tid: u32,
     spin_cap: u32,
+    slow_wait: impl FnMut(usize, u32, u64) -> u64,
+) {
+    acquire_ttas_lazy(lock, tid, || spin_cap, slow_wait);
+}
+
+/// As [`acquire_ttas`], but only evaluates `spin_cap` when the lock is
+/// actually contended (avoiding a read of `LOCK_SPIN` on uncontended/recursive
+/// acquires).
+#[inline]
+fn acquire_ttas_lazy(
+    lock: usize,
+    tid: u32,
+    spin_cap: impl FnOnce() -> u32,
     mut slow_wait: impl FnMut(usize, u32, u64) -> u64,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
     // SAFETY: `lock` is a live, 8-aligned critical section of the title.
     let owner = unsafe { &*(lock as *const AtomicU64) };
     let recursion = (lock + LOCK_RECURSION) as *mut u32;
+    let desired = (u64::from(tid) << 32) | 1;
     let mut observed = owner.load(Ordering::Relaxed);
+    if observed == CS_FREE_OWNER {
+        match owner.compare_exchange(CS_FREE_OWNER, desired, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => {
+                // SAFETY: taken just now by this thread.
+                unsafe { recursion.write(1) };
+                return;
+            }
+            Err(now) => observed = now,
+        }
+    }
     if (observed >> 32) as u32 == tid {
         // SAFETY: this thread holds it: only it writes the count.
         unsafe { recursion.write(recursion.read().wrapping_add(1)) };
         return;
     }
-    let desired = (u64::from(tid) << 32) | 1;
-    let mut remaining = spin_cap;
+    let mut remaining = spin_cap();
     let mut backoff = 1u32;
     loop {
         if observed == CS_FREE_OWNER {
@@ -322,14 +365,23 @@ pub fn acquire_ttas(
 /// In place of +0x4b40.
 #[cfg(all(windows, target_arch = "x86_64"))]
 extern "system" fn lock_hook(lock: usize) {
-    let s = STATE.get().expect("published before the title runs");
-    let tid = title_tid(s);
+    use std::sync::atomic::Ordering;
+    let base = LOCK_BASE.load(Ordering::Relaxed);
+    let tls_index = LOCK_TLS_INDEX.load(Ordering::Relaxed);
+    let tid = title_tid(base, tls_index);
     // SAFETY: the title's slow waiter (checked at install).
     let slow_wait: extern "system" fn(usize, u32, u64) -> u64 =
-        unsafe { std::mem::transmute(s.base + SLOW_WAIT.at) };
-    // SAFETY: as above, the lock's spin count.
-    let spin = unsafe { ((lock + LOCK_SPIN) as *const u32).read() };
-    acquire_ttas(lock, tid, spin.min(SPIN_CAP), |l, t, o| slow_wait(l, t, o));
+        unsafe { std::mem::transmute(base + SLOW_WAIT.at) };
+    acquire_ttas_lazy(
+        lock,
+        tid,
+        || {
+            // SAFETY: as above, the lock's spin count (only read when contended).
+            let spin = unsafe { ((lock + LOCK_SPIN) as *const u32).read() };
+            spin.min(EFFECTIVE_SPIN_CAP.load(Ordering::Relaxed))
+        },
+        |l, t, o| slow_wait(l, t, o),
+    );
 }
 
 /// The title's bounded MPMC pop with `pause` on its retries (see the module
@@ -414,10 +466,7 @@ pub unsafe fn install_lock_only(base: usize, size: usize) -> Patched {
     if !switch_on("VICTORY_TITLE_SPINFIX_LOCK") {
         return Patched::Failed("off (VICTORY_TITLE_SPINFIX_LOCK=0)");
     }
-    let _ = STATE.set(State {
-        base,
-        tls_index: crate::tls::title_tls_index(),
-    });
+    publish_state(base, crate::tls::title_tls_index());
     // SAFETY: the caller's promise, for every check below.
     let ok = unsafe {
         matches(base, size, &LOCK)
@@ -456,10 +505,7 @@ pub unsafe fn install(base: usize, size: usize) -> Option<Installed> {
         );
         return None;
     }
-    let _ = STATE.set(State {
-        base,
-        tls_index: crate::tls::title_tls_index(),
-    });
+    publish_state(base, crate::tls::title_tls_index());
     // SAFETY: the caller's promise.
     let lock = unsafe { install_lock_only(base, size) };
     // SAFETY: as above.
@@ -478,6 +524,7 @@ pub unsafe fn install(base: usize, size: usize) -> Option<Installed> {
     tracing::info!(
         ?done,
         tls_index = ?crate::tls::title_tls_index(),
+        spin_cap = EFFECTIVE_SPIN_CAP.load(std::sync::atomic::Ordering::Relaxed),
         "title spin fix (tequila 6995186): +0x4b40 TTAS lock, +0x4d9da60 MPMC pop pause"
     );
     Some(done)
