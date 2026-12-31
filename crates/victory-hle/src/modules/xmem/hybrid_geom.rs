@@ -885,9 +885,23 @@ static GROW_LOCK: Mutex<()> = Mutex::new(());
 /// `slab.alloc`, `SLABS`, or `victory-mem` locks.
 static DECOMMIT_LOCK: RwLock<()> = RwLock::new(());
 
+/// Dedicated leaf lock serializing `VirtualProtect` in `engine::set_protection`
+/// against `VirtualFree(MEM_DECOMMIT)`. Kept separate from `DECOMMIT_LOCK`
+/// (always acquired strictly *after* `DECOMMIT_LOCK.write()` on decommit paths)
+/// so `vk-arm` never deadlocks behind a waiting writer on Windows `SRWLock`
+/// while `vk-pipe-submit` holds `DECOMMIT_LOCK.read()` across `XPageBytes::with`.
+static PROTECT_DECOMMIT_LOCK: RwLock<()> = RwLock::new(());
+
 #[inline]
 pub(crate) fn read_guard() -> RwLockReadGuard<'static, ()> {
     DECOMMIT_LOCK.read().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+pub(crate) fn protect_guard() -> RwLockReadGuard<'static, ()> {
+    PROTECT_DECOMMIT_LOCK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// Lock-free slab base VA lookup by `SectionId` (each 1 GiB `VirtualAlloc2`
@@ -1274,6 +1288,9 @@ fn try_decommit_page(page: PhysPage) -> bool {
     let page_va = slab.base + p64 * PAGE_64K;
     let ok = {
         let _write = DECOMMIT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        let _prot_write = PROTECT_DECOMMIT_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         slab.os_committed_64k[p64].store(false, Ordering::Release);
         // SAFETY: whole 64 KiB page inside our private `VirtualAlloc2` slab,
         // verified ready and serialized by `in_flight` and `DECOMMIT_LOCK`.
@@ -1353,6 +1370,9 @@ fn trim_free_committed_cushion() {
         let mut results = Vec::with_capacity(runs.len());
         {
             let _write = DECOMMIT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+            let _prot_write = PROTECT_DECOMMIT_LOCK
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             for &(run_start, run_len) in &runs {
                 for p64 in run_start..run_start + run_len {
                     slab.os_committed_64k[p64].store(false, Ordering::Release);

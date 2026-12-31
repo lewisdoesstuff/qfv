@@ -1197,7 +1197,7 @@ fn set_protection(seg: &Seg) {
         && let Some(slab_base) = super::hybrid_geom::slab_base(first_page.section)
     {
         let section = first_page.section;
-        let _hybrid_read = super::hybrid_geom::read_guard();
+        let _hybrid_prot = super::hybrid_geom::protect_guard();
         for_each_hybrid_protect_run(
             seg.at,
             seg.len,
