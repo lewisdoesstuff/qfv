@@ -81,7 +81,15 @@ impl VkRtManager {
                 // Evicted BLASes an instance named since (`recipes`):
                 // built again from their recipes first, so this op's
                 // TLASes name them again.
-                if self.rebuild_wanted(snap, cb, scratch, keep, &mut done) {
+                let mut deferred_compact = Vec::new();
+                if self.rebuild_wanted(
+                    snap,
+                    cb,
+                    scratch,
+                    keep,
+                    &mut done,
+                    Some(&mut deferred_compact),
+                ) {
                     bars.blas_built();
                 }
                 let mut i = 0;
@@ -120,6 +128,7 @@ impl VkRtManager {
                             &builds[start..i],
                             &mut done,
                             false,
+                            Some(&mut deferred_compact),
                         );
                         if built > 0 {
                             bars.blas_built();
@@ -129,6 +138,9 @@ impl VkRtManager {
                 if let Some(b) = bars.op_ends() {
                     b.record(dev, cb);
                     card_stamp(dev, cb, "blas", take_blas_counts());
+                }
+                if !deferred_compact.is_empty() {
+                    self.flush_compact_queries(cb, scratch, keep, deferred_compact);
                 }
                 if upkeep {
                     self.upkeep(cb, keep);
@@ -192,6 +204,7 @@ impl VkRtManager {
         scratch: &mut BuildScratch,
         keep: &RtKeep,
         done: &mut Executed,
+        deferred_compact: Option<&mut Vec<(u64, Arc<Owned>, vk::AccelerationStructureKHR)>>,
     ) -> bool {
         const REBUILD_PER_OP: usize = 256;
         let recipes = {
@@ -205,7 +218,16 @@ impl VkRtManager {
             return false;
         }
         let builds: Vec<OwnedBuild> = recipes.iter().map(|r| (**r).clone()).collect();
-        let built = self.build_blas_batch(snap, cb, scratch, keep, &builds, done, true);
+        let built = self.build_blas_batch(
+            snap,
+            cb,
+            scratch,
+            keep,
+            &builds,
+            done,
+            true,
+            deferred_compact,
+        );
         // Those not built (skipped, failed) stay evicted; `rebuilt` of
         // one built already returns false (no longer being built).
         let mut ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());

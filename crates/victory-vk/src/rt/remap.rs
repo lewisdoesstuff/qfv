@@ -358,6 +358,8 @@ const OP_STORE: u32 = 62;
 const OP_ACCESS_CHAIN: u32 = 65;
 const OP_DECORATE: u32 = 71;
 const OP_MEMBER_DECORATE: u32 = 72;
+const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+const OP_COMPOSITE_EXTRACT: u32 = 81;
 const OP_U_CONVERT: u32 = 113;
 const OP_CONVERT_U_TO_PTR: u32 = 120;
 const OP_I_ADD: u32 = 128;
@@ -498,6 +500,19 @@ impl Asm {
     }
 }
 
+/// `VICTORY_VK_RT_REMAP_OPT` (default on; `=0` legacy scalar remap shader):
+/// vectorizes the 64-byte TLAS instance copy (4× `uvec4`) and 16-byte remap
+/// table probe (`uvec4`), and skips the bit-31 liveness write into PCIe BAR
+/// unless [`FLAG_SAMPLE_LIVENESS`] is set in push constants.
+pub fn remap_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RT_REMAP_OPT").map_or(true, |v| v != "0"))
+}
+
+/// Push flag: stamp bit 31 of the remap table entry's `host_hi` word on hit
+/// for periodic CPU-side BLAS liveness harvesting (`sample_liveness` frames).
+pub const FLAG_SAMPLE_LIVENESS: u32 = 1;
+
 /// What an instance record keeps of its dword 13: the shader table offset (24
 /// bits) and, of the eight flag bits above it, the four that Vulkan's
 /// `VkGeometryInstanceFlagsKHR` defines without an extension (culling off,
@@ -547,7 +562,310 @@ pub const FLAGS_KEPT: u32 = 0x00FF_FFFF
 ///     dst.w[14] = hlo; dst.w[15] = hhi;
 /// }
 /// ```
+/// The optimized remap program (`VICTORY_VK_RT_REMAP_OPT`, default on):
+/// copies the 64-byte instance record as 4× `uvec4` (16-byte aligned),
+/// loads each 16-byte remap table entry as a single `uvec4`, and gates the
+/// bit-31 liveness write into `table_va` on `(p.flags & FLAG_SAMPLE_LIVENESS)`.
+///
+/// Requires `src_va`, `dst_va`, and `table_va` to be 16-byte aligned;
+/// [`RemapPass`] falls back to [`program_scalar`] otherwise.
 pub fn program() -> Vec<u32> {
+    let mut a = Asm {
+        next: 1,
+        annot: Vec::new(),
+        types: Vec::new(),
+        code: Vec::new(),
+        k32: Default::default(),
+        k64: Default::default(),
+        u32t: 0,
+        u64t: 0,
+        psb_u32: 0,
+    };
+    // Types.
+    let void = a.ty(OP_TYPE_VOID, &[]);
+    let void_fn = a.ty(OP_TYPE_FUNCTION, &[void]);
+    let u32t = a.ty(OP_TYPE_INT, &[32, 0]);
+    let u64t = a.ty(OP_TYPE_INT, &[64, 0]);
+    a.u32t = u32t;
+    a.u64t = u64t;
+    let boolt = a.ty(OP_TYPE_BOOL, &[]);
+    let v3 = a.ty(OP_TYPE_VECTOR, &[u32t, 3]);
+    let v4 = a.ty(OP_TYPE_VECTOR, &[u32t, 4]);
+    let in_v3 = a.ty(OP_TYPE_POINTER, &[SC_INPUT, v3]);
+    let in_u32 = a.ty(OP_TYPE_POINTER, &[SC_INPUT, u32t]);
+    let pc_struct = a.ty(OP_TYPE_STRUCT, &[u64t, u64t, u64t, u64t, u32t, u32t, u32t]);
+    let pc_ptr = a.ty(OP_TYPE_POINTER, &[SC_PUSH_CONSTANT, pc_struct]);
+    let pc_u64 = a.ty(OP_TYPE_POINTER, &[SC_PUSH_CONSTANT, u64t]);
+    let pc_u32 = a.ty(OP_TYPE_POINTER, &[SC_PUSH_CONSTANT, u32t]);
+    let rarr = a.ty(OP_TYPE_RUNTIME_ARRAY, &[u32t]);
+    let words = a.ty(OP_TYPE_STRUCT, &[rarr]);
+    let psb_words = a.ty(OP_TYPE_POINTER, &[SC_PSB, words]);
+    let psb_u32 = a.ty(OP_TYPE_POINTER, &[SC_PSB, u32t]);
+    a.psb_u32 = psb_u32;
+    let rarr_v4 = a.ty(OP_TYPE_RUNTIME_ARRAY, &[v4]);
+    let vecs = a.ty(OP_TYPE_STRUCT, &[rarr_v4]);
+    let psb_vecs = a.ty(OP_TYPE_POINTER, &[SC_PSB, vecs]);
+    let psb_v4 = a.ty(OP_TYPE_POINTER, &[SC_PSB, v4]);
+    let fn_u32 = a.ty(OP_TYPE_POINTER, &[SC_FUNCTION, u32t]);
+    // Global variables: the invocation id and the push block.
+    let gid = a.id();
+    emit(&mut a.types, OP_VARIABLE, &[in_v3, gid, SC_INPUT]);
+    let pc = a.id();
+    emit(&mut a.types, OP_VARIABLE, &[pc_ptr, pc, SC_PUSH_CONSTANT]);
+    // Decorations.
+    emit(
+        &mut a.annot,
+        OP_DECORATE,
+        &[gid, DEC_BUILTIN, BUILTIN_GLOBAL_INVOCATION_ID],
+    );
+    emit(&mut a.annot, OP_DECORATE, &[pc_struct, DEC_BLOCK]);
+    for (m, off) in [0u32, 8, 16, 24, 32, 36, 40].into_iter().enumerate() {
+        emit(
+            &mut a.annot,
+            OP_MEMBER_DECORATE,
+            &[pc_struct, m as u32, DEC_OFFSET, off],
+        );
+    }
+    emit(&mut a.annot, OP_DECORATE, &[rarr, DEC_ARRAY_STRIDE, 4]);
+    emit(&mut a.annot, OP_DECORATE, &[words, DEC_BLOCK]);
+    emit(&mut a.annot, OP_MEMBER_DECORATE, &[words, 0, DEC_OFFSET, 0]);
+    emit(&mut a.annot, OP_DECORATE, &[rarr_v4, DEC_ARRAY_STRIDE, 16]);
+    emit(&mut a.annot, OP_DECORATE, &[vecs, DEC_BLOCK]);
+    emit(&mut a.annot, OP_MEMBER_DECORATE, &[vecs, 0, DEC_OFFSET, 0]);
+
+    // The function: blocks in structured order.
+    let f = a.id();
+    let l_entry = a.id();
+    let l_ret = a.id();
+    let l_main = a.id();
+    let l_head = a.id();
+    let l_cond = a.id();
+    let l_body = a.id();
+    let l_brk = a.id();
+    let l_b1 = a.id();
+    let l_hit = a.id();
+    let l_mark = a.id();
+    let l_mark_done = a.id();
+    let l_b2 = a.id();
+    let l_cont = a.id();
+    let l_end = a.id();
+    let l_miss = a.id();
+    let l_done = a.id();
+    emit(&mut a.code, OP_FUNCTION, &[void, f, 0, void_fn]);
+    a.label(l_entry);
+    let v_step = a.op(OP_VARIABLE, fn_u32, &[SC_FUNCTION]);
+    let v_hlo = a.op(OP_VARIABLE, fn_u32, &[SC_FUNCTION]);
+    let v_hhi = a.op(OP_VARIABLE, fn_u32, &[SC_FUNCTION]);
+    let c0 = a.c32(0);
+    let c1 = a.c32(1);
+    let gx = a.op(OP_ACCESS_CHAIN, in_u32, &[gid, c0]);
+    let i = a.op(OP_LOAD, u32t, &[gx]);
+    let ld32 = |a: &mut Asm, member: u32| -> u32 {
+        let m = a.c32(member);
+        let p = a.op(OP_ACCESS_CHAIN, pc_u32, &[pc, m]);
+        a.op(OP_LOAD, u32t, &[p])
+    };
+    let ld64 = |a: &mut Asm, member: u32| -> u32 {
+        let m = a.c32(member);
+        let p = a.op(OP_ACCESS_CHAIN, pc_u64, &[pc, m]);
+        a.op(OP_LOAD, u64t, &[p])
+    };
+    let count = ld32(&mut a, 5);
+    let oob = a.op(OP_U_GREATER_THAN_EQUAL, boolt, &[i, count]);
+    a.stmt(OP_SELECTION_MERGE, &[l_main, 0]);
+    a.stmt(OP_BRANCH_CONDITIONAL, &[oob, l_ret, l_main]);
+    a.label(l_ret);
+    a.stmt(OP_RETURN, &[]);
+
+    a.label(l_main);
+    let src_va = ld64(&mut a, 0);
+    let dst_va = ld64(&mut a, 1);
+    let table_va = ld64(&mut a, 2);
+    let stats_va = ld64(&mut a, 3);
+    let tmask = ld32(&mut a, 4);
+    let flags = ld32(&mut a, 6);
+    let c_live = a.c32(FLAG_SAMPLE_LIVENESS);
+    let live_bit = a.iop(OP_BITWISE_AND, flags, c_live);
+    let do_liveness = a.lop(OP_I_NOT_EQUAL, boolt, live_bit, c0);
+    let i64v = a.op(OP_U_CONVERT, u64t, &[i]);
+    let c_rec = a.c64(RECORD);
+    let off = a.lop(OP_I_MUL, u64t, i64v, c_rec);
+    let sp = a.lop(OP_I_ADD, u64t, src_va, off);
+    let dp = a.lop(OP_I_ADD, u64t, dst_va, off);
+    let svbase = a.op(OP_CONVERT_U_TO_PTR, psb_vecs, &[sp]);
+    let dvbase = a.op(OP_CONVERT_U_TO_PTR, psb_vecs, &[dp]);
+    // Copy the 64-byte instance record as 4x uvec4 (16-byte aligned).
+    for q in 0..3u32 {
+        let qidx = a.c32(q);
+        let sp_q = a.op(OP_ACCESS_CHAIN, psb_v4, &[svbase, c0, qidx]);
+        let vq = a.op(OP_LOAD, v4, &[sp_q, MEM_ALIGNED, 16]);
+        let dp_q = a.op(OP_ACCESS_CHAIN, psb_v4, &[dvbase, c0, qidx]);
+        a.stmt(OP_STORE, &[dp_q, vq, MEM_ALIGNED, 16]);
+    }
+    let c3 = a.c32(3);
+    let sp_q3 = a.op(OP_ACCESS_CHAIN, psb_v4, &[svbase, c0, c3]);
+    let q3 = a.op(OP_LOAD, v4, &[sp_q3, MEM_ALIGNED, 16]);
+    let w12 = a.op(OP_COMPOSITE_EXTRACT, u32t, &[q3, 0]);
+    let w13 = a.op(OP_COMPOSITE_EXTRACT, u32t, &[q3, 1]);
+    let lo = a.op(OP_COMPOSITE_EXTRACT, u32t, &[q3, 2]);
+    let hi = a.op(OP_COMPOSITE_EXTRACT, u32t, &[q3, 3]);
+    let c_flags = a.c32(FLAGS_KEPT);
+    let w13_out = a.iop(OP_BITWISE_AND, w13, c_flags);
+    // hash(lo, hi), as `super::hash`.
+    let k_phi = a.c32(0x9E37_79B1);
+    let k_m1 = a.c32(0x7FEB_352D);
+    let k_m2 = a.c32(0x846C_A68B);
+    let c15 = a.c32(15);
+    let c16 = a.c32(16);
+    let t = a.iop(OP_I_MUL, hi, k_phi);
+    let h0 = a.iop(OP_BITWISE_XOR, lo, t);
+    let s = a.iop(OP_SHIFT_RIGHT_LOGICAL, h0, c16);
+    let h1 = a.iop(OP_BITWISE_XOR, h0, s);
+    let h2 = a.iop(OP_I_MUL, h1, k_m1);
+    let s = a.iop(OP_SHIFT_RIGHT_LOGICAL, h2, c15);
+    let h3 = a.iop(OP_BITWISE_XOR, h2, s);
+    let h4 = a.iop(OP_I_MUL, h3, k_m2);
+    let s = a.iop(OP_SHIFT_RIGHT_LOGICAL, h4, c16);
+    let h = a.iop(OP_BITWISE_XOR, h4, s);
+    a.stmt(OP_STORE, &[v_step, c0]);
+    a.stmt(OP_STORE, &[v_hlo, c0]);
+    a.stmt(OP_STORE, &[v_hhi, c0]);
+    a.stmt(OP_BRANCH, &[l_head]);
+
+    // for (step = 0; step < MAX_PROBES; step++) { ... }
+    a.label(l_head);
+    a.stmt(OP_LOOP_MERGE, &[l_end, l_cont, 0]);
+    a.stmt(OP_BRANCH, &[l_cond]);
+    a.label(l_cond);
+    let st = a.op(OP_LOAD, u32t, &[v_step]);
+    let c_probes = a.c32(MAX_PROBES);
+    let more = a.op(OP_U_LESS_THAN, boolt, &[st, c_probes]);
+    a.stmt(OP_BRANCH_CONDITIONAL, &[more, l_body, l_end]);
+
+    a.label(l_body);
+    let st = a.op(OP_LOAD, u32t, &[v_step]);
+    let sum = a.iop(OP_I_ADD, h, st);
+    let slot = a.iop(OP_BITWISE_AND, sum, tmask);
+    let slot64 = a.op(OP_U_CONVERT, u64t, &[slot]);
+    let c_entry = a.c64(ENTRY);
+    let eoff = a.lop(OP_I_MUL, u64t, slot64, c_entry);
+    let ep = a.lop(OP_I_ADD, u64t, table_va, eoff);
+    let tvb = a.op(OP_CONVERT_U_TO_PTR, psb_vecs, &[ep]);
+    let ep_v4 = a.op(OP_ACCESS_CHAIN, psb_v4, &[tvb, c0, c0]);
+    let ev = a.op(OP_LOAD, v4, &[ep_v4, MEM_ALIGNED, 16]);
+    let elo = a.op(OP_COMPOSITE_EXTRACT, u32t, &[ev, 0]);
+    let ehi = a.op(OP_COMPOSITE_EXTRACT, u32t, &[ev, 1]);
+    let either = a.iop(OP_BITWISE_OR, elo, ehi);
+    let empty = a.lop(OP_I_EQUAL, boolt, either, c0);
+    a.stmt(OP_SELECTION_MERGE, &[l_b1, 0]);
+    a.stmt(OP_BRANCH_CONDITIONAL, &[empty, l_brk, l_b1]);
+    a.label(l_brk);
+    a.stmt(OP_BRANCH, &[l_end]);
+    a.label(l_b1);
+    let e_lo = a.lop(OP_I_EQUAL, boolt, elo, lo);
+    let e_hi = a.lop(OP_I_EQUAL, boolt, ehi, hi);
+    let same = a.lop(OP_LOGICAL_AND, boolt, e_lo, e_hi);
+    a.stmt(OP_SELECTION_MERGE, &[l_b2, 0]);
+    a.stmt(OP_BRANCH_CONDITIONAL, &[same, l_hit, l_b2]);
+    a.label(l_hit);
+    let host_lo = a.op(OP_COMPOSITE_EXTRACT, u32t, &[ev, 2]);
+    let raw_hi = a.op(OP_COMPOSITE_EXTRACT, u32t, &[ev, 3]);
+    // Bit 31 of `host_hi` (bit 63 of the 64-bit host device address) is always
+    // 0 on 48-bit GPU virtual addresses. Stamp it on hit ONLY when the push
+    // constant requests liveness sampling (1/64 frames), avoiding PCIe BAR
+    // writes on the other 63/64 frames.
+    let c_hi_mask = a.c32(0x7FFF_FFFF);
+    let c_used_bit = a.c32(0x8000_0000);
+    let host_hi = a.iop(OP_BITWISE_AND, raw_hi, c_hi_mask);
+    let used_flag = a.iop(OP_BITWISE_AND, raw_hi, c_used_bit);
+    let not_marked = a.lop(OP_I_EQUAL, boolt, used_flag, c0);
+    let should_mark = a.lop(OP_LOGICAL_AND, boolt, do_liveness, not_marked);
+    a.stmt(OP_SELECTION_MERGE, &[l_mark_done, 0]);
+    a.stmt(OP_BRANCH_CONDITIONAL, &[should_mark, l_mark, l_mark_done]);
+    a.label(l_mark);
+    let tb = a.op(OP_CONVERT_U_TO_PTR, psb_words, &[ep]);
+    let marked_hi = a.iop(OP_BITWISE_OR, raw_hi, c_used_bit);
+    a.store_word(tb, 3, marked_hi);
+    a.stmt(OP_BRANCH, &[l_mark_done]);
+    a.label(l_mark_done);
+    a.stmt(OP_STORE, &[v_hlo, host_lo]);
+    a.stmt(OP_STORE, &[v_hhi, host_hi]);
+    a.stmt(OP_BRANCH, &[l_end]);
+    a.label(l_b2);
+    a.stmt(OP_BRANCH, &[l_cont]);
+    a.label(l_cont);
+    let st = a.op(OP_LOAD, u32t, &[v_step]);
+    let next = a.iop(OP_I_ADD, st, c1);
+    a.stmt(OP_STORE, &[v_step, next]);
+    a.stmt(OP_BRANCH, &[l_head]);
+
+    // Unmapped (no hit, or a zero host address): clear the instance mask.
+    a.label(l_end);
+    let hl = a.op(OP_LOAD, u32t, &[v_hlo]);
+    let hh = a.op(OP_LOAD, u32t, &[v_hhi]);
+    let any = a.iop(OP_BITWISE_OR, hl, hh);
+    let miss = a.lop(OP_I_EQUAL, boolt, any, c0);
+    let c_low24 = a.c32(0x00FF_FFFF);
+    let w12_cleared = a.iop(OP_BITWISE_AND, w12, c_low24);
+    let w12_out = a.op(OP_SELECT, u32t, &[miss, w12_cleared, w12]);
+    let q3_out = a.op(OP_COMPOSITE_CONSTRUCT, v4, &[w12_out, w13_out, hl, hh]);
+    let dp_q3 = a.op(OP_ACCESS_CHAIN, psb_v4, &[dvbase, c0, c3]);
+    a.stmt(OP_STORE, &[dp_q3, q3_out, MEM_ALIGNED, 16]);
+    // Optional GPU miss telemetry (only runs on misses when `stats_va != 0`).
+    let c64_0 = a.c64(0);
+    let has_stats = a.lop(OP_I_NOT_EQUAL, boolt, stats_va, c64_0);
+    let log_miss = a.lop(OP_LOGICAL_AND, boolt, miss, has_stats);
+    a.stmt(OP_SELECTION_MERGE, &[l_done, 0]);
+    a.stmt(OP_BRANCH_CONDITIONAL, &[log_miss, l_miss, l_done]);
+    a.label(l_miss);
+    let sbase = a.op(OP_CONVERT_U_TO_PTR, psb_words, &[stats_va]);
+    let va_or = a.iop(OP_BITWISE_OR, lo, hi);
+    let has_va = a.lop(OP_I_NOT_EQUAL, boolt, va_or, c0);
+    let c_mask_bits = a.c32(0xFF00_0000);
+    let mask_bits = a.iop(OP_BITWISE_AND, w12, c_mask_bits);
+    let has_mask = a.lop(OP_I_NOT_EQUAL, boolt, mask_bits, c0);
+    let active_miss = a.lop(OP_LOGICAL_AND, boolt, has_va, has_mask);
+    let inc0 = a.op(OP_SELECT, u32t, &[has_va, c1, c0]);
+    let inc1 = a.op(OP_SELECT, u32t, &[has_mask, c1, c0]);
+    let inc2 = a.op(OP_SELECT, u32t, &[has_va, c0, c1]);
+    let inc3 = a.op(OP_SELECT, u32t, &[active_miss, c1, c0]);
+    a.atomic_add_word(sbase, STAT_REMAP_MISS as u32, inc0);
+    a.atomic_add_word(sbase, STAT_MASK_CLEARED as u32, inc1);
+    a.atomic_add_word(sbase, STAT_REMAP_NULL as u32, inc2);
+    a.atomic_add_word(sbase, STAT_ACTIVE_MISS as u32, inc3);
+    a.stmt(OP_BRANCH, &[l_done]);
+    a.label(l_done);
+    a.stmt(OP_RETURN, &[]);
+    emit(&mut a.code, OP_FUNCTION_END, &[]);
+
+    let mut out = vec![0x0723_0203, 0x0001_0600, 0, a.next, 0];
+    for cap in [CAP_SHADER, CAP_INT64, CAP_PSB_ADDRESSES] {
+        emit(&mut out, OP_CAPABILITY, &[cap]);
+    }
+    emit(
+        &mut out,
+        OP_MEMORY_MODEL,
+        &[ADDRESSING_PSB64, MEMORY_GLSL450],
+    );
+    emit(
+        &mut out,
+        OP_ENTRY_POINT,
+        &[MODEL_GLCOMPUTE, f, 0x6E69_616D, 0, gid, pc],
+    );
+    emit(
+        &mut out,
+        OP_EXECUTION_MODE,
+        &[f, MODE_LOCAL_SIZE, GROUP, 1, 1],
+    );
+    out.extend_from_slice(&a.annot);
+    out.extend_from_slice(&a.types);
+    out.extend_from_slice(&a.code);
+    out
+}
+
+/// The legacy scalar remap program (`VICTORY_VK_RT_REMAP_OPT=0`, or when
+/// `src_va` / `table_va` is only 4-byte aligned).
+pub fn program_scalar() -> Vec<u32> {
     let mut a = Asm {
         next: 1,
         annot: Vec::new(),
@@ -845,7 +1163,7 @@ pub const STAT_REMAP_NULL: usize = 2;
 /// Active miss: non-zero console BLAS address AND non-zero instance mask.
 pub const STAT_ACTIVE_MISS: usize = 3;
 
-/// The push block of the program (`P` above), 40 bytes.
+/// The push block of the program (`P` above), 48 bytes.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Push {
@@ -855,18 +1173,22 @@ struct Push {
     stats_va: u64,
     table_mask: u32,
     count: u32,
+    flags: u32,
+    _pad: u32,
 }
 
-/// The compute pipeline of the remap program and its layout: no sets, one
-/// compute push range of 32 bytes.
+/// The compute pipelines of the remap program and their shared layout: no sets,
+/// one compute push range of 44 bytes.
 pub struct RemapPass {
     pipeline: vk::Pipeline,
+    pipeline_scalar: vk::Pipeline,
     layout: vk::PipelineLayout,
 }
 
 impl RemapPass {
-    /// Makes the pipeline. Made with `DESCRIPTOR_BUFFER_EXT` when the device has
-    /// the extension, so it binds while the descriptor heaps are bound.
+    /// Makes the pipelines (vectorized `4× uvec4` and legacy scalar). Made
+    /// with `DESCRIPTOR_BUFFER_EXT` when the device has the extension, so they
+    /// bind while the descriptor heaps are bound.
     pub fn new(dev: &Device) -> Result<RemapPass> {
         let d = &dev.device;
         let push = [vk::PushConstantRange::default()
@@ -880,52 +1202,73 @@ impl RemapPass {
             )
         }
         .map_err(|r| Error::vk("vkCreatePipelineLayout (tlas remap)", r))?;
-        let code = program();
-        // SAFETY: SPIR-V of `program` (structure checked by this module's tests).
-        let module = unsafe {
-            d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
-        };
-        let module = match module {
-            Ok(m) => m,
-            Err(r) => {
+        let make_pipe =
+            |code: &[u32], what: &'static str, pipe_what: &'static str| -> Result<vk::Pipeline> {
+                // SAFETY: SPIR-V of `program` / `program_scalar` (checked by tests).
+                let module = unsafe {
+                    d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None)
+                }
+                .map_err(|r| Error::vk(what, r))?;
+                // Not robust (D3): the program reads raw addresses, by design.
+                let mut rob = crate::shader::pipeline::robustness(false);
+                let flags = if dev.dbuf.is_some() {
+                    vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+                } else {
+                    vk::PipelineCreateFlags::empty()
+                };
+                let ci = [vk::ComputePipelineCreateInfo::default()
+                    .flags(flags)
+                    .stage(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(module)
+                            .name(c"main")
+                            .with_robustness(&mut rob),
+                    )
+                    .layout(layout)];
+                // SAFETY: valid create info; the module and `rob` outlive the call,
+                // and the module is destroyed after.
+                let made =
+                    unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
+                // SAFETY: the pipeline (if made) holds what it needs.
+                unsafe { d.destroy_shader_module(module, None) };
+                match made {
+                    Ok(p) => Ok(p[0]),
+                    Err((_, r)) => Err(Error::vk(pipe_what, r)),
+                }
+            };
+        let pipeline = match make_pipe(
+            &program(),
+            "vkCreateShaderModule (tlas remap)",
+            "vkCreateComputePipelines (tlas remap)",
+        ) {
+            Ok(p) => p,
+            Err(e) => {
                 // SAFETY: ours, unused.
                 unsafe { d.destroy_pipeline_layout(layout, None) };
-                return Err(Error::vk("vkCreateShaderModule (tlas remap)", r));
+                return Err(e);
             }
         };
-        // Not robust (D3): the program reads raw addresses, by design.
-        let mut rob = crate::shader::pipeline::robustness(false);
-        let flags = if dev.dbuf.is_some() {
-            vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
-        } else {
-            vk::PipelineCreateFlags::empty()
-        };
-        let ci = [vk::ComputePipelineCreateInfo::default()
-            .flags(flags)
-            .stage(
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(module)
-                    .name(c"main")
-                    .with_robustness(&mut rob),
-            )
-            .layout(layout)];
-        // SAFETY: valid create info; the module and `rob` outlive the call,
-        // and the module is destroyed after.
-        let made = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
-        // SAFETY: the pipeline (if made) holds what it needs.
-        unsafe { d.destroy_shader_module(module, None) };
-        match made {
-            Ok(p) => Ok(RemapPass {
-                pipeline: p[0],
-                layout,
-            }),
-            Err((_, r)) => {
+        let pipeline_scalar = match make_pipe(
+            &program_scalar(),
+            "vkCreateShaderModule (tlas remap scalar)",
+            "vkCreateComputePipelines (tlas remap scalar)",
+        ) {
+            Ok(p) => p,
+            Err(e) => {
                 // SAFETY: ours, unused.
-                unsafe { d.destroy_pipeline_layout(layout, None) };
-                Err(Error::vk("vkCreateComputePipelines (tlas remap)", r))
+                unsafe {
+                    d.destroy_pipeline(pipeline, None);
+                    d.destroy_pipeline_layout(layout, None);
+                }
+                return Err(e);
             }
-        }
+        };
+        Ok(RemapPass {
+            pipeline,
+            pipeline_scalar,
+            layout,
+        })
     }
 
     /// Records the remap of `count` instance records on `cb` (outside a render
@@ -954,6 +1297,8 @@ impl RemapPass {
 
     /// Like [`Self::record`], plus optional 16-byte GPU miss counters at
     /// `stats_va` (4-byte aligned, zeroed by the caller; `0` disables).
+    /// Stamps bit 31 liveness on hits (use [`Self::record_with_stats_and_flags`]
+    /// to skip BAR writes on non-sampling frames).
     #[allow(clippy::too_many_arguments)]
     pub fn record_with_stats(
         &self,
@@ -965,6 +1310,34 @@ impl RemapPass {
         stats_va: vk::DeviceAddress,
         table_mask: u32,
         count: u32,
+    ) -> Result<()> {
+        self.record_with_stats_and_flags(
+            dev,
+            cb,
+            src_va,
+            dst_va,
+            table_va,
+            stats_va,
+            table_mask,
+            count,
+            FLAG_SAMPLE_LIVENESS,
+        )
+    }
+
+    /// Like [`Self::record_with_stats`], with explicit push `flags`
+    /// (e.g. [`FLAG_SAMPLE_LIVENESS`] only on periodic liveness frames).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_stats_and_flags(
+        &self,
+        dev: &Device,
+        cb: vk::CommandBuffer,
+        src_va: vk::DeviceAddress,
+        dst_va: vk::DeviceAddress,
+        table_va: vk::DeviceAddress,
+        stats_va: vk::DeviceAddress,
+        table_mask: u32,
+        count: u32,
+        flags: u32,
     ) -> Result<()> {
         if count == 0 {
             return Ok(());
@@ -994,12 +1367,19 @@ impl RemapPass {
             stats_va,
             table_mask,
             count,
+            flags,
+            _pad: 0,
+        };
+        let pipe = if remap_opt() && (src_va & 15 == 0) && (table_va & 15 == 0) {
+            self.pipeline
+        } else {
+            self.pipeline_scalar
         };
         // SAFETY: recording outside a render pass (the caller's contract);
         // the pipeline and layout are ours and alive; `Push` is plain data.
         unsafe {
             dev.device
-                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
             dev.device.cmd_push_constants(
                 cb,
                 self.layout,
@@ -1018,12 +1398,13 @@ impl RemapPass {
         super::record_dep(dev, cb, REMAP_BARRIER);
     }
 
-    /// Frees the pipeline and layout. The card must be past its last use (queue
+    /// Frees the pipelines and layout. The card must be past its last use (queue
     /// it on `submit::Retire`).
     pub fn destroy(self, dev: &Device) {
         // SAFETY: ours, no longer in use (the caller's contract).
         unsafe {
             dev.device.destroy_pipeline(self.pipeline, None);
+            dev.device.destroy_pipeline(self.pipeline_scalar, None);
             dev.device.destroy_pipeline_layout(self.layout, None);
         }
     }
@@ -1276,10 +1657,14 @@ mod tests {
         // Every block ends in exactly one terminator: labels == terminators.
         let terminators = count(OP_BRANCH) + count(OP_BRANCH_CONDITIONAL) + count(OP_RETURN);
         assert_eq!(count(OP_LABEL), terminators);
-        // Every PhysicalStorageBuffer load and store carries `Aligned 4`.
+        // Every PhysicalStorageBuffer store carries `Aligned 4` or `Aligned 16`.
         for (op, o) in &ops {
             if *op == OP_STORE && o.len() == 4 {
-                assert_eq!(&o[2..], &[MEM_ALIGNED, 4]);
+                assert!(
+                    &o[2..] == &[MEM_ALIGNED, 4] || &o[2..] == &[MEM_ALIGNED, 16],
+                    "unexpected store memory access: {:?}",
+                    &o[2..]
+                );
             }
         }
         // Branch targets and merge blocks are labels.
@@ -1299,8 +1684,86 @@ mod tests {
                 _ => {}
             }
         }
-        // The push block is 40 bytes, as `Push`.
-        assert_eq!(size_of::<Push>(), 40);
+        // The push block is 48 bytes (8-byte aligned), as `Push`.
+        assert_eq!(size_of::<Push>(), 48);
+    }
+
+    /// Both the vectorized (`program`) and legacy scalar (`program_scalar`)
+    /// remap shaders must be structurally valid SPIR-V, and `program` must
+    /// use 16-byte aligned `uvec4` loads/stores and gate liveness marking on
+    /// `FLAG_SAMPLE_LIVENESS`.
+    #[test]
+    fn vk_cpu_remap_opt_uses_uvec4_and_gates_liveness() {
+        for (name, w) in [("opt", program()), ("scalar", program_scalar())] {
+            assert_eq!(w[0], 0x0723_0203, "{name}: magic");
+            assert_eq!(w[1], 0x0001_0600, "{name}: version");
+            let bound = w[3];
+            let mut at = 5;
+            let mut ops = Vec::new();
+            while at < w.len() {
+                let n = (w[at] >> 16) as usize;
+                assert!(n >= 1 && at + n <= w.len(), "{name}: bad length at {at}");
+                ops.push((w[at] & 0xffff, &w[at + 1..at + n]));
+                at += n;
+            }
+            assert_eq!(at, w.len(), "{name}: trailing words");
+            let labels: std::collections::HashSet<u32> = ops
+                .iter()
+                .filter(|(op, _)| *op == OP_LABEL)
+                .map(|(_, o)| {
+                    assert!(o[0] < bound);
+                    o[0]
+                })
+                .collect();
+            for (op, o) in &ops {
+                match *op {
+                    OP_BRANCH => assert!(labels.contains(&o[0]), "{name}: branch target"),
+                    OP_BRANCH_CONDITIONAL => {
+                        assert!(
+                            labels.contains(&o[1]) && labels.contains(&o[2]),
+                            "{name}: cond branch target"
+                        );
+                    }
+                    OP_SELECTION_MERGE => {
+                        assert!(labels.contains(&o[0]), "{name}: selection merge")
+                    }
+                    OP_LOOP_MERGE => {
+                        assert!(
+                            labels.contains(&o[0]) && labels.contains(&o[1]),
+                            "{name}: loop merge"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if name == "opt" {
+                let loads_16 = ops
+                    .iter()
+                    .filter(|(op, o)| {
+                        *op == OP_LOAD && o.len() >= 5 && o[3] == MEM_ALIGNED && o[4] == 16
+                    })
+                    .count();
+                let stores_16 = ops
+                    .iter()
+                    .filter(|(op, o)| {
+                        *op == OP_STORE && o.len() >= 4 && o[2] == MEM_ALIGNED && o[3] == 16
+                    })
+                    .count();
+                assert_eq!(
+                    loads_16, 5,
+                    "4 instance uvec4 loads + 1 table entry uvec4 load"
+                );
+                assert_eq!(stores_16, 4, "4 instance uvec4 stores");
+                let has_live_const = ops
+                    .iter()
+                    .any(|(op, o)| *op == OP_CONSTANT && o[2..] == [FLAG_SAMPLE_LIVENESS]);
+                assert!(has_live_const, "must check FLAG_SAMPLE_LIVENESS constant");
+                let has_vec4 = ops
+                    .iter()
+                    .any(|(op, o)| *op == OP_TYPE_VECTOR && o.len() == 3 && o[2] == 4);
+                assert!(has_vec4, "must define uvec4 type");
+            }
+        }
     }
 
     /// The console's flags lose the bits Vulkan does not define, and only

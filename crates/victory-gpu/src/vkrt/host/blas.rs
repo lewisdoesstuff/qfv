@@ -3,6 +3,7 @@
 use super::*;
 
 impl VkRtManager {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_blas_batch(
         &self,
         snap: &mut Arc<AddrTable>,
@@ -12,6 +13,7 @@ impl VkRtManager {
         builds: &[OwnedBuild],
         done: &mut Executed,
         rebuilt: bool,
+        deferred_compact: Option<&mut Vec<(u64, Arc<Owned>, vk::AccelerationStructureKHR)>>,
     ) -> usize {
         let refit = refit_on();
         let skip_same = skip_same_on();
@@ -345,38 +347,12 @@ impl VkRtManager {
         drop(held);
         drop(wrote);
         if !compact_cands.is_empty() {
-            let mut cq = keep
-                .compact_queries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut idx = 0;
-            while idx < compact_cands.len() {
-                let Some(pool) = self.take_compact_pool() else {
-                    for (_, o, _) in &compact_cands[idx..] {
-                        o.writes.release();
-                    }
-                    break;
-                };
-                let end = (idx + pool.cap()).min(compact_cands.len());
-                let handles: Vec<vk::AccelerationStructureKHR> =
-                    compact_cands[idx..end].iter().map(|(_, _, h)| *h).collect();
-                match rt::record_compact_size_queries(&self.b.dev, cb, &pool, scratch, &handles) {
-                    Ok(Some((ptr, n))) if n > 0 => {
-                        let items: Vec<Candidate> = compact_cands[idx..idx + n]
-                            .iter()
-                            .map(|(va, o, _)| Candidate::new(*va, o.clone()))
-                            .collect();
-                        rt10(R_COMPACT_QUERIED, n as u64);
-                        cq.push((pool, ptr, items));
-                    }
-                    _ => {
-                        for (_, o, _) in &compact_cands[idx..end] {
-                            o.writes.release();
-                        }
-                        self.return_compact_pool(pool);
-                    }
-                }
-                idx = end;
+            if let Some(out) = deferred_compact
+                && rt::barrier_narrow()
+            {
+                out.extend(compact_cands);
+            } else {
+                self.flush_compact_queries(cb, scratch, keep, compact_cands);
             }
         }
         self.insert_blas_entries(new_entries, rebuilt);
@@ -385,6 +361,56 @@ impl VkRtManager {
             self.keep_lost(&lost);
         }
         built
+    }
+
+    /// Records `vkCmdWriteAccelerationStructuresPropertiesKHR` + query copy
+    /// for compacted-size readback. Called at the end of `execute_op` when
+    /// `VICTORY_VK_RT_BARRIER_NARROW` is on so the mid-op query reset +
+    /// `COPY_QUERY_POOL_RESULTS | WAIT` + `HOST` barrier doesn't sit on the
+    /// BLAS → remap → TLAS critical path.
+    pub(super) fn flush_compact_queries(
+        &self,
+        cb: vk::CommandBuffer,
+        scratch: &mut BuildScratch,
+        keep: &RtKeep,
+        compact_cands: Vec<(u64, Arc<Owned>, vk::AccelerationStructureKHR)>,
+    ) {
+        if compact_cands.is_empty() {
+            return;
+        }
+        let mut cq = keep
+            .compact_queries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut idx = 0;
+        while idx < compact_cands.len() {
+            let Some(pool) = self.take_compact_pool() else {
+                for (_, o, _) in &compact_cands[idx..] {
+                    o.writes.release();
+                }
+                break;
+            };
+            let end = (idx + pool.cap()).min(compact_cands.len());
+            let handles: Vec<vk::AccelerationStructureKHR> =
+                compact_cands[idx..end].iter().map(|(_, _, h)| *h).collect();
+            match rt::record_compact_size_queries(&self.b.dev, cb, &pool, scratch, &handles) {
+                Ok(Some((ptr, n))) if n > 0 => {
+                    let items: Vec<Candidate> = compact_cands[idx..idx + n]
+                        .iter()
+                        .map(|(va, o, _)| Candidate::new(*va, o.clone()))
+                        .collect();
+                    rt10(R_COMPACT_QUERIED, n as u64);
+                    cq.push((pool, ptr, items));
+                }
+                _ => {
+                    for (_, o, _) in &compact_cands[idx..end] {
+                        o.writes.release();
+                    }
+                    self.return_compact_pool(pool);
+                }
+            }
+            idx = end;
+        }
     }
 
     /// The title's BLAS builds that could not be made, by their shapes:

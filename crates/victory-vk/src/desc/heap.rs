@@ -1027,6 +1027,8 @@ struct AccelTags {
     ever_coarse: Box<[AtomicU64]>,
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
+    batch_pipeline: vk::Pipeline,
+    batch_layout: vk::PipelineLayout,
 }
 
 // ---- Wave 31 (`VICTORY_VK_W31_DESC_OPT`, read in victory-gpu) -------------
@@ -1205,27 +1207,89 @@ impl AccelTags {
         let made = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
         // SAFETY: the pipeline (if made) holds what it needs.
         unsafe { d.destroy_shader_module(module, None) };
-        match made {
-            Ok(p) => {
-                let ever_words = (slots as usize).div_ceil(64);
-                Ok(AccelTags {
-                    buf,
-                    vram,
-                    mirror: (0..slots).map(|_| AtomicU32::new(0)).collect(),
-                    ever: zeroed_atomics(ever_words),
-                    ever_coarse: zeroed_atomics(ever_words.div_ceil(64)),
-                    pipeline: p[0],
-                    layout,
-                })
-            }
+        let (pipeline, layout) = match made {
+            Ok(p) => (p[0], layout),
             Err((_, r)) => {
                 // SAFETY: ours, unused.
                 unsafe { d.destroy_pipeline_layout(layout, None) };
-                Err(free(format!(
+                return Err(free(format!(
                     "vkCreateComputePipelines (accel refresh): {r}"
-                )))
+                )));
             }
+        };
+        let bpush = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(size_of::<crate::desc::accel_refresh_batch_spv::BatchRefreshPush>() as u32)];
+        // SAFETY: valid create info; destroyed by `destroy`.
+        let batch_layout = unsafe {
+            d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&bpush),
+                None,
+            )
         }
+        .map_err(|r| {
+            // SAFETY: ours, unused.
+            unsafe {
+                d.destroy_pipeline(pipeline, None);
+                d.destroy_pipeline_layout(layout, None);
+            }
+            free(format!("vkCreatePipelineLayout (accel refresh batch): {r}"))
+        })?;
+        let bcode = crate::desc::accel_refresh_batch_spv::program();
+        // SAFETY: SPIR-V of `accel_refresh_batch_spv::program` (checked by its test).
+        let bmodule = unsafe {
+            d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&bcode), None)
+        }
+        .map_err(|r| {
+            // SAFETY: ours, unused.
+            unsafe {
+                d.destroy_pipeline_layout(batch_layout, None);
+                d.destroy_pipeline(pipeline, None);
+                d.destroy_pipeline_layout(layout, None);
+            }
+            free(format!("vkCreateShaderModule (accel refresh batch): {r}"))
+        })?;
+        let mut brob = crate::shader::pipeline::robustness(false);
+        let bci = [vk::ComputePipelineCreateInfo::default()
+            .flags(flags)
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(bmodule)
+                    .name(c"main")
+                    .with_robustness(&mut brob),
+            )
+            .layout(batch_layout)];
+        // SAFETY: valid create info; `bmodule` and `brob` outlive the call.
+        let bmade = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &bci, None) };
+        // SAFETY: the pipeline (if made) holds what it needs.
+        unsafe { d.destroy_shader_module(bmodule, None) };
+        let batch_pipeline = match bmade {
+            Ok(p) => p[0],
+            Err((_, r)) => {
+                // SAFETY: ours, unused.
+                unsafe {
+                    d.destroy_pipeline_layout(batch_layout, None);
+                    d.destroy_pipeline(pipeline, None);
+                    d.destroy_pipeline_layout(layout, None);
+                }
+                return Err(free(format!(
+                    "vkCreateComputePipelines (accel refresh batch): {r}"
+                )));
+            }
+        };
+        let ever_words = (slots as usize).div_ceil(64);
+        Ok(AccelTags {
+            buf,
+            vram,
+            mirror: (0..slots).map(|_| AtomicU32::new(0)).collect(),
+            ever: zeroed_atomics(ever_words),
+            ever_coarse: zeroed_atomics(ever_words.div_ceil(64)),
+            pipeline,
+            layout,
+            batch_pipeline,
+            batch_layout,
+        })
     }
 
     /// The tag's word in the card's copy.
@@ -1238,6 +1302,8 @@ impl AccelTags {
     fn destroy(&self, dev: &Device) {
         // SAFETY: the caller's contract: no work uses the heap any more.
         unsafe {
+            dev.device.destroy_pipeline(self.batch_pipeline, None);
+            dev.device.destroy_pipeline_layout(self.batch_layout, None);
             dev.device.destroy_pipeline(self.pipeline, None);
             dev.device.destroy_pipeline_layout(self.layout, None);
         }
@@ -3324,6 +3390,97 @@ impl Heap {
                 );
                 dev.device.cmd_dispatch(cb, 1, 1, 1);
             }
+        }
+        Ok(true)
+    }
+
+    /// Returns the raw `(lo, hi)` descriptor words for an acceleration
+    /// structure at `address` from `vkGetDescriptorEXT`.
+    pub fn accel_descriptor_words(
+        &self,
+        dev: &Device,
+        address: vk::DeviceAddress,
+    ) -> Result<(u64, u64)> {
+        if self.accel_size == 0 {
+            return Err(Error::Unsupported("acceleration structures in the heap"));
+        }
+        let dbuf = dev
+            .dbuf
+            .as_ref()
+            .ok_or(Error::Unsupported("VK_EXT_descriptor_buffer"))?;
+        let get = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+            .data(vk::DescriptorDataEXT {
+                acceleration_structure: address,
+            });
+        let mut tmp = [0u8; 16];
+        // SAFETY: valid get info; the slice is the driver's size, at most 16.
+        unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.accel_size]) };
+        Ok((
+            u64::from_le_bytes(tmp[..8].try_into().unwrap()),
+            u64::from_le_bytes(tmp[8..].try_into().unwrap()),
+        ))
+    }
+
+    /// Batched TLAS slot refresh (`VICTORY_VK_RT_SLOT_BATCH`): refreshes all
+    /// `count` [`crate::desc::accel_refresh_batch_spv::RefreshItem`] entries
+    /// already staged at `items_va` (16-byte aligned) in a single compute
+    /// dispatch (`ceil(count / 64)` workgroups). Follow it with a barrier from
+    /// `COMPUTE_SHADER` writes.
+    pub fn record_refresh_accel_batch(
+        &self,
+        dev: &Device,
+        cb: vk::CommandBuffer,
+        count: u32,
+        items_va: vk::DeviceAddress,
+    ) -> Result<bool> {
+        use crate::desc::accel_refresh_batch_spv::{BatchRefreshPush, GROUP, MAX_GROUPS};
+        if count == 0 {
+            return Ok(false);
+        }
+        if self.accel_size == 0 {
+            return Err(Error::Unsupported("acceleration structures in the heap"));
+        }
+        let Some(t) = &self.tags else {
+            return Err(Error::Unsupported(
+                "the TLAS slot refresh (no tags or program)",
+            ));
+        };
+        if self.stride != SLOT_BYTES {
+            return Err(Error::Unsupported(
+                "the TLAS slot refresh on a heap stride other than 16",
+            ));
+        }
+        if items_va & 15 != 0 {
+            return Err(Error::Other(format!(
+                "accel refresh batch: misaligned items address {items_va:#x}"
+            )));
+        }
+        let groups = count.div_ceil(GROUP);
+        if groups > MAX_GROUPS {
+            return Err(Error::Exhausted("TLAS slot refresh batch (too many slots)"));
+        }
+        let pc = BatchRefreshPush {
+            heap: self.address + self.base as u64,
+            tags: t.buf.address,
+            items: items_va,
+            count,
+            _pad: 0,
+        };
+        // SAFETY: recording outside a render pass (the caller's contract);
+        // the pipeline and layout are ours and alive; `BatchRefreshPush` is
+        // plain data. The caller restores the compute state it had bound.
+        unsafe {
+            dev.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, t.batch_pipeline);
+            dev.device.cmd_push_constants(
+                cb,
+                t.batch_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                crate::device::bytes_of(&pc),
+            );
+            dev.device.cmd_dispatch(cb, groups, 1, 1);
         }
         Ok(true)
     }

@@ -168,14 +168,15 @@ impl VkRtManager {
         }
     }
 
-    /// [`Self::refresh_slots`] for several structures: every structure's
-    /// tagged compare-and-swap refresh (`Heap::record_refresh_accel`), then
-    /// one barrier. A slot refreshed twice (two builds of one structure in
-    /// the call) gets a compute barrier between its two refreshes (title
-    /// order: the later one wins).
+    /// [`Self::refresh_slots`] for several structures: with
+    /// `VICTORY_VK_RT_SLOT_BATCH` (default on), all slots across `built` are
+    /// refreshed in a single batched compute dispatch (deduplicated so the
+    /// last build of a duplicate slot wins), then one barrier. With `=0`,
+    /// uses the legacy 20-slot push-constant loop.
     pub(super) fn refresh_slots_batch(
         &self,
         cb: vk::CommandBuffer,
+        scratch: &mut BuildScratch,
         built: &[(u64, vk::DeviceAddress)],
     ) {
         let by: Vec<(Vec<u32>, u64, vk::DeviceAddress)> = {
@@ -185,6 +186,98 @@ impl VkRtManager {
                 .map(|(va, a)| (g.by_va.get(va).cloned().unwrap_or_default(), *va, *a))
                 .collect()
         };
+        if victory_vk::desc::accel_refresh_batch_spv::batch_enabled() {
+            use victory_vk::desc::accel_refresh_batch_spv::RefreshItem;
+            let total_slots: usize = by.iter().map(|(s, _, _)| s.len()).sum();
+            if total_slots == 0 {
+                return;
+            }
+            // Deduplicate by slot index, keeping the last (later build wins).
+            let mut by_slot: HashMap<u32, RefreshItem> = HashMap::with_capacity(total_slots);
+            let mut desc_cache: HashMap<vk::DeviceAddress, (u64, u64)> =
+                HashMap::with_capacity(by.len());
+            let mut refresh_count = 0u64;
+            let mut ok = true;
+            for (slots, va, address) in &by {
+                if slots.is_empty() {
+                    continue;
+                }
+                let tag = accel_tag(*va);
+                if tag == 0 {
+                    ok = false;
+                    break;
+                }
+                let (lo, hi) = if let Some(&pair) = desc_cache.get(address) {
+                    pair
+                } else {
+                    match self.b.heap.accel_descriptor_words(&self.b.dev, *address) {
+                        Ok(pair) => {
+                            desc_cache.insert(*address, pair);
+                            pair
+                        }
+                        Err(e) => {
+                            rt10(R_REFRESH_ERR, 1);
+                            static SAID: std::sync::Once = std::sync::Once::new();
+                            SAID.call_once(|| {
+                                tracing::warn!(error = %e, "vk RT: no TLAS slot refresh");
+                            });
+                            ok = false;
+                            break;
+                        }
+                    }
+                };
+                for &slot in slots {
+                    by_slot.insert(
+                        slot,
+                        RefreshItem {
+                            lo,
+                            hi,
+                            slot,
+                            id: tag,
+                            _pad: [0; 2],
+                        },
+                    );
+                }
+                refresh_count += 1;
+            }
+            if ok && !by_slot.is_empty() {
+                let count = by_slot.len();
+                let bytes = (count * std::mem::size_of::<RefreshItem>()) as u64;
+                if let Ok((items_va, items_at)) = scratch.stage(&self.b.dev, bytes, 16) {
+                    // SAFETY: `items_at` points to `bytes` of host-visible
+                    // coherent scratch memory aligned to 16 bytes.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(items_at.cast::<RefreshItem>(), count)
+                    };
+                    for (out, item) in dst.iter_mut().zip(by_slot.into_values()) {
+                        *out = item;
+                    }
+                    match self.b.heap.record_refresh_accel_batch(
+                        &self.b.dev,
+                        cb,
+                        count as u32,
+                        items_va,
+                    ) {
+                        Ok(true) => {
+                            rt10(R_REFRESH, refresh_count);
+                            rt10(R_REFRESH_SLOTS, count as u64);
+                            refresh_barrier(self.b, cb);
+                            card_stamp(&self.b.dev, cb, "slots", [built.len() as u32, 0, 0, 0]);
+                            return;
+                        }
+                        Ok(false) => return,
+                        Err(e) => {
+                            rt10(R_REFRESH_ERR, 1);
+                            static SAID: std::sync::Once = std::sync::Once::new();
+                            SAID.call_once(|| {
+                                tracing::warn!(error = %e, "vk RT: batched TLAS slot refresh failed, falling back");
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Legacy fallback (`VICTORY_VK_RT_SLOT_BATCH=0` or batch failure):
         // Slots refreshed since the last barrier, and whether any was.
         let mut written: Vec<u32> = Vec::new();
         let mut any = false;
@@ -222,12 +315,18 @@ impl VkRtManager {
 }
 
 /// After the TLAS slot refreshes on `cb` (compute writes of binding 0):
-/// all later work reads the refreshed slots.
+/// shader stages that read the descriptor buffer wait for them.
+/// With `VICTORY_VK_RT_BARRIER_NARROW=0`, uses `ALL_COMMANDS`.
 fn refresh_barrier(b: &Backend, cb: vk::CommandBuffer) {
+    let dst_stage = if rt::barrier_narrow() {
+        vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_GRAPHICS
+    } else {
+        vk::PipelineStageFlags2::ALL_COMMANDS
+    };
     let mb = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
         .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_stage_mask(dst_stage)
         .dst_access_mask(
             vk::AccessFlags2::SHADER_READ
                 | vk::AccessFlags2::SHADER_WRITE
