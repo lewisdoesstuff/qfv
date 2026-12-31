@@ -330,9 +330,40 @@ fn every_enginehook_cpu_site_matches_retail_title() {
         // sound_commands (all 19 site rows + BLAKE3 + call/RIP targets)
         sound_commands::verify_all(base, size).expect("sound_commands sites");
 
+        // file_handles (prerequisite for job_workers: both calls + BLAKE3 + lea rcx + mov edx)
+        file_handles::verify(base, size).expect("file_handles sites");
+
         // job_workers (.rdata row + BLAKE3 + lea rdx reader)
         job_workers::verify(base, size).expect("job_workers row and reader");
     }
+}
+
+#[test]
+fn file_handles_take_give_roundtrip_and_guards() {
+    let shape = file_handles::Shape {
+        list: 0x1000,
+        size: 64,
+    };
+    let block = file_handles::take_inner(shape, 0x1000, 64).expect("take");
+    assert!(!block.is_null());
+    assert_eq!(block.addr() % 16, 0);
+    assert!(file_handles::take_inner(shape, 0x2000, 64).is_err());
+    assert!(file_handles::take_inner(shape, 0x1000, 32).is_err());
+    // SAFETY: `block` was just allocated by `take_inner` with `shape`.
+    unsafe {
+        assert!(file_handles::give_inner(shape, 0x2000, block).is_err());
+        assert!(file_handles::give_inner(shape, 0x1000, std::ptr::null_mut()).is_err());
+        file_handles::give_inner(shape, 0x1000, block).expect("give");
+    }
+    assert_eq!(
+        file_handles::lea_target(0x1000, &[0x48, 0x8D, 0x0D, 0x09, 0x00, 0x00, 0x00]),
+        Some(0x1010)
+    );
+    assert_eq!(
+        file_handles::mov_edx(&[0xBA, 0x30, 0x00, 0x01, 0x00]),
+        Some(0x10030)
+    );
+    assert_eq!(file_handles::mov_edx(&[0xB9, 0x30, 0x00, 0x01, 0x00]), None);
 }
 
 #[test]

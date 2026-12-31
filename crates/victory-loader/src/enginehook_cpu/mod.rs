@@ -26,9 +26,12 @@
 //! - `VICTORY_EH_SOUND_COMMANDS=0` skips expanding the game update's sound
 //!   command ring from 2 to 4 buffers.
 //! - `VICTORY_EH_JOB_WORKERS=0` skips raising job queue 1 (graphics PSO jobs)
-//!   worker count from 5 to `clamp(logical - 2, 5, 8)`.
+//!   worker count from 5 to `clamp(logical - 2, 5, 8)` (requires `file_handles`
+//!   to be installed first so >5 concurrent loading workers do not exhaust the
+//!   title's fixed 16-block buffered file-handle pool).
 
 pub mod batch_list_fill;
+pub mod file_handles;
 pub mod first_list;
 pub mod job_workers;
 pub mod recorder_priority;
@@ -193,10 +196,26 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
             }
         }
         if enabled.job_workers {
-            match job_workers::install(base, size) {
-                Ok(()) => installed.push("job_workers"),
+            // `file_handles` MUST install before `job_workers` so >5 queue-1
+            // workers do not exhaust the title's 16-block buffered file-handle
+            // pool (which triggers `int3` at +0x15dbf6a during boot loading).
+            match file_handles::install(base, size, &mut arena) {
+                Ok(()) => {
+                    installed.push("file_handles");
+                    match job_workers::install(base, size) {
+                        Ok(()) => installed.push("job_workers"),
+                        Err(why) => {
+                            tracing::warn!(why, "enginehook_cpu job_workers: skipped");
+                            skipped.push("job_workers");
+                        }
+                    }
+                }
                 Err(why) => {
-                    tracing::warn!(why, "enginehook_cpu job_workers: skipped");
+                    tracing::warn!(
+                        why,
+                        "enginehook_cpu file_handles: skipped (skipping job_workers too)"
+                    );
+                    skipped.push("file_handles");
                     skipped.push("job_workers");
                 }
             }
