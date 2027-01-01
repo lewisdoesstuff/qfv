@@ -61,6 +61,8 @@ fn frame_of(frame: &Frame) -> Option<u32> {
             .map(|i| i as u32)
     };
     find(0).or_else(|| {
+        #[cfg(windows)]
+        let _up = crate::descriptor::lock_ceiling();
         let _one = SEEN.add.lock().unwrap_or_else(|e| e.into_inner());
         find(0).or_else(|| {
             let n = SEEN.len.load(Relaxed);

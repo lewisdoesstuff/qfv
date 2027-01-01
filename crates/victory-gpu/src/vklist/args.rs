@@ -436,6 +436,49 @@ impl Args<'_> {
         biased: bool,
         hash: &impl Fn() -> &'s str,
     ) {
+        let sparse_dup = crate::vk_tex::sparse_dup::on();
+        let (mut snap_seq, buffers_gen) = if self.view_cache.is_some()
+            && !matches!(kind, RootViewKind::Cbv)
+            && rec.is_quiet()
+            && !sparse_dup
+        {
+            (snap.seq(), crate::title_buffers::generation())
+        } else {
+            (0, 0)
+        };
+        self.bind_view_with_gens(
+            snap,
+            rec,
+            stage,
+            index,
+            slot,
+            kind,
+            biased,
+            hash,
+            &mut snap_seq,
+            buffers_gen,
+            sparse_dup,
+        );
+    }
+
+    /// [`Self::bind_view`] with `snap.seq()`, `title_buffers::generation()`,
+    /// and `sparse_dup::on()` hoisted once across a stage's view loop.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) fn bind_view_with_gens<'s>(
+        &mut self,
+        snap: &mut Arc<AddrTable>,
+        rec: &mut Recorder,
+        stage: Stage,
+        index: u32,
+        slot: u8,
+        kind: RootViewKind,
+        biased: bool,
+        hash: &impl Fn() -> &'s str,
+        snap_seq: &mut u64,
+        buffers_gen: u64,
+        sparse_dup: bool,
+    ) {
         let null = |rec: &mut Recorder| match kind {
             RootViewKind::Cbv => rec.set_root_view(self.bind, stage, index, 0),
             _ => rec.set_root_view_range(self.bind, stage, index, 0, 0),
@@ -445,15 +488,12 @@ impl Args<'_> {
             null(rec);
             return;
         };
-        let can_cache = self.view_cache.is_some()
-            && !matches!(kind, RootViewKind::Cbv)
-            && rec.is_quiet()
-            && !crate::vk_tex::sparse_dup::on();
-        let (snap_seq, buffers_gen) = if can_cache {
-            let seq = snap.seq();
-            let bgen = crate::title_buffers::generation();
+        let cache_active = self.view_cache.is_some() && rec.is_quiet() && !sparse_dup;
+        let can_cache = cache_active && !matches!(kind, RootViewKind::Cbv);
+        if can_cache {
+            let seq = *snap_seq;
             if let Some(vc) = self.view_cache.as_deref()
-                && let Some(hit) = vc.get(self.bind, slot, address, kind, biased, seq, bgen)
+                && let Some(hit) = vc.get(self.bind, slot, address, kind, biased, seq, buffers_gen)
             {
                 if hit.unknown_addr != 0 {
                     let mut unknown = self.unknown.get();
@@ -470,15 +510,15 @@ impl Args<'_> {
                 }
                 return;
             }
-            (seq, bgen)
-        } else {
-            (0, 0)
-        };
+        }
         let resolved = match self.home_cache.as_deref_mut() {
             Some(hc) => hc.resolve(self.b, snap, address, None),
             None => homes::resolve(self.b, snap, address, None),
         };
         let Ok(r) = resolved else {
+            if cache_active {
+                *snap_seq = snap.seq();
+            }
             add_arg(self.counts, VIEW_MISSES, 1);
             self.missed.set(true);
             null(rec);
@@ -636,25 +676,30 @@ impl Args<'_> {
                 }
             }
         }
-        if can_cache
-            && snap.seq() == snap_seq
-            && let Some(vc) = self.view_cache.as_deref_mut()
-        {
-            vc.put(
-                self.bind,
-                slot,
-                address,
-                kind,
-                biased,
-                snap_seq,
-                buffers_gen,
-                CachedView {
-                    at,
-                    room,
-                    unknown_addr: if known { 0 } else { address },
-                    is_null,
-                },
-            );
+        if cache_active {
+            let cur_seq = snap.seq();
+            if can_cache
+                && cur_seq == *snap_seq
+                && let Some(vc) = self.view_cache.as_deref_mut()
+            {
+                vc.put(
+                    self.bind,
+                    slot,
+                    address,
+                    kind,
+                    biased,
+                    cur_seq,
+                    buffers_gen,
+                    CachedView {
+                        at,
+                        room,
+                        unknown_addr: if known { 0 } else { address },
+                        is_null,
+                    },
+                );
+            } else {
+                *snap_seq = cur_seq;
+            }
         }
     }
 }

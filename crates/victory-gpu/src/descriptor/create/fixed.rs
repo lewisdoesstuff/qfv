@@ -92,9 +92,7 @@ impl FixedSrv {
             self.make_described(handle, address, size);
             return None;
         }
-        let up = lock_ceiling();
         if shader_slot(handle).is_some() {
-            drop(up);
             self.make_described(handle, address, size);
             return None;
         }
@@ -118,8 +116,7 @@ impl FixedSrv {
         let elsewhere = crate::backend::vk_if_made()
             .is_some_and(|b| b.engine.home_class(address) != Some(victory_mem::Class::Section));
         if elsewhere {
-            // (Only that the resource is no buffer is read: nothing to pin.)
-            crate::create_pin::created_placed(handle, false, &[0; 14], &[0; 16]);
+            crate::create_pin::clear_not_b(handle);
         } else {
             let (resource, view) = self.describe(address, size);
             crate::create_pin::created_placed(handle, false, &resource, &view);

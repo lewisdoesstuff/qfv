@@ -49,7 +49,7 @@
 
 use std::cell::UnsafeCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 use super::{ORIGINAL, PAGE, Sharded};
 use crate::descriptor::FixedSrv;
@@ -156,7 +156,9 @@ pub(super) struct Title {
     hold: unsafe extern "system" fn(usize, usize, usize, u32),
     nulls: [usize; 3],
     uploads: usize,
+    uploads_cached: [AtomicUsize; 3],
     device: usize,
+    device_ours: AtomicUsize,
     srv: FixedSrv,
 }
 
@@ -274,7 +276,9 @@ impl Title {
                 >(base + HOLD),
                 nulls: NULLS.map(|at| base + at),
                 uploads: base + UPLOADS,
+                uploads_cached: [const { AtomicUsize::new(0) }; 3],
                 device: base + DEVICE,
+                device_ours: AtomicUsize::new(0),
                 srv: FixedSrv::new(get(base + FORMAT_CONSOLE + (FORMAT - 1) * 4)),
             }
         }
@@ -283,8 +287,23 @@ impl Title {
     /// The address by which the card knows the upload at `at`.
     #[inline]
     unsafe fn named(&self, at: usize) -> u64 {
-        // SAFETY: the title's variables.
-        let [base, len, card] = unsafe { get::<[usize; 3]>(self.uploads) };
+        let len = self.uploads_cached[1].load(Acquire);
+        let [base, len, card] = if len != 0 {
+            [
+                self.uploads_cached[0].load(Relaxed),
+                len,
+                self.uploads_cached[2].load(Relaxed),
+            ]
+        } else {
+            // SAFETY: the title's variables.
+            let [base, len, card] = unsafe { get::<[usize; 3]>(self.uploads) };
+            if base != 0 && len != 0 {
+                self.uploads_cached[0].store(base, Relaxed);
+                self.uploads_cached[2].store(card, Relaxed);
+                self.uploads_cached[1].store(len, Release);
+            }
+            [base, len, card]
+        };
         let inside = base <= at && base.wrapping_add(len) > at;
         (if inside {
             at.wrapping_sub(base).wrapping_add(card)
@@ -326,8 +345,14 @@ impl Title {
             let address = self.named(upload);
             let handle: u64 = get(own + DESCRIPTOR);
             let device: usize = get(self.device);
+            if device != 0 && device == self.device_ours.load(Acquire) {
+                return (own, self.srv.make(handle, address, size));
+            }
             let method: usize = get(get::<usize>(device) + METHOD);
             if FixedSrv::stands_for(method) {
+                if device != 0 {
+                    self.device_ours.store(device, Release);
+                }
                 return (own, self.srv.make(handle, address, size));
             }
             OTHER_DEVICE.add(1);
@@ -397,39 +422,7 @@ impl Title {
             }
 
             let end = entry + count(0xd) * 4;
-            if crate::toggled!("VICTORY_DESC_RING_NATIVE_PIPE", on) {
-                // Two-stage pipelined section 2 (resources have no `refresh()`
-                // calls and never mutate `context`): `expect()` already
-                // prefetched `view + DESCRIPTOR` before section 1 ran. Resolve
-                // `from = *(view + DESCRIPTOR)` and prefetch `*from` for up to
-                // 64 entries in parallel before executing the 32-byte AVX
-                // copies, breaking the `view -> from -> *from` serial miss.
-                const CHUNK: usize = 64;
-                let mut places = [0usize; CHUNK];
-                let mut froms = [0usize; CHUNK];
-                while entry != end {
-                    let rem = (end - entry) / 4;
-                    let chunk = rem.min(CHUNK);
-                    for k in 0..chunk {
-                        let e: u32 = get(entry + k * 4);
-                        let view: usize = get(context + RESOURCES + slot_of(e) * 8);
-                        let from = if view != 0 {
-                            get(view + DESCRIPTOR)
-                        } else {
-                            get(self.nulls[1] + null_of(e) * 8)
-                        };
-                        soon(from);
-                        places[k] = place_of(e);
-                        froms[k] = from;
-                    }
-                    for k in 0..chunk {
-                        let place = places[k];
-                        copy_descriptor(table + place, froms[k]);
-                        wrote(place);
-                    }
-                    entry += chunk * 4;
-                }
-            } else {
+            if end - entry <= 16 || !crate::toggled!("VICTORY_DESC_RING_NATIVE_PIPE", on) {
                 while entry != end {
                     let e: u32 = get(entry);
                     let place = place_of(e);
@@ -442,6 +435,39 @@ impl Title {
                     copy_descriptor(table + place, from);
                     wrote(place);
                     entry += 4;
+                }
+            } else {
+                // Two-stage pipelined section 2 (resources have no `refresh()`
+                // calls and never mutate `context`): `expect()` already
+                // prefetched `view + DESCRIPTOR` before section 1 ran. Resolve
+                // `from = *(view + DESCRIPTOR)` and prefetch `*from` for up to
+                // 64 entries in parallel before executing the 32-byte AVX
+                // copies, breaking the `view -> from -> *from` serial miss.
+                const CHUNK: usize = 64;
+                let mut places = [const { std::mem::MaybeUninit::<usize>::uninit() }; CHUNK];
+                let mut froms = [const { std::mem::MaybeUninit::<usize>::uninit() }; CHUNK];
+                while entry != end {
+                    let rem = (end - entry) / 4;
+                    let chunk = rem.min(CHUNK);
+                    for k in 0..chunk {
+                        let e: u32 = get(entry + k * 4);
+                        let view: usize = get(context + RESOURCES + slot_of(e) * 8);
+                        let from = if view != 0 {
+                            get(view + DESCRIPTOR)
+                        } else {
+                            get(self.nulls[1] + null_of(e) * 8)
+                        };
+                        soon(from);
+                        places[k].write(place_of(e));
+                        froms[k].write(from);
+                    }
+                    for k in 0..chunk {
+                        // SAFETY: `0..chunk` were initialized in the loop above.
+                        let place = places[k].assume_init();
+                        copy_descriptor(table + place, froms[k].assume_init());
+                        wrote(place);
+                    }
+                    entry += chunk * 4;
                 }
             }
 

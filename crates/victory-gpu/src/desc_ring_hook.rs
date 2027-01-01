@@ -628,6 +628,37 @@ impl Region {
         if mask == 0 {
             return false;
         }
+        // Fast path (99.9%+ of calls): all 16 potential pages lie inside the
+        // region, so the mask shifts straight into 1 or 2 bitset words with no
+        // per-bit loop.
+        if first >= self.base && first.saturating_add(16 * PAGE) <= self.end() {
+            const _: () = assert!(PAGE == 1 << 12);
+            let p0 = (first - self.base) >> 12;
+            let w = p0 >> 6;
+            let shift = p0 & 63;
+            let lo = u64::from(mask) << shift;
+            let hi = if shift > 48 {
+                u64::from(mask) >> (64 - shift)
+            } else {
+                0
+            };
+            if self.lazy {
+                std::sync::atomic::fence(SeqCst);
+            }
+            if lo != 0 {
+                self.set_after_fence(w, lo);
+            }
+            if hi != 0 {
+                self.set_after_fence(w + 1, hi);
+            }
+            return true;
+        }
+        self.mark_pages_slow(first, mask)
+    }
+
+    /// Clipped/boundary fallback for [`Self::mark_pages`].
+    #[cold]
+    fn mark_pages_slow(&self, first: usize, mask: u16) -> bool {
         let (mut word, mut bits, mut any) = (usize::MAX, 0u64, false);
         let mut fenced = !self.lazy;
         let mut m = mask;

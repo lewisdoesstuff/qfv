@@ -312,15 +312,37 @@ impl Args<'_> {
         Self::note_missing_into(self.counts, &self.missed, self.words);
         rec.set_user_data(self.bind, stage, 0, &self.words.words);
         self.planned.set(self.planned.get() + 1);
-        for v in plan.views() {
-            let index = u32::from(v.index);
-            if v.slot == SLOT_STRIDES {
-                let strides = &self.b.strides;
-                let (at, bytes) = (strides.address, strides.bytes());
-                rec.set_root_view_range(self.bind, stage, index, at, bytes);
-                continue;
+        let views = plan.views();
+        if !views.is_empty() {
+            let sparse_dup = crate::vk_tex::sparse_dup::on();
+            let (mut snap_seq, buffers_gen) =
+                if self.view_cache.is_some() && rec.is_quiet() && !sparse_dup {
+                    (snap.seq(), crate::title_buffers::generation())
+                } else {
+                    (0, 0)
+                };
+            for v in views {
+                let index = u32::from(v.index);
+                if v.slot == SLOT_STRIDES {
+                    let strides = &self.b.strides;
+                    let (at, bytes) = (strides.address, strides.bytes());
+                    rec.set_root_view_range(self.bind, stage, index, at, bytes);
+                    continue;
+                }
+                self.bind_view_with_gens(
+                    snap,
+                    rec,
+                    stage,
+                    index,
+                    v.slot,
+                    v.kind,
+                    v.biased,
+                    &shader,
+                    &mut snap_seq,
+                    buffers_gen,
+                    sparse_dup,
+                );
             }
-            self.bind_view(snap, rec, stage, index, v.slot, v.kind, v.biased, &shader);
         }
     }
 }

@@ -37,6 +37,10 @@
 //!   binary-search `prefetcht0` replacement out (`0x01CFE95` hotspot).
 //! - `VICTORY_PENG_LIST_PREFETCH=0` leaves the `0x0111086`/`0x0111223`/`0x01112A0`
 //!   intrusive-list next-node `prefetcht0` patch out (`0x0111226` hotspot).
+//! - `VICTORY_PENG_KEY_SCAN=0` leaves the AVX2 4-wide key-scan replacement for
+//!   `0x4F42240` out.
+//! - `VICTORY_PENG_WC_BAR_COPY=0` leaves the AVX2 `vmovntdqa` streaming-load
+//!   `memcpy` replacement for the 5 PCIe-BAR WC readback sites out.
 //!
 //! Existing `spin_fixes` (`+0x4B40` TTAS lock, `+0x4D9_DA60` MPMC pop pause) live
 //! in `crate::spin_fixes` and are NOT duplicated here.
@@ -66,6 +70,8 @@ pub mod job_wakes;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod jobs;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod key_scan;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod list_prefetch;
 pub mod patch;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -73,6 +79,8 @@ pub mod simulation;
 pub mod stream;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod visibility;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod wc_bar_copy;
 pub mod workers;
 
 #[cfg(test)]
@@ -87,13 +95,13 @@ fn is_off(v: &str) -> bool {
         .any(|o| v.trim().eq_ignore_ascii_case(o))
 }
 
-fn switch_on(name: &str, default: bool) -> bool {
-    match std::env::var(name) {
-        Ok(v) => {
+fn switch_on_lookup(lookup: &impl Fn(&str) -> Option<String>, name: &str, default: bool) -> bool {
+    match lookup(name) {
+        Some(v) => {
             let v = v.trim();
             if v.is_empty() { default } else { !is_off(v) }
         }
-        Err(_) => default,
+        None => default,
     }
 }
 
@@ -117,6 +125,8 @@ pub struct Enabled {
     pub branchless_dist: bool,
     pub bsearch_prefetch: bool,
     pub list_prefetch: bool,
+    pub key_scan: bool,
+    pub wc_bar_copy: bool,
 }
 
 impl Enabled {
@@ -125,27 +135,37 @@ impl Enabled {
     /// Note: all sub-patches default ON once `VICTORY_PENG_CPU` is not `0`, and
     /// each can be disabled individually with `=0`.
     pub fn from_env() -> Option<Self> {
-        if !switch_on("VICTORY_PENG_CPU", true) {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        if !switch_on_lookup(&lookup, "VICTORY_PENG_CPU", true) {
             return None;
         }
         Some(Self {
-            stream: switch_on("VICTORY_PENG_STREAM", true),
-            workers: switch_on("VICTORY_PENG_WORKERS", true),
-            jobs: switch_on("VICTORY_PENG_JOBS", true),
-            deps: switch_on("VICTORY_PENG_DEPS", true),
-            visibility: switch_on("VICTORY_PENG_VISIBILITY", true),
-            sim: switch_on("VICTORY_PENG_SIM", true),
-            wakes: switch_on("VICTORY_PENG_WAKES", true),
-            entity_prefetch: switch_on("VICTORY_PENG_ENTITY_PREFETCH", true),
-            hot_entity_prefetch: switch_on("VICTORY_PENG_HOT_ENTITY_PREFETCH", true),
-            comp_find: switch_on("VICTORY_PENG_COMP_FIND", true),
-            aabb_prefetch: switch_on("VICTORY_PENG_AABB_PREFETCH", true),
-            dead_ymm_prefetch: switch_on("VICTORY_PENG_DEAD_YMM_PREFETCH", true),
-            getdef_inline: switch_on("VICTORY_PENG_GETDEF_INLINE", true),
-            hash_lookup: switch_on("VICTORY_PENG_HASH_LOOKUP", true),
-            branchless_dist: switch_on("VICTORY_PENG_BRANCHLESS_DIST", true),
-            bsearch_prefetch: switch_on("VICTORY_PENG_BSEARCH_PREFETCH", true),
-            list_prefetch: switch_on("VICTORY_PENG_LIST_PREFETCH", true),
+            stream: switch_on_lookup(&lookup, "VICTORY_PENG_STREAM", true),
+            workers: switch_on_lookup(&lookup, "VICTORY_PENG_WORKERS", true),
+            jobs: switch_on_lookup(&lookup, "VICTORY_PENG_JOBS", true),
+            deps: switch_on_lookup(&lookup, "VICTORY_PENG_DEPS", true),
+            visibility: switch_on_lookup(&lookup, "VICTORY_PENG_VISIBILITY", true),
+            sim: switch_on_lookup(&lookup, "VICTORY_PENG_SIM", true),
+            wakes: switch_on_lookup(&lookup, "VICTORY_PENG_WAKES", true),
+            entity_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_ENTITY_PREFETCH", true),
+            hot_entity_prefetch: switch_on_lookup(
+                &lookup,
+                "VICTORY_PENG_HOT_ENTITY_PREFETCH",
+                true,
+            ),
+            comp_find: switch_on_lookup(&lookup, "VICTORY_PENG_COMP_FIND", true),
+            aabb_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_AABB_PREFETCH", true),
+            dead_ymm_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_DEAD_YMM_PREFETCH", true),
+            getdef_inline: switch_on_lookup(&lookup, "VICTORY_PENG_GETDEF_INLINE", true),
+            hash_lookup: switch_on_lookup(&lookup, "VICTORY_PENG_HASH_LOOKUP", true),
+            branchless_dist: switch_on_lookup(&lookup, "VICTORY_PENG_BRANCHLESS_DIST", true),
+            bsearch_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_BSEARCH_PREFETCH", true),
+            list_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_LIST_PREFETCH", true),
+            key_scan: switch_on_lookup(&lookup, "VICTORY_PENG_KEY_SCAN", true),
+            wc_bar_copy: switch_on_lookup(&lookup, "VICTORY_PENG_WC_BAR_COPY", true),
         })
     }
 }
@@ -345,6 +365,24 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "peng_cpu list_prefetch: skipped");
                     skipped.push("list_prefetch");
+                }
+            }
+        }
+        if enabled.key_scan {
+            match key_scan::install(base, size, &mut arena) {
+                Ok(()) => installed.push("key_scan"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu key_scan: skipped");
+                    skipped.push("key_scan");
+                }
+            }
+        }
+        if enabled.wc_bar_copy {
+            match wc_bar_copy::install(base, size, &mut arena) {
+                Ok(()) => installed.push("wc_bar_copy"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu wc_bar_copy: skipped");
+                    skipped.push("wc_bar_copy");
                 }
             }
         }

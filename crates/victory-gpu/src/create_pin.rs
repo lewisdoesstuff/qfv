@@ -227,6 +227,7 @@ impl Table {
     }
 }
 
+#[inline(always)]
 fn table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
     T.get_or_init(|| Table {
@@ -277,6 +278,7 @@ fn set(b: &Backend, t: &Table, handle: u64, new: Option<Range>) {
     if new.is_none() && !may_hold(t, handle) {
         return;
     }
+    let _up = crate::descriptor::lock_ceiling();
     let pages_differ = |old: Option<Range>| match (old, new) {
         (Some(o), Some(n)) => !same_pages(o, n),
         _ => true,
@@ -361,6 +363,34 @@ pub(crate) fn created(handle: u64, view: &View) {
     set(b, t, handle, new);
 }
 
+/// Known non-Class-B view creation at `handle`: clears any previous Class B
+/// pin on `handle` without constructing a `View` or zeroing descriptor arrays.
+/// Only with [`on`].
+#[inline(always)]
+pub(crate) fn clear_not_b(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    crate::hot_count::add(&CREATES_NOT_B, 1);
+    let t = table();
+    if t.pages[page_of(handle)].load(Acquire) == 0 {
+        return;
+    }
+    clear_not_b_slow(t, handle);
+}
+
+#[cold]
+#[inline(never)]
+fn clear_not_b_slow(t: &Table, handle: u64) {
+    if t.bloom[bloom_of(handle)].load(Acquire) == 0 {
+        return;
+    }
+    let _up = crate::descriptor::lock_ceiling();
+    if let Some(b) = backend() {
+        set(b, t, handle, None);
+    }
+}
+
 /// A placed view (`create_placed_srv` / `_uav`): a texture's only lets go of
 /// what the handle held, without building the view. Only with [`on`].
 pub(crate) fn created_placed(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) {
@@ -369,13 +399,7 @@ pub(crate) fn created_placed(handle: u64, unordered: bool, resource: &[u32; 14],
         return;
     }
     if resource[0] != BUFFER {
-        crate::hot_count::add(&CREATES_NOT_B, 1);
-        let t = table();
-        if may_hold(t, handle)
-            && let Some(b) = backend()
-        {
-            set(b, t, handle, None);
-        }
+        clear_not_b(handle);
         return;
     }
     created(handle, &View::Placed(unordered, *resource, *desc));

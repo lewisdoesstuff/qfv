@@ -35,6 +35,31 @@ fn rel_jump_and_call_encode_displacements() {
 }
 
 #[test]
+fn enabled_switches_default_on_and_disable_individually() {
+    let all_on = Enabled::from_lookup(|_| None).unwrap();
+    assert!(all_on.key_scan);
+    assert!(all_on.wc_bar_copy);
+    assert!(all_on.list_prefetch);
+    assert!(all_on.stream);
+
+    assert!(Enabled::from_lookup(|k| (k == "VICTORY_PENG_CPU").then(|| "0".into())).is_none());
+
+    let no_key_scan =
+        Enabled::from_lookup(|k| (k == "VICTORY_PENG_KEY_SCAN").then(|| "0".into())).unwrap();
+    assert!(!no_key_scan.key_scan);
+    assert!(no_key_scan.wc_bar_copy);
+
+    let no_wc_bar_copy =
+        Enabled::from_lookup(|k| (k == "VICTORY_PENG_WC_BAR_COPY").then(|| "off".into())).unwrap();
+    assert!(no_wc_bar_copy.key_scan);
+    assert!(!no_wc_bar_copy.wc_bar_copy);
+
+    let empty_stays_default =
+        Enabled::from_lookup(|k| (k == "VICTORY_PENG_KEY_SCAN").then(|| "  ".into())).unwrap();
+    assert!(empty_stays_default.key_scan);
+}
+
+#[test]
 fn every_peng_cpu_site_matches_retail_title() {
     let Some(path) = std::env::var_os("VICTORY_TITLE_EXE") else {
         return;
@@ -282,6 +307,16 @@ fn every_peng_cpu_site_matches_retail_title() {
                 &list_prefetch::SITE3_BYTES,
             )
             .expect("list_prefetch site3");
+
+            // key_scan (0x4f42240..0x4f4227e)
+            patch::check_bytes(base, size, key_scan::FN_RVA, &key_scan::FN_BYTES)
+                .expect("key_scan fn");
+
+            // wc_bar_copy (5 PCIe-BAR WC readback memcpy call sites)
+            for site in wc_bar_copy::SITES {
+                patch::check_bytes(base, size, site.ctx_rva, site.ctx_bytes)
+                    .unwrap_or_else(|e| panic!("wc_bar_copy {}: {e}", site.name));
+            }
         }
     }
 }
@@ -378,4 +413,16 @@ fn uprof_opt_trampoline_branch_targets_match() {
     let l3 = &list_prefetch::SITE3_PREFIX;
     assert_eq!(12 + l3[11] as usize, 16);
     assert_eq!(&l3[16..], &[0x4C, 0x89, 0xE2]);
+
+    // key_scan: branch targets inside 136B AVX2 leaf replacement.
+    let ks = &key_scan::STUB;
+    assert_eq!(10 + ks[9] as usize, 117); // jz .empty
+    assert_eq!(29 + ks[28] as usize, 96); // jb .scalar
+    assert_eq!(79 + ks[78] as usize, 120); // jnz .found_avx
+    assert_eq!((88i32 + (ks[87] as i8) as i32) as usize, 56); // jb .avx_loop
+    assert_eq!(96 + ks[95] as usize, 117); // jae .empty
+    assert_eq!(109 + ks[108] as usize, 131); // je .found_scalar
+    assert_eq!((117i32 + (ks[116] as i8) as i32) as usize, 96); // jb .scalar
+    assert_eq!(ks[119], 0xC3);
+    assert_eq!(ks[135], 0xC3);
 }

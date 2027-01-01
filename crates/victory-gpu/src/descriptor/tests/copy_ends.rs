@@ -27,6 +27,7 @@ fn heap_at(start: u64, kind: u32, count: u32, visible: bool) -> Box<Heap> {
         let size = u64::from(increment(kind).unwrap()) * u64::from(count.max(1));
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        update_shader_heap_bounds(&heaps);
         crate::front_cache::HEAPS_GENERATION.fetch_add(1, Release);
     }
     heap

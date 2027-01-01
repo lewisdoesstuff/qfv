@@ -418,3 +418,68 @@ fn hoisted_fence_mark_pages_and_set_range_cover_cross_word_spans() {
         assert_eq!(got, (63..129).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn mark_pages_fast_path_matches_slow_loop_across_shifts_and_boundaries() {
+    let base = 0x4000_0000usize;
+    let total_pages = 200usize;
+    let end = base + total_pages * PAGE;
+    let masks: [u16; 12] = [
+        0x0000, 0x0001, 0x0002, 0x0003, 0x0010, 0x00f0, 0x0101, 0x00ff, 0xff00, 0x8000, 0x8001,
+        0xffff,
+    ];
+    for lazy in [false, true] {
+        let fast = Region::with(base, total_pages * PAGE, lazy);
+        let slow = Region::with(base, total_pages * PAGE, lazy);
+
+        // Every shift 0..64 in word 0 and word 1 (all strictly in bounds -> fast path).
+        for word_base in [0usize, 64] {
+            for shift in 0..64usize {
+                let first = base + (word_base + shift) * PAGE;
+                for &mask in &masks {
+                    let rf = fast.mark_pages(first, mask);
+                    let rs = mask != 0 && slow.mark_pages_slow(first, mask);
+                    assert_eq!(
+                        rf,
+                        rs,
+                        "lazy={lazy} p0={} mask={mask:#x}",
+                        word_base + shift
+                    );
+                    assert_eq!(
+                        drained(&fast, base, end),
+                        drained(&slow, base, end),
+                        "lazy={lazy} p0={} mask={mask:#x}",
+                        word_base + shift
+                    );
+                }
+            }
+        }
+
+        // Boundary ranges: before `base`, straddling `base`, near `end` (last 17 pages),
+        // and past `end` (exercising both the fast/slow cutoff and clipped fallback).
+        let boundary_firsts = [
+            base - 17 * PAGE,
+            base - 16 * PAGE,
+            base - PAGE,
+            base,
+            end - 17 * PAGE,
+            end - 16 * PAGE,
+            end - 15 * PAGE,
+            end - PAGE,
+            end,
+            end + PAGE,
+        ];
+        for first in boundary_firsts {
+            for &mask in &masks {
+                let rf = fast.mark_pages(first, mask);
+                let rs = mask != 0 && slow.mark_pages_slow(first, mask);
+                assert_eq!(rf, rs, "lazy={lazy} first={first:#x} mask={mask:#x}");
+                assert_eq!(
+                    drained(&fast, base, end),
+                    drained(&slow, base, end),
+                    "lazy={lazy} first={first:#x} mask={mask:#x}"
+                );
+            }
+        }
+    }
+}

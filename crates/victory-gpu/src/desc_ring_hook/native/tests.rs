@@ -361,7 +361,9 @@ fn plain_title(w: &World) -> Title {
         nulls,
         // (No upload memory with another name.)
         uploads: at + VARIABLES + 8,
+        uploads_cached: [const { AtomicUsize::new(0) }; 3],
         device: at + VARIABLES,
+        device_ours: AtomicUsize::new(0),
         srv: FixedSrv::new(CONSOLE),
     }
 }
@@ -537,7 +539,8 @@ fn our_builder_leaves_the_memory_a_plain_one_leaves() {
     let w = World::new(1);
     let title = plain_title(&w);
     same_memory(&w, &title, plain, 1500);
-    // Another device than ours is called by its table.
+    // Another device than ours is called by its table (even after `device_ours`
+    // was latched for the first device).
     extern "system" fn other(
         this: crate::object::This,
         resource: *const [u32; 14],
@@ -547,12 +550,15 @@ fn our_builder_leaves_the_memory_a_plain_one_leaves() {
         std::hint::black_box(0);
         create_placed_srv(this, resource, desc, handle);
     }
-    // SAFETY: in the shared memory.
+    // SAFETY: in the shared memory; second device at `DEVICE_AT + 0x40`.
     unsafe {
+        put(w.mem.at + DEVICE_AT + 0x40, w.mem.at + DEVICE_TABLE);
+        put(w.mem.at + DEVICE_AT + 0x40 + 0x18, 1u8);
+        put(w.mem.at + VARIABLES, w.mem.at + DEVICE_AT + 0x40);
         put(
             w.mem.at + DEVICE_TABLE + METHOD,
             other as *const () as usize,
-        )
+        );
     };
     same_memory(&w, &title, plain, 100);
     assert!(OTHER_DEVICE.take() > 0);
@@ -573,9 +579,9 @@ fn our_builder_leaves_the_memory_the_titles_own_leaves() {
         check(base, size).unwrap();
     }
     let w = World::new(1);
-    let title = image.title();
     for card in [Some(0x12_3400_0000), None] {
         image.work_on(&w, card);
+        let title = image.title();
         for inline in [1u8, 0] {
             // SAFETY: the device's byte that says how small buffers' views are made.
             unsafe { put(w.mem.at + DEVICE_AT + 0x18, inline) };

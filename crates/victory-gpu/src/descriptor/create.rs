@@ -199,7 +199,7 @@ fn pin_buffer(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 1
             .is_some_and(|b| b.engine.home_class(at) != Some(victory_mem::Class::Section))
     });
     if elsewhere {
-        crate::create_pin::created_placed(handle, unordered, &[0; 14], desc);
+        crate::create_pin::clear_not_b(handle);
     } else {
         crate::create_pin::created_placed(handle, unordered, resource, desc);
     }
@@ -233,6 +233,8 @@ fn placed_buffer(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32
         pin_buffer(handle, unordered, resource, desc);
     }
     let number = at.find(&key).or_else(|| {
+        #[cfg(windows)]
+        let _up = lock_ceiling();
         let (resource, desc) = whole();
         let n = numbered(shape_of(unordered, &resource, &desc).0)?;
         at.keep(&key, n);
@@ -245,6 +247,7 @@ fn placed_buffer(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32
     let words = placed_words(number, address, false);
     #[cfg(windows)]
     if let Some((heap, index)) = shader_slot(handle) {
+        let _up = lock_ceiling();
         let rec = [VIEW_TAG, words[0], words[1]];
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         unsafe { store_record(handle, rec) };
@@ -334,8 +337,6 @@ pub(crate) extern "system" fn create_placed_srv(
     if handle != 0 && quick() {
         // SAFETY: the title passes descriptions or null, of words.
         let given = unsafe { (resource.as_ref(), desc.as_ref()) };
-        #[cfg(windows)]
-        let _up = lock_ceiling();
         if let (Some(resource), Some(desc)) = given
             && placed_buffer(handle, false, resource, desc)
         {
@@ -387,8 +388,6 @@ pub(crate) extern "system" fn create_placed_uav(
     if handle != 0 && quick() {
         // SAFETY: the title passes descriptions or null, of words.
         let given = unsafe { (resource.as_ref(), desc.as_ref()) };
-        #[cfg(windows)]
-        let _up = lock_ceiling();
         if let (Some(resource), Some(desc)) = given
             && placed_buffer(handle, true, resource, desc)
         {

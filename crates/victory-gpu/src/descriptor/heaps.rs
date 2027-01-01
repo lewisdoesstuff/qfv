@@ -103,6 +103,48 @@ const SHADER_VISIBLE: u32 = 1;
 pub(super) static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> =
     std::sync::RwLock::new(Vec::new());
 
+/// Lock-free bounding box `[SHADER_HEAPS_LO, SHADER_HEAPS_HI)` covering all
+/// registered shader-visible heaps (empty: `(u64::MAX, 0)`). Updated under
+/// `SHADER_HEAPS.write()` with `Release`; read with `Acquire` at the top of
+/// [`shader_slot`] so handles outside all shader-visible heaps return `None`
+/// without touching TLS or locks.
+#[cfg(windows)]
+pub(super) static SHADER_HEAPS_LO: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(windows)]
+pub(super) static SHADER_HEAPS_HI: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_SHADER_SLOT_BOUNDS` (on by default; `=0` off): fast lock-free
+/// bounding-box reject in [`shader_slot`].
+#[cfg(windows)]
+#[inline(always)]
+fn shader_slot_bounds_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_SLOT_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// Computes `(lo, hi)` bounding all `(start, end, _)` entries, or
+/// `(u64::MAX, 0)` when empty.
+#[cfg(windows)]
+pub(super) fn shader_heap_bounds(heaps: &[(u64, u64, usize)]) -> (u64, u64) {
+    heaps
+        .iter()
+        .fold((u64::MAX, 0u64), |(lo, hi), &(start, end, _)| {
+            (lo.min(start), hi.max(end))
+        })
+}
+
+/// Publishes the exact bounding box of `heaps` (`Release`). Must be called
+/// under `SHADER_HEAPS.write()`.
+#[cfg(windows)]
+pub(super) fn update_shader_heap_bounds(heaps: &[(u64, u64, usize)]) {
+    use std::sync::atomic::Ordering::Release;
+    let (lo, hi) = shader_heap_bounds(heaps);
+    SHADER_HEAPS_LO.store(lo, Release);
+    SHADER_HEAPS_HI.store(hi, Release);
+}
+
 /// The title memory of the shader-visible heaps: start, bytes (J2's read
 /// probe samples it).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -152,6 +194,7 @@ pub(super) fn snap_find(handle: u64) -> Option<usize> {
     let n = if held == generation {
         n
     } else {
+        let _up = lock_ceiling();
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
         // Read under the lock: makers and droppers move it under the write
         // lock, so this matches the list copied.
@@ -170,6 +213,7 @@ pub(super) fn snap_find(handle: u64) -> Option<usize> {
         n
     };
     if n == usize::MAX {
+        let _up = lock_ceiling();
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
         return heaps
             .iter()
@@ -192,6 +236,12 @@ pub(super) static SYNCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 #[cfg(windows)]
 pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+    if shader_slot_bounds_on() {
+        use std::sync::atomic::Ordering::Acquire;
+        if handle < SHADER_HEAPS_LO.load(Acquire) || handle >= SHADER_HEAPS_HI.load(Acquire) {
+            return None;
+        }
+    }
     // `VICTORY_FRONT_CACHE` (P2): the heap this thread found last, while no
     // heap was made or dropped since (as below, the heap is used after the
     // list's lock is let go).
@@ -209,6 +259,7 @@ pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
         let heap = unsafe { &*(at as *const Heap) };
         return Some((heap, heap.index(handle)?));
     }
+    let _up = lock_ceiling();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let generation =
         crate::front_cache::HEAPS_GENERATION.load(std::sync::atomic::Ordering::Acquire);
@@ -230,6 +281,7 @@ impl Drop for Heap {
         let _up = lock_ceiling();
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        update_shader_heap_bounds(&heaps);
         crate::front_cache::HEAPS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
         if crate::vkdesc::selected() {
             crate::vkdesc::heap_gone(at);
@@ -297,6 +349,7 @@ pub(crate) extern "system" fn create_heap(
         let _up = lock_ceiling();
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        update_shader_heap_bounds(&heaps);
         crate::front_cache::HEAPS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
         drop(heaps);
         // P3, vk-lead 12-02 (H01): the first shader-visible view heap and the
