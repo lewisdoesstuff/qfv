@@ -221,6 +221,7 @@ impl Recorder {
                 writes: Vec::new(),
                 run: Vec::new(),
                 rt_async: Vec::new(),
+                reads_rt: false,
             }],
             clamps: Vec::new(),
             hoisted: None,
@@ -232,6 +233,8 @@ impl Recorder {
             counters: self.counters,
             arena,
             seq: self.seq,
+            has_rt_build: false,
+            reads_rt: false,
         };
         if self.pristine() {
             self.keep();

@@ -177,6 +177,17 @@ pub fn async_on() -> bool {
     })
 }
 
+/// `VICTORY_VK_RT_ASYNC_CROSS_LIST` (default ON unless `=0` / `off`):
+/// offload `vkrt` BLAS refits and TLAS builds onto async compute `(2,0)`
+/// without forcing a wait at the end of the recording list. Subsequent
+/// non-RT graphics/compute command lists execute on `(0,0)` in parallel
+/// until the first consumer list with `reads_rt` (`OpCapability RayQueryKHR`
+/// or poisoned external) or `Present` / `drain` / `wait_idle`.
+pub fn cross_list_async_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::list::env_on("VICTORY_VK_RT_ASYNC_CROSS_LIST"))
+}
+
 /// The flags of a non-refitted BLAS built now (see [`set_static_fast_trace`]).
 fn blas_static_flags() -> vk::BuildAccelerationStructureFlagsKHR {
     let base = if STATIC_FAST_TRACE.load(std::sync::atomic::Ordering::Relaxed) {

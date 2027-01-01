@@ -4426,6 +4426,8 @@ pub(crate) mod tests {
             counters: Default::default(),
             arena: CmdArena::detached(),
             seq: 0,
+            has_rt_build: false,
+            reads_rt: false,
         }
     }
 

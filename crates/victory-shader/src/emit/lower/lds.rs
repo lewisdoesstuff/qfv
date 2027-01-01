@@ -360,10 +360,17 @@ impl Lower<'_> {
                 return Ok(());
             }
             let at = self.begin_guarded(guard);
+            // Resolve all LDS addresses and bounds predicates BEFORE opening any
+            // inner guarded branch so values defined for later stores always
+            // dominate their uses across `end_guarded` merge blocks.
+            let resolved: Vec<(LdsAddr, V)> = stores
+                .into_iter()
+                .map(|(off, x)| (self.lds_addr(a, off, false), x))
+                .collect();
             if crate::emit_spirv::options::lds_guard_coalesce() {
                 let mut open_checked: Option<(V, _)> = None;
-                for (off, x) in stores {
-                    match self.lds_addr(a, off, false) {
+                for (addr, x) in resolved {
+                    match addr {
                         LdsAddr::OutOfBounds => {}
                         LdsAddr::Direct(p) => {
                             if let Some((_, inner)) = open_checked.take() {
@@ -389,8 +396,8 @@ impl Lower<'_> {
                     self.end_guarded(inner, &[]);
                 }
             } else {
-                for (off, x) in stores {
-                    match self.lds_addr(a, off, false) {
+                for (addr, x) in resolved {
+                    match addr {
                         LdsAddr::OutOfBounds => {}
                         LdsAddr::Direct(p) => {
                             self.s.m.store(self.cur, p, x);

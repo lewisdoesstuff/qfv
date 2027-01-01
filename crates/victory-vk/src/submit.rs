@@ -1262,6 +1262,9 @@ fn maybe_log_submit_sub() {
             let pgap = PRES_GPU_DIAG[3].swap(0, Ordering::Relaxed);
             let pwt = PRES_WAIT_TL_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
             let psl = PRES_SC_LOCK_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let rtx_off = RT_XLIST_OFFLOADED.swap(0, Ordering::Relaxed);
+            let rtx_ovl = RT_XLIST_OVERLAPPED_LISTS.swap(0, Ordering::Relaxed);
+            let rtx_join = RT_XLIST_JOINS.swap(0, Ordering::Relaxed);
             let pleft = take_ahead(&PRES_HANDOFF_LEFT);
             let qn: [[u64; 4]; 3] = std::array::from_fn(|q| {
                 std::array::from_fn(|k| QSUB_COUNT[q][k].swap(0, Ordering::Relaxed))
@@ -1336,6 +1339,9 @@ fn maybe_log_submit_sub() {
                     "hoisted={ch} inline={ci} direct={cd} part={cpart} part_splits={csplit} part_batches={cbatch} part_on={}",
                     crate::list::part_clamps_on()
                 ),
+                rt_xlist_offloaded = rtx_off,
+                rt_xlist_overlapped_lists = rtx_ovl,
+                rt_xlist_joins = rtx_join,
                 present_wait_ms = %format_args!("{pw:.0}"),
                 bg_wait_ms = %format_args!("{w:.0}"),
                 // Per queue g/c/t: vkQueueSubmit2 calls, infos, command
@@ -1518,6 +1524,45 @@ pub struct StuckWaiter {
     pub handed: [u64; 3],
 }
 
+/// Cross-list async-compute RT overlap telemetry (`VICTORY_VK_RT_ASYNC_CROSS_LIST`).
+static RT_XLIST_OFFLOADED: AtomicU64 = AtomicU64::new(0);
+static RT_XLIST_OVERLAPPED_LISTS: AtomicU64 = AtomicU64::new(0);
+static RT_XLIST_JOINS: AtomicU64 = AtomicU64::new(0);
+
+/// Pure state machine for cross-list async-compute RT overlap on graphics `(0,0)`
+/// vs async compute `(2,0)`. Tracks the latest unjoined `rt_tl` `v_done` value.
+#[derive(Debug, Default)]
+struct CrossListRtState {
+    pending: Option<u64>,
+    offloaded: u64,
+    overlapped_lists: u64,
+    joins: u64,
+}
+
+impl CrossListRtState {
+    fn on_offload(&mut self, v_done: u64) {
+        debug_assert!(self.pending.is_none_or(|p| v_done > p));
+        self.pending = Some(v_done);
+        self.offloaded += 1;
+    }
+
+    fn take_join_if_needed(&mut self, needs_join: bool) -> Option<u64> {
+        if needs_join {
+            let v = self.pending.take()?;
+            self.joins += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    fn note_overlapped_list(&mut self) {
+        if self.pending.is_some() {
+            self.overlapped_lists += 1;
+        }
+    }
+}
+
 /// A list the core knows (one execution), with what the driver needs of it.
 struct ListRec {
     rec: Executable,
@@ -1525,6 +1570,10 @@ struct ListRec {
     /// Non-zero id of the title `ExecuteCommandLists` call that submitted
     /// this execution (`0`: unbatched or runtime-inserted prelude).
     ecl_id: u64,
+    /// Max `rt_tl` `v_done` value of any cross-list async RT build launched by
+    /// this list execution (`0` if none). Its `CmdArena`/`Executable` stays
+    /// held until graphics `(0,0)` has joined `>= rt_xlist_done`.
+    rt_xlist_done: u64,
 }
 
 /// A finished list that can be executed any number of times: D3D12 runs a
@@ -1671,6 +1720,11 @@ struct State {
     spare: ReleaseSpare,
     spare_lists: Vec<Vec<Executable>>,
     spare_refs: Vec<&'static Recorded>,
+    /// Cross-list async-compute RT state on graphics `(0,0)`.
+    rt_xlist: CrossListRtState,
+    /// List recordings whose cross-list `rt_cb` on `(2,0)` has not yet been
+    /// joined on graphics `(0,0)` (`(v_done, Executable)`).
+    rt_held_recs: Vec<(u64, Executable)>,
 }
 
 /// `VICTORY_VK_STAMP_AFTER_SUBMIT` (on; `=0`: each batch's right behind it):
@@ -2400,23 +2454,28 @@ impl Shared {
 
     /// H24: a submission, to the `vk-qsub` FIFO when it is on (under `st`:
     /// the caller holds it), else made now.
-    /// GPU Wave 1B (`VICTORY_VK_RT_ASYNC`): submits a graphics chunk whose
-    /// segments carry offloaded compute-family RT command buffers (`rt_edges`).
-    /// For each edge `{ pre_cb, rt_cb, join_before_cb }`:
+    /// GPU Wave 1B (`VICTORY_VK_RT_ASYNC`) & Wave 7 (`VICTORY_VK_RT_ASYNC_CROSS_LIST`):
+    /// submits a graphics chunk whose segments carry offloaded compute-family RT
+    /// command buffers (`rt_edges`).
+    /// For each edge `{ pre_cb, rt_cb, join_before_cb, cross_list }`:
     ///   1. Graphics submits up to and including `pre_cb`, signaling `rt_tl = v_kick`.
     ///   2. Compute `(2,0)` submits `rt_cb`, waiting on `rt_tl >= v_kick` and
     ///      signaling `rt_tl = v_done`.
-    ///   3. Graphics submits any overlapping `post_cb`s with NO wait on `rt_tl`.
-    ///   4. Graphics waits on `rt_tl >= v_done` before `join_before_cb` (or at
-    ///      the end of the info if `join_before_cb` is `None`).
+    ///   3a. If `cross_list` is `false`: graphics submits any overlapping `post_cb`s
+    ///       and waits on `rt_tl >= v_done` before `join_before_cb` or info end.
+    ///   3b. If `cross_list` is `true`: leaves `rt_xlist.pending = Some(v_done)`
+    ///       and attaches ZERO wait on `(0,0)` so subsequent non-RT lists overlap!
     fn submit_with_rt_async(
         &self,
         qi: usize,
         infos: Vec<QsubInfo>,
-        rt_edges: &[crate::list::RtAsyncEdge],
-    ) -> Result<()> {
+        rt_edges: &[(u64, crate::list::RtAsyncEdge)],
+        info_reads_rt: &[bool],
+        rt_xlist: &mut CrossListRtState,
+    ) -> Result<(Vec<(u64, u64)>, Option<u64>)> {
         let Some(rt_tl) = self.rt_tl.as_ref() else {
-            return self.submit_or_queue(self.lane(qi, false), infos, "vkQueueSubmit2", true);
+            self.submit_or_queue(self.lane(qi, false), infos, "vkQueueSubmit2", true)?;
+            return Ok((Vec::new(), None));
         };
         let gfx_lane = self.lane(qi, false);
         let cmp_lane = self.lane(QueueKind::Compute as usize, false);
@@ -2424,6 +2483,8 @@ impl Shared {
         let mut edge_idx = 0usize;
         let mut pending_join: Option<u64> = None;
         let mut pending_join_cb: Option<vk::CommandBuffer> = None;
+        let mut xlist_launched: Vec<(u64, u64)> = Vec::new();
+        let mut max_joined: Option<u64> = None;
         const RT_JOIN_STAGES: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
             vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw()
                 | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
@@ -2443,8 +2504,15 @@ impl Shared {
                 .value(value)
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         };
-        for info in infos {
+        for (info_idx, info) in infos.into_iter().enumerate() {
             let mut cur_waits = info.waits;
+            if let Some(v_prev) =
+                rt_xlist.take_join_if_needed(info_reads_rt.get(info_idx).copied().unwrap_or(false))
+            {
+                cur_waits.push(make_wait(v_prev, RT_JOIN_STAGES));
+                max_joined = Some(max_joined.map_or(v_prev, |m| m.max(v_prev)));
+                RT_XLIST_JOINS.fetch_add(1, Ordering::Relaxed);
+            }
             let mut cur_cbs = Vec::with_capacity(info.cbs.len());
             let final_sigs = info.signals;
             for cbi in info.cbs {
@@ -2463,8 +2531,8 @@ impl Shared {
                     pending_join_cb = None;
                 }
                 cur_cbs.push(cbi);
-                if edge_idx < rt_edges.len() && rt_edges[edge_idx].pre_cb == cb {
-                    let edge = rt_edges[edge_idx];
+                if edge_idx < rt_edges.len() && rt_edges[edge_idx].1.pre_cb == cb {
+                    let (list_id, edge) = rt_edges[edge_idx];
                     edge_idx += 1;
                     let v_kick = self.rt_next.fetch_add(1, Ordering::AcqRel) + 1;
                     let v_done = self.rt_next.fetch_add(1, Ordering::AcqRel) + 1;
@@ -2484,17 +2552,19 @@ impl Shared {
                         .push(vk::CommandBufferSubmitInfo::default().command_buffer(edge.rt_cb));
                     rt_part[0].signals.push(make_sig(v_done));
                     self.submit_or_queue(cmp_lane, rt_part, "vkQueueSubmit2 (rt_async)", false)?;
-                    // 3. Remember lazy join point (either `join_before_cb` or info end).
-                    if edge.join_before_cb.is_some() {
-                        pending_join = Some(v_done);
-                        pending_join_cb = edge.join_before_cb;
+                    // 3. Cross-list mode leaves `rt_cb` in flight on `(2,0)`;
+                    //    legacy intra-list mode remembers lazy join point.
+                    if edge.cross_list {
+                        rt_xlist.on_offload(v_done);
+                        RT_XLIST_OFFLOADED.fetch_add(1, Ordering::Relaxed);
+                        xlist_launched.push((list_id, v_done));
                     } else {
                         pending_join = Some(v_done);
-                        pending_join_cb = None;
+                        pending_join_cb = edge.join_before_cb;
                     }
                 }
             }
-            // If an edge ended without a `join_before_cb` inside this info,
+            // If an intra-list edge ended without a `join_before_cb` inside this info,
             // flush any remaining overlapping `post_cb`s first, then attach
             // the `v_done` wait before the final signals.
             if let Some(v_done) = pending_join.take()
@@ -2518,7 +2588,7 @@ impl Shared {
                 self.infos.give(tail);
             }
         }
-        Ok(())
+        Ok((xlist_launched, max_joined))
     }
 
     fn submit_or_queue(
@@ -4599,10 +4669,15 @@ impl Shared {
         for (i, p) in b.items.iter().enumerate() {
             let mut dup = false;
             let mut writes = false;
+            let mut rt_barrier = false;
             if let Work::Segment { list, seg } = p.item.work {
                 let exec = &st.lists[&list].rec;
                 let sg = &exec.rec().segments[seg];
                 writes = !sg.writes.is_empty();
+                // Keep cross-list RT build segments separate from consumer
+                // segments so `submit_with_rt_async` places the `v_done` wait
+                // cleanly on the consumer's `vkQueueSubmit2` info.
+                rt_barrier = !sg.rt_async.is_empty() || sg.reads_rt;
                 if !sim {
                     for (n, v) in need.iter_mut().zip(&exec.0.pend[seg]) {
                         *n = (*n).max(v.load(Ordering::Acquire));
@@ -4627,6 +4702,7 @@ impl Shared {
             let starts = !merge
                 || groups.is_empty()
                 || (closes_prev && !folds)
+                || rt_barrier
                 || dup
                 || present
                 || !built[i].waits.is_empty();
@@ -4665,7 +4741,11 @@ impl Shared {
                 }
                 _ => groups.push((i, i)),
             }
-            closes_prev = i == 0 || present || writes || matches!(p.item.work, Work::Signal { .. });
+            closes_prev = i == 0
+                || present
+                || writes
+                || rt_barrier
+                || matches!(p.item.work, Work::Signal { .. });
             prev_work = Some(p.item.work);
         }
         chunk_at.push(groups.len());
@@ -4678,6 +4758,7 @@ impl Shared {
         }
         laps.lap("build");
         let t_qsub = std::time::Instant::now();
+        let mut rt_joined_epoch: Option<(u64, GpuEpoch)> = None;
         for c in 0..chunk_at.len() - 1 {
             let gs = &groups[chunk_at[c]..chunk_at[c + 1]];
             // H17a: the prelude's own info first (the first part holds the
@@ -4707,26 +4788,108 @@ impl Shared {
             // semaphore wait in a vkQueueSubmit2 batch also orders every later
             // command in submission order, so later items stay behind it.
             crate::pipe::phase(crate::pipe::Phase::QueueSubmit);
-            // GPU Wave 1B (`VICTORY_VK_RT_ASYNC`): collect any async-compute
-            // RT handoff edges inside this chunk's segments.
-            let mut rt_edges: Vec<crate::list::RtAsyncEdge> = Vec::new();
-            if self.rt_tl.is_some() {
+            // GPU Wave 1B (`VICTORY_VK_RT_ASYNC`) & Wave 7 (`VICTORY_VK_RT_ASYNC_CROSS_LIST`):
+            // collect any async-compute RT handoff edges and check `reads_rt`/`Present` joins.
+            let mut rt_edges: Vec<(u64, crate::list::RtAsyncEdge)> = Vec::new();
+            let mut info_reads_rt: Vec<bool> = Vec::with_capacity(n_infos);
+            if pre_here {
+                info_reads_rt.push(false);
+            }
+            let is_gfx = qi == QueueKind::Graphics as usize;
+            if self.rt_tl.is_some() && is_gfx {
                 for &(a, z) in gs {
+                    let mut group_reads_rt = false;
                     for i in a..=z {
-                        if let Work::Segment { list, seg } = b.items[i].item.work {
-                            let e = &st.lists[&list].rec.rec().segments[seg].rt_async;
-                            if !e.is_empty() {
-                                rt_edges.extend_from_slice(e);
+                        match b.items[i].item.work {
+                            Work::Segment { list, seg } => {
+                                let s = &st.lists[&list].rec.rec().segments[seg];
+                                if s.reads_rt {
+                                    group_reads_rt = true;
+                                }
+                                if !s.rt_async.is_empty() {
+                                    for &edge in &s.rt_async {
+                                        rt_edges.push((list, edge));
+                                    }
+                                }
                             }
+                            Work::Present { .. } => {
+                                group_reads_rt = true;
+                            }
+                            _ => {}
                         }
                     }
+                    info_reads_rt.push(group_reads_rt);
                 }
             }
             if rt_edges.is_empty() {
+                if is_gfx
+                    && let Some(rt_tl) = self.rt_tl.as_ref()
+                    && st.rt_xlist.pending.is_some()
+                {
+                    let mut overlapped_here = 0u64;
+                    let mut joined_here: Option<(u64, u64)> = None;
+                    for (idx, &(a, z)) in gs.iter().enumerate() {
+                        let needs_join = info_reads_rt[idx + usize::from(pre_here)];
+                        if let Some(v_done) = st.rt_xlist.take_join_if_needed(needs_join) {
+                            const RT_JOIN_STAGES: vk::PipelineStageFlags2 =
+                                vk::PipelineStageFlags2::from_raw(
+                                    vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw()
+                                        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+                                        | vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR.as_raw()
+                                        | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                                            .as_raw()
+                                        | vk::PipelineStageFlags2::ALL_TRANSFER.as_raw(),
+                                );
+                            infos[idx + usize::from(pre_here)].waits.push(
+                                vk::SemaphoreSubmitInfo::default()
+                                    .semaphore(rt_tl.semaphore)
+                                    .value(v_done)
+                                    .stage_mask(RT_JOIN_STAGES),
+                            );
+                            RT_XLIST_JOINS.fetch_add(1, Ordering::Relaxed);
+                            joined_here = Some((v_done, b.items[z].item.value));
+                        } else if st.rt_xlist.pending.is_some() {
+                            for i in a..=z {
+                                if matches!(b.items[i].item.work, Work::Segment { .. }) {
+                                    st.rt_xlist.note_overlapped_list();
+                                    overlapped_here += 1;
+                                }
+                            }
+                        }
+                    }
+                    if overlapped_here > 0 {
+                        RT_XLIST_OVERLAPPED_LISTS.fetch_add(overlapped_here, Ordering::Relaxed);
+                    }
+                    if let Some((jv, jval)) = joined_here {
+                        let je = epoch_with(st, qi, jval);
+                        rt_joined_epoch = Some(match rt_joined_epoch {
+                            Some((pv, pe)) if pv >= jv => (pv, pe),
+                            _ => (jv, je),
+                        });
+                    }
+                }
                 // Title work: never the copy family's lane (Wave 10D).
                 self.submit_or_queue(self.lane(qi, false), infos, "vkQueueSubmit2", true)?;
             } else {
-                self.submit_with_rt_async(qi, infos, &rt_edges)?;
+                let (xlist_launched, max_joined) = self.submit_with_rt_async(
+                    qi,
+                    infos,
+                    &rt_edges,
+                    &info_reads_rt,
+                    &mut st.rt_xlist,
+                )?;
+                for (list_id, v_done) in xlist_launched {
+                    if let Some(lr) = st.lists.get_mut(&list_id) {
+                        lr.rt_xlist_done = lr.rt_xlist_done.max(v_done);
+                    }
+                }
+                if let Some(jv) = max_joined {
+                    let je = epoch_with(st, qi, b.items[gs[gs.len() - 1].1].item.value);
+                    rt_joined_epoch = Some(match rt_joined_epoch {
+                        Some((pv, pe)) if pv >= jv => (pv, pe),
+                        _ => (jv, je),
+                    });
+                }
             }
             let items = gs[gs.len() - 1].1 + 1 - gs[0].0;
             QSUB_COUNT[qi][0].fetch_add(1, Ordering::Relaxed);
@@ -4860,9 +5023,30 @@ impl Shared {
                 if let Some(l) = st.lists.remove(&list) {
                     let e = epoch_with(st, qi, p.item.value);
                     l.rec.ran(e);
-                    // This execution's hold goes once its value passes; the
-                    // last holder's drop returns the memory (`Executable`).
-                    self.retire.push(e, Retired::Ran(l.rec));
+                    if l.rt_xlist_done != 0 {
+                        if let Some((jv, je)) = rt_joined_epoch
+                            && jv >= l.rt_xlist_done
+                        {
+                            self.retire.push(je, Retired::Ran(l.rec));
+                        } else {
+                            st.rt_held_recs.push((l.rt_xlist_done, l.rec));
+                        }
+                    } else {
+                        // This execution's hold goes once its value passes; the
+                        // last holder's drop returns the memory (`Executable`).
+                        self.retire.push(e, Retired::Ran(l.rec));
+                    }
+                }
+            }
+        }
+        if let Some((jv, je)) = rt_joined_epoch {
+            let mut i = 0;
+            while i < st.rt_held_recs.len() {
+                if st.rt_held_recs[i].0 <= jv {
+                    let (_, rec) = st.rt_held_recs.swap_remove(i);
+                    self.retire.push(je, Retired::Ran(rec));
+                } else {
+                    i += 1;
                 }
             }
         }
@@ -5711,6 +5895,7 @@ impl Submitter {
                                 rec: exec,
                                 frame,
                                 ecl_id,
+                                rt_xlist_done: 0,
                             },
                         );
                     }
@@ -6185,16 +6370,20 @@ impl Submitter {
         for (_, s) in probes {
             sh.scratch.give_back(s);
         }
-        let dead = {
+        let (dead, held) = {
             let mut st = lock(&sh.st);
             st.core.clear();
             sh.publish_held(&st);
             st.waiters.clear();
-            std::mem::take(&mut st.lists)
+            (
+                std::mem::take(&mut st.lists),
+                std::mem::take(&mut st.rt_held_recs),
+            )
         };
         // Never fully submitted: these executions' holds go (the queues are
         // idle, waited above), outside the lock as in `execute`.
         drop(dead);
+        drop(held);
         sh.retire.run_all();
         sh.scratch.destroy();
         for m in &sh.merge_bar {
@@ -7064,6 +7253,7 @@ mod tests {
                     writes,
                     run: Vec::new(),
                     rt_async: Vec::new(),
+                    reads_rt: false,
                 });
             }
             Recorded {
@@ -7078,6 +7268,8 @@ mod tests {
                 counters: Default::default(),
                 arena,
                 seq: 0,
+                has_rt_build: false,
+                reads_rt: false,
             }
         }
 
@@ -10483,5 +10675,44 @@ mod wave_i_a_tests {
         assert!(!should_coalesce_watch(false, false, d));
         assert!(!should_coalesce_watch(true, true, d));
         assert!(!should_coalesce_watch(true, false, Duration::ZERO));
+    }
+
+    #[test]
+    fn cross_list_rt_state_overlaps_non_rt_and_joins_consumer() {
+        let mut st = super::CrossListRtState::default();
+        assert_eq!(st.take_join_if_needed(true), None);
+        st.note_overlapped_list();
+        assert_eq!(st.overlapped_lists, 0);
+
+        // RT build list launches v_done = 2.
+        st.on_offload(2);
+        assert_eq!(st.pending, Some(2));
+        assert_eq!(st.offloaded, 1);
+
+        // Three non-RT lists overlap with zero wait.
+        for _ in 0..3 {
+            assert_eq!(st.take_join_if_needed(false), None);
+            st.note_overlapped_list();
+        }
+        assert_eq!(st.overlapped_lists, 3);
+        assert_eq!(st.pending, Some(2));
+
+        // First ray-query consumer joins on v_done = 2 and clears pending.
+        assert_eq!(st.take_join_if_needed(true), Some(2));
+        assert_eq!(st.pending, None);
+        assert_eq!(st.joins, 1);
+
+        // Subsequent consumer sees no pending join.
+        assert_eq!(st.take_join_if_needed(true), None);
+        assert_eq!(st.joins, 1);
+
+        // Back-to-back RT lists (BLAS -> TLAS) keep only the latest monotonic v_done.
+        st.on_offload(4);
+        st.on_offload(6);
+        st.note_overlapped_list();
+        assert_eq!(st.take_join_if_needed(true), Some(6));
+        assert_eq!(st.offloaded, 3);
+        assert_eq!(st.overlapped_lists, 4);
+        assert_eq!(st.joins, 2);
     }
 }

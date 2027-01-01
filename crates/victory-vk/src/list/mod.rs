@@ -174,7 +174,15 @@ const DC_NAB_VALUES: usize = 40;
 const DC_NAB_OTHER: usize = 41;
 const DC_DISCARD_KEPT_CMP: usize = 42;
 const DC_DISCARD_WIPED_CMP: usize = 43;
-const DC_LEN: usize = 44;
+/// GPU Wave 7: why an async-RT batch was joined (`bar`, `rayq`, `uav`,
+/// `copy`, `ext`, `end`).
+const DC_RT_JOIN_BAR: usize = 44;
+const DC_RT_JOIN_RAYQ: usize = 45;
+const DC_RT_JOIN_UAV: usize = 46;
+const DC_RT_JOIN_COPY: usize = 47;
+const DC_RT_JOIN_EXT: usize = 48;
+const DC_RT_JOIN_END: usize = 49;
+const DC_LEN: usize = 50;
 
 /// Deferred value writes held at most before they are flushed anyway.
 const MAX_DEFERRED_VALUES: usize = 256;
@@ -1005,6 +1013,15 @@ fn report_drain_counters() {
             rt_async_coalesced = c[DC_RT_COALESCED],
             rt_async_overlapped = c[DC_RT_OVERLAPPED],
             rt_async_skipped_no_overlap = c[DC_RT_NO_OVERLAP],
+            rt_join_why = %format_args!(
+                "[bar={} rayq={} uav={} copy={} ext={} end={}]",
+                c[DC_RT_JOIN_BAR],
+                c[DC_RT_JOIN_RAYQ],
+                c[DC_RT_JOIN_UAV],
+                c[DC_RT_JOIN_COPY],
+                c[DC_RT_JOIN_EXT],
+                c[DC_RT_JOIN_END]
+            ),
             non_att_deferred = c[DC_NON_ATT_DEFERRED],
             non_att_ind_deferred = c[DC_NON_ATT_IND_DEFERRED],
             all_val_pre = c[DC_ALL_VAL_PRE],
@@ -1471,11 +1488,15 @@ fn make_depth24(d: &ash::Device, code: &[u32]) -> Option<Depth24> {
 /// `pre_cb` (graphics) signals `rt_kick`, `rt_cb` (compute `(2,0)`) waits on
 /// `rt_kick`, runs `vkrt::execute_op`, and signals `rt_done`; `join_before_cb`
 /// (graphics, or `None` for the end of the segment) waits on `rt_done`.
+/// When `cross_list` is `true` (`VICTORY_VK_RT_ASYNC_CROSS_LIST`), `submit.rs`
+/// does NOT wait at the end of this segment/list — it defers the wait until
+/// the first subsequent consumer with `reads_rt` or `Present`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RtAsyncEdge {
     pub pre_cb: vk::CommandBuffer,
     pub rt_cb: vk::CommandBuffer,
     pub join_before_cb: Option<vk::CommandBuffer>,
+    pub cross_list: bool,
 }
 
 /// A finished segment.
@@ -1498,6 +1519,10 @@ pub struct Segment {
     /// during this segment on the compute-only queue family. Empty when off
     /// or when no RT op was offloaded in this segment.
     pub rt_async: Vec<RtAsyncEdge>,
+    /// True if this segment bound a pipeline with `uses_ray_query` or called
+    /// a poisoned `external()` (must wait for any pending cross-list RT build
+    /// on `(2,0)` before executing on `(0,0)`).
+    pub reads_rt: bool,
 }
 
 impl Segment {
@@ -3135,6 +3160,10 @@ pub struct Recorded {
     /// The recording's sequence number ([`Recorder::seq`]; the frontend ties
     /// its watched calls to the executions of their own list, r1z3).
     pub seq: u32,
+    /// True when this list has at least one cross-list async RT build edge.
+    pub has_rt_build: bool,
+    /// True when any segment in this list reads RT acceleration structures.
+    pub reads_rt: bool,
 }
 
 /// Per-list counters (D3, main 12-02: "a counter for descriptor writes
@@ -4227,6 +4256,9 @@ pub struct Recorder {
     rt_async_post_mark: (usize, u32),
     /// Completed async-compute RT edges for the current segment.
     rt_async_edges: Vec<RtAsyncEdge>,
+    /// True when the current segment bound a `uses_ray_query` pipeline or
+    /// called a poisoned `external()`.
+    reads_rt: bool,
     /// Images invalidated by `alias_discard_images` and not yet written,
     /// cleared, or rendered to (for `VK_ATTACHMENT_LOAD_OP_DONT_CARE`).
     /// Third tuple element is `may_uav_write`: `false` for depth/stencil and
@@ -4637,6 +4669,7 @@ impl Recorder {
             rt_async_pending: None,
             rt_async_post_mark: (0, 0),
             rt_async_edges: Vec::new(),
+            reads_rt: false,
             discarded_images: Vec::new(),
             deferred_indirect_barrier: false,
             pending_clears: Vec::new(),
@@ -6057,11 +6090,17 @@ impl Recorder {
         if self.gfx_refused("draw") {
             return false;
         }
-        if self.rt_async_pending.is_some()
-            && let Some(p) = self.st.pipeline[GFX].as_ref()
-            && (p.uses_ray_query || p.uav_writes)
-        {
-            self.rt_async_join();
+        if let Some(p) = self.st.pipeline[GFX].as_ref() {
+            if p.uses_ray_query {
+                self.reads_rt = true;
+            }
+            if self.rt_async_pending.is_some() {
+                if p.uses_ray_query {
+                    self.rt_async_join(DC_RT_JOIN_RAYQ);
+                } else if p.uav_writes && !crate::rt::cross_list_async_on() {
+                    self.rt_async_join(DC_RT_JOIN_UAV);
+                }
+            }
         }
         if self.lean && self.st.pipeline[GFX].is_some() {
             return self.flush_graphics_lean(indexed);
@@ -6214,12 +6253,14 @@ impl Recorder {
     /// Everything a dispatch needs: no pass, the pipeline, heaps and push block.
     fn flush_compute(&mut self) -> bool {
         self.flush_dgc();
-        if self.rt_async_pending.is_some()
-            && self.st.pipeline[CMP]
-                .as_ref()
-                .is_some_and(|p| p.uses_ray_query)
+        if self.st.pipeline[CMP]
+            .as_ref()
+            .is_some_and(|p| p.uses_ray_query)
         {
-            self.rt_async_join();
+            self.reads_rt = true;
+            if self.rt_async_pending.is_some() {
+                self.rt_async_join(DC_RT_JOIN_RAYQ);
+            }
         }
         self.retain_non_uav_discarded();
         if self.lean && self.st.pipeline[CMP].is_some() {
@@ -7274,7 +7315,7 @@ impl Recorder {
     pub fn copy_buffer(&mut self, dst: (vk::Buffer, u64), src: (vk::Buffer, u64), len: u64) {
         live!(self);
         if self.rt_async_pending.is_some() {
-            self.rt_async_join();
+            self.rt_async_join(DC_RT_JOIN_COPY);
         }
         self.may_write = true;
         self.part_dirty = true;
@@ -8094,8 +8135,11 @@ impl Recorder {
                     self.counts.drain[idx] += 1;
                 }
             }
-            if self.rt_async_pending.is_some() && barrier_mentions_rt(b) {
-                self.rt_async_join();
+            if self.rt_async_pending.is_some()
+                && !crate::rt::cross_list_async_on()
+                && barrier_mentions_rt(b)
+            {
+                self.rt_async_join(DC_RT_JOIN_BAR);
             }
             self.end_pass(PassEnd::Barrier);
             self.queue_barrier(ss, sa, ds, da);
@@ -8633,7 +8677,7 @@ impl Recorder {
     /// compute-family command buffer and joins lazily before the first
     /// ray-query/UAV consumer.
     pub fn external_rt<R>(&mut self, f: impl FnOnce(vk::CommandBuffer) -> R) -> Option<R> {
-        if crate::rt::async_on()
+        if (crate::rt::cross_list_async_on() || crate::rt::async_on())
             && !self.compute_only
             && self.compute_apart
             && self.open_queries == 0
@@ -8687,7 +8731,7 @@ impl Recorder {
                 self.counts.drain[DC_RT_COALESCED] += 1;
                 return Some(out);
             }
-            self.rt_async_join();
+            self.rt_async_join(DC_RT_JOIN_EXT);
         }
         self.may_write = true;
         self.flush_values(FlushWhy::Other);
@@ -8719,6 +8763,34 @@ impl Recorder {
         if let Err(e) = begin_cb(&self.dev, rt_cb) {
             self.fail = Some(e);
             return None;
+        }
+        if crate::rt::cross_list_async_on() {
+            // Earlier cross-list RT CBs on `(2,0)` run ahead in FIFO order
+            // (e.g. BLAS list -> TLAS list): ensure prior AS/compute/transfer
+            // writes on `(2,0)` are visible to this `rt_cb`.
+            use vk::AccessFlags2 as A;
+            use vk::PipelineStageFlags2 as S;
+            let mem = [vk::MemoryBarrier2::default()
+                .src_stage_mask(
+                    S::ACCELERATION_STRUCTURE_BUILD_KHR | S::COMPUTE_SHADER | S::ALL_TRANSFER,
+                )
+                .src_access_mask(
+                    A::ACCELERATION_STRUCTURE_WRITE_KHR | A::SHADER_WRITE | A::TRANSFER_WRITE,
+                )
+                .dst_stage_mask(
+                    S::ACCELERATION_STRUCTURE_BUILD_KHR | S::COMPUTE_SHADER | S::ALL_TRANSFER,
+                )
+                .dst_access_mask(
+                    A::ACCELERATION_STRUCTURE_READ_KHR
+                        | A::ACCELERATION_STRUCTURE_WRITE_KHR
+                        | A::SHADER_READ
+                        | A::SHADER_WRITE
+                        | A::TRANSFER_READ
+                        | A::TRANSFER_WRITE,
+                )];
+            let dep = vk::DependencyInfo::default().memory_barriers(&mem);
+            // SAFETY: `rt_cb` is open and recording outside any render pass.
+            unsafe { self.dev.cmd_pipeline_barrier2(rt_cb, &dep) };
         }
         let out = f(rt_cb);
         if let Err(e) = begin_cb(&self.dev, next_cb) {
@@ -8754,10 +8826,11 @@ impl Recorder {
 
     /// Closes any pending async-compute RT batch before a consumer that may
     /// read TLAS/AS or overwrite vertex buffers read by BLAS refits.
-    fn rt_async_join(&mut self) {
+    fn rt_async_join(&mut self, why: usize) {
         let Some((pre_cb, rt_cb)) = self.rt_async_pending.take() else {
             return;
         };
+        self.counts.drain[why] += 1;
         self.end_rt_cb(rt_cb);
         if self.rt_async_post_mark == self.work_mark() && !self.pass_open {
             // No overlapping work recorded in `self.cb`: wait directly on it.
@@ -8766,6 +8839,7 @@ impl Recorder {
                 pre_cb,
                 rt_cb,
                 join_before_cb: Some(self.cb),
+                cross_list: false,
             });
             return;
         }
@@ -8776,6 +8850,7 @@ impl Recorder {
                 pre_cb,
                 rt_cb,
                 join_before_cb: None,
+                cross_list: false,
             });
             return;
         };
@@ -8790,6 +8865,7 @@ impl Recorder {
                     pre_cb,
                     rt_cb,
                     join_before_cb: None,
+                    cross_list: false,
                 });
                 return;
             }
@@ -8808,25 +8884,31 @@ impl Recorder {
             pre_cb,
             rt_cb,
             join_before_cb: Some(next_cb),
+            cross_list: false,
         });
     }
 
-    /// Joins any pending async-compute RT batch at segment end: if overlapping
-    /// raster work ran after the RT batch, waits at the end of the segment.
+    /// Closes any pending async-compute RT batch at segment end: when
+    /// `VICTORY_VK_RT_ASYNC_CROSS_LIST` is on, marks `cross_list: true` so
+    /// `submit.rs` defers the wait across list boundaries until a `reads_rt`
+    /// consumer or `Present`. Otherwise waits at the end of this segment.
     fn rt_async_join_end(&mut self) {
         let Some((pre_cb, rt_cb)) = self.rt_async_pending.take() else {
             return;
         };
+        self.counts.drain[DC_RT_JOIN_END] += 1;
         self.end_rt_cb(rt_cb);
+        let cross_list = crate::rt::cross_list_async_on();
         if self.rt_async_post_mark != self.work_mark() || self.pass_open {
             self.counts.drain[DC_RT_OVERLAPPED] += 1;
-        } else {
+        } else if !cross_list {
             self.counts.drain[DC_RT_NO_OVERLAP] += 1;
         }
         self.rt_async_edges.push(RtAsyncEdge {
             pre_cb,
             rt_cb,
             join_before_cb: None,
+            cross_list,
         });
     }
 
@@ -8838,8 +8920,11 @@ impl Recorder {
         if self.fail.is_some() {
             return None;
         }
-        if self.rt_async_pending.is_some() {
-            self.rt_async_join();
+        if poison {
+            self.reads_rt = true;
+        }
+        if self.rt_async_pending.is_some() && (poison || !crate::rt::cross_list_async_on()) {
+            self.rt_async_join(DC_RT_JOIN_EXT);
         }
         if poison {
             self.discarded_images.clear();
@@ -9014,6 +9099,7 @@ impl Recorder {
             writes: std::mem::take(&mut self.writes),
             run: Vec::new(),
             rt_async: std::mem::take(&mut self.rt_async_edges),
+            reads_rt: std::mem::take(&mut self.reads_rt),
         });
         ended
     }
@@ -9035,6 +9121,7 @@ impl Recorder {
         self.w4.reset(0);
         self.last_emitted_barrier = None;
         self.discarded_images.clear();
+        self.reads_rt = false;
         self.part_dirty = false;
         self.pass_dirty = false;
         self.card_mark(card_time::OWN);
@@ -9207,8 +9294,13 @@ impl Recorder {
             .take()
             .ok_or_else(|| Error::Other("recorder already finished".into()))?;
         arena.recorded = self.calls;
+        let segments = std::mem::take(&mut self.segments);
+        let has_rt_build = segments
+            .iter()
+            .any(|s| s.rt_async.iter().any(|e| e.cross_list));
+        let reads_rt = segments.iter().any(|s| s.reads_rt);
         Ok(Recorded {
-            segments: std::mem::take(&mut self.segments),
+            segments,
             clamps: std::mem::take(&mut self.clamps),
             hoisted,
             gpu_writes,
@@ -9219,6 +9311,8 @@ impl Recorder {
             counters: self.counters,
             arena,
             seq: self.seq,
+            has_rt_build,
+            reads_rt,
         })
     }
 }
@@ -10932,6 +11026,7 @@ mod tests {
             writes: Vec::new(),
             run: Vec::new(),
             rt_async: Vec::new(),
+            reads_rt: false,
         };
         assert_eq!(seg.cbs(), &[cb(3)]);
     }
