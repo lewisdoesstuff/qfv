@@ -44,6 +44,13 @@ fn enabled_switches_default_on_and_disable_individually() {
     assert!(all_on.audio_iir);
     assert!(all_on.rt_prefetch);
     assert!(all_on.refresh_prefetch);
+    assert!(all_on.zero_scan);
+    assert!(all_on.tls_hoist);
+    assert!(all_on.shrink_wrap_leaf);
+    assert!(all_on.entry_prefetch);
+    assert!(all_on.dead_shift_hoist);
+    assert!(all_on.sse_loop_avx2);
+    assert!(all_on.bone_prefetch);
 
     for (var, check) in [
         (
@@ -64,7 +71,35 @@ fn enabled_switches_default_on_and_disable_individually() {
         ),
         (
             "VICTORY_PENG_REFRESH_PREFETCH",
-            (|e: &Enabled| !e.refresh_prefetch && e.dot_search) as fn(&Enabled) -> bool,
+            (|e: &Enabled| !e.refresh_prefetch && e.zero_scan) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_ZERO_SCAN",
+            (|e: &Enabled| !e.zero_scan && e.tls_hoist) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_TLS_HOIST",
+            (|e: &Enabled| !e.tls_hoist && e.shrink_wrap_leaf) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_SHRINK_WRAP_LEAF",
+            (|e: &Enabled| !e.shrink_wrap_leaf && e.entry_prefetch) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_ENTRY_PREFETCH",
+            (|e: &Enabled| !e.entry_prefetch && e.dead_shift_hoist) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_DEAD_SHIFT_HOIST",
+            (|e: &Enabled| !e.dead_shift_hoist && e.sse_loop_avx2) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_SSE_LOOP_AVX2",
+            (|e: &Enabled| !e.sse_loop_avx2 && e.bone_prefetch) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_BONE_PREFETCH",
+            (|e: &Enabled| !e.bone_prefetch && e.zero_scan) as fn(&Enabled) -> bool,
         ),
     ] {
         let e = Enabled::from_lookup(|k| (k == var).then(|| "0".into())).unwrap();
@@ -436,6 +471,119 @@ fn every_peng_cpu_site_matches_retail_title() {
                 &rt_prefetch::RS_CALL_BYTES,
             )
             .expect("refresh_prefetch call");
+
+            // Wave D: 5RT Pack
+            patch::check_bytes(base, size, zero_scan::FN_START, &zero_scan::FN_ENTRY)
+                .expect("zero_scan entry");
+            patch::check_bytes(
+                base,
+                size,
+                zero_scan::SCAN_MID_RVA,
+                &zero_scan::SCAN_MID_BYTES,
+            )
+            .expect("zero_scan mid");
+            patch::check_bytes(
+                base,
+                size,
+                zero_scan::SCAN_END_RVA,
+                &zero_scan::SCAN_END_BYTES,
+            )
+            .expect("zero_scan end");
+
+            patch::check_bytes(base, size, tls_hoist::FN_START, &tls_hoist::FN_ENTRY)
+                .expect("tls_hoist entry");
+            patch::check_bytes(
+                base,
+                size,
+                tls_hoist::HELPER_A0_TAIL_RVA,
+                &tls_hoist::HELPER_A0_TAIL_BYTES,
+            )
+            .expect("tls_hoist helper a0 tail");
+            patch::check_bytes(
+                base,
+                size,
+                tls_hoist::HELPER_C0_TAIL_RVA,
+                &tls_hoist::HELPER_C0_TAIL_BYTES,
+            )
+            .expect("tls_hoist helper c0 tail");
+            patch::check_bytes(
+                base,
+                size,
+                tls_hoist::HELPER_E0_TAIL_RVA,
+                &tls_hoist::HELPER_E0_TAIL_BYTES,
+            )
+            .expect("tls_hoist helper e0 tail");
+            patch::check_bytes(base, size, tls_hoist::TAIL_RVA, &tls_hoist::TAIL_BYTES)
+                .expect("tls_hoist tail");
+
+            patch::check_bytes(
+                base,
+                size,
+                shrink_wrap_leaf::FN_START,
+                &shrink_wrap_leaf::PROLOGUE_ORIGINAL,
+            )
+            .expect("shrink_wrap_leaf prologue");
+            patch::check_bytes(
+                base,
+                size,
+                shrink_wrap_leaf::EPILOGUE_RVA,
+                &shrink_wrap_leaf::EPILOGUE_ORIGINAL,
+            )
+            .expect("shrink_wrap_leaf epilogue");
+
+            patch::check_bytes(
+                base,
+                size,
+                entry_prefetch::SITE_RVA,
+                &entry_prefetch::SITE_BYTES,
+            )
+            .expect("entry_prefetch site");
+            patch::check_bytes(
+                base,
+                size,
+                entry_prefetch::NEXT_RVA,
+                &entry_prefetch::NEXT_BYTES,
+            )
+            .expect("entry_prefetch next");
+
+            // Wave D: Compute Pack
+            patch::check_bytes(
+                base,
+                size,
+                dead_shift_hoist::INIT_ZERO_RVA,
+                &dead_shift_hoist::INIT_ZERO_BYTES,
+            )
+            .expect("dead_shift_hoist init zero");
+            patch::check_bytes(
+                base,
+                size,
+                dead_shift_hoist::PATCH_RVA,
+                &dead_shift_hoist::PATCH_ORIGINAL,
+            )
+            .expect("dead_shift_hoist site");
+
+            patch::check_bytes(
+                base,
+                size,
+                sse_loop_avx2::LOOP_START_RVA,
+                &sse_loop_avx2::LOOP_ENTRY_BYTES,
+            )
+            .expect("sse_loop_avx2 entry");
+            patch::check_bytes(
+                base,
+                size,
+                sse_loop_avx2::LOOP_TAIL_RVA,
+                &sse_loop_avx2::LOOP_TAIL_BYTES,
+            )
+            .expect("sse_loop_avx2 tail");
+
+            patch::check_bytes(
+                base,
+                size,
+                bone_prefetch::PATCH_RVA,
+                &bone_prefetch::PATCH_ORIGINAL,
+            )
+            .expect("bone_prefetch site");
         }
     }
 }

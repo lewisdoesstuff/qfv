@@ -51,6 +51,20 @@
 //!   `prefetcht0` patch at `0x04EBD743` (`0x04EBD630`) out.
 //! - `VICTORY_PENG_REFRESH_PREFETCH=0` leaves the `refresh_small` entry and
 //!   double-deref `prefetcht0` patch at `0x00033CD0`/`0x00033DB0` out.
+//! - `VICTORY_PENG_ZERO_SCAN=0` leaves the AVX2 4× `ymm` zero-skip scan
+//!   replacement for `0x04DA9EC0` out.
+//! - `VICTORY_PENG_TLS_HOIST=0` leaves the single `gs:[0x58]` TLS hoist
+//!   replacement for `0x04E55390` out.
+//! - `VICTORY_PENG_SHRINK_WRAP_LEAF=0` leaves the shrink-wrapped leaf fast path
+//!   for `0x04F80240` out.
+//! - `VICTORY_PENG_ENTRY_PREFETCH=0` leaves the entry `prefetcht0` patch at
+//!   `0x0248C2B0` (`0x0248C2A0`) out.
+//! - `VICTORY_PENG_DEAD_SHIFT_HOIST=0` leaves the dead `vpslld`/`vpsrad` kill
+//!   and hoisted `vextracti128` patch at `0x04835CD9` (`0x048355B0`) out.
+//! - `VICTORY_PENG_SSE_LOOP_AVX2=0` leaves the 2×-wide AVX2 loop trampoline at
+//!   `0x04EFE29A` (`0x04EFE190`) out.
+//! - `VICTORY_PENG_BONE_PREFETCH=0` leaves the store-forwarding stall fix and
+//!   bone `prefetcht0` patch at `0x04E33532` (`0x04E333F0`) out.
 //!
 //! Existing `spin_fixes` (`+0x4B40` TTAS lock, `+0x4D9_DA60` MPMC pop pause) live
 //! in `crate::spin_fixes` and are NOT duplicated here.
@@ -62,11 +76,15 @@ pub mod audio_iir;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod biquad_iir;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod bone_prefetch;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod branchless_dist;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod bsearch_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod comp_find;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod dead_shift_hoist;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod dead_ymm_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -75,6 +93,8 @@ pub mod dependencies;
 pub mod dot_search;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod entity_prefetch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod entry_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod getdef_inline;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -93,13 +113,21 @@ pub mod patch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod rt_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod shrink_wrap_leaf;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod simulation;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod sse_loop_avx2;
 pub mod stream;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod tls_hoist;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod visibility;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod wc_bar_copy;
 pub mod workers;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod zero_scan;
 
 #[cfg(test)]
 mod tests;
@@ -150,6 +178,13 @@ pub struct Enabled {
     pub audio_iir: bool,
     pub rt_prefetch: bool,
     pub refresh_prefetch: bool,
+    pub zero_scan: bool,
+    pub tls_hoist: bool,
+    pub shrink_wrap_leaf: bool,
+    pub entry_prefetch: bool,
+    pub dead_shift_hoist: bool,
+    pub sse_loop_avx2: bool,
+    pub bone_prefetch: bool,
 }
 
 impl Enabled {
@@ -194,6 +229,13 @@ impl Enabled {
             audio_iir: switch_on_lookup(&lookup, "VICTORY_PENG_AUDIO_IIR", true),
             rt_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_RT_PREFETCH", true),
             refresh_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_REFRESH_PREFETCH", true),
+            zero_scan: switch_on_lookup(&lookup, "VICTORY_PENG_ZERO_SCAN", true),
+            tls_hoist: switch_on_lookup(&lookup, "VICTORY_PENG_TLS_HOIST", true),
+            shrink_wrap_leaf: switch_on_lookup(&lookup, "VICTORY_PENG_SHRINK_WRAP_LEAF", true),
+            entry_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_ENTRY_PREFETCH", true),
+            dead_shift_hoist: switch_on_lookup(&lookup, "VICTORY_PENG_DEAD_SHIFT_HOIST", true),
+            sse_loop_avx2: switch_on_lookup(&lookup, "VICTORY_PENG_SSE_LOOP_AVX2", true),
+            bone_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_BONE_PREFETCH", true),
         })
     }
 }
@@ -456,6 +498,69 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "peng_cpu refresh_prefetch: skipped");
                     skipped.push("refresh_prefetch");
+                }
+            }
+        }
+        if enabled.zero_scan {
+            match zero_scan::install(base, size, &mut arena) {
+                Ok(()) => installed.push("zero_scan"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu zero_scan: skipped");
+                    skipped.push("zero_scan");
+                }
+            }
+        }
+        if enabled.tls_hoist {
+            match tls_hoist::install(base, size, &mut arena) {
+                Ok(()) => installed.push("tls_hoist"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu tls_hoist: skipped");
+                    skipped.push("tls_hoist");
+                }
+            }
+        }
+        if enabled.shrink_wrap_leaf {
+            match shrink_wrap_leaf::install(base, size, &mut arena) {
+                Ok(()) => installed.push("shrink_wrap_leaf"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu shrink_wrap_leaf: skipped");
+                    skipped.push("shrink_wrap_leaf");
+                }
+            }
+        }
+        if enabled.entry_prefetch {
+            match entry_prefetch::install(base, size, &mut arena) {
+                Ok(()) => installed.push("entry_prefetch"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu entry_prefetch: skipped");
+                    skipped.push("entry_prefetch");
+                }
+            }
+        }
+        if enabled.dead_shift_hoist {
+            match dead_shift_hoist::install(base, size) {
+                Ok(()) => installed.push("dead_shift_hoist"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu dead_shift_hoist: skipped");
+                    skipped.push("dead_shift_hoist");
+                }
+            }
+        }
+        if enabled.sse_loop_avx2 {
+            match sse_loop_avx2::install(base, size, &mut arena) {
+                Ok(()) => installed.push("sse_loop_avx2"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu sse_loop_avx2: skipped");
+                    skipped.push("sse_loop_avx2");
+                }
+            }
+        }
+        if enabled.bone_prefetch {
+            match bone_prefetch::install(base, size) {
+                Ok(()) => installed.push("bone_prefetch"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu bone_prefetch: skipped");
+                    skipped.push("bone_prefetch");
                 }
             }
         }
