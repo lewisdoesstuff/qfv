@@ -23,8 +23,10 @@ mod vk_surface;
 
 pub use items::{
     RageField, RageLiveHooks, live_mnk_mode, live_mouse_invert_y, live_mouse_sens,
-    register_rage_hooks, set_live_mnk_mode, set_live_mouse_invert_y, set_live_mouse_sens,
+    register_rage_hooks, set_default_mouse_sens, set_live_mnk_mode, set_live_mouse_invert_y,
+    set_live_mouse_sens,
 };
+pub use persist::{launcher_config_path, saved_menu_env};
 
 use canvas::{FrameInput, HitMap};
 use items::{CachedSettings, Tab};

@@ -11,22 +11,44 @@ use std::path::{Path, PathBuf};
 const TITLE_ID: &str = "7952987A";
 const XML_ROOT: &str = "rage__fwSystemSettingsCollection";
 
-/// Path to `victory-launcher.toml` beside the running `victory.exe`.
+/// Path to `victory-launcher.toml` for F1 menu persistence:
+/// 1. `VICTORY_LAUNCHER_CONFIG` (passed by `victory-launcher.exe`, even when
+///    `victory.exe` lives in another directory);
+/// 2. `<exe_dir>/victory-launcher.toml` (if it already exists or
+///    `victory-launcher.exe` lives beside `victory.exe`);
+/// 3. `<data_dir>/victory-launcher.toml` fallback for standalone launches.
 pub(crate) fn launcher_toml_path() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    let p = dir.join("victory-launcher.toml");
-    // Write to it if it already exists, or if `victory-launcher.exe` lives here.
-    if p.is_file() || dir.join("victory-launcher.exe").is_file() {
-        Some(p)
-    } else {
-        None
+    launcher_toml_path_from(
+        std::env::var_os("VICTORY_LAUNCHER_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf)),
+        resolve_data_dir(),
+    )
+}
+
+pub(crate) fn launcher_toml_path_from(
+    explicit: Option<PathBuf>,
+    exe_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p);
     }
+    if let Some(dir) = exe_dir {
+        let p = dir.join("victory-launcher.toml");
+        if p.is_file() || dir.join("victory-launcher.exe").is_file() {
+            return Some(p);
+        }
+    }
+    data_dir.map(|d| d.join("victory-launcher.toml"))
 }
 
 /// Resolves `<data_dir>/7952987A/storage/settings/settings.xml` from
-/// `VICTORY_DATA_DIR`, `victory-launcher.toml`, `victory.toml`, or
-/// `%LOCALAPPDATA%\victory\data`.
+/// `VICTORY_DATA_DIR`, `victory-launcher.toml`, `VICTORY_CONFIG` /
+/// `victory.toml`, `VICTORY_HOME`, or `%LOCALAPPDATA%\victory\data`.
 pub(crate) fn settings_xml_path() -> Option<PathBuf> {
     let data_dir = resolve_data_dir()?;
     Some(
@@ -38,28 +60,55 @@ pub(crate) fn settings_xml_path() -> Option<PathBuf> {
     )
 }
 
-fn resolve_data_dir() -> Option<PathBuf> {
+fn explicit_or_exe_launcher_toml() -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("VICTORY_LAUNCHER_CONFIG").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let p = dir.join("victory-launcher.toml");
+    p.is_file().then_some(p)
+}
+
+pub(crate) fn resolve_data_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("VICTORY_DATA_DIR")
         && !d.is_empty()
     {
         return Some(PathBuf::from(d));
     }
-    if let Some(toml_path) = launcher_toml_path()
+    if let Some(toml_path) = explicit_or_exe_launcher_toml()
         && let Ok(text) = std::fs::read_to_string(&toml_path)
         && let Some(val) = read_toml_string(&text, None, "data_dir")
-        && !val.is_empty()
+        && !val.trim().is_empty()
     {
-        return Some(PathBuf::from(val));
+        return Some(PathBuf::from(val.trim()));
+    }
+    // `VICTORY_CONFIG` -> `<exe_dir>/victory.toml` -> `./victory.toml`
+    let mut victory_tomls = Vec::new();
+    if let Some(cfg) = std::env::var_os("VICTORY_CONFIG").filter(|v| !v.is_empty()) {
+        victory_tomls.push(PathBuf::from(cfg));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
-        && let Ok(text) = std::fs::read_to_string(dir.join("victory.toml"))
-        && let Some(val) = read_toml_string(&text, Some("paths"), "data_dir")
-        && !val.is_empty()
     {
-        return Some(PathBuf::from(val));
+        victory_tomls.push(dir.join("victory.toml"));
+    }
+    victory_tomls.push(PathBuf::from("victory.toml"));
+    for path in victory_tomls {
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(val) = read_toml_string(&text, Some("paths"), "data_dir")
+            && !val.trim().is_empty()
+        {
+            return Some(PathBuf::from(val.trim()));
+        }
+    }
+    if let Some(home) = std::env::var_os("VICTORY_HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home).join("data"));
     }
     std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .map(|d| d.join("victory").join("data"))
 }
@@ -258,6 +307,37 @@ pub(crate) fn save_launcher_key(
     Ok(true)
 }
 
+/// Persists both `stats_level` (`0..=3`) and legacy `fps_overlay` (`bool`)
+/// to `victory-launcher.toml` in a single atomic write.
+pub(crate) fn save_stats_level(level: u8) -> Result<bool, String> {
+    let Some(path) = launcher_toml_path() else {
+        return Ok(false);
+    };
+    let level = level.min(3);
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let step1 = patch_toml(&old, None, "stats_level", &level.to_string());
+    let new = patch_toml(
+        &step1,
+        None,
+        "fps_overlay",
+        if level > 0 { "true" } else { "false" },
+    );
+    if new == old {
+        return Ok(false);
+    }
+    write_atomically(&path, new.as_bytes())?;
+    Ok(true)
+}
+
+/// Persists `borderless = true|false` to `victory-launcher.toml`.
+pub(crate) fn save_borderless(borderless: bool) -> Result<bool, String> {
+    save_launcher_key(
+        None,
+        "borderless",
+        if borderless { "true" } else { "false" },
+    )
+}
+
 /// Reads an existing key's value from `<section>/<tag>` in `settings.xml`.
 pub(crate) fn read_settings_xml_value(section: &str, tag: &str) -> Option<String> {
     let path = settings_xml_path()?;
@@ -265,20 +345,57 @@ pub(crate) fn read_settings_xml_value(section: &str, tag: &str) -> Option<String
     extract_xml_value(&xml, &[section, tag])
 }
 
-/// Patches `<section>/<tag value="..." />` in `settings.xml` (only if the file
-/// already exists and is a valid `<rage__fwSystemSettingsCollection>`).
+/// Minimal valid `settings.xml` skeleton used when the user saves a graphics
+/// change before the title has written `settings.xml` to disk.
+const MINIMAL_SETTINGS_XML: &str = concat!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n",
+    "<rage__fwSystemSettingsCollection>\n",
+    "  <versionMajor value=\"6\" />\n",
+    "  <versionMinor value=\"0\" />\n",
+    "  <graphics>\n",
+    "    <versionMajor value=\"6\" />\n",
+    "    <versionMinor value=\"0\" />\n",
+    "  </graphics>\n",
+    "  <advancedGraphics>\n",
+    "    <versionMajor value=\"6\" />\n",
+    "    <versionMinor value=\"0\" />\n",
+    "  </advancedGraphics>\n",
+    "  <video>\n",
+    "    <versionMajor value=\"6\" />\n",
+    "    <versionMinor value=\"0\" />\n",
+    "    <resolutionFullscreen>\n",
+    "      <width value=\"3840\" />\n",
+    "      <height value=\"2160\" />\n",
+    "    </resolutionFullscreen>\n",
+    "  </video>\n",
+    "</rage__fwSystemSettingsCollection>\n",
+);
+
+/// Patches `<section>/<tag value="..." />` in `settings.xml`, bootstrapping
+/// from a minimal valid collection if `settings.xml` does not exist yet.
 pub(crate) fn save_settings_xml(entries: &[(&str, String)]) -> Result<bool, String> {
     let Some(path) = settings_xml_path() else {
         return Ok(false);
     };
-    let Ok(old) = std::fs::read_to_string(&path) else {
-        return Ok(false);
+    save_settings_xml_at(&path, entries)
+}
+
+pub(crate) fn save_settings_xml_at(
+    path: &Path,
+    entries: &[(&str, String)],
+) -> Result<bool, String> {
+    let (old, created) = match std::fs::read_to_string(path) {
+        Ok(text) => (text, false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (MINIMAL_SETTINGS_XML.to_owned(), true)
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let new = patch_xml(&old, entries)?;
-    if new == old {
+    if !created && new == old {
         return Ok(false);
     }
-    write_atomically(&path, new.as_bytes())?;
+    write_atomically(path, new.as_bytes())?;
     Ok(true)
 }
 
@@ -385,8 +502,24 @@ fn set_xml_value(xml: &mut String, path: &[&str], value: &str) -> Result<(), Str
         .filter(|r| !r.self_closing)
         .ok_or_else(|| format!("no <{XML_ROOT}>"))?;
     let mut range = root.open.end..root.content_end;
-    for &seg in &path[..path.len() - 1] {
+    let nl = if xml.contains("\r\n") { "\r\n" } else { "\n" };
+    for (depth, &seg) in path[..path.len() - 1].iter().enumerate() {
         let Some(el) = find_xml(&masked, range.clone(), seg) else {
+            // Create the missing section chain cleanly before the closing tag.
+            let mut block = String::new();
+            for (i, &s) in path[depth..path.len() - 1].iter().enumerate() {
+                let indent = "  ".repeat(depth + i + 1);
+                block.push_str(&format!("{indent}<{s}>{nl}"));
+            }
+            let leaf = *path.last().unwrap();
+            let leaf_indent = "  ".repeat(path.len());
+            block.push_str(&format!("{leaf_indent}<{leaf} value=\"{value}\" />{nl}"));
+            for i in (0..(path.len() - 1 - depth)).rev() {
+                let s = path[depth + i];
+                let indent = "  ".repeat(depth + i + 1);
+                block.push_str(&format!("{indent}</{s}>{nl}"));
+            }
+            xml.insert_str(range.end, &block);
             return Ok(());
         };
         if el.self_closing {
@@ -410,6 +543,224 @@ fn set_xml_value(xml: &mut String, path: &[&str], value: &str) -> Result<(), Str
     let insert = format!("    <{leaf_tag} value=\"{value}\" />{nl}");
     xml.insert_str(range.end, &insert);
     Ok(())
+}
+
+/// Reads saved F1 menu settings from `victory-launcher.toml` text and returns
+/// `(VAR, VALUE)` pairs for standalone `victory.exe` launches, setting ONLY
+/// variables that `get` reports as unset/empty so explicit CLI/env vars always win.
+pub fn saved_menu_env(
+    toml: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    let unset = |k: &str| get(k).is_none_or(|v| v.trim().is_empty());
+    let mut out = Vec::new();
+
+    // Stats overlay level & corner
+    if let Some(lvl) = read_toml_raw(toml, None, "stats_level")
+        .and_then(|v| v.parse::<u8>().ok())
+        .map(|v| v.min(3))
+    {
+        if unset("VICTORY_STATS") {
+            out.push(("VICTORY_STATS", lvl.to_string()));
+        }
+        if unset("VICTORY_FPS_COUNTER") {
+            out.push((
+                "VICTORY_FPS_COUNTER",
+                if lvl > 0 { "1" } else { "0" }.into(),
+            ));
+        }
+    } else if read_toml_raw(toml, None, "fps_overlay")
+        .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+    {
+        if unset("VICTORY_STATS") {
+            out.push(("VICTORY_STATS", "0".into()));
+        }
+        if unset("VICTORY_FPS_COUNTER") {
+            out.push(("VICTORY_FPS_COUNTER", "0".into()));
+        }
+    }
+    if unset("VICTORY_STATS_CORNER")
+        && let Some(c) = read_toml_string(toml, None, "stats_corner")
+        && matches!(c.as_str(), "tl" | "tr" | "bl" | "br")
+    {
+        out.push(("VICTORY_STATS_CORNER", c));
+    }
+    if unset("VICTORY_COMPILE_BANNER")
+        && read_toml_raw(toml, None, "compile_banner")
+            .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+    {
+        out.push(("VICTORY_COMPILE_BANNER", "0".into()));
+    }
+    if unset("VICTORY_DISPLAY")
+        && unset("VICTORY_BORDERLESS")
+        && unset("VICTORY_VK_BORDERLESS")
+        && read_toml_raw(toml, None, "borderless").is_some_and(|v| v.eq_ignore_ascii_case("false"))
+    {
+        out.push(("VICTORY_DISPLAY", "windowed".into()));
+    }
+    if unset("VICTORY_HDR_PAPER_WHITE")
+        && let Some(nits) = read_toml_raw(toml, None, "hdr_paper_white")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|n| n.clamp(80, 500))
+        && nits != 150
+    {
+        out.push(("VICTORY_HDR_PAPER_WHITE", nits.to_string()));
+    }
+    if unset("VICTORY_FPS_LIMIT")
+        && let Some(lim) = read_toml_string(toml, None, "fps_limit")
+    {
+        let fps = match lim.as_str() {
+            "fps30" => Some("30"),
+            "fps40" => Some("40"),
+            "fps48" => Some("48"),
+            "fps60" => Some("60"),
+            "fps90" => Some("90"),
+            "fps120" => Some("120"),
+            "fps144" => Some("144"),
+            _ => None,
+        };
+        if let Some(fps) = fps {
+            out.push(("VICTORY_FPS_LIMIT", fps.into()));
+        }
+    }
+    if unset("VICTORY_VK_PRESENT_MODE") {
+        if read_toml_raw(toml, None, "vsync").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+            out.push(("VICTORY_VK_PRESENT_MODE", "fifo".into()));
+        } else if let Some(p) = read_toml_string(toml, None, "present")
+            && matches!(p.as_str(), "immediate" | "fifo" | "mailbox")
+        {
+            out.push(("VICTORY_VK_PRESENT_MODE", p));
+        }
+    }
+
+    // DLSS
+    let toml_dlss =
+        read_toml_raw(toml, None, "dlss").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let dlss_active = get("VICTORY_DLSS")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(toml_dlss);
+    if unset("VICTORY_DLSS") && toml_dlss {
+        out.push(("VICTORY_DLSS", "1".into()));
+    }
+    if dlss_active {
+        if unset("VICTORY_DLSS_MODE")
+            && let Some(m) = read_toml_string(toml, None, "dlss_mode")
+        {
+            let norm = match m.trim().to_ascii_lowercase().as_str() {
+                "dlaa" => Some("dlaa"),
+                "quality" => Some("quality"),
+                "balanced" => Some("balanced"),
+                "performance" => Some("performance"),
+                "ultra-performance" | "ultraperformance" => Some("ultraperformance"),
+                _ => None,
+            };
+            if let Some(v) = norm {
+                out.push(("VICTORY_DLSS_MODE", v.into()));
+            }
+        }
+        if unset("VICTORY_DLSS_PRESET")
+            && let Some(p) = read_toml_string(toml, None, "dlss_preset")
+            && matches!(
+                p.trim().to_ascii_lowercase().as_str(),
+                "default" | "auto" | "e" | "f" | "j" | "k" | "l" | "m"
+            )
+        {
+            out.push(("VICTORY_DLSS_PRESET", p.trim().to_ascii_lowercase()));
+        }
+        let toml_rr =
+            read_toml_raw(toml, None, "dlss_rr").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if unset("VICTORY_DLSS_RR") && toml_rr {
+            out.push(("VICTORY_DLSS_RR", "1".into()));
+        }
+        if (toml_rr || get("VICTORY_DLSS_RR").is_some_and(|v| v.trim() == "1"))
+            && unset("VICTORY_DLSS_RR_PRESET")
+            && let Some(rp) = read_toml_string(toml, None, "dlss_rr_preset")
+            && matches!(rp.trim().to_ascii_lowercase().as_str(), "d" | "e" | "f")
+        {
+            out.push(("VICTORY_DLSS_RR_PRESET", rp.trim().to_ascii_lowercase()));
+        }
+        if unset("VICTORY_DLSS_G")
+            && let Some(fg) = read_toml_string(toml, None, "dlss_fg")
+        {
+            let mult = match fg.trim().to_ascii_lowercase().as_str() {
+                "2x" | "x2" => Some("2"),
+                "3x" | "x3" => Some("3"),
+                "4x" | "x4" => Some("4"),
+                _ => None,
+            };
+            if let Some(m) = mult {
+                out.push(("VICTORY_DLSS_G", m.into()));
+            }
+        }
+    }
+
+    // Input (mouse look)
+    if unset("VICTORY_MNK")
+        && let Some(m) = read_toml_string(toml, None, "mnk_mode")
+    {
+        match m.trim().to_ascii_lowercase().as_str() {
+            "off" => out.push(("VICTORY_MNK", "0".into())),
+            "on" => out.push(("VICTORY_MNK", "1".into())),
+            _ => {}
+        }
+    }
+    if unset("VICTORY_MOUSE_SENS")
+        && let Some(s) = read_toml_raw(toml, None, "mouse_sens")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+    {
+        out.push(("VICTORY_MOUSE_SENS", format!("{:.2}", s.clamp(0.2, 3.0))));
+    }
+    if unset("VICTORY_MOUSE_INVERT_Y")
+        && read_toml_raw(toml, None, "mouse_invert_y")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        out.push(("VICTORY_MOUSE_INVERT_Y", "1".into()));
+    }
+
+    // Output resolution (only when neither VICTORY_OUTPUT nor VICTORY_RESOLUTION is set)
+    if unset("VICTORY_OUTPUT")
+        && unset("VICTORY_RESOLUTION")
+        && let Some(r) = read_toml_string(toml, None, "resolution")
+    {
+        let size = match r.trim().to_ascii_lowercase().as_str() {
+            "r720" => Some("1280x720"),
+            "r1080" => Some("1920x1080"),
+            "r1440" => Some("2560x1440"),
+            "r2160" => Some("3840x2160"),
+            "w2560x1080" => Some("2560x1080"),
+            "w3440x1440" => Some("3440x1440"),
+            "w3840x1600" => Some("3840x1600"),
+            "w5120x1440" => Some("5120x1440"),
+            _ => None,
+        };
+        if let Some(sz) = size {
+            out.push(("VICTORY_OUTPUT", sz.into()));
+        }
+    }
+
+    // Anisotropic filtering floor
+    if unset("VICTORY_VK_FORCE_AF")
+        && let Some(af) = read_toml_string(toml, Some("graphics"), "anisotropic_filtering")
+    {
+        let lvl = match af.trim().to_ascii_lowercase().as_str() {
+            "2x" => Some("2"),
+            "4x" => Some("4"),
+            "8x" => Some("8"),
+            "16x" => Some("16"),
+            _ => None,
+        };
+        if let Some(lvl) = lvl {
+            out.push(("VICTORY_VK_FORCE_AF", lvl.into()));
+        }
+    }
+
+    out
+}
+
+/// Path to the launcher/standalone TOML file, exposed for standalone startup loading.
+pub fn launcher_config_path() -> Option<PathBuf> {
+    launcher_toml_path()
 }
 
 #[cfg(test)]
@@ -460,5 +811,120 @@ mod tests {
             extract_xml_value(&updated, &["advancedGraphics", "motionBlur"]).as_deref(),
             Some("false")
         );
+    }
+
+    #[test]
+    fn launcher_toml_path_prefers_explicit_env_and_falls_back_to_data_dir() {
+        let explicit = PathBuf::from(r"C:\launcher\victory-launcher.toml");
+        let data = PathBuf::from(r"D:\victory-data\data");
+        // Explicit VICTORY_LAUNCHER_CONFIG always wins even when exe is elsewhere.
+        assert_eq!(
+            launcher_toml_path_from(
+                Some(explicit.clone()),
+                Some(PathBuf::from(r"D:\other-bin")),
+                Some(data.clone()),
+            ),
+            Some(explicit)
+        );
+        // Standalone exe with no launcher beside it falls back to <data_dir>/victory-launcher.toml.
+        assert_eq!(
+            launcher_toml_path_from(
+                None,
+                Some(PathBuf::from(r"D:\no-such-dir")),
+                Some(data.clone())
+            ),
+            Some(data.join("victory-launcher.toml"))
+        );
+    }
+
+    #[test]
+    fn save_settings_xml_bootstraps_missing_file_and_persists_sharpen() {
+        let dir = std::env::temp_dir().join(format!(
+            "victory-persist-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let xml_path = dir.join("settings.xml");
+        assert!(!xml_path.exists());
+        let wrote = save_settings_xml_at(
+            &xml_path,
+            &[
+                ("advancedGraphics/sharpenEnabled", "false".into()),
+                ("advancedGraphics/lodScale", "0.750000".into()),
+            ],
+        )
+        .unwrap();
+        assert!(wrote);
+        let text = std::fs::read_to_string(&xml_path).unwrap();
+        assert_eq!(
+            extract_xml_value(&text, &["advancedGraphics", "sharpenEnabled"]).as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            extract_xml_value(&text, &["advancedGraphics", "lodScale"]).as_deref(),
+            Some("0.750000")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_menu_env_respects_explicit_env_and_legacy_aliases() {
+        let toml = "\
+            stats_level = 1\n\
+            stats_corner = \"br\"\n\
+            compile_banner = false\n\
+            borderless = false\n\
+            hdr_paper_white = 240\n\
+            fps_limit = \"fps144\"\n\
+            present = \"mailbox\"\n\
+            dlss = true\n\
+            dlss_mode = \"ultra-performance\"\n\
+            dlss_preset = \"e\"\n\
+            dlss_rr = true\n\
+            dlss_rr_preset = \"f\"\n\
+            dlss_fg = \"x2\"\n\
+            mnk_mode = \"on\"\n\
+            mouse_sens = 1.25\n\
+            mouse_invert_y = true\n\
+            resolution = \"w3440x1440\"\n\
+            \n\
+            [graphics]\n\
+            anisotropic_filtering = \"8x\"\n";
+        let env = saved_menu_env(toml, &|_| None);
+        let get = |k: &str| env.iter().find(|(ek, _)| *ek == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("VICTORY_STATS"), Some("1"));
+        assert_eq!(get("VICTORY_STATS_CORNER"), Some("br"));
+        assert_eq!(get("VICTORY_COMPILE_BANNER"), Some("0"));
+        assert_eq!(get("VICTORY_DISPLAY"), Some("windowed"));
+        assert_eq!(get("VICTORY_HDR_PAPER_WHITE"), Some("240"));
+        assert_eq!(get("VICTORY_FPS_LIMIT"), Some("144"));
+        assert_eq!(get("VICTORY_VK_PRESENT_MODE"), Some("mailbox"));
+        assert_eq!(get("VICTORY_DLSS"), Some("1"));
+        assert_eq!(get("VICTORY_DLSS_MODE"), Some("ultraperformance"));
+        assert_eq!(get("VICTORY_DLSS_PRESET"), Some("e"));
+        assert_eq!(get("VICTORY_DLSS_RR"), Some("1"));
+        assert_eq!(get("VICTORY_DLSS_RR_PRESET"), Some("f"));
+        assert_eq!(get("VICTORY_DLSS_G"), Some("2"));
+        assert_eq!(get("VICTORY_MNK"), Some("1"));
+        assert_eq!(get("VICTORY_MOUSE_SENS"), Some("1.25"));
+        assert_eq!(get("VICTORY_MOUSE_INVERT_Y"), Some("1"));
+        assert_eq!(get("VICTORY_OUTPUT"), Some("3440x1440"));
+        assert_eq!(get("VICTORY_VK_FORCE_AF"), Some("8"));
+
+        // Explicit env vars ALWAYS take precedence over TOML values.
+        let env2 = saved_menu_env(toml, &|k| match k {
+            "VICTORY_STATS" => Some("0".into()),
+            "VICTORY_STATS_CORNER" => Some("tl".into()),
+            "VICTORY_FPS_LIMIT" => Some("60".into()),
+            "VICTORY_OUTPUT" => Some("1920x1080".into()),
+            _ => None,
+        });
+        assert!(!env2.iter().any(|(k, _)| *k == "VICTORY_STATS"));
+        assert!(!env2.iter().any(|(k, _)| *k == "VICTORY_STATS_CORNER"));
+        assert!(!env2.iter().any(|(k, _)| *k == "VICTORY_FPS_LIMIT"));
+        assert!(!env2.iter().any(|(k, _)| *k == "VICTORY_OUTPUT"));
     }
 }

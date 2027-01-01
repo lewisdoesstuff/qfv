@@ -55,13 +55,14 @@ impl OverlaySlot {
 /// the format changes; `None` for any other format.
 fn pq_converter<'a>(
     slot: &'a mut Option<victory_vk::hdr::OverlayPq>,
-    b: &Backend,
+    _b: &Backend,
     format: vk::Format,
 ) -> Option<&'a mut victory_vk::hdr::OverlayPq> {
-    if slot.as_ref().is_none_or(|c| c.format() != format) {
-        let paper = b
-            .hdr
-            .map_or_else(crate::hdr::paper_white, |l| l.paper_white_nits);
+    let paper = victory_vk::hdr::paper_white();
+    if slot
+        .as_ref()
+        .is_none_or(|c| c.format() != format || c.paper_nits().to_bits() != paper.to_bits())
+    {
         *slot = victory_vk::hdr::OverlayPq::new(format, paper);
     }
     slot.as_mut()

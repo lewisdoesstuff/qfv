@@ -416,7 +416,11 @@ fn discover() -> Option<Bindings> {
         exe.as_deref().and_then(Path::parent).map(Path::to_path_buf),
         std::env::current_dir().ok(),
     );
-    read_first(&paths, explicit.is_some())
+    let found = read_first(&paths, explicit.is_some());
+    if let Some(sens) = found.as_ref().and_then(|b| b.sensitivity) {
+        victory_gpu::menu::set_default_mouse_sens(sens * SENSITIVITY_UNIT);
+    }
+    found
 }
 
 #[cfg(not(windows))]

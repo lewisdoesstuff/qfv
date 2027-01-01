@@ -218,7 +218,7 @@ pub fn on_toggle(f: fn()) {
 }
 
 #[cfg(windows)]
-pub use os::{handle, initial_rect, refresh_hz, toggle};
+pub use os::{handle, initial_rect, is_borderless, refresh_hz, toggle};
 
 #[cfg(windows)]
 mod os {
@@ -311,6 +311,13 @@ mod os {
         }
     }
 
+    /// Whether `hwnd` currently has the borderless (`WS_POPUP`) window style.
+    pub fn is_borderless(hwnd: isize) -> bool {
+        // SAFETY: plain read of the window style.
+        let style = unsafe { wm::GetWindowLongW(hwnd as HWND, wm::GWL_STYLE) as u32 };
+        style & WS_POPUP != 0
+    }
+
     /// Alt+Enter on `hwnd`: borderless over its monitor, or back to the
     /// style and rectangle it had; a window that started borderless (and
     /// so has nothing saved) gets a framed, centred [`framed_client`] size.
@@ -340,6 +347,7 @@ mod os {
                 toggle_out(hwnd, style, ex, now, monitor, work);
             }
         }
+        let _ = crate::menu::persist::save_borderless(is_borderless(hwnd as isize));
         if let Some(f) = ON_TOGGLE.get() {
             f();
         }

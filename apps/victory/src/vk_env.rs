@@ -119,6 +119,42 @@ pub fn export_defaults(series_s: bool) {
     }
 }
 
+/// For standalone `victory.exe` launches (not from `victory-launcher` and not
+/// a benchmark / automated save run), loads saved F1 menu settings from
+/// `victory-launcher.toml` into ONLY unset `VICTORY_*` environment variables
+/// so explicit CLI/env vars always take precedence.
+pub fn export_saved_menu_settings() {
+    let get = |k: &str| std::env::var(k).ok();
+    if !should_load_saved_menu(&get) {
+        return;
+    }
+    let Some(path) = victory_gpu::menu::launcher_config_path() else {
+        return;
+    };
+    let Ok(toml) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    for (k, v) in victory_gpu::menu::saved_menu_env(&toml, &get) {
+        // SAFETY: called during single-threaded startup before any worker threads spawn.
+        unsafe { std::env::set_var(k, &v) };
+        println!("env            {k}={v} (saved F1 menu)");
+    }
+}
+
+/// Whether standalone `victory.exe` should read saved F1 menu settings from
+/// `victory-launcher.toml`: disabled when launched by the launcher (which
+/// already exports the exact env) or in any benchmark / automated save run.
+pub fn should_load_saved_menu(get: Get) -> bool {
+    if value(get, "VICTORY_LAUNCHER_CONFIG").is_some()
+        || value(get, "VICTORY_BENCH").is_some()
+        || value(get, "VICTORY_RUN_SAVES").is_some()
+        || bench_mode(get)
+    {
+        return false;
+    }
+    true
+}
+
 /// The variable that names the file for the driver's report of a GPU crash.
 const FAULT_DUMP: &str = "VICTORY_VK_FAULT_DUMP";
 
@@ -635,5 +671,24 @@ mod tests {
             false,
         );
         assert_eq!(has(&asked, "VICTORY_AMBIENT"), None);
+    }
+
+    #[test]
+    fn standalone_menu_loading_is_gated_off_for_launcher_and_bench_runs() {
+        assert!(should_load_saved_menu(&|_| None));
+        for gate in [
+            "VICTORY_LAUNCHER_CONFIG",
+            "VICTORY_BENCH",
+            "VICTORY_RUN_SAVES",
+            "BENCH_RUN_CODE",
+            "BENCH_DATA_DIR",
+            "BENCH_CONSOLE",
+            "BENCH_ENV",
+        ] {
+            assert!(
+                !should_load_saved_menu(&|k| (k == gate).then(|| "1".into())),
+                "{gate} must disable standalone saved menu loading"
+            );
+        }
     }
 }

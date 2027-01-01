@@ -192,6 +192,9 @@ pub struct App {
     saved: Settings,
     changed_at: Option<Instant>,
     settings_path: PathBuf,
+    /// Last observed mtime of `settings_path` (from load or save), used to
+    /// detect in-game F1 menu or external edits without clobbering them.
+    settings_mtime: Option<SystemTime>,
     pub launcher_dir: PathBuf,
     pub cores: usize,
     pub message: Option<Message>,
@@ -303,6 +306,7 @@ impl App {
         let fx = std::env::var("VICTORY_LAUNCHER_FX").map_or(true, |v| v.trim() != "0");
         let intro =
             fx && std::env::var("VICTORY_LAUNCHER_NO_INTRO").map_or(true, |v| v.trim() != "1");
+        let settings_mtime = file_mtime(&settings_path);
         App {
             tab: Tab::Play,
             saved: s.clone(),
@@ -310,6 +314,7 @@ impl App {
             s,
             changed_at: None,
             settings_path,
+            settings_mtime,
             launcher_dir,
             cores: std::thread::available_parallelism().map_or(8, |n| n.get()),
             message: None,
@@ -590,10 +595,46 @@ impl App {
             return;
         }
         match self.s.save(&self.settings_path) {
-            Ok(()) => self.saved = self.s.clone(),
+            Ok(()) => {
+                self.saved = self.s.clone();
+                self.settings_mtime = file_mtime(&self.settings_path);
+            }
             Err(e) => self.say(Tone::Error, format!("Couldn't save settings: {e}")),
         }
         self.changed_at = None;
+    }
+
+    /// Reloads `victory-launcher.toml` if it was modified on disk (for example
+    /// by the in-game F1 menu while the game was running) so the launcher UI
+    /// reflects those changes and never overwrites them on the next save/launch.
+    pub(crate) fn reload_if_changed_on_disk(&mut self) -> bool {
+        if self.fixture {
+            return false;
+        }
+        let disk_mtime = file_mtime(&self.settings_path);
+        if disk_mtime.is_none() || disk_mtime == self.settings_mtime {
+            return false;
+        }
+        match Settings::load(&self.settings_path) {
+            Ok(loaded) => {
+                self.s = loaded.clone();
+                self.saved = loaded;
+                self.fields = Fields::of(&self.s);
+                self.changed_at = None;
+                self.settings_mtime = disk_mtime;
+                self.forget_facts();
+                self.check.invalidate();
+                true
+            }
+            Err(e) => {
+                self.settings_mtime = disk_mtime;
+                self.say(
+                    Tone::Warning,
+                    format!("Couldn't reload updated settings from disk: {e}"),
+                );
+                false
+            }
+        }
     }
 
     /// Saves a moment after the last change (not on every keystroke). The
@@ -626,6 +667,11 @@ impl App {
 
     /// The exe and its folder, checked, with `victory.toml` there in step.
     fn prepare(&mut self) -> Option<(PathBuf, PathBuf)> {
+        // Pick up any external / F1-menu edits if the user hasn't made
+        // unsaved changes in the launcher window.
+        if self.s == self.saved {
+            self.reload_if_changed_on_disk();
+        }
         let Some(exe) = self.victory_exe().filter(|p| p.is_file()) else {
             self.say(
                 Tone::Error,
@@ -981,7 +1027,30 @@ impl App {
         let xml_note = self.write_game_settings();
         let dlss_missing =
             self.s.dlss && dlss::locate_sdk(&self.s.extra_env, &self.exe_dir()).is_none();
-        let env = launch::environment(&self.s, self.cores);
+        let mut env = launch::environment(&self.s, self.cores);
+        // Pass the exact launcher config path so the in-game F1 menu always
+        // writes back to this file even when `victory.exe` lives in another folder.
+        if !env
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("VICTORY_LAUNCHER_CONFIG"))
+        {
+            let cfg_path = std::path::absolute(&self.settings_path)
+                .unwrap_or_else(|_| self.settings_path.clone());
+            env.push((
+                "VICTORY_LAUNCHER_CONFIG".into(),
+                cfg_path.to_string_lossy().into_owned(),
+            ));
+        }
+        if !env
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("VICTORY_DATA_DIR"))
+            && let Some(dir) = launch::data_dir(&self.s)
+        {
+            env.push((
+                "VICTORY_DATA_DIR".into(),
+                dir.to_string_lossy().into_owned(),
+            ));
+        }
         let args = launch::game_args(&self.s);
         let spec = process::Spec {
             exe: &exe,
@@ -1041,6 +1110,7 @@ impl App {
             if let Some(run) = &mut game.run {
                 run.stop();
             }
+            self.reload_if_changed_on_disk();
             self.say(Tone::Info, "Game stopped.");
         }
     }
@@ -1213,6 +1283,9 @@ impl App {
             && let Some(game) = self.game.take()
         {
             changed = true;
+            // Reload any F1 menu changes saved to victory-launcher.toml while
+            // the game was running before the next autosave or launch.
+            self.reload_if_changed_on_disk();
             let secs = game.started.elapsed().as_secs();
             if status.success() {
                 self.say(Tone::Info, format!("Game closed after {}.", clock(secs)));
@@ -1565,6 +1638,10 @@ impl stage::Staged for App {
     }
 }
 
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    path.metadata().ok()?.modified().ok()
+}
+
 fn pick_folder(current: &str) -> Option<String> {
     let mut d = rfd::FileDialog::new();
     if !current.trim().is_empty() {
@@ -1780,5 +1857,43 @@ mod tests {
         app.set_path(PathField::Cache, r"E:\cache".into());
         assert_eq!(app.s.cache_dir, r"E:\cache");
         assert_eq!(app.fields.cache_dir.text, r"E:\cache");
+    }
+
+    #[test]
+    fn reload_if_changed_on_disk_preserves_f1_edits_across_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(config::FILE);
+        let initial = Settings::default();
+        initial.save(&path).unwrap();
+
+        let mut app = App::with(
+            Settings::load(&path).unwrap(),
+            dir.path().to_path_buf(),
+            path.clone(),
+        );
+        // Simulate an in-game F1 menu write to victory-launcher.toml while the
+        // game is running (with a distinct mtime).
+        std::thread::sleep(Duration::from_millis(25));
+        let mut updated = Settings::load(&path).unwrap();
+        updated.stats_corner = config::StatsCorner::Br;
+        updated.stats_level = Some(2);
+        updated.borderless = false;
+        updated.fps_limit = config::FpsLimit::Fps144;
+        updated.save(&path).unwrap();
+
+        // Reload picks up the F1 edits; a subsequent save_now() does not clobber them.
+        assert!(app.reload_if_changed_on_disk());
+        assert_eq!(app.s.stats_corner, config::StatsCorner::Br);
+        assert_eq!(app.s.stats_level, Some(2));
+        assert!(!app.s.borderless);
+        assert_eq!(app.s.fps_limit, config::FpsLimit::Fps144);
+        assert!(!app.reload_if_changed_on_disk(), "no change since reload");
+
+        app.save_now();
+        let on_disk = Settings::load(&path).unwrap();
+        assert_eq!(on_disk.stats_corner, config::StatsCorner::Br);
+        assert_eq!(on_disk.stats_level, Some(2));
+        assert!(!on_disk.borderless);
+        assert_eq!(on_disk.fps_limit, config::FpsLimit::Fps144);
     }
 }

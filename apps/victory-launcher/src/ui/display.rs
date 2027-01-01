@@ -181,8 +181,12 @@ fn output(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
         "fps-overlay",
         "FPS overlay",
         "F8 toggles, Shift+F8 cycles detail",
-        st.fps_overlay,
-        |s| s.s.fps_overlay = !s.s.fps_overlay,
+        st.effective_stats_level() > 0,
+        |s| {
+            let on = s.s.effective_stats_level() == 0;
+            s.s.fps_overlay = on;
+            s.s.stats_level = Some(if on { 3 } else { 0 });
+        },
     ));
     section(l, "display", "Display", None, rows)
 }

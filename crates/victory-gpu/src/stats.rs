@@ -242,6 +242,7 @@ pub(crate) fn hotkey(press: Press) {
     }
     if old != new {
         tracing::info!(from = old.level, to = new.level, "OSD hotkey: {press:?}");
+        let _ = crate::menu::persist::save_stats_level(new.level);
     }
 }
 

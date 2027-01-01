@@ -321,7 +321,7 @@ mod os {
         }
         static S: OnceLock<f32> = OnceLock::new();
         *S.get_or_init(|| {
-            std::env::var("VICTORY_MOUSE_SENS")
+            let init = std::env::var("VICTORY_MOUSE_SENS")
                 .ok()
                 .and_then(|v| v.trim().parse::<f32>().ok())
                 .filter(|s| s.is_finite())
@@ -330,7 +330,9 @@ mod os {
                         .and_then(|b| b.sensitivity)
                         .map(|s| s * super::super::mnk::SENSITIVITY_UNIT)
                 })
-                .map_or(1.0, |s| s.clamp(0.05, 20.0))
+                .map_or(1.0, |s| s.clamp(0.05, 20.0));
+            victory_gpu::menu::set_default_mouse_sens(init);
+            init
         })
     }
 

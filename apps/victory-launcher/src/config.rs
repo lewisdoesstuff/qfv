@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::dlss::{DlssFgPacing, DlssFrameGen, DlssMode, DlssPreset};
+use crate::dlss::{DlssFgPacing, DlssFrameGen, DlssMode, DlssPreset, DlssRrPreset};
 use crate::graphics::{
     AiTier, DEFAULT_POPULATION_PCT, DEFAULT_RENDER_SCALE_PCT, Graphics, GraphicsPreset,
     POPULATION_PCT, RENDER_SCALE_PCT, Upscaler,
@@ -173,10 +173,11 @@ pub enum FpsLimit {
     Fps60,
     Fps90,
     Fps120,
+    Fps144,
 }
 
 impl FpsLimit {
-    pub const ALL: [FpsLimit; 7] = [
+    pub const ALL: [FpsLimit; 8] = [
         FpsLimit::Uncapped,
         FpsLimit::Fps30,
         FpsLimit::Fps40,
@@ -184,6 +185,7 @@ impl FpsLimit {
         FpsLimit::Fps60,
         FpsLimit::Fps90,
         FpsLimit::Fps120,
+        FpsLimit::Fps144,
     ];
     /// The cap in frames per second; `None` when uncapped.
     pub fn fps(self) -> Option<u32> {
@@ -195,6 +197,7 @@ impl FpsLimit {
             FpsLimit::Fps60 => Some(60),
             FpsLimit::Fps90 => Some(90),
             FpsLimit::Fps120 => Some(120),
+            FpsLimit::Fps144 => Some(144),
         }
     }
     pub fn label(self) -> String {
@@ -203,6 +206,54 @@ impl FpsLimit {
             None => "Uncapped".into(),
         }
     }
+}
+
+/// `VICTORY_STATS_CORNER`: screen corner for the performance HUD.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StatsCorner {
+    #[default]
+    Tl,
+    Tr,
+    Bl,
+    Br,
+}
+
+impl StatsCorner {
+    /// `VICTORY_STATS_CORNER`'s value.
+    pub fn env(self) -> &'static str {
+        match self {
+            StatsCorner::Tl => "tl",
+            StatsCorner::Tr => "tr",
+            StatsCorner::Bl => "bl",
+            StatsCorner::Br => "br",
+        }
+    }
+}
+
+/// `VICTORY_MNK`: mouse-look camera mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MnkMode {
+    Off,
+    #[default]
+    Auto,
+    On,
+}
+
+impl MnkMode {
+    /// `VICTORY_MNK`'s value (`None` for the engine default `auto`).
+    pub fn env(self) -> Option<&'static str> {
+        match self {
+            MnkMode::Off => Some("0"),
+            MnkMode::Auto => None,
+            MnkMode::On => Some("1"),
+        }
+    }
+}
+
+fn default_hdr_paper_white() -> u32 {
+    150
 }
 
 fn yes() -> bool {
@@ -435,6 +486,9 @@ pub struct Settings {
     /// Only with [`Settings::dlss`] and [`Settings::dlss_rr`]; off by default.
     #[serde(default)]
     pub dlss_rr_raw: bool,
+    /// `VICTORY_DLSS_RR_PRESET`: DLSS Ray Reconstruction model variant.
+    #[serde(default)]
+    pub dlss_rr_preset: DlssRrPreset,
     /// `VICTORY_DLSS_G`: DLSS Frame Generation (frames shown per frame the
     /// game makes). Only with [`Settings::dlss`]; off by default.
     #[serde(default)]
@@ -446,9 +500,34 @@ pub struct Settings {
     /// `VICTORY_HDR`: HDR10 output (auto: follow the desktop's HDR mode).
     #[serde(default)]
     pub hdr: HdrMode,
+    /// `VICTORY_HDR_PAPER_WHITE`: SDR UI / overlay paper white in nits (80..=500).
+    #[serde(default = "default_hdr_paper_white")]
+    pub hdr_paper_white: u32,
     /// `VICTORY_FPS_LIMIT`.
     #[serde(default)]
     pub fps_limit: FpsLimit,
+    /// `VICTORY_STATS`: explicit overlay detail level (`0..=3`); `None` falls
+    /// back to `fps_overlay` (`3` if true, `0` if false).
+    #[serde(default)]
+    pub stats_level: Option<u8>,
+    /// `VICTORY_STATS_CORNER`: screen corner for the performance HUD.
+    #[serde(default)]
+    pub stats_corner: StatsCorner,
+    /// `VICTORY_COMPILE_BANNER`: top-center shader compile pill when HUD hidden.
+    #[serde(default = "yes")]
+    pub compile_banner: bool,
+    /// `VICTORY_DISPLAY=windowed` when `false` (default `true` = borderless).
+    #[serde(default = "yes")]
+    pub borderless: bool,
+    /// `VICTORY_MNK`: mouse-look camera mode.
+    #[serde(default)]
+    pub mnk_mode: MnkMode,
+    /// `VICTORY_MOUSE_SENS`: mouse-look sensitivity multiplier (`None` = `bindings.ini` / 1.0).
+    #[serde(default)]
+    pub mouse_sens: Option<f32>,
+    /// `VICTORY_MOUSE_INVERT_Y=1` when `true`.
+    #[serde(default)]
+    pub mouse_invert_y: bool,
     /// Read HID joysticks, wheels and pads XInput does not list
     /// (`VICTORY_GENERIC_PADS=0` turns it off).
     #[serde(default = "yes")]
@@ -525,10 +604,19 @@ impl Default for Settings {
             dlss_preset: DlssPreset::default(),
             dlss_rr: false,
             dlss_rr_raw: false,
+            dlss_rr_preset: DlssRrPreset::default(),
             dlss_fg: DlssFrameGen::Off,
             dlss_fg_pacing: DlssFgPacing::Cpu,
             hdr: HdrMode::Auto,
+            hdr_paper_white: default_hdr_paper_white(),
             fps_limit: FpsLimit::default(),
+            stats_level: None,
+            stats_corner: StatsCorner::default(),
+            compile_banner: true,
+            borderless: true,
+            mnk_mode: MnkMode::default(),
+            mouse_sens: None,
+            mouse_invert_y: false,
             generic_hid_pads: true,
             prompt_glyphs: PromptGlyphs::Auto,
             stream_boost: false,
@@ -559,6 +647,14 @@ struct Retired {
 }
 
 impl Settings {
+    /// Effective stats overlay level (`0..=3`), honoring `stats_level` when set
+    /// and falling back to `fps_overlay` (`3` if true, `0` if false).
+    pub fn effective_stats_level(&self) -> u8 {
+        self.stats_level
+            .map(|v| v.min(3))
+            .unwrap_or(if self.fps_overlay { 3 } else { 0 })
+    }
+
     /// The display size `VICTORY_DISPLAY_MODE` gets, kept in victory's range.
     pub fn display_size(&self) -> (u32, u32) {
         self.resolution.size().unwrap_or((
@@ -835,10 +931,19 @@ mod tests {
             dlss_preset: DlssPreset::K,
             dlss_rr: true,
             dlss_rr_raw: true,
+            dlss_rr_preset: DlssRrPreset::F,
             dlss_fg: DlssFrameGen::X4,
             dlss_fg_pacing: DlssFgPacing::Driver,
             hdr: HdrMode::Off,
+            hdr_paper_white: 240,
             fps_limit: FpsLimit::Fps90,
+            stats_level: Some(2),
+            stats_corner: StatsCorner::Br,
+            compile_banner: false,
+            borderless: false,
+            mnk_mode: MnkMode::On,
+            mouse_sens: Some(1.35),
+            mouse_invert_y: true,
             generic_hid_pads: false,
             prompt_glyphs: PromptGlyphs::PlayStation,
             stream_boost: true,
@@ -1334,6 +1439,79 @@ mod tests {
             find_victory(dir.path()),
             Some(dir.path().join("victory.exe"))
         );
+    }
+
+    #[test]
+    fn f1_menu_keys_and_legacy_aliases_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        // Legacy broken values written by older F1 menu builds must still load
+        // cleanly without resetting the rest of the user's config.
+        std::fs::write(
+            &path,
+            "game_dir = 'D:\\Games\\GTA6'\n\
+             dlss = true\n\
+             dlss_mode = \"ultraperformance\"\n\
+             dlss_fg = \"x3\"\n\
+             dlss_preset = \"e\"\n\
+             dlss_rr = true\n\
+             dlss_rr_preset = \"f\"\n\
+             fps_limit = \"fps144\"\n\
+             stats_corner = \"tr\"\n\
+             stats_level = 1\n\
+             fps_overlay = true\n\
+             compile_banner = false\n\
+             borderless = false\n\
+             hdr_paper_white = 280\n\
+             mnk_mode = \"off\"\n\
+             mouse_sens = 1.45\n\
+             mouse_invert_y = true\n",
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(s.game_dir, r"D:\Games\GTA6");
+        assert!(s.dlss);
+        assert_eq!(s.dlss_mode, DlssMode::UltraPerformance);
+        assert_eq!(s.dlss_fg, DlssFrameGen::X3);
+        assert_eq!(s.dlss_preset, DlssPreset::E);
+        assert_eq!(s.dlss_rr_preset, DlssRrPreset::F);
+        assert_eq!(s.fps_limit, FpsLimit::Fps144);
+        assert_eq!(s.fps_limit.fps(), Some(144));
+        assert_eq!(s.stats_corner, StatsCorner::Tr);
+        assert_eq!(s.stats_level, Some(1));
+        assert_eq!(s.effective_stats_level(), 1);
+        assert!(!s.compile_banner);
+        assert!(!s.borderless);
+        assert_eq!(s.hdr_paper_white, 280);
+        assert_eq!(s.mnk_mode, MnkMode::Off);
+        assert_eq!(s.mouse_sens, Some(1.45));
+        assert!(s.mouse_invert_y);
+
+        // Saving migrates legacy aliases to canonical schema.
+        s.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("dlss_mode = \"ultra-performance\""));
+        assert!(text.contains("dlss_fg = \"3x\""));
+        assert!(text.contains("dlss_preset = \"e\""));
+        assert!(text.contains("fps_limit = \"fps144\""));
+        assert_eq!(Settings::load(&path).unwrap(), s);
+
+        // Also test x2/x4 aliases and Preset F.
+        for (raw_fg, want_fg) in [
+            ("x2", DlssFrameGen::X2),
+            ("2x", DlssFrameGen::X2),
+            ("x4", DlssFrameGen::X4),
+            ("4x", DlssFrameGen::X4),
+        ] {
+            std::fs::write(
+                &path,
+                format!("dlss_fg = \"{raw_fg}\"\ndlss_preset = \"f\"\n"),
+            )
+            .unwrap();
+            let s = Settings::load(&path).unwrap();
+            assert_eq!(s.dlss_fg, want_fg);
+            assert_eq!(s.dlss_preset, DlssPreset::F);
+        }
     }
 
     #[test]

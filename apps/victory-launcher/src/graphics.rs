@@ -129,9 +129,9 @@ impl AnisotropicFiltering {
 /// `decorationResolutionShift`'s range (0 full, 2 quarter).
 pub const DECORATION_SHIFTS: RangeInclusive<u32> = 0..=2;
 pub const SSRO_SAMPLES: [u32; 3] = [0, 2, 4];
-pub const GRASS_LOD: RangeInclusive<f64> = 0.5..=1.5;
-pub const LOD_SCALE: RangeInclusive<f64> = 0.5..=1.5;
-pub const MIP_BIAS: RangeInclusive<f64> = -2.0..=1.0;
+pub const GRASS_LOD: RangeInclusive<f64> = 0.25..=2.0;
+pub const LOD_SCALE: RangeInclusive<f64> = 0.15..=1.5;
+pub const MIP_BIAS: RangeInclusive<f64> = -2.0..=2.0;
 pub const VEHICLE_HD: RangeInclusive<u32> = 0..=4;
 /// `VICTORY_PATCH_POPULATION` scale range in percent (25%..=100%; 100% leaves the switch unset).
 pub const POPULATION_PCT: RangeInclusive<u32> = 25..=100;

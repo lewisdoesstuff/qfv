@@ -751,7 +751,7 @@ mod tests {
         s.graphics.ssro_sample_count = 99;
         let xml = patch(TEMPLATE, &entries(&s)).unwrap();
         assert_eq!(value(&xml, "graphics", "anisotropicFiltering"), Some("16"));
-        assert_eq!(adv(&xml, "grassLod"), "1.500000");
+        assert_eq!(adv(&xml, "grassLod"), "2.000000");
         assert_eq!(adv(&xml, "manualMipBias"), "-2.000000");
         assert_eq!(adv(&xml, "vehicleHDCount"), "4");
         assert_eq!(adv(&xml, "decorationResolutionShift"), "2");

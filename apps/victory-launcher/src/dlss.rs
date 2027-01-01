@@ -45,11 +45,11 @@ pub enum DlssFrameGen {
     #[default]
     #[serde(rename = "off")]
     Off,
-    #[serde(rename = "2x")]
+    #[serde(rename = "2x", alias = "x2")]
     X2,
-    #[serde(rename = "3x")]
+    #[serde(rename = "3x", alias = "x3")]
     X3,
-    #[serde(rename = "4x")]
+    #[serde(rename = "4x", alias = "x4")]
     X4,
 }
 
@@ -116,6 +116,7 @@ pub enum DlssMode {
     Quality,
     Balanced,
     Performance,
+    #[serde(alias = "ultraperformance")]
     UltraPerformance,
 }
 
@@ -172,6 +173,8 @@ impl DlssMode {
 pub enum DlssPreset {
     Default,
     Auto,
+    E,
+    F,
     J,
     #[default]
     K,
@@ -193,6 +196,8 @@ impl DlssPreset {
         match self {
             DlssPreset::Default => "default",
             DlssPreset::Auto => "auto",
+            DlssPreset::E => "e",
+            DlssPreset::F => "f",
             DlssPreset::J => "j",
             DlssPreset::K => "k",
             DlssPreset::L => "l",
@@ -203,10 +208,35 @@ impl DlssPreset {
         match self {
             DlssPreset::Default => "Default",
             DlssPreset::Auto => "Auto",
+            DlssPreset::E => "E",
+            DlssPreset::F => "F",
             DlssPreset::J => "J",
             DlssPreset::K => "K",
             DlssPreset::L => "L",
             DlssPreset::M => "M",
+        }
+    }
+}
+
+/// `VICTORY_DLSS_RR_PRESET`: DLSS Ray Reconstruction model variant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DlssRrPreset {
+    #[default]
+    Default,
+    D,
+    E,
+    F,
+}
+
+impl DlssRrPreset {
+    /// `VICTORY_DLSS_RR_PRESET`'s value (`None` for the engine default).
+    pub fn env(self) -> Option<&'static str> {
+        match self {
+            DlssRrPreset::Default => None,
+            DlssRrPreset::D => Some("d"),
+            DlssRrPreset::E => Some("e"),
+            DlssRrPreset::F => Some("f"),
         }
     }
 }

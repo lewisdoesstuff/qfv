@@ -125,6 +125,7 @@ pub(crate) enum ItemId {
 /// Live-overrideable mouse-look parameters read by `victory-hle::modules::gameinput::mouse`.
 static MNK_LIVE_MODE: AtomicU8 = AtomicU8::new(0xFF); // 0=Off, 1=Auto, 2=On, 0xFF=env
 static MOUSE_SENS_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static DEFAULT_MOUSE_SENS_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static MOUSE_INVERT_Y: AtomicU8 = AtomicU8::new(0xFF); // 0=Off, 1=On, 0xFF=env
 
 /// `0` = Off, `1` = Auto, `2` = On.
@@ -150,6 +151,19 @@ pub fn set_live_mouse_sens(sens: f32) {
     if sens.is_finite() {
         MOUSE_SENS_BITS.store(sens.clamp(0.1, 5.0).to_bits(), Relaxed);
     }
+}
+
+/// Seeds the default mouse sensitivity (e.g. from `bindings.ini`) shown in
+/// the F1 menu when `VICTORY_MOUSE_SENS` is unset.
+pub fn set_default_mouse_sens(sens: f32) {
+    if sens.is_finite() {
+        DEFAULT_MOUSE_SENS_BITS.store(sens.clamp(0.05, 20.0).to_bits(), Relaxed);
+    }
+}
+
+fn default_mouse_sens() -> Option<f32> {
+    let bits = DEFAULT_MOUSE_SENS_BITS.load(Relaxed);
+    (bits != u32::MAX).then(|| f32::from_bits(bits))
 }
 
 pub fn live_mouse_invert_y() -> Option<bool> {
@@ -212,8 +226,11 @@ fn rage_write_f32(field: RageField, val: f32) -> bool {
 /// Cached values for restart-only / persisted settings so the menu reflects
 /// edits immediately without re-reading disk every frame.
 pub(crate) struct CachedSettings {
+    pub(crate) dlss_desired: bool,
+    pub(crate) dlss_sr_preset_idx: usize,
     pub(crate) dlss_scale_idx: usize,
     pub(crate) output_res_idx: usize,
+    pub(crate) output_res_custom: Option<(u32, u32)>,
     pub(crate) motion_blur: bool,
     pub(crate) motion_blur_scale: f32,
     pub(crate) sharpen_enabled: bool,
@@ -246,8 +263,10 @@ const DLSS_SCALES: [(&str, &str); 5] = [
     ("quality", "Quality (67%)"),
     ("balanced", "Balanced (58%)"),
     ("performance", "Performance (50%)"),
-    ("ultraperformance", "Ultra Perf (33%)"),
+    ("ultra-performance", "Ultra Perf (33%)"),
 ];
+
+const SSRO_SAMPLES_LIST: [u32; 3] = [0, 2, 4];
 
 const SR_PRESETS: [(u32, &str, &str); 8] = [
     (0, "default", "Default"),
@@ -318,6 +337,64 @@ const WATER_RES: [(&str, u32, u32, &str); 3] = [
 const STATS_LEVELS: [&str; 4] = ["Off", "Pill", "Card", "Full"];
 const MNK_LABELS: [&str; 3] = ["Off (Pad Only)", "Auto", "On"];
 
+/// Matches `VICTORY_DLSS_MODE` or `victory-launcher.toml`'s `dlss_mode`
+/// (tolerating both `"ultra-performance"` and legacy `"ultraperformance"`).
+pub(crate) fn parse_dlss_scale_idx(name: &str) -> usize {
+    let norm: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect();
+    DLSS_SCALES
+        .iter()
+        .position(|(k, _)| {
+            let kn: String = k.chars().filter(|c| *c != '-' && *c != '_').collect();
+            kn == norm
+        })
+        .unwrap_or(1)
+}
+
+/// Parses `VICTORY_OUTPUT` (`WxH`) or `victory-launcher.toml`'s `resolution`
+/// into an index in [`OUTPUT_RES`] and an optional ultrawide/custom `(w, h)`.
+pub(crate) fn parse_output_res(env_out: &str, toml_res: &str) -> (usize, Option<(u32, u32)>) {
+    let trimmed = env_out.trim();
+    if let Some((ws, hs)) = trimmed.split_once(['x', 'X'])
+        && let (Ok(w), Ok(h)) = (ws.trim().parse::<u32>(), hs.trim().parse::<u32>())
+        && w > 0
+        && h > 0
+    {
+        if let Some(idx) = OUTPUT_RES
+            .iter()
+            .position(|(_, _, ow, oh)| *ow == w && *oh == h)
+        {
+            return (idx, None);
+        }
+        return (3, Some((w, h)));
+    }
+    if let Some(idx) = OUTPUT_RES
+        .iter()
+        .position(|(k, _, _, _)| k.eq_ignore_ascii_case(toml_res.trim()))
+    {
+        return (idx, None);
+    }
+    match toml_res.trim().to_ascii_lowercase().as_str() {
+        "w2560x1080" => (3, Some((2560, 1080))),
+        "w3440x1440" => (3, Some((3440, 1440))),
+        "w3840x1600" => (3, Some((3840, 1600))),
+        "w5120x1440" => (3, Some((5120, 1440))),
+        // Series X default is 4K (index 3).
+        _ => (3, None),
+    }
+}
+
+pub(crate) fn parse_sr_preset_idx(name: &str) -> Option<usize> {
+    let n = name.trim();
+    SR_PRESETS
+        .iter()
+        .position(|(_, k, _)| k.eq_ignore_ascii_case(n))
+}
+
 impl CachedSettings {
     pub(crate) fn load() -> Self {
         let toml = persist::launcher_toml_path()
@@ -340,36 +417,35 @@ impl CachedSettings {
                 .unwrap_or(def)
         };
 
+        let dlss_desired = persist::read_toml_raw(&toml, None, "dlss")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let dlss_sr_preset_idx = std::env::var("VICTORY_DLSS_PRESET")
+            .ok()
+            .and_then(|v| parse_sr_preset_idx(&v))
+            .or_else(|| {
+                persist::read_toml_string(&toml, None, "dlss_preset")
+                    .and_then(|v| parse_sr_preset_idx(&v))
+            })
+            .unwrap_or(5); // Preset K
+
         let env_mode = std::env::var("VICTORY_DLSS_MODE").ok();
         let dlss_mode_str = env_mode
             .as_deref()
             .map(str::trim)
+            .filter(|v| !v.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| persist::read_toml_string(&toml, None, "dlss_mode"))
             .unwrap_or_else(|| "quality".into());
-        let dlss_scale_idx = DLSS_SCALES
-            .iter()
-            .position(|(k, _)| k.eq_ignore_ascii_case(&dlss_mode_str))
-            .unwrap_or(1);
+        let dlss_scale_idx = parse_dlss_scale_idx(&dlss_mode_str);
 
         let env_out = std::env::var("VICTORY_OUTPUT").ok().unwrap_or_default();
-        let output_res_idx = if env_out.contains("3840") {
-            3
-        } else if env_out.contains("2560") {
-            2
-        } else if env_out.contains("1280") {
-            0
-        } else if env_out.contains("1920") {
-            1
-        } else {
-            let r = persist::read_toml_string(&toml, None, "resolution").unwrap_or_default();
-            OUTPUT_RES
-                .iter()
-                .position(|(k, _, _, _)| *k == r)
-                .unwrap_or(1)
-        };
+        let toml_res = persist::read_toml_string(&toml, None, "resolution").unwrap_or_default();
+        let (output_res_idx, output_res_custom) = parse_output_res(&env_out, &toml_res);
 
-        let af_val = read_xml_u32("graphics", "anisotropicFiltering", 16);
+        let af_val = std::env::var("VICTORY_VK_FORCE_AF")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or_else(|| read_xml_u32("graphics", "anisotropicFiltering", 16));
         let af_idx = AF_LEVELS
             .iter()
             .position(|(_, lvl, _)| *lvl == af_val)
@@ -381,11 +457,17 @@ impl CachedSettings {
             .position(|(_, x, _, _)| *x == wx)
             .unwrap_or(1);
 
-        let windowed = std::env::var("VICTORY_DISPLAY")
+        let env_windowed = std::env::var("VICTORY_DISPLAY")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("windowed"))
             || ["VICTORY_BORDERLESS", "VICTORY_VK_BORDERLESS"]
                 .iter()
                 .any(|k| std::env::var_os(k).is_some_and(|v| v == "0"));
+        #[cfg(windows)]
+        let borderless = crate::vklist::flip::flip_hwnd()
+            .map(crate::window_mode::is_borderless)
+            .unwrap_or(!env_windowed);
+        #[cfg(not(windows))]
+        let borderless = !env_windowed;
 
         let mnk_mode = match std::env::var("VICTORY_MNK")
             .ok()
@@ -400,20 +482,24 @@ impl CachedSettings {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
+            .or_else(default_mouse_sens)
             .unwrap_or(1.0)
             .clamp(0.2, 3.0);
         let mouse_invert_y = std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1");
 
         CachedSettings {
+            dlss_desired,
+            dlss_sr_preset_idx,
             dlss_scale_idx,
             output_res_idx,
+            output_res_custom,
             motion_blur: read_xml_bool("advancedGraphics", "motionBlur", true),
             motion_blur_scale: read_xml_f32("advancedGraphics", "motionBlurScale", 1.0)
                 .clamp(0.0, 2.0),
-            sharpen_enabled: true,
+            sharpen_enabled: read_xml_bool("advancedGraphics", "sharpenEnabled", true),
             sharpen_intensity: read_xml_f32("advancedGraphics", "sharpenIntensity", 1.0)
                 .clamp(0.0, 2.0),
-            lod_scale: read_xml_f32("advancedGraphics", "lodScale", 0.5).clamp(0.15, 1.5),
+            lod_scale: read_xml_f32("advancedGraphics", "lodScale", 1.0).clamp(0.15, 1.5),
             tex_lod_global: read_xml_f32("advancedGraphics", "texLodScale_Global", 1.0)
                 .clamp(0.25, 2.0),
             grass_lod: read_xml_f32("advancedGraphics", "grassLod", 1.0).clamp(0.25, 2.0),
@@ -424,11 +510,11 @@ impl CachedSettings {
                 .clamp(1, 20),
             af_idx,
             rt_dynamic_shadows: read_xml_bool("advancedGraphics", "rtDynamicShadows", true),
-            rt_lod_light_shadows: read_xml_bool("advancedGraphics", "rtLODLightShadows", true),
-            long_shadows: read_xml_bool("advancedGraphics", "shadowLongShadows", true),
+            rt_lod_light_shadows: read_xml_bool("advancedGraphics", "rtLODLightShadows", false),
+            long_shadows: read_xml_bool("advancedGraphics", "shadowLongShadows", false),
             water_ssr: read_xml_bool("advancedGraphics", "waterReflectionSSR", true),
             water_res_idx,
-            tree_tessellation: read_xml_bool("advancedGraphics", "treeTessellationEnabled", true),
+            tree_tessellation: read_xml_bool("advancedGraphics", "treeTessellationEnabled", false),
             unclamped_volumetrics: read_xml_bool(
                 "advancedGraphics",
                 "volumetricsRaymarchResolutionUnclamped",
@@ -438,7 +524,7 @@ impl CachedSettings {
             damage_models: read_xml_bool("advancedGraphics", "damageModelsEnabled", true),
             manual_mip_bias: read_xml_f32("advancedGraphics", "manualMipBias", 0.0)
                 .clamp(-2.0, 2.0),
-            borderless: !windowed,
+            borderless,
             mnk_mode,
             mouse_sens,
             mouse_invert_y,
@@ -453,11 +539,15 @@ pub(crate) fn rows_for(tab: Tab, cached: &CachedSettings) -> Vec<RowView> {
         Tab::Upscaling => {
             let sr_ready = crate::streamline::sr_ready();
             let sr_on = crate::streamline::sr_live_enabled();
-            let sr_preset = crate::streamline::sr_preset_live();
-            let sr_preset_label = SR_PRESETS
-                .iter()
-                .find(|(p, _, _)| *p == sr_preset)
-                .map_or("Default", |(_, _, l)| *l);
+            let sr_preset_label = if sr_ready {
+                let sr_preset = crate::streamline::sr_preset_live();
+                SR_PRESETS
+                    .iter()
+                    .find(|(p, _, _)| *p == sr_preset)
+                    .map_or("Default", |(_, _, l)| *l)
+            } else {
+                SR_PRESETS[cached.dlss_sr_preset_idx].2
+            };
 
             let rr_ready = crate::streamline::rr_ready();
             let rr_on = crate::streamline::Asked::rr_now();
@@ -507,6 +597,8 @@ pub(crate) fn rows_for(tab: Tab, cached: &CachedSettings) -> Vec<RowView> {
                     control: ControlView::Stepper {
                         text: if sr_ready {
                             if sr_on { "On" } else { "Off" }.into()
+                        } else if cached.dlss_desired {
+                            "On (Restart)".into()
                         } else {
                             "Off (Restart)".into()
                         },
@@ -599,6 +691,17 @@ pub(crate) fn rows_for(tab: Tab, cached: &CachedSettings) -> Vec<RowView> {
             let corner = crate::stats_draw::live_corner();
             let banner = crate::stats_draw::banner::enabled_setting();
 
+            #[cfg(windows)]
+            let borderless_now = crate::vklist::flip::flip_hwnd()
+                .map(crate::window_mode::is_borderless)
+                .unwrap_or(cached.borderless);
+            #[cfg(not(windows))]
+            let borderless_now = cached.borderless;
+            let output_res_text = match cached.output_res_custom {
+                Some((w, h)) => format!("{w} x {h}"),
+                None => OUTPUT_RES[cached.output_res_idx].1.into(),
+            };
+
             vec![
                 RowView {
                     id: ItemId::FpsLimit,
@@ -622,7 +725,7 @@ pub(crate) fn rows_for(tab: Tab, cached: &CachedSettings) -> Vec<RowView> {
                     description: "Switch between borderless full-screen and a framed window live (same as Alt+Enter).",
                     availability: Availability::Live,
                     control: ControlView::Stepper {
-                        text: if cached.borderless {
+                        text: if borderless_now {
                             "Borderless"
                         } else {
                             "Windowed"
@@ -681,7 +784,7 @@ pub(crate) fn rows_for(tab: Tab, cached: &CachedSettings) -> Vec<RowView> {
                     description: "Display resolution written to launcher and settings.xml; takes effect on restart.",
                     availability: Availability::Restart,
                     control: ControlView::Stepper {
-                        text: OUTPUT_RES[cached.output_res_idx].1.into(),
+                        text: output_res_text,
                     },
                 },
             ]
@@ -1005,6 +1108,7 @@ pub(crate) fn adjust(
             if crate::streamline::sr_ready() {
                 let next = !crate::streamline::sr_live_enabled();
                 crate::streamline::set_sr_live_enabled(next);
+                cached.dlss_desired = next;
                 let _ =
                     persist::save_launcher_key(None, "dlss", if next { "true" } else { "false" });
                 Some(
@@ -1016,17 +1120,32 @@ pub(crate) fn adjust(
                     .into(),
                 )
             } else {
-                let _ = persist::save_launcher_key(None, "dlss", "true");
-                Some("Saved: DLSS enabled for next launch".into())
+                cached.dlss_desired = !cached.dlss_desired;
+                let next = cached.dlss_desired;
+                let _ =
+                    persist::save_launcher_key(None, "dlss", if next { "true" } else { "false" });
+                Some(
+                    if next {
+                        "Saved: DLSS enabled for next launch"
+                    } else {
+                        "Saved: DLSS disabled for next launch"
+                    }
+                    .into(),
+                )
             }
         }
         ItemId::DlssSrPreset => {
-            let cur = crate::streamline::sr_preset_live();
-            let idx = SR_PRESETS
-                .iter()
-                .position(|(p, _, _)| *p == cur)
-                .unwrap_or(0);
+            let idx = if crate::streamline::sr_ready() {
+                let cur = crate::streamline::sr_preset_live();
+                SR_PRESETS
+                    .iter()
+                    .position(|(p, _, _)| *p == cur)
+                    .unwrap_or(cached.dlss_sr_preset_idx)
+            } else {
+                cached.dlss_sr_preset_idx
+            };
             let next = step_wrap(idx, SR_PRESETS.len(), delta);
+            cached.dlss_sr_preset_idx = next;
             let (code, toml_k, label) = SR_PRESETS[next];
             crate::streamline::set_sr_preset_live(code);
             let _ = persist::save_launcher_key(None, "dlss_preset", &format!("\"{toml_k}\""));
@@ -1059,8 +1178,9 @@ pub(crate) fn adjust(
                 .position(|(p, _, _)| *p == cur)
                 .unwrap_or(0);
             let next = step_wrap(idx, RR_PRESETS.len(), delta);
-            let (code, _, label) = RR_PRESETS[next];
+            let (code, toml_k, label) = RR_PRESETS[next];
             crate::streamline::set_rr_preset_live(code);
+            let _ = persist::save_launcher_key(None, "dlss_rr_preset", &format!("\"{toml_k}\""));
             Some(format!("RR preset: {label}"))
         }
         ItemId::DlssFg => {
@@ -1080,9 +1200,9 @@ pub(crate) fn adjust(
             let next = opts[step_wrap(idx, opts.len(), delta)];
             crate::streamline::fg::set_live_multiplier(next);
             let toml_v = match next {
-                2 => "\"x2\"",
-                3 => "\"x3\"",
-                4 => "\"x4\"",
+                2 => "\"2x\"",
+                3 => "\"3x\"",
+                4 => "\"4x\"",
                 _ => "\"off\"",
             };
             let _ = persist::save_launcher_key(None, "dlss_fg", toml_v);
@@ -1104,9 +1224,7 @@ pub(crate) fn adjust(
             let next = step_wrap(idx, FPS_CAPS.len(), delta);
             let (fps, toml_k, label) = FPS_CAPS[next];
             crate::vklist::flip::set_fps_limit(fps);
-            if fps != 144 {
-                let _ = persist::save_launcher_key(None, "fps_limit", &format!("\"{toml_k}\""));
-            }
+            let _ = persist::save_launcher_key(None, "fps_limit", &format!("\"{toml_k}\""));
             Some(format!("Frame cap: {label}"))
         }
         ItemId::PresentMode => {
@@ -1121,8 +1239,16 @@ pub(crate) fn adjust(
         ItemId::DisplayMode => {
             if let Some(hwnd) = crate::vklist::flip::flip_hwnd() {
                 #[cfg(windows)]
-                crate::window_mode::toggle(hwnd);
-                cached.borderless = !cached.borderless;
+                {
+                    crate::window_mode::toggle(hwnd);
+                    cached.borderless = crate::window_mode::is_borderless(hwnd);
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = hwnd;
+                    cached.borderless = !cached.borderless;
+                    let _ = persist::save_borderless(cached.borderless);
+                }
                 Some(
                     if cached.borderless {
                         "Borderless full-screen"
@@ -1147,28 +1273,36 @@ pub(crate) fn adjust(
                 (cur + delta as f32 * 10.0).clamp(80.0, 500.0)
             };
             victory_vk::hdr::set_paper_white(next);
-            Some(format!("HDR paper white: {} nits", next.round() as u32))
+            let nits = next.round() as u32;
+            let _ = persist::save_launcher_key(None, "hdr_paper_white", &nits.to_string());
+            Some(format!("HDR paper white: {nits} nits"))
         }
         ItemId::StatsLevel => {
             let cur = crate::stats::level().min(3) as usize;
             let next = step_wrap(cur, STATS_LEVELS.len(), delta);
             crate::stats::set_level(next as u8);
-            let _ = persist::save_launcher_key(
-                None,
-                "fps_overlay",
-                if next > 0 { "true" } else { "false" },
-            );
+            let _ = persist::save_stats_level(next as u8);
             Some(format!("Overlay: {}", STATS_LEVELS[next]))
         }
         ItemId::StatsCorner => {
             let cur = crate::stats_draw::live_corner().as_u8() as usize;
             let next = crate::stats_draw::Corner::from_u8(step_wrap(cur, 4, delta) as u8);
             crate::stats_draw::set_live_corner(next);
+            let _ = persist::save_launcher_key(
+                None,
+                "stats_corner",
+                &format!("\"{}\"", next.toml_key()),
+            );
             Some(format!("Overlay corner: {}", next.label()))
         }
         ItemId::CompileBanner => {
             let next = !crate::stats_draw::banner::enabled_setting();
             crate::stats_draw::banner::set_enabled(next);
+            let _ = persist::save_launcher_key(
+                None,
+                "compile_banner",
+                if next { "true" } else { "false" },
+            );
             Some(
                 if next {
                     "Compile banner on"
@@ -1179,6 +1313,7 @@ pub(crate) fn adjust(
             )
         }
         ItemId::OutputRes => {
+            cached.output_res_custom = None;
             cached.output_res_idx = step_wrap(cached.output_res_idx, OUTPUT_RES.len(), delta);
             let (k, label, w, h) = OUTPUT_RES[cached.output_res_idx];
             let _ = persist::save_launcher_key(None, "resolution", &format!("\"{k}\""));
@@ -1217,10 +1352,17 @@ pub(crate) fn adjust(
             let next = !cur;
             cached.sharpen_enabled = next;
             let live = rage_write_bool(RageField::SharpenEnabled, next);
+            let _ = persist::save_settings_xml(&[(
+                "advancedGraphics/sharpenEnabled",
+                next.to_string(),
+            )]);
             Some(if live {
                 format!("Post-FX Sharpen: {}", if next { "On" } else { "Off" })
             } else {
-                "Sharpen toggle unavailable for this build".into()
+                format!(
+                    "Saved Post-FX Sharpen {} (restart)",
+                    if next { "On" } else { "Off" }
+                )
             })
         }
         ItemId::TexLodGlobal => {
@@ -1496,7 +1638,18 @@ pub(crate) fn adjust(
             Some("Saved Unclamped Volumetrics (restart)".into())
         }
         ItemId::SsroSamples => {
-            let next = step_clamp(cached.ssro_samples as usize, 5, delta) as u32;
+            let cur_idx = SSRO_SAMPLES_LIST
+                .iter()
+                .position(|&n| n == cached.ssro_samples)
+                .unwrap_or_else(|| {
+                    SSRO_SAMPLES_LIST
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, n)| n.abs_diff(cached.ssro_samples))
+                        .map_or(1, |(i, _)| i)
+                });
+            let next_idx = step_clamp(cur_idx, SSRO_SAMPLES_LIST.len(), delta);
+            let next = SSRO_SAMPLES_LIST[next_idx];
             cached.ssro_samples = next;
             let _ = persist::save_launcher_key(
                 Some("graphics"),
@@ -1528,6 +1681,12 @@ pub(crate) fn adjust(
             let next = step_wrap(cur, 3, delta) as u8;
             cached.mnk_mode = next;
             set_live_mnk_mode(next);
+            let toml_v = match next {
+                0 => "\"off\"",
+                2 => "\"on\"",
+                _ => "\"auto\"",
+            };
+            let _ = persist::save_launcher_key(None, "mnk_mode", toml_v);
             Some(format!("Mouse Look: {}", MNK_LABELS[next as usize]))
         }
         ItemId::MouseSens => {
@@ -1540,6 +1699,7 @@ pub(crate) fn adjust(
             .clamp(0.2, 3.0);
             cached.mouse_sens = next;
             set_live_mouse_sens(next);
+            let _ = persist::save_launcher_key(None, "mouse_sens", &format!("{next:.2}"));
             Some(format!("Mouse Sensitivity: {next:.2}x"))
         }
         ItemId::MouseInvertY => {
@@ -1547,6 +1707,11 @@ pub(crate) fn adjust(
             let next = !cur;
             cached.mouse_invert_y = next;
             set_live_mouse_invert_y(next);
+            let _ = persist::save_launcher_key(
+                None,
+                "mouse_invert_y",
+                if next { "true" } else { "false" },
+            );
             Some(
                 if next {
                     "Invert Y: On"
@@ -1600,4 +1765,40 @@ fn live_fps_estimate() -> Option<f32> {
     }
     let us = LAST_FRAME_US.load(Relaxed);
     (us >= 500).then(|| 1_000_000.0 / us as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_res_parses_exact_and_ultrawide_without_misdetection() {
+        // Exact standard 16:9 modes.
+        assert_eq!(parse_output_res("1280x720", ""), (0, None));
+        assert_eq!(parse_output_res("1920x1080", ""), (1, None));
+        assert_eq!(parse_output_res("2560x1440", ""), (2, None));
+        assert_eq!(parse_output_res("3840x2160", ""), (3, None));
+
+        // Ultrawide modes must NOT be misclassified as 4K / 1440p / 1080p!
+        assert_eq!(parse_output_res("3840x1600", ""), (3, Some((3840, 1600))));
+        assert_eq!(parse_output_res("2560x1080", ""), (3, Some((2560, 1080))));
+        assert_eq!(parse_output_res("3440x1440", ""), (3, Some((3440, 1440))));
+        assert_eq!(parse_output_res("5120x1440", ""), (3, Some((5120, 1440))));
+
+        // Fallback to TOML resolution, and Series X 4K default when empty.
+        assert_eq!(parse_output_res("", "r1440"), (2, None));
+        assert_eq!(parse_output_res("", "w3440x1440"), (3, Some((3440, 1440))));
+        assert_eq!(parse_output_res("", ""), (3, None));
+    }
+
+    #[test]
+    fn dlss_scale_parses_both_hyphenated_and_legacy_names() {
+        assert_eq!(parse_dlss_scale_idx("dlaa"), 0);
+        assert_eq!(parse_dlss_scale_idx("quality"), 1);
+        assert_eq!(parse_dlss_scale_idx("balanced"), 2);
+        assert_eq!(parse_dlss_scale_idx("performance"), 3);
+        assert_eq!(parse_dlss_scale_idx("ultra-performance"), 4);
+        assert_eq!(parse_dlss_scale_idx("ultraperformance"), 4);
+        assert_eq!(DLSS_SCALES[4].0, "ultra-performance");
+    }
 }

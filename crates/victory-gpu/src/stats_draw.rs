@@ -146,6 +146,15 @@ impl Corner {
             Corner::BottomRight => "Bottom Right",
         }
     }
+
+    pub(crate) fn toml_key(self) -> &'static str {
+        match self {
+            Corner::TopLeft => "tl",
+            Corner::TopRight => "tr",
+            Corner::BottomLeft => "bl",
+            Corner::BottomRight => "br",
+        }
+    }
 }
 
 pub(crate) fn live_corner() -> Corner {

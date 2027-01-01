@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{Console, GAME_EXE, Settings, ShaderMode};
+use crate::config::{Console, GAME_EXE, Settings, ShaderMode, StatsCorner};
 use crate::graphics::{DEFAULT_POPULATION_PCT, DEFAULT_RENDER_SCALE_PCT, POPULATION_PCT};
 
 /// The validated Vulkan profile (runs 2077/2082/2087/2089, after wave 20): every switch the launcher
@@ -128,6 +128,9 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
             if s.dlss_rr_raw {
                 set(&mut env, "VICTORY_DLSS_RR_RAW", "1");
             }
+            if let Some(p) = s.dlss_rr_preset.env() {
+                set(&mut env, "VICTORY_DLSS_RR_PRESET", p);
+            }
         }
         // Frame generation: left unset when off (the engine's default).
         if let Some(v) = s.dlss_fg.env() {
@@ -158,6 +161,13 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     // HDR10 output: auto (the default) follows the Windows desktop's HDR
     // mode. The warm gets it too, so its device matches the game's.
     set(&mut env, "VICTORY_HDR", s.hdr.env());
+    let paper = s.hdr_paper_white.clamp(80, 500);
+    if paper != 150 {
+        set(&mut env, "VICTORY_HDR_PAPER_WHITE", paper.to_string());
+    }
+    if !s.borderless {
+        set(&mut env, "VICTORY_DISPLAY", "windowed");
+    }
     // Unset unless chosen: the engine's own defaults are no cap and generic
     // HID pads read.
     if let Some(fps) = s.fps_limit.fps() {
@@ -169,6 +179,20 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     // The button prompts: the engine's default is auto too.
     if let Some(prompts) = s.prompt_glyphs.env() {
         set(&mut env, "VICTORY_PROMPTS", prompts);
+    }
+    // Mouse look & sensitivity: unset at defaults so bindings.ini applies.
+    if let Some(mnk) = s.mnk_mode.env() {
+        set(&mut env, "VICTORY_MNK", mnk);
+    }
+    if let Some(sens) = s.mouse_sens.filter(|v| v.is_finite()) {
+        set(
+            &mut env,
+            "VICTORY_MOUSE_SENS",
+            format!("{:.2}", sens.clamp(0.2, 3.0)),
+        );
+    }
+    if s.mouse_invert_y {
+        set(&mut env, "VICTORY_MOUSE_INVERT_Y", "1");
     }
     // Off in the engine too: unset unless chosen.
     if s.stream_boost {
@@ -228,15 +252,22 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
         "VICTORY_AMBIENT",
         if s.ray_tracing { "0" } else { "0.6" },
     );
+    let stats_lvl = s.effective_stats_level();
     set(
         &mut env,
         "VICTORY_FPS_COUNTER",
-        if s.fps_overlay { "1" } else { "0" },
+        if stats_lvl > 0 { "1" } else { "0" },
     );
-    // The stats overlay starts shown (its default, level 3) unless the box is
-    // off; F8 shows or hides it in the game either way.
-    if !s.fps_overlay {
-        set(&mut env, "VICTORY_STATS", "0");
+    // The stats overlay starts shown (its default, level 3) unless set to
+    // another level (0=hidden, 1=pill, 2=card); F8 / Shift+F8 adjust it live.
+    if stats_lvl != 3 {
+        set(&mut env, "VICTORY_STATS", stats_lvl.to_string());
+    }
+    if s.stats_corner != StatsCorner::Tl {
+        set(&mut env, "VICTORY_STATS_CORNER", s.stats_corner.env());
+    }
+    if !s.compile_banner {
+        set(&mut env, "VICTORY_COMPILE_BANNER", "0");
     }
     // The launcher prepares the shaders itself before Play (`prepare_args`);
     // with that off, the game's own pre-warm gate is off too. On, the game's
@@ -1477,5 +1508,61 @@ mod tests {
             get(&env2, "VICTORY_HOOK_VISUAL_TIER"),
             Some("probes:0.75,lights:0.75,lod-lights:0.75")
         );
+    }
+
+    #[test]
+    fn f1_menu_settings_emit_expected_environment() {
+        use crate::config::{MnkMode, StatsCorner};
+        use crate::dlss::{DlssFrameGen, DlssRrPreset};
+
+        // Defaults leave all optional F1 overrides unset.
+        let def_env = environment(&Settings::default(), 8);
+        for k in [
+            "VICTORY_STATS_CORNER",
+            "VICTORY_COMPILE_BANNER",
+            "VICTORY_DISPLAY",
+            "VICTORY_HDR_PAPER_WHITE",
+            "VICTORY_DLSS_RR_PRESET",
+            "VICTORY_MNK",
+            "VICTORY_MOUSE_SENS",
+            "VICTORY_MOUSE_INVERT_Y",
+            "VICTORY_STATS",
+        ] {
+            assert_eq!(get(&def_env, k), None, "default should not set {k}");
+        }
+
+        let s = Settings {
+            dlss: true,
+            dlss_mode: DlssMode::UltraPerformance,
+            dlss_preset: DlssPreset::E,
+            dlss_rr: true,
+            dlss_rr_preset: DlssRrPreset::F,
+            dlss_fg: DlssFrameGen::X2,
+            fps_limit: FpsLimit::Fps144,
+            stats_level: Some(1),
+            stats_corner: StatsCorner::Br,
+            compile_banner: false,
+            borderless: false,
+            hdr_paper_white: 260,
+            mnk_mode: MnkMode::On,
+            mouse_sens: Some(1.35),
+            mouse_invert_y: true,
+            ..Settings::default()
+        };
+        let env = environment(&s, 8);
+        assert_eq!(get(&env, "VICTORY_DLSS_MODE"), Some("ultraperformance"));
+        assert_eq!(get(&env, "VICTORY_DLSS_PRESET"), Some("e"));
+        assert_eq!(get(&env, "VICTORY_DLSS_RR_PRESET"), Some("f"));
+        assert_eq!(get(&env, "VICTORY_DLSS_G"), Some("2"));
+        assert_eq!(get(&env, "VICTORY_FPS_LIMIT"), Some("144"));
+        assert_eq!(get(&env, "VICTORY_STATS"), Some("1"));
+        assert_eq!(get(&env, "VICTORY_FPS_COUNTER"), Some("1"));
+        assert_eq!(get(&env, "VICTORY_STATS_CORNER"), Some("br"));
+        assert_eq!(get(&env, "VICTORY_COMPILE_BANNER"), Some("0"));
+        assert_eq!(get(&env, "VICTORY_DISPLAY"), Some("windowed"));
+        assert_eq!(get(&env, "VICTORY_HDR_PAPER_WHITE"), Some("260"));
+        assert_eq!(get(&env, "VICTORY_MNK"), Some("1"));
+        assert_eq!(get(&env, "VICTORY_MOUSE_SENS"), Some("1.35"));
+        assert_eq!(get(&env, "VICTORY_MOUSE_INVERT_Y"), Some("1"));
     }
 }
