@@ -157,7 +157,19 @@ pub(crate) fn compress_block(src: &[u8], dst: &mut Vec<u8>) -> bool {
     true
 }
 
+/// Safety margin kept at the end of `src` and `dst` inside the wild-copy fast
+/// loop so unaligned 16-byte / 32-byte loads and stores never cross buffer ends.
+const FAST_LOOP_MARGIN: usize = 32;
+
+/// Period-doubled non-overlapping copy step for `offset` in `2..8` (smallest
+/// multiple of `offset` that is `>= 8`).
+const SMALL_OFFSET_STEP: [usize; 8] = [0, 8, 8, 9, 8, 10, 12, 14];
+
 /// Decompresses a standard LZ4 raw block from `src` into `dst`.
+///
+/// Uses a 16B/32B unaligned wild-copy fast loop while at least 32 bytes of
+/// headroom remain in both `src` and `dst`, falling back to an exact
+/// bounds-checked tail decoder near the end of either buffer.
 ///
 /// Returns `Some(written_bytes)` on success, or `None` on any corrupt,
 /// truncated, overflowing, or out-of-bounds input (never panics).
@@ -168,14 +180,257 @@ pub(crate) fn decompress_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
 
     let src_len = src.len();
     let dst_len = dst.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let safe_src = src_len.saturating_sub(FAST_LOOP_MARGIN);
+    let safe_dst = dst_len.saturating_sub(FAST_LOOP_MARGIN);
+
     let mut s: usize = 0;
     let mut d: usize = 0;
+
+    // Fast wild-copy loop: runs while both `src` and `dst` have >= 32 bytes of
+    // headroom ahead of `(s, d)`.
+    while s < safe_src && d < safe_dst {
+        // SAFETY: `s < safe_src < src_len`.
+        let token = unsafe { *src_ptr.add(s) };
+        s += 1;
+
+        // 1. Literal length + literal copy.
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len <= 14 {
+            // Common case: copy 16 bytes unconditionally inside the 32-byte
+            // headroom (even if `lit_len == 0`), avoiding branches and memcpy.
+            // SAFETY: `s <= safe_src` so `s + 16 <= src_len`, and `d < safe_dst`
+            // so `d + 16 <= dst_len`. `src` and `dst` cannot overlap.
+            unsafe {
+                let v = std::ptr::read_unaligned(src_ptr.add(s).cast::<u128>());
+                std::ptr::write_unaligned(dst_ptr.add(d).cast::<u128>(), v);
+            }
+            s += lit_len;
+            d += lit_len;
+        } else {
+            // Extended literal length (`lit_len == 15`).
+            loop {
+                if s >= src_len {
+                    return None;
+                }
+                // SAFETY: `s < src_len`.
+                let b = unsafe { *src_ptr.add(s) };
+                s += 1;
+                lit_len = lit_len.checked_add(b as usize)?;
+                if b != 255 {
+                    break;
+                }
+            }
+            if lit_len > src_len - s || lit_len > dst_len - d {
+                return None;
+            }
+            if s + lit_len <= safe_src && d + lit_len <= safe_dst {
+                // Wild-copy 32 bytes at a time; safe because both buffers have
+                // >= 32 bytes of headroom past `s + lit_len` / `d + lit_len`.
+                let mut copied = 0usize;
+                // SAFETY: at each iteration `s + copied + 32 <= src_len` and
+                // `d + copied + 32 <= dst_len`.
+                unsafe {
+                    while copied < lit_len {
+                        let sp = src_ptr.add(s + copied);
+                        let dp = dst_ptr.add(d + copied);
+                        let v0 = std::ptr::read_unaligned(sp.cast::<u128>());
+                        let v1 = std::ptr::read_unaligned(sp.add(16).cast::<u128>());
+                        std::ptr::write_unaligned(dp.cast::<u128>(), v0);
+                        std::ptr::write_unaligned(dp.add(16).cast::<u128>(), v1);
+                        copied += 32;
+                    }
+                }
+                s += lit_len;
+                d += lit_len;
+            } else {
+                // Approaching end of buffer: copy exact length and switch to
+                // the checked tail loop.
+                // SAFETY: bounds checked above; `src` and `dst` are disjoint.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src_ptr.add(s), dst_ptr.add(d), lit_len);
+                }
+                s += lit_len;
+                d += lit_len;
+                if s == src_len {
+                    return Some(d);
+                }
+                return decompress_tail(src, dst, s, d, token);
+            }
+        }
+
+        // End of block: final sequence has no offset/match.
+        if s == src_len {
+            return Some(d);
+        }
+
+        // 2. Match offset (2-byte LE, 1..=d).
+        if src_len - s < 2 {
+            return None;
+        }
+        // SAFETY: `s + 2 <= src_len`.
+        let offset = u16::from_le(unsafe { std::ptr::read_unaligned(src_ptr.add(s).cast::<u16>()) })
+            as usize;
+        s += 2;
+        if offset == 0 || offset > d {
+            return None;
+        }
+
+        // 3. Match length (base 4 + optional extra bytes).
+        let ml_nibble = (token & 0x0f) as usize;
+        let mut match_len = ml_nibble + MIN_MATCH;
+        if ml_nibble == 15 {
+            loop {
+                if s >= src_len {
+                    return None;
+                }
+                // SAFETY: `s < src_len`.
+                let b = unsafe { *src_ptr.add(s) };
+                s += 1;
+                match_len = match_len.checked_add(b as usize)?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if match_len > dst_len - d {
+            return None;
+        }
+
+        let end = d + match_len;
+        if end > safe_dst {
+            // Final match enters the 32-byte margin: finish cleanly with exact
+            // bounds-checked copy, then proceed to the tail decoder.
+            copy_match_checked(dst_ptr, d, end, offset);
+            d = end;
+            break;
+        }
+
+        // 4. Match copy with >= 32 bytes of destination headroom past `end`.
+        if offset >= 16 {
+            // SAFETY: `offset >= 16`, `d >= offset`, and `end + 32 <= dst_len`.
+            // Each 16-byte read at `cur - offset` lies strictly before `cur`,
+            // so wild-copying 16B (or 32B when `offset >= 32`) never overlaps
+            // its own source and safely stays within `dst_len`.
+            unsafe {
+                if match_len <= 16 {
+                    let v = std::ptr::read_unaligned(dst_ptr.add(d - offset).cast::<u128>());
+                    std::ptr::write_unaligned(dst_ptr.add(d).cast::<u128>(), v);
+                } else if offset >= 32 {
+                    let mut cur = d;
+                    while cur < end {
+                        let sp = dst_ptr.add(cur - offset);
+                        let dp = dst_ptr.add(cur);
+                        let v0 = std::ptr::read_unaligned(sp.cast::<u128>());
+                        let v1 = std::ptr::read_unaligned(sp.add(16).cast::<u128>());
+                        std::ptr::write_unaligned(dp.cast::<u128>(), v0);
+                        std::ptr::write_unaligned(dp.add(16).cast::<u128>(), v1);
+                        cur += 32;
+                    }
+                } else {
+                    let mut cur = d;
+                    while cur < end {
+                        let v = std::ptr::read_unaligned(dst_ptr.add(cur - offset).cast::<u128>());
+                        std::ptr::write_unaligned(dst_ptr.add(cur).cast::<u128>(), v);
+                        cur += 16;
+                    }
+                }
+            }
+        } else if offset >= 8 {
+            // SAFETY: `offset >= 8`, `d >= offset`, and `end + 32 <= dst_len`.
+            // 8-byte wild-copy reads strictly behind `cur`.
+            unsafe {
+                let mut cur = d;
+                while cur < end {
+                    let v = std::ptr::read_unaligned(dst_ptr.add(cur - offset).cast::<u64>());
+                    std::ptr::write_unaligned(dst_ptr.add(cur).cast::<u64>(), v);
+                    cur += 8;
+                }
+            }
+        } else if offset == 1 {
+            // SAFETY: `d >= 1` and `end + 32 <= dst_len`.
+            unsafe {
+                let byte = *dst_ptr.add(d - 1);
+                if match_len <= 32 {
+                    let splat = u128::from_ne_bytes([byte; 16]);
+                    std::ptr::write_unaligned(dst_ptr.add(d).cast::<u128>(), splat);
+                    std::ptr::write_unaligned(dst_ptr.add(d + 16).cast::<u128>(), splat);
+                } else {
+                    std::ptr::write_bytes(dst_ptr.add(d), byte, match_len);
+                }
+            }
+        } else {
+            // 2 <= offset < 8: period-double into >= 8-byte non-overlapping step.
+            let step = SMALL_OFFSET_STEP[offset];
+            let warm = step - offset;
+            // SAFETY: `d >= offset`, `warm < 8`, `step >= 8`, and
+            // `end + 32 <= dst_len`.
+            unsafe {
+                let mut cur = d;
+                for _ in 0..warm {
+                    *dst_ptr.add(cur) = *dst_ptr.add(cur - offset);
+                    cur += 1;
+                }
+                while cur < end {
+                    let v = std::ptr::read_unaligned(dst_ptr.add(cur - step).cast::<u64>());
+                    std::ptr::write_unaligned(dst_ptr.add(cur).cast::<u64>(), v);
+                    cur += 8;
+                }
+            }
+        }
+
+        d = end;
+    }
+
+    // Safe exact tail decoder for the final <= 32 bytes.
+    decompress_tail_loop(src, dst, s, d)
+}
+
+/// Completes the match portion of a sequence whose literal run ended near the
+/// buffer boundary, then continues with [`decompress_tail_loop`].
+#[cold]
+fn decompress_tail(src: &[u8], dst: &mut [u8], mut s: usize, d: usize, token: u8) -> Option<usize> {
+    let src_len = src.len();
+    let dst_len = dst.len();
+    if src_len - s < 2 {
+        return None;
+    }
+    let offset = u16::from_le_bytes([src[s], src[s + 1]]) as usize;
+    s += 2;
+    if offset == 0 || offset > d {
+        return None;
+    }
+    let ml_nibble = (token & 0x0f) as usize;
+    let mut match_len = ml_nibble + MIN_MATCH;
+    if ml_nibble == 15 {
+        loop {
+            let b = *src.get(s)?;
+            s += 1;
+            match_len = match_len.checked_add(b as usize)?;
+            if b != 255 {
+                break;
+            }
+        }
+    }
+    if match_len > dst_len - d {
+        return None;
+    }
+    let end = d + match_len;
+    copy_match_checked(dst.as_mut_ptr(), d, end, offset);
+    decompress_tail_loop(src, dst, s, end)
+}
+
+/// Exact bounds-checked LZ4 tail decoder (no wild copies).
+#[inline(never)]
+fn decompress_tail_loop(src: &[u8], dst: &mut [u8], mut s: usize, mut d: usize) -> Option<usize> {
+    let src_len = src.len();
+    let dst_len = dst.len();
 
     while s < src_len {
         let token = src[s];
         s += 1;
 
-        // 1. Literal length + literal copy.
         let mut lit_len = (token >> 4) as usize;
         if lit_len == 15 {
             loop {
@@ -191,31 +446,15 @@ pub(crate) fn decompress_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
             return None;
         }
         if lit_len > 0 {
-            // Fast path for short literal runs when both buffers have 16-byte headroom.
-            if lit_len <= 16 && s + 16 <= src_len && d + 16 <= dst_len {
-                // SAFETY: bounds checked above (`s + 16 <= src_len` and `d + 16 <= dst_len`);
-                // `src` and `dst` are non-overlapping slices.
-                unsafe {
-                    let sp = src.as_ptr().add(s);
-                    let dp = dst.as_mut_ptr().add(d);
-                    let v0 = std::ptr::read_unaligned(sp.cast::<u64>());
-                    let v1 = std::ptr::read_unaligned(sp.add(8).cast::<u64>());
-                    std::ptr::write_unaligned(dp.cast::<u64>(), v0);
-                    std::ptr::write_unaligned(dp.add(8).cast::<u64>(), v1);
-                }
-            } else {
-                dst[d..d + lit_len].copy_from_slice(&src[s..s + lit_len]);
-            }
+            dst[d..d + lit_len].copy_from_slice(&src[s..s + lit_len]);
             s += lit_len;
             d += lit_len;
         }
 
-        // End of block: last sequence has no match.
         if s == src_len {
             return Some(d);
         }
 
-        // 2. Match offset (2-byte LE, 1..=d).
         if src_len - s < 2 {
             return None;
         }
@@ -225,7 +464,6 @@ pub(crate) fn decompress_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
             return None;
         }
 
-        // 3. Match length (base 4 + optional extra bytes).
         let ml_nibble = (token & 0x0f) as usize;
         let mut match_len = ml_nibble + MIN_MATCH;
         if ml_nibble == 15 {
@@ -242,68 +480,57 @@ pub(crate) fn decompress_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
             return None;
         }
 
-        // 4. Match copy (fast 8-byte unaligned path for offset >= 8, memset for
-        // offset == 1, period-doubled 8-byte path for 2 <= offset < 8).
         let end = d + match_len;
-        if offset >= 8 {
-            let mut cur = d;
-            let ptr = dst.as_mut_ptr();
-            // SAFETY: `offset >= 8`, `d >= offset`, and `end <= dst_len`.
-            // Because `offset >= 8`, each 8-byte read at `cur - offset` lies
-            // strictly before `cur`, so writing 8 bytes at `cur` never overlaps
-            // its own source.
-            unsafe {
-                while cur + 8 <= end {
-                    let v = std::ptr::read_unaligned(ptr.add(cur - offset).cast::<u64>());
-                    std::ptr::write_unaligned(ptr.add(cur).cast::<u64>(), v);
-                    cur += 8;
-                }
-                while cur < end {
-                    *ptr.add(cur) = *ptr.add(cur - offset);
-                    cur += 1;
-                }
-            }
-        } else if offset == 1 {
-            let byte = dst[d - 1];
-            dst[d..end].fill(byte);
-        } else if match_len <= 16 {
-            for cur in d..end {
-                dst[cur] = dst[cur - offset];
-            }
-        } else {
-            // Smallest multiple of `offset` that is >= 8 (guarantees non-overlapping
-            // 8-byte chunk copies once we prime `step - offset` bytes).
-            const STEP: [usize; 8] = [0, 8, 8, 9, 8, 10, 12, 14];
-            let step = STEP[offset];
-            let warm = step - offset;
-            let mut cur = d;
-            for _ in 0..warm {
-                dst[cur] = dst[cur - offset];
-                cur += 1;
-            }
-            let ptr = dst.as_mut_ptr();
-            // SAFETY: `cur == d + step - offset`, so `cur - step == d - offset < d`,
-            // `step >= 8`, and `end <= dst_len`. The `step` bytes in
-            // `dst[cur - step .. cur]` contain an exact integer number of periods
-            // of the `offset`-byte pattern, so copying from `cur - step` in 8-byte
-            // chunks reproduces the exact repeating sequence.
-            unsafe {
-                while cur + 8 <= end {
-                    let v = std::ptr::read_unaligned(ptr.add(cur - step).cast::<u64>());
-                    std::ptr::write_unaligned(ptr.add(cur).cast::<u64>(), v);
-                    cur += 8;
-                }
-                while cur < end {
-                    *ptr.add(cur) = *ptr.add(cur - step);
-                    cur += 1;
-                }
-            }
-        }
-
+        copy_match_checked(dst.as_mut_ptr(), d, end, offset);
         d = end;
     }
 
     Some(d)
+}
+
+/// Copies a match of `end - d` bytes from `d - offset` without writing past `end`.
+/// Caller must ensure `offset >= 1`, `offset <= d`, and `end <= dst_len`.
+#[inline]
+fn copy_match_checked(ptr: *mut u8, d: usize, end: usize, offset: usize) {
+    // SAFETY: caller guarantees `1 <= offset <= d <= end <= dst_len`.
+    unsafe {
+        if offset >= 8 {
+            let mut cur = d;
+            while cur + 8 <= end {
+                let v = std::ptr::read_unaligned(ptr.add(cur - offset).cast::<u64>());
+                std::ptr::write_unaligned(ptr.add(cur).cast::<u64>(), v);
+                cur += 8;
+            }
+            while cur < end {
+                *ptr.add(cur) = *ptr.add(cur - offset);
+                cur += 1;
+            }
+        } else if offset == 1 {
+            let byte = *ptr.add(d - 1);
+            std::ptr::write_bytes(ptr.add(d), byte, end - d);
+        } else if end - d <= 16 {
+            for cur in d..end {
+                *ptr.add(cur) = *ptr.add(cur - offset);
+            }
+        } else {
+            let step = SMALL_OFFSET_STEP[offset];
+            let warm = step - offset;
+            let mut cur = d;
+            for _ in 0..warm {
+                *ptr.add(cur) = *ptr.add(cur - offset);
+                cur += 1;
+            }
+            while cur + 8 <= end {
+                let v = std::ptr::read_unaligned(ptr.add(cur - step).cast::<u64>());
+                std::ptr::write_unaligned(ptr.add(cur).cast::<u64>(), v);
+                cur += 8;
+            }
+            while cur < end {
+                *ptr.add(cur) = *ptr.add(cur - step);
+                cur += 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -535,5 +762,94 @@ mod tests {
             src.len(),
             elapsed.as_secs_f64() * 1000.0
         );
+    }
+
+    fn push_extra(out: &mut Vec<u8>, mut extra: usize) {
+        while extra >= 255 {
+            out.push(255);
+            extra -= 255;
+        }
+        out.push(extra as u8);
+    }
+
+    #[test]
+    fn decompress_rle_offsets_and_margin_boundaries() {
+        for &offset in &[1usize, 2, 3, 4, 7, 8, 15, 16, 31, 32, 33] {
+            for &match_len in &[4usize, 5, 7, 8, 15, 16, 19, 31, 32, 33, 48, 72] {
+                for &trailing_lits in &[0usize, 1, 15, 31, 32, 33] {
+                    let mut block = Vec::new();
+                    let lit_len = offset;
+                    let tok_lit = lit_len.min(15) as u8;
+                    let ml_base = match_len - MIN_MATCH;
+                    let tok_ml = ml_base.min(15) as u8;
+                    block.push((tok_lit << 4) | tok_ml);
+                    if lit_len >= 15 {
+                        push_extra(&mut block, lit_len - 15);
+                    }
+                    for i in 0..lit_len {
+                        block.push((0x20u8).wrapping_add((i * 13) as u8));
+                    }
+                    block.extend_from_slice(&(offset as u16).to_le_bytes());
+                    if ml_base >= 15 {
+                        push_extra(&mut block, ml_base - 15);
+                    }
+                    if trailing_lits > 0 {
+                        let t_tok = trailing_lits.min(15) as u8;
+                        block.push(t_tok << 4);
+                        if trailing_lits >= 15 {
+                            push_extra(&mut block, trailing_lits - 15);
+                        }
+                        for i in 0..trailing_lits {
+                            block.push((0xA0u8).wrapping_add(i as u8));
+                        }
+                    }
+
+                    let total = lit_len + match_len + trailing_lits;
+                    let mut fast = vec![0xEEu8; total];
+                    let mut tail = vec![0xEEu8; total];
+                    let n_fast = decompress_block(&block, &mut fast)
+                        .expect("fast decompress_block should succeed");
+                    let n_tail = decompress_tail_loop(&block, &mut tail, 0, 0)
+                        .expect("tail decompress_tail_loop should succeed");
+                    assert_eq!(n_fast, total);
+                    assert_eq!(n_tail, total);
+                    assert_eq!(
+                        fast, tail,
+                        "mismatch off={offset} ml={match_len} tail={trailing_lits}"
+                    );
+                    for i in 0..match_len {
+                        assert_eq!(
+                            fast[lit_len + i],
+                            fast[lit_len + i - offset],
+                            "pattern mismatch off={offset} ml={match_len} i={i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decompress_fast_matches_tail_on_boundary_sizes() {
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        for size in 0usize..=80 {
+            let mut data = Vec::with_capacity(size);
+            for i in 0..size {
+                if (i / 8) % 2 == 0 {
+                    data.push((i % 5) as u8);
+                } else {
+                    data.push((xorshift64(&mut seed) & 0xff) as u8);
+                }
+            }
+            let mut comp = Vec::new();
+            if compress_block(&data, &mut comp) {
+                let mut fast = vec![0xCCu8; size];
+                let mut tail = vec![0xCCu8; size];
+                assert_eq!(decompress_block(&comp, &mut fast), Some(size));
+                assert_eq!(decompress_tail_loop(&comp, &mut tail, 0, 0), Some(size));
+                assert_eq!(fast, data);
+                assert_eq!(tail, data);
+            }
+        }
     }
 }

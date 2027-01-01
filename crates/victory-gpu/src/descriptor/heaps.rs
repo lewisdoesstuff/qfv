@@ -209,8 +209,11 @@ impl SnapCache {
 thread_local! {
     /// Combined per-thread snapshot of shader-visible heaps and their list
     /// generation (single TLS lookup per [`snap_find`] call).
-    static SNAP_CACHE: std::cell::RefCell<SnapCache> =
-        const { std::cell::RefCell::new(SnapCache::EMPTY) };
+    /// Uses `UnsafeCell` instead of `RefCell` to eliminate borrow-flag
+    /// inc/dec/panic overhead on the 5RT hot path; sound because access is
+    /// strictly thread-local and no closure below can re-enter `snap_find`.
+    static SNAP_CACHE: std::cell::UnsafeCell<SnapCache> =
+        const { std::cell::UnsafeCell::new(SnapCache::EMPTY) };
 }
 
 /// The shader-visible heap holding `handle`, from this thread's snapshot.
@@ -220,7 +223,9 @@ pub(super) fn snap_find(handle: u64) -> Option<usize> {
     use std::sync::atomic::Ordering::Acquire;
     let generation = crate::front_cache::HEAPS_GENERATION.load(Acquire);
     let hit = SNAP_CACHE.with(|c| {
-        let snap = c.borrow();
+        // SAFETY: `SNAP_CACHE` is thread-local and nothing inside this closure
+        // mutates it or re-enters `snap_find`.
+        let snap = unsafe { &*c.get() };
         if snap.generation != generation || snap.len == usize::MAX {
             return None;
         }
@@ -244,7 +249,9 @@ fn snap_find_reload(handle: u64) -> Option<usize> {
     let generation = crate::front_cache::HEAPS_GENERATION.load(Acquire);
     if heaps.len() > SNAP {
         SNAP_CACHE.with(|c| {
-            let mut snap = c.borrow_mut();
+            // SAFETY: `SNAP_CACHE` is thread-local and no other reference to
+            // its contents exists while this closure executes.
+            let snap = unsafe { &mut *c.get() };
             snap.generation = generation;
             snap.len = usize::MAX;
         });
@@ -259,10 +266,14 @@ fn snap_find_reload(handle: u64) -> Option<usize> {
         .iter()
         .find(|&&(start, end, _)| handle >= start && handle < end)
         .map(|&(_, _, at)| at);
+    let len = heaps.len();
+    drop(heaps);
     SNAP_CACHE.with(|c| {
-        let mut snap = c.borrow_mut();
+        // SAFETY: `SNAP_CACHE` is thread-local and no other reference to its
+        // contents exists while this closure executes.
+        let snap = unsafe { &mut *c.get() };
         snap.generation = generation;
-        snap.len = heaps.len();
+        snap.len = len;
         snap.heaps = local;
     });
     found
@@ -464,6 +475,47 @@ pub(crate) fn is_constant_words(generation: u32) -> bool {
 pub(crate) fn record_for_trace(handle: u64, view: View) {
     create_pinned(handle, &view);
     record(handle, view);
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering::AcqRel;
+
+    #[test]
+    fn serial_snap_find_hit_miss_and_epoch_invalidation() {
+        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        let saved = heaps.clone();
+        let start = 0x0000_2000_0000_0000u64;
+        let end = start + 0x1000;
+        let fake_heap = 0xdead_beefusize;
+        heaps.push((start, end, fake_heap));
+        let gen1 = crate::front_cache::HEAPS_GENERATION.fetch_add(1, AcqRel) + 1;
+        drop(heaps);
+
+        // Reload + hit + miss within the same generation.
+        assert_eq!(snap_find(start), Some(fake_heap));
+        assert_eq!(snap_find(start + 0x80), Some(fake_heap));
+        assert_eq!(snap_find(end), None);
+        assert_eq!(snap_find(start - 1), None);
+
+        // Epoch invalidation: removing the heap and bumping generation must
+        // force a snapshot reload so stale hits are never returned.
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            heaps.retain(|&(s, e, a)| !(s == start && e == end && a == fake_heap));
+            let _ = crate::front_cache::HEAPS_GENERATION.fetch_add(1, AcqRel);
+        }
+        assert_eq!(snap_find(start), None);
+
+        // Restore original list and generation bump.
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            *heaps = saved;
+            let gen_restored = crate::front_cache::HEAPS_GENERATION.fetch_add(1, AcqRel) + 1;
+            assert!(gen_restored > gen1);
+        }
+    }
 }
 
 /// IUnknown 3, object 4, device child 1, heap 3.

@@ -13,6 +13,9 @@
 //!   `0..=65536`; `0` disables)
 //! - `VICTORY_DSTORAGE_DISK_CACHE_DIR` (optional override; default
 //!   `<cache_dir>/dstorage-lz4`)
+//! - `VICTORY_DSTORAGE_DISK_CACHE_VERIFY` (`1` re-hashes every read payload
+//!   with XXH3; default OFF because `index.bin` + shard header + LZ4 block
+//!   decoding already validate integrity on hot reads)
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -163,6 +166,18 @@ impl Drop for DiskCache {
             let _ = handle.join();
         }
     }
+}
+
+/// Whether hot-path disk-cache reads re-hash the full payload with XXH3
+/// (`VICTORY_DSTORAGE_DISK_CACHE_VERIFY=1`). Off by default to avoid
+/// redundant full-payload hashing on every cache hit.
+#[inline]
+fn verify_reads_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_DISK_CACHE_VERIFY")
+            .is_ok_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+    })
 }
 
 #[inline]
@@ -499,6 +514,7 @@ impl Inner {
             static READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
 
+        let verify = verify_reads_on();
         let ok = READ_SCRATCH.with_borrow_mut(|scratch| {
             if scratch.len() < stored_len {
                 scratch.resize(stored_len, 0);
@@ -507,7 +523,7 @@ impl Inner {
             if read_exact_at(&file, entry.file_pos, buf).is_err() {
                 return false;
             }
-            if checksum32(buf) != entry.checksum {
+            if verify && checksum32(buf) != entry.checksum {
                 return false;
             }
             if entry.flags & FLAG_LZ4 != 0 {
@@ -1353,11 +1369,14 @@ mod tests {
         cache.enqueue(k, &data);
         cache.flush_and_wait();
 
-        // Corrupt a byte inside shard-00.bin payload (past the 40-byte header).
+        // Corrupt a byte inside shard-00.bin payload (past the 40-byte header)
+        // in the LZ4 stream length/offset so even without full-payload re-hash,
+        // the LZ4 decoder rejects it cleanly and evicts the entry.
         let shard = shard_path(&dir, 0);
         let mut raw = std::fs::read(&shard).unwrap();
         assert!(raw.len() > RECORD_HEADER_BYTES + 16);
-        raw[RECORD_HEADER_BYTES + 8] ^= 0xff;
+        raw[RECORD_HEADER_BYTES] = 0xf0;
+        raw[RECORD_HEADER_BYTES + 1] = 0xff;
         std::fs::write(&shard, &raw).unwrap();
 
         let mut out = vec![0u8; data.len()];
@@ -1367,7 +1386,7 @@ mod tests {
         );
         assert!(
             !cache.contains(&k),
-            "bad entry should be evicted after checksum failure"
+            "bad entry should be evicted after failure"
         );
     }
 

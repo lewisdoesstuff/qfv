@@ -10,7 +10,7 @@ use super::*;
 /// handed to the card once the image is let go of ([`let_images_go`]).
 #[inline]
 pub(super) fn image_plain(k: u8) -> bool {
-    k & (HAS_TEXEL | HAS_ACCEL) == 0 && matches!(k & 0x07, 1 | 2)
+    is_plain_image_kind(k)
 }
 
 /// [`stage()`]'s pre-pass (`hand`): of slots `first..first + n` (`rec(k)`:
@@ -50,7 +50,6 @@ fn let_images_go(
     let mut k = 0usize;
     while k < end {
         let s = first + k as u32;
-        let word = x.gpu.word(s);
         let lo_bit = s & 63;
         let in_word = (64 - lo_bit as usize).min(end - k);
         let mask = if in_word == 64 {
@@ -58,7 +57,14 @@ fn let_images_go(
         } else {
             ((1u64 << in_word) - 1) << lo_bit
         };
-        let mut cpu_bits = (!word) & mask;
+        let plain_word = t.plain_img_word(s);
+        let mut cpu_bits = plain_word & mask;
+        if cpu_bits == 0 {
+            k += in_word;
+            continue;
+        }
+        let word = x.gpu.word(s);
+        cpu_bits &= !word;
         while cpu_bits != 0 {
             let bit = cpu_bits.trailing_zeros();
             cpu_bits &= cpu_bits - 1;
@@ -138,7 +144,8 @@ fn take_back(t: &Table, x: &XCore, slot: u32) {
     if let Some(m) = t.slots.get(slot as usize) {
         m.seen.store(0, Relaxed);
         let texel = if x.tx.get(slot) { HAS_TEXEL } else { 0 };
-        m.kind.store(
+        t.set_kind(
+            slot,
             code(NullKind::Storage) | HAS_STRIDE | texel,
             std::sync::atomic::Ordering::Release,
         );
@@ -350,19 +357,40 @@ pub(super) fn lean_on() -> bool {
     crate::toggled!("VICTORY_VK_ARCH_A_LEAN", on)
 }
 
+/// Cached runtime AVX2 detection for [`sort_eight`].
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    static AVX2: OnceLock<bool> = OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
 /// [`plain_lanes`] of `src`, the bytes of whole records for the lanes from
 /// `lane0` on.
 pub(super) fn plain_run(x: &XCore, src: &[u8], lane0: u32) -> [u64; 2] {
     let (recs, _) = src.as_chunks::<32>();
     // By place in `recs`: plain by its words alone, placed buffer views.
     let (mut plain, mut placed) = ([0u64; 2], [0u64; 2]);
-    let (fours, rest) = recs.as_chunks::<4>();
-    for (i, four) in fours.iter().enumerate() {
-        let (p, b) = sort_four(four);
-        plain[i >> 4] |= u64::from(p) << ((i * 4) & 63);
-        placed[i >> 4] |= u64::from(b) << ((i * 4) & 63);
+    let mut done = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        let (eights, _) = recs.as_chunks::<8>();
+        for (i, eight) in eights.iter().enumerate() {
+            // SAFETY: runtime-checked `has_avx2()` above.
+            let (p, b) = unsafe { sort_eight(eight) };
+            plain[i >> 3] |= u64::from(p) << ((i * 8) & 63);
+            placed[i >> 3] |= u64::from(b) << ((i * 8) & 63);
+        }
+        done = eights.len() * 8;
     }
-    for (k, r) in (fours.len() * 4..).zip(rest) {
+    let (fours, rest) = recs[done..].as_chunks::<4>();
+    for (i, four) in fours.iter().enumerate() {
+        let k = done + i * 4;
+        let (p, b) = sort_four(four);
+        plain[k >> 6] |= u64::from(p) << (k & 63);
+        placed[k >> 6] |= u64::from(b) << (k & 63);
+    }
+    for (k, r) in (done + fours.len() * 4..).zip(rest) {
         let (p, b) = sort_one(words32(r));
         plain[k >> 6] |= u64::from(p) << (k & 63);
         placed[k >> 6] |= u64::from(b) << (k & 63);
@@ -376,6 +404,39 @@ pub(super) fn plain_run(x: &XCore, src: &[u8], lane0: u32) -> [u64; 2] {
     }
     let all = (u128::from(plain[1]) << 64 | u128::from(plain[0])) << lane0;
     [all as u64, (all >> 64) as u64]
+}
+
+/// [`sort_one`] of eight records, a bit each (AVX2).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sort_eight(r: &[[u8; 32]; 8]) -> (u8, u8) {
+    use std::arch::x86_64::*;
+    // SAFETY: AVX2 enabled by caller; each load reads the first 16 bytes of a
+    // 32-byte record.
+    unsafe {
+        let load = |i: usize| _mm_loadu_si128(r[i].as_ptr().cast());
+        let pair = |lo: usize, hi: usize| _mm256_set_m128i(load(hi), load(lo));
+        let a = pair(0, 4);
+        let b = pair(1, 5);
+        let c = pair(2, 6);
+        let d = pair(3, 7);
+        let (ab, cd) = (_mm256_unpacklo_epi32(a, b), _mm256_unpacklo_epi32(c, d));
+        let w0 = _mm256_unpacklo_epi64(ab, cd);
+        let w1 = _mm256_unpackhi_epi64(ab, cd);
+        let w2 = _mm256_unpacklo_epi64(_mm256_unpackhi_epi32(a, b), _mm256_unpackhi_epi32(c, d));
+        let ours = _mm256_cmpeq_epi32(w0, _mm256_set1_epi32(crate::descriptor::VIEW_TAG as i32));
+        let kind = _mm256_srli_epi32::<30>(w2);
+        let ones = _mm256_set1_epi32(-1);
+        let past = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(w0, w1), w2), ones);
+        let constant = _mm256_and_si256(ours, _mm256_cmpeq_epi32(kind, _mm256_set1_epi32(1)));
+        let placed = _mm256_and_si256(ours, _mm256_cmpeq_epi32(kind, _mm256_set1_epi32(2)));
+        let plain = _mm256_or_si256(
+            constant,
+            _mm256_andnot_si256(_mm256_or_si256(ours, past), ones),
+        );
+        let bits = |m: __m256i| _mm256_movemask_ps(_mm256_castsi256_ps(m)) as u8;
+        (bits(plain), bits(placed))
+    }
 }
 
 /// Whether a record is plain by its words alone (not ours, or a constant
@@ -895,5 +956,82 @@ pub(super) fn release_all(g: &GpuDesc, x: &XCore, slots: impl Iterator<Item = u3
             take_back(t, x, s);
             add(C_RELEASES, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec_with(w0: u32, w1: u32, w2: u32) -> [u8; 32] {
+        let mut r = [0u8; 32];
+        r[0..4].copy_from_slice(&w0.to_le_bytes());
+        r[4..8].copy_from_slice(&w1.to_le_bytes());
+        r[8..12].copy_from_slice(&w2.to_le_bytes());
+        r
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sort_eight_matches_sort_one_across_all_kinds() {
+        if !has_avx2() {
+            return;
+        }
+        let tag = crate::descriptor::VIEW_TAG;
+        let samples = [
+            rec_with(0, 0, 0),                           // foreign (plain)
+            rec_with(u32::MAX, u32::MAX, u32::MAX),      // past-end sentinel (not plain)
+            rec_with(tag, 1, 0u32 << 30),                // table entry (neither)
+            rec_with(tag, 2, 1u32 << 30),                // constant buffer (plain)
+            rec_with(tag, 3, 2u32 << 30),                // placed buffer (placed)
+            rec_with(tag, 4, 3u32 << 30),                // placed texture (neither)
+            rec_with(tag + 1, u32::MAX, u32::MAX),       // foreign with ones (plain)
+            rec_with(tag, u32::MAX, (2u32 << 30) | 777), // placed buffer with payload
+        ];
+        // SAFETY: checked `has_avx2()` above.
+        let (p8, b8) = unsafe { sort_eight(&samples) };
+        let mut p_ref = 0u8;
+        let mut b_ref = 0u8;
+        for (i, r) in samples.iter().enumerate() {
+            let (p, b) = sort_one(words32(r));
+            p_ref |= u8::from(p) << i;
+            b_ref |= u8::from(b) << i;
+        }
+        assert_eq!(p8, p_ref);
+        assert_eq!(b8, b_ref);
+    }
+
+    #[test]
+    fn table_plain_img_bitmap_tracks_set_kind() {
+        let t = Table {
+            slots: (0..128)
+                .map(|_| SlotMeta {
+                    seen: AtomicU64::new(0),
+                    tex: AtomicU32::new(0),
+                    kind: AtomicU8::new(0),
+                })
+                .collect(),
+            plain_img: (0..2).map(|_| AtomicU64::new(0)).collect(),
+        };
+        assert_eq!(t.plain_img_word(0), 0);
+        assert_eq!(t.plain_img_word(64), 0);
+
+        // Plain image kinds: sampled (1) and storage (2) without texel/accel.
+        t.set_kind(3, code(NullKind::SampledImage), Relaxed);
+        t.set_kind(65, code(NullKind::StorageImage), Relaxed);
+        assert_eq!(t.plain_img_word(0), 1u64 << 3);
+        assert_eq!(t.plain_img_word(64), 1u64 << 1);
+
+        // Image with HAS_TEXEL or HAS_ACCEL is NOT a plain image.
+        t.set_kind(10, code(NullKind::SampledImage) | HAS_TEXEL, Relaxed);
+        t.set_kind(70, code(NullKind::StorageImage) | HAS_ACCEL, Relaxed);
+        assert_eq!(t.plain_img_word(0), 1u64 << 3);
+        assert_eq!(t.plain_img_word(64), 1u64 << 1);
+
+        // Overwriting a plain image slot with a non-image kind clears its bit.
+        t.set_kind(3, code(NullKind::Storage) | HAS_STRIDE, Relaxed);
+        assert_eq!(t.plain_img_word(0), 0);
+        t.set_kind(65, 0, Relaxed);
+        assert_eq!(t.plain_img_word(64), 0);
     }
 }

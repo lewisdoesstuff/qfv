@@ -178,7 +178,9 @@ unsafe fn copy_avx2_cached(dst: *mut u8, src: *const u8, len: usize) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn copy_avx2_nt(dst: *mut u8, src: *const u8, len: usize) {
-    use std::arch::x86_64::{_mm_sfence, _mm256_loadu_si256, _mm256_stream_si256};
+    use std::arch::x86_64::{
+        _MM_HINT_T0, _mm_prefetch, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256,
+    };
 
     let head = ((32 - (dst as usize & 31)) & 31).min(len);
     if head > 0 {
@@ -192,6 +194,10 @@ unsafe fn copy_avx2_nt(dst: *mut u8, src: *const u8, len: usize) {
     while rem >= 128 {
         // SAFETY: `d` is 32-byte aligned and `rem >= 128`.
         unsafe {
+            if rem >= 640 {
+                _mm_prefetch::<_MM_HINT_T0>(s.add(512).cast());
+                _mm_prefetch::<_MM_HINT_T0>(s.add(576).cast());
+            }
             let v0 = _mm256_loadu_si256(s.cast());
             let v1 = _mm256_loadu_si256(s.add(32).cast());
             let v2 = _mm256_loadu_si256(s.add(64).cast());

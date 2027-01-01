@@ -161,6 +161,7 @@ pub fn ring_place_bar(at: usize, size: usize) -> bool {
 }
 
 /// Wave 39: `(start, end)` of the Vulkan Class A `MEM_WRITE_WATCH` ring, if placed.
+#[inline(always)]
 pub(crate) fn vk_ring_bounds() -> Option<(usize, usize)> {
     let len = VK_RING[1].load(Relaxed);
     if len == 0 {

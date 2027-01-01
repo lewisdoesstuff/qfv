@@ -571,12 +571,11 @@ pub(super) fn name_texture_slot(
             rev.remove(slot);
         }
     }
-    if let Some(meta) = table(false).slots.get(slot as usize) {
-        meta.kind.store(
-            code(image_kind(unordered)),
-            std::sync::atomic::Ordering::Release,
-        );
-    }
+    table(false).set_kind(
+        slot,
+        code(image_kind(unordered)),
+        std::sync::atomic::Ordering::Release,
+    );
     // Slots of this texture that waited for it are filled now.
     let adopt = matches!(filled, Fill::Image(_)) && key.is_some_and(|k| rev.has_pending(&k));
     if rev.prune_at == 0 {

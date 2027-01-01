@@ -294,7 +294,7 @@ impl Page {
                         if had_stride {
                             b.strides.clear(p.slot);
                         }
-                        meta.kind.store(0, Ordering::Release);
+                        table(false).set_kind(p.slot, 0, Ordering::Release);
                         self.n[NULL] += 1;
                         count(NULLS, 1);
                         self.check.then(|| b.heap.null_slot_bytes(k))
@@ -306,7 +306,7 @@ impl Page {
                             b.strides.clear(p.slot);
                         }
                         if p.before != x.raw {
-                            meta.kind.store(x.raw, Ordering::Release);
+                            table(false).set_kind(p.slot, x.raw, Ordering::Release);
                         }
                         self.n[usize::from(x.class)] += 1;
                         count(WRITTEN, 1);

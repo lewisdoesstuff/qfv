@@ -436,7 +436,8 @@ pub(super) fn sync_page_body(
                         b.strides.clear(index as u32);
                     }
                     if before_raw != code(NullKind::Uniform) {
-                        meta.kind.store(
+                        table(samplers).set_kind(
+                            index as u32,
                             code(NullKind::Uniform),
                             std::sync::atomic::Ordering::Release,
                         );
@@ -482,7 +483,11 @@ pub(super) fn sync_page_body(
                         size,
                         resolved,
                     );
-                    meta.kind.store(after, std::sync::atomic::Ordering::Release);
+                    table(samplers).set_kind(
+                        index as u32,
+                        after,
+                        std::sync::atomic::Ordering::Release,
+                    );
                     w35c[w35::NEG_HITS] += ops.neg_hits;
                     w35c[w35::CBV_FAST] += 1;
                     if !wrote {
@@ -498,7 +503,7 @@ pub(super) fn sync_page_body(
                 let mut ops = w35::BackendOps::new(b, snap.as_deref_mut());
                 let (after, wrote) =
                     w35::cbv_slot(&mut ops, index as u32, before_raw, address, size);
-                meta.kind.store(after, std::sync::atomic::Ordering::Release);
+                table(samplers).set_kind(index as u32, after, std::sync::atomic::Ordering::Release);
                 w35c[w35::NEG_HITS] += ops.neg_hits;
                 w35c[w35::CBV_FAST] += 1;
                 if !wrote {
@@ -556,7 +561,11 @@ pub(super) fn sync_page_body(
                 b.strides.set(index as u32, stride, address);
                 let want = code(NullKind::Storage) | HAS_STRIDE;
                 if before_raw != want {
-                    meta.kind.store(want, std::sync::atomic::Ordering::Release);
+                    table(samplers).set_kind(
+                        index as u32,
+                        want,
+                        std::sync::atomic::Ordering::Release,
+                    );
                 }
                 m.x2[xlat2::RING_SKIP] += 1;
                 m.x2[xlat2::RING_FAST] += 1;
@@ -591,7 +600,11 @@ pub(super) fn sync_page_body(
                 {
                     let mut ops = w35::BackendOps::new(b, snap.as_deref_mut());
                     let after = w35::null_slot(&mut ops, index as u32, before_raw, n.kind);
-                    meta.kind.store(after, std::sync::atomic::Ordering::Release);
+                    table(samplers).set_kind(
+                        index as u32,
+                        after,
+                        std::sync::atomic::Ordering::Release,
+                    );
                     w35c[w35::NULL_FAST] += 1;
                     meta.seen.store(fp, Relaxed);
                     m.hit(P_NULL);

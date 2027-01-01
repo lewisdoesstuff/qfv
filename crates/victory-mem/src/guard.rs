@@ -1411,13 +1411,13 @@ unsafe fn hash_unit_vaes(unit: &[u8]) -> u64 {
         let (mut a, mut b, mut c, mut d) = (k0, k1, k2, k3);
         let mut p = unit.as_ptr();
         let end = p.add(unit.len());
-        // Intra-unit NTA prefetch 1024 B ahead (8× 128 B iterations) hides
-        // L2/L3/DRAM miss latency on scattered 4 KiB pages without evicting
-        // the Subrender threads' hot working set from the 32 MB L3.
+        // Intra-unit T0 prefetch 1024 B ahead (8× 128 B iterations) hides
+        // L2/L3/DRAM miss latency on scattered 4 KiB pages (L2M=40.9%, T2R=589
+        // with NTA in Wave C uProf).
         let pf_end = if unit.len() > 1024 { end.sub(1024) } else { p };
         while p < pf_end {
-            _mm_prefetch::<_MM_HINT_NTA>(p.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_NTA>(p.add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.add(1024).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.add(1088).cast());
             a = _mm256_aesenc_epi128(a, _mm256_loadu_si256(p.cast()));
             b = _mm256_aesenc_epi128(b, _mm256_loadu_si256(p.add(32).cast()));
             c = _mm256_aesenc_epi128(c, _mm256_loadu_si256(p.add(64).cast()));

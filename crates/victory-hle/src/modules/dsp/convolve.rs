@@ -804,15 +804,15 @@ unsafe fn mac_chunk32_avx2(
             };
             if *nz_p.add(px_idx) {
                 let px = x_base.add(px_idx * CHUNK_PAIR).cast::<i8>();
-                _mm_prefetch::<_MM_HINT_NTA>(px);
-                _mm_prefetch::<_MM_HINT_NTA>(px.add(64));
-                _mm_prefetch::<_MM_HINT_NTA>(px.add(128));
-                _mm_prefetch::<_MM_HINT_NTA>(px.add(192));
+                _mm_prefetch::<_MM_HINT_T0>(px);
+                _mm_prefetch::<_MM_HINT_T0>(px.add(64));
+                _mm_prefetch::<_MM_HINT_T0>(px.add(128));
+                _mm_prefetch::<_MM_HINT_T0>(px.add(192));
                 let ph = h_base.add(p * CHUNK_PAIR).cast::<i8>();
-                _mm_prefetch::<_MM_HINT_NTA>(ph);
-                _mm_prefetch::<_MM_HINT_NTA>(ph.add(64));
-                _mm_prefetch::<_MM_HINT_NTA>(ph.add(128));
-                _mm_prefetch::<_MM_HINT_NTA>(ph.add(192));
+                _mm_prefetch::<_MM_HINT_T0>(ph);
+                _mm_prefetch::<_MM_HINT_T0>(ph.add(64));
+                _mm_prefetch::<_MM_HINT_T0>(ph.add(128));
+                _mm_prefetch::<_MM_HINT_T0>(ph.add(192));
             }
             p += 1;
         }
@@ -833,15 +833,15 @@ unsafe fn mac_chunk32_avx2(
                 };
                 if *nz_p.add(px_idx) {
                     let px = x_base.add(px_idx * CHUNK_PAIR).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_NTA>(px);
-                    _mm_prefetch::<_MM_HINT_NTA>(px.add(64));
-                    _mm_prefetch::<_MM_HINT_NTA>(px.add(128));
-                    _mm_prefetch::<_MM_HINT_NTA>(px.add(192));
+                    _mm_prefetch::<_MM_HINT_T0>(px);
+                    _mm_prefetch::<_MM_HINT_T0>(px.add(64));
+                    _mm_prefetch::<_MM_HINT_T0>(px.add(128));
+                    _mm_prefetch::<_MM_HINT_T0>(px.add(192));
                     let ph = h_base.add(pf * CHUNK_PAIR).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_NTA>(ph);
-                    _mm_prefetch::<_MM_HINT_NTA>(ph.add(64));
-                    _mm_prefetch::<_MM_HINT_NTA>(ph.add(128));
-                    _mm_prefetch::<_MM_HINT_NTA>(ph.add(192));
+                    _mm_prefetch::<_MM_HINT_T0>(ph);
+                    _mm_prefetch::<_MM_HINT_T0>(ph.add(64));
+                    _mm_prefetch::<_MM_HINT_T0>(ph.add(128));
+                    _mm_prefetch::<_MM_HINT_T0>(ph.add(192));
                 }
             }
             let k = *act_p.add(j);

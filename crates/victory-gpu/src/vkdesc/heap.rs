@@ -26,6 +26,47 @@ pub(super) struct SlotMeta {
 
 pub(super) struct Table {
     pub(super) slots: Box<[SlotMeta]>,
+    /// Per-64-slot bitmap of slots whose `kind` satisfies `image_plain(kind)`
+    /// (sampled or storage image, no texel/accel). Lets `arch_a::stage::let_images_go`
+    /// skip the 99%+ of pages containing zero plain images in two atomic loads.
+    pub(super) plain_img: Box<[AtomicU64]>,
+}
+
+/// Whether a slot kind byte `k` holds a plain image (sampled or storage; no
+/// texel or acceleration structure).
+#[inline(always)]
+pub(super) fn is_plain_image_kind(k: u8) -> bool {
+    k & (HAS_TEXEL | HAS_ACCEL) == 0 && matches!(k & 0x07, 1 | 2)
+}
+
+impl Table {
+    /// Stores `kind` into `slots[slot].kind` and keeps the `plain_img` bitmap
+    /// synchronized with zero false negatives.
+    #[inline]
+    pub(super) fn set_kind(&self, slot: u32, kind: u8, order: std::sync::atomic::Ordering) {
+        let Some(meta) = self.slots.get(slot as usize) else {
+            return;
+        };
+        let word_idx = (slot as usize) >> 6;
+        let bit = 1u64 << (slot & 63);
+        if is_plain_image_kind(kind) {
+            // Set bitmap bit before storing `kind` so readers never skip a
+            // newly-plain image slot.
+            self.plain_img[word_idx].fetch_or(bit, std::sync::atomic::Ordering::Release);
+            meta.kind.store(kind, order);
+        } else {
+            meta.kind.store(kind, order);
+            self.plain_img[word_idx].fetch_and(!bit, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Reads the 64-slot `plain_img` bitmap word covering `slot`.
+    #[inline(always)]
+    pub(super) fn plain_img_word(&self, slot: u32) -> u64 {
+        self.plain_img
+            .get((slot as usize) >> 6)
+            .map_or(0, |w| w.load(std::sync::atomic::Ordering::Acquire))
+    }
 }
 
 /// `SlotMeta`s a cache line, and how far ahead of the slot being synced
@@ -73,6 +114,7 @@ pub(super) fn table(samplers: bool) -> &'static Table {
                 kind: AtomicU8::new(0),
             })
             .collect(),
+        plain_img: (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
     })
 }
 

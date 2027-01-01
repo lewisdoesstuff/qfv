@@ -142,11 +142,11 @@ impl Bank {
     /// (and nothing written) if every one of them is silent.
     fn multiply(&self, ring: &Ring, re: &mut [f32], im: &mut [f32]) -> bool {
         let len = ring.sounds.len();
-        if !self
-            .delays
-            .iter()
-            .any(|&d| ring.sounds[(ring.head + len - d) % len])
-        {
+        let head = ring.head;
+        if !self.delays.iter().any(|&d| {
+            let idx = if head >= d { head - d } else { head + len - d };
+            ring.sounds[idx]
+        }) {
             return false;
         }
         for (c, (re, im)) in re
@@ -161,7 +161,7 @@ impl Bank {
                 self.spectra.row(c),
                 &self.delays,
                 &ring.sounds,
-                ring.head,
+                head,
                 len,
             );
         }

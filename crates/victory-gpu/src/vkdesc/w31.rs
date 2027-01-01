@@ -327,6 +327,7 @@ mod tests {
                     kind: AtomicU8::new(0),
                 })
                 .collect(),
+            plain_img: (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         }
     }
 
@@ -340,6 +341,11 @@ mod tests {
                     tex: AtomicU32::new(m.tex.load(Relaxed)),
                     kind: AtomicU8::new(m.kind.load(Relaxed)),
                 })
+                .collect(),
+            plain_img: t
+                .plain_img
+                .iter()
+                .map(|w| AtomicU64::new(w.load(Relaxed)))
                 .collect(),
         }
     }
@@ -475,7 +481,7 @@ mod tests {
                 m.seen.store(r.next(), Relaxed);
             }
             if r.below(3) != 0 {
-                m.kind.store(r.below(8) as u8, Relaxed);
+                t.set_kind(i as u32, r.below(8) as u8, Relaxed);
             }
             if r.below(2) == 0 {
                 m.tex.store(1 + r.below(3) as u32, Relaxed);
