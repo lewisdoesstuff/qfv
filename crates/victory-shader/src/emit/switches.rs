@@ -189,6 +189,7 @@ pub(super) const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_SHADER_QUAD_SWIZZLE_FAST",
     "VICTORY_SHADER_VEC_SSBO",
     "VICTORY_SHADER_LDS_GUARD_COALESCE",
+    "VICTORY_SHADER_LDS_READ_COALESCE",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the

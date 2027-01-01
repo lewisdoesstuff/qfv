@@ -1541,3 +1541,279 @@ fn vec_bda_vectorizes_contiguous_loads_and_stores() {
     assert_eq!(bda_stores(&off).len(), 4);
     TEST_VEC_BDA.set(None);
 }
+
+// ---- GPU Wave 9A: Safe room-checked root buffer vectorization (`VICTORY_SHADER_VEC_SSBO`) ----
+
+fn bda_room_vec_program(mask: u8, align: u32) -> Vec<u32> {
+    let mut s = Shader::new(false);
+    s.threads = Some([64, 1, 1]);
+    let e = s.entry;
+    let (void, i32t, res) = (s.t.void, s.t.i32, s.t.res_ret);
+    let src = s.root_srv_handle(0);
+    let dst = s.root_uav_handle(1);
+    let off = s.m.i32(0);
+    let undef_i = s.m.undef(i32t);
+    let mask_v = s.m.i8(mask);
+    let align_v = s.m.i32(align);
+    let loaded = s.op(
+        e,
+        "rawBufferLoad.f32",
+        Attr::ReadOnly,
+        res,
+        139,
+        &[src, off, undef_i, mask_v, align_v],
+    );
+    let mut vals = Vec::with_capacity(4);
+    for c in 0..4u32 {
+        vals.push(s.m.extract(e, loaded, c));
+    }
+    s.op(
+        e,
+        "rawBufferStore.f32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[
+            dst, off, undef_i, vals[0], vals[1], vals[2], vals[3], mask_v, align_v,
+        ],
+    );
+    s.m.terminate(e, Term::Ret);
+    let layout = SpirvLayout {
+        root_views: vec![(0, SpirvRootViewKind::Srv), (1, SpirvRootViewKind::Uav)],
+        bda_rooms: 0b01, // view 0 is room-checked (`Access::BdaRoom`)
+        ..Default::default()
+    };
+    compile(&mut s, &layout)
+}
+
+#[test]
+fn vec_ssbo_bda_room_vectorizes_safely_and_validates() {
+    use super::options::TEST_VEC_SSBO;
+    let vec_len = |words: &[u32], ty_id: u32| -> Option<u32> {
+        insts_of(words)
+            .into_iter()
+            .find(|i| i.op == 23 /* OpTypeVector */ && i.words.get(1) == Some(&ty_id))
+            .and_then(|i| i.words.get(3).copied())
+    };
+    let bda_loads = |words: &[u32]| -> Vec<(Option<u32>, Option<u32>)> {
+        insts_of(words)
+            .into_iter()
+            .filter(|i| i.op == OP_LOAD && i.words.get(4) == Some(&2 /* Aligned */))
+            .map(|i| (vec_len(words, i.words[1]), i.words.get(5).copied()))
+            .collect()
+    };
+
+    // mask 0xF, align 16 -> 1x uvec4 Aligned 16 (fast path) + 4x scalar Aligned 4 (slow fallback).
+    TEST_VEC_SSBO.set(Some(true));
+    let on_16 = bda_room_vec_program(0xF, 16);
+    let l16 = bda_loads(&on_16);
+    assert_eq!(
+        l16.iter()
+            .filter(|&&(v, a)| v == Some(4) && a == Some(16))
+            .count(),
+        1,
+        "{l16:?}"
+    );
+    assert_eq!(
+        l16.iter()
+            .filter(|&&(v, a)| v.is_none() && a == Some(4))
+            .count(),
+        4,
+        "{l16:?}"
+    );
+    spirv_val(&on_16);
+
+    // mask 0xF, align 4 -> 1x uvec4 Aligned 4 (never claims 16) + 4x scalar Aligned 4 fallback.
+    let on_4 = bda_room_vec_program(0xF, 4);
+    let l4 = bda_loads(&on_4);
+    assert_eq!(
+        l4.iter()
+            .filter(|&&(v, a)| v == Some(4) && a == Some(4))
+            .count(),
+        1,
+        "{l4:?}"
+    );
+    assert_eq!(
+        l4.iter()
+            .filter(|&&(v, a)| v.is_none() && a == Some(4))
+            .count(),
+        4,
+        "{l4:?}"
+    );
+    spirv_val(&on_4);
+
+    // mask 0x6, align 16 -> 1x uvec2 Aligned 4 (at +4 offset, never claims 8/16) + 2x scalar fallback.
+    let on_6 = bda_room_vec_program(0x6, 16);
+    let l6 = bda_loads(&on_6);
+    assert_eq!(
+        l6.iter()
+            .filter(|&&(v, a)| v == Some(2) && a == Some(4))
+            .count(),
+        1,
+        "{l6:?}"
+    );
+    assert_eq!(
+        l6.iter()
+            .filter(|&&(v, a)| v.is_none() && a == Some(4))
+            .count(),
+        2,
+        "{l6:?}"
+    );
+    spirv_val(&on_6);
+
+    // Disabled -> 4 scalar loads Aligned 4, no vector loads.
+    TEST_VEC_SSBO.set(Some(false));
+    let off = bda_room_vec_program(0xF, 16);
+    let loff = bda_loads(&off);
+    assert_eq!(loff.len(), 4, "{loff:?}");
+    assert!(
+        loff.iter().all(|&(v, a)| v.is_none() && a == Some(4)),
+        "{loff:?}"
+    );
+    TEST_VEC_SSBO.set(None);
+}
+
+#[test]
+fn vec_ssbo_heap_ssbo_stays_scalar_for_alignment_safety() {
+    use super::options::TEST_VEC_SSBO;
+    let mut s = Shader::new(false);
+    s.threads = Some([64, 1, 1]);
+    let e = s.entry;
+    let (void, i32t, res) = (s.t.void, s.t.i32, s.t.res_ret);
+    let idx = s.m.i32(0);
+    let is_sampler = s.m.bool(false);
+    let non_uniform = s.m.bool(false);
+    let h = s.op(
+        e,
+        "createHandleFromHeap",
+        Attr::ReadOnly,
+        s.t.handle,
+        218,
+        &[idx, is_sampler, non_uniform],
+    );
+    let undef_i = s.m.undef(i32t);
+    let mask_v = s.m.i8(0xF);
+    let align_v = s.m.i32(16);
+    let loaded = s.op(
+        e,
+        "rawBufferLoad.f32",
+        Attr::ReadOnly,
+        res,
+        139,
+        &[h, idx, undef_i, mask_v, align_v],
+    );
+    let mut vals = Vec::with_capacity(4);
+    for c in 0..4u32 {
+        vals.push(s.m.extract(e, loaded, c));
+    }
+    let dst = s.root_uav_handle(0);
+    s.op(
+        e,
+        "rawBufferStore.f32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[
+            dst, idx, undef_i, vals[0], vals[1], vals[2], vals[3], mask_v, align_v,
+        ],
+    );
+    s.m.terminate(e, Term::Ret);
+    let layout = SpirvLayout {
+        root_views: vec![(0, SpirvRootViewKind::Uav)],
+        ..Default::default()
+    };
+
+    // Even with VEC_SSBO=true, HEAP_SSBO_VAR must emit 4 scalar u32 loads (never uvec4/uvec2)
+    // because BufferDesc::Storage descriptors can be 4B-aligned (misaligned_ssbo_ro).
+    TEST_VEC_SSBO.set(Some(true));
+    let words = compile(&mut s, &layout);
+    TEST_VEC_SSBO.set(None);
+    let vec_len = |ty_id: u32| -> Option<u32> {
+        insts_of(&words)
+            .into_iter()
+            .find(|i| i.op == 23 /* OpTypeVector */ && i.words.get(1) == Some(&ty_id))
+            .and_then(|i| i.words.get(3).copied())
+    };
+    let ssbo_loads: Vec<Option<u32>> = insts_of(&words)
+        .into_iter()
+        .filter(|i| i.op == OP_LOAD && i.words.get(4) != Some(&2 /* Aligned */))
+        .map(|i| vec_len(i.words[1]))
+        .collect();
+    assert!(
+        ssbo_loads.len() >= 4 && ssbo_loads.iter().all(|v| v.is_none()),
+        "HEAP_SSBO_VAR must never emit vector loads: {ssbo_loads:?}"
+    );
+    spirv_val(&words);
+}
+
+#[test]
+fn vec_ssbo_bda_room_skips_loop_header() {
+    // Regression test for Wave 9A (#3334): a rawBufferLoad on Access::BdaRoom inside a
+    // loop header block must NOT split the header with OpSelectionMerge before OpLoopMerge.
+    use super::options::TEST_VEC_SSBO;
+    let mut s = Shader::new(false);
+    s.threads = Some([64, 1, 1]);
+    let entry = s.entry;
+    let loop_hdr = s.m.new_block();
+    let exit = s.m.new_block();
+    let (void, i32t, res) = (s.t.void, s.t.i32, s.t.res_ret);
+    let src = s.root_srv_handle(0);
+    let dst = s.root_uav_handle(1);
+    let zero = s.m.i32(0);
+    let one = s.m.i32(1);
+    let four = s.m.i32(4);
+    let undef_i = s.m.undef(i32t);
+    let mask_v = s.m.i8(0xF);
+    let align_v = s.m.i32(16);
+    s.m.terminate(entry, Term::Br(loop_hdr));
+
+    let i = s.m.phi(loop_hdr, i32t);
+    let loaded = s.op(
+        loop_hdr,
+        "rawBufferLoad.f32",
+        Attr::ReadOnly,
+        res,
+        139,
+        &[src, i, undef_i, mask_v, align_v],
+    );
+    let mut vals = Vec::with_capacity(4);
+    for c in 0..4u32 {
+        vals.push(s.m.extract(loop_hdr, loaded, c));
+    }
+    s.op(
+        loop_hdr,
+        "rawBufferStore.f32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[
+            dst, i, undef_i, vals[0], vals[1], vals[2], vals[3], mask_v, align_v,
+        ],
+    );
+    let next = s.m.bin(loop_hdr, Bin::Add, i, one);
+    let cond = s.m.cmp(loop_hdr, pred::IULT, next, four);
+    s.m.set_phi(i, vec![(zero, entry), (next, loop_hdr)]);
+    s.m.terminate(loop_hdr, Term::CondBr(cond, loop_hdr, exit));
+    s.m.terminate(exit, Term::Ret);
+
+    let layout = SpirvLayout {
+        root_views: vec![(0, SpirvRootViewKind::Srv), (1, SpirvRootViewKind::Uav)],
+        bda_rooms: 0b01, // view 0 is room-checked (`Access::BdaRoom`)
+        ..Default::default()
+    };
+
+    TEST_VEC_SSBO.set(Some(true));
+    let words = compile(&mut s, &layout);
+    TEST_VEC_SSBO.set(None);
+
+    // Must validate cleanly with zero OpSelectionMerge inside the loop header.
+    let sel_merges = insts_of(&words)
+        .into_iter()
+        .filter(|i| i.op == OP_SELECTION_MERGE)
+        .count();
+    assert_eq!(
+        sel_merges, 0,
+        "loop header must not be split by OpSelectionMerge"
+    );
+    spirv_val(&words);
+}

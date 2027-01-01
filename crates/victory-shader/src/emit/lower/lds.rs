@@ -321,14 +321,48 @@ impl Lower<'_> {
                 return Err("an LDS read of bytes or halves");
             };
             let reg = dst_reg.ok_or("an LDS read result")?;
-            let mut n = 0;
+            let mut offs = Vec::new();
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = self.lds_addr(a, off + 4 * k, true);
-                    let x = self.lds_load(p);
-                    self.write(inst, Reg::V(reg + n), x, guard);
-                    n += 1;
+                    offs.push(off + 4 * k);
                 }
+            }
+            if offs.len() > 1
+                && bounds_on()
+                && crate::emit_spirv::options::lds_read_coalesce()
+                && const_u32(&self.s.m, a).is_none()
+            {
+                let min_off = *offs.iter().min().unwrap();
+                if offs.iter().all(|&off| (off - min_off) & 3 == 0) {
+                    // Resolve old destination values BEFORE `begin_guarded(guard)` so any
+                    // bitcast emitted by `i32_of` stays in `head` and dominates the outer OpPhi.
+                    let old_vals: Option<Vec<V>> = guard.map(|_| {
+                        (0..offs.len())
+                            .map(|n| {
+                                inst.read(Reg::V(reg + n as u8))
+                                    .and_then(|ov| self.i32_of(ov).ok())
+                                    .unwrap_or_else(|| self.s.m.i32(0))
+                            })
+                            .collect()
+                    });
+                    let at = self.begin_guarded(guard);
+                    let vals = self.lds_read_coalesced(a, &offs, min_off);
+                    let merged = if let Some(olds) = old_vals {
+                        let pairs: Vec<(V, V)> = vals.into_iter().zip(olds).collect();
+                        self.end_guarded(at, &pairs)
+                    } else {
+                        vals
+                    };
+                    for (n, x) in merged.into_iter().enumerate() {
+                        self.write(inst, Reg::V(reg + n as u8), x, None);
+                    }
+                    return Ok(());
+                }
+            }
+            for (n, off) in offs.into_iter().enumerate() {
+                let p = self.lds_addr(a, off, true);
+                let x = self.lds_load(p);
+                self.write(inst, Reg::V(reg + n as u8), x, guard);
             }
             return Ok(());
         }
@@ -555,6 +589,98 @@ impl Lower<'_> {
             }
             LdsAddr::OutOfBounds => self.s.m.i32(0),
         }
+    }
+
+    /// Coalesces bounds checks for multi-dword `ds_read` (`b64`/`b96`/`b128`/`read2`) with
+    /// dynamic base `a` and dword-aligned relative offsets (`(off - min_off) & 3 == 0`).
+    ///
+    /// Fast path (`all_ok`): `min_at <= u32::MAX - span && ((min_at + span) >> 2) < bound`.
+    /// Because no 32-bit wrap occurs across `[min_off, max_off]`, every `(a + off) >> 2` equals
+    /// `min_idx + ((off - min_off) >> 2)` and is strictly `< bound`, so loads run directly
+    /// with zero per-dword checks or selects (allowing `LDS.64`/`LDS.128` vectorization).
+    ///
+    /// Slow path (`!all_ok`): exact per-dword clamped loads (`lds_addr(..., true)` +
+    /// `lds_load`), preserving 100% lossless partial-OOB = 0 and 32-bit wrap semantics.
+    fn lds_read_coalesced(&mut self, a: V, offs: &[u32], min_off: u32) -> Vec<V> {
+        let bound = self.title_lds_dwords();
+        if bound == 0 {
+            let z = self.s.m.i32(0);
+            return vec![z; offs.len()];
+        }
+        let max_off = *offs.iter().max().unwrap();
+        let span = max_off.wrapping_sub(min_off);
+
+        // Pre-resolve ALL shared address/bounds values BEFORE opening the branch so
+        // every value dominates both `fast` and `slow`.
+        let head = self.cur;
+        let min_at = if min_off == 0 {
+            a
+        } else {
+            let mo = self.s.m.i32(min_off);
+            self.s.m.bin(head, Bin::Add, a, mo)
+        };
+        let two = self.s.m.i32(2);
+        let min_idx = self.s.m.bin(head, Bin::LShr, min_at, two);
+        let max_at = if span == 0 {
+            min_at
+        } else {
+            let sp = self.s.m.i32(span);
+            self.s.m.bin(head, Bin::Add, min_at, sp)
+        };
+        let max_idx = self.s.m.bin(head, Bin::LShr, max_at, two);
+        let limit = self.s.m.i32(bound);
+        let max_ok = self.s.m.cmp(head, pred::IULT, max_idx, limit);
+        let all_ok = if span == 0 {
+            max_ok
+        } else {
+            let no_wrap_limit = self.s.m.i32(u32::MAX - span);
+            let no_wrap = self.s.m.cmp(head, pred::IULE, min_at, no_wrap_limit);
+            self.s.m.bin(head, Bin::And, no_wrap, max_ok)
+        };
+
+        let (fast, slow, join) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s.m.terminate(head, Term::CondBr(all_ok, fast, slow));
+
+        // Fast path: contiguous unchecked LDS loads.
+        self.cur = fast;
+        let lds = self.s.lds();
+        let mut fast_vals = Vec::with_capacity(offs.len());
+        for &off in offs {
+            let dwords_delta = (off - min_off) >> 2;
+            let idx = if dwords_delta == 0 {
+                min_idx
+            } else {
+                let dk = self.s.m.i32(dwords_delta);
+                self.s.m.bin(fast, Bin::Add, min_idx, dk)
+            };
+            let p = self.s.m.element(fast, lds, idx);
+            fast_vals.push(self.s.m.load(fast, p));
+        }
+        self.s.m.terminate(fast, Term::Br(join));
+
+        // Slow path: partial-OOB or wrap edge case; exact per-dword clamped loads.
+        self.cur = slow;
+        let mut slow_vals = Vec::with_capacity(offs.len());
+        for &off in offs {
+            let p = self.lds_addr(a, off, true);
+            slow_vals.push(self.lds_load(p));
+        }
+        let slow_end = self.cur;
+        self.s.m.terminate(slow_end, Term::Br(join));
+
+        self.cur = join;
+        let i32_ty = self.s.t.i32;
+        let mut out = Vec::with_capacity(offs.len());
+        for (fv, sv) in fast_vals.into_iter().zip(slow_vals) {
+            let phi = self.s.m.phi(join, i32_ty);
+            self.s.m.set_phi(phi, vec![(fv, fast), (sv, slow_end)]);
+            out.push(phi);
+        }
+        out
     }
 
     /// Fast path for constant quad-mode `ds_swizzle_b32` (`offset & 0x8000 != 0`,

@@ -853,3 +853,94 @@ fn lds_bounds_dynamic_load_store_and_atomic_guarded() {
     // Read adds 2 OpSelect (clamp index + select 0 on OOB).
     assert!(count_spv_op(&on, 169 /* OpSelect */) >= count_spv_op(&off, 169) + 2);
 }
+
+#[test]
+fn lds_read_coalesce_b64_b128_and_read2() {
+    // Dynamic v0:
+    // ds_read_b128 v[4:7], v0
+    // ds_read_b64 v[8:9], v0 offset:16
+    // ds_read2_b32 v[10:11], v0 offset0:2 offset1:3
+    // ds_write_b32 v0, v4 offset:0
+    // ds_write_b32 v0, v8 offset:4
+    // ds_write_b32 v0, v10 offset:8
+    // s_endpgm
+    let words = [
+        0xDBFC_0000,
+        0x0400_0000, // ds_read_b128 v[4:7], v0
+        0xD9D8_0010,
+        0x0800_0000, // ds_read_b64 v[8:9], v0 offset:16
+        0xD8DC_0302,
+        0x0A00_0000, // ds_read2_b32 v[10:11], v0 offset0:2 offset1:3
+        0xD834_0000,
+        0x0000_0400, // ds_write_b32 v0, v4
+        0xD834_0004,
+        0x0000_0500, // ds_write_b32 v0, v5 offset:4
+        0xD834_0008,
+        0x0000_0600, // ds_write_b32 v0, v6 offset:8
+        0xD834_000C,
+        0x0000_0700, // ds_write_b32 v0, v7 offset:12
+        0xD834_0010,
+        0x0000_0800, // ds_write_b32 v0, v8 offset:16
+        0xD834_0014,
+        0x0000_0900, // ds_write_b32 v0, v9 offset:20
+        0xD834_0018,
+        0x0000_0A00, // ds_write_b32 v0, v10 offset:24
+        0xD834_001C,
+        0x0000_0B00, // ds_write_b32 v0, v11 offset:28
+        S_ENDPGM,
+    ];
+    crate::emit_spirv::options::TEST_LDS_READ_COALESCE.set(Some(true));
+    let on = lower_lds_spirv(&words, 1 << 15, true);
+    crate::emit_spirv::options::TEST_LDS_READ_COALESCE.set(Some(false));
+    let off = lower_lds_spirv(&words, 1 << 15, true);
+    crate::emit_spirv::options::TEST_LDS_READ_COALESCE.set(None);
+
+    // Coalesced reads emit 1 OpSelectionMerge diamond per multi-dword read (3 total)
+    // with fast contiguous loads + slow clamped fallback for partial-OOB/wrap.
+    assert!(
+        count_spv_op(&on, 247 /* OpSelectionMerge */) >= count_spv_op(&off, 247) + 3,
+        "expected >= 3 added OpSelectionMerge diamonds: on={}, off={}",
+        count_spv_op(&on, 247),
+        count_spv_op(&off, 247)
+    );
+    // And each coalesced read adds OpPhi nodes in its merge block.
+    assert!(
+        count_spv_op(&on, 245 /* OpPhi */) >= count_spv_op(&off, 245) + 8,
+        "expected >= 8 added OpPhi nodes (4+2+2): on={}, off={}",
+        count_spv_op(&on, 245),
+        count_spv_op(&off, 245)
+    );
+    // Slow path still retains exact per-dword bounds checking (partial-OOB = 0, 32-bit wrap).
+    assert!(count_spv_op(&on, 169 /* OpSelect */) >= count_spv_op(&off, 169));
+}
+
+#[test]
+fn lds_read_coalesce_guarded_with_f32_old_reg() {
+    // Regression test for Wave 9A (#3334):
+    // v4 holds a Value::F32 (from v_add_f32), then exec is narrowed (guard = Some(g)),
+    // then ds_read_b128 v[4:7], v0 runs under that guard.
+    // `old` for v4 MUST be resolved/bitcast in `head` BEFORE `begin_guarded(guard)`,
+    // otherwise the BitCast lands inside `join` and violates SSA dominance for the outer OpPhi.
+    let words = [
+        0x0608_0300, // v_add_f32 v4, v0, v1
+        0x7D88_008A, // v_cmp_gt_u32 vcc, 10, v0 (true for lanes 0..9, false for 10..31)
+        0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+        0xDBFC_0000,
+        0x0400_0000, // ds_read_b128 v[4:7], v0
+        0xD834_0000,
+        0x0000_0400, // ds_write_b32 v0, v4
+        0xD834_0004,
+        0x0000_0500, // ds_write_b32 v0, v5 offset:4
+        0xD834_0008,
+        0x0000_0600, // ds_write_b32 v0, v6 offset:8
+        0xD834_000C,
+        0x0000_0700, // ds_write_b32 v0, v7 offset:12
+        0xBEFE_0314, // s_mov_b32 exec_lo, s20
+        S_ENDPGM,
+    ];
+    crate::emit_spirv::options::TEST_LDS_READ_COALESCE.set(Some(true));
+    let on = lower_lds_spirv(&words, 1 << 15, true);
+    crate::emit_spirv::options::TEST_LDS_READ_COALESCE.set(None);
+    assert!(count_spv_op(&on, 247 /* OpSelectionMerge */) >= 2);
+    assert!(count_spv_op(&on, 245 /* OpPhi */) >= 4);
+}

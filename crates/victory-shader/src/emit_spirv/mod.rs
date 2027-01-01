@@ -183,6 +183,10 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) cur_label: u32,
     /// Current `bitcode::Block` index being emitted (for dominator-scoped CSE).
     pub(crate) cur_blk: usize,
+    /// Whether `cur_blk` is a structured loop header (`sc.loop_merges[cur_blk].is_some()`).
+    /// Emitters must not split a loop header block with `OpSelectionMerge`, because
+    /// `OpLoopMerge` is emitted at the end of the block.
+    pub(crate) cur_blk_is_loop_header: bool,
     /// Maps `bitcode::V` -> SPIR-V result ID.
     pub(crate) vals: HashMap<V, u32>,
     /// Maps `dx.types.Handle` SSA value -> `HandleKind`.
@@ -547,6 +551,7 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         block_labels,
         cur_label: 0,
         cur_blk: sc.entry,
+        cur_blk_is_loop_header: false,
         vals: HashMap::new(),
         handles: HashMap::new(),
         globals: HashMap::new(),
@@ -619,6 +624,7 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         ctx.w.label(label_id);
         ctx.cur_label = label_id;
         ctx.cur_blk = b_idx;
+        ctx.cur_blk_is_loop_header = sc.loop_merges[b_idx].is_some();
 
         for &phi_idx in &block.phis {
             emit_phi_patchable(

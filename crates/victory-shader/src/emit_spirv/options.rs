@@ -152,6 +152,9 @@ thread_local! {
     /// Per-thread test override for [`lds_guard_coalesce`].
     pub(crate) static TEST_LDS_GUARD_COALESCE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// Per-thread test override for [`lds_read_coalesce`].
+    pub(crate) static TEST_LDS_READ_COALESCE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_SHADER_BARRIER_UAV_REACH` (on unless `=0`/`off`): per-barrier CFG
@@ -191,7 +194,14 @@ pub fn quad_swizzle_fast() -> bool {
 }
 
 /// `VICTORY_SHADER_VEC_SSBO` (on unless `=0`/`off`): vectorizes contiguous 32-bit
-/// `Access::Ssbo` loads when alignment is provably safe.
+/// room-checked root buffer loads (`Access::BdaRoom`) behind a single wrap-free bounds check
+/// using `PhysicalStorageBuffer` loads with explicit `Aligned 4|8|16` (from DXIL `raw_align`).
+///
+/// NOTE (NVIDIA 595.99 alignment safety): `HEAP_SSBO_VAR` (`Access::Ssbo` at set 0 binding 0)
+/// is intentionally NOT vectorized via `Block { uvec4[] }` / `Block { uvec2[] }` because
+/// `victory_vk::desc::heap` packs raw title GPU VAs without 16B/8B alignment (real runs log
+/// 410k-513k `misaligned_ssbo_ro` descriptors, e.g. `0x3a9f56f14`), and SPIR-V exposes no
+/// descriptor base VA to check dynamically.
 pub fn vec_ssbo() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_VEC_SSBO.get() {
@@ -210,6 +220,19 @@ pub fn lds_guard_coalesce() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| on_unless_off_env("VICTORY_SHADER_LDS_GUARD_COALESCE"))
+}
+
+/// `VICTORY_SHADER_LDS_READ_COALESCE` (on unless `=0`/`off`): coalesces multi-dword
+/// `ds_read` (`b64`/`b96`/`b128`/`read2`) bounds checks into a single wrap-free fast-path
+/// check with contiguous unchecked loads, falling back to per-dword clamped loads on
+/// partial-OOB or 32-bit address wrap.
+pub fn lds_read_coalesce() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_READ_COALESCE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off_env("VICTORY_SHADER_LDS_READ_COALESCE"))
 }
 
 /// What the direct emitter's output depends on beyond the DXIL the host keys its SPIR-V cache
@@ -234,10 +257,13 @@ pub fn options_key() -> String {
         k.push_str(" quad-swizzle-fast=1");
     }
     if vec_ssbo() {
-        k.push_str(" vec-ssbo=1");
+        k.push_str(" vec-ssbo=2");
     }
     if lds_guard_coalesce() {
         k.push_str(" lds-guard-coalesce=1");
+    }
+    if lds_read_coalesce() {
+        k.push_str(" lds-read-coalesce=2");
     }
     if f16_native_global() {
         k.push_str(" f16-native=1");

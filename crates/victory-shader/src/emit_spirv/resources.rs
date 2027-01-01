@@ -1506,6 +1506,104 @@ fn buffer_load(
             _ => {}
         }
     }
+    // `VICTORY_SHADER_VEC_SSBO`: vectorize Wave 30 room-checked root views (`Access::BdaRoom`)
+    // behind a single wrap-free bounds check (`len >= need && idx0 <= len - need`).
+    // Uses `PhysicalStorageBuffer` with explicit `Aligned 4|8|16` bounded by DXIL `raw_align`
+    // and sub-offset alignment, so unaligned bases can never emit misaligned `LDG.E.128/64`.
+    // Partial-OOB and full-OOB fall back to exact per-word `load_word` (returning 0 past `len`).
+    //
+    // `HEAP_SSBO_VAR` (`Access::Ssbo { heap_idx: Some(_), .. }`) is intentionally NOT vectorized
+    // via `Block { uvec4[] }` / `Block { uvec2[] }`: `BufferDesc::Storage` descriptors carry
+    // raw 4B-aligned title VAs (410k-513k `misaligned_ssbo_ro` per run, e.g. `0x3a9f56f14`) and
+    // SPIR-V provides no descriptor base VA to test dynamically.
+    if super::options::vec_ssbo()
+        && wpe == 1
+        && !ctx.cur_blk_is_loop_header
+        && let Access::BdaRoom {
+            addr0,
+            idx0,
+            len,
+            wide: false,
+            ..
+        } = access
+    {
+        let raw_align = raw.then(|| args[5]);
+        let shape = match mask {
+            0xF => Some((0u32, 4u32, 0u32, 16u32)),
+            0x3 => Some((0u32, 2u32, 0u32, 8u32)),
+            0x6 => Some((1u32, 2u32, 4u32, 4u32)),
+            0xC => Some((2u32, 2u32, 8u32, 8u32)),
+            _ => None,
+        };
+        if let Some((start, count, byte_off, max_align)) = shape {
+            let need = start + count;
+            let u32_ty = ctx.w.ty_u32();
+            let bool_ty = ctx.w.ty_bool();
+            let need_c = ctx.w.const_u32(need);
+            let len_ok = ctx
+                .w
+                .emit_res(spv::OP_U_GREATER_THAN_EQUAL, bool_ty, &[len, need_c]);
+            let limit = ctx.w.emit_res(spv::OP_I_SUB, u32_ty, &[len, need_c]);
+            let idx_ok = ctx
+                .w
+                .emit_res(spv::OP_U_LESS_THAN_EQUAL, bool_ty, &[idx0, limit]);
+            let all_ok = ctx
+                .w
+                .emit_res(spv::OP_LOGICAL_AND, bool_ty, &[len_ok, idx_ok]);
+
+            let (then_lbl, else_lbl, merge_lbl) =
+                (ctx.w.alloc_id(), ctx.w.alloc_id(), ctx.w.alloc_id());
+            ctx.w.emit_void(spv::OP_SELECTION_MERGE, &[merge_lbl, 0]);
+            ctx.w
+                .emit_void(spv::OP_BRANCH_CONDITIONAL, &[all_ok, then_lbl, else_lbl]);
+
+            // Fast path: all `count` consecutive dwords are provably in bounds.
+            ctx.w.label(then_lbl);
+            let align = bda_align(ctx, raw_align, max_align);
+            let addr = bda_addr_const(ctx, addr0, byte_off);
+            let vec = if count == 4 {
+                load_uvec4_at(ctx, addr, align)
+            } else {
+                load_uvec2_at(ctx, addr, align)
+            };
+            let mut fast_words = [0u32; 4];
+            for k in 0..count {
+                fast_words[k as usize] =
+                    ctx.w.emit_res(spv::OP_COMPOSITE_EXTRACT, u32_ty, &[vec, k]);
+            }
+            ctx.w.emit_void(spv::OP_BRANCH, &[merge_lbl]);
+
+            // Slow path: partial-OOB or full-OOB; exact per-word sink-clamped loads.
+            ctx.w.label(else_lbl);
+            let mut slow_words = [0u32; 4];
+            for k in 0..count {
+                slow_words[k as usize] = load_word(ctx, &access, start + k);
+            }
+            ctx.w.emit_void(spv::OP_BRANCH, &[merge_lbl]);
+
+            ctx.w.label(merge_lbl);
+            ctx.cur_label = merge_lbl;
+            // All OpPhi instructions must precede any non-OpPhi instruction (e.g. pack_elem bitcasts).
+            let mut merged_words = [0u32; 4];
+            for k in 0..count {
+                merged_words[k as usize] = ctx.w.emit_res(
+                    spv::OP_PHI,
+                    u32_ty,
+                    &[
+                        fast_words[k as usize],
+                        then_lbl,
+                        slow_words[k as usize],
+                        else_lbl,
+                    ],
+                );
+            }
+            for k in 0..count {
+                parts[(start + k) as usize] = pack_elem(ctx, elem, &[merged_words[k as usize]]);
+            }
+            parts[4] = ctx.w.const_u32(0);
+            return Ok(ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, ret_spv, &parts));
+        }
+    }
     for c in 0..4u32 {
         if mask >> c & 1 == 0 {
             continue;
