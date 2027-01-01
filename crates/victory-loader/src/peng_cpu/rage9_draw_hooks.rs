@@ -1,6 +1,6 @@
 //! Retail RAGE9 emitters. VICTORY_RAGE9_DRAW_HOOKS=0 leaves all five entries alone.
 //! The three graphics functions consume the low lane, compute the high one.
-//! Require both clear, so neither the masked broadcast nor clearing +20 changes state.
+//! Commit lane changes only after the bridge accepts the command.
 use super::patch;
 use std::sync::{
     OnceLock,
@@ -8,7 +8,16 @@ use std::sync::{
 };
 use std::time::Instant;
 
-type Emit = unsafe fn(usize, usize, usize, usize, u64) -> bool;
+type Emit = unsafe fn(usize, usize, usize, usize, u64, u32, &[u32]) -> bool;
+const LANES: [usize; 2] = [0x3fffffdffff, 0x3720002f0ff];
+const ROOT: usize = 1 << 38;
+const SHARED: usize = 0x700000f0ff;
+static FB: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static DIRTY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+fn reject(reason: usize) -> bool {
+    FB[reason].fetch_add(1, Relaxed);
+    false
+}
 static EMIT: OnceLock<Emit> = OnceLock::new();
 static BASE: OnceLock<usize> = OnceLock::new();
 
@@ -30,6 +39,10 @@ const SITES: [(usize, usize, usize, u64); 5] = [
 pub(super) unsafe fn verify(base: usize, size: usize) -> Result<(), &'static str> {
     if size < 0x75e7600 {
         return Err("short RAGE9 image");
+    }
+    // SAFETY: the broadcast operand is inside the checked image.
+    if unsafe { ((base + 0x615c3a0) as *const [usize; 2]).read_unaligned() } != LANES {
+        return Err("RAGE9 lane filters differ");
     }
     for (at, len, _, hash) in SITES {
         // SAFETY: all spans end before the final signature slot checked above.
@@ -55,8 +68,12 @@ fn tally(site: usize, fast: bool) {
     let now = START.get_or_init(Instant::now).elapsed().as_secs() / 10;
     if now > LAST.load(Relaxed) && LAST.fetch_max(now, Relaxed) < now {
         let [a, b, c, d, e, f, g, h, i, j] = COUNTS.each_ref().map(|x| x.swap(0, Relaxed));
+        let [list, cb, refs, act, dirty, table, state, bridge] =
+            FB.each_ref().map(|x| x.swap(0, Relaxed));
+        let [gfx, cmp] = DIRTY.each_ref().map(|x| x.swap(0, Relaxed));
+        let union = gfx | cmp;
         tracing::info!(
-            "rage9_draw_hooks: e33e10={a}/{b} 55e800={c}/{d} 55e640={e}/{f} 248ca90={g}/{h} root32={i}/{j}"
+            "rage9_draw_hooks: e33e10={a}/{b} 55e800={c}/{d} 55e640={e}/{f} 248ca90={g}/{h} root32={i}/{j} fb_list0={list} fb_cb={cb} fb_ref={refs} fb_act0={act} fb_dirty={dirty} dirty_or={union:#018x} gfx_or={gfx:#018x} compute_or={cmp:#018x} fb_table={table} fb_state={state} fb_bridge={bridge}"
         );
     }
 }
@@ -116,31 +133,87 @@ unsafe fn attempt(
             return true;
         }
         let list = word(ctx + 0x127c8);
-        if list == 0
-            || word(ctx + 0x20) != 0
-            || word(ctx + 0x12520) != 0
-            || word(ctx + 0x12528) != 0
-            || word(ctx + 0x122c0) != 0
-            || word(ctx + 0x12198) != 0
-            || ((ctx + 0x12780 + 0x1b1a0) as *const u32).read_unaligned() != 0
-            || word(ctx + 0x32148) == 0
-        {
-            return false;
+        if list == 0 {
+            return reject(0);
         }
+        let compute = site == 3;
+        let lane = usize::from(compute);
+        let pending = word(ctx + 0x20);
+        let mut lanes = [
+            word(ctx + 0x12520) | (pending & LANES[0]),
+            word(ctx + 0x12528) | (pending & LANES[1]),
+        ];
+        let dirty = lanes[lane];
+        // The refcount pointer is touched only by the callback.
+        if dirty & 0x30000000000 != 0 && word(ctx + 0x122c0) != 0 {
+            return reject(if word(ctx + 0x12198) == 0 { 2 } else { 1 });
+        }
+        if dirty & !ROOT != 0 {
+            DIRTY[lane].fetch_or(dirty as u64, Relaxed);
+            return reject(4);
+        }
+        if !compute && word(ctx + 0x32148) == 0 {
+            return reject(3);
+        }
+        if (!compute || dirty != 0) && ((ctx + 0x2d920) as *const u32).read_unaligned() != 0 {
+            return reject(6);
+        }
+        let mut slot = 0;
+        let mut values: &[u32] = &[];
+        if dirty == ROOT {
+            let (desc, params, tables, shadow) = if compute {
+                let d = word(ctx + 0x10);
+                if d == 0
+                    || word(ctx + 0x32148) != word(d + 0x120)
+                    || word(ctx + 0x32150) != word(d + 0x118)
+                {
+                    return reject(6);
+                }
+                (d, 0x108, 0x479e0, 0x475a0)
+            } else {
+                (word(ctx + 0x12328), 0x50, 0x32180, 0x47a48)
+            };
+            if desc == 0 {
+                return reject(6);
+            }
+            let param = |i: usize| *((desc + params + i) as *const u8);
+            // A missing active table forces a builder call even on a root-only flush.
+            if (0..4).any(|i| param(i) != 255 && word(ctx + tables + i * 8) == 0) {
+                return reject(5);
+            }
+            slot = u32::from(param(6));
+            let count = usize::from(param(7));
+            values = std::slice::from_raw_parts((ctx + shadow) as *const u32, count);
+            lanes[lane] = 0;
+            lanes[1 - lane] |= SHARED;
+        }
+        let submit = |sig, buffer, offset| {
+            if !emit(site, list, sig, buffer, offset, slot, values) {
+                return reject(7);
+            }
+            if pending != 0 || dirty != 0 {
+                ((ctx + 0x12520) as *mut [usize; 2]).write_unaligned(lanes);
+                ((ctx + 0x20) as *mut usize).write_unaligned(0);
+            }
+            if !compute {
+                *((ctx + 0x121a4) as *mut u8) = 1;
+            }
+            true
+        };
         if site == 2 {
-            return emit(site, list, 0, 0, arg as u32 as u64);
+            return submit(0, 0, arg as u32 as u64);
         }
         if arg == 0 {
-            return false;
+            return reject(7);
         }
         let sig = word(base + if site == 3 { 0x75e75f0 } else { 0x75e75f8 });
         if sig == 0 {
-            return false;
+            return reject(7);
         }
         let (buffer, offset) = if site == 1 {
             let start = word(base + 0x75df140);
             if start == 0 || arg < start {
-                return false;
+                return reject(7);
             }
             (word(base + 0x75df108), (arg - start) as u64)
         } else {
@@ -152,7 +225,10 @@ unsafe fn attempt(
             };
             (word(arg + 0x20), u64::from(bias.wrapping_add(extra as u32)))
         };
-        buffer != 0 && emit(site, list, sig, buffer, offset)
+        if buffer == 0 {
+            return reject(7);
+        }
+        submit(sig, buffer, offset)
     }
 }
 
@@ -248,6 +324,43 @@ mod tests {
         unsafe {
             let page = VirtualAlloc(std::ptr::null_mut(), 4096, 0x3000, 0x40);
             assert!(!page.is_null());
+            // Exercise the same executable trampoline with a root-only graphics draw.
+            unsafe extern "system" fn mesh(
+                ctx: usize,
+                arg: usize,
+                extra: usize,
+                site: usize,
+                index: usize,
+            ) -> bool {
+                unsafe fn capture(
+                    _: usize,
+                    _: usize,
+                    _: usize,
+                    _: usize,
+                    x: u64,
+                    slot: u32,
+                    values: &[u32],
+                ) -> bool {
+                    x == 8 && slot == 3 && values == [42]
+                }
+                // SAFETY: test supplies a complete context and descriptor below.
+                unsafe { attempt(ctx, arg, extra, site, index, 0, capture) }
+            }
+            let mut context = vec![0usize; 0x49000 / 8];
+            let mut desc = [255u8; 0x60];
+            desc[0x56..0x58].copy_from_slice(&[3, 1]);
+            context[0x12328 / 8] = desc.as_ptr() as usize;
+            context[0x127c8 / 8] = 1;
+            context[0x32148 / 8] = 1;
+            context[0x47a48 / 8] = 42;
+            context[4] = ROOT;
+            let mesh_code = stub(2, mesh as *const () as usize, &[0x31, 0xc0, 0xc3]);
+            std::ptr::copy_nonoverlapping(mesh_code.as_ptr(), page.add(256), mesh_code.len());
+            let draw: unsafe extern "system" fn(usize, usize, usize, usize) -> bool =
+                std::mem::transmute(page.add(256));
+            assert!(draw(context.as_mut_ptr() as usize, 8, 0, 0));
+            assert_eq!(context[4], 0);
+            assert_eq!(context[0x12528 / 8], SHARED);
             let mut code = stub(4, check as *const () as usize, &[0x48, 0xb8]);
             code.extend((original as *const () as usize).to_le_bytes());
             code.extend([0xff, 0xe0]);
@@ -261,7 +374,19 @@ mod tests {
     }
     #[test]
     fn guard_and_shadow_parity() {
-        unsafe fn fake(site: usize, list: usize, sig: usize, buf: usize, off: u64) -> bool {
+        unsafe fn fake(
+            site: usize,
+            list: usize,
+            sig: usize,
+            buf: usize,
+            off: u64,
+            slot: u32,
+            values: &[u32],
+        ) -> bool {
+            if !values.is_empty() {
+                assert_eq!(slot, 5);
+                assert_eq!(values, &[0, 0, 123]);
+            }
             matches!(
                 (site, list, sig, buf, off),
                 (2, 7, 0, 0, 23) | (0 | 3, 7, 8, 9, 3) | (1, 7, 8, 9, 64)
@@ -281,9 +406,7 @@ mod tests {
         // SAFETY: synthetic buffers cover every accessed offset.
         unsafe {
             assert!(attempt(ctx, 23, 0, 2, 0, base, fake));
-            for at in [
-                0x20, 0x12520, 0x12528, 0x12198, 0x122c0, 0x2d920, 0x32148, 0x127c8,
-            ] {
+            for at in [0x20, 0x12520, 0x2d920, 0x32148, 0x127c8] {
                 data[at / 8] ^= if at == 0x127c8 { 7 } else { 1 };
                 assert!(!attempt(ctx, 23, 0, 2, 0, base, fake));
                 data[at / 8] ^= if at == 0x127c8 { 7 } else { 1 };
@@ -308,7 +431,37 @@ mod tests {
             assert_eq!(data[0x47a50 / 8], 123);
             assert_eq!(data[4], 1 << 38);
             assert!(!attempt(ctx, 23, 0, 2, 0, base, fake));
-            data[4] = 0;
+            let mut desc = [0xffu8; 0x130];
+            desc[0x56..0x58].copy_from_slice(&[5, 3]);
+            data[0x12328 / 8] = desc.as_ptr() as usize;
+            data[0x12198 / 8] = 1;
+            data[0x122c0 / 8] = 1;
+            data[0x12528 / 8] = 1 << 50;
+            data[4] |= 1 << 17;
+            assert!(!attempt(ctx, 24, 0, 2, 0, base, fake));
+            assert_eq!(data[4], ROOT | (1 << 17));
+            assert!(attempt(ctx, 23, 0, 2, 0, base, fake));
+            assert_eq!(data[0x12528 / 8], SHARED | (1 << 50) | (1 << 17));
+            assert_eq!(data[0x12520 / 8], 0);
+            assert_eq!(data[4], 0);
+            desc[0x10e..0x110].copy_from_slice(&[5, 3]);
+            data[2] = desc.as_ptr() as usize;
+            data[0x32148 / 8] = usize::MAX;
+            data[0x32150 / 8] = usize::MAX;
+            data[0x475a8 / 8] = 123;
+            data[0x12528 / 8] = ROOT;
+            data[0x12520 / 8] = 1 << 48;
+            assert!(attempt(
+                ctx,
+                wrapper.as_ptr() as usize,
+                0xfffffffe,
+                3,
+                0,
+                base,
+                fake
+            ));
+            assert_eq!(data[0x12520 / 8], SHARED | (1 << 48));
+            assert_eq!(data[0x12528 / 8], 0);
             assert!(attempt(ctx, arg, 1, 4, 2, base, fake));
             assert_eq!(data[4], 0);
         }

@@ -260,6 +260,8 @@ impl Side {
         arguments: This,
         offset: u64,
         compute: bool,
+        root_slot: u32,
+        values: &[u32],
     ) -> bool {
         let sig_key = signature as usize;
         let arg_key = arguments as usize;
@@ -313,8 +315,14 @@ impl Side {
         if page == u64::MAX || last_page != page || !rec.is_quiet() {
             rec.note_named_as(title_args, "indirect-args");
         }
+        // All fallible checks precede root changes so a rejected call can replay.
+        if !values.is_empty() {
+            self.set_constants(compute, root_slot, values, 0);
+        }
         self.draw_fp.put_sig(sig_key, kind, stride);
-        self.draw_fp.put_arg_buf(arg_key, base, size, page);
+        if page != last_page || page == u64::MAX {
+            self.draw_fp.put_arg_buf(arg_key, base, size, page);
+        }
         self.record_indirect(Call {
             kind,
             args,
