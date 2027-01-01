@@ -162,6 +162,7 @@ pub(super) const TRANSLATION_SWITCHES: &[&str] = &[
     // (`emit_spirv/options.rs`). The overrides file (P4) is keyed by its content hash below.
     "VICTORY_WAVE_WATERFALL_LOCAL",
     "VICTORY_SHADER_F16_NATIVE",
+    "VICTORY_SHADER_LDS_BARRIER_OPT",
     "VICTORY_VK_ROBUST_NARROW",
     // Wave 19C (`w19c`): default on; `=0` translates as before.
     "VICTORY_SHADER_W19C_OPT",

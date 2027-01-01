@@ -41,10 +41,75 @@ pub(crate) const SYNC_WAVE: i64 = 16 | 8;
 /// The mode of one in code only some lanes run: those wait for each other.
 pub(crate) const SYNC_WAVE_PART: i64 = 32 | SYNC_WAVE;
 
+/// Whether phase-based LDS barrier coalescing is on (`VICTORY_SHADER_LDS_BARRIER_OPT`;
+/// on unless `=0`/`off`). When both epochs adjacent to a barrier only perform plain stores
+/// of the exact same constant bit pattern (no reads, no atomics, no non-constant stores on
+/// that array — e.g. histogram zero-clears), the barrier orders nothing observable and may be
+/// dropped.
+pub(crate) fn lds_barrier_opt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_BARRIER_OPT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_SHADER_LDS_BARRIER_OPT").map_or(true, |v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("off"))
+        })
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: the last run's (barriers of that mode, dropped).
     pub(crate) static LAST: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Tests: override for [`lds_barrier_opt`] on this thread only.
+    pub(crate) static TEST_LDS_BARRIER_OPT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Kind of shared-memory access for phase-based barrier coalescing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessKind {
+    Read,
+    /// Plain `Op::Store` of a constant bit pattern (`Const::Int` / `Const::Float`).
+    StoreConst(u64),
+    /// Plain `Op::Store` of a non-constant value.
+    StoreNonConst,
+    /// `Op::AtomicRmw` or `Op::CmpXchg`.
+    Atomic,
+}
+
+impl AccessKind {
+    fn is_write(self) -> bool {
+        !matches!(self, AccessKind::Read)
+    }
+}
+
+/// Constant bit pattern written across plain stores in an epoch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum WriteConst {
+    #[default]
+    None,
+    One(u64),
+    Mixed,
+}
+
+impl WriteConst {
+    fn note(&mut self, kind: AccessKind) {
+        match (kind, *self) {
+            (AccessKind::Read, _) => {}
+            (AccessKind::StoreConst(bits), WriteConst::None) => *self = WriteConst::One(bits),
+            (AccessKind::StoreConst(bits), WriteConst::One(prev)) if prev == bits => {}
+            (AccessKind::StoreConst(_), _)
+            | (AccessKind::StoreNonConst | AccessKind::Atomic, _) => *self = WriteConst::Mixed,
+        }
+    }
+
+    fn same_const(self, other: WriteConst) -> bool {
+        matches!((self, other), (WriteConst::One(a), WriteConst::One(b)) if a == b)
+    }
 }
 
 /// Where an access goes: a shared array (by global), or not known.
@@ -56,8 +121,8 @@ enum Space {
 
 #[derive(Debug, Clone, Copy)]
 enum Event {
-    /// An access: its array, its element where that is a constant, whether it writes.
-    Access(Space, Option<i64>, bool),
+    /// An access: its array, its element where that is a constant, and its access kind.
+    Access(Space, Option<i64>, AccessKind),
     /// A barrier that orders shared memory (by instruction), droppable or not, for the whole
     /// group.
     Stop(u32),
@@ -66,12 +131,16 @@ enum Event {
 }
 
 /// The accesses of one array in an epoch: (read, written) at elements not known, at each
-/// constant element, and anywhere at all.
+/// constant element, and anywhere at all; plus write constant-value summary for phase-based
+/// store-only barrier coalescing.
 #[derive(Default)]
 struct Sum {
     any: (bool, bool),
     at: HashMap<i64, (bool, bool)>,
     has: (bool, bool),
+    has_atomic: bool,
+    write_val_all: WriteConst,
+    at_write_val: HashMap<i64, WriteConst>,
 }
 
 fn mark(x: &mut (bool, bool), write: bool) {
@@ -84,7 +153,16 @@ fn mark(x: &mut (bool, bool), write: bool) {
 
 impl Sum {
     /// Whether an access of `self` and one of `b` may touch one dword, one of them a write.
-    fn clash(&self, b: &Sum) -> bool {
+    fn clash(&self, b: &Sum, phase_opt: bool) -> bool {
+        let same_const_writes = phase_opt
+            && !self.has.0
+            && !b.has.0
+            && !self.has_atomic
+            && !b.has_atomic
+            && self.write_val_all.same_const(b.write_val_all);
+        if same_const_writes {
+            return false;
+        }
         let one = |a: &Sum, b: &Sum| a.any.1 && (b.has.0 || b.has.1) || a.any.0 && b.has.1;
         if one(self, b) || one(b, self) {
             return true;
@@ -95,10 +173,21 @@ impl Sum {
             (b, self)
         };
         small.at.iter().any(|(k, &(r, w))| {
-            large
-                .at
-                .get(k)
-                .is_some_and(|&(r2, w2)| w && (r2 || w2) || r && w2)
+            large.at.get(k).is_some_and(|&(r2, w2)| {
+                if !(w && (r2 || w2) || r && w2) {
+                    return false;
+                }
+                if phase_opt && !r && !r2 && !self.has_atomic && !b.has_atomic {
+                    if let (Some(&v1), Some(&v2)) =
+                        (self.at_write_val.get(k), b.at_write_val.get(k))
+                    {
+                        if v1.same_const(v2) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
         })
     }
 }
@@ -110,21 +199,35 @@ struct Epoch {
 }
 
 impl Epoch {
-    fn add(&mut self, s: Space, index: Option<i64>, write: bool) {
+    fn add(&mut self, s: Space, index: Option<i64>, kind: AccessKind) {
+        let write = kind.is_write();
         let e = self.arrays.entry(s).or_default();
         mark(&mut e.has, write);
+        if kind == AccessKind::Atomic {
+            e.has_atomic = true;
+        }
+        if write {
+            e.write_val_all.note(kind);
+        }
         match index {
-            Some(k) if s != Space::Unknown => mark(e.at.entry(k).or_default(), write),
+            Some(k) if s != Space::Unknown => {
+                mark(e.at.entry(k).or_default(), write);
+                if write {
+                    e.at_write_val.entry(k).or_default().note(kind);
+                }
+            }
             _ => mark(&mut e.any, write),
         }
     }
 
-    fn conflicts(&self, other: &Epoch) -> bool {
+    fn conflicts(&self, other: &Epoch, phase_opt: bool) -> bool {
         self.arrays.iter().any(|(&s, a)| {
-            other
-                .arrays
-                .iter()
-                .any(|(&t, b)| (s == t || s == Space::Unknown || t == Space::Unknown) && a.clash(b))
+            other.arrays.iter().any(|(&t, b)| {
+                if s == Space::Unknown || t == Space::Unknown {
+                    return a.clash(b, false);
+                }
+                s == t && a.clash(b, phase_opt)
+            })
         })
     }
 }
@@ -144,6 +247,18 @@ impl Module {
                 _ => Some(-1),
             },
             _ => Some(-1),
+        }
+    }
+
+    /// A constant integer or float bit pattern, for identical-store phase coalescing.
+    fn const_bits(&self, v: V) -> Option<u64> {
+        match v {
+            V::Const(c) => match self.consts[c as usize].1 {
+                Const::Int(k) => Some(k as u64),
+                Const::Float(b) => Some(u64::from(b)),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -285,20 +400,25 @@ impl Module {
             let mut facts: Option<HashMap<V, bool>> = None;
             for &i in &self.blocks[b].body {
                 let access = match &self.insts[i as usize].op {
-                    Op::Load(p) => Some((*p, false)),
-                    Op::Store(p, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _) => {
-                        Some((*p, true))
+                    Op::Load(p) => Some((*p, AccessKind::Read)),
+                    Op::Store(p, val) => {
+                        let kind = match self.const_bits(*val) {
+                            Some(bits) => AccessKind::StoreConst(bits),
+                            None => AccessKind::StoreNonConst,
+                        };
+                        Some((*p, kind))
                     }
+                    Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _) => Some((*p, AccessKind::Atomic)),
                     _ => None,
                 };
-                if let Some((p, write)) = access {
+                if let Some((p, kind)) = access {
                     if let Some((s, index)) = self.place_of(p) {
                         let k = index.and_then(|v| {
                             let f =
                                 facts.get_or_insert_with(|| self.facts_at(&parent, &tree.preds, b));
                             self.constant_at(v, f, 24).map(i64::from)
                         });
-                        events[b].push(Event::Access(s, k, write));
+                        events[b].push(Event::Access(s, k, kind));
                     }
                     continue;
                 }
@@ -327,6 +447,7 @@ impl Module {
                 preds[s].push(b);
             }
         }
+        let phase_opt = lds_barrier_opt();
         let mut dropped: HashSet<u32> = HashSet::new();
         // (`beside`: in the candidate's own block, with nothing but that block between)
         let live = |e: &Event, beside: bool, dropped: &HashSet<u32>| match e {
@@ -350,8 +471,8 @@ impl Module {
                         stopped = true;
                         break;
                     }
-                    if let Event::Access(s, k, w) = *e {
-                        after.add(s, k, w);
+                    if let Event::Access(s, k, kind) = *e {
+                        after.add(s, k, kind);
                     }
                 }
                 if !stopped {
@@ -380,8 +501,8 @@ impl Module {
                         stopped = true;
                         break;
                     }
-                    if let Event::Access(s, k, w) = *e {
-                        before.add(s, k, w);
+                    if let Event::Access(s, k, kind) = *e {
+                        before.add(s, k, kind);
                     }
                 }
                 if !stopped {
@@ -393,7 +514,7 @@ impl Module {
                     }
                 }
             }
-            if !before.conflicts(&after) {
+            if !before.conflicts(&after, phase_opt) {
                 dropped.insert(me);
             }
         }
@@ -622,9 +743,10 @@ mod tests {
         let b = k.b;
         let (x0, x1) = (k.x0, k.x1);
         let zero = k.m.i32(0);
-        for at in [0, 1, 2, 3, 2] {
+        for (step, at) in [0, 1, 2, 3, 2].into_iter().enumerate() {
+            let v = k.m.i32(step as u32 + 1);
             k.sync(b, 9);
-            k.put_k(b, x0, at, zero);
+            k.put_k(b, x0, at, v);
         }
         k.sync(b, 9);
         k.get(b, x0, 0);
@@ -658,14 +780,15 @@ mod tests {
         let zero = k.m.i32(0);
         let g = k.m.cmp(k.b, super::super::pred::EQ, k.wave, zero);
         let mut at = k.b;
-        for e in [10, 11, 10] {
+        for (step, e) in [10, 11, 10].into_iter().enumerate() {
             let (then, join) = (k.m.new_block(), k.m.new_block());
             let ke = k.m.i32(e);
             let index = k.m.select(at, g, ke, k.wave);
+            let v = k.m.i32(step as u32 + 1);
             k.sync(at, 9);
             k.m.terminate(at, Term::CondBr(g, then, join));
             let p = k.m.element(then, x0, index);
-            k.m.store(then, p, zero);
+            k.m.store(then, p, v);
             k.m.terminate(then, Term::Br(join));
             at = join;
         }
@@ -705,5 +828,102 @@ mod tests {
         k.get(b, x1, 3);
         k.m.terminate(b, Term::Ret);
         assert_eq!(k.m.prune_barriers(true), 0);
+    }
+
+    #[test]
+    fn identical_const_store_phase_coalesces_to_one_barrier() {
+        // Mirrors CS_ComputeLuminanceBilateralGrid: 16 stores of constant 0 at non-constant
+        // per-thread offsets separated by barriers, then a barrier before a read/atomic.
+        let mut k = kit();
+        let b = k.b;
+        let x0 = k.x0;
+        let zero = k.m.i32(0);
+        for slot in 0..16u32 {
+            k.put(b, x0, slot * 64, zero);
+            k.sync(b, 9);
+        }
+        k.get(b, x0, 0);
+        k.m.terminate(b, Term::Ret);
+        assert_eq!(k.barriers(), 16);
+        assert_eq!(k.m.prune_barriers(true), 15);
+        assert_eq!(k.barriers(), 1);
+    }
+
+    #[test]
+    fn const_store_phase_opt_off_keeps_all_barriers() {
+        TEST_LDS_BARRIER_OPT.set(Some(false));
+        let mut k = kit();
+        let b = k.b;
+        let x0 = k.x0;
+        let zero = k.m.i32(0);
+        for slot in 0..4u32 {
+            k.put(b, x0, slot * 64, zero);
+            k.sync(b, 9);
+        }
+        k.get(b, x0, 0);
+        k.m.terminate(b, Term::Ret);
+        assert_eq!(k.barriers(), 4);
+        assert_eq!(k.m.prune_barriers(true), 0);
+        assert_eq!(k.barriers(), 4);
+        TEST_LDS_BARRIER_OPT.set(None);
+    }
+
+    #[test]
+    fn different_const_or_non_const_stores_keep_barrier() {
+        // Different constants (0 then 1) at dynamic addresses -> keep barrier.
+        let mut k = kit();
+        let b = k.b;
+        let x0 = k.x0;
+        let (zero, one) = (k.m.i32(0), k.m.i32(1));
+        k.put(b, x0, 0, zero);
+        k.sync(b, 9);
+        k.put(b, x0, 64, one);
+        k.m.terminate(b, Term::Ret);
+        assert_eq!(k.m.prune_barriers(true), 0);
+        assert_eq!(k.barriers(), 1);
+
+        // Non-constant store then constant 0 -> keep barrier.
+        let mut k = kit();
+        let b = k.b;
+        let x0 = k.x0;
+        let zero = k.m.i32(0);
+        let dyn_val = k.wave;
+        k.put(b, x0, 0, dyn_val);
+        k.sync(b, 9);
+        k.put(b, x0, 64, zero);
+        k.m.terminate(b, Term::Ret);
+        assert_eq!(k.m.prune_barriers(true), 0);
+        assert_eq!(k.barriers(), 1);
+    }
+
+    #[test]
+    fn const_store_phase_keeps_barrier_before_atomic_and_in_read_loop() {
+        let mut k = kit();
+        let b = k.b;
+        let x0 = k.x0;
+        let (zero, one) = (k.m.i32(0), k.m.i32(1));
+        k.put(b, x0, 0, zero);
+        k.sync(b, 9);
+        let idx = k.index(b, 0);
+        let ptr = k.m.element(b, x0, idx);
+        k.m.atomic(b, super::super::Rmw::Add, ptr, one);
+        k.m.terminate(b, Term::Ret);
+        assert_eq!(k.m.prune_barriers(true), 0);
+        assert_eq!(k.barriers(), 1);
+
+        // Loop with zero-store, barrier, then load -> barrier must stay!
+        let mut k = kit();
+        let (entry, head, exit) = (k.b, k.m.new_block(), k.m.new_block());
+        let x0 = k.x0;
+        let (zero, one) = (k.m.i32(0), k.m.i32(1));
+        k.m.terminate(entry, Term::Br(head));
+        k.put(head, x0, 0, zero);
+        k.sync(head, 9);
+        let v = k.get(head, x0, 0);
+        let cond = k.m.cmp(head, super::super::pred::EQ, v, one);
+        k.m.terminate(head, Term::CondBr(cond, head, exit));
+        k.m.terminate(exit, Term::Ret);
+        assert_eq!(k.m.prune_barriers(true), 0);
+        assert_eq!(k.barriers(), 1);
     }
 }

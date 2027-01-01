@@ -1,8 +1,9 @@
 //! T3.4 switches of the direct SPIR-V path (the vk backend's only one), each default off and
 //! in `TRANSLATION_SWITCHES`:
-//! - P2 `VICTORY_SHADER_F16_NATIVE=1`: packed console f16 math (`v_pk_add_f16`, `v_pk_mul_f16`,
-//!   `v_pk_fma_f16`) as native `f16vec2` SPIR-V ([`PACKED_F16`]). Set it only on a device with
-//!   `shaderFloat16` (the device enables the feature where it exists; both of our cards have it).
+//! - P2 `VICTORY_SHADER_F16_NATIVE` (on by default when the device has `shaderFloat16`; `=0`/`off`
+//!   to disable): packed console f16 math (`v_pk_add_f16`, `v_pk_mul_f16`, `v_pk_fma_f16`) as
+//!   native `f16vec2` SPIR-V ([`PACKED_F16`]). The host reports `shaderFloat16` via
+//!   [`set_float16`] (defaults to `true` for offline tools/tests).
 //! - P3 `VICTORY_VK_ROBUST_NARROW=1`: each load from a bounded root view is clamped against
 //!   `OpArrayLength` (zero past its end, as `robustBufferAccess2` reads), and a program whose
 //!   bounded-view accesses are all such loads carries [`NARROW_MARKER`]; `victory-vk` then
@@ -20,11 +21,37 @@ pub const PACKED_F16: u32 = 0x5643_1600;
 /// SPIR-V (`OpSourceExtension`): the host may drop pipeline robustness for its stage.
 pub const NARROW_MARKER: &str = "victory-robust-narrow";
 
-/// `VICTORY_SHADER_F16_NATIVE=1` (P2), or this program's override (P4).
+static DEVICE_FLOAT16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the host's device supports `shaderFloat16` (default `true` for offline tools/tests;
+/// `victory-gpu` sets it from `v12.shader_float16 != 0`).
+pub fn set_float16(on: bool) {
+    DEVICE_FLOAT16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_float16`].
+pub fn device_float16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FLOAT16.get() {
+        return on;
+    }
+    DEVICE_FLOAT16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`device_float16`], for its thread only.
+    pub(crate) static TEST_FLOAT16: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_SHADER_F16_NATIVE` (P2; on by default when the device has `shaderFloat16`,
+/// `=0`/`off` to disable), or this program's override (P4, still gated by `device_float16()`).
 pub fn f16_native() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let global = *ON
-        .get_or_init(|| std::env::var("VICTORY_SHADER_F16_NATIVE").is_ok_and(|v| v.trim() == "1"));
+    if !device_float16() {
+        return false;
+    }
+    let global = f16_native_env();
     crate::emit::overrides::current()
         .and_then(|o| o.f16_native)
         .unwrap_or(global)
@@ -88,6 +115,9 @@ pub fn options_key() -> String {
     }
     if f16_native_global() {
         k.push_str(" f16-native=1");
+    }
+    if crate::emit::bitcode::barriers::lds_barrier_opt() {
+        k.push_str(" lds-barrier-opt=1");
     }
     if robust_narrow() {
         k.push_str(" robust-narrow=1");
@@ -241,16 +271,27 @@ pub fn ray_guard() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_SHADER_RAY_GUARD").map_or(true, |v| v.trim() != "0"))
 }
 
-/// Whether the global `VICTORY_SHADER_F16_NATIVE=1` switch is set.
+/// Whether `VICTORY_SHADER_F16_NATIVE` is enabled by environment (default ON unless `=0`/`off`).
+fn f16_native_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_SHADER_F16_NATIVE").map_or(true, |v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("off"))
+        })
+    })
+}
+
+/// Whether the global `VICTORY_SHADER_F16_NATIVE` setting is active on this device.
 fn f16_native_global() -> bool {
-    std::env::var("VICTORY_SHADER_F16_NATIVE").is_ok_and(|v| v.trim() == "1")
+    device_float16() && f16_native_env()
 }
 
 /// Whether native f16 may be on for some program (the global switch, or any per-program
-/// override in `VICTORY_SHADER_OVERRIDES`).
+/// override in `VICTORY_SHADER_OVERRIDES`), provided the device supports `shaderFloat16`.
 #[allow(dead_code)]
 pub(crate) fn f16_native_any() -> bool {
-    f16_native_global() || crate::emit::overrides::any_f16_native()
+    device_float16() && (f16_native_env() || crate::emit::overrides::any_f16_native())
 }
 
 #[cfg(test)]
@@ -262,6 +303,10 @@ mod tests {
     fn f16_native_and_robust_narrow_respect_per_program_overrides() {
         let base_f16 = f16_native();
         let base_narrow = robust_narrow();
+        assert!(
+            base_f16,
+            "f16_native should default ON when float16 is available"
+        );
 
         with_override(
             Override {
@@ -278,5 +323,21 @@ mod tests {
         // Restored after override scope exits.
         assert_eq!(f16_native(), base_f16);
         assert_eq!(robust_narrow(), base_narrow);
+    }
+
+    #[test]
+    fn f16_native_is_disabled_without_device_float16() {
+        TEST_FLOAT16.set(Some(false));
+        assert!(!f16_native());
+        assert!(!f16_native_global());
+        assert!(!f16_native_any());
+        with_override(
+            Override {
+                f16_native: Some(true),
+                ..Default::default()
+            },
+            || assert!(!f16_native()),
+        );
+        TEST_FLOAT16.set(None);
     }
 }

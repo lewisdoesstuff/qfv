@@ -130,10 +130,13 @@ fn set_host_wave(b: &victory_vk::backend::Backend) {
     }
     let reconverge = b.dev.maximal_reconvergence();
     victory_shader::emit_spirv::options::set_reconverge(reconverge);
+    let float16 = b.dev.feats.v12.shader_float16 == vk::TRUE;
+    victory_shader::emit_spirv::options::set_float16(float16);
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
     tracing::info!(
         lanes,
         reconverge,
+        float16,
         "vk: the translator's host wave (the card's widest subgroup); helper lanes promised in pixel wave loops"
     );
 }
