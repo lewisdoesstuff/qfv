@@ -544,6 +544,19 @@ impl Marks {
             met(i, self.frame);
         }
     }
+
+    /// Non-faulting prefetch hint for entry `i`'s `hot` frame-stamp line.
+    #[inline(always)]
+    pub(super) fn prefetch(&self, i: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(c) = self.hot.get(i as usize) {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            // SAFETY: non-faulting hint for a valid static slice element.
+            unsafe { _mm_prefetch::<{ _MM_HINT_T0 }>(std::ptr::from_ref(c).cast()) };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = i;
+    }
 }
 
 /// A frame as [`hot`] keeps it (never 0: never met).

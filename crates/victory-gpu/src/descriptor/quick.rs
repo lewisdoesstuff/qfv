@@ -50,6 +50,14 @@ pub(super) fn live(i: u32) -> Option<u32> {
     (!chunk.is_null()).then(|| unsafe { &(*chunk)[i as usize % LIVE_CHUNK] }.load(Acquire))
 }
 
+/// Whether table entry `i` is live with `generation` (skips the `VIEW_TAG` and
+/// `generation >> KIND_SHIFT` checks of [`record_still_names`] for callers
+/// that already filtered to table-entry records, e.g. `arch_a::lanes::Known`).
+#[inline]
+pub(crate) fn live_entry_matches(i: u32, generation: u32) -> bool {
+    live(i) == Some(generation)
+}
+
 /// vk-desc-micro-opt: a hint that entry `i`'s [`LIVE`] word is read soon
 /// (the sync's look-ahead): its line is prefetched. Never faults.
 #[cfg(windows)]

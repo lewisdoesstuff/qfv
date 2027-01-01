@@ -225,6 +225,10 @@ impl<'a> Known<'a> {
                 let i = key as u32 as usize;
                 let generation = (key >> 32) as u32;
                 if i < img::placed::OWN_BASE {
+                    // Prefetch the descriptor LIVE generation and frame-stamp
+                    // lines too (missing before: cold misses across 50M slots/10s).
+                    crate::descriptor::prefetch_live(i as u32);
+                    self.marks.prefetch(i as u32);
                     use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
                     // SAFETY: `i < OWN_BASE` guarantees valid bounds for `dict_state`
                     // and `dict_use`, and `_mm_prefetch` is a non-faulting hint.
@@ -311,8 +315,9 @@ impl<'a> Known<'a> {
     /// [`known`], but for how it answers: whether the entry is a texture view.
     #[inline(always)]
     fn entry(&self, i: u32, generation: u32, ring: bool) -> Option<bool> {
-        let words = [crate::descriptor::VIEW_TAG, i, generation];
-        if i as usize >= img::placed::OWN_BASE || !crate::descriptor::record_still_names(words) {
+        if i as usize >= img::placed::OWN_BASE
+            || !crate::descriptor::live_entry_matches(i, generation)
+        {
             return None;
         }
         let st = self.x.dict_state[i as usize].load(Acquire);

@@ -2974,44 +2974,83 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
         return Ok(None);
     }
     if let Some(dkey) = disk_key {
-        thread_local! {
-            static DISK_STAGE: std::cell::RefCell<Vec<u8>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let hit = DISK_STAGE.with_borrow_mut(|stage| -> Result<bool, HRESULT> {
-            if stage.len() < size {
-                stage.resize(size, 0);
-            }
-            if !disk_cache::get_into(&dkey, &mut stage[..size]) {
-                return Ok(false);
-            }
-            reuse::note(
-                request.source as usize,
-                request.offset,
-                request.source_size,
-                size as u64,
-            );
-            if let Some(l1_key) = cache_key {
-                inflate_cache::insert(l1_key, &stage[..size]);
-            }
-            into_destination(request, size, |out| {
-                prof::timed(Phase::Copy, size, || {
-                    victory_mem::fast_copy::copy_slice_avx2(&mut out[..size], &stage[..size])
-                });
+        let zero_copy = {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var("VICTORY_DSTORAGE_ZERO_COPY_DISK_CACHE")
+                    .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"))
+            })
+        };
+        if zero_copy && disk_cache::contains(&dkey) {
+            // Decompress directly into the destination slice (avoids the
+            // DISK_STAGE intermediate buffer + copy_slice_avx2 double-copy).
+            let got = std::cell::Cell::new(false);
+            let res = into_destination(request, size, |out| {
+                if !disk_cache::get_into(&dkey, &mut out[..size]) {
+                    return Err(E_INVALIDARG);
+                }
+                got.set(true);
+                reuse::note(
+                    request.source as usize,
+                    request.offset,
+                    request.source_size,
+                    size as u64,
+                );
+                if let Some(l1_key) = cache_key {
+                    inflate_cache::insert(l1_key, &out[..size]);
+                }
                 super::prompts::at_read(&mut out[..size]);
                 Ok(size)
-            })
-            .map_err(|hr| fail(hr, "copying disk-cached inflate"))?;
-            if options & PAGE_DESTINATION == 0 {
-                victory_gpu::bcpack_census_note_write(request.destination as usize, size, 0);
+            });
+            if got.get() {
+                res.map_err(|hr| fail(hr, "copying disk-cached inflate"))?;
+                if options & PAGE_DESTINATION == 0 {
+                    victory_gpu::bcpack_census_note_write(request.destination as usize, size, 0);
+                }
+                return Ok(None);
             }
-            if stage.capacity() > STAGE_KEPT_BYTES {
-                *stage = Vec::new();
+            // Rare eviction race between `contains` and `get_into`: fall
+            // through cleanly to the normal read + inflate path.
+        } else if !zero_copy {
+            thread_local! {
+                static DISK_STAGE: std::cell::RefCell<Vec<u8>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
             }
-            Ok(true)
-        })?;
-        if hit {
-            return Ok(None);
+            let hit = DISK_STAGE.with_borrow_mut(|stage| -> Result<bool, HRESULT> {
+                if stage.len() < size {
+                    stage.resize(size, 0);
+                }
+                if !disk_cache::get_into(&dkey, &mut stage[..size]) {
+                    return Ok(false);
+                }
+                reuse::note(
+                    request.source as usize,
+                    request.offset,
+                    request.source_size,
+                    size as u64,
+                );
+                if let Some(l1_key) = cache_key {
+                    inflate_cache::insert(l1_key, &stage[..size]);
+                }
+                into_destination(request, size, |out| {
+                    prof::timed(Phase::Copy, size, || {
+                        victory_mem::fast_copy::copy_slice_avx2(&mut out[..size], &stage[..size])
+                    });
+                    super::prompts::at_read(&mut out[..size]);
+                    Ok(size)
+                })
+                .map_err(|hr| fail(hr, "copying disk-cached inflate"))?;
+                if options & PAGE_DESTINATION == 0 {
+                    victory_gpu::bcpack_census_note_write(request.destination as usize, size, 0);
+                }
+                if stage.capacity() > STAGE_KEPT_BYTES {
+                    *stage = Vec::new();
+                }
+                Ok(true)
+            })?;
+            if hit {
+                return Ok(None);
+            }
         }
     }
     let tables = if bc != 0 {

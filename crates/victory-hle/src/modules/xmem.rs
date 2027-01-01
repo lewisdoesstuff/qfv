@@ -2153,18 +2153,47 @@ impl Written {
             return;
         }
         let _up = ceiling::raise();
-        let ranges: Vec<(Slice, usize, usize)> = self
-            .pages
-            .into_values()
-            .flat_map(|(slice, ranges)| {
-                ranges
-                    .into_iter()
-                    .map(move |(lo, hi)| (slice.clone(), lo as usize, hi as usize))
+        let lean = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var("VICTORY_XMEM_WRITTEN_LEAN")
+                    .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"))
             })
-            .collect();
+        };
+        let ranges: Vec<(Slice, usize, usize)> = if lean {
+            let mut out = Vec::with_capacity(self.pages.len());
+            for (slice, page_ranges) in self.pages.into_values() {
+                let mut iter = page_ranges.into_iter().peekable();
+                while let Some((lo, hi)) = iter.next() {
+                    // Move the owned `Slice` into the last range (avoids an
+                    // atomic `Arc::clone` on the common single-range page).
+                    let s = if iter.peek().is_none() {
+                        out.push((slice, lo as usize, hi as usize));
+                        break;
+                    } else {
+                        slice.clone()
+                    };
+                    out.push((s, lo as usize, hi as usize));
+                }
+            }
+            out
+        } else {
+            self.pages
+                .into_values()
+                .flat_map(|(slice, ranges)| {
+                    ranges
+                        .into_iter()
+                        .map(move |(lo, hi)| (slice.clone(), lo as usize, hi as usize))
+                })
+                .collect()
+        };
         ring::storage_written_slices(&ranges);
         engine::written_slices(&ranges);
-        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        let mut pieces: Vec<(usize, usize)> = if lean {
+            Vec::with_capacity(ranges.len())
+        } else {
+            Vec::new()
+        };
         {
             let physical = physical();
             for (slice, lo, hi) in &ranges {
@@ -2174,7 +2203,11 @@ impl Written {
             }
         }
         pieces.sort_unstable();
-        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut runs: Vec<(usize, usize)> = if lean {
+            Vec::with_capacity(pieces.len().min(64))
+        } else {
+            Vec::new()
+        };
         for (at, bytes) in pieces {
             match runs.last_mut() {
                 Some((start, n)) if *start + *n >= at => *n = (*n).max(at + bytes - *start),

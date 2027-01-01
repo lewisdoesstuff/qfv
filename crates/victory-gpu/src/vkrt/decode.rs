@@ -729,18 +729,63 @@ pub(super) fn quant_src(vb_va: u64, vcount: u32, stride: u64, split: bool) -> Op
     })
 }
 
-/// Decodes `q` into `out` (`q.vcount * 3` f32s).
-///
-/// # Safety
-/// `q` is readable; `out` holds `q.vcount * 3` f32s.
-pub(super) unsafe fn quant_into(q: &QuantSrc, out: *mut f32) {
-    // Which decoded component goes to x, y, z.
+/// `VICTORY_VK_RT_DECODE_SIMD` (default ON; `=0` off): decode quant24
+/// vertex buffers 8 vertices at a time with AVX2+FMA (`_mm256_fmadd_ps`,
+/// bit-for-bit identical to scalar `f32::mul_add`).
+fn decode_simd_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_RT_DECODE_SIMD")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
+/// Cached runtime detection for AVX2 + FMA (`quant_into_avx2`).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2_fma() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    })
+}
+
+/// Pre-swizzled `(scale, bias)` pairs matching `q.swizzle`.
+#[inline(always)]
+fn quant_swizzled_params(q: &QuantSrc) -> ([usize; 3], [f32; 3], [f32; 3]) {
     let order: [usize; 3] = match q.swizzle {
         0 => [2, 1, 0],
         1 => [1, 2, 0],
         _ => [0, 1, 2],
     };
-    for i in 0..q.vcount as usize {
+    let s = [q.scale[order[0]], q.scale[order[1]], q.scale[order[2]]];
+    let b = [q.bias[order[0]], q.bias[order[1]], q.bias[order[2]]];
+    (order, s, b)
+}
+
+/// Decodes `q` into `out` (`q.vcount * 3` f32s).
+///
+/// # Safety
+/// `q` is readable; `out` holds `q.vcount * 3` f32s.
+pub(super) unsafe fn quant_into(q: &QuantSrc, out: *mut f32) {
+    #[cfg(target_arch = "x86_64")]
+    if decode_simd_on() && q.vcount >= 8 && has_avx2_fma() {
+        // SAFETY: `has_avx2_fma()` verified AVX2+FMA; `q` and `out` satisfy
+        // the caller's contract.
+        unsafe { quant_into_avx2(q, out) };
+        return;
+    }
+    // SAFETY: `q` and `out` satisfy the caller's contract.
+    unsafe { quant_into_scalar(q, out, 0) };
+}
+
+/// Scalar quant24 decode starting at vertex `start` (`q.vcount` total).
+///
+/// # Safety
+/// `q` is readable; `out` holds `q.vcount * 3` f32s; `start <= q.vcount`.
+unsafe fn quant_into_scalar(q: &QuantSrc, out: *mut f32, start: usize) {
+    let (order, _, _) = quant_swizzled_params(q);
+    for i in start..q.vcount as usize {
         // SAFETY: the vertices are readable.
         let (w0, w1) = unsafe {
             let p = (q.vb + (i as u64) * q.stride) as *const u32;
@@ -761,6 +806,124 @@ pub(super) unsafe fn quant_into(q: &QuantSrc, out: *mut f32) {
             out.add(i * 3 + 1).write(pos[1]);
             out.add(i * 3 + 2).write(pos[2]);
         }
+    }
+}
+
+/// AVX2+FMA quant24 decode: 8 vertices per iteration, bit-for-bit identical to
+/// [`quant_into_scalar`] (uses `_mm256_fmadd_ps` for IEEE-754 FMA parity and
+/// branchless `|c| > FAR_BITS` NaN replacement).
+///
+/// # Safety
+/// Caller verified AVX2+FMA support; `q` is readable; `out` holds `q.vcount * 3` f32s.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn quant_into_avx2(q: &QuantSrc, out: *mut f32) {
+    use std::arch::x86_64::*;
+    let (order, _, _) = quant_swizzled_params(q);
+    let n = q.vcount as usize;
+    let chunks = n / 8;
+
+    let s0 = _mm256_set1_ps(q.scale[0]);
+    let s1 = _mm256_set1_ps(q.scale[1]);
+    let s2 = _mm256_set1_ps(q.scale[2]);
+    let b0 = _mm256_set1_ps(q.bias[0]);
+    let b1 = _mm256_set1_ps(q.bias[1]);
+    let b2 = _mm256_set1_ps(q.bias[2]);
+
+    let mask_ff = _mm256_set1_epi32(0xFF);
+    let mask_ffff = _mm256_set1_epi32(0xFFFF);
+    let abs_mask = _mm256_set1_epi32(0x7FFF_FFFFu32 as i32);
+    let far = _mm256_set1_epi32(FAR_BITS as i32);
+    let nan = _mm256_set1_ps(f32::from_bits(NAN_BITS));
+
+    let tight = q.stride == 8;
+    for chunk in 0..chunks {
+        let base_v = chunk * 8;
+        let (w0, w1) = if tight {
+            // SAFETY: 64 contiguous bytes at `vb + base_v * 8` are readable.
+            let (lo, hi) = unsafe {
+                let p = (q.vb + (base_v as u64) * 8) as *const __m256i;
+                (_mm256_loadu_si256(p), _mm256_loadu_si256(p.add(1)))
+            };
+            // Deinterleave `[w0_0, w1_0, w0_1, w1_1, w0_2, w1_2, w0_3, w1_3]`
+            // and `[w0_4, w1_4, w0_5, w1_5, w0_6, w1_6, w0_7, w1_7]` into
+            // `w0 = [0,1,2,3,4,5,6,7]` and `w1 = [0,1,2,3,4,5,6,7]`.
+            let lo_f = _mm256_castsi256_ps(lo);
+            let hi_f = _mm256_castsi256_ps(hi);
+            // Within each 128-bit lane:
+            //   shuffle(0x88): [e0, e2, e4, e6] -> [w0_0, w0_1 | w0_2, w0_3]
+            //   shuffle(0xDD): [e1, e3, e5, e7] -> [w1_0, w1_1 | w1_2, w1_3]
+            let w0_a = _mm256_permute2f128_ps::<0x20>(lo_f, hi_f); // [v0,v1 | v4,v5]
+            let w0_b = _mm256_permute2f128_ps::<0x31>(lo_f, hi_f); // [v2,v3 | v6,v7]
+            let w0 = _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(w0_a, w0_b));
+            let w1 = _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(w0_a, w0_b));
+            (w0, w1)
+        } else {
+            let mut a = [0u32; 8];
+            let mut b = [0u32; 8];
+            for k in 0..8 {
+                // SAFETY: each vertex at `vb + (base_v + k) * stride` is readable.
+                unsafe {
+                    let p = (q.vb + ((base_v + k) as u64) * q.stride) as *const u32;
+                    a[k] = p.read_unaligned();
+                    b[k] = p.add(1).read_unaligned();
+                }
+            }
+            // SAFETY: stack arrays hold 8 u32s each.
+            unsafe {
+                (
+                    _mm256_loadu_si256(a.as_ptr().cast()),
+                    _mm256_loadu_si256(b.as_ptr().cast()),
+                )
+            }
+        };
+
+        let q0 = _mm256_srli_epi32::<8>(w0);
+        let q1 = _mm256_or_si256(
+            _mm256_slli_epi32::<8>(_mm256_and_si256(w1, mask_ffff)),
+            _mm256_and_si256(w0, mask_ff),
+        );
+        let q2 = _mm256_srli_epi32::<16>(w1);
+
+        let v0 = _mm256_fmadd_ps(s0, _mm256_cvtepi32_ps(q0), b0);
+        let v1 = _mm256_fmadd_ps(s1, _mm256_cvtepi32_ps(q1), b1);
+        let v2 = _mm256_fmadd_ps(s2, _mm256_cvtepi32_ps(q2), b2);
+
+        // Matches scalar `p.to_bits() & 0x7FFF_FFFF > FAR_BITS` (unsigned
+        // integer compare; both operands have sign bit cleared so signed
+        // `_mm256_cmpgt_epi32` is exact, and catches Inf/NaN too since
+        // `0x7F80_0000 > 0x5015_02F9`).
+        let bad0 = _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_castps_si256(v0), abs_mask), far);
+        let bad1 = _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_castps_si256(v1), abs_mask), far);
+        let bad2 = _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_castps_si256(v2), abs_mask), far);
+        let bad = _mm256_castsi256_ps(_mm256_or_si256(_mm256_or_si256(bad0, bad1), bad2));
+
+        let vs = [v0, v1, v2];
+        let x = _mm256_blendv_ps(vs[order[0]], nan, bad);
+        let y = _mm256_blendv_ps(vs[order[1]], nan, bad);
+        let z = _mm256_blendv_ps(vs[order[2]], nan, bad);
+
+        // Extract to stack and store tightly-packed AoS `[x, y, z] * 8`.
+        let mut xs = [0f32; 8];
+        let mut ys = [0f32; 8];
+        let mut zs = [0f32; 8];
+        // SAFETY: stack arrays hold 8 f32s; `out + base_v * 3` holds 24 f32s.
+        unsafe {
+            _mm256_storeu_ps(xs.as_mut_ptr(), x);
+            _mm256_storeu_ps(ys.as_mut_ptr(), y);
+            _mm256_storeu_ps(zs.as_mut_ptr(), z);
+            let dst = out.add(base_v * 3);
+            for k in 0..8 {
+                dst.add(k * 3).write(xs[k]);
+                dst.add(k * 3 + 1).write(ys[k]);
+                dst.add(k * 3 + 2).write(zs[k]);
+            }
+        }
+    }
+    let done = chunks * 8;
+    if done < n {
+        // SAFETY: `q` and `out` satisfy the caller's contract.
+        unsafe { quant_into_scalar(q, out, done) };
     }
 }
 
@@ -2310,6 +2473,76 @@ mod tests {
                 assert!(!s.ensure_while_guarded);
                 assert_eq!(s.guard_depth, 0);
             });
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn quant_into_avx2_matches_scalar_bit_for_bit() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // Build deterministic quant24 vertices covering zeros, max 24-bit,
+        // mid values, and values exceeding FAR_BITS (1e10) -> NaN clamping.
+        let make_verts = |vcount: usize, stride: usize| -> Vec<u8> {
+            let mut buf = vec![0xA5u8; vcount.saturating_mul(stride).max(16)];
+            for i in 0..vcount {
+                let (w0, w1) = match i % 11 {
+                    0 => (0u32, 0u32),
+                    1 => (0xFFFF_FFFFu32, 0xFFFF_FFFFu32),
+                    2 => (0x0000_00FFu32, 0x0000_FFFFu32),
+                    3 => (0x1234_5678u32, 0x9ABC_DEF0u32),
+                    4 => (0x8000_0001u32, 0x7FFF_0001u32),
+                    _ => {
+                        let a = (i as u32).wrapping_mul(0x9E37_79B9);
+                        let b = (i as u32).wrapping_mul(0x85EB_CA6B) ^ 0x5555_AAAA;
+                        (a, b)
+                    }
+                };
+                let off = i * stride;
+                buf[off..off + 4].copy_from_slice(&w0.to_le_bytes());
+                buf[off + 4..off + 8].copy_from_slice(&w1.to_le_bytes());
+            }
+            buf
+        };
+
+        for swizzle in [0u32, 1, 2] {
+            for stride in [8usize, 16, 24] {
+                for vcount in [0usize, 1, 7, 8, 9, 15, 16, 17, 100] {
+                    let src_bytes = make_verts(vcount, stride);
+                    for (bias, scale) in [
+                        ([-100.0f32, 25.5, -0.125], [1e-4f32, 2.5e-4, -3e-4]),
+                        // Triggers FAR_BITS clamping for large quantized values.
+                        ([0.0f32, 1.0, -1.0], [1000.0f32, -2000.0, 5000.0]),
+                    ] {
+                        let q = QuantSrc {
+                            vb: src_bytes.as_ptr() as u64,
+                            vcount: vcount as u32,
+                            stride: stride as u64,
+                            vbytes: (vcount.saturating_sub(1) * stride + 8) as u64,
+                            bias,
+                            swizzle,
+                            scale,
+                        };
+                        let mut out_scalar = vec![0f32; vcount * 3];
+                        let mut out_avx2 = vec![0f32; vcount * 3];
+                        if vcount > 0 {
+                            // SAFETY: buffers sized to `vcount * 3` f32s; `has_avx2_fma()` checked.
+                            unsafe {
+                                quant_into_scalar(&q, out_scalar.as_mut_ptr(), 0);
+                                quant_into_avx2(&q, out_avx2.as_mut_ptr());
+                            }
+                        }
+                        for idx in 0..vcount * 3 {
+                            assert_eq!(
+                                out_avx2[idx].to_bits(),
+                                out_scalar[idx].to_bits(),
+                                "mismatch swizzle={swizzle} stride={stride} vcount={vcount} idx={idx}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
