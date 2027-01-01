@@ -109,6 +109,7 @@ impl Side {
     /// last holder (this, or the last execution still running) gives the
     /// arena and the textures back.
     pub(super) fn discard(&mut self) {
+        crate::desc_ring_hook::flush_tls();
         self.note_binds();
         self.flush_counts();
         self.res_flush();
@@ -422,6 +423,7 @@ impl Side {
 
     /// `Close`: the recording becomes a `Recorded` (or the list's error).
     pub(crate) fn close(&mut self) {
+        crate::desc_ring_hook::flush_tls();
         let _t = RecTimer(1, std::time::Instant::now());
         if barrier_list_fast() && self.only_barriers() {
             return self.close_barriers();

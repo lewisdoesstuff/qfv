@@ -34,6 +34,14 @@
 //!   effective VRAM GPUs, auto-OFF on `<= 10 GB` / tight-VRAM GPUs): live
 //!   decommit of `finals::placed` geometry/metadata pages (strict whole-4 KiB
 //!   ownership via `exclusive_range_unit_mask`, paused when VRAM fill >= 92%).
+//! - `VICTORY_HYBRID_SWEEP_INTERVAL_MS=<ms>` (default `150`; drops to `25` ms
+//!   automatically when free physical RAM < 4 GiB): post-upload decommit sweep
+//!   cadence (throttles all-core `VirtualFree(MEM_DECOMMIT)` IPI TLB shootdowns
+//!   and widens coalesced batches).
+//! - `VICTORY_HYBRID_GEOM_FINALS_GRACE_MS=<ms>` (default `3000`; `=0` off;
+//!   auto-`0` when free physical RAM < 4 GiB): post-upload grace period before
+//!   `finals` host `MEM_DECOMMIT` (`2x` cooldown after a VEH rehydration) to
+//!   eliminate hot decommit <-> VEH fault ping-pong.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -74,9 +82,18 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const HYDRATE_SHARDS: usize = 64;
 const SLOTS_64K_WORDS: usize = PAGES_64K_PER_SLAB / 64; // 256 (2 KiB/slab)
-const SWEEP_BATCH: usize = 512;
-const MAX_COALESCE_DECOMMIT_RUN: usize = 128;
-const SWEEP_INTERVAL_MS: u64 = 10;
+const SWEEP_BATCH: usize = 2048;
+const MAX_COALESCE_DECOMMIT_RUN: usize = 512;
+const DEFAULT_SWEEP_INTERVAL_MS: u64 = 150;
+const LOW_RAM_SWEEP_INTERVAL_MS: u64 = 25;
+const MAX_SWEEP_INTERVAL_MS: u64 = 10_000;
+const DEFAULT_FINALS_GRACE_MS: u32 = 3_000;
+const MAX_FINALS_GRACE_MS: u32 = 60_000;
+const MEM_PRESSURE_CHECK_INTERVAL_MS: u64 = 250;
+/// High bit of `Slab::finals_grace_stamp` marking a page that was VEH-rehydrated
+/// at least once since allocation (receives a `2x` cooldown before re-decommit).
+const REHYDRATE_GRACE_FLAG: u32 = 1u32 << 31;
+const GRACE_STAMP_MASK: u32 = !REHYDRATE_GRACE_FLAG;
 const TRIM_INTERVAL_MS: u64 = 250;
 const MIN_CACHE_MB: usize = 64;
 const MAX_CACHE_MB: usize = 2048;
@@ -137,16 +154,174 @@ static GEOM_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static GEOM_FREES: AtomicU64 = AtomicU64::new(0);
 static GEOM_FREE_MISS: AtomicU64 = AtomicU64::new(0);
 static GEOM_DIRTY_SKIP: AtomicU64 = AtomicU64::new(0);
+static GEOM_GRACE_SKIP: AtomicU64 = AtomicU64::new(0);
 static GEOM_TAIL_TRIMS: AtomicU64 = AtomicU64::new(0);
 static GEOM_VA_COMMITS: AtomicU64 = AtomicU64::new(0);
 static GEOM_VA_DECOMMITS: AtomicU64 = AtomicU64::new(0);
 static GEOM_TEX_MARKED: AtomicU64 = AtomicU64::new(0);
 static FREE_COMMITTED_PAGES: AtomicU64 = AtomicU64::new(0);
 static EFFECTIVE_CACHE_CAP_PAGES: AtomicU64 = AtomicU64::new(u64::MAX);
+static CACHED_AVAIL_PHYS: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_MEM_CHECK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 static START: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn now_ms_u64() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Compact 31-bit non-zero monotonic timestamp in milliseconds (`1..=0x7FFF_FFFF`),
+/// leaving bit 31 free for [`REHYDRATE_GRACE_FLAG`] and `0` as the unstamped sentinel.
+#[inline]
+fn stamp_from_elapsed_ms(elapsed_ms: u64) -> u32 {
+    ((elapsed_ms % (GRACE_STAMP_MASK as u64 - 1)) as u32) + 1
+}
+
+#[inline]
+fn stamp_now_ms() -> u32 {
+    stamp_from_elapsed_ms(now_ms_u64())
+}
+
+#[inline]
+fn pack_grace_stamp(now_stamp: u32, rehydrated: bool) -> u32 {
+    let t = (now_stamp & GRACE_STAMP_MASK).max(1);
+    if rehydrated {
+        t | REHYDRATE_GRACE_FLAG
+    } else {
+        t
+    }
+}
+
+/// Stamps `slot` with `now_stamp`, setting `REHYDRATE_GRACE_FLAG` if `rehydrated`
+/// is true or preserving it if the page was previously VEH-rehydrated.
+#[inline]
+fn stamp_finals_grace_slot(slot: &AtomicU32, now_stamp: u32, rehydrated: bool) {
+    let prev = slot.load(Ordering::Acquire);
+    let keep_rehydrated = rehydrated || (prev & REHYDRATE_GRACE_FLAG) != 0;
+    slot.store(
+        pack_grace_stamp(now_stamp, keep_rehydrated),
+        Ordering::Release,
+    );
+}
+
+/// Returns `true` if a `finals` page carrying `packed` is still inside its
+/// post-upload grace period (`grace_ms`, or `2 * grace_ms` when VEH-rehydrated).
+#[inline]
+fn is_in_finals_grace(packed: u32, now_stamp: u32, grace_ms: u32) -> bool {
+    if grace_ms == 0 || packed == 0 {
+        return false;
+    }
+    let stamp = packed & GRACE_STAMP_MASK;
+    if stamp == 0 {
+        return false;
+    }
+    let need = if (packed & REHYDRATE_GRACE_FLAG) != 0 {
+        grace_ms.saturating_mul(2)
+    } else {
+        grace_ms
+    };
+    let now = now_stamp & GRACE_STAMP_MASK;
+    let delta = now.wrapping_sub(stamp) & GRACE_STAMP_MASK;
+    // Treat negative wraparound (e.g. slight cross-thread race where `stamp` is
+    // 1 ms ahead of `now`) as 0 elapsed ms (still in grace).
+    let elapsed = if delta >= (1u32 << 30) { 0 } else { delta };
+    elapsed < need
+}
+
+fn parse_sweep_interval_ms(env: Option<&str>) -> u64 {
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        None => DEFAULT_SWEEP_INTERVAL_MS,
+        Some(v) if is_off(v) => 0,
+        Some(v) => v
+            .parse::<u64>()
+            .unwrap_or(DEFAULT_SWEEP_INTERVAL_MS)
+            .min(MAX_SWEEP_INTERVAL_MS),
+    }
+}
+
+fn sweep_interval_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = parse_sweep_interval_ms(
+            std::env::var("VICTORY_HYBRID_SWEEP_INTERVAL_MS")
+                .ok()
+                .as_deref(),
+        );
+        tracing::info!(
+            sweep_interval_ms = ms,
+            low_ram_sweep_interval_ms = ms.min(LOW_RAM_SWEEP_INTERVAL_MS),
+            sweep_batch = SWEEP_BATCH,
+            max_coalesce_run = MAX_COALESCE_DECOMMIT_RUN,
+            "hybrid_geom: decommit sweep cadence configured (VICTORY_HYBRID_SWEEP_INTERVAL_MS)"
+        );
+        ms
+    })
+}
+
+#[inline]
+fn effective_sweep_interval_ms(base_ms: u64, avail_phys: u64) -> u64 {
+    if avail_phys < LOW_FREE_BYTES {
+        base_ms.min(LOW_RAM_SWEEP_INTERVAL_MS)
+    } else {
+        base_ms
+    }
+}
+
+fn parse_finals_grace_ms(env: Option<&str>) -> u32 {
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        None => DEFAULT_FINALS_GRACE_MS,
+        Some(v) if is_off(v) => 0,
+        Some(v) => v
+            .parse::<u32>()
+            .unwrap_or(DEFAULT_FINALS_GRACE_MS)
+            .min(MAX_FINALS_GRACE_MS),
+    }
+}
+
+fn finals_grace_ms() -> u32 {
+    static MS: OnceLock<u32> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = parse_finals_grace_ms(
+            std::env::var("VICTORY_HYBRID_GEOM_FINALS_GRACE_MS")
+                .ok()
+                .as_deref(),
+        );
+        tracing::info!(
+            finals_grace_ms = ms,
+            rehydrate_cooldown_ms = ms.saturating_mul(2),
+            "hybrid_geom: finals post-upload grace period configured (VICTORY_HYBRID_GEOM_FINALS_GRACE_MS=0: off)"
+        );
+        ms
+    })
+}
+
+#[inline]
+fn effective_finals_grace_ms(base_ms: u32, avail_phys: u64) -> u32 {
+    if avail_phys < LOW_FREE_BYTES {
+        0
+    } else {
+        base_ms
+    }
+}
+
+/// Refreshes [`CACHED_AVAIL_PHYS`] at most every [`MEM_PRESSURE_CHECK_INTERVAL_MS`]
+/// so hot `alloc`/`free` paths never pay a `GlobalMemoryStatusEx` syscall.
+fn refresh_avail_phys(now_ms: u64) -> u64 {
+    let last = LAST_MEM_CHECK_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) >= MEM_PRESSURE_CHECK_INTERVAL_MS
+        && LAST_MEM_CHECK_MS
+            .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        && let Some((avail, _)) = phys_memory()
+    {
+        CACHED_AVAIL_PHYS.store(avail, Ordering::Relaxed);
+        return avail;
+    }
+    CACHED_AVAIL_PHYS.load(Ordering::Relaxed)
+}
 
 fn is_off(v: &str) -> bool {
     ["0", "off", "false", "no"]
@@ -206,6 +381,8 @@ fn adjust_effective_cache_cap(max_cap: u64) -> u64 {
     let Some((avail, _)) = phys_memory() else {
         return cur;
     };
+    CACHED_AVAIL_PHYS.store(avail, Ordering::Relaxed);
+    LAST_MEM_CHECK_MS.store(now_ms_u64(), Ordering::Relaxed);
     if avail < LOW_FREE_BYTES && cur > min_cap {
         let deficit_pages = (LOW_FREE_BYTES - avail) / PAGE_64K as u64;
         let drop_pages = deficit_pages.max(TRIM_STEP_PAGES);
@@ -852,6 +1029,10 @@ struct Slab {
     /// (`VirtualAlloc(MEM_COMMIT)` succeeded and `VirtualFree(MEM_DECOMMIT)`
     /// has not started). Checked by `page_bytes_ptr` under `DECOMMIT_LOCK`.
     os_committed_64k: Box<[AtomicBool]>,
+    /// Packed monotonic timestamp (`1..=0x7FFF_FFFF` ms, `0` = unstamped) plus
+    /// [`REHYDRATE_GRACE_FLAG`] in bit 31 recording when a `finals` page became
+    /// eligible for host `MEM_DECOMMIT` or was last VEH-rehydrated.
+    finals_grace_stamp: Box<[AtomicU32]>,
 }
 
 impl Slab {
@@ -892,6 +1073,10 @@ impl Slab {
                 .map(|_| AtomicBool::new(false))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            finals_grace_stamp: (0..PAGES_64K_PER_SLAB)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
         }
     }
 
@@ -901,6 +1086,7 @@ impl Slab {
     #[inline]
     fn invalidate_final_page(&self, p64: usize, new_state: u8) {
         self.final_64k[p64].store(new_state, Ordering::Release);
+        self.finals_grace_stamp[p64].store(0, Ordering::Release);
         self.final_gen_64k[p64].fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -1047,6 +1233,7 @@ fn maybe_log_stats() {
         class_b_geom_frees = GEOM_FREES.load(Ordering::Relaxed),
         class_b_geom_free_miss = GEOM_FREE_MISS.load(Ordering::Relaxed),
         class_b_geom_dirty_skip = GEOM_DIRTY_SKIP.load(Ordering::Relaxed),
+        class_b_geom_grace_skip = GEOM_GRACE_SKIP.load(Ordering::Relaxed),
         class_b_geom_tail_trims = GEOM_TAIL_TRIMS.load(Ordering::Relaxed),
         class_b_geom_va_commits = GEOM_VA_COMMITS.load(Ordering::Relaxed),
         class_b_geom_va_decommits = GEOM_VA_DECOMMITS.load(Ordering::Relaxed),
@@ -1159,6 +1346,7 @@ pub(crate) fn on_final_placed(chunks: &[(u64, u64)]) {
         return;
     }
     let queue_decommit = decommit_enabled() && finals_decommit_enabled();
+    let now_stamp = stamp_now_ms();
     let mut queued = Vec::new();
     for &(at, size) in chunks {
         if size == 0 {
@@ -1186,6 +1374,11 @@ pub(crate) fn on_final_placed(chunks: &[(u64, u64)]) {
                             Ordering::Relaxed,
                         );
                         if queue_decommit && slab.final_64k[p64].load(Ordering::Acquire) == 1 {
+                            stamp_finals_grace_slot(
+                                &slab.finals_grace_stamp[p64],
+                                now_stamp,
+                                false,
+                            );
                             queued.push(SweepEntry {
                                 page,
                                 ready_epoch: None,
@@ -1258,6 +1451,7 @@ pub(crate) fn decommit_range(addr: u64, bytes: u64) -> bool {
     // submission (which carries the upload) without stalling when compute/copy
     // queues are idle.
     let ready_ep = victory_gpu::vk_submitted_epoch().map(|e| [e[0].saturating_add(1), e[1], e[2]]);
+    let now_stamp = stamp_now_ms();
     let mut any = false;
     let mut queued = Vec::new();
     let mut p = addr & !(PAGE_64K as u64 - 1);
@@ -1270,10 +1464,13 @@ pub(crate) fn decommit_range(addr: u64, bytes: u64) -> bool {
             if mask != 0 {
                 let tex_ready = slab.tex_ready_4k_mask[p64].fetch_or(mask, Ordering::AcqRel) | mask;
                 let ready = slab.ready_4k_mask[p64].fetch_or(mask, Ordering::AcqRel) | mask;
-                let all_ready = {
+                let (tex_all, all_ready) = {
                     let a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
-                    a.page_all_ready(p64, tex_ready)
-                        || (finals_decommit_enabled() && a.page_all_ready(p64, ready))
+                    let t = a.page_all_ready(p64, tex_ready);
+                    (
+                        t,
+                        t || (finals_decommit_enabled() && a.page_all_ready(p64, ready)),
+                    )
                 };
                 if all_ready && slab.decommitted_4k[p64].load(Ordering::Acquire) == 0 {
                     let _ = slab.final_64k[p64].compare_exchange(
@@ -1283,6 +1480,13 @@ pub(crate) fn decommit_range(addr: u64, bytes: u64) -> bool {
                         Ordering::Relaxed,
                     );
                     if slab.final_64k[p64].load(Ordering::Acquire) == 1 {
+                        if !tex_all {
+                            stamp_finals_grace_slot(
+                                &slab.finals_grace_stamp[p64],
+                                now_stamp,
+                                false,
+                            );
+                        }
                         queued.push(SweepEntry {
                             page,
                             ready_epoch: ready_ep,
@@ -1306,7 +1510,7 @@ pub(crate) fn decommit_range(addr: u64, bytes: u64) -> bool {
     any
 }
 
-fn try_decommit_page(page: PhysPage) -> bool {
+fn try_decommit_page(page: PhysPage, now_stamp: u32, effective_grace: u32) -> bool {
     let Some(slab) = slab_of(page.section) else {
         return false;
     };
@@ -1326,6 +1530,13 @@ fn try_decommit_page(page: PhysPage) -> bool {
     };
     if !is_tex_only {
         if !finals_decommit_enabled() || victory_gpu::vk_vram_pressure_high() {
+            return false;
+        }
+        if is_in_finals_grace(
+            slab.finals_grace_stamp[p64].load(Ordering::Acquire),
+            now_stamp,
+            effective_grace,
+        ) {
             return false;
         }
         // Opt-in `finals` mode: require page resident AND CLEAN in `victory-mem`.
@@ -1358,6 +1569,11 @@ fn try_decommit_page(page: PhysPage) -> bool {
             slab.decommitted_4k[p64].store(0xFFFF, Ordering::Release);
             1
         } else if finals_decommit_enabled()
+            && !is_in_finals_grace(
+                slab.finals_grace_stamp[p64].load(Ordering::Acquire),
+                now_stamp,
+                effective_grace,
+            )
             && alloc.page_all_ready(p64, slab.ready_4k_mask[p64].load(Ordering::Acquire))
         {
             slab.decommitted_kind[p64].store(2, Ordering::Release);
@@ -1544,7 +1760,12 @@ fn group_contiguous_decommit_runs(
 /// `slab.alloc`, re-verifies sparse VRAM backing for `finals` (`kind == 2`)
 /// pages, and issues ONE `VirtualFree(MEM_DECOMMIT)` per contiguous marked
 /// sub-run under `DECOMMIT_LOCK.write()` -> `PROTECT_DECOMMIT_LOCK.write()`.
-fn try_decommit_run(run: &DecommitRun, eng: &victory_mem::Engine) -> usize {
+fn try_decommit_run(
+    run: &DecommitRun,
+    eng: &victory_mem::Engine,
+    now_stamp: u32,
+    effective_grace: u32,
+) -> usize {
     let Some(slab) = slab_of(run.section) else {
         return 0;
     };
@@ -1593,6 +1814,11 @@ fn try_decommit_run(run: &DecommitRun, eng: &victory_mem::Engine) -> usize {
                 marked[i] = 1;
             } else if want_kind == 2
                 && finals_ok
+                && !is_in_finals_grace(
+                    slab.finals_grace_stamp[p64].load(Ordering::Acquire),
+                    now_stamp,
+                    effective_grace,
+                )
                 && alloc.page_all_ready(p64, slab.ready_4k_mask[p64].load(Ordering::Acquire))
             {
                 slab.decommitted_kind[p64].store(2, Ordering::Release);
@@ -1712,10 +1938,11 @@ pub(crate) fn maybe_sweep_decommit() {
     if SLAB_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let start = START.get_or_init(Instant::now);
-    let now_ms = start.elapsed().as_millis() as u64;
+    let now_ms = now_ms_u64();
+    let cached_avail = CACHED_AVAIL_PHYS.load(Ordering::Relaxed);
+    let interval = effective_sweep_interval_ms(sweep_interval_ms(), cached_avail);
     let last = LAST_SWEEP_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(last) < SWEEP_INTERVAL_MS {
+    if now_ms.saturating_sub(last) < interval {
         return;
     }
     if LAST_SWEEP_MS
@@ -1724,6 +1951,9 @@ pub(crate) fn maybe_sweep_decommit() {
     {
         return;
     }
+    let avail_phys = refresh_avail_phys(now_ms);
+    let effective_grace = effective_finals_grace_ms(finals_grace_ms(), avail_phys);
+    let now_stamp = stamp_from_elapsed_ms(now_ms);
     drain_free_decommits();
     if !decommit_enabled() {
         return;
@@ -1747,7 +1977,7 @@ pub(crate) fn maybe_sweep_decommit() {
         return;
     };
     let mut requeue = Vec::new();
-    let mut ready_pages: Vec<PhysPage> = Vec::new();
+    let mut ready_pages: Vec<(PhysPage, [u64; 3])> = Vec::new();
     let cur_epoch = victory_gpu::vk_submitted_epoch();
     let coalesce = coalesce_decommit_enabled();
     let vram_high = victory_gpu::vk_vram_pressure_high();
@@ -1775,9 +2005,27 @@ pub(crate) fn maybe_sweep_decommit() {
             Some(ep) => {
                 if victory_gpu::vk_completed_reached(ep) {
                     if coalesce {
-                        ready_pages.push(entry.page);
+                        ready_pages.push((entry.page, ep));
                     } else {
-                        let _ = try_decommit_page(entry.page);
+                        let is_tex_only = {
+                            let a = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
+                            a.page_all_ready(
+                                p64,
+                                slab.tex_ready_4k_mask[p64].load(Ordering::Acquire),
+                            )
+                        };
+                        if !is_tex_only
+                            && is_in_finals_grace(
+                                slab.finals_grace_stamp[p64].load(Ordering::Acquire),
+                                now_stamp,
+                                effective_grace,
+                            )
+                        {
+                            GEOM_GRACE_SKIP.fetch_add(1, Ordering::Relaxed);
+                            requeue.push(entry);
+                        } else {
+                            let _ = try_decommit_page(entry.page, now_stamp, effective_grace);
+                        }
                     }
                 } else {
                     requeue.push(entry);
@@ -1786,23 +2034,24 @@ pub(crate) fn maybe_sweep_decommit() {
         }
     }
     if !ready_pages.is_empty() {
-        ready_pages.sort_unstable_by_key(|p| (p.section.0, p.page));
-        ready_pages.dedup();
+        ready_pages.sort_unstable_by_key(|&(p, _)| (p.section.0, p.page));
+        ready_pages.dedup_by(|a, b| a.0 == b.0);
         let finals_ok = finals_decommit_enabled() && !vram_high;
         let mut eligible: Vec<(PhysPage, u8)> = Vec::with_capacity(ready_pages.len());
         let mut finals_cands: Vec<PhysPage> = Vec::new();
+        let mut grace_skips = 0u64;
 
         // Batch-classify per slab under one `slab.alloc` acquisition per slab.
         let mut i = 0usize;
         while i < ready_pages.len() {
-            let sec = ready_pages[i].section;
+            let sec = ready_pages[i].0.section;
             let mut j = i + 1;
-            while j < ready_pages.len() && ready_pages[j].section == sec {
+            while j < ready_pages.len() && ready_pages[j].0.section == sec {
                 j += 1;
             }
             if let Some(slab) = slab_of(sec) {
                 let alloc = slab.alloc.lock().unwrap_or_else(|e| e.into_inner());
-                for &page in &ready_pages[i..j] {
+                for &(page, ep) in &ready_pages[i..j] {
                     let p64 = page.page as usize;
                     if slab.final_64k[p64].load(Ordering::Acquire) != 1
                         || slab.decommitted_4k[p64].load(Ordering::Acquire) != 0
@@ -1817,11 +2066,26 @@ pub(crate) fn maybe_sweep_decommit() {
                         && alloc
                             .page_all_ready(p64, slab.ready_4k_mask[p64].load(Ordering::Acquire))
                     {
-                        finals_cands.push(page);
+                        if is_in_finals_grace(
+                            slab.finals_grace_stamp[p64].load(Ordering::Acquire),
+                            now_stamp,
+                            effective_grace,
+                        ) {
+                            grace_skips += 1;
+                            requeue.push(SweepEntry {
+                                page,
+                                ready_epoch: Some(ep),
+                            });
+                        } else {
+                            finals_cands.push(page);
+                        }
                     }
                 }
             }
             i = j;
+        }
+        if grace_skips > 0 {
+            GEOM_GRACE_SKIP.fetch_add(grace_skips, Ordering::Relaxed);
         }
 
         // Batch-validate `finals` candidates against `victory-mem` ONCE per sweep.
@@ -1857,7 +2121,7 @@ pub(crate) fn maybe_sweep_decommit() {
 
         let runs = group_contiguous_decommit_runs(eligible, MAX_COALESCE_DECOMMIT_RUN);
         for run in &runs {
-            let _ = try_decommit_run(run, eng);
+            let _ = try_decommit_run(run, eng, now_stamp, effective_grace);
         }
     }
     if !requeue.is_empty() {
@@ -2219,6 +2483,10 @@ fn rehydrate_page(slab: &'static Slab, page: PhysPage, allow_tex: bool, write: b
             }
             if write {
                 slab.invalidate_final_page(p64, 2);
+            } else if prev_kind == 2 {
+                // Stamp a 2x re-decommit cooldown so hot CPU-read `finals`
+                // pages do not ping-pong between decommit and VEH faults.
+                stamp_finals_grace_slot(&slab.finals_grace_stamp[p64], stamp_now_ms(), true);
             }
             if prev_kind != 1 {
                 GEOM_REHYDRATED.fetch_add(1, Ordering::Relaxed);
@@ -3130,5 +3398,184 @@ mod tests {
                 "shard indices not strictly ascending: {shards:?}"
             );
         }
+    }
+
+    #[test]
+    fn finals_grace_holds_fresh_entries_until_elapsed_and_respects_disable() {
+        let slot = AtomicU32::new(0);
+        let grace = parse_finals_grace_ms(None);
+        assert_eq!(grace, DEFAULT_FINALS_GRACE_MS);
+
+        // Unstamped page is immediately eligible.
+        assert!(!is_in_finals_grace(0, stamp_from_elapsed_ms(10), grace));
+
+        // Freshly marked `finals` page at t = 1000 ms is held back until t = 4000 ms.
+        let t0 = stamp_from_elapsed_ms(1_000);
+        stamp_finals_grace_slot(&slot, t0, false);
+        let packed = slot.load(Ordering::Acquire);
+        assert_eq!(packed & REHYDRATE_GRACE_FLAG, 0);
+        assert!(is_in_finals_grace(
+            packed,
+            stamp_from_elapsed_ms(1_000),
+            grace
+        ));
+        assert!(is_in_finals_grace(
+            packed,
+            stamp_from_elapsed_ms(3_999),
+            grace
+        ));
+        // Slight cross-thread race where `now` lags `stamp` by 1 ms stays in grace.
+        assert!(is_in_finals_grace(
+            packed,
+            stamp_from_elapsed_ms(999),
+            grace
+        ));
+        // Once `grace` ms have elapsed, page is eligible for decommit.
+        assert!(!is_in_finals_grace(
+            packed,
+            stamp_from_elapsed_ms(4_000),
+            grace
+        ));
+        assert!(!is_in_finals_grace(
+            packed,
+            stamp_from_elapsed_ms(10_000),
+            grace
+        ));
+
+        // `VICTORY_HYBRID_GEOM_FINALS_GRACE_MS=0` / `off` disables grace cleanly.
+        assert_eq!(parse_finals_grace_ms(Some("0")), 0);
+        assert_eq!(parse_finals_grace_ms(Some("off")), 0);
+        assert_eq!(parse_finals_grace_ms(Some("false")), 0);
+        assert_eq!(parse_finals_grace_ms(Some("5000")), 5000);
+        assert!(!is_in_finals_grace(
+            packed,
+            stamp_from_elapsed_ms(1_000),
+            parse_finals_grace_ms(Some("0"))
+        ));
+    }
+
+    #[test]
+    fn rehydrated_finals_page_gets_double_cooldown_and_survives_re_place() {
+        let base = 0x7_0000_0000usize;
+        let sec = SectionId(HYBRID_B_SECTION_BASE + MAX_SLABS as u32 - 5);
+        let slab = Slab::new(base, sec);
+        let grace = 3_000u32;
+
+        // Simulate VEH rehydration at t = 5_000 ms -> 2x cooldown (6_000 ms).
+        stamp_finals_grace_slot(
+            &slab.finals_grace_stamp[0],
+            stamp_from_elapsed_ms(5_000),
+            true,
+        );
+        let packed = slab.finals_grace_stamp[0].load(Ordering::Acquire);
+        assert_ne!(packed & REHYDRATE_GRACE_FLAG, 0);
+        assert!(is_in_finals_grace(
+            packed,
+            stamp_from_elapsed_ms(8_000),
+            grace
+        ));
+        assert!(is_in_finals_grace(
+            packed,
+            stamp_from_elapsed_ms(10_999),
+            grace
+        ));
+        assert!(!is_in_finals_grace(
+            packed,
+            stamp_from_elapsed_ms(11_000),
+            grace
+        ));
+
+        // A subsequent `on_final_placed` refresh preserves the rehydrated 2x cooldown.
+        stamp_finals_grace_slot(
+            &slab.finals_grace_stamp[0],
+            stamp_from_elapsed_ms(12_000),
+            false,
+        );
+        let refreshed = slab.finals_grace_stamp[0].load(Ordering::Acquire);
+        assert_ne!(refreshed & REHYDRATE_GRACE_FLAG, 0);
+        assert!(is_in_finals_grace(
+            refreshed,
+            stamp_from_elapsed_ms(17_999),
+            grace
+        ));
+        assert!(!is_in_finals_grace(
+            refreshed,
+            stamp_from_elapsed_ms(18_000),
+            grace
+        ));
+
+        // Page invalidation (free / realloc / release) clears the stamp cleanly.
+        slab.invalidate_final_page(0, 0);
+        assert_eq!(slab.finals_grace_stamp[0].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn sweep_interval_and_grace_adapt_under_low_free_ram() {
+        assert_eq!(parse_sweep_interval_ms(None), DEFAULT_SWEEP_INTERVAL_MS);
+        assert_eq!(parse_sweep_interval_ms(Some("0")), 0);
+        assert_eq!(parse_sweep_interval_ms(Some("200")), 200);
+
+        // Plenty of free RAM (>= 4 GiB): keep throttled cadence and full grace.
+        assert_eq!(
+            effective_sweep_interval_ms(DEFAULT_SWEEP_INTERVAL_MS, 7 * GIB),
+            DEFAULT_SWEEP_INTERVAL_MS
+        );
+        assert_eq!(
+            effective_finals_grace_ms(DEFAULT_FINALS_GRACE_MS, 7 * GIB),
+            DEFAULT_FINALS_GRACE_MS
+        );
+
+        // Tight free RAM (< 4 GiB): drop sweep interval to 25 ms and grace to 0 ms.
+        assert_eq!(
+            effective_sweep_interval_ms(DEFAULT_SWEEP_INTERVAL_MS, 3 * GIB),
+            LOW_RAM_SWEEP_INTERVAL_MS
+        );
+        assert_eq!(
+            effective_sweep_interval_ms(10, 3 * GIB),
+            10,
+            "explicit lower interval must not be raised under low RAM"
+        );
+        assert_eq!(
+            effective_finals_grace_ms(DEFAULT_FINALS_GRACE_MS, 3 * GIB),
+            0
+        );
+    }
+
+    #[test]
+    fn coalesced_decommit_runs_widen_up_to_512_pages() {
+        assert_eq!(MAX_COALESCE_DECOMMIT_RUN, 512);
+        assert_eq!(SWEEP_BATCH, 2048);
+        let s0 = SectionId(HYBRID_B_SECTION_BASE);
+        let pages: Vec<(PhysPage, u8)> = (0..512u32)
+            .map(|i| {
+                (
+                    PhysPage {
+                        section: s0,
+                        page: i,
+                    },
+                    2,
+                )
+            })
+            .collect();
+        let runs = group_contiguous_decommit_runs(pages, MAX_COALESCE_DECOMMIT_RUN);
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].start_p64, runs[0].kinds.len()), (0, 512));
+
+        // 513 contiguous pages split cleanly into [512, 1].
+        let pages_513: Vec<(PhysPage, u8)> = (0..513u32)
+            .map(|i| {
+                (
+                    PhysPage {
+                        section: s0,
+                        page: i,
+                    },
+                    2,
+                )
+            })
+            .collect();
+        let split = group_contiguous_decommit_runs(pages_513, MAX_COALESCE_DECOMMIT_RUN);
+        assert_eq!(split.len(), 2);
+        assert_eq!((split[0].start_p64, split[0].kinds.len()), (0, 512));
+        assert_eq!((split[1].start_p64, split[1].kinds.len()), (512, 1));
     }
 }

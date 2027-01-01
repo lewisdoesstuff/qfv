@@ -67,7 +67,9 @@ pub const MEMO_BYTES: usize = 256;
 #[derive(Clone)]
 pub struct PushMemo {
     layout: Option<vk::PipelineLayout>,
-    len: u16,
+    /// How many prefix bytes of `self.bytes` are known to match what is
+    /// currently on the command buffer for `self.layout`.
+    valid_len: u16,
     bytes: [u8; MEMO_BYTES],
 }
 
@@ -75,7 +77,7 @@ impl Default for PushMemo {
     fn default() -> Self {
         Self {
             layout: None,
-            len: 0,
+            valid_len: 0,
             bytes: [0; MEMO_BYTES],
         }
     }
@@ -86,17 +88,18 @@ impl PushMemo {
     #[inline]
     pub fn forget(&mut self) {
         self.layout = None;
+        self.valid_len = 0;
     }
 
     /// The block `bytes` was just pushed with `layout`.
     #[inline]
     pub fn hold(&mut self, layout: vk::PipelineLayout, bytes: &[u8]) {
         if bytes.len() > MEMO_BYTES {
-            self.layout = None;
+            self.forget();
             return;
         }
         self.bytes[..bytes.len()].copy_from_slice(bytes);
-        self.len = bytes.len() as u16;
+        self.valid_len = bytes.len() as u16;
         self.layout = Some(layout);
     }
 
@@ -104,28 +107,36 @@ impl PushMemo {
     #[inline]
     pub fn holds(&self, layout: vk::PipelineLayout, bytes: &[u8]) -> bool {
         self.layout == Some(layout)
-            && usize::from(self.len) == bytes.len()
+            && usize::from(self.valid_len) == bytes.len()
             && self.bytes[..bytes.len()] == *bytes
     }
 
-    /// Wave H2d + Wave H14d: when the memo holds a block of the same `layout`
-    /// and length (4-byte aligned), returns `Some((lo, hi))` covering all
-    /// 4-byte-aligned differing words (`lo == hi` means identical: skip the
-    /// push), scanning 8 bytes (`u64`) at a time before narrowing to 4-byte
-    /// boundaries. Returns `None` when a full push is required.
+    /// Wave H2d + Wave H14d + valid-length prefix tracking: when the memo
+    /// holds a valid prefix under the same `layout` (and `bytes` is 4-byte
+    /// aligned within `MEMO_BYTES`), returns `Some((lo, hi))` covering all
+    /// 4-byte-aligned differing words in `[0..min(valid_len, bytes.len())]`
+    /// plus any newly valid suffix `[valid_len..bytes.len()]` (`lo == hi`
+    /// means identical: skip the push). Scans 8 bytes (`u64`) at a time before
+    /// narrowing to 4-byte boundaries. Returns `None` when a full push is
+    /// required.
     #[inline]
     pub fn diff(&self, layout: vk::PipelineLayout, bytes: &[u8]) -> Option<(usize, usize)> {
-        if self.layout != Some(layout)
-            || usize::from(self.len) != bytes.len()
-            || !bytes.len().is_multiple_of(4)
-        {
+        let valid = usize::from(self.valid_len);
+        let n = bytes.len();
+        if self.layout != Some(layout) || valid == 0 || n > MEMO_BYTES || !n.is_multiple_of(4) {
             return None;
         }
-        let n = bytes.len();
-        let prev = &self.bytes[..n];
+        if n == 0 {
+            return Some((0, 0));
+        }
+        let known = (valid & !3).min(n);
+        if known == 0 {
+            return None;
+        }
+        let prev = &self.bytes[..known];
         let mut first = 0usize;
-        while first + 8 <= n {
-            // SAFETY: `first + 8 <= n == prev.len() == bytes.len()`.
+        while first + 8 <= known {
+            // SAFETY: `first + 8 <= known <= n` and `known <= valid <= MEMO_BYTES`.
             let a = unsafe { prev.as_ptr().add(first).cast::<u64>().read_unaligned() };
             let b = unsafe { bytes.as_ptr().add(first).cast::<u64>().read_unaligned() };
             if a != b {
@@ -136,13 +147,18 @@ impl PushMemo {
             }
             first += 8;
         }
-        if first + 4 <= n && first + 8 > n {
-            // SAFETY: `first + 4 <= n`.
+        if first == (known & !7) && first + 4 <= known {
+            // SAFETY: `first + 4 <= known <= n` and `known <= valid <= MEMO_BYTES`.
             let a = unsafe { prev.as_ptr().add(first).cast::<u32>().read_unaligned() };
             let b = unsafe { bytes.as_ptr().add(first).cast::<u32>().read_unaligned() };
             if a == b {
                 first += 4;
             }
+        }
+        // If `bytes` extends past `known`, the newly valid tail `[known..n]`
+        // must be pushed regardless of whether `[0..known]` matched.
+        if n > known {
+            return Some((first, n));
         }
         if first >= n {
             return Some((0, 0));
@@ -150,7 +166,7 @@ impl PushMemo {
         let mut hi = n;
         while hi >= first + 8 {
             let off = hi - 8;
-            // SAFETY: `off + 8 <= n`.
+            // SAFETY: `off + 8 <= n == known <= MEMO_BYTES`.
             let a = unsafe { prev.as_ptr().add(off).cast::<u64>().read_unaligned() };
             let b = unsafe { bytes.as_ptr().add(off).cast::<u64>().read_unaligned() };
             if a != b {
@@ -168,19 +184,23 @@ impl PushMemo {
         Some((first, hi))
     }
 
-    /// The held block, to change as it is pushed, if it is one of `len` bytes
-    /// pushed with `layout`.
+    /// The held prefix `[..len]`, to change as it is pushed, if at least `len`
+    /// bytes are known to match the command buffer under `layout`.
     #[inline]
     pub(super) fn held(&mut self, layout: vk::PipelineLayout, len: usize) -> Option<&mut [u8]> {
-        let ok = self.layout == Some(layout) && usize::from(self.len) == len;
+        let ok = self.layout == Some(layout) && len <= usize::from(self.valid_len);
         ok.then(|| &mut self.bytes[..len])
     }
 
     /// Updates the memo slice `[offset..offset + bytes.len()]` after a partial
-    /// push under the same layout.
+    /// push under the same layout, extending `valid_len` when contiguous.
     #[inline]
     pub fn patch(&mut self, offset: usize, bytes: &[u8]) {
-        self.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+        let end = offset + bytes.len();
+        self.bytes[offset..end].copy_from_slice(bytes);
+        if offset <= usize::from(self.valid_len) {
+            self.valid_len = self.valid_len.max(end as u16);
+        }
     }
 }
 
@@ -394,5 +414,124 @@ mod tests {
         if std::env::var_os("VICTORY_VK_W35_OPT").is_none() {
             assert!(env_on());
         }
+    }
+
+    #[test]
+    fn vk_cpu_w35_push_memo_valid_len_shrink_and_grow() {
+        let mut m = PushMemo::default();
+        let l1 = layout(1);
+        let l2 = layout(2);
+
+        // Hold 128B under l1; a shorter 96B block with matching prefix skips completely,
+        // preserves valid_len == 128, and allows `held(l1, 96)`.
+        let mut big = [0u8; 128];
+        for (i, b) in big.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+        }
+        m.hold(l1, &big);
+        assert_eq!(m.valid_len, 128);
+        assert_eq!(m.diff(l1, &big[..96]), Some((0, 0)));
+        assert_eq!(m.valid_len, 128);
+        assert!(m.held(l1, 96).is_some());
+        assert!(m.held(l1, 128).is_some());
+        assert!(m.held(l1, 132).is_none());
+        assert!(m.held(l2, 96).is_none());
+
+        // Patching inside 96B keeps bytes 96..128 valid.
+        let mut short = [0u8; 96];
+        short.copy_from_slice(&big[..96]);
+        short[32] ^= 0x55;
+        assert_eq!(m.diff(l1, &short), Some((32, 36)));
+        m.patch(32, &short[32..36]);
+        assert_eq!(m.valid_len, 128);
+        big[32] = short[32];
+        assert_eq!(m.diff(l1, &big), Some((0, 0)));
+
+        // Growing from 96B to 128B with matching prefix pushes only [96..128]
+        // and extends valid_len to 128.
+        m.hold(l1, &short);
+        assert_eq!(m.valid_len, 96);
+        assert!(m.held(l1, 128).is_none());
+        assert_eq!(m.diff(l1, &big), Some((96, 128)));
+        m.patch(96, &big[96..128]);
+        assert_eq!(m.valid_len, 128);
+        assert_eq!(m.diff(l1, &big), Some((0, 0)));
+        assert!(m.held(l1, 128).is_some());
+
+        // Growing from 96B to 128B when a byte at 48 also differs pushes [48..128].
+        m.hold(l1, &short);
+        let mut big2 = big;
+        big2[48] ^= 0xAA;
+        assert_eq!(m.diff(l1, &big2), Some((48, 128)));
+        m.patch(48, &big2[48..128]);
+        assert_eq!(m.valid_len, 128);
+        assert_eq!(m.diff(l1, &big2), Some((0, 0)));
+
+        // Odd 4-byte multiples (12B -> 20B -> 12B) exercise the 4-byte tail path.
+        let a12 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        m.hold(l2, &a12);
+        let mut b20 = [0u8; 20];
+        b20[..12].copy_from_slice(&a12);
+        b20[12..20].copy_from_slice(&[21, 22, 23, 24, 25, 26, 27, 28]);
+        assert_eq!(m.diff(l2, &b20), Some((12, 20)));
+        m.patch(12, &b20[12..20]);
+        assert_eq!(m.valid_len, 20);
+        assert_eq!(m.diff(l2, &b20), Some((0, 0)));
+        let mut c12 = a12;
+        c12[8] = 99;
+        assert_eq!(m.diff(l2, &c12), Some((8, 12)));
+        m.patch(8, &c12[8..12]);
+        assert_eq!(m.valid_len, 20);
+        assert_eq!(m.diff(l2, &c12), Some((0, 0)));
+    }
+
+    #[test]
+    fn vk_cpu_w35_valid_len_diff_and_patch_matches_cb() {
+        let mut r = Rng(0xC0DE_0035_A1B2_C3D4);
+        let sizes = [4usize, 12, 16, 20, 32, 64, 96, 128, 256];
+        let mut cb = [0u8; MEMO_BYTES];
+        let mut cb_layout: Option<vk::PipelineLayout> = None;
+        let mut memo = PushMemo::default();
+        let mut partial_hits = 0u64;
+        let mut skips = 0u64;
+        for _ in 0..2000 {
+            if r.below(32) == 0 {
+                memo.forget();
+                cb.fill(0xEE);
+                cb_layout = None;
+                continue;
+            }
+            let l = layout(1 + r.below(2));
+            let size = sizes[r.below(sizes.len() as u64) as usize];
+            let mut block = vec![0u8; size];
+            // Mutate only a few words from the current cb so partial diffs trigger often.
+            if cb_layout == Some(l) {
+                block.copy_from_slice(&cb[..size]);
+            }
+            for _ in 0..r.below(3) {
+                let word = (r.below((size / 4) as u64) as usize) * 4;
+                let val = (r.below(8) as u32).to_le_bytes();
+                block[word..word + 4].copy_from_slice(&val);
+            }
+            if let Some((lo, hi)) = memo.diff(l, &block) {
+                assert_eq!(cb_layout, Some(l));
+                assert!(lo % 4 == 0 && hi % 4 == 0 && lo <= hi && hi <= size);
+                if lo == hi {
+                    skips += 1;
+                } else {
+                    cb[lo..hi].copy_from_slice(&block[lo..hi]);
+                    memo.patch(lo, &block[lo..hi]);
+                    partial_hits += 1;
+                }
+            } else {
+                cb[..size].copy_from_slice(&block);
+                cb_layout = Some(l);
+                memo.hold(l, &block);
+            }
+            assert_eq!(&cb[..size], &block[..]);
+            assert_eq!(memo.held(l, size).as_deref(), Some(&block[..]));
+        }
+        assert!(skips > 50, "skips={skips}");
+        assert!(partial_hits > 200, "partial_hits={partial_hits}");
     }
 }

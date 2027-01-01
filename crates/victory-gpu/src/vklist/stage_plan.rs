@@ -79,6 +79,9 @@ struct View {
 pub(crate) struct StagePlan {
     /// [`stage_roots`] of the stage.
     pub(super) roots: u64,
+    /// Bit `i` (`i < words`): word `i` is not written by any `Run` in
+    /// `run[..runs]`, so in-place writes zero it when non-zero.
+    uncovered_mask: u64,
     /// How many of each there are.
     words: u8,
     runs: u8,
@@ -129,6 +132,7 @@ impl StagePlan {
     pub(super) fn empty_for_test() -> StagePlan {
         StagePlan {
             roots: 0,
+            uncovered_mask: 0,
             words: 0,
             runs: 0,
             views: 0,
@@ -170,8 +174,33 @@ impl StagePlan {
         if words > WORDS || facts.views.len() > VIEWS {
             return None;
         }
+        let mut covered = 0u64;
+        for r in &runs {
+            let at = usize::from(r.at);
+            let len = usize::from(r.len);
+            if at + len > words {
+                return None;
+            }
+            let run_mask = if len == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << len) - 1) << at
+            };
+            // Overlapping runs would need a pre-zero pass to match `words()`;
+            // real shaders assign each user-data dword once.
+            if covered & run_mask != 0 {
+                return None;
+            }
+            covered |= run_mask;
+        }
+        let all_mask = if words == 64 {
+            u64::MAX
+        } else {
+            (1u64 << words) - 1
+        };
         let mut plan = StagePlan {
             roots: facts.roots?,
+            uncovered_mask: all_mask & !covered,
             words: words as u8,
             runs: runs.len() as u8,
             views: facts.views.len() as u8,
@@ -201,10 +230,7 @@ impl StagePlan {
             };
         }
         plan.run[..runs.len()].copy_from_slice(&runs);
-        plan.run[..runs.len()]
-            .iter()
-            .all(|r| usize::from(r.at) + usize::from(r.len) <= words)
-            .then_some(plan)
+        Some(plan)
     }
 
     /// Whether the plan's view indices and word count are those of `layout`.
@@ -223,6 +249,7 @@ impl StagePlan {
 
     /// The stage's user-data words from `roots`, into `out` (as
     /// [`user_words_into`] gives them). `heap_start` and `buffer_address` as there.
+    #[cfg(test)]
     #[inline]
     pub(super) fn words(
         &self,
@@ -276,6 +303,121 @@ impl StagePlan {
             }
         }
     }
+
+    /// Writes the stage's user-data words directly into `dst` (at least
+    /// `self.words` elements) with inline dirty detection, eliminating the
+    /// intermediate `Side::words` buffer copy/compare.
+    ///
+    /// Returns `(dirty, unset, outside, no_address)` where `dirty` is true iff
+    /// any word in `dst[..self.words]` changed.
+    #[inline]
+    pub(super) fn write_into(
+        &self,
+        dst: &mut [u32],
+        roots: &[Root],
+        heap_start: impl Fn(u64) -> Option<u64>,
+        buffer_address: impl Fn(u64) -> Option<u64>,
+    ) -> (bool, u32, u32, u32) {
+        let mut dirty = false;
+        let mut unset = 0u32;
+        let mut outside = 0u32;
+        let mut no_address = 0u32;
+
+        // Zero any word indices in `0..self.words` not written by any `Run`.
+        let mut unc = self.uncovered_mask;
+        while unc != 0 {
+            let idx = unc.trailing_zeros() as usize;
+            unc &= unc - 1;
+            if let Some(slot) = dst.get_mut(idx)
+                && *slot != 0
+            {
+                *slot = 0;
+                dirty = true;
+            }
+        }
+
+        for r in &self.run[..usize::from(self.runs).min(RUNS)] {
+            let root = roots.get(usize::from(r.slot));
+            let at = usize::from(r.at);
+            let Some(to) = dst.get_mut(at..at + usize::from(r.len)) else {
+                continue;
+            };
+            match (r.from, root) {
+                (From::Constants, Some(Root::Constants(c))) => {
+                    let from = c.get(r.dword as usize..).unwrap_or_default();
+                    let n = to.len().min(from.len());
+                    if to[..n] != from[..n] {
+                        to[..n].copy_from_slice(&from[..n]);
+                        dirty = true;
+                    }
+                    // Past the constants that are set: 0, matching `out.clear`.
+                    for w in &mut to[n..] {
+                        if *w != 0 {
+                            *w = 0;
+                            dirty = true;
+                        }
+                    }
+                }
+                (From::Table, Some(&Root::Table(handle))) => match heap_start(handle) {
+                    Some(start) => {
+                        let val = handle.wrapping_sub(start) as u32;
+                        if to[0] != val {
+                            to[0] = val;
+                            dirty = true;
+                        }
+                    }
+                    None => {
+                        outside += 1;
+                        if to[0] != 0 {
+                            to[0] = 0;
+                            dirty = true;
+                        }
+                    }
+                },
+                (From::Constants | From::Table, _) => {
+                    unset += u32::from(r.len);
+                    for w in to {
+                        if *w != 0 {
+                            *w = 0;
+                            dirty = true;
+                        }
+                    }
+                }
+                (From::Bias, Some(&Root::View(address))) => {
+                    let val = view_bias(address);
+                    if to[0] != val {
+                        to[0] = val;
+                        dirty = true;
+                    }
+                }
+                (From::Bias, _) => {
+                    if to[0] != 0 {
+                        to[0] = 0;
+                        dirty = true;
+                    }
+                }
+                (From::AddressLow | From::AddressHigh, _) => {
+                    let address = match root {
+                        Some(&Root::Table(table)) => {
+                            buffer_address(table + u64::from(r.dword) * 4).unwrap_or(0)
+                        }
+                        _ => 0,
+                    };
+                    no_address += u32::from(address == 0);
+                    let val = if r.from == From::AddressLow {
+                        address as u32
+                    } else {
+                        (address >> 32) as u32
+                    };
+                    if to[0] != val {
+                        to[0] = val;
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        (dirty, unset, outside, no_address)
+    }
 }
 
 /// The one plan equal to `plan`.
@@ -303,14 +445,20 @@ impl Args<'_> {
         shader: impl Fn() -> &'s str,
     ) {
         let heap_ranges = self.heap_ranges;
-        plan.words(
-            self.words,
-            self.roots,
-            |h| Self::heap_start_in(heap_ranges, h),
-            Self::buffer_address,
-        );
-        Self::note_missing_into(self.counts, &self.missed, self.words);
-        rec.set_user_data(self.bind, stage, 0, &self.words.words);
+        let words_len = usize::from(plan.words);
+        if words_len > 0 {
+            let (unset, outside, no_address) =
+                rec.update_user_data_in_place(self.bind, stage, words_len, |dst| {
+                    let (dirty, unset, outside, no_address) = plan.write_into(
+                        dst,
+                        self.roots,
+                        |h| Self::heap_start_in(heap_ranges, h),
+                        Self::buffer_address,
+                    );
+                    (dirty, (unset, outside, no_address))
+                });
+            Self::note_missing_counts(self.counts, &self.missed, unset, outside, no_address, 0);
+        }
         self.planned.set(self.planned.get() + 1);
         let views = plan.views();
         if !views.is_empty() {

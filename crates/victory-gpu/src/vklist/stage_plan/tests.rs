@@ -194,3 +194,113 @@ fn vk_cpu_a_stage_is_kept_by_its_plan() {
     m.stage_done_plan(vs, p, 1, true);
     assert_eq!(m.stage_keeps_ids(vs, (0x1000, 0x2000), &l, 1), None);
 }
+
+// Direct `StagePlan::write_into` produces the exact same words and missing counts
+// as `StagePlan::words`, zeros uncovered gaps and short/unset tails, and sets
+// `dirty == false` on identical repeated calls.
+#[test]
+fn vk_cpu_stage_plan_write_into_matches_words_and_tracks_dirty() {
+    let mut d = Dice(0xD1B5_4A32_D192_ED03);
+    let heap = |h: u64| (0x1_0000..0x2_0000).contains(&h).then_some(0x1_0000u64);
+    let entry = |a: u64| (a % 3 != 0).then_some(a << 20 | 7);
+    let mut clean_repeats = 0usize;
+    let mut dirty_updates = 0usize;
+    for _ in 0..2000 {
+        let mut user = Vec::new();
+        let mut index = 0;
+        while index < 24 && d.below(12) != 0 {
+            let slot = d.below(6) as u8;
+            let dword = d.below(5) as u32;
+            let kind = match d.below(8) {
+                0..=3 => RootType::Constants,
+                4 | 5 => RootType::Table,
+                6 => RootType::Other(USER_VIEW_BIAS),
+                _ => RootType::Other(USER_VIEW_ADDRESS + d.below(2) as u32),
+            };
+            let n = if kind == RootType::Constants {
+                1 + d.below(5) as u32
+            } else {
+                1
+            };
+            for k in 0..n {
+                user.push(data(index, slot, kind, dword + k));
+                index += 1;
+            }
+            // Uncovered gap word (must be zeroed when previously non-zero).
+            index += u32::from(d.below(6) == 0);
+        }
+        let h = host(user, vec![], vec![]);
+        let Some(p) = plan(&h) else {
+            continue;
+        };
+        let len = usize::from(p.words);
+        // Seed destination with non-zero garbage so uncovered gaps and unset tails are tested.
+        let mut dst = [0xDEAD_BEEFu32; WORDS];
+        let mut ref_words = Words::default();
+        for _ in 0..6 {
+            let roots: Vec<Root> = (0..d.below(8))
+                .map(|_| match d.below(5) {
+                    0 => Root::None,
+                    1 => Root::View(0x5000 + d.below(64)),
+                    2 | 3 => Root::Constants((0..d.below(9)).map(|_| d.below(99) as u32).collect()),
+                    _ => Root::Table(0xF000 + d.below(0x40) * 0x100),
+                })
+                .collect();
+            p.words(&mut ref_words, &roots, heap, entry);
+            let prev = dst;
+            let (dirty, unset, outside, no_address) =
+                p.write_into(&mut dst[..len], &roots, heap, entry);
+            assert_eq!(
+                &dst[..len],
+                &ref_words.words[..],
+                "{:?} of {roots:?}",
+                h.user_data
+            );
+            assert_eq!(
+                (unset, outside, no_address),
+                (ref_words.unset, ref_words.outside, ref_words.no_address)
+            );
+            assert_eq!(dirty, dst[..len] != prev[..len]);
+            if dirty {
+                dirty_updates += 1;
+            }
+            // Immediate identical repeat MUST report `dirty == false`.
+            let (dirty2, unset2, outside2, no_address2) =
+                p.write_into(&mut dst[..len], &roots, heap, entry);
+            assert!(!dirty2, "identical repeat must not mark dirty");
+            assert_eq!(
+                (unset2, outside2, no_address2),
+                (unset, outside, no_address)
+            );
+            assert_eq!(&dst[..len], &ref_words.words[..]);
+            clean_repeats += 1;
+        }
+    }
+    assert!(dirty_updates > 1000, "dirty_updates={dirty_updates}");
+    assert!(clean_repeats > 5000, "clean_repeats={clean_repeats}");
+
+    // Edge case: full 64-word plan (tests `words == 64` mask without shift overflow)
+    // with uncovered words in the middle and at word 63 covered.
+    let h64 = host(
+        vec![
+            data(0, 0, RootType::Constants, 0),
+            data(1, 0, RootType::Constants, 1),
+            data(63, 1, RootType::Table, 0),
+        ],
+        vec![],
+        vec![],
+    );
+    let p64 = plan(&h64).expect("64-word plan fits");
+    assert_eq!(p64.words, 64);
+    let roots = vec![Root::Constants(vec![42]), Root::Table(0x1_0400)];
+    let mut dst = [0xCAFE_BABEu32; 64];
+    let (dirty, unset, outside, no_address) = p64.write_into(&mut dst, &roots, heap, entry);
+    assert!(dirty);
+    assert_eq!((unset, outside, no_address), (0, 0, 0));
+    assert_eq!(dst[0], 42);
+    assert_eq!(dst[1], 0); // short constant tail zeroed
+    assert!(dst[2..63].iter().all(|&w| w == 0)); // uncovered gap zeroed
+    assert_eq!(dst[63], 0x400);
+    let (dirty_repeat, _, _, _) = p64.write_into(&mut dst, &roots, heap, entry);
+    assert!(!dirty_repeat);
+}

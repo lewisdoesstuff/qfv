@@ -26,12 +26,22 @@ use super::*;
 use crate::shader::pipeline::{Pipeline, StagePush};
 
 /// `VICTORY_VK_REC_FAST_PATH` (default on; `=0` off): fast handle check in
-/// `set_pipeline`, preserved `push_whole` across identical push layouts, and
-/// 8-byte word compare/copy in `push_changed`.
+/// `set_pipeline`, preserved `push_whole` across identical push layouts,
+/// per-stage dirty filtering, and 8-byte word compare/copy in `push_changed`.
 #[inline]
 pub(super) fn rec_fast_path_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_REC_FAST_PATH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `VICTORY_VK_VB_STRIDE_KEEP` (default on; `=0` off): keep bound vertex
+/// buffer dynamic strides across graphics pipeline switches when both
+/// pipelines enable `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE` (re-emitting
+/// only when transitioning back from a non-dynamic-stride pipeline).
+#[inline]
+pub(super) fn vb_stride_keep_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_VB_STRIDE_KEEP").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `VICTORY_VK_REC_LEAN`, read once.
@@ -64,7 +74,7 @@ pub(super) struct Facts {
     /// Some stage has room words (Wave 30).
     rooms: bool,
     /// Bit `s`: stage `s` has a part of the push block.
-    parts: u8,
+    pub(super) parts: u8,
 }
 
 impl Facts {
@@ -124,6 +134,20 @@ impl VertexArgs {
         self.set
     }
 
+    /// Bitmask of vertex buffer slots pending a bind (`vkCmdBindVertexBuffers2`).
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn changed_mask(&self) -> u32 {
+        self.changed
+    }
+
+    /// Drains all pending slot binds (as `flush_graphics_lean` does).
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn drain_changed(&mut self) {
+        self.changed = 0;
+    }
+
     /// O(1) reset for a recycled recorder (caller clears `Shadow::vertex` for
     /// all bits in [`Self::set_mask`]).
     #[inline]
@@ -177,25 +201,20 @@ impl Recorder {
     /// The pipeline of bind point `b`, its heaps, set-2 record and push block.
     #[inline]
     fn call_state(&mut self, b: usize) -> bool {
-        let robust = match &self.st.pipeline[b] {
-            Some(p) => {
-                if self.st.pipe_dirty[b] {
-                    // SAFETY: recording; the pipeline is alive until the list
-                    // has run (the frontend holds it).
-                    unsafe {
-                        self.dev
-                            .cmd_bind_pipeline(self.cb, p.bind_point, p.pipeline)
-                    };
-                    self.st.pipe_dirty[b] = false;
-                    self.w30_counts[W30_VK_CMDS] += 1;
-                    if b == GFX {
-                        self.st.vertex_args.forget();
-                    }
-                }
-                p.robust
-            }
+        let (bind_point, pipeline, has_dyn, robust) = match &self.st.pipeline[b] {
+            Some(p) => (p.bind_point, p.pipeline, p.has_dynamic_stride, p.robust),
             None => return false,
         };
+        if self.st.pipe_dirty[b] {
+            // SAFETY: recording; the pipeline is alive until the list
+            // has run (the frontend holds it).
+            unsafe { self.dev.cmd_bind_pipeline(self.cb, bind_point, pipeline) };
+            self.st.pipe_dirty[b] = false;
+            self.w30_counts[W30_VK_CMDS] += 1;
+            if b == GFX {
+                self.st.on_gfx_pipeline_bound(has_dyn, vb_stride_keep_on());
+            }
+        }
         if self.binds_hold(b) {
             // As the two count a call that finds everything in place.
             if !self.st.facts[b].needs_rv {
@@ -238,7 +257,11 @@ impl Recorder {
         };
         let (mut lo, mut hi) = (usize::MAX, 0);
         let fast = rec_fast_path_on();
-        let mut parts = st.facts[b].parts;
+        let mut parts = if fast {
+            st.facts[b].parts & st.args_dirty_stages[b]
+        } else {
+            st.facts[b].parts
+        };
         while parts != 0 {
             let s = parts.trailing_zeros() as usize;
             parts &= parts - 1;
@@ -320,6 +343,7 @@ impl Recorder {
             }
         }
         st.args_dirty[b] = false;
+        st.args_dirty_stages[b] = 0;
         if hi == 0 {
             self.w35_counts[w35::PUSH_SKIPPED] += 1;
             return true;

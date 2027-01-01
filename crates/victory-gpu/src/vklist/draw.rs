@@ -10,6 +10,25 @@ pub(super) use facts::{DrawKept, FactsCache, draw_facts_on};
 #[cfg(test)]
 pub(super) use facts::{KEPT, kept_is_found};
 
+/// Slow-path diagnostic/capture bits for `Side::draw_timed`, cached once.
+const DRAW_SLOW_DIAG: u8 = 1 << 0;
+const DRAW_SLOW_CAPTURE: u8 = 1 << 1;
+
+#[inline]
+fn draw_slow_flags() -> u8 {
+    static FLAGS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let mut f = 0u8;
+        if !facts::quiet() {
+            f |= DRAW_SLOW_DIAG;
+        }
+        if crate::capture::any() {
+            f |= DRAW_SLOW_CAPTURE;
+        }
+        f
+    })
+}
+
 impl Side {
     /// `DrawInstanced`, `DrawIndexedInstanced`, `DispatchMesh`: the
     /// pipeline of the bound targets' formats (a ticket of the compile pool,
@@ -252,7 +271,8 @@ impl Side {
             return;
         }
         let state_of = || vk_of().and_then(|v| v.state());
-        let quiet = *draw_facts && facts::quiet();
+        let slow = draw_slow_flags();
+        let quiet = *draw_facts && (slow & DRAW_SLOW_DIAG == 0);
         if *draw_facts && known.is_none_or(|k| k.mirror) {
             mirror_cbv::check(this, &roots[0], heaps);
         }
@@ -312,29 +332,26 @@ impl Side {
             };
             pend.quads[which] += 1;
         }
-        let drawn = if known.is_some() && faded.is_none() {
-            facts.drawn(*pipeline, *targets_gen, ia_rects).is_some()
-        } else {
-            false
-        };
-        let pipe = if drawn {
-            // (Set from its place, below.)
+        let pipe: Pipeline = if known.is_some()
+            && faded.is_none()
+            && let Some(&p) = facts.drawn(*pipeline, *targets_gen, ia_rects)
+        {
             pend.split[if from_tls {
                 SP_PIPE_CACHE
             } else {
                 SP_PIPE_FAST
             }] += 1;
-            None
+            p
         } else if let Some(p) = faded {
             rec.set_user_data(Bind::Graphics, Stage::Compute, 0, &[pixels]);
-            Some(p)
-        } else if let Some((lp, lg, lr, ref cached)) = *last_gfx_fast
+            p
+        } else if let Some((lp, lg, lr, cached)) = *last_gfx_fast
             && lp == *pipeline
             && lg == *targets_gen
             && lr == ia_rects
         {
             pend.split[SP_PIPE_FAST] += 1;
-            Some(*cached)
+            cached
         } else if known.is_some()
             && *pipe_tls
             && let Some(tkey) = targets_key
@@ -348,7 +365,7 @@ impl Side {
                 let key: GfxKey = (*pipeline, formats, len, depth, samples, rects);
                 gfx_pipes.put(gfx_slot(&key), key, old);
             }
-            Some(p)
+            p
         } else {
             let asked = Asked {
                 b,
@@ -372,7 +389,7 @@ impl Side {
             {
                 pipe_tls::put_gfx(*pipe_tls_epoch, *pipeline, tkey, ia_rects, entry, p);
             }
-            Some(p)
+            p
         };
         let primitive = if mesh {
             None
@@ -733,13 +750,7 @@ impl Side {
             *last_gfx_bind = Some(bind_key);
         }
         split_marks.mark(4);
-        let pipe = match &pipe {
-            Some(p) => Some(p),
-            None => facts.drawn(*pipeline, *targets_gen, ia_rects),
-        };
-        if let Some(p) = pipe {
-            rec.set_pipeline(p);
-        }
+        rec.set_pipeline(&pipe);
         if rect {
             count(C::RectDraws, 1);
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -872,7 +883,8 @@ impl Side {
             );
         }
         // (Both of its logs take capture frames only.)
-        if (!opt || (crate::capture::any() && crate::capture::wanted(crate::frame::current())))
+        if (!opt
+            || (slow & DRAW_SLOW_CAPTURE != 0 && crate::capture::wanted(crate::frame::current())))
             && flip::draw_log_wanted(&targets.notes)
         {
             let ids: Vec<u64> = targets.notes.iter().map(|t| t.id).collect();

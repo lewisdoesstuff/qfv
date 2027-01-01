@@ -411,6 +411,7 @@ fn vk_cpu_shadow_reset_for_reuse_clears_all_touched_state() {
         robust: false,
         strip_cut: true,
         uav_writes: true,
+        has_dynamic_stride: true,
     });
     st.args.stage(GFX, Stage::Vertex as usize).words[0] = 0x1234;
     st.args.stage(CMP, Stage::Compute as usize).views[2] = 0xDEAD_BEEF;
@@ -441,6 +442,8 @@ fn vk_cpu_shadow_reset_for_reuse_clears_all_touched_state() {
     st.push_whole = [false; 2];
     st.pipe_dirty = [false; 2];
     st.args_dirty = [false; 2];
+    st.args_dirty_stages = [0; 2];
+    st.vb_strides_valid = false;
     st.push_owner = Some(GFX);
     st.push_memo
         .hold(vk::PipelineLayout::from_raw(7), &[1, 2, 3, 4]);
@@ -483,6 +486,8 @@ fn vk_cpu_shadow_reset_for_reuse_clears_all_touched_state() {
     assert_eq!(st.push_whole, [true; 2]);
     assert_eq!(st.pipe_dirty, [true; 2]);
     assert_eq!(st.args_dirty, [true; 2]);
+    assert_eq!(st.args_dirty_stages, [u8::MAX; 2]);
+    assert!(st.vb_strides_valid);
     assert!(st.push_owner.is_none());
     assert!(
         !st.push_memo
@@ -504,4 +509,157 @@ fn vk_cpu_shadow_reset_for_reuse_clears_all_touched_state() {
     assert!(!rv[0].have && rv[0].valid == 0 && rv[0].shadow.is_empty());
     assert!(rv[0].content.iter().all(|&c| c == (0, 0)));
     assert!(wp.is_empty());
+}
+
+#[test]
+fn vk_cpu_vb_stride_keep_state_machine() {
+    use ash::vk::Handle;
+    let v0 = (vk::Buffer::from_raw(10), 0, 1024, 32);
+    let v1 = (vk::Buffer::from_raw(11), 16, 2048, 64);
+
+    let mut st = Shadow::new(&mut rooms::take());
+    st.vertex[0] = Some(v0);
+    st.vertex[1] = Some(v1);
+    st.vertex_args.put(0, v0);
+    st.vertex_args.put(1, v1);
+    // Simulate having flushed both slots on an initial dynamic-stride draw.
+    st.vertex_args.drain_changed();
+    st.dirty = 0;
+    assert_eq!(st.vertex_args.set_mask(), 0b11);
+    assert_eq!(st.vertex_args.changed_mask(), 0);
+
+    // Dynamic -> Dynamic (keep=true): stays valid, does NOT forget or dirty D_VERTEX.
+    st.on_gfx_pipeline_bound(true, true);
+    assert!(st.vb_strides_valid);
+    assert_eq!(st.vertex_args.changed_mask(), 0);
+    assert_eq!(st.dirty & D_VERTEX, 0);
+
+    // Dynamic -> Non-dynamic (keep=true): marks strides invalid, no forget / D_VERTEX yet.
+    st.on_gfx_pipeline_bound(false, true);
+    assert!(!st.vb_strides_valid);
+    assert_eq!(st.vertex_args.changed_mask(), 0);
+    assert_eq!(st.dirty & D_VERTEX, 0);
+
+    // Non-dynamic -> Non-dynamic (keep=true): stays invalid, still no forget.
+    st.on_gfx_pipeline_bound(false, true);
+    assert!(!st.vb_strides_valid);
+    assert_eq!(st.vertex_args.changed_mask(), 0);
+    assert_eq!(st.dirty & D_VERTEX, 0);
+
+    // Non-dynamic -> Dynamic (keep=true): restores validity AND forgets all set slots
+    // with D_VERTEX so their dynamic strides are re-emitted before the draw.
+    st.on_gfx_pipeline_bound(true, true);
+    assert!(st.vb_strides_valid);
+    assert_eq!(st.vertex_args.changed_mask(), 0b11);
+    assert_ne!(st.dirty & D_VERTEX, 0);
+    st.vertex_args.drain_changed();
+    st.dirty = 0;
+
+    // Returning to Dynamic when no vertex buffers are set: restores validity without D_VERTEX.
+    let mut empty = Shadow::new(&mut rooms::take());
+    empty.dirty = 0;
+    empty.on_gfx_pipeline_bound(false, true);
+    assert!(!empty.vb_strides_valid);
+    empty.on_gfx_pipeline_bound(true, true);
+    assert!(empty.vb_strides_valid);
+    assert_eq!(empty.vertex_args.changed_mask(), 0);
+    assert_eq!(empty.dirty & D_VERTEX, 0);
+
+    // `reemit_all` resets `vb_strides_valid` to true and marks D_VERTEX.
+    empty.on_gfx_pipeline_bound(false, true);
+    assert!(!empty.vb_strides_valid);
+    empty.reemit_all();
+    assert!(empty.vb_strides_valid);
+    assert_ne!(empty.dirty & D_VERTEX, 0);
+
+    // Escape hatch (`keep=false`): forgets vertex_args on every switch.
+    st.on_gfx_pipeline_bound(true, false);
+    assert!(st.vb_strides_valid);
+    assert_eq!(st.vertex_args.changed_mask(), 0b11);
+}
+
+#[test]
+fn vk_cpu_args_dirty_stages_matches_full_stage_scan() {
+    use ash::vk::Handle;
+    let mut rooms = rooms::take();
+    let mut st = Shadow::new(&mut rooms);
+    let layout = vk::PipelineLayout::from_raw(7);
+    let mut push = [crate::shader::pipeline::StagePush::default(); 6];
+    // Vertex: base 0, 1 view (0..8), 2 words (8..16)
+    push[Stage::Vertex as usize] = crate::shader::pipeline::StagePush {
+        base: 0,
+        root_views: 1,
+        user_words: 2,
+        bounded: 0,
+        rooms: 0,
+        rooms_at: 0,
+    };
+    // Pixel: base 16, 1 view (16..24), 2 words (24..32)
+    push[Stage::Pixel as usize] = crate::shader::pipeline::StagePush {
+        base: 16,
+        root_views: 1,
+        user_words: 2,
+        bounded: 0,
+        rooms: 0,
+        rooms_at: 0,
+    };
+    let p = Pipeline {
+        pipeline: vk::Pipeline::from_raw(1),
+        layout,
+        bind_point: vk::PipelineBindPoint::GRAPHICS,
+        optimised: true,
+        push,
+        push_bytes: 32,
+        robust: false,
+        strip_cut: false,
+        uav_writes: false,
+        has_dynamic_stride: true,
+    };
+    st.pipeline[GFX] = Some(p);
+    st.facts[GFX] = lean::Facts::of(&p, false);
+    st.args.stage(GFX, Stage::Vertex as usize).views[0] = 0x1122_3344_5566_7788;
+    st.args.stage(GFX, Stage::Vertex as usize).words[..2].copy_from_slice(&[10, 20]);
+    st.args.stage(GFX, Stage::Pixel as usize).views[0] = 0x99AA_BBCC_DDEE_FF00;
+    st.args.stage(GFX, Stage::Pixel as usize).words[..2].copy_from_slice(&[30, 40]);
+
+    // Build initial full 32B block and hold it in push_memo.
+    let build_full = |st: &Shadow, p: &Pipeline| -> [u8; 32] {
+        let mut buf = [0u8; 32];
+        for s in [Stage::Vertex as usize, Stage::Pixel as usize] {
+            let sp = &p.push[s];
+            let part = &st.args[GFX][s];
+            let base = usize::from(sp.base);
+            buf[base..base + 8].copy_from_slice(&part.views[0].to_le_bytes());
+            buf[base + 8..base + 12].copy_from_slice(&part.words[0].to_le_bytes());
+            buf[base + 12..base + 16].copy_from_slice(&part.words[1].to_le_bytes());
+        }
+        buf
+    };
+    let initial = build_full(&st, &p);
+    st.push_memo.hold(layout, &initial);
+    st.push_owner = Some(GFX);
+    st.push_whole[GFX] = false;
+    st.args_dirty[GFX] = false;
+    st.args_dirty_stages[GFX] = 0;
+
+    // Modify ONLY Pixel word 1 -> only Stage::Pixel bit is dirty; Vertex is skipped.
+    st.args.stage(GFX, Stage::Pixel as usize).words[1] = 999;
+    st.args_dirty[GFX] = true;
+    st.args_dirty_stages[GFX] |= 1 << (Stage::Pixel as usize);
+
+    let mut filtered_parts = st.facts[GFX].parts & st.args_dirty_stages[GFX];
+    assert_eq!(filtered_parts, 1 << (Stage::Pixel as usize));
+    let held = st.push_memo.held(layout, 32).unwrap();
+    while filtered_parts != 0 {
+        let s = filtered_parts.trailing_zeros() as usize;
+        filtered_parts &= filtered_parts - 1;
+        let sp = &p.push[s];
+        let part = &st.args[GFX][s];
+        let base = usize::from(sp.base);
+        held[base..base + 8].copy_from_slice(&part.views[0].to_le_bytes());
+        held[base + 8..base + 12].copy_from_slice(&part.words[0].to_le_bytes());
+        held[base + 12..base + 16].copy_from_slice(&part.words[1].to_le_bytes());
+    }
+    let expected = build_full(&st, &p);
+    assert_eq!(st.push_memo.held(layout, 32).unwrap(), &expected);
 }

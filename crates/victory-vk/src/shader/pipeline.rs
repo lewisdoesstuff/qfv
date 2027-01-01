@@ -695,6 +695,11 @@ pub struct Pipeline {
     /// writes for the next barrier to flush (`sync::DIRTY_GFX_UAV`). Always
     /// true for compute (every dispatch counts). Not part of any key.
     pub uav_writes: bool,
+    /// True when this graphics pipeline was created with
+    /// `vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE` (i.e. non-mesh graphics
+    /// pipeline with vertex attributes). False for compute, mesh, and
+    /// attribute-less graphics pipelines.
+    pub has_dynamic_stride: bool,
 }
 
 /// A request in the pool.
@@ -1306,6 +1311,8 @@ struct OptJob {
     robust: bool,
     /// `Pipeline::uav_writes` of the job ([`gfx_uav_writes`]).
     uav_writes: bool,
+    /// `Pipeline::has_dynamic_stride` of the job.
+    has_dynamic_stride: bool,
 }
 
 enum Job {
@@ -2756,6 +2763,7 @@ fn run(sh: &Shared, job: Job) {
                             strip_cut: j.key.strip_cut,
                             robust: gfx_robust(&j),
                             uav_writes: fast.uav_writes,
+                            has_dynamic_stride: fast.has_dynamic_stride,
                         },
                         guard,
                     );
@@ -2789,6 +2797,7 @@ fn run(sh: &Shared, job: Job) {
                         robust: j.robust,
                         strip_cut: j.strip_cut,
                         uav_writes: j.uav_writes,
+                        has_dynamic_stride: j.has_dynamic_stride,
                     },
                     None,
                 ),
@@ -2993,6 +3002,7 @@ fn compute_pipeline(sh: &Shared, j: &CsJob, fail_on_compile: bool) -> Result<Opt
         robust,
         strip_cut: false,
         uav_writes: true,
+        has_dynamic_stride: false,
     }))
 }
 
@@ -3612,6 +3622,7 @@ fn build_graphics_monolithic(
             robust: gfx_robust(j),
             strip_cut: key.strip_cut,
             uav_writes: gfx_uav_writes(j),
+            has_dynamic_stride: !mesh && strides,
         })),
         Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) if fail_on_compile => Ok(None),
         Err((_, e)) => Err(Error::vk("vkCreateGraphicsPipelines (monolithic)", e)),
@@ -3701,6 +3712,7 @@ fn build_graphics(
         robust: gfx_robust(j),
         strip_cut: key.strip_cut,
         uav_writes: gfx_uav_writes(j),
+        has_dynamic_stride: !mesh && strides,
     };
     Ok((fast, libs))
 }
@@ -5479,6 +5491,7 @@ mod tests {
             robust: false,
             strip_cut: false,
             uav_writes: false,
+            has_dynamic_stride: false,
         };
         let libs_a = [vertex, pre, frag, out_a];
         let libs_b = [vertex, pre, frag, out_b];

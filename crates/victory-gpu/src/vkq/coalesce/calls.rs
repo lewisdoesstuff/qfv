@@ -6,6 +6,7 @@ use super::*;
 /// `ExecuteCommandLists` on a queue of `kind`: the recordings are taken
 /// now and parked, or flushed with what is parked.
 pub(in crate::vkq) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
+    crate::desc_ring_hook::flush_tls();
     if IN_FLUSH.with(Cell::get) {
         // A call made by the pipeline itself: as without coalescing.
         crate::vklist::execute(b, kind, lists);

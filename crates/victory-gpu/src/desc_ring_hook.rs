@@ -87,6 +87,7 @@
 //! `rest`): every page of the ring, the overlap's constant uploads and
 //! tables included, still reaches the card as before.
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
@@ -418,8 +419,8 @@ pub(crate) fn table_span(table: usize, entries: &[u8]) -> Span {
     s
 }
 
-/// Computes the builder's span and pre-marks its pages before `original`
-/// writes them.
+/// Computes the builder's span and, unless TLS-batched post-marks are active,
+/// pre-marks its pages before `original` writes them.
 ///
 /// # Safety
 /// `record` is the record the builder is about to read.
@@ -430,7 +431,9 @@ unsafe fn pre_build(record: *const u8, table: usize) -> Span {
     // SAFETY: as above: its entries follow the header.
     let entries = unsafe { std::slice::from_raw_parts(record.add(0x18), n * 4) };
     let span = table_span(table, entries);
-    if let Some(r) = REGION.get() {
+    if (verify_on() || !tls_marks_on())
+        && let Some(r) = REGION.get()
+    {
         let _ = r.mark_pages(table & !(PAGE - 1), span.pages);
     }
     span
@@ -449,12 +452,163 @@ unsafe fn post_build(which: usize, record: *const u8, table: usize, span: Span) 
     }
 }
 
+/// `VICTORY_DESC_MARK_TLS` (on; `=0`: every table build marks immediately).
+/// Bypassed automatically whenever [`verify_on`] is true so `VERIFY=1`'s
+/// per-take `GetWriteWatch` comparison sees each table as soon as it is built.
+#[inline]
+fn tls_marks_on() -> bool {
+    crate::toggled!("VICTORY_DESC_MARK_TLS", on)
+}
+
+/// Thread-local batch capacity: 16 distinct 64-page words (4 MiB of descriptor
+/// pages) before an automatic flush.
+const TLS_MARKS_CAP: usize = 16;
+
+/// Thread-local batch of `(word_index, page_bitmask)` marks accumulated by
+/// [`mark_built`] and flushed with a single `SeqCst` fence on `Side::close()` /
+/// `Side::discard()` / `ExecuteCommandLists` (or on overflow / thread exit).
+struct TlsMarks {
+    len: u8,
+    entries: [(u32, u64); TLS_MARKS_CAP],
+}
+
+impl TlsMarks {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            entries: [(0, 0); TLS_MARKS_CAP],
+        }
+    }
+
+    #[inline]
+    fn push_word(&mut self, r: &Region, w: u32, bits: u64) {
+        if bits == 0 {
+            return;
+        }
+        let n = usize::from(self.len);
+        for entry in &mut self.entries[..n] {
+            if entry.0 == w {
+                entry.1 |= bits;
+                return;
+            }
+        }
+        if n == TLS_MARKS_CAP {
+            self.flush_into(r);
+        }
+        let idx = usize::from(self.len);
+        self.entries[idx] = (w, bits);
+        self.len += 1;
+    }
+
+    /// Batches `mask`'s pages starting at page-aligned `first` into `self`
+    /// when all 16 potential pages lie inside `r` and `mask != 0`; returns
+    /// `false` if the caller should fall back to immediate `r.mark_pages`.
+    #[inline]
+    fn try_push_pages(&mut self, r: &Region, first: usize, mask: u16) -> bool {
+        if mask == 0 || first < r.base || first.saturating_add(16 * PAGE) > r.end() {
+            return false;
+        }
+        const _: () = assert!(PAGE == 1 << 12);
+        let p0 = (first - r.base) >> 12;
+        let Ok(w) = u32::try_from(p0 >> 6) else {
+            return false;
+        };
+        let shift = p0 & 63;
+        let lo = u64::from(mask) << shift;
+        let hi = if shift > 48 {
+            u64::from(mask) >> (64 - shift)
+        } else {
+            0
+        };
+        if lo != 0 {
+            self.push_word(r, w, lo);
+        }
+        if hi != 0 {
+            self.push_word(r, w + 1, hi);
+        }
+        true
+    }
+
+    /// Publishes every buffered word into `r` behind a single `SeqCst` fence
+    /// (when `r.lazy`) and empties the buffer.
+    #[inline]
+    fn flush_into(&mut self, r: &Region) {
+        let n = usize::from(self.len);
+        if n == 0 {
+            return;
+        }
+        if r.lazy {
+            std::sync::atomic::fence(SeqCst);
+        }
+        for &(w, bits) in &self.entries[..n] {
+            r.set_after_fence(w as usize, bits);
+        }
+        self.len = 0;
+    }
+}
+
+/// Thread-exit guard so pending TLS marks are published even if a thread exits
+/// without closing a command list.
+struct TlsMarksGuard(RefCell<TlsMarks>);
+
+impl Drop for TlsMarksGuard {
+    fn drop(&mut self) {
+        let buf = self.0.get_mut();
+        if buf.len != 0 {
+            if let Some(r) = REGION.get() {
+                buf.flush_into(r);
+            } else {
+                buf.len = 0;
+            }
+        }
+    }
+}
+
+thread_local! {
+    static TLS_MARKS: TlsMarksGuard = const { TlsMarksGuard(RefCell::new(TlsMarks::new())) };
+}
+
+/// Flushes any descriptor-table page marks buffered in this thread's TLS batch
+/// into [`REGION`] with a single `SeqCst` fence. Instant no-op when empty.
+///
+/// Called on `Side::close()` / `Side::discard()` and `ExecuteCommandLists`
+/// entry so every table built while recording a list is marked before the list
+/// can ever reach `ExecuteCommandLists` -> `sync_heaps` -> [`Region::take`].
+#[inline]
+pub(crate) fn flush_tls() {
+    let _ = TLS_MARKS.try_with(|g| {
+        let mut buf = g.0.borrow_mut();
+        if buf.len == 0 {
+            return;
+        }
+        if let Some(r) = REGION.get() {
+            buf.flush_into(r);
+        } else {
+            buf.len = 0;
+        }
+    });
+}
+
 /// Marks the pages of a table that is filled.
 #[inline]
 fn mark_built(table: usize, pages: u16) {
     match REGION.get() {
         Some(r) => {
-            if !r.mark_pages(table & !(PAGE - 1), pages) {
+            let first = table & !(PAGE - 1);
+            if tls_marks_on()
+                && !verify_on()
+                && pages != 0
+                && first >= r.base
+                && first.saturating_add(16 * PAGE) <= r.end()
+            {
+                let pushed = TLS_MARKS
+                    .try_with(|g| g.0.borrow_mut().try_push_pages(r, first, pages))
+                    .unwrap_or(false);
+                if pushed {
+                    return;
+                }
+            }
+            if !r.mark_pages(first, pages) {
                 OUTSIDE.add(1);
             }
         }

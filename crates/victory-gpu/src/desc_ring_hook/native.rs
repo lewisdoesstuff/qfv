@@ -389,9 +389,11 @@ impl Title {
         unsafe {
             let count = |at: usize| usize::from(get::<u8>(record as usize + at));
 
-            let end = entry + count(0xb) * 4;
-            self.expect(context, entry, end, end + count(0xd) * 4);
-            while entry != end {
+            let end1 = entry + count(0xb) * 4;
+            let end2 = end1 + count(0xd) * 4;
+            let end3 = end2 + count(0xf) * 4;
+            self.expect(context, entry, end1, end2, end3);
+            while entry != end1 {
                 let e: u32 = get(entry);
                 let (slot, place) = (slot_of(e), place_of(e));
                 let at = context + VIEWS + slot * 8;
@@ -421,9 +423,8 @@ impl Title {
                 entry += 4;
             }
 
-            let end = entry + count(0xd) * 4;
-            if end - entry <= 16 || !crate::toggled!("VICTORY_DESC_RING_NATIVE_PIPE", on) {
-                while entry != end {
+            if end2 - entry <= 16 || !crate::toggled!("VICTORY_DESC_RING_NATIVE_PIPE", on) {
+                while entry != end2 {
                     let e: u32 = get(entry);
                     let place = place_of(e);
                     let view: usize = get(context + RESOURCES + slot_of(e) * 8);
@@ -446,8 +447,8 @@ impl Title {
                 const CHUNK: usize = 64;
                 let mut places = [const { std::mem::MaybeUninit::<usize>::uninit() }; CHUNK];
                 let mut froms = [const { std::mem::MaybeUninit::<usize>::uninit() }; CHUNK];
-                while entry != end {
-                    let rem = (end - entry) / 4;
+                while entry != end2 {
+                    let rem = (end2 - entry) / 4;
                     let chunk = rem.min(CHUNK);
                     for k in 0..chunk {
                         let e: u32 = get(entry + k * 4);
@@ -471,8 +472,7 @@ impl Title {
                 }
             }
 
-            let end = entry + count(0xf) * 4;
-            while entry != end {
+            while entry != end3 {
                 let e: u32 = get(entry);
                 let (slot, place) = (slot_of(e), place_of(e));
                 let at = context + SMALL_VIEWS + slot * 8;
@@ -497,18 +497,19 @@ impl Title {
         built
     }
 
-    /// Asks for what the entries in `[entry, end)` will need, those before `new`
-    /// naming constants. Slots, view objects and new bytes are seldom in this
-    /// core's caches, and a refresh is far longer than the core looks ahead: the
-    /// entries behind one would wait for their lines in turn.
+    /// Asks for what the entries in sections 1 (`[entry, end1)`), 2
+    /// (`[end1, end2)`), and 3 (`[end2, end3)`) will need. Slots, view objects
+    /// and new bytes are seldom in this core's caches, and a refresh is far
+    /// longer than the core looks ahead: the entries behind one would wait for
+    /// their lines in turn.
     ///
     /// # Safety
     /// They are entries of the record that `build` was given.
     #[inline(always)]
-    unsafe fn expect(&self, context: usize, entry: usize, new: usize, end: usize) {
+    unsafe fn expect(&self, context: usize, entry: usize, end1: usize, end2: usize, end3: usize) {
         // SAFETY: slots that `build` reads next; what they name is only asked for.
         unsafe {
-            for at in (entry..new).step_by(4) {
+            for at in (entry..end1).step_by(4) {
                 let slot = slot_of(get(at));
                 let view: usize = get(context + VIEWS + slot * 8);
                 if view == 0 {
@@ -522,10 +523,26 @@ impl Title {
                     soon(view.wrapping_add(DESCRIPTOR));
                 }
             }
-            for at in (new..end).step_by(4) {
+            for at in (end1..end2).step_by(4) {
                 let view: usize = get(context + RESOURCES + slot_of(get(at)) * 8);
                 if view != 0 {
                     soon(view.wrapping_add(DESCRIPTOR));
+                }
+            }
+            if end2 != end3 && crate::toggled!("VICTORY_DESC_RING_NATIVE_PREFETCH_S3", on) {
+                for at in (end2..end3).step_by(4) {
+                    let slot = slot_of(get(at));
+                    let view: usize = get(context + SMALL_VIEWS + slot * 8);
+                    if view == 0 {
+                        continue;
+                    }
+                    if get::<u16>(context + SMALL_SIZES + slot * 2) != 0 {
+                        // The new bytes for `refresh_small`.
+                        soon(view);
+                        soon(view.wrapping_add(64));
+                    } else {
+                        soon(view.wrapping_add(SMALL_DESCRIPTOR));
+                    }
                 }
             }
         }

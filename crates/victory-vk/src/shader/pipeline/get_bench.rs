@@ -37,6 +37,7 @@ fn vk_gpu_p99_bench_pool_get() {
         robust: false,
         strip_cut: false,
         uav_writes: false,
+        has_dynamic_stride: false,
     };
     let ids: Vec<u64> = (0..PIPELINES).map(|_| sh.new_ticket().unwrap()).collect();
     for &id in &ids {

@@ -483,3 +483,259 @@ fn mark_pages_fast_path_matches_slow_loop_across_shifts_and_boundaries() {
         }
     }
 }
+
+// ---- TLS-batched marks ---------------------------------------------------------
+
+#[test]
+fn tls_marks_merges_same_word_and_flushes_completely() {
+    let base = 0x5000_0000usize;
+    let total_pages = 256usize;
+    let end = base + total_pages * PAGE;
+    // Empty `flush_tls()` is always a safe no-op.
+    flush_tls();
+    for lazy in [false, true] {
+        let batched = Region::with(base, total_pages * PAGE, lazy);
+        let imm = Region::with(base, total_pages * PAGE, lazy);
+        let inputs = [
+            (base, 0b0101u16),
+            (base + 4 * PAGE, 0b0011u16),
+            (base + 30 * PAGE, 0b1001u16),
+            (base + 48 * PAGE, 0x00ffu16),
+        ];
+        TLS_MARKS.with(|g| {
+            let mut buf = g.0.borrow_mut();
+            assert_eq!(buf.len, 0);
+            for (first, mask) in inputs {
+                assert!(buf.try_push_pages(&batched, first, mask));
+                assert!(imm.mark_pages(first, mask));
+            }
+            // All four tables landed in word 0: merged into a single entry and
+            // not yet published to `batched`.
+            assert_eq!(buf.len, 1);
+            assert!(drained(&batched, base, end).is_empty());
+            buf.flush_into(&batched);
+            assert_eq!(buf.len, 0);
+            // Second flush on an empty buffer is a no-op.
+            buf.flush_into(&batched);
+            assert_eq!(buf.len, 0);
+        });
+        assert_eq!(
+            drained(&batched, base, end),
+            drained(&imm, base, end),
+            "lazy={lazy}"
+        );
+        assert!(drained(&batched, base, end).is_empty());
+    }
+}
+
+#[test]
+fn tls_marks_handles_cross_word_shifts_and_boundaries() {
+    let base = 0x5000_0000usize;
+    let total_pages = 200usize;
+    let end = base + total_pages * PAGE;
+    let masks: [u16; 11] = [
+        0x0000, 0x0001, 0x0003, 0x0010, 0x00f0, 0x0101, 0x00ff, 0xff00, 0x8000, 0x8001, 0xffff,
+    ];
+    for lazy in [false, true] {
+        let batched = Region::with(base, total_pages * PAGE, lazy);
+        let imm = Region::with(base, total_pages * PAGE, lazy);
+        let mut buf = TlsMarks::new();
+
+        // Every shift 0..64 in word 0 and word 1, specifically exercising
+        // `shift > 48` where `hi != 0` spills into `w + 1`.
+        for word_base in [0usize, 64] {
+            for shift in 0..64usize {
+                let first = base + (word_base + shift) * PAGE;
+                for &mask in &masks {
+                    let pushed = buf.try_push_pages(&batched, first, mask);
+                    if mask == 0 {
+                        assert!(!pushed);
+                    } else {
+                        assert!(pushed);
+                        buf.flush_into(&batched);
+                    }
+                    let _ = imm.mark_pages(first, mask);
+                    assert_eq!(
+                        drained(&batched, base, end),
+                        drained(&imm, base, end),
+                        "lazy={lazy} p0={} mask={mask:#x}",
+                        word_base + shift
+                    );
+                }
+            }
+        }
+
+        // Boundary/clipped addresses return `false` from `try_push_pages` so
+        // `mark_built` falls back to immediate `Region::mark_pages`.
+        for first in [base - PAGE, end - 15 * PAGE, end - PAGE, end, end + PAGE] {
+            for &mask in &masks {
+                assert!(!buf.try_push_pages(&batched, first, mask));
+                let rb = batched.mark_pages(first, mask);
+                let ri = imm.mark_pages(first, mask);
+                assert_eq!(rb, ri);
+                assert_eq!(drained(&batched, base, end), drained(&imm, base, end));
+            }
+        }
+        assert_eq!(buf.len, 0);
+    }
+}
+
+#[test]
+fn tls_marks_flushes_automatically_on_capacity_overflow() {
+    let base = 0x6000_0000usize;
+    let words = 24usize;
+    let total_pages = words * 64;
+    let end = base + total_pages * PAGE;
+    for lazy in [false, true] {
+        let batched = Region::with(base, total_pages * PAGE, lazy);
+        let imm = Region::with(base, total_pages * PAGE, lazy);
+        let mut buf = TlsMarks::new();
+
+        // Fill all 16 distinct word slots: nothing flushed yet.
+        for w in 0..TLS_MARKS_CAP {
+            let first = base + (w * 64 + 3) * PAGE;
+            assert!(buf.try_push_pages(&batched, first, 0b101));
+            assert!(imm.mark_pages(first, 0b101));
+        }
+        assert_eq!(buf.len as usize, TLS_MARKS_CAP);
+        assert!(drained(&batched, base, end).is_empty());
+
+        // 17th distinct word triggers automatic flush of the previous 16 words.
+        let first16 = base + (TLS_MARKS_CAP * 64 + 7) * PAGE;
+        assert!(buf.try_push_pages(&batched, first16, 0b11));
+        assert_eq!(buf.len, 1);
+        let auto_flushed = drained(&batched, base, end);
+        assert_eq!(auto_flushed, drained(&imm, base, end), "lazy={lazy}");
+
+        // Flush the 17th word and verify it matches immediate.
+        assert!(imm.mark_pages(first16, 0b11));
+        buf.flush_into(&batched);
+        assert_eq!(buf.len, 0);
+        assert_eq!(drained(&batched, base, end), drained(&imm, base, end));
+
+        // Cross-word overflow: fill 15 distinct words, then push a cross-word
+        // mark straddling word 15 and word 16 (`shift = 60 > 48`). Word 15
+        // takes slot 15 (`len = 16`), then word 16 auto-flushes slots 0..16
+        // and lands in slot 0 (`len = 1`).
+        for w in 0..(TLS_MARKS_CAP - 1) {
+            let first = base + (w * 64 + 1) * PAGE;
+            assert!(buf.try_push_pages(&batched, first, 1));
+            assert!(imm.mark_pages(first, 1));
+        }
+        assert_eq!(buf.len as usize, TLS_MARKS_CAP - 1);
+        assert!(drained(&batched, base, end).is_empty());
+
+        let straddle = base + ((TLS_MARKS_CAP - 1) * 64 + 60) * PAGE;
+        assert!(buf.try_push_pages(&batched, straddle, 0xff));
+        assert!(imm.mark_pages(straddle, 0xff));
+        assert_eq!(buf.len, 1);
+        let mut got = drained(&batched, base, end);
+        buf.flush_into(&batched);
+        got.extend(drained(&batched, base, end));
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got, drained(&imm, base, end), "lazy={lazy}");
+    }
+}
+
+#[test]
+fn tls_marks_randomized_sequence_matches_immediate_mark_pages() {
+    let base = 0x7000_0000usize;
+    let total_pages = 30 * 64;
+    let end = base + total_pages * PAGE;
+    for lazy in [false, true] {
+        let batched = Region::with(base, total_pages * PAGE, lazy);
+        let imm = Region::with(base, total_pages * PAGE, lazy);
+        let mut buf = TlsMarks::new();
+        let mut x = 0xA5A5_1234_9E37_79B9u64 ^ u64::from(lazy);
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+
+        let mut got_all = Vec::new();
+        for step in 0..2_000usize {
+            // Mix in-bounds (mostly), cross-word, and boundary/out-of-bounds addresses.
+            let first = match step % 23 {
+                0 => base.wrapping_sub(PAGE),
+                1 => end - ((step % 17) * PAGE),
+                2 => end + PAGE,
+                _ => {
+                    let p = (next() as usize) % total_pages;
+                    base + p * PAGE
+                }
+            };
+            let mask = if step % 19 == 0 {
+                0u16
+            } else {
+                (next() as u16) & 0x03ff | 1
+            };
+            if !buf.try_push_pages(&batched, first, mask) {
+                let _ = batched.mark_pages(first, mask);
+            }
+            let _ = imm.mark_pages(first, mask);
+
+            // Periodically simulate `Side::close()` flushing TLS marks and
+            // `Region::take()` draining the heap.
+            if step % 37 == 36 {
+                buf.flush_into(&batched);
+                assert_eq!(buf.len, 0);
+                got_all.extend(drained(&batched, base, end));
+                got_all.sort_unstable();
+                got_all.dedup();
+                assert_eq!(got_all, drained(&imm, base, end), "lazy={lazy} step={step}");
+                got_all.clear();
+            }
+        }
+        buf.flush_into(&batched);
+        got_all.extend(drained(&batched, base, end));
+        got_all.sort_unstable();
+        got_all.dedup();
+        assert_eq!(got_all, drained(&imm, base, end), "lazy={lazy} final");
+    }
+}
+
+#[test]
+fn tls_marks_concurrent_batched_flushes_never_lose_a_mark() {
+    const PAGES: usize = 4;
+    const START: usize = 0x1000_0000;
+    // Extra tail pages so `first + 16 * PAGE <= r.end()` takes the TLS fast path.
+    let r = Region::with(START, 32 * PAGE, true);
+    let data: Vec<[AtomicU64; PAGES]> = (0..4).map(|_| Default::default()).collect();
+    let running = AtomicUsize::new(data.len());
+    let read = |seen: &mut Vec<[u64; PAGES]>| {
+        r.take(START, START + PAGES * PAGE, |p| {
+            for (seen, d) in seen.iter_mut().zip(&data) {
+                seen[p] = d[p].load(Relaxed);
+            }
+        });
+    };
+    let mut seen = vec![[0u64; PAGES]; data.len()];
+    std::thread::scope(|s| {
+        for d in &data {
+            let (r, running) = (&r, &running);
+            s.spawn(move || {
+                let mut buf = TlsMarks::new();
+                for i in 1..=100_000u64 {
+                    let p = (i % PAGES as u64) as usize;
+                    d[p].store(i, Relaxed);
+                    assert!(buf.try_push_pages(r, START + p * PAGE, 1));
+                    if i % 8 == 0 {
+                        buf.flush_into(r);
+                    }
+                }
+                buf.flush_into(r);
+                running.fetch_sub(1, Release);
+            });
+        }
+        while running.load(Acquire) != 0 {
+            read(&mut seen);
+        }
+    });
+    read(&mut seen);
+    for (seen, d) in seen.iter().zip(&data) {
+        assert_eq!(*seen, d.each_ref().map(|w| w.load(Relaxed)));
+    }
+}

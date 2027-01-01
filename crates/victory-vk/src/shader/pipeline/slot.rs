@@ -37,6 +37,7 @@ const OPTIMISED: u8 = 1;
 const ROBUST: u8 = 2;
 const STRIP_CUT: u8 = 4;
 const UAV_WRITES: u8 = 8;
+const HAS_DYNAMIC_STRIDE: u8 = 16;
 
 impl Facts {
     fn of(p: &Pipeline) -> Facts {
@@ -51,7 +52,8 @@ impl Facts {
             flags: bit(p.optimised, OPTIMISED)
                 | bit(p.robust, ROBUST)
                 | bit(p.strip_cut, STRIP_CUT)
-                | bit(p.uav_writes, UAV_WRITES),
+                | bit(p.uav_writes, UAV_WRITES)
+                | bit(p.has_dynamic_stride, HAS_DYNAMIC_STRIDE),
         }
     }
 
@@ -73,6 +75,7 @@ impl Facts {
             robust: self.flags & ROBUST != 0,
             strip_cut: self.flags & STRIP_CUT != 0,
             uav_writes: self.flags & UAV_WRITES != 0,
+            has_dynamic_stride: self.flags & HAS_DYNAMIC_STRIDE != 0,
         }
     }
 }
@@ -252,12 +255,13 @@ mod tests {
             robust: n & 2 != 0,
             strip_cut: n & 4 != 0,
             uav_writes: n & 8 != 0,
+            has_dynamic_stride: !compute && (n & 16 != 0),
         }
     }
 
     #[test]
     fn vk_cpu_a_slot_gives_the_pipeline_it_was_given() {
-        for n in 1..17 {
+        for n in 1..33 {
             for compute in [false, true] {
                 let m = Made::default();
                 assert!(m.get(1).is_none() && !m.is_live());

@@ -11,6 +11,41 @@ pub(super) use facts::{DispatchFacts, dispatch_facts_on};
 use facts::{compute_shader, is_reflections};
 use victory_vk::shader::pipeline::Ticket;
 
+/// Slow-path diagnostic/capture/hook bits for `Side::dispatch_as`, cached once.
+const DISP_SLOW_CHAIN_TRACE: u8 = 1 << 0;
+const DISP_SLOW_FENCED: u8 = 1 << 1;
+const DISP_SLOW_AMBIENT: u8 = 1 << 2;
+const DISP_SLOW_DIAG: u8 = 1 << 3;
+const DISP_SLOW_CAPTURE: u8 = 1 << 4;
+const DISP_SLOW_LATE_TABLES: u8 = 1 << 5;
+
+#[inline]
+fn dispatch_slow_flags() -> u8 {
+    static FLAGS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let mut f = 0u8;
+        if victory_vk::list::chain_trace::on() {
+            f |= DISP_SLOW_CHAIN_TRACE;
+        }
+        if !fenced_programs().is_empty() {
+            f |= DISP_SLOW_FENCED;
+        }
+        if crate::ambient::mode().is_some() {
+            f |= DISP_SLOW_AMBIENT;
+        }
+        if !quiet_dispatch() {
+            f |= DISP_SLOW_DIAG;
+        }
+        if crate::capture::any() {
+            f |= DISP_SLOW_CAPTURE;
+        }
+        if late_tables_on() {
+            f |= DISP_SLOW_LATE_TABLES;
+        }
+        f
+    })
+}
+
 /// The compute pipeline of `ticket`, or `None` where the dispatch is skipped (which
 /// is counted) or the recording fails.
 fn pipe_of(b: &Backend, ticket: Ticket, failed: &mut Option<String>) -> Option<Pipeline> {
@@ -226,11 +261,13 @@ impl Side {
             return;
         }
         let this = *pipeline as This;
+        let slow = dispatch_slow_flags();
         // The pipeline itself is not looked at where its facts say enough. (They read
         // the environment's part as `plan` does below; one with its calls named wants
         // its shader at each.)
-        let quick = *dispatch_facts && !*tagged && stage_plan_on() && !late_tables_on();
-        let known = if quick {
+        let quick =
+            *dispatch_facts && !*tagged && stage_plan_on() && (slow & DISP_SLOW_LATE_TABLES == 0);
+        let has_known = if quick {
             if computes.look_cached(*pipeline) {
                 true
             } else if *pipe_tls
@@ -245,24 +282,27 @@ impl Side {
         } else {
             false
         };
-        if known && computes.drawn(*pipeline, 0, false).is_none() {
-            let Some(f) = computes.last().copied() else {
+        let known_pair: Option<(DispatchFacts, Pipeline)> = if has_known {
+            let Some(&f) = computes.last() else {
                 return;
             };
-            let Some(p) = pipe_of(b, f.ticket, failed) else {
-                return;
+            let p = if let Some(&p) = computes.drawn(*pipeline, 0, false) {
+                p
+            } else {
+                let Some(p) = pipe_of(b, f.ticket, failed) else {
+                    return;
+                };
+                computes.drew(*pipeline, 0, false, p);
+                if *pipe_tls {
+                    pipe_tls::put_cmp(*pipe_tls_epoch, *pipeline, f, p);
+                }
+                p
             };
-            computes.drew(*pipeline, 0, false, p);
-            if *pipe_tls {
-                pipe_tls::put_cmp(*pipe_tls_epoch, *pipeline, f, p);
-            }
-        }
-        let known = computes
-            .last()
-            .filter(|_| known)
-            .zip(computes.drawn(*pipeline, 0, false));
-        let mut found = None;
-        let (pipe, at) = if let Some((f, p)) = known {
+            Some((f, p))
+        } else {
+            None
+        };
+        let (pipe, at): (Pipeline, usize) = if let Some((f, p)) = known_pair {
             (p, usize::from(f.shader))
         } else {
             // Main 12-03 (runs 1205-1211: copy-backs put bounding-box patterns
@@ -319,9 +359,9 @@ impl Side {
                     p
                 }
             };
-            (&*found.insert(p), at)
+            (p, at)
         };
-        let known = known.map(|(f, _)| f);
+        let known = known_pair.as_ref().map(|(f, _)| f);
         let shader = || &crate::pipeline::shaders_of(this)[at];
         let uavs = match known {
             Some(f) => TableUavs::Known(f),
@@ -386,7 +426,12 @@ impl Side {
             // A stage with a plan is bound by it, unless its calls are named.
             let plan = if let Some(f) = known {
                 Some(f.plan)
-            } else if opt && w28a && !*tagged && stage_plan_on() && !late_tables_on() {
+            } else if opt
+                && w28a
+                && !*tagged
+                && stage_plan_on()
+                && (slow & DISP_SLOW_LATE_TABLES == 0)
+            {
                 let plan = shader().vk_facts().and_then(|f| f.plan);
                 debug_assert!(plan.is_none_or(|p| {
                     let root = crate::pipeline::vk_of(this).and_then(|v| v.compute_root());
@@ -447,10 +492,10 @@ impl Side {
                 heaps,
             );
         }
-        rec.set_pipeline(pipe);
+        rec.set_pipeline(&pipe);
         // `VICTORY_VK_FENCE_PROGRAMS` (diagnostic, main 12-12): a full
         // barrier before and after each dispatch of these programs.
-        if victory_vk::list::chain_trace::on() {
+        if slow & DISP_SLOW_CHAIN_TRACE != 0 {
             let h = shader().hash.to_string();
             // `VICTORY_CAPTURE_FRAMES` frames too (main 12-13), not only a
             // capture burst's.
@@ -466,7 +511,7 @@ impl Side {
                 victory_vk::list::chain_trace::note(|| format!("call {h}"));
             }
         }
-        let (fence_before, fence_after) = if fenced_programs().is_empty() {
+        let (fence_before, fence_after) = if slow & DISP_SLOW_FENCED == 0 {
             (false, false)
         } else {
             fenced_program(&shader().hash)
@@ -522,7 +567,7 @@ impl Side {
             pooled.clear();
             *scratch_twin = (twins, pooled);
         }
-        if crate::ambient::mode().is_some() {
+        if slow & DISP_SLOW_AMBIENT != 0 {
             ambient_after(rec, &roots[1], shader());
         }
         // `VICTORY_VK_HOIST_RANGES`: a dispatch no longer makes later indirect
@@ -551,39 +596,42 @@ impl Side {
             None
         };
         memo.done(*pipeline, *heaps_gen, masks, uavs);
-        let quiet = quiet_dispatch();
-        if !quiet && flip::uav_targets_on() {
-            note_uav_targets(&roots[1], shader());
-        }
-        if !quiet && !readers_of().is_empty() {
-            note_readers(&roots[1], shader(), "dispatch");
-        }
-        if !quiet && !describe_programs().is_empty() {
-            describe_call(&roots[1], shader(), "dispatch");
-        }
-        if !quiet && kind_check_on() {
-            kind_check(&roots[1], shader());
-        }
-        if !quiet && watched_shader(&shader().hash) {
-            keep_watched(
-                "dispatch",
-                std::slice::from_ref(shader()),
-                &roots[1],
-                heaps,
-                "",
-                None,
-                rec.seq(),
-                Vec::new(),
-            );
-        }
-        if flip::dispatch_log_wanted() {
-            say_tables(
-                "dispatch",
-                &[],
-                std::slice::from_ref(shader()),
-                &roots[1],
-                heaps,
-            );
+        if slow & (DISP_SLOW_DIAG | DISP_SLOW_CAPTURE) != 0 {
+            if slow & DISP_SLOW_DIAG != 0 {
+                if flip::uav_targets_on() {
+                    note_uav_targets(&roots[1], shader());
+                }
+                if !readers_of().is_empty() {
+                    note_readers(&roots[1], shader(), "dispatch");
+                }
+                if !describe_programs().is_empty() {
+                    describe_call(&roots[1], shader(), "dispatch");
+                }
+                if kind_check_on() {
+                    kind_check(&roots[1], shader());
+                }
+                if watched_shader(&shader().hash) {
+                    keep_watched(
+                        "dispatch",
+                        std::slice::from_ref(shader()),
+                        &roots[1],
+                        heaps,
+                        "",
+                        None,
+                        rec.seq(),
+                        Vec::new(),
+                    );
+                }
+            }
+            if slow & DISP_SLOW_CAPTURE != 0 && flip::dispatch_log_wanted() {
+                say_tables(
+                    "dispatch",
+                    &[],
+                    std::slice::from_ref(shader()),
+                    &roots[1],
+                    heaps,
+                );
+            }
         }
         split_marks.mark(5);
         // Wave C (DLSS RR): the reflections' resolve gives the camera and

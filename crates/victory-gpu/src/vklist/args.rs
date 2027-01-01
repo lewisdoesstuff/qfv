@@ -184,6 +184,30 @@ impl Args<'_> {
         }
     }
 
+    /// Counts what a stage's user-data gather did not find as the title should
+    /// have set it.
+    #[inline]
+    pub(super) fn note_missing_counts(
+        counts: &ArgCounts,
+        missed: &std::cell::Cell<bool>,
+        unset: u32,
+        outside: u32,
+        no_address: u32,
+        unknown: u32,
+    ) {
+        if unset | outside | no_address | unknown == 0 {
+            return;
+        }
+        let found = [unset, outside, no_address, unknown];
+        for (at, n) in found.into_iter().enumerate() {
+            add_arg(counts, at, n);
+        }
+        // (Unset arguments follow from the roots: not a miss.)
+        if outside != 0 || no_address != 0 || unknown != 0 {
+            missed.set(true);
+        }
+    }
+
     /// Counts what `words` did not find as the title should have set it.
     #[inline]
     pub(super) fn note_missing_into(
@@ -191,17 +215,14 @@ impl Args<'_> {
         missed: &std::cell::Cell<bool>,
         words: &Words,
     ) {
-        if words.unset | words.outside | words.no_address | words.unknown == 0 {
-            return;
-        }
-        let found = [words.unset, words.outside, words.no_address, words.unknown];
-        for (at, n) in found.into_iter().enumerate() {
-            add_arg(counts, at, n);
-        }
-        // (Unset arguments follow from the roots: not a miss.)
-        if words.outside != 0 || words.no_address != 0 || words.unknown != 0 {
-            missed.set(true);
-        }
+        Self::note_missing_counts(
+            counts,
+            missed,
+            words.unset,
+            words.outside,
+            words.no_address,
+            words.unknown,
+        );
     }
 
     /// Gives the recorder everything a stage reads from the title's

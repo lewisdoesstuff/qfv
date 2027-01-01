@@ -3059,6 +3059,13 @@ struct Shadow {
     pipe_dirty: [bool; 2],
     /// The arguments of a bind point changed since they were last pushed.
     args_dirty: [bool; 2],
+    /// Bit `s`: stage `s` of bind point `b` changed since its arguments were
+    /// last pushed (or `u8::MAX` after a pipeline shape/owner/reset change).
+    args_dirty_stages: [u8; 2],
+    /// True while dynamic `VERTEX_INPUT_BINDING_STRIDE` state on the open
+    /// command buffer has not been invalidated by binding a graphics pipeline
+    /// without that dynamic state.
+    vb_strides_valid: bool,
     /// Whose push block the command buffer's push constants hold (they are
     /// one block for every bind point).
     push_owner: Option<usize>,
@@ -3099,6 +3106,8 @@ impl Shadow {
             push_whole: [true; 2],
             pipe_dirty: [true; 2],
             args_dirty: [true; 2],
+            args_dirty_stages: [u8::MAX; 2],
+            vb_strides_valid: true,
             push_owner: None,
             push_memo: w35::PushMemo::default(),
             heap_layout: [None; 2],
@@ -3114,6 +3123,8 @@ impl Shadow {
     fn reemit_all(&mut self) {
         self.pipe_dirty = [true; 2];
         self.args_dirty = [true; 2];
+        self.args_dirty_stages = [u8::MAX; 2];
+        self.vb_strides_valid = true;
         self.push_owner = None;
         self.push_memo.forget();
         self.heap_layout = [None; 2];
@@ -3122,6 +3133,30 @@ impl Shadow {
         self.restart = None;
         self.dirty = D_ALL;
         self.vertex_args.forget();
+    }
+
+    /// Updates vertex-buffer dynamic stride validity after binding a graphics
+    /// pipeline on the open command buffer.
+    ///
+    /// Per the Vulkan spec, binding a graphics pipeline without
+    /// `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE` leaves dynamic strides
+    /// undefined for any subsequent pipeline that enables it; switching
+    /// between two pipelines that both enable it preserves bound strides.
+    #[inline]
+    pub(super) fn on_gfx_pipeline_bound(&mut self, has_dynamic_stride: bool, keep: bool) {
+        if !keep {
+            self.vertex_args.forget();
+            return;
+        }
+        if !has_dynamic_stride {
+            self.vb_strides_valid = false;
+        } else if !self.vb_strides_valid {
+            self.vb_strides_valid = true;
+            if self.vertex_args.set_mask() != 0 {
+                self.vertex_args.forget();
+                self.dirty |= D_VERTEX;
+            }
+        }
     }
 
     /// Resets all shadowed title and command-buffer state for a recycled
@@ -5233,6 +5268,7 @@ impl Recorder {
         {
             if lo == hi {
                 self.st.args_dirty[b] = false;
+                self.st.args_dirty_stages[b] = 0;
                 self.w35_counts[w35::PUSH_SKIPPED] += 1;
                 return;
             }
@@ -5250,6 +5286,7 @@ impl Recorder {
             };
             self.st.push_memo.patch(lo, &block[lo..hi]);
             self.st.args_dirty[b] = false;
+            self.st.args_dirty_stages[b] = 0;
             self.w30_counts[W30_VK_CMDS] += 1;
             self.w35_counts[w35::PUSHED] += 1;
             return;
@@ -5267,6 +5304,7 @@ impl Recorder {
         };
         w35::pushed(w35_on, &mut self.st.push_memo, p.layout, &block[..size]);
         self.st.args_dirty[b] = false;
+        self.st.args_dirty_stages[b] = 0;
         self.st.push_owner = Some(b);
         self.w30_counts[W30_VK_CMDS] += 1;
         self.w35_counts[w35::PUSHED] += 1;
@@ -5473,6 +5511,7 @@ impl Recorder {
             self.st.facts[b] = lean::Facts::of(p, self.needs_rv(p));
             if !same_push_shape {
                 self.st.push_whole[b] = true;
+                self.st.args_dirty_stages[b] = u8::MAX;
             }
             self.st.pipe_dirty[b] = true;
             // Another pipeline: its layout and part offsets may differ.
@@ -5499,7 +5538,32 @@ impl Recorder {
         if dst != src {
             dst.copy_from_slice(src);
             self.st.args_dirty[b] = true;
+            self.st.args_dirty_stages[b] |= 1 << (stage as usize);
         }
+    }
+
+    /// Updates user-data words `[0..len)` of `stage` in place via `f`, which
+    /// returns `(dirty, ret)` where `dirty` is true iff any word changed.
+    /// Avoids an intermediate buffer copy/compare when writing straight from a
+    /// precomputed stage plan.
+    #[inline]
+    pub fn update_user_data_in_place<R>(
+        &mut self,
+        bind: Bind,
+        stage: Stage,
+        len: usize,
+        f: impl FnOnce(&mut [u32]) -> (bool, R),
+    ) -> R {
+        let b = bi(bind);
+        let end = len.min(MAX_WORDS);
+        debug_assert!(len <= MAX_WORDS, "user data past the push block");
+        let dst = &mut self.st.args.stage(b, stage as usize).words[..end];
+        let (dirty, ret) = f(dst);
+        if dirty {
+            self.st.args_dirty[b] = true;
+            self.st.args_dirty_stages[b] |= 1 << (stage as usize);
+        }
+        ret
     }
 
     /// Root view `index` of `stage` (in `RootLayout::root_views` order) = `address`.
@@ -5523,6 +5587,7 @@ impl Recorder {
         if args.views[i] != address {
             args.views[i] = address;
             self.st.args_dirty[b] = true;
+            self.st.args_dirty_stages[b] |= 1 << (stage as usize);
             self.rv_clean[b] = false;
         }
         // Its length isn't known: a bounded descriptor over it is as long as
@@ -5533,6 +5598,7 @@ impl Recorder {
             // Wave 30: a room word is in the push block.
             if self.w30 {
                 self.st.args_dirty[b] = true;
+                self.st.args_dirty_stages[b] |= 1 << (stage as usize);
             }
         }
     }
@@ -5568,6 +5634,7 @@ impl Recorder {
         if args.views[i] != address {
             args.views[i] = address;
             self.st.args_dirty[b] = true;
+            self.st.args_dirty_stages[b] |= 1 << (stage as usize);
             self.rv_clean[b] = false;
         }
         // The descriptor is written at the next draw or dispatch that needs it
@@ -5578,6 +5645,7 @@ impl Recorder {
             // Wave 30: a room word is in the push block.
             if self.w30 {
                 self.st.args_dirty[b] = true;
+                self.st.args_dirty_stages[b] |= 1 << (stage as usize);
             }
         }
     }
