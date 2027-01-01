@@ -183,6 +183,12 @@ pub(super) const TRANSLATION_SWITCHES: &[&str] = &[
     // Issue #5/#9: bounds-check dynamic LDS accesses against the program's allocated LDS size
     // (`lower/lds.rs`; on unless `=0`).
     "VICTORY_SHADER_LDS_BOUNDS",
+    // GPU Wave 6 (all on unless `=0`/`off`).
+    "VICTORY_SHADER_BARRIER_UAV_REACH",
+    "VICTORY_SHADER_RO_SSBO",
+    "VICTORY_SHADER_QUAD_SWIZZLE_FAST",
+    "VICTORY_SHADER_VEC_SSBO",
+    "VICTORY_SHADER_LDS_GUARD_COALESCE",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the

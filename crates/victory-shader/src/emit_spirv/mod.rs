@@ -689,7 +689,13 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
 
     let wave_size = ctx.shader.wave_size;
     let beside_writes = resources::heap_rows_beside_writes(&ctx);
-    let (words, marks) = ctx.w.finish_marked();
+    let ro_ssbo_var = (options::ro_ssbo() && !ctx.heap_written)
+        .then_some(ctx.heap_ssbo_var)
+        .flatten();
+    let (mut words, marks) = ctx.w.finish_marked();
+    if let Some(var) = ro_ssbo_var {
+        words = resources::mark_heap_ssbo_read_only(words, var);
+    }
     let mut words = crate::ssa::optimize(words, &marks, wave_size);
     if helpers_wait && !reconverge::allowed(&words) {
         words = reconverge::without(words);

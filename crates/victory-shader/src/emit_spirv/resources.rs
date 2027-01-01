@@ -550,6 +550,44 @@ pub(crate) fn heap_rows_beside_writes(ctx: &EmitCtx<'_>) -> bool {
     ctx.heap_read && ctx.heap_written && ctx.bounded_vars.contains_key(&HEAP_V4_VAR)
 }
 
+/// When a program never writes to or performs atomics on the heap (`!ctx.heap_written`),
+/// replaces `Aliased` with `NonWritable` on `HEAP_SSBO_VAR` (`u32[]` view of set 0 binding 0).
+/// Safe against NVIDIA 595.99's `NonWritable` bug because that bug only triggers when a shader
+/// both reads and writes set 0 binding 0 (`ctx.heap_read && ctx.heap_written`).
+pub(crate) fn mark_heap_ssbo_read_only(mut words: Vec<u32>, var: u32) -> Vec<u32> {
+    let mut at = 5;
+    let mut aliased_at = None;
+    let mut binding_at = None;
+    let mut has_nw = false;
+    while at < words.len() {
+        let (op, len) = (words[at] as u16, (words[at] >> 16) as usize);
+        if op == spv::OP_FUNCTION || len == 0 {
+            break;
+        }
+        if op == spv::OP_DECORATE && words[at + 1] == var {
+            match words[at + 2] {
+                DEC_ALIASED => aliased_at = Some(at),
+                spv::DEC_NON_WRITABLE => has_nw = true,
+                spv::DEC_BINDING => binding_at = Some(at + len),
+                _ => {}
+            }
+        }
+        at += len;
+    }
+    if let Some(pos) = aliased_at {
+        if has_nw {
+            words.drain(pos..pos + 3);
+        } else {
+            words[pos + 2] = spv::DEC_NON_WRITABLE;
+        }
+    } else if !has_nw {
+        let ins = binding_at.unwrap_or(at);
+        let word0 = (3u32 << 16) | u32::from(spv::OP_DECORATE);
+        words.splice(ins..ins, [word0, var, spv::DEC_NON_WRITABLE]);
+    }
+    words
+}
+
 /// Takes `NonWritable` from the heap's `uvec4[]` view in a finished module, where the program
 /// both writes buffers of the heap and reads such through the other views. NVIDIA's compiler
 /// (595.99) takes the word for the whole binding: a read through the `u32[]` view may then give
@@ -1768,4 +1806,59 @@ fn buffer_get_dimensions(
         .w
         .emit_res(spv::OP_COMPOSITE_CONSTRUCT, st_ty, &[len, zero, zero, zero]);
     Ok(Some(Some(out)))
+}
+
+#[cfg(test)]
+mod ro_ssbo_tests {
+    use super::*;
+
+    fn deco_kinds(words: &[u32], target: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let (op, len) = (words[at] as u16, (words[at] >> 16) as usize);
+            if op == spv::OP_FUNCTION || len == 0 {
+                break;
+            }
+            if op == spv::OP_DECORATE && words[at + 1] == target {
+                out.push(words[at + 2]);
+            }
+            at += len;
+        }
+        out
+    }
+
+    #[test]
+    fn mark_heap_ssbo_read_only_replaces_aliased_with_non_writable() {
+        let var = 7u32;
+        let d3 = (3u32 << 16) | u32::from(spv::OP_DECORATE);
+        let d4 = (4u32 << 16) | u32::from(spv::OP_DECORATE);
+        let words = vec![
+            0x0723_0203,
+            0x0001_0500,
+            0,
+            16,
+            0,
+            d4,
+            var,
+            spv::DEC_DESCRIPTOR_SET,
+            HEAP_SET,
+            d4,
+            var,
+            spv::DEC_BINDING,
+            0,
+            d3,
+            var,
+            DEC_ALIASED,
+            (5u32 << 16) | u32::from(spv::OP_FUNCTION),
+            0,
+            0,
+            0,
+            0,
+        ];
+        let out = mark_heap_ssbo_read_only(words, var);
+        let kinds = deco_kinds(&out, var);
+        assert!(kinds.contains(&spv::DEC_NON_WRITABLE), "{kinds:?}");
+        assert!(!kinds.contains(&DEC_ALIASED), "{kinds:?}");
+    }
 }

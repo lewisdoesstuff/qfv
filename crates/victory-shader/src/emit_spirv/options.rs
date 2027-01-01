@@ -128,6 +128,90 @@ pub fn vec_bda() -> bool {
     })
 }
 
+fn on_unless_off_env(var: &'static str) -> bool {
+    std::env::var(var).map_or(true, |v| {
+        let v = v.trim();
+        !(v == "0" || v.eq_ignore_ascii_case("off"))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread test override for [`barrier_uav_reach`].
+    pub(crate) static TEST_BARRIER_UAV_REACH: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// Per-thread test override for [`ro_ssbo`].
+    pub(crate) static TEST_RO_SSBO: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// Per-thread test override for [`quad_swizzle_fast`].
+    pub(crate) static TEST_QUAD_SWIZZLE_FAST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// Per-thread test override for [`vec_ssbo`].
+    pub(crate) static TEST_VEC_SSBO: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// Per-thread test override for [`lds_guard_coalesce`].
+    pub(crate) static TEST_LDS_GUARD_COALESCE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_SHADER_BARRIER_UAV_REACH` (on unless `=0`/`off`): per-barrier CFG
+/// forward/backward reachability for the UAV-global fence bit (`bit 1`) on `s_barrier`.
+/// Barriers that have no reachable prior UAV write or no reachable subsequent UAV access
+/// emit a workgroup-only barrier instead of `Scope::Device` (`MEMBAR.GPU`).
+pub fn barrier_uav_reach() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BARRIER_UAV_REACH.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off_env("VICTORY_SHADER_BARRIER_UAV_REACH"))
+}
+
+/// `VICTORY_SHADER_RO_SSBO` (on unless `=0`/`off`): decorates `HEAP_SSBO_VAR` with
+/// `NonWritable` and drops `Aliased` when the shader performs zero heap writes/atomics.
+pub fn ro_ssbo() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RO_SSBO.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off_env("VICTORY_SHADER_RO_SSBO"))
+}
+
+/// `VICTORY_SHADER_QUAD_SWIZZLE_FAST` (on unless `=0`/`off`): lowers constant quad-mode
+/// `ds_swizzle_b32` broadcast/swap/identity patterns directly to a single
+/// `quadReadLaneAt` / `quadOp` / value instead of 4× broadcast + select.
+pub fn quad_swizzle_fast() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_QUAD_SWIZZLE_FAST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off_env("VICTORY_SHADER_QUAD_SWIZZLE_FAST"))
+}
+
+/// `VICTORY_SHADER_VEC_SSBO` (on unless `=0`/`off`): vectorizes contiguous 32-bit
+/// `Access::Ssbo` loads when alignment is provably safe.
+pub fn vec_ssbo() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_VEC_SSBO.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off_env("VICTORY_SHADER_VEC_SSBO"))
+}
+
+/// `VICTORY_SHADER_LDS_GUARD_COALESCE` (on unless `=0`/`off`): coalesces consecutive
+/// bounds-checked LDS store blocks that share the same guard predicate.
+pub fn lds_guard_coalesce() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_GUARD_COALESCE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off_env("VICTORY_SHADER_LDS_GUARD_COALESCE"))
+}
+
 /// What the direct emitter's output depends on beyond the DXIL the host keys its SPIR-V cache
 /// by: empty with every switch off, so existing keys stay. (H19's CBV row loads are keyed by
 /// the host's `RootLayout::key_bytes`, from `SpirvLayout::{root_cbv_a16, cbv_vec4}`.)
@@ -139,6 +223,21 @@ pub fn options_key() -> String {
     }
     if vec_bda() {
         k.push_str(" vec-bda=1");
+    }
+    if barrier_uav_reach() {
+        k.push_str(" barrier-uav-reach=1");
+    }
+    if ro_ssbo() {
+        k.push_str(" ro-ssbo=1");
+    }
+    if quad_swizzle_fast() {
+        k.push_str(" quad-swizzle-fast=1");
+    }
+    if vec_ssbo() {
+        k.push_str(" vec-ssbo=1");
+    }
+    if lds_guard_coalesce() {
+        k.push_str(" lds-guard-coalesce=1");
     }
     if f16_native_global() {
         k.push_str(" f16-native=1");

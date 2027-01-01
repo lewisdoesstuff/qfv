@@ -182,3 +182,47 @@ fn gpu_a_quads_derivative_at_a_triangles_edge_reads_its_helper_lanes() {
         );
     }
 }
+
+/// Constant quad-mode `ds_swizzle_b32` patterns emit direct ops instead of 4× broadcast + select.
+#[test]
+fn quad_swizzle_fast_emits_single_op_for_broadcast_swap_identity() {
+    let single = |pattern: u32| {
+        let words = vec![
+            0xD800_0000 | 0x35 << 18 | 0x80 << 8 | pattern, // ds_swizzle_b32 v2, v0 offset:0x80<pattern>
+            2 << 24,
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF800_180F,
+            0x0202_0202, // exp mrt0 v2, v2, v2, v2 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        translate(&words)
+    };
+    let was_h = quad_helpers::TEST.replace(Some(true));
+    let was_f = crate::emit_spirv::options::TEST_QUAD_SWIZZLE_FAST.replace(Some(true));
+    for pat in [0x00u32, 0x55, 0xAA, 0xFF] {
+        let s = single(pat);
+        assert_eq!(
+            calls(&s, "quadReadLaneAt").len(),
+            1,
+            "broadcast 0x80{pat:02X} must emit 1 quadReadLaneAt"
+        );
+        assert_eq!(calls(&s, "quadOp").len(), 0);
+    }
+    for pat in [0xB1u32, 0x4E, 0x1B] {
+        let s = single(pat);
+        assert_eq!(
+            calls(&s, "quadOp").len(),
+            1,
+            "swap 0x80{pat:02X} must emit 1 quadOp"
+        );
+        assert_eq!(calls(&s, "quadReadLaneAt").len(), 0);
+    }
+    let id = single(0xE4);
+    assert_eq!(calls(&id, "quadReadLaneAt").len(), 0);
+    assert_eq!(calls(&id, "quadOp").len(), 0);
+    // Arbitrary pattern falls back to quad_pick (4× quadReadLaneAt).
+    let arb = single(0x12);
+    assert_eq!(calls(&arb, "quadReadLaneAt").len(), 4);
+    crate::emit_spirv::options::TEST_QUAD_SWIZZLE_FAST.set(was_f);
+    quad_helpers::TEST.set(was_h);
+}

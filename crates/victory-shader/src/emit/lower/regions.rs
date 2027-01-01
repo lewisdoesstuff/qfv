@@ -20,6 +20,158 @@ pub(in crate::emit) fn writes_uavs(p: &Program) -> bool {
     })
 }
 
+fn is_uav_write_inst(i: &Inst) -> bool {
+    matches!(
+        i.fields,
+        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
+    ) && (i.name().contains("store") || i.name().contains("atomic"))
+}
+
+fn is_uav_access_inst(i: &Inst) -> bool {
+    is_uav_write_inst(i)
+        || matches!(
+            i.fields,
+            Fields::Image { .. }
+                | Fields::Buffer { .. }
+                | Fields::Flat { .. }
+                | Fields::Smem { .. }
+        )
+}
+
+/// Per-barrier CFG forward/backward reachability for the UAV-global fence bit (`bit 1`) on
+/// `s_barrier` (`VICTORY_SHADER_BARRIER_UAV_REACH`).
+///
+/// A barrier `(b, i)` is returned iff:
+/// 1. Some live UAV write (image/buffer/flat store or atomic) can reach `(b, i)` along any CFG
+///    path from entry (including loop back-edges!), **AND**
+/// 2. Some live UAV access (read, write, atomic, or SMEM load that may alias a UAV) is reachable
+///    after `(b, i)` along any CFG path (including loop back-edges!).
+///
+/// If any block has `Exit::Indirect`, conservatively returns every live `s_barrier`.
+pub(in crate::emit) fn uav_barrier_set(
+    p: &Program,
+    is_eliminated: impl Fn(usize, usize) -> bool,
+) -> HashSet<(usize, usize)> {
+    let n = p.blocks.len();
+    let all_barriers = || -> HashSet<(usize, usize)> {
+        let mut s = HashSet::new();
+        for (b, blk) in p.blocks.iter().enumerate() {
+            for (i, inst) in blk.insts.iter().enumerate() {
+                if !is_eliminated(b, i) && inst.name() == "s_barrier" {
+                    s.insert((b, i));
+                }
+            }
+        }
+        s
+    };
+    if p.blocks
+        .iter()
+        .any(|blk| matches!(blk.exit, Exit::Indirect))
+    {
+        return all_barriers();
+    }
+
+    let mut succs = vec![Vec::new(); n];
+    let mut preds = vec![Vec::new(); n];
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for t in blk.exit.successors() {
+            if t < n {
+                succs[b].push(t);
+                preds[t].push(b);
+            }
+        }
+    }
+
+    let block_writes: Vec<bool> = (0..n)
+        .map(|b| {
+            p.blocks[b]
+                .insts
+                .iter()
+                .enumerate()
+                .any(|(i, inst)| !is_eliminated(b, i) && is_uav_write_inst(inst))
+        })
+        .collect();
+    let block_accesses: Vec<bool> = (0..n)
+        .map(|b| {
+            p.blocks[b]
+                .insts
+                .iter()
+                .enumerate()
+                .any(|(i, inst)| !is_eliminated(b, i) && is_uav_access_inst(inst))
+        })
+        .collect();
+
+    // Forward reachability: can a UAV write reach the entry/exit of block b?
+    let mut write_in = vec![false; n];
+    let mut write_out = block_writes.clone();
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            let new_in = preds[b].iter().any(|&pred| write_out[pred]);
+            if new_in != write_in[b] {
+                write_in[b] = new_in;
+                changed = true;
+            }
+            let new_out = new_in || block_writes[b];
+            if new_out != write_out[b] {
+                write_out[b] = new_out;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Backward reachability: can a UAV access be reached from the entry/exit of block b?
+    let mut access_out = vec![false; n];
+    let mut access_in = block_accesses.clone();
+    loop {
+        let mut changed = false;
+        for b in (0..n).rev() {
+            let new_out = succs[b].iter().any(|&succ| access_in[succ]);
+            if new_out != access_out[b] {
+                access_out[b] = new_out;
+                changed = true;
+            }
+            let new_in = new_out || block_accesses[b];
+            if new_in != access_in[b] {
+                access_in[b] = new_in;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut need = HashSet::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if is_eliminated(b, i) || inst.name() != "s_barrier" {
+                continue;
+            }
+            let before = write_in[b]
+                || blk.insts[..i]
+                    .iter()
+                    .enumerate()
+                    .any(|(j, x)| !is_eliminated(b, j) && is_uav_write_inst(x));
+            if !before {
+                continue;
+            }
+            let after = access_out[b]
+                || blk.insts[i + 1..]
+                    .iter()
+                    .enumerate()
+                    .any(|(j, x)| !is_eliminated(b, i + 1 + j) && is_uav_access_inst(x));
+            if after {
+                need.insert((b, i));
+            }
+        }
+    }
+    need
+}
+
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
 /// mask is written: structurisation's `active` masks hold only lanes that
@@ -845,4 +997,135 @@ pub(in crate::emit) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
         Operand::Scalar { code, .. } if code != NULL => i.read(Reg::S(code)).is_some_and(is_mask),
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod uav_barrier_tests {
+    use super::*;
+    use crate::ir::Block;
+
+    fn mk_inst(words: &[u32]) -> Inst {
+        let mut all = words.to_vec();
+        all.push(0xBF81_0000); // s_endpgm
+        let bytes: Vec<u8> = all.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let machine = crate::gfx10::decode(&bytes)
+            .expect("decode test instruction")
+            .into_iter()
+            .next()
+            .expect("non-empty instruction list");
+        let fields = machine.fields(false);
+        Inst {
+            machine,
+            fields,
+            reads: vec![],
+            writes: vec![],
+        }
+    }
+
+    fn s_barrier() -> Inst {
+        let i = mk_inst(&[0xBF8A_0000]);
+        assert_eq!(i.name(), "s_barrier");
+        i
+    }
+
+    fn buf_store() -> Inst {
+        let i = mk_inst(&[0xE070_0000, 0x8000_0000]);
+        assert_eq!(i.name(), "buffer_store_dword");
+        i
+    }
+
+    fn buf_load() -> Inst {
+        let i = mk_inst(&[0xE030_0000, 0x8000_0000]);
+        assert_eq!(i.name(), "buffer_load_dword");
+        i
+    }
+
+    fn mk_block(insts: Vec<Inst>, exit: Exit) -> Block {
+        Block {
+            offset: 0,
+            phis: vec![],
+            insts,
+            exit,
+            preds: vec![],
+        }
+    }
+
+    #[test]
+    fn trailing_uav_write_outside_loop_drops_uav_global() {
+        let p = Program {
+            blocks: vec![mk_block(
+                vec![s_barrier(), s_barrier(), buf_store()],
+                Exit::End,
+            )],
+            inputs: vec![],
+            vgprs: 8,
+            wave64: false,
+        };
+        let need = uav_barrier_set(&p, |_, _| false);
+        assert!(
+            need.is_empty(),
+            "barriers before trailing UAV write must drop UAV_GLOBAL: {need:?}"
+        );
+    }
+
+    #[test]
+    fn loop_back_edge_with_uav_write_after_barrier_keeps_uav_global() {
+        // b0: jump -> b1
+        // b1: s_barrier; buffer_store; branch b1 | b2
+        // b2: end
+        let p = Program {
+            blocks: vec![
+                mk_block(vec![], Exit::Jump(1)),
+                mk_block(
+                    vec![s_barrier(), buf_store()],
+                    Exit::Branch {
+                        taken: 1,
+                        not_taken: 2,
+                    },
+                ),
+                mk_block(vec![], Exit::End),
+            ],
+            inputs: vec![],
+            vgprs: 8,
+            wave64: false,
+        };
+        let need = uav_barrier_set(&p, |_, _| false);
+        assert!(
+            need.contains(&(1, 0)),
+            "barrier in loop with UAV write wrapping via back-edge must keep UAV_GLOBAL"
+        );
+    }
+
+    #[test]
+    fn uav_write_before_barrier_with_trailing_read_keeps_uav_global() {
+        let p = Program {
+            blocks: vec![mk_block(
+                vec![buf_store(), s_barrier(), buf_load()],
+                Exit::End,
+            )],
+            inputs: vec![],
+            vgprs: 8,
+            wave64: false,
+        };
+        let need = uav_barrier_set(&p, |_, _| false);
+        assert!(
+            need.contains(&(0, 1)),
+            "barrier between UAV write and UAV read must keep UAV_GLOBAL"
+        );
+    }
+
+    #[test]
+    fn uav_write_before_barrier_with_no_access_after_drops_uav_global() {
+        let p = Program {
+            blocks: vec![mk_block(vec![buf_store(), s_barrier()], Exit::End)],
+            inputs: vec![],
+            vgprs: 8,
+            wave64: false,
+        };
+        let need = uav_barrier_set(&p, |_, _| false);
+        assert!(
+            need.is_empty(),
+            "barrier with no UAV access after it must drop UAV_GLOBAL: {need:?}"
+        );
+    }
 }

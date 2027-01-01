@@ -334,6 +334,9 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    /// Per-barrier UAV-global fence set (`VICTORY_SHADER_BARRIER_UAV_REACH`).
+    /// `None`: fall back to shader-global `writes_uavs`.
+    uav_barriers: Option<HashSet<(usize, usize)>>,
     /// The source DPP fetched for the current instruction, and its index
     /// (`lower/dpp_rev.rs`).
     src0: Option<(V, usize)>,
@@ -786,6 +789,16 @@ impl<'a> Lower<'a> {
         // do not run, and all of them in a program with a loop closed by a
         // plain jump (a lane still in it at the iteration limit leaves the
         // program there, `abort_block`).
+        let uav_barriers = if writes_uavs
+            && crate::emit_spirv::options::barrier_uav_reach()
+            && insts().any(|i| i.name() == "s_barrier")
+        {
+            Some(regions::uav_barrier_set(p, |b, i| {
+                rq_ref.is_eliminated(b, i)
+            }))
+        } else {
+            None
+        };
         let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
             let order = crate::ir::reverse_postorder(&p.blocks);
             let mut place = vec![usize::MAX; p.blocks.len()];
@@ -987,6 +1000,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            uav_barriers,
             src0: None,
             console_lanes,
             split_lds,
@@ -1341,7 +1355,12 @@ impl<'a> Lower<'a> {
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
-                let mut mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let needs_uav = self.writes_uavs
+                    && self
+                        .uav_barriers
+                        .as_ref()
+                        .is_none_or(|s| s.contains(&(b, i)));
+                let mut mode = if needs_uav { 1 | 2 | 8 } else { 1 | 8 };
                 // Without the wait for the group (bit 0) where not every
                 // lane arrives, or where the switch says so.
                 let waits = match super::group_sync() {

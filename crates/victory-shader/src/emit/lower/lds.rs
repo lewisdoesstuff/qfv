@@ -91,6 +91,14 @@ impl Lower<'_> {
             }
             // The source sits in the address field.
             let x = self.vgprs(inst, addr.as_ref().ok_or("a swizzle source")?, 1)?[0];
+            let use_quad = mesh_quad || quad && self.s.pixel && crate::emit::quad_helpers::on();
+            if use_quad && offset & 0x8000 != 0 && crate::emit_spirv::options::quad_swizzle_fast() {
+                if let Some(r) = self.try_fast_quad_swizzle(x, offset) {
+                    let reg = dst_reg.ok_or("a swizzle result")?;
+                    self.write(inst, Reg::V(reg), r, guard);
+                    return Ok(());
+                }
+            }
             let lane = self.lane_index();
             let k = |l: &mut Self, v: u32| l.s.m.i32(v);
             let src = if offset & 0x8000 != 0 {
@@ -112,7 +120,7 @@ impl Lower<'_> {
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
             // A pixel's quad through quad reads, helper lanes included (`quad_helpers.rs`).
-            let r = if mesh_quad || quad && self.s.pixel && crate::emit::quad_helpers::on() {
+            let r = if use_quad {
                 self.quad_pick(x, src)
             } else {
                 self.read_lane(x, src)
@@ -352,16 +360,46 @@ impl Lower<'_> {
                 return Ok(());
             }
             let at = self.begin_guarded(guard);
-            for (off, x) in stores {
-                match self.lds_addr(a, off, false) {
-                    LdsAddr::OutOfBounds => {}
-                    LdsAddr::Direct(p) => {
-                        self.s.m.store(self.cur, p, x);
+            if crate::emit_spirv::options::lds_guard_coalesce() {
+                let mut open_checked: Option<(V, _)> = None;
+                for (off, x) in stores {
+                    match self.lds_addr(a, off, false) {
+                        LdsAddr::OutOfBounds => {}
+                        LdsAddr::Direct(p) => {
+                            if let Some((_, inner)) = open_checked.take() {
+                                self.end_guarded(inner, &[]);
+                            }
+                            self.s.m.store(self.cur, p, x);
+                        }
+                        LdsAddr::Checked { p, in_bounds } => {
+                            if open_checked.as_ref().is_some_and(|(g, _)| *g == in_bounds) {
+                                self.s.m.store(self.cur, p, x);
+                            } else {
+                                if let Some((_, inner)) = open_checked.take() {
+                                    self.end_guarded(inner, &[]);
+                                }
+                                let inner = self.begin_guarded(Some(in_bounds));
+                                self.s.m.store(self.cur, p, x);
+                                open_checked = Some((in_bounds, inner));
+                            }
+                        }
                     }
-                    LdsAddr::Checked { p, in_bounds } => {
-                        let w_at = self.begin_guarded(Some(in_bounds));
-                        self.s.m.store(self.cur, p, x);
-                        self.end_guarded(w_at, &[]);
+                }
+                if let Some((_, inner)) = open_checked {
+                    self.end_guarded(inner, &[]);
+                }
+            } else {
+                for (off, x) in stores {
+                    match self.lds_addr(a, off, false) {
+                        LdsAddr::OutOfBounds => {}
+                        LdsAddr::Direct(p) => {
+                            self.s.m.store(self.cur, p, x);
+                        }
+                        LdsAddr::Checked { p, in_bounds } => {
+                            let w_at = self.begin_guarded(Some(in_bounds));
+                            self.s.m.store(self.cur, p, x);
+                            self.end_guarded(w_at, &[]);
+                        }
                     }
                 }
             }
@@ -510,6 +548,53 @@ impl Lower<'_> {
             }
             LdsAddr::OutOfBounds => self.s.m.i32(0),
         }
+    }
+
+    /// Fast path for constant quad-mode `ds_swizzle_b32` (`offset & 0x8000 != 0`,
+    /// `VICTORY_SHADER_QUAD_SWIZZLE_FAST`).
+    ///
+    /// - `(p, p, p, p)` -> single `quadReadLaneAt(x, p)` (`OpGroupNonUniformQuadBroadcast`)
+    /// - `(1, 0, 3, 2)` (`0x80B1`) -> `quadOp(x, 0)` (`QuadSwapHorizontal`)
+    /// - `(2, 3, 0, 1)` (`0x804E`) -> `quadOp(x, 1)` (`QuadSwapVertical`)
+    /// - `(3, 2, 1, 0)` (`0x801B`) -> `quadOp(x, 2)` (`QuadSwapDiagonal`)
+    /// - `(0, 1, 2, 3)` (`0x80E4`) -> identity `x`
+    fn try_fast_quad_swizzle(&mut self, x: V, offset: u32) -> Option<V> {
+        let p0 = offset & 3;
+        let p1 = (offset >> 2) & 3;
+        let p2 = (offset >> 4) & 3;
+        let p3 = (offset >> 6) & 3;
+        let c = self.cur;
+        if (p0, p1, p2, p3) == (0, 1, 2, 3) {
+            return Some(x);
+        }
+        if p0 == p1 && p1 == p2 && p2 == p3 {
+            self.s.flags |= flags::WAVE_OPS;
+            let lane = self.s.m.i32(p0);
+            return Some(self.s.op(
+                c,
+                "quadReadLaneAt.i32",
+                Attr::NoUnwind,
+                self.s.t.i32,
+                122,
+                &[x, lane],
+            ));
+        }
+        let dir = match (p0, p1, p2, p3) {
+            (1, 0, 3, 2) => 0u32,
+            (2, 3, 0, 1) => 1,
+            (3, 2, 1, 0) => 2,
+            _ => return None,
+        };
+        self.s.flags |= flags::WAVE_OPS;
+        let dir_k = self.s.m.i32(dir);
+        Some(self.s.op(
+            c,
+            "quadOp.i32",
+            Attr::NoUnwind,
+            self.s.t.i32,
+            123,
+            &[x, dir_k],
+        ))
     }
 
     fn and_cond(&mut self, a: Option<V>, b: V) -> V {
