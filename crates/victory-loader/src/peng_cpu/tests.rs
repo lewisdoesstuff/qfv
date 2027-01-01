@@ -53,6 +53,10 @@ fn enabled_switches_default_on_and_disable_individually() {
     assert!(all_on.bone_prefetch);
     assert!(all_on.dsp_vm_avx2);
     assert!(all_on.draw_slot_prefetch);
+    assert!(all_on.bump_batch);
+    assert!(all_on.occ_loop_hoist);
+    assert!(all_on.skel_tls_hoist);
+    assert!(all_on.vis_lock_or);
 
     for (var, check) in [
         (
@@ -110,6 +114,22 @@ fn enabled_switches_default_on_and_disable_individually() {
         (
             "VICTORY_PENG_DRAW_SLOT_PREFETCH",
             (|e: &Enabled| !e.draw_slot_prefetch && e.zero_scan) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_BUMP_BATCH",
+            (|e: &Enabled| !e.bump_batch && e.occ_loop_hoist) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_OCC_LOOP_HOIST",
+            (|e: &Enabled| !e.occ_loop_hoist && e.skel_tls_hoist) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_SKEL_TLS_HOIST",
+            (|e: &Enabled| !e.skel_tls_hoist && e.vis_lock_or) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_VIS_LOCK_OR",
+            (|e: &Enabled| !e.vis_lock_or && e.bump_batch) as fn(&Enabled) -> bool,
         ),
     ] {
         let e = Enabled::from_lookup(|k| (k == var).then(|| "0".into())).unwrap();
@@ -647,6 +667,60 @@ fn every_peng_cpu_site_matches_retail_title() {
                 &early_out_r9::ENTRY_ORIGINAL,
             )
             .expect("early_out_r9 entry");
+
+            // Wave J: batch bump allocator + occlusion prefetch + skeletal TLS hoist + vis lock-or
+            patch::check_bytes(
+                base,
+                size,
+                bump_batch::BATCH1_RVA,
+                &bump_batch::BATCH1_ENTRY,
+            )
+            .expect("bump_batch batch1 entry");
+            patch::check_bytes(base, size, 0x04F2_C0B4, &bump_batch::BATCH1_TAIL)
+                .expect("bump_batch batch1 tail");
+            patch::check_bytes(
+                base,
+                size,
+                bump_batch::BATCH2_RVA,
+                &bump_batch::BATCH2_ENTRY,
+            )
+            .expect("bump_batch batch2 entry");
+            patch::check_bytes(base, size, 0x04F2_C7BB, &bump_batch::BATCH2_TAIL)
+                .expect("bump_batch batch2 tail");
+            patch::check_bytes(
+                base,
+                size,
+                occ_loop_hoist::LOOP_START,
+                &occ_loop_hoist::LOOP_ORIGINAL,
+            )
+            .expect("occ_loop_hoist loop");
+            patch::check_bytes(
+                base,
+                size,
+                skel_tls_hoist::FN_START,
+                &skel_tls_hoist::SKEL_NODE_ENTRY,
+            )
+            .expect("skel_tls_hoist entry");
+            patch::check_bytes(base, size, 0x0395_D676, &skel_tls_hoist::SKEL_NODE_MID)
+                .expect("skel_tls_hoist mid");
+            patch::check_bytes(base, size, 0x0395_D74B, &skel_tls_hoist::SKEL_NODE_TAIL)
+                .expect("skel_tls_hoist tail");
+            patch::check_bytes(
+                base,
+                size,
+                skel_tls_hoist::CHILD_LOOP_RVA,
+                &skel_tls_hoist::CHILD_LOOP_BYTES,
+            )
+            .expect("skel_tls_hoist child loop");
+            patch::check_bytes(
+                base,
+                size,
+                vis_lock_or::R11_INIT_RVA,
+                &vis_lock_or::R11_INIT_BYTES,
+            )
+            .expect("vis_lock_or r11 init");
+            patch::check_bytes(base, size, vis_lock_or::SITE_RVA, &vis_lock_or::SITE_BYTES)
+                .expect("vis_lock_or site");
         }
     }
 }

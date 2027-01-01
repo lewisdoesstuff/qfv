@@ -75,6 +75,14 @@
 //!   early-out fast path for `0x04DE98B0` out.
 //! - `VICTORY_PENG_EARLY_OUT_R9=0` leaves the shrink-wrapped `r9 == 0`
 //!   early-out fast path for 5RT leaf `0x04E4AF00` out.
+//! - `VICTORY_PENG_BUMP_BATCH=0` leaves the single-check batch bump-allocator
+//!   trampolines inside `0x04F2B980` out.
+//! - `VICTORY_PENG_OCC_LOOP_HOIST=0` leaves the dual-row `prefetcht0`
+//!   trampoline inside `0x04834F00` (`0x0483529F..0x04835337`) out.
+//! - `VICTORY_PENG_SKEL_TLS_HOIST=0` leaves the single `gs:[0x58]` TLS hoist
+//!   for `0x0395D660` and child `prefetchw` in `0x0395D5B2` (`0x0395D500`) out.
+//! - `VICTORY_PENG_VIS_LOCK_OR=0` leaves the test-before-`lock or` patch at
+//!   `0x04F2AD71` inside `0x04F2AB60` out.
 //!
 //! Existing `spin_fixes` (`+0x4B40` TTAS lock, `+0x4D9_DA60` MPMC pop pause) live
 //! in `crate::spin_fixes` and are NOT duplicated here.
@@ -91,6 +99,8 @@ pub mod bone_prefetch;
 pub mod branchless_dist;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod bsearch_prefetch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod bump_batch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod comp_find;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -125,6 +135,8 @@ pub mod jobs;
 pub mod key_scan;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod list_prefetch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod occ_loop_hoist;
 pub mod patch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod rt_prefetch;
@@ -135,10 +147,14 @@ pub mod shrink_wrap_xmm;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod simulation;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod skel_tls_hoist;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod sse_loop_avx2;
 pub mod stream;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod tls_hoist;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod vis_lock_or;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod visibility;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -207,6 +223,10 @@ pub struct Enabled {
     pub draw_slot_prefetch: bool,
     pub shrink_wrap_xmm: bool,
     pub early_out_r9: bool,
+    pub bump_batch: bool,
+    pub occ_loop_hoist: bool,
+    pub skel_tls_hoist: bool,
+    pub vis_lock_or: bool,
 }
 
 impl Enabled {
@@ -262,6 +282,10 @@ impl Enabled {
             draw_slot_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_DRAW_SLOT_PREFETCH", true),
             shrink_wrap_xmm: switch_on_lookup(&lookup, "VICTORY_PENG_SHRINK_WRAP_XMM", true),
             early_out_r9: switch_on_lookup(&lookup, "VICTORY_PENG_EARLY_OUT_R9", true),
+            bump_batch: switch_on_lookup(&lookup, "VICTORY_PENG_BUMP_BATCH", true),
+            occ_loop_hoist: switch_on_lookup(&lookup, "VICTORY_PENG_OCC_LOOP_HOIST", true),
+            skel_tls_hoist: switch_on_lookup(&lookup, "VICTORY_PENG_SKEL_TLS_HOIST", true),
+            vis_lock_or: switch_on_lookup(&lookup, "VICTORY_PENG_VIS_LOCK_OR", true),
         })
     }
 }
@@ -623,6 +647,42 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "peng_cpu early_out_r9: skipped");
                     skipped.push("early_out_r9");
+                }
+            }
+        }
+        if enabled.bump_batch {
+            match bump_batch::install(base, size, &mut arena) {
+                Ok(()) => installed.push("bump_batch"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu bump_batch: skipped");
+                    skipped.push("bump_batch");
+                }
+            }
+        }
+        if enabled.occ_loop_hoist {
+            match occ_loop_hoist::install(base, size, &mut arena) {
+                Ok(()) => installed.push("occ_loop_hoist"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu occ_loop_hoist: skipped");
+                    skipped.push("occ_loop_hoist");
+                }
+            }
+        }
+        if enabled.skel_tls_hoist {
+            match skel_tls_hoist::install(base, size, &mut arena) {
+                Ok(()) => installed.push("skel_tls_hoist"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu skel_tls_hoist: skipped");
+                    skipped.push("skel_tls_hoist");
+                }
+            }
+        }
+        if enabled.vis_lock_or {
+            match vis_lock_or::install(base, size, &mut arena) {
+                Ok(()) => installed.push("vis_lock_or"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu vis_lock_or: skipped");
+                    skipped.push("vis_lock_or");
                 }
             }
         }
