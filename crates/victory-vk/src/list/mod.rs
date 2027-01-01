@@ -44,6 +44,8 @@ pub mod clamp_pool;
 pub mod indirect;
 pub mod indirect_vis;
 mod lean;
+/// Volumetric fog / headlight mist bilateral denoiser (`VICTORY_SMOOTH_MIST`).
+pub mod mist;
 mod named;
 mod programs;
 pub mod rgb9e5;

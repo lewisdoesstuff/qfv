@@ -67,6 +67,8 @@ pub(crate) mod held_clear;
 pub(crate) mod mesh_audit;
 /// Black mirrors: the mirror TAA's root table 1 entry 6 CBV checked for a zero address.
 pub(crate) mod mirror_cbv;
+/// Volumetric fog / headlight mist bilateral denoiser (`VICTORY_SMOOTH_MIST`).
+pub(crate) mod mist;
 // A recording's wait for a pipeline of the compile pool.
 mod pipe_wait;
 /// DLSS Ray Reconstruction (Wave C): the G-buffer and hit-distance captures

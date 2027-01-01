@@ -219,6 +219,7 @@ impl Side {
             heaps,
             heap_ranges,
             failed,
+            holds,
             alias,
             back,
             heaps_gen,
@@ -246,6 +247,7 @@ impl Side {
             view_cache,
             home_cache,
             root_homes,
+            rr_keep,
             ..
         } = self;
         let w17a = *w17a;
@@ -393,6 +395,16 @@ impl Side {
             twins_before_w17(b, rec, &twins, twin_pending, twin_fresh);
         } else {
             twins_before(b, rec, &twins);
+        }
+        let mist_step = match known {
+            Some(f) => f.mist,
+            None => mist::step_of(&shader().hash),
+        };
+        if mist_step != mist::MIST_NONE
+            && mist::mode() != 0
+            && mist::before(b, rec, &roots[1], heaps, alias, holds, rr_keep, mist_step)
+        {
+            memo[1] = BindMemo::default();
         }
         split_marks.mark(2);
         // T2.7: the last complete bind of this pipeline under these heaps

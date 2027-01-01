@@ -50,6 +50,8 @@ pub(in crate::vklist) struct DispatchFacts {
     pub(in crate::vklist) exposure_sums: bool,
     /// It is the reflections' own ([`is_reflections`]).
     pub(in crate::vklist) reflections: bool,
+    /// Smooth-mist pass tag (`mist::MIST_*`: 0 none, 1 keep, 2 even-two, 3 even-one).
+    pub(in crate::vklist) mist: u8,
     /// [`StageFacts::table_uavs`]: how many, their root slots and offsets.
     uavs: u8,
     slot: [u8; MOST],
@@ -101,6 +103,7 @@ impl DispatchFacts {
             temporal: is_temporal_resolve(&shader.hash),
             exposure_sums: is_exposure_sums(&shader.hash),
             reflections: is_reflections(&shader.hash),
+            mist: mist::step_of(&shader.hash),
             uavs: n as u8,
             slot,
             offset,
@@ -129,6 +132,7 @@ impl DispatchFacts {
             temporal: false,
             exposure_sums: false,
             reflections: false,
+            mist: 0,
             uavs: 0,
             slot: [0; MOST],
             offset: [0; MOST],
