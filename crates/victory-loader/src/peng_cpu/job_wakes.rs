@@ -84,6 +84,17 @@ struct Limits {
     awake: i32,
 }
 
+fn default_workers_max() -> i32 {
+    let lps = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(16);
+    // On <=12 logical processors (e.g. 6c/12t), capping each title job group to 6
+    // concurrently awake workers avoids 14-worker kernel/scheduler oversubscription
+    // against the 5 render threads (-1.2 ms p50 on 4K city-dense-drive, #3338 vs #3331).
+    // Set VICTORY_PENG_WORKERS_MAX=0 to force uncapped.
+    if lps <= 12 { 6 } else { i32::MAX }
+}
+
 fn limits() -> Limits {
     static ASKED: OnceLock<Limits> = OnceLock::new();
     *ASKED.get_or_init(|| {
@@ -93,9 +104,17 @@ fn limits() -> Limits {
                 .and_then(|v| v.trim().parse::<i32>().ok())
                 .filter(|&n| n > 0)
         };
+        let awake = match std::env::var("VICTORY_PENG_WORKERS_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+        {
+            Some(0) => i32::MAX,
+            Some(n) if n > 0 => n,
+            _ => default_workers_max(),
+        };
         Limits {
             at_once: num("VICTORY_PENG_WAKES_MAX").unwrap_or(2),
-            awake: num("VICTORY_PENG_WORKERS_MAX").unwrap_or(i32::MAX),
+            awake,
         }
     })
 }

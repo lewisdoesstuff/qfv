@@ -1266,7 +1266,8 @@ pub fn pipeline_stages(pipeline: vk::Pipeline) -> Option<u32> {
 }
 
 /// Whether same-PSO compute dispatch DGC is enabled (`VICTORY_VK_DGC_COMPUTE`,
-/// default ON; `0`/`off`/`false` disables).
+/// default OFF; `1`/`on`/`true` enables). Explicit GPU preprocess + barrier on
+/// small compute batches added +3.0 ms GPU exec on RTX 5070 Ti (#3341 vs #3342).
 #[inline]
 pub fn compute_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1277,12 +1278,12 @@ pub fn compute_enabled() -> bool {
 }
 
 fn parse_compute_enabled(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw,
         Some(v)
-            if v.eq_ignore_ascii_case("0")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("false")
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
     )
 }
 
@@ -5891,9 +5892,10 @@ mod tests {
 
     #[test]
     fn dgc_compute_helpers_and_layout() {
-        assert!(parse_compute_enabled(None));
+        assert!(!parse_compute_enabled(None));
         assert!(parse_compute_enabled(Some("1")));
         assert!(parse_compute_enabled(Some("on")));
+        assert!(parse_compute_enabled(Some("TRUE")));
         assert!(!parse_compute_enabled(Some("0")));
         assert!(!parse_compute_enabled(Some("off")));
         assert!(!parse_compute_enabled(Some("FALSE")));
