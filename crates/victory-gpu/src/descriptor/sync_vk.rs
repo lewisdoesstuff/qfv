@@ -370,9 +370,29 @@ pub(super) fn take_own_pages_parts(
                         // vk-take-pin-batch: only the heap's overlap is
                         // asked (`take_narrow_on`), not the whole ring.
                         let t_ring = std::time::Instant::now();
-                        query_ring_write_watch(o_from, o_to, !take_narrow_on(), |pf, pt, kind| {
-                            out.push((pf, pt, kind));
-                        });
+                        let before = work.len();
+                        query_ring_write_watch(
+                            o_from,
+                            o_to,
+                            !take_narrow_on(),
+                            |pf, pt, kind, subpage_mask| {
+                                push_sync_pages_subpage(
+                                    &mut work,
+                                    at,
+                                    start,
+                                    end,
+                                    step,
+                                    pf,
+                                    pt,
+                                    kind,
+                                    subpage_mask,
+                                );
+                            },
+                        );
+                        OWN_SRC[1].fetch_add(
+                            (work.len() - before) as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         let ns = t_ring.elapsed().as_nanos() as u64;
                         TAKE_SPLIT[2].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
                         sync_slow::note(Part::Ring, ns);

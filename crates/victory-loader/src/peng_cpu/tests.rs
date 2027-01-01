@@ -721,7 +721,131 @@ fn every_peng_cpu_site_matches_retail_title() {
             .expect("vis_lock_or r11 init");
             patch::check_bytes(base, size, vis_lock_or::SITE_RVA, &vis_lock_or::SITE_BYTES)
                 .expect("vis_lock_or site");
+            patch::check_bytes(
+                base,
+                size,
+                shrink_wrap_sphere_grid::SITE_RVA,
+                &shrink_wrap_sphere_grid::SITE_BYTES,
+            )
+            .expect("shrink_wrap_sphere_grid site");
+            patch::check_bytes(
+                base,
+                size,
+                shrink_wrap_sphere_grid::CHECK_RVA,
+                &shrink_wrap_sphere_grid::CHECK_BYTES,
+            )
+            .expect("shrink_wrap_sphere_grid check");
+            patch::check_bytes(
+                base,
+                size,
+                shrink_wrap_sphere_grid::EARLY_TARGET_RVA,
+                &shrink_wrap_sphere_grid::EARLY_TARGET_BYTES,
+            )
+            .expect("shrink_wrap_sphere_grid early target");
+            patch::check_bytes(
+                base,
+                size,
+                entity_flag_early_out::SITE_RVA,
+                &entity_flag_early_out::SITE_BYTES,
+            )
+            .expect("entity_flag_early_out site");
+            patch::check_bytes(
+                base,
+                size,
+                entity_flag_early_out::CHECK_RVA,
+                &entity_flag_early_out::CHECK_BYTES,
+            )
+            .expect("entity_flag_early_out check");
+            patch::check_bytes(
+                base,
+                size,
+                entity_flag_early_out::EARLY_STORE_RVA,
+                &entity_flag_early_out::EARLY_STORE_BYTES,
+            )
+            .expect("entity_flag_early_out early store");
+            patch::check_bytes(
+                base,
+                size,
+                frustum_stlf_fix::STORE_RVA,
+                &frustum_stlf_fix::STORE_BYTES,
+            )
+            .expect("frustum_stlf_fix store");
+            patch::check_bytes(
+                base,
+                size,
+                frustum_stlf_fix::SITE_RVA,
+                &frustum_stlf_fix::SITE_BYTES,
+            )
+            .expect("frustum_stlf_fix site");
         }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn wave_l_peng_trampolines_branch_targets_and_parity() {
+    // shrink_wrap_sphere_grid: jae rel8 at 9..11 lands on xor eax,eax; ret at 21 (0x15).
+    let sw = &shrink_wrap_sphere_grid::STUB_TEMPLATE;
+    assert_eq!(sw[9], 0x73);
+    assert_eq!(11 + sw[10] as usize, 0x15);
+    assert_eq!(&sw[0x15..], &[0x31, 0xC0, 0xC3]);
+
+    // entity_flag_early_out: jne rel8 at 7..9 lands on mov [rcx+0x10], r8d; ret at 33 (0x21).
+    let ef = &entity_flag_early_out::STUB_TEMPLATE;
+    assert_eq!(ef[7], 0x75);
+    assert_eq!(9 + ef[8] as usize, 0x21);
+    assert_eq!(&ef[0x21..], &[0x44, 0x89, 0x41, 0x10, 0xC3]);
+
+    // frustum_stlf_fix: exact 10-byte replacement (`vmovaps xmm10, xmm9` + 5B NOP).
+    assert_eq!(
+        frustum_stlf_fix::PATCH_BYTES.len(),
+        frustum_stlf_fix::SITE_BYTES.len()
+    );
+    assert_eq!(
+        &frustum_stlf_fix::PATCH_BYTES[..5],
+        &[0xC4, 0x41, 0x78, 0x28, 0xD1]
+    );
+
+    // Execute early-out paths inside a VirtualAlloc PAGE_EXECUTE_READWRITE page.
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *mut u8, size: usize, alloc_type: u32, protect: u32) -> *mut u8;
+        fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
+    }
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+    let page = unsafe {
+        VirtualAlloc(
+            std::ptr::null_mut(),
+            4096,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        )
+    };
+    assert!(!page.is_null(), "VirtualAlloc failed");
+
+    // 1. Test shrink_wrap_sphere_grid early-out for radius <= 0.0f.
+    unsafe {
+        std::ptr::copy_nonoverlapping(sw.as_ptr(), page, sw.len());
+        let f: extern "system" fn(*const u8, *const f32) -> u32 = std::mem::transmute(page);
+        let sphere_zero = [0.0f32, 0.0, 0.0, 0.0];
+        let sphere_neg = [1.0f32, 2.0, 3.0, -5.0];
+        assert_eq!(f(std::ptr::null(), sphere_zero.as_ptr()), 0);
+        assert_eq!(f(std::ptr::null(), sphere_neg.as_ptr()), 0);
+    }
+
+    // 2. Test entity_flag_early_out early-out when `[rcx + 0x33d] & 2 != 0`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(ef.as_ptr(), page, ef.len());
+        let f: extern "system" fn(*mut u8, *const u8, u32) = std::mem::transmute(page);
+        let mut obj = vec![0u8; 0x400];
+        obj[0x33d] = 0x02;
+        f(obj.as_mut_ptr(), std::ptr::null(), 0x1234_5678);
+        let written = u32::from_le_bytes(obj[0x10..0x14].try_into().unwrap());
+        assert_eq!(written, 0x1234_5678);
+        VirtualFree(page, 0, MEM_RELEASE);
     }
 }
 

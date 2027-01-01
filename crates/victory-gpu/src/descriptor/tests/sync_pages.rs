@@ -85,6 +85,7 @@ fn the_rings_pages_stay_in_the_work() {
         from,
         to,
         kind: DESC_PAGE,
+        subpage_mask: 0xFF,
     };
     let (ring, ring_end) = (0x10_0000, 0x20_0000);
     let mut work = vec![
@@ -125,6 +126,7 @@ fn a_second_look_finds_the_records_written_since() {
         from: START as usize + 80,
         to: START as usize + 240,
         kind: DESC_PAGE,
+        subpage_mask: 0xFF,
     };
     let was = vec![7u8; p.to - p.from];
     let mut is = was.clone();

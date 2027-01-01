@@ -26,8 +26,8 @@ pub(super) fn take_ring_write_watch_pages() -> Vec<SyncPage> {
             continue;
         }
         let step = u64::from(step);
-        query_ring_write_watch(o_from, o_to, false, |pf, pt, kind| {
-            push_sync_pages(&mut work, at, start, end, step, pf, pt, kind);
+        query_ring_write_watch(o_from, o_to, false, |pf, pt, kind, subpage_mask| {
+            push_sync_pages_subpage(&mut work, at, start, end, step, pf, pt, kind, subpage_mask);
         });
     }
     work
@@ -63,19 +63,23 @@ pub(super) fn query_ring_write_watch(
     o_from: usize,
     o_to: usize,
     drain_full: bool,
-    mut on_range: impl FnMut(usize, usize, u8),
+    mut on_range: impl FnMut(usize, usize, u8, u8),
 ) {
     use crate::desc_ring_hook::{self as hook, RingMode};
     match hook::ring_mode(o_from, o_to) {
         RingMode::Ww => {
-            crate::vram_home::query_vk_ring_desc_dirty(o_from, o_to, drain_full, on_range);
+            crate::vram_home::query_vk_ring_desc_dirty(o_from, o_to, drain_full, |f, t, k| {
+                on_range(f, t, k, 0xFF);
+            });
         }
         RingMode::WwDrain => {
-            crate::vram_home::query_vk_ring_desc_dirty(o_from, o_to, drain_full, on_range);
+            crate::vram_home::query_vk_ring_desc_dirty(o_from, o_to, drain_full, |f, t, k| {
+                on_range(f, t, k, 0xFF);
+            });
             hook::drop_marks(o_from, o_to);
         }
-        RingMode::NoWw => hook::drain_ring(o_from, o_to, |pf, pt| {
-            on_range(pf, pt, crate::vram_home::DESC_PAGE);
+        RingMode::NoWw => hook::drain_ring(o_from, o_to, |pf, pt, subpage_mask| {
+            on_range(pf, pt, crate::vram_home::DESC_PAGE, subpage_mask);
         }),
         RingMode::Verify => {
             let mut ranges = Vec::new();
@@ -84,7 +88,7 @@ pub(super) fn query_ring_write_watch(
             });
             hook::verify_ring(o_from, o_to, &mut ranges);
             for (f, t, k) in ranges {
-                on_range(f, t, k);
+                on_range(f, t, k, 0xFF);
             }
         }
     }
@@ -117,6 +121,22 @@ pub(super) fn push_sync_pages(
     pt: usize,
     kind: u8,
 ) {
+    push_sync_pages_subpage(work, at, start, end, step, pf, pt, kind, 0xFF);
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_sync_pages_subpage(
+    work: &mut Vec<SyncPage>,
+    at: usize,
+    start: u64,
+    end: u64,
+    step: u64,
+    pf: usize,
+    pt: usize,
+    kind: u8,
+    subpage_mask: u8,
+) {
     let (pf, pt) = if kind == crate::vram_home::DESC_FED {
         let r = victory_mem::Range {
             start: pf as u64,
@@ -139,6 +159,11 @@ pub(super) fn push_sync_pages(
             // Counted from the heap's start: such a cut is between two records.
             let rel = from.saturating_sub(start as usize);
             let to = last.min(from - rel % piece + piece);
+            let mask = if subpage_mask != 0xFF && to - from <= 4096 {
+                subpage_mask
+            } else {
+                0xFF
+            };
             work.push(SyncPage {
                 at,
                 start,
@@ -146,6 +171,7 @@ pub(super) fn push_sync_pages(
                 from,
                 to,
                 kind,
+                subpage_mask: mask,
             });
             from = to;
         }

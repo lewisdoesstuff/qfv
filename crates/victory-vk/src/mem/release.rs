@@ -3446,8 +3446,23 @@ impl MemRelease {
                                 let i = lo + j;
                                 let run = pushes[i].0;
                                 let base = raw_ptrs[push_page_idx[i]];
-                                // The next run's first unit loads while this
-                                // one hashes (`guard::prefetch_unit`).
+                                // Prefetch `i + 2` page index + pointer slot to
+                                // hide the indirect lookup miss (48.1% L1M in
+                                // #3332 uProf `before_opts`).
+                                #[cfg(target_arch = "x86_64")]
+                                if let Some(&pi2) = push_page_idx.get(i + 2) {
+                                    // SAFETY: hint only; `pi2` is an in-bounds index.
+                                    unsafe {
+                                        std::arch::x86_64::_mm_prefetch::<
+                                            { std::arch::x86_64::_MM_HINT_T0 },
+                                        >(
+                                            raw_ptrs.as_ptr().add(pi2).cast()
+                                        );
+                                    }
+                                }
+                                // The next run's first 512 B loads with T0 so it
+                                // hands off seamlessly to `hash_unit_vaes`'s
+                                // `[512..4096)` T0 prefetch stream.
                                 if let Some(&(next, _)) = pushes.get(i + 1) {
                                     let nb = raw_ptrs[push_page_idx[i + 1]];
                                     if nb != 0 {
@@ -3461,7 +3476,7 @@ impl MemRelease {
                                                     .min(victory_mem::guard::UNIT as usize),
                                             )
                                         };
-                                        victory_mem::guard::prefetch_unit_head_nta(nbytes);
+                                        victory_mem::guard::prefetch_unit_head_t0(nbytes);
                                     }
                                 }
                                 if base == 0 {

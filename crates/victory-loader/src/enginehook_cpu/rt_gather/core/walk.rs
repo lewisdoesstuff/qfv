@@ -369,19 +369,31 @@ pub fn look_block_while<M: Memory, T: Title>(
     looks: &mut Looks,
     wanted: impl Fn() -> bool,
 ) -> bool {
-    let n = records(m, s);
+    // Hoist scene list counts and base pointers out of the per-record loop
+    // (previously `record(m, s, j)` re-read them on every single entry).
+    let first_len = m.u32(s + at::LISTS[0]);
+    let second_len = m.u32(s + at::LISTS[1]);
+    let n = first_len.wrapping_add(second_len);
+    let base0 = if first_len != 0 {
+        m.u64(s + at::LISTS[0] + 4)
+    } else {
+        0
+    };
+    let base1 = if second_len != 0 {
+        m.u64(s + at::LISTS[1] + 4)
+    } else {
+        0
+    };
+    let to = to.min(n);
     // The groups asked for so far end at `asked`: the group the look is
     // in and the whole one after it, and none past the walk's end.
     let (mut asked, mut more) = (from, true);
-    let mut entered = from;
-    for i in from..to {
+    let mut i = from;
+    while i < to {
         while more && asked < n && asked <= i.saturating_add(ahead::GROUP) {
             let next = n.min(asked.saturating_add(ahead::GROUP));
             more = ahead::group(m, s, w.frame, asked, next);
             asked = next;
-        }
-        if i < entered {
-            continue;
         }
         if !wanted() {
             return false;
@@ -391,10 +403,15 @@ pub fn look_block_while<M: Memory, T: Title>(
         // behind its attached record, known only after its entry, and
         // the line is asked for while the records before it are done.
         let mut arms = [(0u64, Arm::NotInScene); ENTRIES];
-        let mut n = 0;
+        let mut count = 0usize;
         let mut whole = true;
-        for j in i..to.min(i.saturating_add(ENTRIES as u32)) {
-            let record = record(m, s, j);
+        let batch_end = to.min(i.saturating_add(ENTRIES as u32));
+        for j in i..batch_end {
+            let record = if j < first_len {
+                base0 + u64::from(j) * at::RECORD
+            } else {
+                base1 + u64::from(j - first_len) * at::RECORD
+            };
             let entity = m.u64(record);
             if entity == 0 {
                 whole = false;
@@ -407,11 +424,11 @@ pub fn look_block_while<M: Memory, T: Title>(
             if let Arm::General(e) = &arm {
                 crate::enginehook_cpu::rt_gather::core::prep::ask(m, e);
             }
-            arms[n] = (entity, arm);
-            n += 1;
+            arms[count] = (entity, arm);
+            count += 1;
         }
-        let first = looks.held.len() - n;
-        for (k, (entity, arm)) in arms[..n].iter().enumerate() {
+        let first = looks.held.len() - count;
+        for (k, (entity, arm)) in arms[..count].iter().enumerate() {
             let seen = after_entry(m, title, w, h, s, *arm, looks);
             looks.held[first + k].late |= title.unanswered(true);
             looks.entities.push((*entity, seen));
@@ -419,7 +436,7 @@ pub fn look_block_while<M: Memory, T: Title>(
         if !whole {
             return false;
         }
-        entered = i + n as u32;
+        i += count as u32;
     }
     true
 }

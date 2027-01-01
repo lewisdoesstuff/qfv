@@ -1163,7 +1163,7 @@ fn serial_bench_builder_1_against_the_titles_own() {
         // SAFETY: as above.
         unsafe {
             let built = title.build::<false>(part, record, table);
-            super::super::mark_built(table, built.pages);
+            super::super::mark_built(table, built.pages, &built.chunks);
             count(built);
         }
     };

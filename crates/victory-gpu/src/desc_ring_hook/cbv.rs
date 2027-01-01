@@ -161,10 +161,29 @@ pub(super) unsafe fn apply_fast(
 ) -> bool {
     // SAFETY: matches 0x04da8e79..0x04da8f43 instruction-for-instruction.
     unsafe {
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+
         let slot = usize::from(slot_info as u16 >> 2);
         let view_obj = part
             .wrapping_add_signed(VIEW_OBJS_OFF)
             .wrapping_add(slot << 6);
+        let dirty_ptr = part.wrapping_add_signed(DIRTY_MASK_OFF) as *mut u64;
+        let slot_ptr = part
+            .wrapping_add_signed(SMALL_VIEWS_OFF)
+            .wrapping_add(slot << 3) as *mut usize;
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            _mm_prefetch::<{ _MM_HINT_T0 }>(dirty_ptr as *const i8);
+            _mm_prefetch::<{ _MM_HINT_T0 }>(slot_ptr as *const i8);
+        }
+
+        let handle = (view_obj.wrapping_add(0x38) as *const u64).read_unaligned();
+        #[cfg(target_arch = "x86_64")]
+        if handle != 0 {
+            _mm_prefetch::<{ _MM_HINT_T0 }>(handle as *const i8);
+        }
 
         (view_obj.wrapping_add(0x08) as *mut u32).write_unaligned((size >> 4) as u32);
         let flags_ptr = view_obj.wrapping_add(0x0c) as *mut u16;
@@ -172,7 +191,6 @@ pub(super) unsafe fn apply_fast(
         (view_obj.wrapping_add(0x14) as *mut u32).write_unaligned(offset);
         (view_obj.wrapping_add(0x20) as *mut u64).write_unaligned(0);
 
-        let handle = (view_obj.wrapping_add(0x38) as *const u64).read_unaligned();
         let addr = base_addr.wrapping_add(u64::from(offset));
         let aligned_size = (size as u32).wrapping_add(0xf) & !0xf;
 
@@ -187,11 +205,7 @@ pub(super) unsafe fn apply_fast(
         }
 
         let mask = 0x1000u64 << (slot_info & 3);
-        let dirty_ptr = part.wrapping_add_signed(DIRTY_MASK_OFF) as *mut u64;
         dirty_ptr.write_unaligned(dirty_ptr.read_unaligned() | mask);
-        let slot_ptr = part
-            .wrapping_add_signed(SMALL_VIEWS_OFF)
-            .wrapping_add(slot << 3) as *mut usize;
         slot_ptr.write_unaligned(view_obj);
         fast
     }

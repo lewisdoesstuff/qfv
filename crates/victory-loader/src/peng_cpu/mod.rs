@@ -83,6 +83,12 @@
 //!   for `0x0395D660` and child `prefetchw` in `0x0395D5B2` (`0x0395D500`) out.
 //! - `VICTORY_PENG_VIS_LOCK_OR=0` leaves the test-before-`lock or` patch at
 //!   `0x04F2AD71` inside `0x04F2AB60` out.
+//! - `VICTORY_PENG_SHRINK_WRAP_SPHERE_GRID=0` leaves the shrink-wrapped
+//!   early-out for `0x04E9A6D0` (`rdx+0xc <= 0.0f`) out.
+//! - `VICTORY_PENG_ENTITY_FLAG_EARLY_OUT=0` leaves the shrink-wrapped
+//!   early-out + pointer prefetch for `0x000792D0` out.
+//! - `VICTORY_PENG_FRUSTUM_STLF_FIX=0` leaves the in-place STLF reload fix at
+//!   `0x04E944EF` inside `0x04E94350` out.
 //!
 //! Existing `spin_fixes` (`+0x4B40` TTAS lock, `+0x4D9_DA60` MPMC pop pause) live
 //! in `crate::spin_fixes` and are NOT duplicated here.
@@ -118,9 +124,13 @@ pub mod dsp_vm_avx2;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod early_out_r9;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod entity_flag_early_out;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod entity_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod entry_prefetch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod frustum_stlf_fix;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod getdef_inline;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -142,6 +152,8 @@ pub mod patch;
 pub mod rt_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod shrink_wrap_leaf;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod shrink_wrap_sphere_grid;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod shrink_wrap_xmm;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -227,6 +239,9 @@ pub struct Enabled {
     pub occ_loop_hoist: bool,
     pub skel_tls_hoist: bool,
     pub vis_lock_or: bool,
+    pub shrink_wrap_sphere_grid: bool,
+    pub entity_flag_early_out: bool,
+    pub frustum_stlf_fix: bool,
 }
 
 impl Enabled {
@@ -286,6 +301,17 @@ impl Enabled {
             occ_loop_hoist: switch_on_lookup(&lookup, "VICTORY_PENG_OCC_LOOP_HOIST", true),
             skel_tls_hoist: switch_on_lookup(&lookup, "VICTORY_PENG_SKEL_TLS_HOIST", true),
             vis_lock_or: switch_on_lookup(&lookup, "VICTORY_PENG_VIS_LOCK_OR", true),
+            shrink_wrap_sphere_grid: switch_on_lookup(
+                &lookup,
+                "VICTORY_PENG_SHRINK_WRAP_SPHERE_GRID",
+                true,
+            ),
+            entity_flag_early_out: switch_on_lookup(
+                &lookup,
+                "VICTORY_PENG_ENTITY_FLAG_EARLY_OUT",
+                true,
+            ),
+            frustum_stlf_fix: switch_on_lookup(&lookup, "VICTORY_PENG_FRUSTUM_STLF_FIX", true),
         })
     }
 }
@@ -683,6 +709,33 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "peng_cpu vis_lock_or: skipped");
                     skipped.push("vis_lock_or");
+                }
+            }
+        }
+        if enabled.shrink_wrap_sphere_grid {
+            match shrink_wrap_sphere_grid::install(base, size, &mut arena) {
+                Ok(()) => installed.push("shrink_wrap_sphere_grid"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu shrink_wrap_sphere_grid: skipped");
+                    skipped.push("shrink_wrap_sphere_grid");
+                }
+            }
+        }
+        if enabled.entity_flag_early_out {
+            match entity_flag_early_out::install(base, size, &mut arena) {
+                Ok(()) => installed.push("entity_flag_early_out"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu entity_flag_early_out: skipped");
+                    skipped.push("entity_flag_early_out");
+                }
+            }
+        }
+        if enabled.frustum_stlf_fix {
+            match frustum_stlf_fix::install(base, size) {
+                Ok(()) => installed.push("frustum_stlf_fix"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu frustum_stlf_fix: skipped");
+                    skipped.push("frustum_stlf_fix");
                 }
             }
         }

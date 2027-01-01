@@ -275,6 +275,8 @@ fn soon(at: usize) {
 pub(super) struct Built {
     /// As [`super::Span::pages`].
     pub pages: u16,
+    /// Per-page 8-bit 512 B sub-page chunk mask (as [`super::Span::chunks`]).
+    pub chunks: [u8; 9],
     /// Blocks of constants uploaded.
     refreshed: u32,
 }
@@ -600,7 +602,17 @@ impl Title {
         let low = table & (PAGE - 1);
         let mut built = Built::default();
         let mut wrote = |place: usize| {
-            built.pages |= 1 << ((low + place) / PAGE) | 1 << ((low + place + 31) / PAGE);
+            let a = low + place;
+            let b = a + 31;
+            let pa = a >> 12;
+            let pb = b >> 12;
+            built.pages |= (1 << pa) | (1 << pb);
+            if pa < built.chunks.len() {
+                built.chunks[pa] |= 1u8 << ((a >> 9) & 7);
+            }
+            if pb < built.chunks.len() {
+                built.chunks[pb] |= 1u8 << ((b >> 9) & 7);
+            }
         };
         let mut refreshed = 0;
         let mut entry = record as usize + 0x18;
@@ -671,6 +683,10 @@ impl Title {
                     let rem = (end2 - entry) / 4;
                     let chunk = rem.min(CHUNK);
                     for k in 0..chunk {
+                        if k + 4 < chunk {
+                            let e_pf: u32 = get(entry + (k + 4) * 4);
+                            soon(context + RESOURCES + slot_of(e_pf) * 8);
+                        }
                         let e: u32 = get(entry + k * 4);
                         let view: usize = get(context + RESOURCES + slot_of(e) * 8);
                         let from = if view != 0 {

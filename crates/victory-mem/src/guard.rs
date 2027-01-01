@@ -1411,13 +1411,19 @@ unsafe fn hash_unit_vaes(unit: &[u8]) -> u64 {
         let (mut a, mut b, mut c, mut d) = (k0, k1, k2, k3);
         let mut p = unit.as_ptr();
         let end = p.add(unit.len());
-        // Intra-unit T0 prefetch 1024 B ahead (8× 128 B iterations) hides
-        // L2/L3/DRAM miss latency on scattered 4 KiB pages (L2M=40.9%, T2R=589
-        // with NTA in Wave C uProf).
-        let pf_end = if unit.len() > 1024 { end.sub(1024) } else { p };
+        // Wave L7: cover `[512, 768)` on entry and `[768, end)` continuously
+        // in the loop (2 cache lines per 128 B iter) so there is zero unprefetched
+        // gap between the caller's `[0, 512)` head prefetch and this loop.
+        if unit.len() > 768 {
+            _mm_prefetch::<_MM_HINT_T0>(p.add(512).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.add(576).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.add(640).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.add(704).cast());
+        }
+        let pf_end = if unit.len() > 768 { end.sub(768) } else { p };
         while p < pf_end {
-            _mm_prefetch::<_MM_HINT_T0>(p.add(1024).cast());
-            _mm_prefetch::<_MM_HINT_T0>(p.add(1088).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.add(768).cast());
+            _mm_prefetch::<_MM_HINT_T0>(p.add(832).cast());
             a = _mm256_aesenc_epi128(a, _mm256_loadu_si256(p.cast()));
             b = _mm256_aesenc_epi128(b, _mm256_loadu_si256(p.add(32).cast()));
             c = _mm256_aesenc_epi128(c, _mm256_loadu_si256(p.add(64).cast()));
@@ -1593,6 +1599,35 @@ pub fn prefetch_unit_head_nta(bytes: &[u8]) {
             #[allow(unused_unsafe)]
             unsafe {
                 std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_NTA }>(
+                    p.add(i).cast(),
+                );
+            }
+            i += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = bytes;
+}
+
+/// Prefetches the first 512 B (8 cache lines) of a 4 KiB unit using
+/// `_MM_HINT_T0`, matching `hash_unit_vaes`'s `[512..end)` T0 prefetch stream.
+/// Default on; `VICTORY_VK_HASH_NTA_PF=0` off.
+#[inline]
+pub fn prefetch_unit_head_t0(bytes: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !hash_nta_pf_on() {
+            return;
+        }
+        let n = bytes.len().min(512);
+        let p = bytes.as_ptr();
+        let mut i = 0;
+        while i < n {
+            // SAFETY: a prefetch is a hint: it reads nothing architecturally
+            // and never faults; the address is inside `bytes`.
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
                     p.add(i).cast(),
                 );
             }

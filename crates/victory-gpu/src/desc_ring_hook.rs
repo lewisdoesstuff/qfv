@@ -89,7 +89,7 @@
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 
 use crate::sharded::Sharded;
 
@@ -369,7 +369,7 @@ unsafe fn builder1_native(
         } else {
             title.build::<false>(ctx, record, table)
         };
-        mark_built(table, built.pages);
+        mark_built(table, built.pages, &built.chunks);
         if let Some(span) = span {
             count_entries(record, span);
         }
@@ -388,12 +388,38 @@ unsafe extern "system" fn builder2_hook(ctx: usize, record: *const u8, table: us
     }
 }
 
+/// `VICTORY_VK_ARCH_A_SUBPAGE_DIRTY` (on; `=0` / `off` scans full 4 KiB pages):
+/// track 8 × 512 B (16-slot) sub-page dirty bits per descriptor page in
+/// `Region` so `sync_pages_from` -> `arch_a::stage` only scans dirty chunks
+/// instead of all 128 slots. Any non-hook / full-page / retry / fallback write
+/// sets `0xFF` so zero dirty slots can ever be missed.
+#[inline]
+pub(crate) fn subpage_dirty_on() -> bool {
+    crate::toggled!("VICTORY_VK_ARCH_A_SUBPAGE_DIRTY", on)
+}
+
+/// Computes the 8-bit chunk mask (bit `c` = bytes `[c*512, (c+1)*512)`, i.e.
+/// 16 × 32-byte slots) covering `[from, to)` clipped to `page_va..page_va+4096`.
+#[inline]
+pub(crate) fn chunk_mask_for_range(page_va: usize, from: usize, to: usize) -> u8 {
+    let f = from.max(page_va);
+    let t = to.min(page_va + PAGE);
+    if f >= t {
+        return 0;
+    }
+    let lo = (f - page_va) >> 9;
+    let hi = (t - 1 - page_va) >> 9;
+    (((1u16 << (hi - lo + 1)) - 1) << lo) as u8
+}
+
 /// A table's pages and its largest slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Span {
     /// Bit `i`: the page `(table & !0xfff) + i * 4096` was written (a table
     /// reaches at most 0x7fe0 + 32 bytes past its start: 9 pages).
     pub pages: u16,
+    /// Per-page 8-bit sub-page chunk mask (bit `c` = 512 B / 16 slots).
+    pub chunks: [u8; 9],
     /// The largest slot an entry wrote (0 with no entries).
     pub max_slot: u32,
     /// The entries.
@@ -416,8 +442,17 @@ pub(crate) fn table_span(table: usize, entries: &[u8]) -> Span {
         let off = ((e >> 11) & 0x7fe0) as usize;
         s.max_slot = s.max_slot.max((off / 32) as u32);
         s.entries += 1;
-        s.pages |= 1 << ((lo + off) / PAGE);
-        s.pages |= 1 << ((lo + off + 31) / PAGE);
+        let a = lo + off;
+        let b = a + 31;
+        let pa = a >> 12;
+        let pb = b >> 12;
+        s.pages |= (1 << pa) | (1 << pb);
+        if pa < s.chunks.len() {
+            s.chunks[pa] |= 1u8 << ((a >> 9) & 7);
+        }
+        if pb < s.chunks.len() {
+            s.chunks[pb] |= 1u8 << ((b >> 9) & 7);
+        }
     }
     s
 }
@@ -447,7 +482,7 @@ unsafe fn pre_build(record: *const u8, table: usize) -> Span {
 /// # Safety
 /// `record` is the record the builder just read (its header and entries).
 unsafe fn post_build(which: usize, record: *const u8, table: usize, span: Span) {
-    mark_built(table, span.pages);
+    mark_built(table, span.pages, &span.chunks);
     crate::hot_count::add(&BUILDS[which], 1);
     if verify_on() {
         // SAFETY: the caller's.
@@ -600,26 +635,34 @@ pub(crate) fn flush_tls() {
     });
 }
 
-/// Marks the pages of a table that is filled.
+/// Marks the pages (and exact 512 B sub-page chunk masks) of a table that is
+/// filled.
 #[inline]
-fn mark_built(table: usize, pages: u16) {
+fn mark_built(table: usize, pages: u16, chunks: &[u8; 9]) {
     match REGION.get() {
         Some(r) => {
             let first = table & !(PAGE - 1);
-            if pages != 0
-                && first >= r.base
-                && first.saturating_add(16 * PAGE) <= r.end()
-                && tls_marks_on()
-                && !verify_on()
-            {
-                let pushed = TLS_MARKS
-                    .try_with(|g| g.0.borrow_mut().push_pages_unchecked(r, first, pages))
-                    .unwrap_or(false);
-                if pushed {
-                    return;
+            if pages != 0 && first >= r.base && first.saturating_add(16 * PAGE) <= r.end() {
+                // Sub-page chunk masks are always written BEFORE the page bit
+                // (or before the TLS flush's SeqCst fence -> page bit).
+                let p0 = (first - r.base) >> 12;
+                let mut m = pages;
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let cm = chunks.get(i).copied().filter(|&c| c != 0).unwrap_or(0xFF);
+                    r.mark_subpage(p0 + i, cm);
+                }
+                if tls_marks_on() && !verify_on() {
+                    let pushed = TLS_MARKS
+                        .try_with(|g| g.0.borrow_mut().push_pages_unchecked(r, first, pages))
+                        .unwrap_or(false);
+                    if pushed {
+                        return;
+                    }
                 }
             }
-            if !r.mark_pages(first, pages) {
+            if !r.mark_pages_with_chunks(first, pages, chunks) {
                 OUTSIDE.add(1);
             }
         }
@@ -669,16 +712,23 @@ pub(crate) fn api_write<T>(at: u64, len: u64, store: impl FnOnce() -> T) -> T {
     let Some(r) = REGION.get() else {
         return store();
     };
-    let Some((p0, p1)) = r.page_range(at as usize, (at as usize).saturating_add(len as usize))
-    else {
+    let from = at as usize;
+    let to = from.saturating_add(len as usize);
+    let Some((p0, p1)) = r.page_range(from, to) else {
         return store();
     };
+    for p in p0..p1 {
+        r.mark_subpage(p, chunk_mask_for_range(r.va(p), from, to));
+    }
     for (w, m) in word_masks(p0, p1) {
         if !r.lazy || r.words[w].load(Relaxed) & m != m {
             r.words[w].fetch_or(m, Release);
         }
     }
     let out = store();
+    for p in p0..p1 {
+        r.mark_subpage(p, chunk_mask_for_range(r.va(p), from, to));
+    }
     r.set_range(p0, p1);
     crate::hot_count::add(&API_WRITES, 1);
     out
@@ -696,6 +746,10 @@ pub(crate) struct Region {
     /// Whether a mark that is there already is left alone ([`Region::set`]).
     lazy: bool,
     words: Box<[AtomicU64]>,
+    /// One byte per 4 KiB page: bit `c` in `0..8` marks 512 B (16 × 32-byte
+    /// slots) dirty. Written before the page bit; drained with `swap(0, AcqRel)`
+    /// after `take`'s `SeqCst` fence.
+    subpages: Box<[AtomicU8]>,
 }
 
 /// `VICTORY_DESC_MARK_LAZY` (on; `=0`: every mark is a locked add, as before).
@@ -737,6 +791,34 @@ impl Region {
             pages,
             lazy,
             words: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            subpages: (0..pages).map(|_| AtomicU8::new(0)).collect(),
+        }
+    }
+
+    /// Marks 512 B sub-page chunk bits `mask` for page `p`.
+    #[inline]
+    fn mark_subpage(&self, p: usize, mask: u8) {
+        if mask == 0 {
+            return;
+        }
+        if let Some(slot) = self.subpages.get(p)
+            && (!self.lazy || slot.load(Relaxed) & mask != mask)
+        {
+            slot.fetch_or(mask, Release);
+        }
+    }
+
+    /// Drains and returns the 8-bit sub-page chunk mask for page `p`.
+    /// Returns `0xFF` (full page) if the byte was unexpectedly `0` so a dirty
+    /// slot can never be skipped.
+    #[inline]
+    fn drain_subpage(&self, p: usize) -> u8 {
+        match self.subpages.get(p) {
+            Some(slot) => {
+                let m = slot.swap(0, AcqRel);
+                if m == 0 { 0xFF } else { m }
+            }
+            None => 0xFF,
         }
     }
 
@@ -783,13 +865,20 @@ impl Region {
         }
     }
 
-    /// Marks the pages `first + i * 4096` of `mask`'s bits; false if none
-    /// of them is in the region.
-    ///
-    /// No mark is lost: the bytes' stores, a single full fence (hoisted out
-    /// of the per-word loop), then the look at each word, against a drain's
-    /// clearing of the bit, a full fence, then its reads of the bytes.
+    /// Marks the pages `first + i * 4096` of `mask`'s bits with `0xFF` full
+    /// sub-page masks; false if none of them is in the region.
     pub(crate) fn mark_pages(&self, first: usize, mask: u16) -> bool {
+        self.mark_pages_with_chunks(first, mask, &[0xFF; 9])
+    }
+
+    /// Marks the pages `first + i * 4096` of `mask`'s bits with per-page
+    /// sub-page masks from `chunks`; false if none of them is in the region.
+    ///
+    /// No mark is lost: sub-page bits, the bytes' stores, a single full fence
+    /// (hoisted out of the per-word loop), then the look at each word, against
+    /// a drain's clearing of the bit, a full fence, then its drain of the
+    /// sub-page mask and reads of the bytes.
+    pub(crate) fn mark_pages_with_chunks(&self, first: usize, mask: u16, chunks: &[u8; 9]) -> bool {
         if mask == 0 {
             return false;
         }
@@ -799,6 +888,13 @@ impl Region {
         if first >= self.base && first.saturating_add(16 * PAGE) <= self.end() {
             const _: () = assert!(PAGE == 1 << 12);
             let p0 = (first - self.base) >> 12;
+            let mut m = mask;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let cm = chunks.get(i).copied().filter(|&c| c != 0).unwrap_or(0xFF);
+                self.mark_subpage(p0 + i, cm);
+            }
             let w = p0 >> 6;
             let shift = p0 & 63;
             let lo = u64::from(mask) << shift;
@@ -818,12 +914,12 @@ impl Region {
             }
             return true;
         }
-        self.mark_pages_slow(first, mask)
+        self.mark_pages_slow(first, mask, chunks)
     }
 
-    /// Clipped/boundary fallback for [`Self::mark_pages`].
+    /// Clipped/boundary fallback for [`Self::mark_pages_with_chunks`].
     #[cold]
-    fn mark_pages_slow(&self, first: usize, mask: u16) -> bool {
+    fn mark_pages_slow(&self, first: usize, mask: u16, chunks: &[u8; 9]) -> bool {
         let (mut word, mut bits, mut any) = (usize::MAX, 0u64, false);
         let mut fenced = !self.lazy;
         let mut m = mask;
@@ -835,6 +931,8 @@ impl Region {
                 continue;
             }
             let p = (va - self.base) / PAGE;
+            let cm = chunks.get(i).copied().filter(|&c| c != 0).unwrap_or(0xFF);
+            self.mark_subpage(p, cm);
             if p >> 6 != word {
                 if bits != 0 {
                     if !fenced {
@@ -859,9 +957,13 @@ impl Region {
 
     /// Marks the pages of `[at, at + len)`; false if none is in the region.
     pub(crate) fn mark_range(&self, at: usize, len: usize) -> bool {
-        let Some((p0, p1)) = self.page_range(at, at.saturating_add(len)) else {
+        let to = at.saturating_add(len);
+        let Some((p0, p1)) = self.page_range(at, to) else {
             return false;
         };
+        for p in p0..p1 {
+            self.mark_subpage(p, chunk_mask_for_range(self.va(p), at, to));
+        }
         self.set_range(p0, p1);
         true
     }
@@ -870,9 +972,13 @@ impl Region {
     /// mark seen here meets the one after the stores, or that one is made anew.
     #[allow(dead_code)]
     fn mark_early(&self, at: usize, len: usize) {
-        let Some((p0, p1)) = self.page_range(at, at.saturating_add(len)) else {
+        let to = at.saturating_add(len);
+        let Some((p0, p1)) = self.page_range(at, to) else {
             return;
         };
+        for p in p0..p1 {
+            self.mark_subpage(p, chunk_mask_for_range(self.va(p), at, to));
+        }
         for (w, m) in word_masks(p0, p1) {
             if !self.lazy || self.words[w].load(Relaxed) & m != m {
                 self.words[w].fetch_or(m, Release);
@@ -881,8 +987,13 @@ impl Region {
     }
 
     /// Drains the marks of `[from, to)`'s pages, calling `f` with each
-    /// marked page's index.
+    /// marked page's index (and draining its sub-page mask to 0).
     pub(crate) fn take(&self, from: usize, to: usize, mut f: impl FnMut(usize)) {
+        self.take_with_subpages(from, to, |p, _| f(p));
+    }
+
+    /// Drains the marks and 8-bit sub-page chunk masks of `[from, to)`'s pages.
+    pub(crate) fn take_with_subpages(&self, from: usize, to: usize, mut f: impl FnMut(usize, u8)) {
         let Some((p0, p1)) = self.page_range(from, to) else {
             return;
         };
@@ -898,7 +1009,9 @@ impl Region {
             while bits != 0 {
                 let b = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                f((w << 6) + b);
+                let p = (w << 6) + b;
+                let sm = self.drain_subpage(p);
+                f(p, sm);
             }
         }
     }
@@ -920,6 +1033,9 @@ pub(crate) fn heap_placed(start: usize, len: usize) {
     if !verify_on() {
         for w in r.words.iter() {
             w.store(!0, Relaxed);
+        }
+        for s in r.subpages.iter() {
+            s.store(0xFF, Relaxed);
         }
     }
     if REGION.set(r).is_ok() {
@@ -1006,17 +1122,18 @@ pub(crate) fn ring_mode(from: usize, to: usize) -> RingMode {
 }
 
 /// `NO_WW`: the written pages of `[from, to)` from the marks, each clipped
-/// to the range, to `on_page`.
-pub(crate) fn drain_ring(from: usize, to: usize, mut on_page: impl FnMut(usize, usize)) {
+/// to the range, to `on_page(pf, pt, subpage_mask)`.
+pub(crate) fn drain_ring(from: usize, to: usize, mut on_page: impl FnMut(usize, usize, u8)) {
     let Some(r) = REGION.get() else {
         return;
     };
+    let use_sub = subpage_dirty_on();
     let mut n = 0u64;
-    r.take(from, to, |p| {
+    r.take_with_subpages(from, to, |p, sm| {
         let va = r.va(p);
         let (pf, pt) = (va.max(from), (va + PAGE).min(to));
         if pf < pt {
-            on_page(pf, pt);
+            on_page(pf, pt, if use_sub { sm } else { 0xFF });
             n += 1;
         }
     });

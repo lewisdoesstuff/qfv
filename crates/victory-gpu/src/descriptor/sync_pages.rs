@@ -15,6 +15,10 @@ pub(super) struct SyncPage {
     /// `vram_home::DESC_PAGE`, `DESC_FED` or `DESC_REST` (the verifier's
     /// rest: its changed records are reported).
     pub(super) kind: u8,
+    /// 8-bit 512 B (16-slot) sub-page dirty chunk mask for a single 4 KiB
+    /// descriptor page (`0xFF` = scan all chunks; exact mask from
+    /// `desc_ring_hook::drain_ring` when `VICTORY_VK_ARCH_A_SUBPAGE_DIRTY` is on).
+    pub(super) subpage_mask: u8,
 }
 
 /// Fewest pieces a sync splits over threads.
@@ -304,15 +308,56 @@ pub(super) fn sync_pages_from<'a>(next: &mut dyn FnMut() -> Option<&'a SyncPage>
             continue;
         }
         if !timed {
-            let (u, c) = crate::vkdesc::sync_page_fast(
-                heap,
-                page_bytes,
-                from,
-                start,
-                step,
-                range,
-                snap.as_mut(),
-            );
+            let mut u_tot = 0u64;
+            let mut c_tot = 0u64;
+            if p.subpage_mask != 0xFF
+                && p.kind == crate::vram_home::DESC_PAGE
+                && step == 32
+                && crate::desc_ring_hook::subpage_dirty_on()
+                && len <= 4096
+            {
+                let page_base = from & !0xfff;
+                let mut mask = p.subpage_mask;
+                while mask != 0 {
+                    let lo = mask.trailing_zeros() as usize;
+                    let shifted = mask >> lo;
+                    let run_len = (!shifted).trailing_zeros() as usize;
+                    let run_bits = ((1u16 << run_len) - 1) << lo;
+                    mask &= !(run_bits as u8);
+                    let cf = (page_base + lo * 512).max(from);
+                    let ct = (page_base + (lo + run_len) * 512).min(to);
+                    if cf < ct {
+                        let sub_range =
+                            changed_slots(cf, ct, start as usize, step, heap.desc.count);
+                        if !sub_range.is_empty() {
+                            let (u, c) = crate::vkdesc::sync_page_fast(
+                                heap,
+                                page_bytes,
+                                from,
+                                start,
+                                step,
+                                sub_range,
+                                snap.as_mut(),
+                            );
+                            u_tot += u;
+                            c_tot += c;
+                        }
+                    }
+                }
+            } else {
+                let (u, c) = crate::vkdesc::sync_page_fast(
+                    heap,
+                    page_bytes,
+                    from,
+                    start,
+                    step,
+                    range,
+                    snap.as_mut(),
+                );
+                u_tot = u;
+                c_tot = c;
+            }
+            let (u, c) = (u_tot, c_tot);
             unch_n += u;
             chg_n += c;
             if p.kind == crate::vram_home::DESC_FED {

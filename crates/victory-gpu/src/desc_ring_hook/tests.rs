@@ -15,6 +15,45 @@ fn the_sites_match_expected_bounds_and_digests() {
     }
 }
 
+#[test]
+fn subpage_chunk_masks_cover_exact_512b_ranges_and_drain() {
+    let base = 0x10_0000usize;
+    assert_eq!(chunk_mask_for_range(base, base, base + 32), 0x01);
+    assert_eq!(chunk_mask_for_range(base, base + 512, base + 544), 0x02);
+    assert_eq!(
+        chunk_mask_for_range(base, base + 4096 - 32, base + 4096),
+        0x80
+    );
+    // Straddling chunks 1 and 2.
+    assert_eq!(chunk_mask_for_range(base, base + 1020, base + 1028), 0x06);
+    // Full page.
+    assert_eq!(chunk_mask_for_range(base, base, base + 4096), 0xFF);
+    // Out of page.
+    assert_eq!(chunk_mask_for_range(base, base + 4096, base + 4128), 0x00);
+
+    let r = Region::new(base, 4 * PAGE);
+    // Mark a single 32-byte slot in chunk 3 of page 2.
+    assert!(r.mark_range(base + 2 * PAGE + 3 * 512, 32));
+    let mut got = Vec::new();
+    r.take_with_subpages(base, base + 4 * PAGE, |p, sm| got.push((p, sm)));
+    assert_eq!(got, vec![(2, 1u8 << 3)]);
+
+    // Second drain is empty.
+    let mut got2 = Vec::new();
+    r.take_with_subpages(base, base + 4 * PAGE, |p, sm| got2.push((p, sm)));
+    assert!(got2.is_empty());
+
+    // Table span tracks exact per-page chunk masks.
+    let entry_slot_0 = 0u32; // offset 0 -> chunk 0 of page 0
+    let entry_slot_32 = (32u32 * 32) << 11; // offset 1024 -> chunk 2 of page 0
+    let mut entries = Vec::new();
+    entries.extend_from_slice(&entry_slot_0.to_le_bytes());
+    entries.extend_from_slice(&entry_slot_32.to_le_bytes());
+    let span = table_span(base, &entries);
+    assert_eq!(span.pages, 1);
+    assert_eq!(span.chunks[0], 0b0000_0101);
+}
+
 /// Synthetic image holding two dummy sites with `PROLOGUE` and valid `call`
 /// instructions, plus their matching `Site` descriptors.
 fn fake_sites_and_image() -> (Vec<Site>, Vec<u8>) {
@@ -144,6 +183,7 @@ fn a_tables_pages_and_largest_slot_come_from_its_entries() {
         s,
         Span {
             pages: 0b11,
+            chunks: [0x81, 0x01, 0, 0, 0, 0, 0, 0, 0],
             max_slot: 128,
             entries: 4
         }
@@ -438,7 +478,7 @@ fn mark_pages_fast_path_matches_slow_loop_across_shifts_and_boundaries() {
                 let first = base + (word_base + shift) * PAGE;
                 for &mask in &masks {
                     let rf = fast.mark_pages(first, mask);
-                    let rs = mask != 0 && slow.mark_pages_slow(first, mask);
+                    let rs = mask != 0 && slow.mark_pages_slow(first, mask, &[0xFF; 9]);
                     assert_eq!(
                         rf,
                         rs,
@@ -472,7 +512,7 @@ fn mark_pages_fast_path_matches_slow_loop_across_shifts_and_boundaries() {
         for first in boundary_firsts {
             for &mask in &masks {
                 let rf = fast.mark_pages(first, mask);
-                let rs = mask != 0 && slow.mark_pages_slow(first, mask);
+                let rs = mask != 0 && slow.mark_pages_slow(first, mask, &[0xFF; 9]);
                 assert_eq!(rf, rs, "lazy={lazy} first={first:#x} mask={mask:#x}");
                 assert_eq!(
                     drained(&fast, base, end),
