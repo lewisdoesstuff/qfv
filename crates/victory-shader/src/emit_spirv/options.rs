@@ -104,6 +104,30 @@ pub fn skip_edges() -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`vec_bda`], for its thread only.
+    pub(crate) static TEST_VEC_BDA: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_SHADER_VEC_BDA` (on unless `=0`/`off`): vectorizes contiguous 32-bit
+/// `rawBufferLoad`/`bufferLoad` and `rawBufferStore`/`bufferStore` on BDA root views
+/// (`PhysicalStorageBuffer`) into single `uvec4` (128-bit) or `uvec2` (64-bit) loads/stores.
+pub fn vec_bda() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_VEC_BDA.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_SHADER_VEC_BDA").map_or(true, |v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("off"))
+        })
+    })
+}
+
 /// What the direct emitter's output depends on beyond the DXIL the host keys its SPIR-V cache
 /// by: empty with every switch off, so existing keys stay. (H19's CBV row loads are keyed by
 /// the host's `RootLayout::key_bytes`, from `SpirvLayout::{root_cbv_a16, cbv_vec4}`.)
@@ -112,6 +136,9 @@ pub fn options_key() -> String {
     // H19: on by default; `=0` keeps the key of before.
     if skip_edges() {
         k.push_str(" skip-edges=1");
+    }
+    if vec_bda() {
+        k.push_str(" vec-bda=1");
     }
     if f16_native_global() {
         k.push_str(" f16-native=1");

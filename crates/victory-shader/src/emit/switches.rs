@@ -177,6 +177,7 @@ pub(super) const TRANSLATION_SWITCHES: &[&str] = &[
     // the host into `SpirvLayout`, keyed by `RootLayout::key_bytes`; named here so the warm
     // stamp sees them).
     "VICTORY_SHADER_SKIP_EDGES",
+    "VICTORY_SHADER_VEC_BDA",
     "VICTORY_VK_ROOT_CBV_A16",
     "VICTORY_VK_HEAP_CBV_VEC4",
     // Issue #5/#9: bounds-check dynamic LDS accesses against the program's allocated LDS size

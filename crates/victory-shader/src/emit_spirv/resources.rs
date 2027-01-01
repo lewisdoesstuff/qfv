@@ -342,6 +342,33 @@ fn bda_ptr(ctx: &mut EmitCtx<'_>, addr: u32, wide: bool) -> u32 {
     ctx.w.emit_res(spv::OP_ACCESS_CHAIN, leaf_ty, &[blk, zero])
 }
 
+/// Safe power-of-two alignment for a vectorized BDA access, bounded to `[4, max_align]`.
+fn bda_align(ctx: &EmitCtx<'_>, raw_align: Option<V>, max_align: u32) -> u32 {
+    let a = raw_align.and_then(|v| ctx.const_u32_val(v)).unwrap_or(4);
+    if a >= 16 && max_align >= 16 {
+        16
+    } else if a >= 8 && max_align >= 8 {
+        8
+    } else {
+        4
+    }
+}
+
+/// `uvec2` (64-bit) load at device address `addr` with alignment `align` (4 or 8).
+fn load_uvec2_at(ctx: &mut EmitCtx<'_>, addr: u32, align: u32) -> u32 {
+    let blk_ptr_ty = ctx.ensure_bda_uvec2_ptr_ty();
+    let u32_ty = ctx.w.ty_u32();
+    let v2_ty = ctx.w.ty_vec(u32_ty, 2);
+    let leaf_ty = ctx.w.ty_ptr(spv::SC_PHYSICAL_STORAGE_BUFFER, v2_ty);
+    let blk = ctx
+        .w
+        .emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
+    let zero = ctx.w.const_u32(0);
+    let ptr = ctx.w.emit_res(spv::OP_ACCESS_CHAIN, leaf_ty, &[blk, zero]);
+    ctx.w
+        .emit_res(spv::OP_LOAD, v2_ty, &[ptr, spv::MEM_OP_ALIGNED, align])
+}
+
 /// `uvec4` (128-bit) load at device address `addr` with alignment `align` (4 or 16).
 fn load_uvec4_at(ctx: &mut EmitCtx<'_>, addr: u32, align: u32) -> u32 {
     let blk_ptr_ty = ctx.ensure_bda_uvec4_ptr_ty();
@@ -355,6 +382,36 @@ fn load_uvec4_at(ctx: &mut EmitCtx<'_>, addr: u32, align: u32) -> u32 {
     let ptr = ctx.w.emit_res(spv::OP_ACCESS_CHAIN, leaf_ty, &[blk, zero]);
     ctx.w
         .emit_res(spv::OP_LOAD, v4_ty, &[ptr, spv::MEM_OP_ALIGNED, align])
+}
+
+/// `uvec2` (64-bit) store of `value` at device address `addr` with alignment `align` (4 or 8).
+fn store_uvec2_at(ctx: &mut EmitCtx<'_>, addr: u32, align: u32, value: u32) {
+    let blk_ptr_ty = ctx.ensure_bda_uvec2_ptr_ty();
+    let u32_ty = ctx.w.ty_u32();
+    let v2_ty = ctx.w.ty_vec(u32_ty, 2);
+    let leaf_ty = ctx.w.ty_ptr(spv::SC_PHYSICAL_STORAGE_BUFFER, v2_ty);
+    let blk = ctx
+        .w
+        .emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
+    let zero = ctx.w.const_u32(0);
+    let ptr = ctx.w.emit_res(spv::OP_ACCESS_CHAIN, leaf_ty, &[blk, zero]);
+    ctx.w
+        .emit_void(spv::OP_STORE, &[ptr, value, spv::MEM_OP_ALIGNED, align]);
+}
+
+/// `uvec4` (128-bit) store of `value` at device address `addr` with alignment `align` (4 or 16).
+fn store_uvec4_at(ctx: &mut EmitCtx<'_>, addr: u32, align: u32, value: u32) {
+    let blk_ptr_ty = ctx.ensure_bda_uvec4_ptr_ty();
+    let u32_ty = ctx.w.ty_u32();
+    let v4_ty = ctx.w.ty_vec(u32_ty, 4);
+    let leaf_ty = ctx.w.ty_ptr(spv::SC_PHYSICAL_STORAGE_BUFFER, v4_ty);
+    let blk = ctx
+        .w
+        .emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
+    let zero = ctx.w.const_u32(0);
+    let ptr = ctx.w.emit_res(spv::OP_ACCESS_CHAIN, leaf_ty, &[blk, zero]);
+    ctx.w
+        .emit_void(spv::OP_STORE, &[ptr, value, spv::MEM_OP_ALIGNED, align]);
 }
 
 /// `u32` load at `base_addr_u64 + byte_offset_u32` (4-byte aligned).
@@ -1369,6 +1426,48 @@ fn buffer_load(
     let wpe = elem.words();
     let access = begin_access(ctx, &handle, byte, false, fname)?;
     ctx.heap_read |= access.of_heap();
+    if super::options::vec_bda()
+        && wpe == 1
+        && let Access::Bda { addr0, wide: false } = access
+    {
+        let raw_align = raw.then(|| args[5]);
+        let u32_ty = ctx.w.ty_u32();
+        match mask {
+            0xF => {
+                let align = bda_align(ctx, raw_align, 16);
+                let vec = load_uvec4_at(ctx, addr0, align);
+                for (c, part) in parts.iter_mut().take(4).enumerate() {
+                    let w = ctx
+                        .w
+                        .emit_res(spv::OP_COMPOSITE_EXTRACT, u32_ty, &[vec, c as u32]);
+                    *part = pack_elem(ctx, elem, &[w]);
+                }
+                parts[4] = ctx.w.const_u32(0);
+                return Ok(ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, ret_spv, &parts));
+            }
+            0x3 | 0x6 | 0xC | 0x7 => {
+                let (first, off, max_align) = match mask {
+                    0x3 | 0x7 => (0usize, 0u32, 8u32),
+                    0x6 => (1usize, 4u32, 4u32),
+                    _ => (2usize, 8u32, 8u32),
+                };
+                let align = bda_align(ctx, raw_align, max_align);
+                let addr = bda_addr_const(ctx, addr0, off);
+                let vec = load_uvec2_at(ctx, addr, align);
+                for k in 0..2u32 {
+                    let w = ctx.w.emit_res(spv::OP_COMPOSITE_EXTRACT, u32_ty, &[vec, k]);
+                    parts[first + k as usize] = pack_elem(ctx, elem, &[w]);
+                }
+                if mask == 0x7 {
+                    let w = load_word(ctx, &access, 2);
+                    parts[2] = pack_elem(ctx, elem, &[w]);
+                }
+                parts[4] = ctx.w.const_u32(0);
+                return Ok(ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, ret_spv, &parts));
+            }
+            _ => {}
+        }
+    }
     for c in 0..4u32 {
         if mask >> c & 1 == 0 {
             continue;
@@ -1423,6 +1522,44 @@ fn buffer_store(ctx: &mut EmitCtx<'_>, fname: &str, args: &[V]) -> Result<(), St
     let wpe = elem.words();
     let access = begin_access(ctx, &handle, byte, false, fname)?;
     ctx.heap_written |= access.of_heap();
+    if super::options::vec_bda()
+        && wpe == 1
+        && let Access::Bda { addr0, wide: false } = access
+    {
+        let raw_align = args.get(9).copied();
+        let u32_ty = ctx.w.ty_u32();
+        match mask {
+            0xF => {
+                let mut words = [0u32; 4];
+                for (c, slot) in words.iter_mut().enumerate() {
+                    let v = ctx.val(vals[c])?;
+                    *slot = unpack_elem(ctx, elem, v)[0];
+                }
+                let v4_ty = ctx.w.ty_vec(u32_ty, 4);
+                let vec = ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, v4_ty, &words);
+                let align = bda_align(ctx, raw_align, 16);
+                store_uvec4_at(ctx, addr0, align, vec);
+                return Ok(());
+            }
+            0x3 | 0x6 | 0xC => {
+                let (first, off, max_align) = match mask {
+                    0x3 => (0usize, 0u32, 8u32),
+                    0x6 => (1usize, 4u32, 4u32),
+                    _ => (2usize, 8u32, 8u32),
+                };
+                let v0 = ctx.val(vals[first])?;
+                let v1 = ctx.val(vals[first + 1])?;
+                let words = [unpack_elem(ctx, elem, v0)[0], unpack_elem(ctx, elem, v1)[0]];
+                let v2_ty = ctx.w.ty_vec(u32_ty, 2);
+                let vec = ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, v2_ty, &words);
+                let align = bda_align(ctx, raw_align, max_align);
+                let addr = bda_addr_const(ctx, addr0, off);
+                store_uvec2_at(ctx, addr, align, vec);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     for c in 0..4u32 {
         if mask >> c & 1 == 0 {
             continue;

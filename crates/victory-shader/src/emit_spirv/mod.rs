@@ -239,6 +239,8 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) bda_u32_ptr_ty: Option<u32>,
     /// PhysicalStorageBuffer pointer to `Block { u64 }`.
     pub(crate) bda_u64_ptr_ty: Option<u32>,
+    /// PhysicalStorageBuffer pointer to `Block { uvec2 }`.
+    pub(crate) bda_uvec2_ptr_ty: Option<u32>,
     /// PhysicalStorageBuffer pointer to `Block { uvec4 }`.
     pub(crate) bda_uvec4_ptr_ty: Option<u32>,
 }
@@ -476,6 +478,22 @@ impl<'a> EmitCtx<'a> {
         ptr_ty
     }
 
+    /// Ensures `PhysicalStorageBuffer64` is enabled and returns `ptr PhysicalStorageBuffer Block{ uvec2 }`.
+    pub(crate) fn ensure_bda_uvec2_ptr_ty(&mut self) -> u32 {
+        if let Some(ty) = self.bda_uvec2_ptr_ty {
+            return ty;
+        }
+        self.w.enable_physical_storage_buffer();
+        let u32_ty = self.w.ty_u32();
+        let v2_ty = self.w.ty_vec(u32_ty, 2);
+        let blk_ty = self.w.ty_struct(&[v2_ty]);
+        self.w.decorate(blk_ty, spv::DEC_BLOCK, &[]);
+        self.w.member_decorate(blk_ty, 0, spv::DEC_OFFSET, &[0]);
+        let ptr_ty = self.w.ty_ptr(spv::SC_PHYSICAL_STORAGE_BUFFER, blk_ty);
+        self.bda_uvec2_ptr_ty = Some(ptr_ty);
+        ptr_ty
+    }
+
     /// Ensures `PhysicalStorageBuffer64` is enabled and returns `ptr PhysicalStorageBuffer Block{ uvec4 }`.
     pub(crate) fn ensure_bda_uvec4_ptr_ty(&mut self) -> u32 {
         if let Some(ty) = self.bda_uvec4_ptr_ty {
@@ -556,6 +574,7 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         builtin_vars: HashMap::new(),
         bda_u32_ptr_ty: None,
         bda_u64_ptr_ty: None,
+        bda_uvec2_ptr_ty: None,
         bda_uvec4_ptr_ty: None,
     };
 

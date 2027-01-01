@@ -97,6 +97,7 @@ pub const KEY_SWITCHES: &[&str] = &[
     "VICTORY_SHADER_LDS_BARRIER_OPT",
     "VICTORY_SHADER_WAVE64_PER_LANE",
     "VICTORY_SHADER_SLOT_BASE_PUSH",
+    "VICTORY_SHADER_VEC_BDA",
     "VICTORY_HOST_WAVE",
     "VICTORY_VIEW_LIMIT",
     "VICTORY_MEMORY_VIEW_LIMIT",
@@ -183,6 +184,7 @@ pub const ON_UNLESS_ZERO: &[&str] = &[
     "VICTORY_RAY_TILE_ROWS",
     // Wave H19 (`emit_spirv::options::skip_edges`, `victory_vk::desc::cbv_vec4`).
     "VICTORY_SHADER_SKIP_EDGES",
+    "VICTORY_SHADER_VEC_BDA",
     "VICTORY_VK_ROOT_CBV_A16",
     "VICTORY_VK_HEAP_CBV_VEC4",
 ];

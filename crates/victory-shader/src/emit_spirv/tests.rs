@@ -1439,3 +1439,105 @@ fn compute_derivatives_extension_follows_the_host() {
     assert_eq!(rest(&nv), rest(&khr), "only the extension differs");
     spirv_val(&khr);
 }
+
+// ---- GPU Wave 5: Vectorized BDA loads/stores (`VICTORY_SHADER_VEC_BDA`) ----
+
+fn bda_vec_program(mask: u8, align: u32) -> Vec<u32> {
+    let mut s = Shader::new(false);
+    s.threads = Some([64, 1, 1]);
+    let e = s.entry;
+    let (void, i32t, res) = (s.t.void, s.t.i32, s.t.res_ret);
+    let src = s.root_srv_handle(0);
+    let dst = s.root_uav_handle(1);
+    let off = s.m.i32(0);
+    let undef_i = s.m.undef(i32t);
+    let mask_v = s.m.i8(mask);
+    let align_v = s.m.i32(align);
+    let loaded = s.op(
+        e,
+        "rawBufferLoad.f32",
+        Attr::ReadOnly,
+        res,
+        139,
+        &[src, off, undef_i, mask_v, align_v],
+    );
+    let mut vals = Vec::with_capacity(4);
+    for c in 0..4u32 {
+        vals.push(s.m.extract(e, loaded, c));
+    }
+    s.op(
+        e,
+        "rawBufferStore.f32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[
+            dst, off, undef_i, vals[0], vals[1], vals[2], vals[3], mask_v, align_v,
+        ],
+    );
+    s.m.terminate(e, Term::Ret);
+    let layout = SpirvLayout {
+        root_views: vec![(0, SpirvRootViewKind::Srv), (1, SpirvRootViewKind::Uav)],
+        ..Default::default()
+    };
+    compile(&mut s, &layout)
+}
+
+#[test]
+fn vec_bda_vectorizes_contiguous_loads_and_stores() {
+    use super::options::TEST_VEC_BDA;
+    // Record vector type IDs and check OpLoad/OpStore counts & alignments.
+    let vec_len = |words: &[u32], ty_id: u32| -> Option<u32> {
+        insts_of(words)
+            .into_iter()
+            .find(|i| i.op == 23 /* OpTypeVector */ && i.words.get(1) == Some(&ty_id))
+            .and_then(|i| i.words.get(3).copied())
+    };
+    let bda_loads = |words: &[u32]| -> Vec<(Option<u32>, Option<u32>)> {
+        insts_of(words)
+            .into_iter()
+            .filter(|i| i.op == OP_LOAD && i.words.get(4) == Some(&2 /* Aligned */))
+            .map(|i| (vec_len(words, i.words[1]), i.words.get(5).copied()))
+            .collect()
+    };
+    let bda_stores = |words: &[u32]| -> Vec<Option<u32>> {
+        insts_of(words)
+            .into_iter()
+            .filter(|i| i.op == OP_STORE && i.words.get(3) == Some(&2 /* Aligned */))
+            .filter_map(|i| i.words.get(4).copied())
+            .map(Some)
+            .collect()
+    };
+
+    // mask 0xF, align 16 -> single uvec4 load Aligned 16 and single uvec4 store Aligned 16.
+    TEST_VEC_BDA.set(Some(true));
+    let on_16 = bda_vec_program(0xF, 16);
+    assert_eq!(bda_loads(&on_16), vec![(Some(4), Some(16))]);
+    assert_eq!(bda_stores(&on_16), vec![Some(16)]);
+    spirv_val(&on_16);
+
+    // mask 0xF, align 4 -> single uvec4 load Aligned 4 and single uvec4 store Aligned 4.
+    let on_4 = bda_vec_program(0xF, 4);
+    assert_eq!(bda_loads(&on_4), vec![(Some(4), Some(4))]);
+    assert_eq!(bda_stores(&on_4), vec![Some(4)]);
+    spirv_val(&on_4);
+
+    // mask 0xC, align 16 -> single uvec2 load Aligned 8 (never 16 at +8 offset).
+    let on_c = bda_vec_program(0xC, 16);
+    assert_eq!(bda_loads(&on_c), vec![(Some(2), Some(8))]);
+    assert_eq!(bda_stores(&on_c), vec![Some(8)]);
+    spirv_val(&on_c);
+
+    // mask 0x6, align 16 -> single uvec2 load Aligned 4 (at +4 offset).
+    let on_6 = bda_vec_program(0x6, 16);
+    assert_eq!(bda_loads(&on_6), vec![(Some(2), Some(4))]);
+    assert_eq!(bda_stores(&on_6), vec![Some(4)]);
+    spirv_val(&on_6);
+
+    // Disabled -> 4 scalar loads/stores Aligned 4.
+    TEST_VEC_BDA.set(Some(false));
+    let off = bda_vec_program(0xF, 16);
+    assert_eq!(bda_loads(&off).len(), 4);
+    assert_eq!(bda_stores(&off).len(), 4);
+    TEST_VEC_BDA.set(None);
+}
