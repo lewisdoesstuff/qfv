@@ -7978,9 +7978,7 @@ impl Recorder {
         self.read_done();
         let compute_family = self.compute_family;
         let (rt_cb, next_cb) = {
-            let Some(arena) = self.arena.as_mut() else {
-                return None;
-            };
+            let arena = self.arena.as_mut()?;
             let rt_cb = match arena.next_rt_cb(&self.dev, compute_family) {
                 Ok(cb) => cb,
                 Err(e) => {
