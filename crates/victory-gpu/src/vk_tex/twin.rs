@@ -721,7 +721,7 @@ impl Twin {
         let texels =
             |e: &vk::Extent3D| u64::from(e.width) * u64::from(e.height) * u64::from(e.depth);
         let all: u64 = subs.iter().map(|s| texels(&s.2)).sum();
-        rec.full_barrier();
+        twin_entry_barrier(rec);
         for &(twin, aspect, bytes, _) in &copies {
             let regions: Vec<vk::ImageCopy2<'_>> = subs
                 .iter()
@@ -753,7 +753,7 @@ impl Twin {
             TWIN18[M_BYTES].fetch_add(all * u64::from(bytes), Relaxed);
         }
         if !copies.is_empty() && !progs.is_empty() {
-            rec.full_barrier();
+            twin_mid_barrier(rec);
         }
         // Native D24 planes quantize incoming depths to 24-bit unorm steps, so
         // `TWIN_BACK_FS` writes `to24(c) / 16777215`. An emulated D24 plane on
@@ -810,9 +810,113 @@ impl Twin {
                 left.push(s);
             }
         }
-        rec.full_barrier();
+        twin_exit_barrier(rec);
         left
     }
+}
+
+/// GPU Wave 9B (`VICTORY_VK_TWIN_NARROW_BARRIER`, on unless `=0` / `off`):
+/// replace the 3 `full_barrier()` (`ALL_COMMANDS`) drains in
+/// [`Twin::record_direct`] with narrow barriers covering depth/stencil, color
+/// attachment (for R16_UNORM twin targets), transfer, compute, and shader
+/// stages.
+pub(crate) fn twin_narrow_barrier_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_env_on(
+            std::env::var("VICTORY_VK_TWIN_NARROW_BARRIER")
+                .ok()
+                .as_deref(),
+        );
+        if !cfg!(test) {
+            tracing::info!(
+                on,
+                "vk VICTORY_VK_TWIN_NARROW_BARRIER (narrow Twin::record_direct barriers)"
+            );
+        }
+        on
+    })
+}
+
+fn parse_env_on(val: Option<&str>) -> bool {
+    !matches!(val, Some("0" | "off"))
+}
+
+fn twin_entry_barrier(rec: &mut victory_vk::list::Recorder) {
+    if !twin_narrow_barrier_on() {
+        rec.full_barrier();
+        return;
+    }
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    rec.own_barrier(
+        S::EARLY_FRAGMENT_TESTS
+            | S::LATE_FRAGMENT_TESTS
+            | S::COLOR_ATTACHMENT_OUTPUT
+            | S::ALL_TRANSFER
+            | S::COMPUTE_SHADER,
+        A::DEPTH_STENCIL_ATTACHMENT_WRITE
+            | A::COLOR_ATTACHMENT_WRITE
+            | A::TRANSFER_WRITE
+            | A::SHADER_WRITE,
+        S::ALL_TRANSFER
+            | S::COMPUTE_SHADER
+            | S::FRAGMENT_SHADER
+            | S::EARLY_FRAGMENT_TESTS
+            | S::LATE_FRAGMENT_TESTS,
+        A::TRANSFER_READ
+            | A::TRANSFER_WRITE
+            | A::SHADER_READ
+            | A::SHADER_WRITE
+            | A::DEPTH_STENCIL_ATTACHMENT_READ
+            | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+    );
+}
+
+fn twin_mid_barrier(rec: &mut victory_vk::list::Recorder) {
+    if !twin_narrow_barrier_on() {
+        rec.full_barrier();
+        return;
+    }
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    rec.own_barrier(
+        S::ALL_TRANSFER,
+        A::TRANSFER_WRITE,
+        S::COMPUTE_SHADER | S::FRAGMENT_SHADER | S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+        A::SHADER_READ
+            | A::SHADER_WRITE
+            | A::DEPTH_STENCIL_ATTACHMENT_READ
+            | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+    );
+}
+
+fn twin_exit_barrier(rec: &mut victory_vk::list::Recorder) {
+    if !twin_narrow_barrier_on() {
+        rec.full_barrier();
+        return;
+    }
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    rec.own_barrier(
+        S::ALL_TRANSFER | S::COMPUTE_SHADER | S::LATE_FRAGMENT_TESTS,
+        A::TRANSFER_WRITE | A::SHADER_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        S::PRE_RASTERIZATION_SHADERS
+            | S::FRAGMENT_SHADER
+            | S::COMPUTE_SHADER
+            | S::EARLY_FRAGMENT_TESTS
+            | S::LATE_FRAGMENT_TESTS
+            | S::COLOR_ATTACHMENT_OUTPUT
+            | S::ALL_TRANSFER,
+        A::SHADER_READ
+            | A::SHADER_WRITE
+            | A::DEPTH_STENCIL_ATTACHMENT_READ
+            | A::DEPTH_STENCIL_ATTACHMENT_WRITE
+            | A::COLOR_ATTACHMENT_READ
+            | A::COLOR_ATTACHMENT_WRITE
+            | A::TRANSFER_READ
+            | A::TRANSFER_WRITE,
+    );
 }
 
 /// T2.6(1): the staging round trip of [`Twin::record_copy`] orders its own
@@ -951,6 +1055,16 @@ mod tests {
             all: ALL_SUBS,
             through: Mutex::new(None),
         }
+    }
+
+    #[test]
+    fn twin_narrow_barrier_defaults_on_and_respects_off() {
+        assert!(parse_env_on(None));
+        assert!(parse_env_on(Some("")));
+        assert!(parse_env_on(Some("1")));
+        assert!(parse_env_on(Some("on")));
+        assert!(!parse_env_on(Some("0")));
+        assert!(!parse_env_on(Some("off")));
     }
 
     #[test]

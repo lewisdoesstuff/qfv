@@ -293,7 +293,7 @@ impl Side {
         } else {
             guides::STATE_GB_B
         };
-        let done = rec.external_foreign(|cb| {
+        let done = rec.external_foreign_tagged(victory_vk::list::card_time::DLSS_RR, |cb| {
             // SAFETY: a recording command buffer outside a pass; the
             // title's targets (held by this list) and our set images in
             // GENERAL; regions inside both.
@@ -648,7 +648,7 @@ impl Side {
             guides::STATE_HIT_B
         };
         let dst = hits.slots[slot].image;
-        let done = rec.external_foreign(|cb| {
+        let done = rec.external_foreign_tagged(victory_vk::list::card_time::DLSS_RR, |cb| {
             // SAFETY: a recording command buffer outside a pass; the title's
             // texture (held) and our slot in GENERAL, the region inside both.
             unsafe {
@@ -1042,7 +1042,7 @@ impl Side {
             height: out.desc.extent.height,
         };
         let (prepared, code, packed) = rec
-            .external_foreign(|cb| {
+            .external_foreign_tagged(victory_vk::list::card_time::DLSS_RR, |cb| {
                 // SAFETY: a recording command buffer; barriers of live images.
                 unsafe {
                     dev.device.cmd_pipeline_barrier2(

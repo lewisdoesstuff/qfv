@@ -425,7 +425,7 @@ fn run_even(
     }
 
     let light_imgs: Vec<vk::Image> = lights.iter().map(|l| l.snap.image).collect();
-    let recorded = rec.external_foreign(|cb| {
+    let recorded = rec.external_foreign_tagged(victory_vk::list::card_time::MIST, |cb| {
         vk_mist::record_even(
             &b.dev,
             cb,

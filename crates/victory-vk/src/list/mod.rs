@@ -547,6 +547,25 @@ pub fn value_barrier_narrow_on() -> bool {
     })
 }
 
+/// GPU Wave 9B (`VICTORY_VK_EXT_FOREIGN_NARROW`, on unless `=0` / `off`):
+/// narrow `Recorder::external_foreign`'s exit barrier from
+/// `ALL_COMMANDS -> ALL_COMMANDS` to the compute/transfer/color/depth stages
+/// used by DLSS SR/RR, FG, mist, and guide prep.
+#[inline]
+pub fn ext_foreign_narrow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = env_on("VICTORY_VK_EXT_FOREIGN_NARROW");
+        if !cfg!(test) {
+            tracing::info!(
+                on,
+                "vk VICTORY_VK_EXT_FOREIGN_NARROW (narrow external_foreign exit barrier)"
+            );
+        }
+        on
+    })
+}
+
 /// GPU Wave 4 (`VICTORY_VK_DISCARD_LOAD_DONT_CARE`, on unless `=0`): use
 /// `VK_ATTACHMENT_LOAD_OP_DONT_CARE` instead of `LOAD` for the first render
 /// pass that binds an image invalidated by `alias_discard_images`.
@@ -8666,7 +8685,7 @@ impl Recorder {
     }
 
     pub fn external<R>(&mut self, f: impl FnOnce(vk::CommandBuffer) -> R) -> Option<R> {
-        self.external_inner(true, f)
+        self.external_inner(true, card_time::RT, f)
     }
 
     /// [`Self::external`] for callers that only execute `AS_BUILD | COMPUTE |
@@ -8684,7 +8703,7 @@ impl Recorder {
         {
             return self.external_rt_async(f);
         }
-        self.external_inner(false, f)
+        self.external_inner(false, card_time::RT, f)
     }
 
     fn end_rt_cb(&mut self, rt_cb: vk::CommandBuffer) {
@@ -8915,6 +8934,7 @@ impl Recorder {
     fn external_inner<R>(
         &mut self,
         poison: bool,
+        card_label: u64,
         f: impl FnOnce(vk::CommandBuffer) -> R,
     ) -> Option<R> {
         if self.fail.is_some() {
@@ -8946,7 +8966,7 @@ impl Recorder {
         self.flush_barrier();
         self.pay_indirect();
         self.read_done();
-        self.card_mark(card_time::RT);
+        self.card_mark(card_label);
         let out = f(self.cb);
         self.seg_work += 1;
         self.w4.note(if poison {
@@ -8976,19 +8996,57 @@ impl Recorder {
     /// state to us): it may bind pipelines, descriptor sets and push
     /// constants on either bind point, which also unbinds our descriptor
     /// buffers. Every piece of state is emitted again before the next command
-    /// that needs it (as on a new command buffer), and a full barrier orders
-    /// everything `f` wrote before everything after it.
+    /// that needs it (as on a new command buffer), and an exit barrier orders
+    /// everything `f` wrote before what follows.
     pub fn external_foreign<R>(&mut self, f: impl FnOnce(vk::CommandBuffer) -> R) -> Option<R> {
-        let out = self.external(f)?;
+        self.external_foreign_tagged(card_time::EXT_FOREIGN, f)
+    }
+
+    /// [`Self::external_foreign`] with an explicit [`card_time`] sentinel
+    /// label so `VICTORY_VK_CARD_TIME=steps` reports DLSS SR, DLSS RR, and
+    /// smooth mist separately from `vkrt` BLAS/TLAS builds.
+    pub fn external_foreign_tagged<R>(
+        &mut self,
+        card_label: u64,
+        f: impl FnOnce(vk::CommandBuffer) -> R,
+    ) -> Option<R> {
+        let out = self.external_inner(true, card_label, f)?;
         self.st.reemit_all();
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
-        self.queue_barrier(
-            S::ALL_COMMANDS,
-            A::MEMORY_WRITE,
-            S::ALL_COMMANDS,
-            A::MEMORY_READ | A::MEMORY_WRITE,
-        );
+        if ext_foreign_narrow_on() {
+            self.queue_barrier(
+                S::COMPUTE_SHADER
+                    | S::ALL_TRANSFER
+                    | S::COLOR_ATTACHMENT_OUTPUT
+                    | S::LATE_FRAGMENT_TESTS,
+                A::SHADER_WRITE
+                    | A::TRANSFER_WRITE
+                    | A::COLOR_ATTACHMENT_WRITE
+                    | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                S::COMPUTE_SHADER
+                    | S::FRAGMENT_SHADER
+                    | S::ALL_TRANSFER
+                    | S::COLOR_ATTACHMENT_OUTPUT
+                    | S::EARLY_FRAGMENT_TESTS
+                    | S::LATE_FRAGMENT_TESTS,
+                A::SHADER_READ
+                    | A::SHADER_WRITE
+                    | A::TRANSFER_READ
+                    | A::TRANSFER_WRITE
+                    | A::COLOR_ATTACHMENT_READ
+                    | A::COLOR_ATTACHMENT_WRITE
+                    | A::DEPTH_STENCIL_ATTACHMENT_READ
+                    | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            );
+        } else {
+            self.queue_barrier(
+                S::ALL_COMMANDS,
+                A::MEMORY_WRITE,
+                S::ALL_COMMANDS,
+                A::MEMORY_READ | A::MEMORY_WRITE,
+            );
+        }
         self.flush_barrier();
         Some(out)
     }

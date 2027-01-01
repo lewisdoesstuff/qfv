@@ -177,15 +177,24 @@ pub fn async_on() -> bool {
     })
 }
 
-/// `VICTORY_VK_RT_ASYNC_CROSS_LIST` (default ON unless `=0` / `off`):
-/// offload `vkrt` BLAS refits and TLAS builds onto async compute `(2,0)`
-/// without forcing a wait at the end of the recording list. Subsequent
-/// non-RT graphics/compute command lists execute on `(0,0)` in parallel
-/// until the first consumer list with `reads_rt` (`OpCapability RayQueryKHR`
-/// or poisoned external) or `Present` / `drain` / `wait_idle`.
+/// `VICTORY_VK_RT_ASYNC_CROSS_LIST` (default OFF; `=1` / `on` / `true` to
+/// enable): offload `vkrt` BLAS refits and TLAS builds onto async compute
+/// `(2,0)` without forcing a wait at the end of the recording list. Live A/B
+/// (`#3327` vs `#3328`) showed `rt_xlist_offloaded=0` while adding `+1.0 ms`
+/// `queued_not_exec` and `+5,736` jobs/10s.
 pub fn cross_list_async_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::list::env_on("VICTORY_VK_RT_ASYNC_CROSS_LIST"))
+    *ON.get_or_init(|| {
+        parse_cross_list_async(
+            std::env::var("VICTORY_VK_RT_ASYNC_CROSS_LIST")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_cross_list_async(val: Option<&str>) -> bool {
+    matches!(val, Some("1" | "on" | "true"))
 }
 
 /// The flags of a non-refitted BLAS built now (see [`set_static_fast_trace`]).
@@ -4439,5 +4448,17 @@ mod tests {
         scratch.destroy(dev);
         dev.free(&vb);
         k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn rt_cross_list_async_defaults_off_and_opts_in() {
+        assert!(!parse_cross_list_async(None));
+        assert!(!parse_cross_list_async(Some("")));
+        assert!(!parse_cross_list_async(Some("0")));
+        assert!(!parse_cross_list_async(Some("off")));
+        assert!(!parse_cross_list_async(Some("false")));
+        assert!(parse_cross_list_async(Some("1")));
+        assert!(parse_cross_list_async(Some("on")));
+        assert!(parse_cross_list_async(Some("true")));
     }
 }

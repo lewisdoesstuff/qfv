@@ -715,7 +715,7 @@ impl Side {
                 .dst_access_mask(A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_WRITE)
         }];
         let (code, packed) = rec
-            .external_foreign(|cb| {
+            .external_foreign_tagged(victory_vk::list::card_time::DLSS_SR, |cb| {
                 if let Some((colour, _, (pi, _))) = &probe {
                     probe_copy(dev, cb, *colour, pi);
                 }
@@ -923,7 +923,7 @@ impl Side {
                 height: to.y as u32,
             };
             let packed = rec
-                .external_foreign(|cb| {
+                .external_foreign_tagged(victory_vk::list::card_time::DLSS_SR, |cb| {
                     // SAFETY: a recording command buffer; the images live,
                     // the output and the colour in GENERAL, the scratch
                     // taken to GENERAL here; a region inside each.

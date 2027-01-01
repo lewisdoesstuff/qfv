@@ -35,6 +35,15 @@ pub(crate) const PRELUDE_DESC: u64 = u64::MAX - 4;
 /// [`Mode::Steps`]: a barrier the recorder emitted; the interval after it is
 /// what ran until the next one.
 pub(crate) const STEP: u64 = u64::MAX - 6;
+/// Foreign external commands (`Recorder::external_foreign`) without a more
+/// specific tag (e.g. FG, guide prep).
+pub const EXT_FOREIGN: u64 = u64::MAX - 7;
+/// DLSS Super Resolution (`vklist::dlss`) external commands.
+pub const DLSS_SR: u64 = u64::MAX - 8;
+/// DLSS Ray Reconstruction (`vklist::rr`) external commands.
+pub const DLSS_RR: u64 = u64::MAX - 9;
+/// Smooth mist (`vklist::mist`) external commands.
+pub const MIST: u64 = u64::MAX - 10;
 /// The recorder's own commands by kind ([`own_op`]): `OWN_OPS - op`.
 const OWN_OPS: u64 = u64::MAX - 16;
 /// Kinds of [`crate::sync::CrumbOp`] (it has 9).
@@ -126,7 +135,12 @@ fn stamped(mode: Mode, label: u64) -> bool {
     match mode {
         Mode::Off => false,
         Mode::Calls => label != STEP,
-        Mode::Lists => label == OWN || label == END || label == RT || label == OWN_AFTER_RT,
+        Mode::Lists => {
+            matches!(
+                label,
+                OWN | END | RT | OWN_AFTER_RT | EXT_FOREIGN | DLSS_SR | DLSS_RR | MIST
+            )
+        }
         Mode::Steps => label == STEP || stamped(Mode::Lists, label),
     }
 }
@@ -579,12 +593,25 @@ fn write_steps(
         }
     }
     let mut used: Vec<u64> = notes.iter().map(|n| n.label).collect();
-    used.extend([OWN, STEP, RT, OWN_AFTER_RT]);
+    used.extend([
+        OWN,
+        STEP,
+        RT,
+        OWN_AFTER_RT,
+        EXT_FOREIGN,
+        DLSS_SR,
+        DLSS_RR,
+        MIST,
+    ]);
     used.sort_unstable();
     used.dedup();
     for l in used {
         let name = match l {
             RT => "(vkrt)".to_string(),
+            EXT_FOREIGN => "(external: foreign)".to_string(),
+            DLSS_SR => "(dlss: sr)".to_string(),
+            DLSS_RR => "(dlss: rr)".to_string(),
+            MIST => "(mist: smooth)".to_string(),
             l if is_own(l) => own_name(l),
             l => names.get(&l).cloned().unwrap_or_default(),
         };
@@ -1082,6 +1109,10 @@ fn report(b: &mut Books, secs: f64) {
         let name = match *label {
             l if is_own(l) => own_name(l),
             RT => "(vkrt: BLAS/TLAS builds)".to_string(),
+            EXT_FOREIGN => "(external: foreign)".to_string(),
+            DLSS_SR => "(dlss: sr)".to_string(),
+            DLSS_RR => "(dlss: rr)".to_string(),
+            MIST => "(mist: smooth)".to_string(),
             PRELUDE_DESC => "(prelude: view heap card writes, not in busy)".to_string(),
             0 => "(untagged)".to_string(),
             l => b.names.get(&l).cloned().unwrap_or_default(),
@@ -1123,10 +1154,50 @@ mod tests {
                 call,
                 "{m:?}: a copy"
             );
-            for l in [OWN, END, RT, OWN_AFTER_RT] {
+            for l in [
+                OWN,
+                END,
+                RT,
+                OWN_AFTER_RT,
+                EXT_FOREIGN,
+                DLSS_SR,
+                DLSS_RR,
+                MIST,
+            ] {
                 assert_eq!(stamped(m, l), edge, "{m:?}: a list's edge {l:x}");
             }
         }
+    }
+
+    #[test]
+    fn vk_cpu_card_time_external_labels_are_distinct_and_named() {
+        let labels = [
+            OWN,
+            END,
+            RT,
+            OWN_AFTER_RT,
+            PRELUDE_DESC,
+            STEP,
+            EXT_FOREIGN,
+            DLSS_SR,
+            DLSS_RR,
+            MIST,
+        ];
+        let mut sorted = labels.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), labels.len());
+        for l in [EXT_FOREIGN, DLSS_SR, DLSS_RR, MIST] {
+            assert!(!is_own(l), "external label {l:x} must not count as own");
+        }
+        let mut out = Vec::new();
+        write_steps(&mut out, &[], &[], &HashMap::new(), None, 1.0).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(&format!("N {RT:x} (vkrt)")));
+        assert!(out.contains(&format!("N {EXT_FOREIGN:x} (external: foreign)")));
+        assert!(out.contains(&format!("N {DLSS_SR:x} (dlss: sr)")));
+        assert!(out.contains(&format!("N {DLSS_RR:x} (dlss: rr)")));
+        assert!(out.contains(&format!("N {MIST:x} (mist: smooth)")));
     }
 
     #[test]
