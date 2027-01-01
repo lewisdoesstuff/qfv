@@ -935,6 +935,12 @@ pub(super) fn asked(value: Option<&str>) -> Mode {
     }
 }
 
+/// Whether `VICTORY_DESC_RING_NATIVE=verify` is active.
+#[inline]
+pub(super) fn is_verify() -> bool {
+    MODE.load(Relaxed) == Mode::Verify as u8
+}
+
 /// The builder to use now, and its mode ([`Mode::Original`]: neither).
 #[inline]
 pub(super) fn now() -> Option<(&'static Title, Mode)> {

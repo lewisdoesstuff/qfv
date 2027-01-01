@@ -177,56 +177,95 @@ pub(crate) fn heap_snap() -> bool {
 const SNAP: usize = 8;
 
 #[cfg(windows)]
+#[derive(Clone, Copy)]
+struct SnapCache {
+    generation: u64,
+    /// Number of valid entries in `heaps`, or `usize::MAX` if there are more
+    /// than `SNAP` shader-visible heaps (caller falls back to `SHADER_HEAPS`).
+    len: usize,
+    heaps: [(u64, u64, usize); SNAP],
+}
+
+#[cfg(windows)]
+impl SnapCache {
+    const EMPTY: Self = Self {
+        generation: 0,
+        len: 0,
+        heaps: [(0, 0, 0); SNAP],
+    };
+
+    #[inline(always)]
+    fn find(&self, handle: u64) -> Option<usize> {
+        for &(start, end, at) in &self.heaps[..self.len] {
+            if handle >= start && handle < end {
+                return Some(at);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
 thread_local! {
-    /// (generation, ranges held or `usize::MAX` for "too many"), and the
-    /// ranges: (start, end, heap).
-    static SNAP_AT: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
-    static SNAP_HEAPS: [std::cell::Cell<(u64, u64, usize)>; SNAP] =
-        const { [const { std::cell::Cell::new((0, 0, 0)) }; SNAP] };
+    /// Combined per-thread snapshot of shader-visible heaps and their list
+    /// generation (single TLS lookup per [`snap_find`] call).
+    static SNAP_CACHE: std::cell::RefCell<SnapCache> =
+        const { std::cell::RefCell::new(SnapCache::EMPTY) };
 }
 
 /// The shader-visible heap holding `handle`, from this thread's snapshot.
 #[cfg(windows)]
+#[inline]
 pub(super) fn snap_find(handle: u64) -> Option<usize> {
     use std::sync::atomic::Ordering::Acquire;
     let generation = crate::front_cache::HEAPS_GENERATION.load(Acquire);
-    let (held, n) = SNAP_AT.with(std::cell::Cell::get);
-    let n = if held == generation {
-        n
-    } else {
-        let _up = lock_ceiling();
-        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-        // Read under the lock: makers and droppers move it under the write
-        // lock, so this matches the list copied.
-        let generation = crate::front_cache::HEAPS_GENERATION.load(Acquire);
-        let n = if heaps.len() > SNAP {
-            usize::MAX
-        } else {
-            SNAP_HEAPS.with(|s| {
-                for (slot, &h) in s.iter().zip(heaps.iter()) {
-                    slot.set(h);
-                }
-            });
-            heaps.len()
-        };
-        SNAP_AT.with(|s| s.set((generation, n)));
-        n
-    };
-    if n == usize::MAX {
-        let _up = lock_ceiling();
-        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let hit = SNAP_CACHE.with(|c| {
+        let snap = c.borrow();
+        if snap.generation != generation || snap.len == usize::MAX {
+            return None;
+        }
+        Some(snap.find(handle))
+    });
+    if let Some(found) = hit {
+        return found;
+    }
+    snap_find_reload(handle)
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn snap_find_reload(handle: u64) -> Option<usize> {
+    use std::sync::atomic::Ordering::Acquire;
+    let _up = lock_ceiling();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // Read under the lock: makers and droppers move it under the write lock,
+    // so this matches the list copied.
+    let generation = crate::front_cache::HEAPS_GENERATION.load(Acquire);
+    if heaps.len() > SNAP {
+        SNAP_CACHE.with(|c| {
+            let mut snap = c.borrow_mut();
+            snap.generation = generation;
+            snap.len = usize::MAX;
+        });
         return heaps
             .iter()
             .find(|&&(start, end, _)| (start..end).contains(&handle))
             .map(|&(_, _, at)| at);
     }
-    SNAP_HEAPS.with(|s| {
-        s[..n]
-            .iter()
-            .map(std::cell::Cell::get)
-            .find(|&(start, end, _)| (start..end).contains(&handle))
-            .map(|(_, _, at)| at)
-    })
+    let mut local = [(0u64, 0u64, 0usize); SNAP];
+    local[..heaps.len()].copy_from_slice(&heaps);
+    let found = local[..heaps.len()]
+        .iter()
+        .find(|&&(start, end, _)| handle >= start && handle < end)
+        .map(|&(_, _, at)| at);
+    SNAP_CACHE.with(|c| {
+        let mut snap = c.borrow_mut();
+        snap.generation = generation;
+        snap.len = heaps.len();
+        snap.heaps = local;
+    });
+    found
 }
 
 /// One [`sync_heaps`] at a time, as when the list above was a mutex.

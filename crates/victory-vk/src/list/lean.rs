@@ -206,14 +206,17 @@ impl Recorder {
             None => return false,
         };
         if self.st.pipe_dirty[b] {
-            // SAFETY: recording; the pipeline is alive until the list
-            // has run (the frontend holds it).
-            unsafe { self.dev.cmd_bind_pipeline(self.cb, bind_point, pipeline) };
-            self.st.pipe_dirty[b] = false;
-            self.w30_counts[W30_VK_CMDS] += 1;
-            if b == GFX {
-                self.st.on_gfx_pipeline_bound(has_dyn, vb_stride_keep_on());
+            if pipeline == vk::Pipeline::null() || pipeline != self.st.bound_pipeline[b] {
+                // SAFETY: recording; the pipeline is alive until the list
+                // has run (the frontend holds it).
+                unsafe { self.dev.cmd_bind_pipeline(self.cb, bind_point, pipeline) };
+                self.st.bound_pipeline[b] = pipeline;
+                self.w30_counts[W30_VK_CMDS] += 1;
+                if b == GFX {
+                    self.st.on_gfx_pipeline_bound(has_dyn, vb_stride_keep_on());
+                }
             }
+            self.st.pipe_dirty[b] = false;
         }
         if self.binds_hold(b) {
             // As the two count a call that finds everything in place.
@@ -495,5 +498,27 @@ impl Counts {
         if put(&SYNC_COUNTS, &self.sync) {
             report_sync_counts();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ash::vk::Handle;
+
+    use super::*;
+
+    #[test]
+    fn bound_pipeline_resets_on_reemit_all() {
+        let mut rooms = rooms::Rooms::default();
+        let mut st = Shadow::new(&mut rooms);
+        assert_eq!(st.bound_pipeline, [vk::Pipeline::null(); 2]);
+        assert_eq!(st.pipe_dirty, [true; 2]);
+
+        let p = vk::Pipeline::from_raw(0x1234);
+        st.bound_pipeline[GFX] = p;
+        st.pipe_dirty[GFX] = false;
+        st.reemit_all();
+        assert_eq!(st.bound_pipeline, [vk::Pipeline::null(); 2]);
+        assert_eq!(st.pipe_dirty, [true; 2]);
     }
 }

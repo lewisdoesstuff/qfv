@@ -136,3 +136,27 @@ fn a_fixed_view_is_the_one_of_its_descriptions() {
         create_placed_uav as *const () as usize
     ));
 }
+
+#[cfg(windows)]
+#[test]
+fn cbv_quick_write_matches_create_cbv() {
+    let cases = [
+        (0x1000_0000u64, 0x10u32, true),
+        (0x1_0000_0100u64, 0x100u32, true),
+        (0x7fff_ffff_0000u64, 0x4000u32, true), // 16 KiB aligned to 256
+        (0x1000_0000u64, 0x4010u32, false),     // >= 16 KiB and not multiple of 256
+        (1u64 << 47, 0x10u32, false),           // address past 47 bits
+    ];
+    for (addr, size, expect_fast) in cases {
+        let desc: [u32; 4] = [addr as u32, (addr >> 32) as u32, size, 0];
+        let mut slot_fast = [0xaaaa_aaaau32; 8];
+        let mut slot_ref = [0xaaaa_aaaau32; 8];
+        let fast = unsafe { cbv_quick_write(slot_fast.as_mut_ptr() as u64, addr, size) };
+        assert_eq!(fast, expect_fast, "addr={addr:#x} size={size:#x}");
+        if fast {
+            create_cbv(std::ptr::null_mut(), &desc, slot_ref.as_mut_ptr() as u64);
+            assert_eq!(slot_fast, slot_ref, "addr={addr:#x} size={size:#x}");
+        }
+    }
+    assert!(!unsafe { cbv_quick_write(0, 0x1000, 0x10) });
+}

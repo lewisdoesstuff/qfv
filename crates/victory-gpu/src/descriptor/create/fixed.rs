@@ -116,12 +116,7 @@ impl FixedSrv {
         // Fast path: nearly all `Title::refresh` constant uploads live in the
         // `0x8404` Class A `InPlace` ring (never `Class::Section`), so two
         // relaxed atomic loads skip `vk_if_made()` and `engine.home_class()`.
-        let in_ring = crate::vram_home::vk_ring_bounds()
-            .is_some_and(|(lo, hi)| (address as usize) >= lo && (address as usize) < hi);
-        let elsewhere = in_ring
-            || crate::backend::vk_if_made()
-                .is_some_and(|b| b.engine.home_class(address) != Some(victory_mem::Class::Section));
-        if elsewhere {
+        if in_ring_or_not_b(address) {
             crate::create_pin::clear_not_b(handle);
         } else {
             let (resource, view) = self.describe(address, size);

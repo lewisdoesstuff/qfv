@@ -3057,6 +3057,11 @@ struct Shadow {
     /// The bind point's pipeline is not the one its block was last pushed for.
     push_whole: [bool; 2],
     // What the open command buffer lacks.
+    /// The pipeline handle actually bound on the open command buffer for each
+    /// bind point (`vk::Pipeline::null()` when unknown / invalidated). Avoids
+    /// redundant `vkCmdBindPipeline` on A -> B -> A switches with no draw in
+    /// between.
+    bound_pipeline: [vk::Pipeline; 2],
     /// The bound pipeline of each bind point is not on this command buffer.
     pipe_dirty: [bool; 2],
     /// The arguments of a bind point changed since they were last pushed.
@@ -3106,6 +3111,7 @@ impl Shadow {
             vertex_args: lean::VertexArgs::new(),
             facts: [lean::Facts::default(); 2],
             push_whole: [true; 2],
+            bound_pipeline: [vk::Pipeline::null(); 2],
             pipe_dirty: [true; 2],
             args_dirty: [true; 2],
             args_dirty_stages: [u8::MAX; 2],
@@ -3123,6 +3129,7 @@ impl Shadow {
     /// A new command buffer starts with no state: everything is emitted again
     /// before the first command that needs it.
     fn reemit_all(&mut self) {
+        self.bound_pipeline = [vk::Pipeline::null(); 2];
         self.pipe_dirty = [true; 2];
         self.args_dirty = [true; 2];
         self.args_dirty_stages = [u8::MAX; 2];
@@ -5182,14 +5189,17 @@ impl Recorder {
         if !self.st.pipe_dirty[b] {
             return;
         }
-        // SAFETY: recording; the pipeline is alive until the list has run
-        // (the frontend holds it).
-        unsafe {
-            self.dev
-                .cmd_bind_pipeline(self.cb, p.bind_point, p.pipeline)
-        };
+        if p.pipeline == vk::Pipeline::null() || p.pipeline != self.st.bound_pipeline[b] {
+            // SAFETY: recording; the pipeline is alive until the list has run
+            // (the frontend holds it).
+            unsafe {
+                self.dev
+                    .cmd_bind_pipeline(self.cb, p.bind_point, p.pipeline)
+            };
+            self.st.bound_pipeline[b] = p.pipeline;
+            self.w30_counts[W30_VK_CMDS] += 1;
+        }
         self.st.pipe_dirty[b] = false;
-        self.w30_counts[W30_VK_CMDS] += 1;
     }
 
     /// Pushes the whole block of bind point `b` laid out for `p`, unless the
@@ -6361,6 +6371,7 @@ impl Recorder {
             clamp.record_inline(&self.dev, self.cb, &entry, audit_base);
             // The clamp bound its own compute pipeline and pushed its own
             // block: the title's compute state and push constants are gone.
+            self.st.bound_pipeline[CMP] = vk::Pipeline::null();
             self.st.pipe_dirty[CMP] = true;
             self.st.heap_layout[CMP] = None;
             self.st.push_owner = None;
@@ -7054,6 +7065,7 @@ impl Recorder {
             self.dev.cmd_dispatch(self.cb, x, y, 1);
         }
         // Our pipeline and push block replaced the title's compute state.
+        self.st.bound_pipeline[CMP] = vk::Pipeline::null();
         self.st.pipe_dirty[CMP] = true;
         self.st.heap_layout[CMP] = None;
         self.st.push_owner = None;
@@ -7447,6 +7459,7 @@ impl Recorder {
         self.pending_src |= SRC_VALUE;
         // The helper bound its compute pipeline and layout and pushed its own
         // block: the title's compute state and push constants are gone.
+        self.st.bound_pipeline[CMP] = vk::Pipeline::null();
         self.st.pipe_dirty[CMP] = true;
         self.st.heap_layout[CMP] = None;
         self.st.push_owner = None;
@@ -7685,6 +7698,7 @@ impl Recorder {
         // barrier at the end of BLAS/TLAS builds, so no redundant full-GPU
         // `ALL_COMMANDS -> ALL_COMMANDS` stall is needed here.
         // `f` may have bound its own compute pipeline, layout and push block.
+        self.st.bound_pipeline[CMP] = vk::Pipeline::null();
         self.st.pipe_dirty[CMP] = true;
         self.st.heap_layout[CMP] = None;
         self.st.push_owner = None;

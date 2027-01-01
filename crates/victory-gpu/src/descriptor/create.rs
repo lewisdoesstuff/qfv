@@ -178,6 +178,59 @@ fn numbered(shape: Shape) -> Option<u32> {
     })
 }
 
+/// Returns `true` when `address` is known not to be `Class::Section`
+/// (Class B): either it lies inside the `0x8404` Class A `InPlace` ring (two
+/// relaxed/acquire loads, skipping `vk_if_made()` and `engine.home_class()`),
+/// or the memory engine explicitly reports a class other than `Section`.
+#[cfg(windows)]
+#[inline(always)]
+pub(super) fn in_ring_or_not_b(address: u64) -> bool {
+    if crate::vram_home::vk_ring_bounds()
+        .is_some_and(|(lo, hi)| (address as usize) >= lo && (address as usize) < hi)
+    {
+        return true;
+    }
+    crate::backend::vk_if_made()
+        .is_some_and(|b| b.engine.home_class(address) != Some(victory_mem::Class::Section))
+}
+
+/// Fast path for `create_cbv` (used by `desc_ring_hook::cbv`): writes the
+/// 12-byte inline CBV descriptor directly into a CPU-only heap slot with no
+/// lock, no `store_record` byte-packing, and a ring fast-path for `create_pin`.
+///
+/// Returns `false` when the caller should fall back to [`create_cbv`] (null
+/// handle, `!quick()`, non-inlineable address/size, or shader-visible heap).
+///
+/// # Safety
+/// `handle` is null or a writable descriptor slot of at least 12 bytes.
+#[cfg(windows)]
+#[inline]
+pub(crate) unsafe fn cbv_quick_write(handle: u64, address: u64, size: u32) -> bool {
+    if handle == 0 || !quick() {
+        return false;
+    }
+    let Some([i, generation]) = constant_words(address, size) else {
+        return false;
+    };
+    if shader_slot(handle).is_some() {
+        return false;
+    }
+    if crate::create_pin::on() {
+        if in_ring_or_not_b(address) {
+            crate::create_pin::clear_not_b(handle);
+        } else {
+            crate::create_pin::created(handle, &View::Constant(address, size));
+        }
+    }
+    named_whole(0);
+    let words = [VIEW_TAG, i, generation];
+    // (Not `store_record`: `shader_slot(handle)` was checked above, so this
+    // handle lies in no shader-visible heap.)
+    // SAFETY: the caller's.
+    unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+    true
+}
+
 /// `crate::create_pin::created_placed` of a buffer. Only class B memory is
 /// pinned, and nearly all of these views are of other memory: they let go of
 /// what the handle held, as a texture's do, without a whole view being planned.
@@ -194,10 +247,9 @@ fn pin_buffer(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 1
         (v.stride > 0 || v.raw).then_some(v)
     });
     let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let elsewhere = view.and_then(|v| v.range(base)).is_some_and(|(at, _)| {
-        crate::backend::vk_if_made()
-            .is_some_and(|b| b.engine.home_class(at) != Some(victory_mem::Class::Section))
-    });
+    let elsewhere = view
+        .and_then(|v| v.range(base))
+        .is_some_and(|(at, _)| in_ring_or_not_b(at));
     if elsewhere {
         crate::create_pin::clear_not_b(handle);
     } else {

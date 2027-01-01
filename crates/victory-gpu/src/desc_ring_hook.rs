@@ -93,6 +93,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
 use crate::sharded::Sharded;
 
+mod cbv;
 mod native;
 
 const VERIFY: &str = "VICTORY_VK_DESC_RING_HOOK_VERIFY";
@@ -293,6 +294,8 @@ pub fn install(
         // SAFETY: the caller's image, mapped for the process's life.
         unsafe { native::install(base, size) };
     }
+    // SAFETY: the caller's image, mapped for the process's life.
+    unsafe { cbv::install(base, size, &detour) };
     tracing::info!(
         verify = verify_on(),
         no_ww = flag_on(NO_WW),
@@ -503,11 +506,19 @@ impl TlsMarks {
     /// Batches `mask`'s pages starting at page-aligned `first` into `self`
     /// when all 16 potential pages lie inside `r` and `mask != 0`; returns
     /// `false` if the caller should fall back to immediate `r.mark_pages`.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     fn try_push_pages(&mut self, r: &Region, first: usize, mask: u16) -> bool {
         if mask == 0 || first < r.base || first.saturating_add(16 * PAGE) > r.end() {
             return false;
         }
+        self.push_pages_unchecked(r, first, mask)
+    }
+
+    /// Same as [`Self::try_push_pages`] when the caller already verified
+    /// `mask != 0 && first >= r.base && first.saturating_add(16 * PAGE) <= r.end()`.
+    #[inline]
+    fn push_pages_unchecked(&mut self, r: &Region, first: usize, mask: u16) -> bool {
         const _: () = assert!(PAGE == 1 << 12);
         let p0 = (first - r.base) >> 12;
         let Ok(w) = u32::try_from(p0 >> 6) else {
@@ -595,14 +606,14 @@ fn mark_built(table: usize, pages: u16) {
     match REGION.get() {
         Some(r) => {
             let first = table & !(PAGE - 1);
-            if tls_marks_on()
-                && !verify_on()
-                && pages != 0
+            if pages != 0
                 && first >= r.base
                 && first.saturating_add(16 * PAGE) <= r.end()
+                && tls_marks_on()
+                && !verify_on()
             {
                 let pushed = TLS_MARKS
-                    .try_with(|g| g.0.borrow_mut().try_push_pages(r, first, pages))
+                    .try_with(|g| g.0.borrow_mut().push_pages_unchecked(r, first, pages))
                     .unwrap_or(false);
                 if pushed {
                     return;
@@ -1471,14 +1482,26 @@ pub fn line() -> String {
     let (native, native_line) = native::line();
     let b1 = b1 + native;
     let api = API_WRITES.swap(0, Relaxed);
-    let common = format!(
-        "builder1={b1} builder2={b2} api_writes={api} entries={} over_alloc={} early={} outside={} {}",
-        ENTRIES.take(),
-        OVER_ALLOC.take(),
-        EARLY.take(),
-        OUTSIDE.take(),
-        native_line,
-    );
+    let cbv_line = cbv::line();
+    let common = if cbv_line.is_empty() {
+        format!(
+            "builder1={b1} builder2={b2} api_writes={api} entries={} over_alloc={} early={} outside={} {}",
+            ENTRIES.take(),
+            OVER_ALLOC.take(),
+            EARLY.take(),
+            OUTSIDE.take(),
+            native_line,
+        )
+    } else {
+        format!(
+            "builder1={b1} builder2={b2} api_writes={api} entries={} over_alloc={} early={} outside={} {} {cbv_line}",
+            ENTRIES.take(),
+            OVER_ALLOC.take(),
+            EARLY.take(),
+            OUTSIDE.take(),
+            native_line,
+        )
+    };
     if verify_on() {
         format!(
             "vk desc-ring-hook (10 s): flushes={} hook_pages={} ww_pages={} both={} missed_by_hook={} late={} \
