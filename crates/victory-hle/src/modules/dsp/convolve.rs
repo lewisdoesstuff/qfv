@@ -898,6 +898,177 @@ unsafe fn mac_chunk32_avx2(
     }
 }
 
+/// Multiply-accumulate over pre-filtered `(x_idx, h_idx)` active pairs for a
+/// 32-bin chunk: avoids repeating silence checks and ring-wraparound math for
+/// every chunk of `Bank::multiply`.
+pub(super) fn mac_chunk32_pairs(
+    yr: &mut [f32],
+    yi: &mut [f32],
+    x_chunk: &[f32],
+    h_chunk: &[f32],
+    pairs: &[(u32, u32)],
+) {
+    debug_assert_eq!(yr.len(), CHUNK);
+    debug_assert_eq!(yi.len(), CHUNK);
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    {
+        // SAFETY: AVX2 and FMA are enabled at compile time, and caller ensures
+        // every `(x_idx, h_idx)` in `pairs` is in bounds.
+        unsafe {
+            mac_chunk32_pairs_avx2(yr, yi, x_chunk, h_chunk, pairs);
+        }
+        return;
+    }
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if avx2_fma() {
+        // SAFETY: `avx2_fma()` verified both AVX2 and FMA at runtime.
+        unsafe {
+            mac_chunk32_pairs_avx2(yr, yi, x_chunk, h_chunk, pairs);
+        }
+        return;
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "avx2",
+        target_feature = "fma"
+    )))]
+    mac_chunk32_pairs_scalar(yr, yi, x_chunk, h_chunk, pairs);
+}
+
+#[cfg_attr(
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "avx2",
+        target_feature = "fma"
+    ),
+    allow(dead_code)
+)]
+fn mac_chunk32_pairs_scalar(
+    yr: &mut [f32],
+    yi: &mut [f32],
+    x_chunk: &[f32],
+    h_chunk: &[f32],
+    pairs: &[(u32, u32)],
+) {
+    for &(x_idx, h_idx) in pairs {
+        let x = x_idx as usize * CHUNK_PAIR;
+        let h = h_idx as usize * CHUNK_PAIR;
+        let xr = &x_chunk[x..x + CHUNK];
+        let xi = &x_chunk[x + CHUNK..x + CHUNK_PAIR];
+        let hr = &h_chunk[h..h + CHUNK];
+        let hi = &h_chunk[h + CHUNK..h + CHUNK_PAIR];
+        for bin in 0..CHUNK {
+            yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
+            yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mac_chunk32_pairs_avx2(
+    yr: &mut [f32],
+    yi: &mut [f32],
+    x_chunk: &[f32],
+    h_chunk: &[f32],
+    pairs: &[(u32, u32)],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn prefetch_pair(x_base: *const f32, h_base: *const f32, x_idx: u32, h_idx: u32) {
+        unsafe {
+            let px = x_base.add(x_idx as usize * CHUNK_PAIR).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T0>(px);
+            _mm_prefetch::<_MM_HINT_T0>(px.add(64));
+            _mm_prefetch::<_MM_HINT_T0>(px.add(128));
+            _mm_prefetch::<_MM_HINT_T0>(px.add(192));
+            let ph = h_base.add(h_idx as usize * CHUNK_PAIR).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_NTA>(ph);
+            _mm_prefetch::<_MM_HINT_NTA>(ph.add(64));
+            _mm_prefetch::<_MM_HINT_NTA>(ph.add(128));
+            _mm_prefetch::<_MM_HINT_NTA>(ph.add(192));
+        }
+    }
+
+    let x_base = x_chunk.as_ptr();
+    let h_base = h_chunk.as_ptr();
+    let n = pairs.len();
+    // SAFETY: caller guarantees `yr`/`yi` are length `CHUNK` and every pair is in bounds.
+    unsafe {
+        let mut yr0 = _mm256_setzero_ps();
+        let mut yr1 = _mm256_setzero_ps();
+        let mut yr2 = _mm256_setzero_ps();
+        let mut yr3 = _mm256_setzero_ps();
+        let mut yi0 = _mm256_setzero_ps();
+        let mut yi1 = _mm256_setzero_ps();
+        let mut yi2 = _mm256_setzero_ps();
+        let mut yi3 = _mm256_setzero_ps();
+
+        let prime = n.min(4);
+        for &(x_idx, h_idx) in &pairs[..prime] {
+            prefetch_pair(x_base, h_base, x_idx, h_idx);
+        }
+
+        for (i, &(x_idx, h_idx)) in pairs.iter().enumerate() {
+            if let Some(&(px, ph)) = pairs.get(i + 4) {
+                prefetch_pair(x_base, h_base, px, ph);
+            }
+            let xp = x_base.add(x_idx as usize * CHUNK_PAIR);
+            let hp = h_base.add(h_idx as usize * CHUNK_PAIR);
+
+            let xr0 = _mm256_loadu_ps(xp);
+            let xi0 = _mm256_loadu_ps(xp.add(32));
+            let hr0 = _mm256_loadu_ps(hp);
+            let hi0 = _mm256_loadu_ps(hp.add(32));
+            yr0 = _mm256_fmadd_ps(xr0, hr0, _mm256_fnmadd_ps(xi0, hi0, yr0));
+            yi0 = _mm256_fmadd_ps(xr0, hi0, _mm256_fmadd_ps(xi0, hr0, yi0));
+
+            let xr1 = _mm256_loadu_ps(xp.add(8));
+            let xi1 = _mm256_loadu_ps(xp.add(40));
+            let hr1 = _mm256_loadu_ps(hp.add(8));
+            let hi1 = _mm256_loadu_ps(hp.add(40));
+            yr1 = _mm256_fmadd_ps(xr1, hr1, _mm256_fnmadd_ps(xi1, hi1, yr1));
+            yi1 = _mm256_fmadd_ps(xr1, hi1, _mm256_fmadd_ps(xi1, hr1, yi1));
+
+            let xr2 = _mm256_loadu_ps(xp.add(16));
+            let xi2 = _mm256_loadu_ps(xp.add(48));
+            let hr2 = _mm256_loadu_ps(hp.add(16));
+            let hi2 = _mm256_loadu_ps(hp.add(48));
+            yr2 = _mm256_fmadd_ps(xr2, hr2, _mm256_fnmadd_ps(xi2, hi2, yr2));
+            yi2 = _mm256_fmadd_ps(xr2, hi2, _mm256_fmadd_ps(xi2, hr2, yi2));
+
+            let xr3 = _mm256_loadu_ps(xp.add(24));
+            let xi3 = _mm256_loadu_ps(xp.add(56));
+            let hr3 = _mm256_loadu_ps(hp.add(24));
+            let hi3 = _mm256_loadu_ps(hp.add(56));
+            yr3 = _mm256_fmadd_ps(xr3, hr3, _mm256_fnmadd_ps(xi3, hi3, yr3));
+            yi3 = _mm256_fmadd_ps(xr3, hi3, _mm256_fmadd_ps(xi3, hr3, yi3));
+        }
+
+        let yr_p = yr.as_mut_ptr();
+        let yi_p = yi.as_mut_ptr();
+        _mm256_storeu_ps(yr_p, yr0);
+        _mm256_storeu_ps(yr_p.add(8), yr1);
+        _mm256_storeu_ps(yr_p.add(16), yr2);
+        _mm256_storeu_ps(yr_p.add(24), yr3);
+        _mm256_storeu_ps(yi_p, yi0);
+        _mm256_storeu_ps(yi_p.add(8), yi1);
+        _mm256_storeu_ps(yi_p.add(16), yi2);
+        _mm256_storeu_ps(yi_p.add(24), yi3);
+    }
+}
+
 /// Builds an impulse response in the console DSP layout from time-domain samples.
 #[cfg(test)]
 pub(super) fn layout(ir: &[f32]) -> Vec<f32> {
@@ -1058,6 +1229,50 @@ mod tests {
                     im2[i]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn mac_chunk32_pairs_matches_mac_chunk32() {
+        let parts = 16usize;
+        let head = 5usize;
+        let h_active = vec![0usize, 2, 5, 7, 11, 15];
+        let x_nonzero = vec![
+            true, false, true, true, false, true, false, true, true, false, true, false, true,
+            true, false, true,
+        ];
+        let x_chunk: Vec<f32> = (0..parts * CHUNK_PAIR)
+            .map(|i| ((i * 19 % 89) as f32 - 44.0) * 0.05)
+            .collect();
+        let h_chunk: Vec<f32> = (0..h_active.len() * CHUNK_PAIR)
+            .map(|i| ((i * 31 % 79) as f32 - 39.0) * 0.04)
+            .collect();
+
+        let mut yr1 = [0f32; CHUNK];
+        let mut yi1 = [0f32; CHUNK];
+        mac_chunk32(
+            &mut yr1, &mut yi1, &x_chunk, &h_chunk, &h_active, &x_nonzero, head, parts,
+        );
+
+        let pairs: Vec<(u32, u32)> = h_active
+            .iter()
+            .enumerate()
+            .filter_map(|(h_idx, &d)| {
+                let x_idx = if head >= d {
+                    head - d
+                } else {
+                    head + parts - d
+                };
+                x_nonzero[x_idx].then_some((x_idx as u32, h_idx as u32))
+            })
+            .collect();
+        let mut yr2 = [0f32; CHUNK];
+        let mut yi2 = [0f32; CHUNK];
+        mac_chunk32_pairs(&mut yr2, &mut yi2, &x_chunk, &h_chunk, &pairs);
+
+        for bin in 0..CHUNK {
+            assert_eq!(yr1[bin].to_bits(), yr2[bin].to_bits(), "yr bin {bin}");
+            assert_eq!(yi1[bin].to_bits(), yi2[bin].to_bits(), "yi bin {bin}");
         }
     }
 }

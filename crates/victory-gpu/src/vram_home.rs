@@ -928,6 +928,8 @@ struct Prefetch {
     done_seq: u64,
     /// A flush's early drain was left to the next one ([`ring_ww_coalesce`]).
     left: bool,
+    /// True while the helper is actively running a `GetWriteWatch` drain.
+    in_flight: bool,
     /// When the most recent helper drain started or finished
     /// ([`ring_ww_min_us`]).
     last_drain_at: Option<std::time::Instant>,
@@ -940,6 +942,7 @@ static PREFETCH: std::sync::Mutex<Prefetch> = std::sync::Mutex::new(Prefetch {
     req_seq: 0,
     done_seq: 0,
     left: false,
+    in_flight: false,
     last_drain_at: None,
 });
 #[cfg(windows)]
@@ -1019,6 +1022,7 @@ fn prefetch_loop() {
                 g = PREFETCH_CV.wait(g).unwrap_or_else(|p| p.into_inner());
             }
             let t = std::time::Instant::now();
+            g.in_flight = true;
             g.last_drain_at = Some(t);
             (g.req, t)
         };
@@ -1032,6 +1036,7 @@ fn prefetch_loop() {
         RING_WW_NS[RW_VRAM_PREFETCH].fetch_add(ns, Relaxed);
         {
             let mut g = prefetch_lock();
+            g.in_flight = false;
             g.last_drain_at = Some(finished);
             g.done_seq = g.done_seq.max(seq);
             // A drain asked for before this one read its sequence is this one.
@@ -1090,9 +1095,38 @@ fn ring_ww_min_us() -> u64 {
     })
 }
 
+/// `VICTORY_VK_RING_WW_BURST_US` (default `250` µs; `=0` off): when the
+/// `vk-ring-ww` helper is actively executing a `GetWriteWatch` drain right now,
+/// coalesce overlapping `Early` kicks inside this window instead of queueing a
+/// guaranteed back-to-back second whole-ring syscall before `Release` arrives.
+/// `Release` always requests a drain covering its exact `need`, so zero pages
+/// can be missed.
+#[cfg(windows)]
+fn ring_ww_burst_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("VICTORY_VK_RING_WW_BURST_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(250)
+    })
+}
+
 /// Whether a flush's early drain is left to the next one now, and notes it.
 #[cfg(windows)]
 fn leave_to_next() -> bool {
+    let burst_us = ring_ww_burst_us();
+    if burst_us > 0 {
+        let mut g = prefetch_lock();
+        if g.in_flight
+            && g.last_drain_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_micros(burst_us))
+        {
+            g.left = true;
+            PREFETCH_DIAG[8].fetch_add(1, Relaxed);
+            return true;
+        }
+    }
     let far = || ring_ww_coalesce() && victory_vk::submit::card_far_ahead();
     #[cfg(test)]
     let far = || match tests::FAR.load(Relaxed) {

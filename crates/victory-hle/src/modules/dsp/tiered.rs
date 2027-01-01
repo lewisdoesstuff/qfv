@@ -30,7 +30,7 @@ mod fft;
 
 use std::sync::{Arc, Mutex, Weak};
 
-use super::convolve::{self, B, CHUNK, CHUNK_PAIR, N, mac_chunk32};
+use super::convolve::{self, B, CHUNK, CHUNK_PAIR, N, mac_chunk32_pairs};
 use fft::Plan;
 
 /// Whether streams use this (`VICTORY_DSP_TIERED`).
@@ -143,27 +143,39 @@ impl Bank {
     fn multiply(&self, ring: &Ring, re: &mut [f32], im: &mut [f32]) -> bool {
         let len = ring.sounds.len();
         let head = ring.head;
-        if !self.delays.iter().any(|&d| {
-            let idx = if head >= d { head - d } else { head + len - d };
-            ring.sounds[idx]
-        }) {
-            return false;
-        }
+        let mut stack_pairs = [(0u32, 0u32); 64];
+        let mut heap_pairs = Vec::new();
+        let pairs: &[(u32, u32)] = if self.delays.len() <= stack_pairs.len() {
+            let mut n = 0usize;
+            for (h_idx, &d) in self.delays.iter().enumerate() {
+                let x_idx = if head >= d { head - d } else { head + len - d };
+                if ring.sounds[x_idx] {
+                    stack_pairs[n] = (x_idx as u32, h_idx as u32);
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                return false;
+            }
+            &stack_pairs[..n]
+        } else {
+            for (h_idx, &d) in self.delays.iter().enumerate() {
+                let x_idx = if head >= d { head - d } else { head + len - d };
+                if ring.sounds[x_idx] {
+                    heap_pairs.push((x_idx as u32, h_idx as u32));
+                }
+            }
+            if heap_pairs.is_empty() {
+                return false;
+            }
+            &heap_pairs
+        };
         for (c, (re, im)) in re
             .chunks_exact_mut(CHUNK)
             .zip(im.chunks_exact_mut(CHUNK))
             .enumerate()
         {
-            mac_chunk32(
-                re,
-                im,
-                ring.spectra.row(c),
-                self.spectra.row(c),
-                &self.delays,
-                &ring.sounds,
-                head,
-                len,
-            );
+            mac_chunk32_pairs(re, im, ring.spectra.row(c), self.spectra.row(c), pairs);
         }
         true
     }

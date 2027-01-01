@@ -794,7 +794,7 @@ pub(crate) fn images_dead(images: &[(vk::Image, victory_mem::GpuEpoch)]) {
         return;
     }
     for &(image, _) in images {
-        let Some(ids) = bk.by_image.get(&image).cloned() else {
+        let Some(ids) = bk.by_image.remove(&image) else {
             continue;
         };
         for i in ids {

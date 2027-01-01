@@ -549,7 +549,8 @@ impl Index {
     }
 
     /// `slot` names `image` as `kind` (moved off whatever it named before).
-    fn note(&mut self, image: vk::Image, slot: u32, kind: NullKind) {
+    /// Returns `true` when `image` was newly inserted into this shard.
+    fn note(&mut self, image: vk::Image, slot: u32, kind: NullKind) -> bool {
         let idx = Self::slot_idx(slot);
         if idx >= self.by_slot.len() {
             self.by_slot.resize(idx + 1, 0);
@@ -560,15 +561,17 @@ impl Index {
             if self.entry(old_id).image == image {
                 // Same image: only the kind can differ.
                 self.by_slot[idx] = (old_id << KIND_BITS) | kind_code(kind);
-                return;
+                return false;
             }
             if self.entry(old_id).slots.remove(slot) {
                 self.release_id(old_id);
             }
         }
+        let is_new = !self.ids.contains_key(&image);
         let id = self.id_of(image);
         self.entry(id).slots.insert(slot);
         self.by_slot[idx] = (id << KIND_BITS) | kind_code(kind);
+        is_new
     }
 
     /// Removes `image` from the index, returning its slots and their kinds.
@@ -685,11 +688,36 @@ struct ViewShard {
     by_image: victory_mem::fxhash::FxHashMap<vk::Image, Vec<ViewDesc>>,
 }
 
+/// Per-image 64-bit mask of which `INDEX_SHARDS` shards may hold a slot for
+/// that image (default ON; `VICTORY_VK_VIEW_SHARD_MASK=0` scans all 64 shards).
+const MASK_SHARDS: usize = 16;
+const _: () = assert!(INDEX_SHARDS == 64);
+
+#[repr(align(64))]
+struct PaddedMaskShard(Mutex<victory_mem::fxhash::FxHashMap<vk::Image, u64>>);
+
+fn shard_mask_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_VIEW_SHARD_MASK").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+#[inline]
+fn mask_shard_idx(image: vk::Image) -> usize {
+    let mut h = victory_mem::fxhash::FxHasher::default();
+    image.hash(&mut h);
+    (h.finish() as usize) & (MASK_SHARDS - 1)
+}
+
 pub struct ViewCache {
     /// Views, sharded by `key.image` hash.
     shards: Box<[Padded<RwLock<ViewShard>>]>,
     /// Reverse index (image → slots), page-aligned sharded by `(slot >> 7) & 63`.
     index: Box<[PaddedIndex]>,
+    /// Per-image bitmask of index shards that may hold slots for that image.
+    /// Always a pure leaf lock (never held while acquiring any `index` shard).
+    shard_masks: Box<[PaddedMaskShard]>,
     /// The images being retired. Shared with the retire closures that lift
     /// [`Tombstone`]s.
     dying: Arc<Dying>,
@@ -755,6 +783,9 @@ impl ViewCache {
                 .collect(),
             index: (0..INDEX_SHARDS)
                 .map(|_| PaddedIndex(Mutex::new(Index::default())))
+                .collect(),
+            shard_masks: (0..MASK_SHARDS)
+                .map(|_| PaddedMaskShard(Mutex::new(Default::default())))
                 .collect(),
             dying: Arc::new(Dying::new()),
             occupied: Occupied::new(),
@@ -1028,15 +1059,37 @@ impl ViewCache {
         })
     }
 
+    /// Records that `image` may have a slot in `index[sh]`.
+    /// `shard_masks` is always a pure leaf lock.
+    #[inline]
+    fn mark_image_shard(&self, image: vk::Image, sh: usize) {
+        let mut m = self.shard_masks[mask_shard_idx(image)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *m.entry(image).or_insert(0) |= 1u64 << sh;
+    }
+
+    /// Removes and returns the shard presence mask for `image`.
+    #[inline]
+    fn take_image_shards(&self, image: vk::Image) -> u64 {
+        self.shard_masks[mask_shard_idx(image)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&image)
+            .unwrap_or(0)
+    }
+
     /// Notes that heap `slot` now names a view of `image`, read as `kind`
     /// (the reverse index; `kind` is the null it gets if the image goes).
     /// A slot names one thing: noting it again moves it.
     pub fn note_slot(&self, image: vk::Image, slot: u32, kind: NullKind) {
-        let mut ix = self.index[index_shard(slot)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ix.note(image, slot, kind);
+        let sh = index_shard(slot);
+        let mut ix = self.index[sh].0.lock().unwrap_or_else(|e| e.into_inner());
+        if ix.note(image, slot, kind) {
+            self.mark_image_shard(image, sh);
+        }
         self.occupied.set(slot, true);
     }
 
@@ -1115,10 +1168,13 @@ impl ViewCache {
     /// descriptor of an image that was then destroyed (device lost on the
     /// freed image's memory long after).
     pub fn note_slot_checked(&self, image: vk::Image, slot: u32, kind: NullKind) -> bool {
-        let mut ix = self.index[index_shard(slot)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let sh = index_shard(slot);
+        // Set the shard bit BEFORE acquiring `index[sh]` so any concurrent
+        // `take_slots` that ran `dying.hold(image)` + `take_image_shards`
+        // either saw bit `sh` (and synchronizes on `index[sh]`) or completed
+        // `dying.hold(image)` before our `is_dying` check below.
+        self.mark_image_shard(image, sh);
+        let mut ix = self.index[sh].0.lock().unwrap_or_else(|e| e.into_inner());
         // Under the shard lock: a retire holds the image (`Dying`) before it
         // takes this shard's slots.
         if self.dying.is_dying(image) {
@@ -1164,6 +1220,13 @@ impl ViewCache {
                 IndexOp::Clear(slot) => self.occupied.maybe(slot),
             });
             if need_lock {
+                if checked {
+                    for &op in run {
+                        if let IndexOp::Note(image, _, _) = op {
+                            self.mark_image_shard(image, shard);
+                        }
+                    }
+                }
                 let mut ix = self.index[shard]
                     .0
                     .lock()
@@ -1183,7 +1246,9 @@ impl ViewCache {
                                 self.occupied.set(slot, false);
                                 on_note(slot, image, false);
                             } else {
-                                ix.note(image, slot, kind);
+                                if ix.note(image, slot, kind) && !checked {
+                                    self.mark_image_shard(image, shard);
+                                }
                                 self.occupied.set(slot, true);
                                 on_note(slot, image, true);
                             }
@@ -1605,6 +1670,39 @@ impl ViewCache {
         // After the holds, before the first null ([`Self::take_gen`]).
         self.taken.fetch_add(1, Ordering::SeqCst);
         let mut slots = Vec::new();
+        if shard_mask_on() {
+            let mut masks = Vec::with_capacity(images.len());
+            let mut union_mask = 0u64;
+            for &img in images.iter() {
+                let m = self.take_image_shards(img);
+                masks.push(m);
+                union_mask |= m;
+            }
+            if union_mask == 0 {
+                return slots;
+            }
+            let mut bits = union_mask;
+            while bits != 0 {
+                let sh = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let sh_bit = 1u64 << sh;
+                let mut ix = self.index[sh].0.lock().unwrap_or_else(|e| e.into_inner());
+                if ix.ids.is_empty() {
+                    continue;
+                }
+                let from = slots.len();
+                for (&img, &m) in images.iter().zip(masks.iter()) {
+                    if (m & sh_bit) != 0 {
+                        ix.take_image_into(img, &mut slots);
+                    }
+                }
+                for &(slot, kind) in &slots[from..] {
+                    null(slot, kind);
+                    self.occupied.set(slot, false);
+                }
+            }
+            return slots;
+        }
         for shard in self.index.iter() {
             let mut ix = shard.0.lock().unwrap_or_else(|e| e.into_inner());
             if ix.ids.is_empty() {
@@ -2966,5 +3064,68 @@ mod tests {
         let mut unnorm = base;
         unnorm.unnormalized = true;
         assert_eq!(effective_anisotropy(&unnorm, 16), 1);
+    }
+
+    #[test]
+    fn vk_cpu_view_cache_shard_mask_exact_retire_and_reuse() {
+        let cache = ViewCache::new();
+        let retire = crate::submit::Retire::new();
+        let e = GpuEpoch([1, 0, 0]);
+        let img_a = img(0x1001);
+        let img_b = img(0x2002);
+        let img_c = img(0x3003);
+
+        // Spread img_a across 3 distinct index shards.
+        let s0 = 5u32;
+        let s1 = (1u32 << INDEX_PAGE_SHIFT) + 7;
+        let s2 = (17u32 << INDEX_PAGE_SHIFT) + 3;
+        cache.note_slot(img_a, s0, NullKind::SampledImage);
+        cache.note_slot(img_a, s1, NullKind::StorageImage);
+        assert!(cache.note_slot_checked(img_a, s2, NullKind::SampledImage));
+        cache.note_slot(img_b, 9, NullKind::SampledImage);
+
+        // Retiring img_c (no slots noted) must return empty without touching img_a/img_b.
+        let mut nulled = Vec::new();
+        let (slots_c, tombs_c) =
+            cache.forget_images_held(&[(img_c, e)], &retire, &mut |slot, k| {
+                nulled.push((slot, k))
+            });
+        assert!(slots_c.is_empty());
+        assert!(nulled.is_empty());
+        for t in tombs_c {
+            t.lift();
+        }
+
+        // Retiring img_a must find and null all 3 slots across all 3 shards.
+        let (slots_a, tombs_a) =
+            cache.forget_images_held(&[(img_a, e)], &retire, &mut |slot, k| {
+                nulled.push((slot, k))
+            });
+        let mut got: Vec<u32> = slots_a.iter().map(|&(s, _)| s).collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![s0, s1, s2]);
+        assert_eq!(nulled.len(), 3);
+
+        // Checked note while img_a is still held dying must be refused.
+        assert!(!cache.note_slot_checked(img_a, s0, NullKind::SampledImage));
+        for t in tombs_a {
+            t.lift();
+        }
+
+        // Handle reuse after Tombstone::lift works cleanly.
+        assert!(cache.note_slot_checked(img_a, s1, NullKind::SampledImage));
+        let mut nulled2 = Vec::new();
+        let (slots_a2, tombs_a2) =
+            cache.forget_images_held(&[(img_a, e)], &retire, &mut |slot, k| {
+                nulled2.push((slot, k))
+            });
+        assert_eq!(slots_a2, vec![(s1, NullKind::SampledImage)]);
+        assert_eq!(nulled2, vec![(s1, NullKind::SampledImage)]);
+        for t in tombs_a2 {
+            t.lift();
+        }
+
+        // img_b must still be present.
+        assert_eq!(cache.slot_image(9), Some((img_b, NullKind::SampledImage)));
     }
 }
