@@ -700,6 +700,9 @@ pub struct Pipeline {
     /// pipeline with vertex attributes). False for compute, mesh, and
     /// attribute-less graphics pipelines.
     pub has_dynamic_stride: bool,
+    /// True when any stage in this pipeline declares `OpCapability RayQueryKHR`
+    /// (used by `VICTORY_VK_RT_ASYNC` to join async RT builds lazily).
+    pub uses_ray_query: bool,
 }
 
 /// A request in the pool.
@@ -1313,6 +1316,8 @@ struct OptJob {
     uav_writes: bool,
     /// `Pipeline::has_dynamic_stride` of the job.
     has_dynamic_stride: bool,
+    /// `Pipeline::uses_ray_query` of the job.
+    uses_ray_query: bool,
 }
 
 enum Job {
@@ -2764,6 +2769,7 @@ fn run(sh: &Shared, job: Job) {
                             robust: gfx_robust(&j),
                             uav_writes: fast.uav_writes,
                             has_dynamic_stride: fast.has_dynamic_stride,
+                            uses_ray_query: fast.uses_ray_query,
                         },
                         guard,
                     );
@@ -2798,6 +2804,7 @@ fn run(sh: &Shared, job: Job) {
                         strip_cut: j.strip_cut,
                         uav_writes: j.uav_writes,
                         has_dynamic_stride: j.has_dynamic_stride,
+                        uses_ray_query: j.uses_ray_query,
                     },
                     None,
                 ),
@@ -3003,6 +3010,7 @@ fn compute_pipeline(sh: &Shared, j: &CsJob, fail_on_compile: bool) -> Result<Opt
         strip_cut: false,
         uav_writes: true,
         has_dynamic_stride: false,
+        uses_ray_query: spirv_uses_ray_query(&j.spirv.words),
     }))
 }
 
@@ -3107,6 +3115,38 @@ fn gfx_robust(j: &GfxJob) -> bool {
 /// storage memory ([`writes_storage`]).
 fn gfx_uav_writes(j: &GfxJob) -> bool {
     j.programs.iter().any(|(_, p)| writes_storage(&p.words))
+}
+
+/// `Pipeline::uses_ray_query` of a graphics job.
+fn gfx_uses_ray_query(j: &GfxJob) -> bool {
+    j.programs
+        .iter()
+        .any(|(_, p)| spirv_uses_ray_query(&p.words))
+}
+
+/// Whether the SPIR-V module `words` declares `OpCapability RayQueryKHR`
+/// (4472). Only scans the capability preamble before `OpEntryPoint`.
+pub fn spirv_uses_ray_query(words: &[u32]) -> bool {
+    const OP_CAPABILITY: u16 = 17;
+    const OP_ENTRY_POINT: u16 = 15;
+    const CAP_RAY_QUERY_KHR: u32 = 4472;
+    let mut i = 5usize; // SPIR-V header is 5 words.
+    while i < words.len() {
+        let head = words[i];
+        let count = (head >> 16) as usize;
+        let op = (head & 0xffff) as u16;
+        if count == 0 || i + count > words.len() {
+            break;
+        }
+        if op == OP_CAPABILITY && count >= 2 && words[i + 1] == CAP_RAY_QUERY_KHR {
+            return true;
+        }
+        if op == OP_ENTRY_POINT {
+            break;
+        }
+        i += count;
+    }
+    false
 }
 
 /// Whether the SPIR-V module `words` may write storage memory (Objective 1:
@@ -3280,6 +3320,46 @@ mod writes_storage_tests {
             w.extend(i);
         }
         w
+    }
+
+    #[test]
+    fn vk_cpu_spirv_uses_ray_query_detects_capability() {
+        // Header (5 words) + OpCapability(17, count=2) RayQueryKHR(4472) + OpEntryPoint(15, count=1).
+        let with_rq = [
+            0x0723_0203u32,
+            0x0001_0500,
+            0,
+            1,
+            0,
+            (2 << 16) | 17,
+            4472,
+            (1 << 16) | 15,
+        ];
+        assert!(super::spirv_uses_ray_query(&with_rq));
+        // Header + OpCapability Shader(1) + OpEntryPoint.
+        let without_rq = [
+            0x0723_0203u32,
+            0x0001_0500,
+            0,
+            1,
+            0,
+            (2 << 16) | 17,
+            1,
+            (1 << 16) | 15,
+        ];
+        assert!(!super::spirv_uses_ray_query(&without_rq));
+        // Capability after OpEntryPoint is ignored.
+        let after_ep = [
+            0x0723_0203u32,
+            0x0001_0500,
+            0,
+            1,
+            0,
+            (1 << 16) | 15,
+            (2 << 16) | 17,
+            4472,
+        ];
+        assert!(!super::spirv_uses_ray_query(&after_ep));
     }
 
     #[test]
@@ -3623,6 +3703,7 @@ fn build_graphics_monolithic(
             strip_cut: key.strip_cut,
             uav_writes: gfx_uav_writes(j),
             has_dynamic_stride: !mesh && strides,
+            uses_ray_query: gfx_uses_ray_query(j),
         })),
         Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) if fail_on_compile => Ok(None),
         Err((_, e)) => Err(Error::vk("vkCreateGraphicsPipelines (monolithic)", e)),
@@ -3713,6 +3794,7 @@ fn build_graphics(
         strip_cut: key.strip_cut,
         uav_writes: gfx_uav_writes(j),
         has_dynamic_stride: !mesh && strides,
+        uses_ray_query: gfx_uses_ray_query(j),
     };
     Ok((fast, libs))
 }
@@ -5492,6 +5574,7 @@ mod tests {
             strip_cut: false,
             uav_writes: false,
             has_dynamic_stride: false,
+            uses_ray_query: false,
         };
         let libs_a = [vertex, pre, frag, out_a];
         let libs_b = [vertex, pre, frag, out_b];

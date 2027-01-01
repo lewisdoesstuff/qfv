@@ -38,6 +38,7 @@ const ROBUST: u8 = 2;
 const STRIP_CUT: u8 = 4;
 const UAV_WRITES: u8 = 8;
 const HAS_DYNAMIC_STRIDE: u8 = 16;
+const USES_RAY_QUERY: u8 = 32;
 
 impl Facts {
     fn of(p: &Pipeline) -> Facts {
@@ -53,7 +54,8 @@ impl Facts {
                 | bit(p.robust, ROBUST)
                 | bit(p.strip_cut, STRIP_CUT)
                 | bit(p.uav_writes, UAV_WRITES)
-                | bit(p.has_dynamic_stride, HAS_DYNAMIC_STRIDE),
+                | bit(p.has_dynamic_stride, HAS_DYNAMIC_STRIDE)
+                | bit(p.uses_ray_query, USES_RAY_QUERY),
         }
     }
 
@@ -76,6 +78,7 @@ impl Facts {
             strip_cut: self.flags & STRIP_CUT != 0,
             uav_writes: self.flags & UAV_WRITES != 0,
             has_dynamic_stride: self.flags & HAS_DYNAMIC_STRIDE != 0,
+            uses_ray_query: self.flags & USES_RAY_QUERY != 0,
         }
     }
 }
@@ -256,6 +259,7 @@ mod tests {
             strip_cut: n & 4 != 0,
             uav_writes: n & 8 != 0,
             has_dynamic_stride: !compute && (n & 16 != 0),
+            uses_ray_query: n & 32 != 0,
         }
     }
 

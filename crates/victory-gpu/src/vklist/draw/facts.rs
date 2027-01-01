@@ -549,6 +549,7 @@ mod tests {
             strip_cut: false,
             uav_writes: false,
             has_dynamic_stride: false,
+            uses_ray_query: false,
         };
         // Small count (<= 128) uses O(entries.len()) selective clear.
         for n in 0..16 {

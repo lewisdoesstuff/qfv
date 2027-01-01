@@ -219,7 +219,7 @@ pub fn set_barrier_opt(on: bool) {
 }
 
 /// A default-on switch: on unless the variable is `0` or `off`.
-fn env_on(name: &str) -> bool {
+pub(crate) fn env_on(name: &str) -> bool {
     !matches!(std::env::var(name).as_deref(), Ok("0") | Ok("off"))
 }
 
@@ -335,6 +335,60 @@ fn plan_value_batches(
         batches.push(current);
     }
     batches
+}
+
+/// Whether `b` only orders non-graphics / non-attachment work and may be
+/// deferred into `pending_barrier` while a render pass is open, avoiding an
+/// unnecessary `vkCmdEndRendering` + `vkCmdBeginRendering`.
+#[inline]
+fn is_non_att_deferrable(b: &[ConsoleBarrier]) -> bool {
+    use crate::sync::{barrier_sync as BS, state};
+    const NON_GFX_SYNC: u32 = BS::COMPUTE_SHADING
+        | BS::COPY
+        | BS::CLEAR_UNORDERED_ACCESS_VIEW
+        | BS::BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+        | BS::COPY_RAYTRACING_ACCELERATION_STRUCTURE
+        | BS::EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO;
+    const TRANSFER_ONLY_STATE: u32 =
+        state::COPY_DEST | state::COPY_SOURCE | state::RESOLVE_DEST | state::RESOLVE_SOURCE;
+    !b.is_empty()
+        && b.iter().all(|x| match x {
+            ConsoleBarrier::Global {
+                sync_before,
+                sync_after,
+                ..
+            } => {
+                let both = *sync_before | *sync_after;
+                both != 0 && (both & !NON_GFX_SYNC) == 0
+            }
+            ConsoleBarrier::Transition { before, after, .. } => {
+                let both = *before | *after;
+                both != 0 && (both & !TRANSFER_ONLY_STATE) == 0
+            }
+            _ => false,
+        })
+}
+
+/// Whether `b` explicitly names ray-tracing acceleration structures or
+/// ray-tracing sync stages (so a pending async-compute RT batch must join).
+#[inline]
+fn barrier_mentions_rt(b: &[ConsoleBarrier]) -> bool {
+    use crate::sync::{barrier_sync as BS, state};
+    const RT_SYNC: u32 = BS::RAYTRACING
+        | BS::BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+        | BS::COPY_RAYTRACING_ACCELERATION_STRUCTURE
+        | BS::EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO;
+    b.iter().any(|x| match x {
+        ConsoleBarrier::Global {
+            sync_before,
+            sync_after,
+            ..
+        } => (*sync_before | *sync_after) & RT_SYNC != 0,
+        ConsoleBarrier::Transition { before, after, .. } => {
+            (*before | *after) & state::RAYTRACING_ACCELERATION_STRUCTURE != 0
+        }
+        ConsoleBarrier::Uav { .. } | ConsoleBarrier::Aliasing { .. } => false,
+    })
 }
 
 /// Pre-barrier source scope for [`Recorder::flush_values`]: buffer value
@@ -1174,6 +1228,17 @@ fn make_depth24(d: &ash::Device, code: &[u32]) -> Option<Depth24> {
     }
 }
 
+/// An async-compute RT handoff edge inside a [`Segment`]:
+/// `pre_cb` (graphics) signals `rt_kick`, `rt_cb` (compute `(2,0)`) waits on
+/// `rt_kick`, runs `vkrt::execute_op`, and signals `rt_done`; `join_before_cb`
+/// (graphics, or `None` for the end of the segment) waits on `rt_done`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtAsyncEdge {
+    pub pre_cb: vk::CommandBuffer,
+    pub rt_cb: vk::CommandBuffer,
+    pub join_before_cb: Option<vk::CommandBuffer>,
+}
+
 /// A finished segment.
 #[derive(Debug)]
 pub struct Segment {
@@ -1190,6 +1255,10 @@ pub struct Segment {
     /// the command buffer of its batched clamp if it has one. Empty: `cb`
     /// alone.
     pub run: Vec<vk::CommandBuffer>,
+    /// GPU Wave 1B (`VICTORY_VK_RT_ASYNC`): async-compute RT batches recorded
+    /// during this segment on the compute-only queue family. Empty when off
+    /// or when no RT op was offloaded in this segment.
+    pub rt_async: Vec<RtAsyncEdge>,
 }
 
 impl Segment {
@@ -1273,6 +1342,11 @@ pub struct CmdArena {
     /// Wave 18A: image views the recording made for its own programs
     /// (`twin_copy`); the pool destroys them once the list has run.
     views: Vec<vk::ImageView>,
+    /// GPU Wave 1B (`VICTORY_VK_RT_ASYNC`): lazily created compute-family
+    /// command pool & buffers for offloaded `vkrt` builds on graphics lists.
+    rt_pool: Option<vk::CommandPool>,
+    rt_bufs: Vec<vk::CommandBuffer>,
+    rt_used: usize,
 }
 
 /// One buffer of set-2 records (D3): bump-allocated, aligned to
@@ -1360,6 +1434,9 @@ impl CmdArena {
             begun: None,
             trips: Vec::new(),
             views: Vec::new(),
+            rt_pool: None,
+            rt_bufs: Vec::new(),
+            rt_used: 0,
         }
     }
 
@@ -1743,6 +1820,38 @@ impl CmdArena {
         Ok(cb)
     }
 
+    /// The next command buffer of the compute-family RT pool
+    /// (`VICTORY_VK_RT_ASYNC`), created lazily on first use.
+    fn next_rt_cb(&mut self, d: &ash::Device, compute_family: u32) -> Result<vk::CommandBuffer> {
+        let pool = match self.rt_pool {
+            Some(p) => p,
+            None => {
+                let ci = vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(compute_family)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+                // SAFETY: valid create info; destroyed with the arena.
+                let p = unsafe { d.create_command_pool(&ci, None) }
+                    .map_err(|r| Error::vk("vkCreateCommandPool (rt_async)", r))?;
+                self.rt_pool = Some(p);
+                p
+            }
+        };
+        if let Some(&cb) = self.rt_bufs.get(self.rt_used) {
+            self.rt_used += 1;
+            return Ok(cb);
+        }
+        let ci = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: our pool, used by this thread alone.
+        let cb = unsafe { d.allocate_command_buffers(&ci) }
+            .map_err(|r| Error::vk("vkAllocateCommandBuffers (rt_async)", r))?[0];
+        self.rt_bufs.push(cb);
+        self.rt_used += 1;
+        Ok(cb)
+    }
+
     /// A timestamp query slot not used yet in this recording.
     fn next_timestamp(&mut self, d: &ash::Device) -> Result<(vk::QueryPool, u32)> {
         let (pool, slot) = (
@@ -1841,6 +1950,9 @@ fn destroy_arena(dev: &crate::device::Device, mut a: CmdArena) {
     unsafe {
         for qp in a.ts_pools {
             dev.device.destroy_query_pool(qp, None);
+        }
+        if let Some(p) = a.rt_pool {
+            dev.device.destroy_command_pool(p, None);
         }
         dev.device.destroy_command_pool(a.pool, None);
     }
@@ -1943,8 +2055,13 @@ impl Resets {
             m.harvest(d, self.period);
         }
         reset.map_err(|r| Error::vk("vkResetCommandPool", r))?;
+        if let Some(p) = a.rt_pool {
+            // SAFETY: same retirement guarantee as `a.pool`.
+            let _ = unsafe { d.reset_command_pool(p, flags) };
+        }
         a.used = 0;
         a.ts_used = 0;
+        a.rt_used = 0;
         let cb = a.next_cb(d)?;
         if let Err(e) = begin_cb(d, cb) {
             a.used = 0;
@@ -2423,6 +2540,9 @@ impl CmdArenaPool {
             begun: None,
             trips: Vec::new(),
             views: Vec::new(),
+            rt_pool: None,
+            rt_bufs: Vec::new(),
+            rt_used: 0,
         })
     }
 
@@ -3701,6 +3821,18 @@ pub struct Recorder {
     /// Wave 17B: `cb` is of the compute-only family (`async_compute`):
     /// graphics-only commands fail the list ([`Recorder::gfx_refused`]).
     compute_only: bool,
+    /// GPU Wave 1B (`VICTORY_VK_RT_ASYNC`): compute queue family index and
+    /// whether it is distinct from the graphics family.
+    compute_family: u32,
+    compute_apart: bool,
+    /// Pending async-compute RT batch `(pre_cb, rt_cb)` waiting for a lazy
+    /// join before the next ray-query/UAV consumer or segment end.
+    rt_async_pending: Option<(vk::CommandBuffer, vk::CommandBuffer)>,
+    /// `work_mark()` immediately after opening the post-RT graphics CB, to
+    /// tell whether any overlapping raster work was recorded in it.
+    rt_async_post_mark: (usize, u32),
+    /// Completed async-compute RT edges for the current segment.
+    rt_async_edges: Vec<RtAsyncEdge>,
     /// Wave 19A: whole-target clears not yet recorded, in title order (no
     /// two overlap); only while no pass is open ([`PendingClear`]).
     pending_clears: Vec<PendingClear>,
@@ -4098,6 +4230,11 @@ impl Recorder {
             fail: None,
             compute_list: queue == crate::submit::QueueKind::Compute,
             compute_only,
+            compute_family: dev.queues.compute_family,
+            compute_apart: dev.queues.compute_apart(),
+            rt_async_pending: None,
+            rt_async_post_mark: (0, 0),
+            rt_async_edges: Vec::new(),
             pending_clears: Vec::new(),
             clear_fence: crate::sync::clear_fence_on(),
             hoist_ranges: hoist_ranges_on(),
@@ -4569,7 +4706,7 @@ impl Recorder {
         let saved_stages = self.stages;
         let (dep, narrowed) = self.stages.emit(barrier_opt_on(), want);
         let saved_owed = self.owed;
-        let (ss, sa, mut ds, da) = self.exact(dep);
+        let (mut ss, mut sa, mut ds, da) = self.exact(dep);
         if self.compute_only && crate::sync::console_block_narrow_on() {
             const COMPUTE_QUEUE_DST: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
                 NON_GFX_STAGES.as_raw()
@@ -4623,6 +4760,14 @@ impl Recorder {
                 )
             });
             return;
+        }
+        if stage_track::w4_src_strip_on() && !saved_stages.unknown {
+            let ((ss2, sa2, _, _), stripped) = self.w4.strip_idle((ss, sa, ds, da), self.seg_work);
+            if stripped {
+                ss = ss2;
+                sa = sa2;
+                self.counts.drain[DC_NARROWED] += 1;
+            }
         }
         self.count_narrow(narrowed);
         chain_trace::note(|| {
@@ -4809,6 +4954,9 @@ impl Recorder {
     /// buffer can be had (the calls' clamps are then inline).
     fn split_part(&mut self) {
         debug_assert!(!self.pass_open, "a part split with a pass open");
+        if self.rt_async_pending.is_some() {
+            self.rt_async_join();
+        }
         let Some(arena) = self.arena.as_mut() else {
             return;
         };
@@ -4828,7 +4976,13 @@ impl Recorder {
         chain_trace::note(|| format!("part split cb={:?} -> {next:?}", self.cb));
         self.parts.push((self.segments.len(), self.cb));
         self.cb = next;
-        self.stages = StageTrack::START;
+        // GPU Wave 1B: `split_part` stays inside the same Recorder segment on
+        // the same queue, and `record_part_clamps` only runs `COMPUTE_SHADER`
+        // work (always included in `NON_GFX_STAGES`), so preserving `stages`
+        // avoids poisoning `flush_values_pre_src` to `ALL_COMMANDS`.
+        if !stage_track::w4_src_strip_on() {
+            self.stages = StageTrack::START;
+        }
         self.owed = indirect_vis::Owed::start();
         self.w4.reset(self.seg_work);
         self.last_emitted_barrier = None;
@@ -5369,6 +5523,12 @@ impl Recorder {
         if self.gfx_refused("draw") {
             return false;
         }
+        if self.rt_async_pending.is_some()
+            && let Some(p) = self.st.pipeline[GFX].as_ref()
+            && (p.uses_ray_query || p.uav_writes)
+        {
+            self.rt_async_join();
+        }
         if self.lean && self.st.pipeline[GFX].is_some() {
             return self.flush_graphics_lean(indexed);
         }
@@ -5519,6 +5679,9 @@ impl Recorder {
 
     /// Everything a dispatch needs: no pass, the pipeline, heaps and push block.
     fn flush_compute(&mut self) -> bool {
+        if self.rt_async_pending.is_some() {
+            self.rt_async_join();
+        }
         if self.lean && self.st.pipeline[CMP].is_some() {
             return self.flush_compute_lean();
         }
@@ -6507,6 +6670,9 @@ impl Recorder {
 
     pub fn copy_buffer(&mut self, dst: (vk::Buffer, u64), src: (vk::Buffer, u64), len: u64) {
         live!(self);
+        if self.rt_async_pending.is_some() {
+            self.rt_async_join();
+        }
         self.may_write = true;
         self.part_dirty = true;
         self.end_pass(PassEnd::Copy);
@@ -7270,6 +7436,24 @@ impl Recorder {
                     return;
                 }
             }
+            // GPU Wave 1B: defer non-attachment barriers (compute/copy/RT-build
+            // globals or non-attachment transfer transitions) into
+            // `pending_barrier` while a render pass is open, avoiding
+            // unnecessary `vkCmdEndRendering` + `vkCmdBeginRendering`.
+            if self.pass_open
+                && self.pending_clears.is_empty()
+                && values_ok
+                && stage_track::defer_non_att_barrier_on()
+                && is_non_att_deferrable(b)
+            {
+                self.shader_dirty &= !crate::sync::shader_writes_covered(ss, sa);
+                self.merge_pending((ss, sa, ds, da));
+                self.pending_src |= SRC_TITLE;
+                return;
+            }
+            if self.rt_async_pending.is_some() && barrier_mentions_rt(b) {
+                self.rt_async_join();
+            }
             self.end_pass(PassEnd::Barrier);
             self.queue_barrier(ss, sa, ds, da);
             self.pending_src |= SRC_TITLE;
@@ -7639,6 +7823,9 @@ impl Recorder {
         if self.deferred_values.is_empty() || self.fail.is_some() {
             return;
         }
+        if self.rt_async_pending.is_some() {
+            self.rt_async_join();
+        }
         self.counts.drain[DC_VALUE_FLUSHES] += 1;
         self.counts.drain[why as usize] += 1;
         if barrier_narrow_on() {
@@ -7759,8 +7946,163 @@ impl Recorder {
     /// [`Self::external`] for callers that only execute `AS_BUILD | COMPUTE |
     /// TRANSFER` work and emit their own closing barrier (such as `vkrt` and
     /// `mist`): does NOT poison [`StageTrack`] with `unknown_work()`.
+    /// When `VICTORY_VK_RT_ASYNC` is on and we are on a graphics list with a
+    /// distinct compute-only queue family `(2,0)`, records `f` into a side
+    /// compute-family command buffer and joins lazily before the first
+    /// ray-query/UAV consumer.
     pub fn external_rt<R>(&mut self, f: impl FnOnce(vk::CommandBuffer) -> R) -> Option<R> {
+        if crate::rt::async_on()
+            && !self.compute_only
+            && self.compute_apart
+            && self.open_queries == 0
+        {
+            return self.external_rt_async(f);
+        }
         self.external_inner(false, f)
+    }
+
+    fn external_rt_async<R>(&mut self, f: impl FnOnce(vk::CommandBuffer) -> R) -> Option<R> {
+        if self.fail.is_some() {
+            return None;
+        }
+        if self.rt_async_pending.is_some() {
+            self.rt_async_join();
+        }
+        self.may_write = true;
+        self.flush_values(FlushWhy::Other);
+        self.end_pass(PassEnd::External);
+        self.part_dirty = true;
+        self.reads_indirect();
+        self.flush_barrier();
+        self.pay_indirect();
+        self.read_done();
+        let compute_family = self.compute_family;
+        let (rt_cb, next_cb) = {
+            let Some(arena) = self.arena.as_mut() else {
+                return None;
+            };
+            let rt_cb = match arena.next_rt_cb(&self.dev, compute_family) {
+                Ok(cb) => cb,
+                Err(e) => {
+                    self.fail = Some(e);
+                    return None;
+                }
+            };
+            let next_cb = match arena.next_cb(&self.dev) {
+                Ok(cb) => cb,
+                Err(e) => {
+                    self.fail = Some(e);
+                    return None;
+                }
+            };
+            (rt_cb, next_cb)
+        };
+        if let Err(e) = begin_cb(&self.dev, rt_cb) {
+            self.fail = Some(e);
+            return None;
+        }
+        let out = f(rt_cb);
+        // SAFETY: `rt_cb` is recording outside any pass.
+        if let Err(r) = unsafe { self.dev.end_command_buffer(rt_cb) } {
+            self.fail = Some(Error::vk("vkEndCommandBuffer (rt_async)", r));
+            return Some(out);
+        }
+        if let Err(e) = begin_cb(&self.dev, next_cb) {
+            self.fail = Some(e);
+            return Some(out);
+        }
+        // End the pre-RT graphics CB so `submit.rs` can signal `rt_kick`.
+        let pre_cb = self.cb;
+        self.card_mark(card_time::END);
+        // SAFETY: `pre_cb` is recording and no pass is open.
+        if let Err(r) = unsafe { self.dev.end_command_buffer(pre_cb) } {
+            self.fail = Some(Error::vk("vkEndCommandBuffer (rt_async pre)", r));
+            return Some(out);
+        }
+        self.parts.push((self.segments.len(), pre_cb));
+        self.cb = next_cb;
+        self.st.reemit_all();
+        self.seg_work += 1;
+        self.w4.note(stage_track::W_C | stage_track::W_X);
+        self.rt_async_pending = Some((pre_cb, rt_cb));
+        self.rt_async_post_mark = self.work_mark();
+        self.card_mark(card_time::OWN_AFTER_RT);
+        // `f` runs on the compute queue and emits its own closing barrier;
+        // graphics state/bindings in `next_cb` were reset by `reemit_all()`.
+        self.st.bound_pipeline[CMP] = vk::Pipeline::null();
+        self.st.pipe_dirty[CMP] = true;
+        self.st.heap_layout[CMP] = None;
+        self.st.push_owner = None;
+        Some(out)
+    }
+
+    /// Closes any pending async-compute RT batch before a consumer that may
+    /// read TLAS/AS or overwrite vertex buffers read by BLAS refits.
+    fn rt_async_join(&mut self) {
+        let Some((pre_cb, rt_cb)) = self.rt_async_pending.take() else {
+            return;
+        };
+        if self.rt_async_post_mark == self.work_mark() && !self.pass_open {
+            // No overlapping work recorded in `self.cb`: wait directly on it.
+            self.rt_async_edges.push(RtAsyncEdge {
+                pre_cb,
+                rt_cb,
+                join_before_cb: Some(self.cb),
+            });
+            return;
+        }
+        self.end_pass(PassEnd::External);
+        let Some(arena) = self.arena.as_mut() else {
+            self.rt_async_edges.push(RtAsyncEdge {
+                pre_cb,
+                rt_cb,
+                join_before_cb: None,
+            });
+            return;
+        };
+        let next_cb = match arena
+            .next_cb(&self.dev)
+            .and_then(|cb| begin_cb(&self.dev, cb).map(|()| cb))
+        {
+            Ok(cb) => cb,
+            Err(e) => {
+                self.fail = Some(e);
+                self.rt_async_edges.push(RtAsyncEdge {
+                    pre_cb,
+                    rt_cb,
+                    join_before_cb: None,
+                });
+                return;
+            }
+        };
+        let post_cb = self.cb;
+        self.card_mark(card_time::END);
+        // SAFETY: `post_cb` is recording and no pass is open.
+        if let Err(r) = unsafe { self.dev.end_command_buffer(post_cb) } {
+            self.fail = Some(Error::vk("vkEndCommandBuffer (rt_async post)", r));
+        }
+        self.parts.push((self.segments.len(), post_cb));
+        self.cb = next_cb;
+        self.st.reemit_all();
+        self.card_mark(card_time::OWN);
+        self.rt_async_edges.push(RtAsyncEdge {
+            pre_cb,
+            rt_cb,
+            join_before_cb: Some(next_cb),
+        });
+    }
+
+    /// Joins any pending async-compute RT batch at segment end: if overlapping
+    /// raster work ran after the RT batch, waits at the end of the segment.
+    fn rt_async_join_end(&mut self) {
+        let Some((pre_cb, rt_cb)) = self.rt_async_pending.take() else {
+            return;
+        };
+        self.rt_async_edges.push(RtAsyncEdge {
+            pre_cb,
+            rt_cb,
+            join_before_cb: None,
+        });
     }
 
     fn external_inner<R>(
@@ -7770,6 +8112,9 @@ impl Recorder {
     ) -> Option<R> {
         if self.fail.is_some() {
             return None;
+        }
+        if self.rt_async_pending.is_some() {
+            self.rt_async_join();
         }
         self.may_write = true;
         self.flush_values(FlushWhy::Other);
@@ -7915,6 +8260,7 @@ impl Recorder {
         self.flush_values(FlushWhy::End);
         self.end_pass(PassEnd::Segment);
         self.flush_barrier();
+        self.rt_async_join_end();
         self.card_mark(card_time::END);
         self.counts.pass[PC_SEGMENTS] += 1;
         if self.seg_work == 0 {
@@ -7938,6 +8284,7 @@ impl Recorder {
             wait: self.wait.take(),
             writes: std::mem::take(&mut self.writes),
             run: Vec::new(),
+            rt_async: std::mem::take(&mut self.rt_async_edges),
         });
         ended
     }
@@ -9851,6 +10198,7 @@ mod tests {
             wait: None,
             writes: Vec::new(),
             run: Vec::new(),
+            rt_async: Vec::new(),
         };
         assert_eq!(seg.cbs(), &[cb(3)]);
     }
@@ -10354,6 +10702,84 @@ mod tests {
         assert!(!sa.intersects(
             A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE | A::MEMORY_WRITE
         ));
+    }
+
+    #[test]
+    fn vk_cpu_non_att_deferrable_and_rt_barrier_checks() {
+        use crate::sync::{ConsoleBarrier as B, barrier_sync as BS, state};
+
+        // Pure compute / copy / RT-build global barriers are deferrable.
+        assert!(is_non_att_deferrable(&[B::Global {
+            sync_before: BS::COMPUTE_SHADING,
+            sync_after: BS::COMPUTE_SHADING,
+            access_before: 0,
+            access_after: 0,
+        }]));
+        assert!(is_non_att_deferrable(&[B::Global {
+            sync_before: BS::COPY,
+            sync_after: BS::BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            access_before: 0,
+            access_after: 0,
+        }]));
+        // Global touching graphics or ALL is never deferrable.
+        assert!(!is_non_att_deferrable(&[B::Global {
+            sync_before: BS::COMPUTE_SHADING,
+            sync_after: BS::PIXEL_SHADING,
+            access_before: 0,
+            access_after: 0,
+        }]));
+        assert!(!is_non_att_deferrable(&[B::Global {
+            sync_before: BS::ALL,
+            sync_after: BS::COMPUTE_SHADING,
+            access_before: 0,
+            access_after: 0,
+        }]));
+        // Transfer-only transitions are deferrable; attachment/SRV transitions are not.
+        assert!(is_non_att_deferrable(&[B::Transition {
+            image: None,
+            buffer: None,
+            subresource: 0,
+            before: state::COPY_DEST,
+            after: state::COPY_SOURCE,
+        }]));
+        assert!(!is_non_att_deferrable(&[B::Transition {
+            image: None,
+            buffer: None,
+            subresource: 0,
+            before: state::RENDER_TARGET,
+            after: state::PIXEL_SHADER_RESOURCE,
+        }]));
+        // UAV and Aliasing are never deferrable.
+        assert!(!is_non_att_deferrable(&[B::Uav {
+            image: None,
+            buffer: None,
+        }]));
+        assert!(!is_non_att_deferrable(&[B::Aliasing {
+            before: None,
+            after: None,
+        }]));
+
+        // `barrier_mentions_rt` detects RT sync stages and RT AS resource state.
+        assert!(barrier_mentions_rt(&[B::Global {
+            sync_before: BS::BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            sync_after: BS::COMPUTE_SHADING,
+            access_before: 0,
+            access_after: 0,
+        }]));
+        assert!(barrier_mentions_rt(&[B::Transition {
+            image: None,
+            buffer: None,
+            subresource: 0,
+            before: state::RAYTRACING_ACCELERATION_STRUCTURE,
+            after: state::NON_PIXEL_SHADER_RESOURCE,
+        }]));
+        assert!(!barrier_mentions_rt(&[B::Transition {
+            image: None,
+            buffer: None,
+            subresource: 0,
+            before: state::COPY_DEST,
+            after: state::COPY_SOURCE,
+        }]));
     }
 
     #[test]

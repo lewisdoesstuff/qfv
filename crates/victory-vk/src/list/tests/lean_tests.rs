@@ -412,6 +412,7 @@ fn vk_cpu_shadow_reset_for_reuse_clears_all_touched_state() {
         strip_cut: true,
         uav_writes: true,
         has_dynamic_stride: true,
+        uses_ray_query: false,
     });
     st.args.stage(GFX, Stage::Vertex as usize).words[0] = 0x1234;
     st.args.stage(CMP, Stage::Compute as usize).views[2] = 0xDEAD_BEEF;
@@ -614,6 +615,7 @@ fn vk_cpu_args_dirty_stages_matches_full_stage_scan() {
         strip_cut: false,
         uav_writes: false,
         has_dynamic_stride: true,
+        uses_ray_query: false,
     };
     st.pipeline[GFX] = Some(p);
     st.facts[GFX] = lean::Facts::of(&p, false);

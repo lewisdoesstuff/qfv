@@ -2136,6 +2136,11 @@ struct Shared {
     /// they have their own queue (`Queues::binds`). `State::bind_tx` is its last
     /// value.
     bind_tl: Option<Timeline>,
+    /// GPU Wave 1B (`VICTORY_VK_RT_ASYNC`): timeline semaphore ordering
+    /// offloaded `vkrt` compute-family CBs (`(2,0)`) between graphics `(0,0)`
+    /// `pre_cb` and lazy `join_before_cb`.
+    rt_tl: Option<Timeline>,
+    rt_next: AtomicU64,
     /// Ranked `St` (T2.3 v2; see [`lock`]).
     st: crate::lockrank::Ranked<State>,
     cv: Condvar,
@@ -2342,6 +2347,123 @@ impl Shared {
 
     /// H24: a submission, to the `vk-qsub` FIFO when it is on (under `st`:
     /// the caller holds it), else made now.
+    /// GPU Wave 1B (`VICTORY_VK_RT_ASYNC`): submits a graphics chunk whose
+    /// segments carry offloaded compute-family RT command buffers (`rt_edges`).
+    /// For each edge `{ pre_cb, rt_cb, join_before_cb }`:
+    ///   1. Graphics submits up to and including `pre_cb`, signaling `rt_tl = v_kick`.
+    ///   2. Compute `(2,0)` submits `rt_cb`, waiting on `rt_tl >= v_kick` and
+    ///      signaling `rt_tl = v_done`.
+    ///   3. Graphics submits any overlapping `post_cb`s with NO wait on `rt_tl`.
+    ///   4. Graphics waits on `rt_tl >= v_done` before `join_before_cb` (or at
+    ///      the end of the info if `join_before_cb` is `None`).
+    fn submit_with_rt_async(
+        &self,
+        qi: usize,
+        infos: Vec<QsubInfo>,
+        rt_edges: &[crate::list::RtAsyncEdge],
+    ) -> Result<()> {
+        let Some(rt_tl) = self.rt_tl.as_ref() else {
+            return self.submit_or_queue(self.lane(qi, false), infos, "vkQueueSubmit2", true);
+        };
+        let gfx_lane = self.lane(qi, false);
+        let cmp_lane = self.lane(QueueKind::Compute as usize, false);
+        let rt_sem = rt_tl.semaphore;
+        let mut edge_idx = 0usize;
+        let mut pending_join: Option<u64> = None;
+        let mut pending_join_cb: Option<vk::CommandBuffer> = None;
+        const RT_JOIN_STAGES: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
+            vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw()
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+                | vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR.as_raw()
+                | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw()
+                | vk::PipelineStageFlags2::ALL_TRANSFER.as_raw(),
+        );
+        let make_wait = |value: u64, stage_mask: vk::PipelineStageFlags2| {
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(rt_sem)
+                .value(value)
+                .stage_mask(stage_mask)
+        };
+        let make_sig = |value: u64| {
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(rt_sem)
+                .value(value)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        };
+        for info in infos {
+            let mut cur_waits = info.waits;
+            let mut cur_cbs = Vec::with_capacity(info.cbs.len());
+            let final_sigs = info.signals;
+            for cbi in info.cbs {
+                let cb = cbi.command_buffer;
+                if let Some(v_done) = pending_join
+                    && pending_join_cb == Some(cb)
+                {
+                    if !cur_cbs.is_empty() {
+                        let mut part = self.infos.take(1);
+                        part[0].waits = std::mem::take(&mut cur_waits);
+                        part[0].cbs = std::mem::take(&mut cur_cbs);
+                        self.submit_or_queue(gfx_lane, part, "vkQueueSubmit2 (rt_post)", true)?;
+                    }
+                    cur_waits.push(make_wait(v_done, RT_JOIN_STAGES));
+                    pending_join = None;
+                    pending_join_cb = None;
+                }
+                cur_cbs.push(cbi);
+                if edge_idx < rt_edges.len() && rt_edges[edge_idx].pre_cb == cb {
+                    let edge = rt_edges[edge_idx];
+                    edge_idx += 1;
+                    let v_kick = self.rt_next.fetch_add(1, Ordering::AcqRel) + 1;
+                    let v_done = self.rt_next.fetch_add(1, Ordering::AcqRel) + 1;
+                    // 1. Graphics up to `pre_cb`, signaling `v_kick`.
+                    let mut pre_part = self.infos.take(1);
+                    pre_part[0].waits = std::mem::take(&mut cur_waits);
+                    pre_part[0].cbs = std::mem::take(&mut cur_cbs);
+                    pre_part[0].signals.push(make_sig(v_kick));
+                    self.submit_or_queue(gfx_lane, pre_part, "vkQueueSubmit2 (rt_pre)", true)?;
+                    // 2. Compute `(2,0)` runs `rt_cb`: wait `v_kick`, signal `v_done`.
+                    let mut rt_part = self.infos.take(1);
+                    rt_part[0]
+                        .waits
+                        .push(make_wait(v_kick, vk::PipelineStageFlags2::ALL_COMMANDS));
+                    rt_part[0]
+                        .cbs
+                        .push(vk::CommandBufferSubmitInfo::default().command_buffer(edge.rt_cb));
+                    rt_part[0].signals.push(make_sig(v_done));
+                    self.submit_or_queue(cmp_lane, rt_part, "vkQueueSubmit2 (rt_async)", false)?;
+                    // 3. Remember lazy join point (either `join_before_cb` or info end).
+                    if edge.join_before_cb.is_some() {
+                        pending_join = Some(v_done);
+                        pending_join_cb = edge.join_before_cb;
+                    } else {
+                        pending_join = Some(v_done);
+                        pending_join_cb = None;
+                    }
+                }
+            }
+            // If an edge ended without a `join_before_cb` inside this info,
+            // flush any remaining overlapping `post_cb`s first, then attach
+            // the `v_done` wait before the final signals.
+            if let Some(v_done) = pending_join.take()
+                && pending_join_cb.is_none()
+            {
+                if !cur_cbs.is_empty() {
+                    let mut post_part = self.infos.take(1);
+                    post_part[0].waits = std::mem::take(&mut cur_waits);
+                    post_part[0].cbs = std::mem::take(&mut cur_cbs);
+                    self.submit_or_queue(gfx_lane, post_part, "vkQueueSubmit2 (rt_post)", true)?;
+                }
+                cur_waits.push(make_wait(v_done, RT_JOIN_STAGES));
+            }
+            let mut tail = self.infos.take(1);
+            tail[0].waits = cur_waits;
+            tail[0].cbs = cur_cbs;
+            tail[0].signals = final_sigs;
+            self.submit_or_queue(gfx_lane, tail, "vkQueueSubmit2", true)?;
+        }
+        Ok(())
+    }
+
     fn submit_or_queue(
         &self,
         lane: Lane,
@@ -4519,8 +4641,27 @@ impl Shared {
             // semaphore wait in a vkQueueSubmit2 batch also orders every later
             // command in submission order, so later items stay behind it.
             crate::pipe::phase(crate::pipe::Phase::QueueSubmit);
-            // Title work: never the copy family's lane (Wave 10D).
-            self.submit_or_queue(self.lane(qi, false), infos, "vkQueueSubmit2", true)?;
+            // GPU Wave 1B (`VICTORY_VK_RT_ASYNC`): collect any async-compute
+            // RT handoff edges inside this chunk's segments.
+            let mut rt_edges: Vec<crate::list::RtAsyncEdge> = Vec::new();
+            if self.rt_tl.is_some() {
+                for &(a, z) in gs {
+                    for i in a..=z {
+                        if let Work::Segment { list, seg } = b.items[i].item.work {
+                            let e = &st.lists[&list].rec.rec().segments[seg].rt_async;
+                            if !e.is_empty() {
+                                rt_edges.extend_from_slice(e);
+                            }
+                        }
+                    }
+                }
+            }
+            if rt_edges.is_empty() {
+                // Title work: never the copy family's lane (Wave 10D).
+                self.submit_or_queue(self.lane(qi, false), infos, "vkQueueSubmit2", true)?;
+            } else {
+                self.submit_with_rt_async(qi, infos, &rt_edges)?;
+            }
             let items = gs[gs.len() - 1].1 + 1 - gs[0].0;
             QSUB_COUNT[qi][0].fetch_add(1, Ordering::Relaxed);
             QSUB_COUNT[qi][1].fetch_add(n_infos as u64, Ordering::Relaxed);
@@ -5047,6 +5188,19 @@ impl Submitter {
             None
         };
         // H28: the card timeline's clock, when a timeline is asked for.
+        let rt_tl = if dev.queues.compute_apart() {
+            match Timeline::new(&dev) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    for t in tl.into_iter().chain(pre_tl).chain(ring_tl).chain(bind_tl) {
+                        t.destroy(&dev);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         crate::list::card_gap::init(&dev);
         let busy = crate::submit_busy::Stamps::new(&dev);
         let scratch = ScratchPools::new(dev.clone());
@@ -5057,6 +5211,8 @@ impl Submitter {
             pre_tl,
             ring_tl,
             bind_tl,
+            rt_tl,
+            rt_next: AtomicU64::new(0),
             st: crate::lockrank::Ranked::new(crate::lockrank::Rank::St, State::default()),
             cv: Condvar::new(),
             retire: Retire::new(),
@@ -5900,6 +6056,12 @@ impl Submitter {
         if let Some(t) = &sh.bind_tl {
             let _ = t.wait(dev, bind_tx, 10_000_000_000);
         }
+        if let Some(t) = &sh.rt_tl {
+            let rt_last = sh.rt_next.load(Ordering::Acquire);
+            if rt_last > 0 {
+                let _ = t.wait(dev, rt_last, 10_000_000_000);
+            }
+        }
         for (_, s) in probes {
             sh.scratch.give_back(s);
         }
@@ -5921,7 +6083,7 @@ impl Submitter {
                 unsafe { dev.device.destroy_command_pool(*pool, None) };
             }
         }
-        let own = sh.ring_tl.iter().chain(&sh.bind_tl);
+        let own = sh.ring_tl.iter().chain(&sh.bind_tl).chain(&sh.rt_tl);
         for t in sh.tl.iter().chain(&sh.pre_tl).chain(own) {
             // SAFETY: ours; idle.
             unsafe { dev.device.destroy_semaphore(t.semaphore, None) };
@@ -6781,6 +6943,7 @@ mod tests {
                     wait,
                     writes,
                     run: Vec::new(),
+                    rt_async: Vec::new(),
                 });
             }
             Recorded {

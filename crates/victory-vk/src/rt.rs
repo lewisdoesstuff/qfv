@@ -161,6 +161,15 @@ pub fn compact_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_RT_COMPACT").map_or(true, |v| v != "0"))
 }
 
+/// `VICTORY_VK_RT_ASYNC` (on unless `0` / `off`): offload `vkrt` BLAS refits
+/// and TLAS builds onto the async compute queue `(2,0)` when
+/// `VICTORY_VK_QUEUE_MODE=async_compute`, joining lazily before the first
+/// ray-query/UAV consumer on graphics `(0,0)`.
+pub fn async_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::list::env_on("VICTORY_VK_RT_ASYNC"))
+}
+
 /// The flags of a non-refitted BLAS built now (see [`set_static_fast_trace`]).
 fn blas_static_flags() -> vk::BuildAccelerationStructureFlagsKHR {
     let base = if STATIC_FAST_TRACE.load(std::sync::atomic::Ordering::Relaxed) {

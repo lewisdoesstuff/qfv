@@ -328,6 +328,123 @@ impl IdleProbe {
             last: Some(b),
         };
     }
+
+    /// Strips source stages (and their write accesses) from `b` for work
+    /// classes that had zero new work since `self.last`, when `self.last`
+    /// already waited for those stages and made their writes available and
+    /// chains cleanly with what remains. Never turns a non-empty `src` into
+    /// `NONE`. Returns `(new_dep, stripped)`.
+    pub(crate) fn strip_idle(&self, b: Dep, seg_work: u32) -> (Dep, bool) {
+        let Some(prev) = self.last else {
+            return (b, false);
+        };
+        if seg_work.wrapping_sub(self.seg_at) > self.counted {
+            return (b, false);
+        }
+        let work = self.work;
+        if work == W_ALL {
+            return (b, false);
+        }
+        let (mut ss, mut sa, ds, da) = b;
+        if ss.is_empty() {
+            return (b, false);
+        }
+        let stages_cover = |p: S, need: S| p.contains(S::ALL_COMMANDS) || p.contains(need);
+        let access_cover = |p: A, need: A| {
+            let mut p2 = p;
+            if p.contains(A::MEMORY_WRITE) {
+                p2 |= A::from_raw(!0) & !READS;
+            }
+            if p.contains(A::MEMORY_READ) {
+                p2 |= READS;
+            }
+            p2.contains(need)
+        };
+        if !stages_cover(prev.0, ss) || !access_cover(prev.1, sa) {
+            return (b, false);
+        }
+        const X_ONLY: S = S::from_raw(
+            S::ALL_TRANSFER.as_raw()
+                | S::COPY.as_raw()
+                | S::CLEAR.as_raw()
+                | S::RESOLVE.as_raw()
+                | S::BLIT.as_raw()
+                | S::TRANSFER.as_raw(),
+        );
+        // Only strip when `prev.2` covers `ds` or chains into the remaining `ss`.
+        if ss.contains(S::ALL_COMMANDS) {
+            if work == 0 {
+                return (b, false);
+            }
+            let mut keep = S::NONE;
+            let mut keep_sa = A::NONE;
+            let mw = sa.contains(A::MEMORY_WRITE);
+            if work & W_G != 0 {
+                keep |= S::ALL_GRAPHICS | S::DRAW_INDIRECT;
+                keep_sa |= if mw { G_WRITES } else { sa & G_WRITES };
+            }
+            if work & W_C != 0 {
+                keep |= S::COMPUTE_SHADER | S::DRAW_INDIRECT;
+                keep_sa |= if mw {
+                    A::SHADER_WRITE
+                } else {
+                    sa & (A::SHADER_WRITE | A::SHADER_STORAGE_WRITE)
+                };
+            }
+            if work & W_X != 0 {
+                keep |= S::ALL_TRANSFER;
+                keep_sa |= if mw {
+                    A::TRANSFER_WRITE
+                } else {
+                    sa & A::TRANSFER_WRITE
+                };
+            }
+            if keep.is_empty()
+                || !(prev.2.contains(S::ALL_COMMANDS)
+                    || prev.2.contains(ds)
+                    || prev.2.intersects(keep))
+            {
+                return (b, false);
+            }
+            if !mw {
+                let extra = sa & !(G_WRITES | A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE);
+                keep_sa |= extra;
+            }
+            let out = (keep, keep_sa, ds, da);
+            return (out, out != b);
+        }
+        // Individual idle classes inside an explicit stage mask.
+        if work & W_G == 0 && ss.intersects(G_ONLY) {
+            let next_ss = ss & !G_ONLY;
+            if !next_ss.is_empty() {
+                ss = next_ss;
+                sa &= !G_ONLY_ACCESS;
+            }
+        }
+        if work & W_X == 0 && ss.intersects(X_ONLY) {
+            let next_ss = ss & !X_ONLY;
+            if !next_ss.is_empty() {
+                ss = next_ss;
+                sa &= !A::TRANSFER_WRITE;
+            }
+        }
+        if work & W_C == 0 && ss.contains(S::COMPUTE_SHADER) {
+            let next_ss = ss & !S::COMPUTE_SHADER;
+            if !next_ss.is_empty() {
+                ss = next_ss;
+                if work & W_G == 0 {
+                    sa &= !(A::SHADER_WRITE | A::SHADER_STORAGE_WRITE);
+                }
+            }
+        }
+        if ss.is_empty()
+            || !(prev.2.contains(S::ALL_COMMANDS) || prev.2.contains(ds) || prev.2.intersects(ss))
+        {
+            return (b, false);
+        }
+        let out = (ss, sa, ds, da);
+        (out, out != b)
+    }
 }
 
 /// The work classes a barrier's source stages wait for (stages of unknown
@@ -407,6 +524,47 @@ pub(crate) fn w4_drop_on() -> bool {
             tracing::info!(
                 on,
                 "vk VICTORY_VK_W4_DROP (drop barriers proven covered by the previous emitted barrier)"
+            );
+        }
+        on
+    })
+}
+
+/// W4 src-strip (`VICTORY_VK_W4_SRC_STRIP`, on unless `0` / `off`): strip
+/// idle source stages from barriers when no work of those classes ran since
+/// the previous covering barrier, and preserve `StageTrack` across same-list
+/// `split_part` boundaries. Read once.
+#[inline]
+pub(crate) fn w4_src_strip_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::env_on("VICTORY_VK_W4_SRC_STRIP");
+        if !cfg!(test) {
+            tracing::info!(
+                on,
+                "vk VICTORY_VK_W4_SRC_STRIP (strip idle source stages + preserve StageTrack on split_part)"
+            );
+        }
+        on
+    })
+}
+
+/// Defer non-attachment `PassEnd::Barrier` (`VICTORY_VK_DEFER_NON_ATT_BARRIER`,
+/// on unless `0` / `off`): keep the open render pass alive when a barrier only
+/// touches non-graphics / non-attachment stages (`COMPUTE_SHADING` / `COPY` /
+/// `BUILD_RT` / `COPY_RT` globals or non-attachment transfer transitions),
+/// queuing it into `pending_barrier` until the pass ends. Read once.
+#[inline]
+pub(crate) fn defer_non_att_barrier_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::env_on("VICTORY_VK_DEFER_NON_ATT_BARRIER");
+        if !cfg!(test) {
+            tracing::info!(
+                on,
+                "vk VICTORY_VK_DEFER_NON_ATT_BARRIER (defer non-attachment barriers past open render pass)"
             );
         }
         on
@@ -760,5 +918,58 @@ mod tests {
         p.note(W_C);
         assert!(!p.judge(covered, 3).src_idle);
         assert!(!p.judge(covered, 3).droppable);
+    }
+
+    #[test]
+    fn vk_cpu_w4_strip_idle_narrows_all_commands_to_active_class() {
+        let mut p = IdleProbe::default();
+        p.reset(0);
+        p.emitted(FULL, 1);
+        // Only compute ran since FULL -> ALL_COMMANDS narrows to COMPUTE | DRAW_INDIRECT.
+        p.note(W_C);
+        let (out, stripped) = p.strip_idle(FULL, 2);
+        assert!(stripped);
+        assert_eq!(out.0, S::COMPUTE_SHADER | S::DRAW_INDIRECT);
+        assert_eq!(out.1, A::SHADER_WRITE);
+        assert_eq!((out.2, out.3), (FULL.2, FULL.3));
+
+        // Only transfer ran -> ALL_TRANSFER.
+        let mut p2 = IdleProbe::default();
+        p2.reset(0);
+        p2.emitted(FULL, 1);
+        p2.note(W_X);
+        let (out2, stripped2) = p2.strip_idle(FULL, 2);
+        assert!(stripped2);
+        assert_eq!(out2.0, S::ALL_TRANSFER);
+        assert_eq!(out2.1, A::TRANSFER_WRITE);
+
+        // Unexplained work -> never strip.
+        let (out3, stripped3) = p2.strip_idle(FULL, 3);
+        assert!(!stripped3);
+        assert_eq!(out3, FULL);
+
+        // Explicit mask with idle graphics + active compute -> drops G_ONLY.
+        let mixed = (
+            S::FRAGMENT_SHADER | S::COMPUTE_SHADER | S::ALL_TRANSFER,
+            A::COLOR_ATTACHMENT_WRITE | A::SHADER_WRITE | A::TRANSFER_WRITE,
+            S::COMPUTE_SHADER,
+            A::SHADER_READ,
+        );
+        let mut p3 = IdleProbe::default();
+        p3.reset(0);
+        p3.emitted(FULL, 1);
+        p3.note(W_C);
+        let (out4, stripped4) = p3.strip_idle(mixed, 2);
+        assert!(stripped4);
+        assert_eq!(out4.0, S::COMPUTE_SHADER);
+        assert_eq!(out4.1, A::SHADER_WRITE);
+
+        // No previous barrier -> never strip.
+        let mut p4 = IdleProbe::default();
+        p4.reset(0);
+        p4.note(W_C);
+        let (out5, stripped5) = p4.strip_idle(FULL, 1);
+        assert!(!stripped5);
+        assert_eq!(out5, FULL);
     }
 }

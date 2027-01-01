@@ -863,6 +863,7 @@ fn pipe(n: u64) -> Pipeline {
         strip_cut: false,
         uav_writes: false,
         has_dynamic_stride: false,
+        uses_ray_query: false,
     }
 }
 

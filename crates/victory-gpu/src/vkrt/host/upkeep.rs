@@ -42,6 +42,13 @@ fn blas_used_bytes(dev: &victory_vk::device::Device) -> u64 {
     victory_vk::rt::slab_fills(dev).iter().map(|s| s.used).sum()
 }
 
+/// Whether inline compaction/defrag is allowed under the VRAM pressure gate.
+/// Skips whenever `blas_bytes < 512 MiB` unless VRAM is actually `Over` budget.
+fn pressure_allows(pressure: VramPressure, blas_bytes: u64) -> bool {
+    pressure == VramPressure::Over
+        || (pressure >= VramPressure::High && blas_bytes >= PRESSURE_GATE_BLAS_BYTES)
+}
+
 pub(super) fn allow_compact(dev: &victory_vk::device::Device) -> bool {
     if !victory_vk::rt::compact_on() {
         return false;
@@ -53,8 +60,7 @@ pub(super) fn allow_compact(dev: &victory_vk::device::Device) -> bool {
     if *FORCE.get_or_init(|| std::env::var("VICTORY_VK_RT_COMPACT").as_deref() == Ok("1")) {
         return true;
     }
-    victory_vk::mem::vram_pressure() != VramPressure::Normal
-        || blas_used_bytes(dev) >= PRESSURE_GATE_BLAS_BYTES
+    pressure_allows(victory_vk::mem::vram_pressure(), blas_used_bytes(dev))
 }
 
 pub(super) fn allow_defrag(dev: &victory_vk::device::Device) -> bool {
@@ -68,8 +74,7 @@ pub(super) fn allow_defrag(dev: &victory_vk::device::Device) -> bool {
     if *FORCE.get_or_init(|| std::env::var("VICTORY_VK_RT_DEFRAG").as_deref() == Ok("1")) {
         return true;
     }
-    victory_vk::mem::vram_pressure() != VramPressure::Normal
-        || blas_used_bytes(dev) >= PRESSURE_GATE_BLAS_BYTES
+    pressure_allows(victory_vk::mem::vram_pressure(), blas_used_bytes(dev))
 }
 
 /// This many new BLASes in a frame, or triangles in them, make it a busy one.
@@ -326,5 +331,17 @@ mod tests {
                 .collect();
             assert_eq!(at, want, "{pressure:?}");
         }
+    }
+
+    #[test]
+    fn vk_rt_upkeep_pressure_gate_skips_small_blas_unless_over() {
+        let small = 282 << 20;
+        let big = 512 << 20;
+        assert!(!pressure_allows(Normal, small));
+        assert!(!pressure_allows(High, small));
+        assert!(pressure_allows(Over, small));
+        assert!(!pressure_allows(Normal, big));
+        assert!(pressure_allows(High, big));
+        assert!(pressure_allows(Over, big));
     }
 }

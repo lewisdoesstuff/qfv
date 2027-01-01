@@ -238,6 +238,7 @@ mod tests {
                     strip_cut: false,
                     uav_writes: false,
                     has_dynamic_stride: false,
+                    uses_ray_query: false,
                 })
             })
         }

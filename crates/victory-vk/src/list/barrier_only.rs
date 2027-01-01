@@ -220,6 +220,7 @@ impl Recorder {
                 wait: None,
                 writes: Vec::new(),
                 run: Vec::new(),
+                rt_async: Vec::new(),
             }],
             clamps: Vec::new(),
             hoisted: None,
