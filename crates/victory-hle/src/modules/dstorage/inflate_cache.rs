@@ -96,6 +96,10 @@ pub(super) struct Key {
     pub(super) offset: u64,
     pub(super) source_size: u32,
     pub(super) dest_size: u32,
+    /// Domain tag: `0` for zlib-only requests; `(bc << 1) | u8::from(zlib)` for
+    /// decoded BCPack requests (keeps `generation` intact for file-close purge
+    /// while preventing any collision between zlib and BCPack entries).
+    pub(super) tag: u8,
 }
 
 impl Key {
@@ -106,6 +110,7 @@ impl Key {
         h ^= self.offset.rotate_left(17);
         h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
         h ^= u64::from(self.source_size) | (u64::from(self.dest_size) << 32);
+        h ^= u64::from(self.tag).wrapping_mul(0x517c_c1b7_2722_0a95);
         h ^= h >> 30;
         h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
         h ^= h >> 31;
@@ -687,6 +692,7 @@ mod tests {
             offset,
             source_size: 16,
             dest_size,
+            tag: 0,
         }
     }
 
@@ -863,5 +869,32 @@ mod tests {
         }
         assert_eq!(c.admit_skipped.load(Relaxed), 0);
         assert_eq!(c.used_bytes.load(Relaxed), 400);
+    }
+
+    #[test]
+    fn domain_tag_separates_zlib_and_bcpack_and_purges_together() {
+        let c = Cache::new(SHARDS * MAX_ENTRY_BYTES, false);
+        let k_zlib = Key {
+            generation: 9,
+            offset: 8192,
+            source_size: 1024,
+            dest_size: 64,
+            tag: 0,
+        };
+        let k_bc7 = Key {
+            generation: 9,
+            offset: 8192,
+            source_size: 1024,
+            dest_size: 64,
+            tag: (7 << 1) | 1,
+        };
+        c.insert(k_zlib, &[0x11; 64]);
+        c.insert(k_bc7, &[0x77; 64]);
+        assert_eq!(c.get(&k_zlib).unwrap().as_slice(), &[0x11; 64]);
+        assert_eq!(c.get(&k_bc7).unwrap().as_slice(), &[0x77; 64]);
+        c.purge_generation(9);
+        assert!(!c.contains(&k_zlib));
+        assert!(!c.contains(&k_bc7));
+        assert_eq!(c.used_bytes.load(Relaxed), 0);
     }
 }

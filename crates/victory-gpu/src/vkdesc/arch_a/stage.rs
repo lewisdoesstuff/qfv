@@ -534,9 +534,18 @@ fn has_cpu_plain_img(t: &Table, x: &XCore, first: u32, m: u32) -> bool {
 }
 
 /// `VICTORY_VK_ARCH_A_LOCK_BATCH` (on; `=0` off): hold `g.core.writer()`
-/// across up to [`LOCK_BATCH_PAGES`] consecutive dirty pages inside a single
-/// `sync_pages_from` run instead of acquiring/releasing per page.
-pub(super) const LOCK_BATCH_PAGES: u32 = 8;
+/// across up to `LOCK_BATCH_PAGES` (`VICTORY_VK_ARCH_A_LOCK_BATCH_PAGES`,
+/// default `32`, clamped `1..=256`; old default `8`) consecutive dirty pages
+/// inside a single `sync_pages_from` run instead of acquiring/releasing per page.
+pub(super) fn lock_batch_pages() -> u32 {
+    static PAGES: OnceLock<u32> = OnceLock::new();
+    *PAGES.get_or_init(|| {
+        std::env::var("VICTORY_VK_ARCH_A_LOCK_BATCH_PAGES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(32, |n| n.clamp(1, 256))
+    })
+}
 
 #[inline]
 pub(super) fn lock_batch_on() -> bool {
@@ -1006,7 +1015,7 @@ pub(super) fn stage(
                 let mut slot = h.borrow_mut();
                 let reuse = slot
                     .as_ref()
-                    .is_some_and(|hw| hw.ptr == gs_ptr && hw.uses < LOCK_BATCH_PAGES);
+                    .is_some_and(|hw| hw.ptr == gs_ptr && hw.uses < lock_batch_pages());
                 let (ser, ok) = if !reuse {
                     drop(slot.take());
                     let w = gs.core.writer();

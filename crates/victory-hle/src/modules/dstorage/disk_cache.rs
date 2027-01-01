@@ -105,6 +105,32 @@ struct IndexEntry {
     checksum: u32,
 }
 
+/// Resolved index lookup returned by [`lookup`] so zero-copy callers lock the
+/// shard index once instead of calling `contains` and then `get_into`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DiskTicket {
+    key: DiskKey,
+    entry: IndexEntry,
+}
+
+/// Computes a collision-free domain-separated `file_id` for `disk_cache`.
+/// Pure zlib requests (`bc == 0`) keep the raw `file_id` unchanged so existing
+/// warm `index.bin` caches remain 100% intact. BCPack requests mix a fixed
+/// domain constant, `bc` format, `zlib` flag, and `intermediate_size` into a
+/// non-zero 64-bit id.
+#[inline]
+pub(super) fn domain_file_id(file_id: u64, bc: u8, zlib: bool, intermediate_size: u32) -> u64 {
+    if file_id == 0 || bc == 0 {
+        return file_id;
+    }
+    let mut h = file_id ^ 0x4243_504B_D15C_CA4Eu64;
+    h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^= u64::from(bc) | (u64::from(zlib) << 8) | (u64::from(intermediate_size) << 16);
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 30;
+    if h == 0 { 1 } else { h }
+}
+
 struct WriteItem {
     key: DiskKey,
     data: Vec<u8>,
@@ -662,27 +688,29 @@ impl Inner {
         }
     }
 
-    fn get_into(&self, key: &DiskKey, dst: &mut [u8]) -> bool {
-        if key.file_id == 0
-            || !self.active.load(Relaxed)
-            || dst.len() != key.dst_size as usize
-            || !qualifies(key.src_size, key.dst_size)
+    fn lookup(&self, key: &DiskKey) -> Option<DiskTicket> {
+        if key.file_id == 0 || !self.active.load(Relaxed) || !qualifies(key.src_size, key.dst_size)
         {
+            return None;
+        }
+        let entry = self.index[key.shard()]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied();
+        match entry {
+            Some(entry) => Some(DiskTicket { key: *key, entry }),
+            None => {
+                self.misses.fetch_add(1, Relaxed);
+                None
+            }
+        }
+    }
+
+    fn get_into_entry(&self, key: &DiskKey, entry: IndexEntry, dst: &mut [u8]) -> bool {
+        if dst.len() != key.dst_size as usize {
             return false;
         }
-
-        // O(1) sharded RwLock lookup; release lock BEFORE any disk I/O.
-        let entry = {
-            let map = self.index[key.shard()]
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            map.get(key).copied()
-        };
-        let Some(entry) = entry else {
-            self.misses.fetch_add(1, Relaxed);
-            return false;
-        };
-
         let stored_len = entry.stored_size as usize;
         if stored_len == 0 || stored_len > MAX_ENTRY_BYTES {
             self.remove_if_matching(key, entry);
@@ -731,6 +759,16 @@ impl Inner {
             self.misses.fetch_add(1, Relaxed);
             false
         }
+    }
+
+    fn get_into(&self, key: &DiskKey, dst: &mut [u8]) -> bool {
+        if dst.len() != key.dst_size as usize {
+            return false;
+        }
+        let Some(ticket) = self.lookup(key) else {
+            return false;
+        };
+        self.get_into_entry(&ticket.key, ticket.entry, dst)
     }
 
     fn enqueue(&self, key: DiskKey, inflated: &[u8]) {
@@ -1165,6 +1203,14 @@ impl DiskCache {
         self.inner.contains(key)
     }
 
+    fn lookup(&self, key: &DiskKey) -> Option<DiskTicket> {
+        self.inner.lookup(key)
+    }
+
+    fn get_into_ticket(&self, ticket: DiskTicket, dst: &mut [u8]) -> bool {
+        self.inner.get_into_entry(&ticket.key, ticket.entry, dst)
+    }
+
     fn get_into(&self, key: &DiskKey, dst: &mut [u8]) -> bool {
         self.inner.get_into(key, dst)
     }
@@ -1385,6 +1431,14 @@ pub(super) fn qualifies(src_size: u32, dst_size: u32) -> bool {
 
 pub(super) fn contains(key: &DiskKey) -> bool {
     cache().is_some_and(|c| c.contains(key))
+}
+
+pub(super) fn lookup(key: &DiskKey) -> Option<DiskTicket> {
+    cache()?.lookup(key)
+}
+
+pub(super) fn get_into_ticket(ticket: DiskTicket, dst: &mut [u8]) -> bool {
+    cache().is_some_and(|c| c.get_into_ticket(ticket, dst))
 }
 
 pub(super) fn get_into(key: &DiskKey, dst: &mut [u8]) -> bool {
@@ -1698,5 +1752,59 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn domain_file_id_separates_bcpack_and_preserves_zlib() {
+        let base = 0x1234_5678_9abc_def0u64;
+        assert_eq!(domain_file_id(0, 0, true, 0), 0);
+        assert_eq!(domain_file_id(0, 7, true, 4096), 0);
+        assert_eq!(domain_file_id(base, 0, true, 0), base);
+        let bc7_zlib = domain_file_id(base, 7, true, 4096);
+        let bc7_raw = domain_file_id(base, 7, false, 0);
+        let bc1_zlib = domain_file_id(base, 1, true, 4096);
+        let bc7_other_mid = domain_file_id(base, 7, true, 8192);
+        assert_ne!(bc7_zlib, 0);
+        assert_ne!(bc7_zlib, base);
+        assert_ne!(bc7_zlib, bc7_raw);
+        assert_ne!(bc7_zlib, bc1_zlib);
+        assert_ne!(bc7_zlib, bc7_other_mid);
+    }
+
+    #[test]
+    fn ticket_lookup_reads_exact_bytes_and_handles_wrong_len() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ticket-cache");
+        let cache = DiskCache::open(dir, 2, 256 * 1024).unwrap();
+        cache.flush_and_wait();
+
+        let k_zlib = DiskKey {
+            file_id: 0xABCD,
+            offset: 4096,
+            src_size: 2048,
+            dst_size: 8192,
+        };
+        let k_bc = DiskKey {
+            file_id: domain_file_id(0xABCD, 7, true, 4096),
+            offset: 4096,
+            src_size: 2048,
+            dst_size: 8192,
+        };
+        let d_zlib = compressible_block(8192, 0x11);
+        let d_bc = compressible_block(8192, 0x55);
+        cache.enqueue(k_zlib, &d_zlib);
+        cache.enqueue(k_bc, &d_bc);
+        cache.flush_and_wait();
+
+        let t_zlib = cache.lookup(&k_zlib).expect("zlib ticket");
+        let t_bc = cache.lookup(&k_bc).expect("bcpack ticket");
+        let mut out = vec![0u8; 8192];
+        assert!(cache.get_into_ticket(t_zlib, &mut out));
+        assert_eq!(out, d_zlib);
+        assert!(cache.get_into_ticket(t_bc, &mut out));
+        assert_eq!(out, d_bc);
+
+        let mut short = vec![0u8; 4096];
+        assert!(!cache.get_into_ticket(t_bc, &mut short));
     }
 }

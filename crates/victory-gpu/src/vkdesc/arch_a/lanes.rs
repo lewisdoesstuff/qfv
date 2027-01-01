@@ -45,9 +45,12 @@ pub(super) fn copy_sorted(dst: &mut [u8], src: &[u8]) -> Sorted {
     let (to, _) = dst.as_chunks_mut::<32>();
     assert!(from.len() <= GROUP_SLOTS as usize);
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2.
-        return unsafe { sorted_avx2(to, from) };
+    {
+        static AVX2: OnceLock<bool> = OnceLock::new();
+        if *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2")) {
+            // SAFETY: the processor has AVX2.
+            return unsafe { sorted_avx2(to, from) };
+        }
     }
     sorted_scalar(to, from)
 }
@@ -189,6 +192,18 @@ pub(super) struct Known<'a> {
     v5: bool,
     /// The ring's slots.
     ring: (u32, u32),
+    prefetch: bool,
+    stamp_dedupe: bool,
+    stamp_fast: bool,
+}
+
+/// `VICTORY_VK_ARCH_A_STAMP_FAST` (on; `=0` off): borrow the thread-local
+/// `STAMP_CACHE` once per [`Known::owned`] word loop and hoist the
+/// `prefetch_on`/`stamp_dedupe_on` toggle reads into [`Known::new`] instead of
+/// repeating them on every descriptor entry hit.
+#[inline]
+pub(super) fn stamp_fast_on() -> bool {
+    crate::toggled!("VICTORY_VK_ARCH_A_STAMP_FAST", on)
 }
 
 /// `VICTORY_VK_ARCH_A_PREFETCH` (on; `=0` off): look ahead in [`Known::owned`]
@@ -265,6 +280,9 @@ impl<'a> Known<'a> {
             serial: w.serial(),
             v5: cx.v5,
             ring,
+            prefetch: prefetch_on(),
+            stamp_dedupe: stamp_dedupe_on(),
+            stamp_fast: stamp_fast_on(),
         }
     }
 
@@ -323,40 +341,50 @@ impl<'a> Known<'a> {
         tally: &mut Tally,
     ) -> u64 {
         let first = slot + half * 64;
-        let prefetch = prefetch_on();
-        let (mut left, mut done, mut images) = (lanes, 0u64, 0u64);
-        while left != 0 {
-            let bit = left.trailing_zeros();
-            left &= left - 1;
-            if prefetch {
-                self.prefetch_next(recs, lane0, half, left, textures);
+        let prefetch = self.prefetch;
+        let (mut done, mut images) = (0u64, 0u64);
+        let mut run_loop = |mut cache: Option<&mut StampCache>| {
+            let mut left = lanes;
+            while left != 0 {
+                let bit = left.trailing_zeros();
+                left &= left - 1;
+                if prefetch {
+                    self.prefetch_next(recs, lane0, half, left, textures);
+                }
+                let lane = half * 64 + bit;
+                let key = key_at(&recs[(lane - lane0) as usize]);
+                let s = first + bit;
+                let ring = s >= self.ring.0 && s < self.ring.1;
+                let image = if textures >> bit & 1 != 0 {
+                    if !(ring && self.v5) {
+                        continue;
+                    }
+                    let Some((i, generation)) = self.keys.find(key) else {
+                        continue;
+                    };
+                    let st = self.x.dict_state[i as usize].load(Acquire);
+                    if st >> 8 != u64::from(generation) || st & 3 != D_CARD {
+                        continue;
+                    }
+                    self.stamp_with(i, generation, true, cache.as_deref_mut());
+                    stage_under(run, lane, Some([i, generation]));
+                    true
+                } else {
+                    let Some(image) =
+                        self.entry(key as u32, (key >> 32) as u32, ring, cache.as_deref_mut())
+                    else {
+                        continue;
+                    };
+                    image
+                };
+                done |= 1 << bit;
+                images |= u64::from(image) << bit;
             }
-            let lane = half * 64 + bit;
-            let key = key_at(&recs[(lane - lane0) as usize]);
-            let s = first + bit;
-            let ring = s >= self.ring.0 && s < self.ring.1;
-            let image = if textures >> bit & 1 != 0 {
-                if !(ring && self.v5) {
-                    continue;
-                }
-                let Some((i, generation)) = self.keys.find(key) else {
-                    continue;
-                };
-                let st = self.x.dict_state[i as usize].load(Acquire);
-                if st >> 8 != u64::from(generation) || st & 3 != D_CARD {
-                    continue;
-                }
-                self.stamp(i, generation, true);
-                stage_under(run, lane, Some([i, generation]));
-                true
-            } else {
-                let Some(image) = self.entry(key as u32, (key >> 32) as u32, ring) else {
-                    continue;
-                };
-                image
-            };
-            done |= 1 << bit;
-            images |= u64::from(image) << bit;
+        };
+        if self.stamp_fast && self.stamp_dedupe {
+            STAMP_CACHE.with(|c| run_loop(Some(&mut c.borrow_mut())));
+        } else {
+            run_loop(None);
         }
         // The card writes binding 2 from here (a texture view).
         let mut fresh = images & !self.x.img.word(first);
@@ -371,7 +399,13 @@ impl<'a> Known<'a> {
 
     /// [`known`], but for how it answers: whether the entry is a texture view.
     #[inline(always)]
-    fn entry(&self, i: u32, generation: u32, ring: bool) -> Option<bool> {
+    fn entry(
+        &self,
+        i: u32,
+        generation: u32,
+        ring: bool,
+        cache: Option<&mut StampCache>,
+    ) -> Option<bool> {
         if i as usize >= img::placed::OWN_BASE
             || !crate::descriptor::live_entry_matches(i, generation)
         {
@@ -387,14 +421,18 @@ impl<'a> Known<'a> {
             img::WC_IMG_U if ring && self.v5 => true,
             _ => return None,
         };
-        self.stamp(i, generation, image);
+        self.stamp_with(i, generation, image, cache);
         Some(image)
     }
 
     /// The entry is met, and its way named by the open batch.
     #[inline(always)]
-    fn stamp(&self, i: u32, generation: u32, image: bool) {
-        if stamp_dedupe_on() {
+    fn stamp_with(&self, i: u32, generation: u32, image: bool, cache: Option<&mut StampCache>) {
+        if let Some(cache) = cache {
+            if cache.already_stamped(self.serial, self.marks.frame(), i, generation, image) {
+                return;
+            }
+        } else if self.stamp_dedupe {
             let skip = STAMP_CACHE.with(|c| {
                 c.borrow_mut().already_stamped(
                     self.serial,
