@@ -56,6 +56,8 @@ const GROUPS_RECORDED: u32 = 16;
 impl Side {
     /// `ResourceBarrier` (L06).
     pub(crate) fn resource_barriers(&mut self, barriers: impl Iterator<Item = TitleBarrier>) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
+        self.clear_indirect_caches();
         if let Some(mut o) = self.open_raw() {
             let is_buffer = |r: u64| crate::resource::buffer_bytes(r as usize as This).is_some();
             let plan = BarrierPlan::legacy(barriers, Readers::now(), is_buffer);
@@ -68,6 +70,8 @@ impl Side {
     /// `SyncBottomOfPipeX` / `SyncTopOfPipeX`: see
     /// `victory_vk::list::Recorder::console_sync`.
     pub(crate) fn console_sync(&mut self, flags: u32) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
+        self.clear_indirect_caches();
         if let Some(o) = self.open_raw() {
             o.rec.console_sync(flags);
         }
@@ -81,6 +85,8 @@ impl Side {
         if groups == 0 {
             return;
         }
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
+        self.clear_indirect_caches();
         if self.holds_clear() {
             let names = super::super::held_clear::group_acquires(groups, groups_ptr);
             self.held_clear_before_barriers(names.into_iter());

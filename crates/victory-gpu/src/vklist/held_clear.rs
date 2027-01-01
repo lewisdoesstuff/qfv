@@ -181,6 +181,7 @@ impl Side {
         src: crate::object::This,
         flags: u32,
     ) {
+        self.invalidate_draw_fastpath_why(super::InvReason::Work);
         if dst == src && flags & RESUMMARIZE_HTILE != 0 {
             if self
                 .held_clear

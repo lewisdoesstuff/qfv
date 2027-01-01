@@ -247,6 +247,61 @@ impl StagePlan {
         &self.view[..usize::from(self.views).min(VIEWS)]
     }
 
+    /// Calls `f(slot, dword, user_word_at, len)` for every `From::Constants`
+    /// run in this plan. Returns `false` if any run's `dword` exceeds
+    /// `u16::MAX`.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    #[inline]
+    pub(super) fn for_each_const_run(&self, mut f: impl FnMut(u8, u16, u8, u8)) -> bool {
+        for r in &self.run[..usize::from(self.runs).min(RUNS)] {
+            if r.from == From::Constants {
+                let Ok(dword) = u16::try_from(r.dword) else {
+                    return false;
+                };
+                f(r.slot, dword, r.at, r.len);
+            }
+        }
+        true
+    }
+
+    /// Walks every run and root view in this plan, classifying each entry for
+    /// [`DrawFastPath`].
+    #[inline]
+    pub(super) fn for_each_fast_run(&self, mut f: impl FnMut(FastRun)) -> bool {
+        for r in &self.run[..usize::from(self.runs).min(RUNS)] {
+            match r.from {
+                From::Constants => {
+                    let Ok(dword) = u16::try_from(r.dword) else {
+                        return false;
+                    };
+                    f(FastRun::Const(r.slot, dword, r.at, r.len));
+                }
+                From::Table => f(FastRun::Table(r.slot, r.at)),
+                From::Bias => f(FastRun::Bias(r.slot, r.at)),
+                From::AddressLow | From::AddressHigh => f(FastRun::Other(r.slot)),
+            }
+        }
+        for v in self.views() {
+            if v.slot != SLOT_STRIDES {
+                f(FastRun::View(v.slot, v.index, v.kind, v.biased));
+            }
+        }
+        true
+    }
+}
+
+/// Classification of a [`StagePlan`] entry for [`DrawFastPath`].
+#[derive(Clone, Copy, Debug)]
+pub(super) enum FastRun {
+    Const(u8, u16, u8, u8),
+    Table(u8, u8),
+    Bias(u8, u8),
+    View(u8, u8, RootViewKind, bool),
+    Other(u8),
+}
+
+impl StagePlan {
     /// The stage's user-data words from `roots`, into `out` (as
     /// [`user_words_into`] gives them). `heap_start` and `buffer_address` as there.
     #[cfg(test)]

@@ -352,6 +352,7 @@ pub(super) fn log_now() {
         null_targets = n.null_targets,
         target_failures = n.target_failures,
         unmapped_formats = n.unmapped_formats,
+        draw_fp = %super::draw_fastpath::log_line(),
         "vk lists (per 600 frames)"
     );
     let quads = QUAD_C.map(|c| COUNTS[c as usize].load(Relaxed));

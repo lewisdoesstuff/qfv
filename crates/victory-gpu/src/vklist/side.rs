@@ -239,6 +239,9 @@ pub(crate) struct Side {
     /// Wave C: RR's and the bias mask's images this recording names, held
     /// with it until it has run (at Close they go with the `Executable`).
     pub(super) rr_keep: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Zero-rewarm `draw_state_clean` fast-path state and 1-slot indirect
+    /// signature / argument-buffer caches.
+    pub(super) draw_fp: DrawFastPath,
 }
 
 /// Wave 17A: whether an enhanced texture barrier's subresource range
@@ -280,6 +283,9 @@ pub(super) struct Pending {
     /// H23: the split's sums and counts ([`REC_SPLIT`], indices `SP_*`),
     /// added to the shared ones once a recording.
     pub(super) split: [u64; SP_N],
+    /// Non-atomic `draw_fastpath` counters, flushed once a recording in
+    /// `Side::flush_counts` (zero cross-core `LOCK XADD`s on the hot path).
+    pub(super) draw_fp: [u64; draw_fastpath::FP_COUNT],
 }
 
 /// A side for a list made now, or `None` when the title's calls do not go to
@@ -369,6 +375,7 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         cpu_n: 0,
         rr_pending: None,
         rr_keep: Vec::new(),
+        draw_fp: DrawFastPath::new(),
     };
     side.begin();
     Some(side)

@@ -70,6 +70,7 @@ fn pipe_of(b: &Backend, ticket: Ticket, failed: &mut Option<String>) -> Option<P
 impl Side {
     /// `Dispatch` / `DispatchX`.
     pub(crate) fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        self.invalidate_draw_fastpath_why(InvReason::Work);
         self.pend.dispatches += 1;
         let every = self.time_this();
         if every == 0 {
@@ -200,6 +201,7 @@ impl Side {
                 c.fetch_add(n, Relaxed);
             }
         }
+        draw_fastpath::flush_pend(&p.draw_fp);
         split_log_maybe();
     }
 

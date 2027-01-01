@@ -453,6 +453,502 @@ impl Recorder {
         c[W30_VK_CMDS] += 1;
         c[W30_BDA_CALLS] += u64::from(self.w30 && self.st.facts[b].rooms);
     }
+
+    /// Whether the recorder's graphics pipeline, descriptor heaps, set-2
+    /// root views, push block, dynamic state, and render pass are already
+    /// bound and flushed so a consecutive draw that only changed 32-bit root
+    /// constants can skip `call_state` / `flush_graphics`.
+    #[inline]
+    pub fn draw_fast_state_ok(&self) -> bool {
+        self.fail.is_none()
+            && self.pass_open
+            && self.st.push_owner == Some(GFX)
+            && !self.st.push_whole[GFX]
+            && !self.st.pipe_dirty[GFX]
+            && !self.st.args_dirty[GFX]
+            && self.st.dirty & !D_INDEX == 0
+            && self.st.pipeline[GFX].is_some()
+    }
+
+    /// Returns `(bound_pipeline, layout, push_bytes, uav_writes)` when the
+    /// graphics pipeline is bound and `push_memo` holds its full prefix under
+    /// the current layout.
+    #[inline]
+    pub fn gfx_push_layout_info(&self) -> Option<(vk::Pipeline, vk::PipelineLayout, u16, bool)> {
+        let p = self.st.pipeline[GFX].as_ref()?;
+        let size = (p.push_bytes as usize).min(PUSH_BLOCK);
+        if p.pipeline == vk::Pipeline::null()
+            || self.st.bound_pipeline[GFX] != p.pipeline
+            || self.st.push_memo.layout != Some(p.layout)
+            || usize::from(self.st.push_memo.valid_len) < size
+        {
+            return None;
+        }
+        Some((p.pipeline, p.layout, size as u16, p.uav_writes))
+    }
+
+    /// Byte offset inside the graphics push block for `(stage, word_idx)`,
+    /// validated against the active pipeline's `push_bytes`.
+    #[inline]
+    pub fn gfx_push_word_offset(&self, stage: Stage, word_idx: usize) -> Option<u16> {
+        let p = self.st.pipeline[GFX].as_ref()?;
+        let sp = p.push.get(stage as usize)?;
+        let words = usize::from(sp.user_words).min(MAX_WORDS);
+        if word_idx >= words {
+            return None;
+        }
+        let views = usize::from(sp.root_views).min(MAX_VIEWS);
+        let at = usize::from(sp.base) + views * 8 + word_idx * 4;
+        let size = (p.push_bytes as usize).min(PUSH_BLOCK);
+        (at + 4 <= size).then_some(at as u16)
+    }
+
+    /// Whether the active graphics pipeline uses a set-2 root-view descriptor
+    /// ring (instead of push-constant BDA pointers).
+    #[inline]
+    pub fn gfx_needs_rv(&self) -> bool {
+        self.st.facts[GFX].needs_rv
+    }
+
+    /// Returns `(view_byte_off, room_byte_off)` inside the graphics push block
+    /// for `(stage, view_idx)` when the active graphics pipeline does not use
+    /// a set-2 root-view ring.
+    #[inline]
+    pub fn gfx_view_push_offset(
+        &self,
+        stage: Stage,
+        view_idx: usize,
+    ) -> Option<(u16, Option<u16>)> {
+        if self.st.facts[GFX].needs_rv {
+            return None;
+        }
+        let p = self.st.pipeline[GFX].as_ref()?;
+        let sp = p.push.get(stage as usize)?;
+        let views = usize::from(sp.root_views).min(MAX_VIEWS);
+        if view_idx >= views {
+            return None;
+        }
+        let size = (p.push_bytes as usize).min(PUSH_BLOCK);
+        let at = usize::from(sp.base) + view_idx * 8;
+        if at + 8 > size {
+            return None;
+        }
+        let room_off = if sp.rooms & (1u32 << view_idx) != 0 {
+            let slot_pos = (sp.rooms & ((1u32 << view_idx) - 1)).count_ones() as usize;
+            let rat = usize::from(sp.rooms_at) + slot_pos * 4;
+            if rat + 4 > size {
+                return None;
+            }
+            Some(rat as u16)
+        } else {
+            None
+        };
+        Some((at as u16, room_off))
+    }
+
+    /// Applies updated graphics root views (BDA `u64` + range + optional room
+    /// word) and 32-bit root-constant / table-offset words directly to both
+    /// `Shadow::args` and `push_memo`, emitting at most one
+    /// `vkCmdPushConstants` covering `[lo, hi)`.
+    ///
+    /// - `view_edits`: `(stage, view_idx, push_off, addr, room, room_push_off)`
+    /// - `word_edits`: `(stage, user_word_idx, push_off, value)`
+    #[inline]
+    pub fn gfx_push_views_and_consts_fast(
+        &mut self,
+        view_edits: &[(u8, u8, u16, u64, u64, Option<u16>)],
+        word_edits: &[(u8, u8, u16, u32)],
+    ) {
+        if view_edits.is_empty() && word_edits.is_empty() {
+            return;
+        }
+        let limit = self.rv_limit;
+        let Some(p) = &self.st.pipeline[GFX] else {
+            return;
+        };
+        let layout = p.layout;
+        let size = (p.push_bytes as usize).min(PUSH_BLOCK);
+        let Some(held) = self.st.push_memo.held(layout, size) else {
+            return;
+        };
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for &(stage, view_idx, push_off, addr, room, room_off) in view_edits {
+            let s = stage as usize;
+            let v = view_idx as usize;
+            let at = push_off as usize;
+            if s < self.st.args[GFX].len() && v < MAX_VIEWS {
+                let sa = self.st.args.stage(GFX, s);
+                sa.views[v] = addr;
+                sa.ranges[v] = room;
+            }
+            if at + 8 <= size {
+                let bytes = addr.to_le_bytes();
+                let dst = &mut held[at..at + 8];
+                if dst != bytes {
+                    dst.copy_from_slice(&bytes);
+                    lo = lo.min(at);
+                    hi = hi.max(at + 8);
+                }
+            }
+            if let Some(roff) = room_off {
+                let rat = roff as usize;
+                let rword = if addr == 0 {
+                    0
+                } else {
+                    u32::try_from(room.min(limit) / 4).unwrap_or(u32::MAX)
+                };
+                if rat + 4 <= size {
+                    let bytes = rword.to_le_bytes();
+                    let dst = &mut held[rat..rat + 4];
+                    if dst != bytes {
+                        dst.copy_from_slice(&bytes);
+                        lo = lo.min(rat);
+                        hi = hi.max(rat + 4);
+                    }
+                }
+            }
+        }
+        for &(stage, word_idx, push_off, val) in word_edits {
+            let s = stage as usize;
+            let w = word_idx as usize;
+            let at = push_off as usize;
+            if s < self.st.args[GFX].len() && w < MAX_WORDS {
+                self.st.args.stage(GFX, s).words[w] = val;
+            }
+            if at + 4 <= size {
+                let bytes = val.to_le_bytes();
+                let dst = &mut held[at..at + 4];
+                if dst != bytes {
+                    dst.copy_from_slice(&bytes);
+                    lo = lo.min(at);
+                    hi = hi.max(at + 4);
+                }
+            }
+        }
+        if hi == 0 {
+            self.w35_counts[w35::PUSH_SKIPPED] += 1;
+            return;
+        }
+        // SAFETY: `draw_state_clean` guarantees `layout` matches the bound
+        // graphics pipeline and `[lo, hi)` lies within its `ALL` push range.
+        unsafe {
+            self.dev.cmd_push_constants(
+                self.cb,
+                layout,
+                vk::ShaderStageFlags::ALL,
+                lo as u32,
+                &held[lo..hi],
+            );
+        }
+        self.w30_counts[W30_VK_CMDS] += 1;
+        self.w35_counts[w35::PUSHED] += 1;
+    }
+
+    /// Applies updated graphics 32-bit root-constant words directly to both
+    /// `Shadow::args` and `push_memo` and emits at most one
+    /// `vkCmdPushConstants` covering `[lo, hi)`.
+    ///
+    /// Each entry in `edits` is `(stage, user_word_idx, push_byte_off, value)`.
+    #[inline]
+    pub fn gfx_push_consts_fast(&mut self, edits: &[(u8, u8, u16, u32)]) {
+        if edits.is_empty() {
+            return;
+        }
+        let Some(p) = &self.st.pipeline[GFX] else {
+            return;
+        };
+        let layout = p.layout;
+        let size = (p.push_bytes as usize).min(PUSH_BLOCK);
+        let Some(held) = self.st.push_memo.held(layout, size) else {
+            return;
+        };
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for &(stage, word_idx, push_off, val) in edits {
+            let s = stage as usize;
+            let w = word_idx as usize;
+            let at = push_off as usize;
+            if s < self.st.args[GFX].len() && w < MAX_WORDS {
+                self.st.args.stage(GFX, s).words[w] = val;
+            }
+            if at + 4 <= size {
+                let bytes = val.to_le_bytes();
+                let dst = &mut held[at..at + 4];
+                if dst != bytes {
+                    dst.copy_from_slice(&bytes);
+                    lo = lo.min(at);
+                    hi = hi.max(at + 4);
+                }
+            }
+        }
+        if hi == 0 {
+            self.w35_counts[w35::PUSH_SKIPPED] += 1;
+            return;
+        }
+        // SAFETY: `draw_state_clean` guarantees `layout` matches the bound
+        // graphics pipeline and `[lo, hi)` lies within its `ALL` push range.
+        unsafe {
+            self.dev.cmd_push_constants(
+                self.cb,
+                layout,
+                vk::ShaderStageFlags::ALL,
+                lo as u32,
+                &held[lo..hi],
+            );
+        }
+        self.w30_counts[W30_VK_CMDS] += 1;
+        self.w35_counts[w35::PUSHED] += 1;
+    }
+
+    /// Minimal per-draw bookkeeping for the `draw_state_clean` fast path.
+    /// Returns `false` if the pass is not open or the recording has failed.
+    #[inline]
+    pub(super) fn gfx_draw_fast_header(&mut self, indexed: bool, uav_writes: bool) -> bool {
+        if self.fail.is_some() || !self.pass_open {
+            return false;
+        }
+        if indexed && self.st.dirty & D_INDEX != 0 {
+            self.bind_index();
+        }
+        self.pass_work += 1;
+        if uav_writes {
+            self.shader_dirty |= crate::sync::DIRTY_GFX_UAV;
+            self.pass_dirty = true;
+            self.stages.storage_written();
+        }
+        self.count_call(GFX, W30_DRAWS);
+        true
+    }
+
+    /// Fast path for a graphics `ExecuteIndirect` without a count buffer when
+    /// `draw_state_clean` guarantees the pipeline, heaps, root views, VB/IB,
+    /// viewport/scissor, and render pass are already bound and flushed.
+    #[inline]
+    pub fn indirect_direct_fast(
+        &mut self,
+        kind: Indirect,
+        args: (vk::Buffer, u64),
+        stride: u32,
+        max_count: u32,
+        uav_writes: bool,
+    ) -> bool {
+        if self.fail.is_some() || max_count == 0 {
+            return max_count == 0;
+        }
+        if kind == Indirect::DispatchMesh && self.pool.mesh.is_none() {
+            debug_assert!(false, "indirect mesh call on a card without mesh shaders");
+            return true;
+        }
+        if !self.deferred_values.is_empty() {
+            self.flush_values(FlushWhy::Indirect);
+        }
+        let indexed = kind == Indirect::DrawIndexed;
+        if !self.gfx_draw_fast_header(indexed, uav_writes) {
+            return false;
+        }
+        self.seg_work += 1;
+        self.w4.note(stage_track::W_G);
+        self.counts.direct += 1;
+        self.crumb();
+        self.reads_indirect();
+        let (args_buf, args_off) = args;
+        match kind {
+            Indirect::DrawIndexed => unsafe {
+                self.dev
+                    .cmd_draw_indexed_indirect(self.cb, args_buf, args_off, max_count, stride);
+            },
+            Indirect::Draw => unsafe {
+                self.dev
+                    .cmd_draw_indirect(self.cb, args_buf, args_off, max_count, stride);
+            },
+            Indirect::DispatchMesh => {
+                if let Some(mesh) = self.pool.mesh.as_ref() {
+                    unsafe {
+                        mesh.cmd_draw_mesh_tasks_indirect(
+                            self.cb, args_buf, args_off, max_count, stride,
+                        );
+                    }
+                }
+            }
+            Indirect::Dispatch | Indirect::DispatchSingle => {
+                debug_assert!(false, "indirect_direct_fast called with compute kind");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Fast path for a direct `DispatchMesh(x, y, z)` when `draw_state_clean`.
+    #[inline]
+    pub fn dispatch_mesh_fast(&mut self, x: u32, y: u32, z: u32, uav_writes: bool) -> bool {
+        if self.fail.is_some() {
+            return false;
+        }
+        if self.pool.mesh.is_none() {
+            debug_assert!(false, "dispatch_mesh on a card without mesh shaders");
+            return true;
+        }
+        if !self.hoist_mesh {
+            self.may_write = true;
+        }
+        if !self.gfx_draw_fast_header(false, uav_writes) {
+            return false;
+        }
+        self.crumb();
+        if let Some(mesh) = self.pool.mesh.as_ref() {
+            // SAFETY: recording inside the active pass with state already flushed.
+            unsafe { mesh.cmd_draw_mesh_tasks(self.cb, x, y, z) };
+        }
+        true
+    }
+
+    /// Fast path for a direct `Draw` when `draw_state_clean`.
+    #[inline]
+    pub fn draw_fast(
+        &mut self,
+        vertices: u32,
+        instances: u32,
+        first_vertex: u32,
+        first_instance: u32,
+        uav_writes: bool,
+    ) -> bool {
+        if !self.gfx_draw_fast_header(false, uav_writes) {
+            return false;
+        }
+        self.crumb();
+        // SAFETY: recording inside the active pass with state already flushed.
+        unsafe {
+            self.dev
+                .cmd_draw(self.cb, vertices, instances, first_vertex, first_instance);
+        }
+        true
+    }
+
+    /// Fast path for a direct `DrawIndexed` when `draw_state_clean`.
+    #[inline]
+    pub fn draw_indexed_fast(
+        &mut self,
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+        uav_writes: bool,
+    ) -> bool {
+        if !self.gfx_draw_fast_header(true, uav_writes) {
+            return false;
+        }
+        self.crumb();
+        // SAFETY: recording inside the active pass with state already flushed.
+        unsafe {
+            self.dev.cmd_draw_indexed(
+                self.cb,
+                indices,
+                instances,
+                first_index,
+                vertex_offset,
+                first_instance,
+            );
+        }
+        true
+    }
+
+    /// Shadow parity check for `VICTORY_DRAW_FASTPATH=verify`: verifies that
+    /// after the full slow draw ran, the bound pipeline, push owner, and every
+    /// expected `(stage, word_idx, push_off, value)` match byte-for-byte.
+    pub fn verify_draw_fast_state(
+        &self,
+        expected_pipe: vk::Pipeline,
+        expected_layout: vk::PipelineLayout,
+        expected_push_bytes: u16,
+        view_edits: &[(u8, u8, u16, u64, u64, Option<u16>)],
+        edits: &[(u8, u8, u16, u32)],
+    ) -> std::result::Result<(), String> {
+        let bound = self.st.bound_pipeline[GFX];
+        if bound != expected_pipe {
+            return Err(format!(
+                "pipeline mismatch: fast={expected_pipe:?} slow={bound:?}"
+            ));
+        }
+        if self.st.push_owner != Some(GFX) {
+            return Err(format!(
+                "push_owner mismatch: slow={:?}",
+                self.st.push_owner
+            ));
+        }
+        let memo = &self.st.push_memo;
+        if memo.layout != Some(expected_layout) {
+            return Err(format!(
+                "push layout mismatch: fast={expected_layout:?} slow={:?}",
+                memo.layout
+            ));
+        }
+        let len = usize::from(expected_push_bytes).min(PUSH_BLOCK);
+        if usize::from(memo.valid_len) < len {
+            return Err(format!(
+                "push valid_len too small: need={len} have={}",
+                memo.valid_len
+            ));
+        }
+        let limit = self.rv_limit;
+        for &(stage, view_idx, push_off, addr, room, room_off) in view_edits {
+            let s = stage as usize;
+            let v = view_idx as usize;
+            let at = push_off as usize;
+            let got_addr = self.st.args[GFX][s].views[v];
+            if got_addr != addr {
+                return Err(format!(
+                    "view addr mismatch stage={s} view={v}: fast={addr:#x} slow={got_addr:#x}"
+                ));
+            }
+            if at + 8 <= len {
+                let got_bytes = &memo.bytes[at..at + 8];
+                let exp_bytes = addr.to_le_bytes();
+                if got_bytes != exp_bytes {
+                    return Err(format!(
+                        "view bytes mismatch off={at}: fast={exp_bytes:02x?} slow={got_bytes:02x?}"
+                    ));
+                }
+            }
+            if let Some(roff) = room_off {
+                let rat = roff as usize;
+                let exp_room = if addr == 0 {
+                    0
+                } else {
+                    u32::try_from(room.min(limit) / 4).unwrap_or(u32::MAX)
+                };
+                if rat + 4 <= len {
+                    let got_bytes = &memo.bytes[rat..rat + 4];
+                    let exp_bytes = exp_room.to_le_bytes();
+                    if got_bytes != exp_bytes {
+                        return Err(format!(
+                            "view room mismatch off={rat}: fast={exp_bytes:02x?} slow={got_bytes:02x?}"
+                        ));
+                    }
+                }
+            }
+        }
+        for &(stage, word_idx, push_off, val) in edits {
+            let s = stage as usize;
+            let w = word_idx as usize;
+            let at = push_off as usize;
+            let got_arg = self.st.args[GFX][s].words[w];
+            if got_arg != val {
+                return Err(format!(
+                    "arg word mismatch stage={s} word={w}: fast={val:#x} slow={got_arg:#x}"
+                ));
+            }
+            if at + 4 <= len {
+                let got_bytes = &memo.bytes[at..at + 4];
+                let exp_bytes = val.to_le_bytes();
+                if got_bytes != exp_bytes {
+                    return Err(format!(
+                        "push bytes mismatch off={at}: fast={exp_bytes:02x?} slow={got_bytes:02x?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The recorder's counters of barriers, passes and syncs for the 10 s lines: a

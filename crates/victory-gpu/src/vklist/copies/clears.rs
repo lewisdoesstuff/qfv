@@ -41,6 +41,7 @@ fn has_stencil(aspect: vk::ImageAspectFlags) -> bool {
 impl Side {
     /// `ClearRenderTargetView` (L12): `rects` none: the whole view.
     pub(crate) fn clear_rtv(&mut self, handle: u64, color: Option<&[f32; 4]>, rects: &[RECT]) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
         // A held depth clear stays held: this writes a colour target alone
         // (the mirror clears its G-buffer between its depth clear and the
         // resummarize after it).
@@ -60,6 +61,7 @@ impl Side {
         stencil: u8,
         rects: &[RECT],
     ) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
         if self.hold_clear(handle, flags, depth, stencil, rects) {
             return;
         }

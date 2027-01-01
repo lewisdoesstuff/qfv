@@ -116,7 +116,7 @@ fn direct_indirect_draws() -> bool {
 /// before 69818f2a3. Off: every `DispatchMesh` goes through the clamp, as in
 /// 295ac0f99.
 #[inline]
-pub(super) fn mesh_direct_on() -> bool {
+pub(in crate::vklist) fn mesh_direct_on() -> bool {
     crate::toggled!("VICTORY_VK_MESH_DIRECT", on)
 }
 
@@ -154,13 +154,13 @@ fn direct_indirect_dispatch() -> bool {
 /// draw state is bound).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Call {
-    pub(super) kind: Indirect,
+    pub(in crate::vklist) kind: Indirect,
     pub(super) args: vk::DeviceAddress,
-    args_buf: (vk::Buffer, u64),
-    pub(super) stride: u32,
-    pub(super) max: u32,
+    pub(in crate::vklist) args_buf: (vk::Buffer, u64),
+    pub(in crate::vklist) stride: u32,
+    pub(in crate::vklist) max: u32,
     count_at: Option<vk::DeviceAddress>,
-    count_buf: Option<(vk::Buffer, u64)>,
+    pub(in crate::vklist) count_buf: Option<(vk::Buffer, u64)>,
     /// The title ranges the clamp reads (`VICTORY_VK_HOIST_RANGES`): the
     /// records, and the count.
     title_args: Range,
@@ -265,32 +265,79 @@ impl Side {
         count_buffer: This,
         count_offset: u64,
     ) {
-        let Some((stride, args)) = crate::signature::layout(signature) else {
-            bad(C::IndirectArgs, "no command signature");
-            return;
-        };
-        let Some(kind) = indirect_kind(stride, args) else {
-            bad(C::IndirectArgs, &format!("{args:?} at stride {stride}"));
-            return;
+        let sig_key = signature as usize;
+        let (kind, stride) = if let Some(cached) = self.draw_fp.get_sig(sig_key) {
+            self.pend.draw_fp[crate::vklist::draw_fastpath::FP_SIG_HIT] += 1;
+            if crate::vklist::draw_fastpath::mode() == crate::vklist::draw_fastpath::Mode::Verify {
+                let check = crate::signature::layout(signature)
+                    .and_then(|(s, a)| indirect_kind(s, a).map(|k| (k, s)));
+                if check != Some(cached) {
+                    tracing::warn!(
+                        cached = ?cached,
+                        actual = ?check,
+                        sig = sig_key,
+                        "vk: draw_fastpath verify sig_cache mismatch"
+                    );
+                }
+            }
+            cached
+        } else {
+            self.pend.draw_fp[crate::vklist::draw_fastpath::FP_SIG_MISS] += 1;
+            let Some((stride, args)) = crate::signature::layout(signature) else {
+                bad(C::IndirectArgs, "no command signature");
+                return;
+            };
+            let Some(kind) = indirect_kind(stride, args) else {
+                bad(C::IndirectArgs, &format!("{args:?} at stride {stride}"));
+                return;
+            };
+            self.draw_fp.put_sig(sig_key, kind, stride);
+            (kind, stride)
         };
         if max == 0 {
             count(C::IndirectEmpty, 1);
             return;
         }
-        let call = {
+        let (call, arg_key, base, size, new_page) = {
+            let arg_key = arguments as usize;
+            let cached_arg = self.draw_fp.get_arg_buf(arg_key);
+            if cached_arg.is_some() {
+                self.pend.draw_fp[crate::vklist::draw_fastpath::FP_BUF_HIT] += 1;
+            } else {
+                self.pend.draw_fp[crate::vklist::draw_fastpath::FP_BUF_MISS] += 1;
+            }
             let Some(Parts { b, snap, rec, .. }) = self.parts() else {
                 return;
             };
             let len = args_len(kind, stride, max);
-            let Some((base, size)) = crate::resource::buffer_bytes(arguments) else {
-                bad(C::IndirectMisses, "the arguments are not in a buffer");
-                return;
+            let (base, size, last_page) = if let Some((base, size, page)) = cached_arg {
+                if crate::vklist::draw_fastpath::mode()
+                    == crate::vklist::draw_fastpath::Mode::Verify
+                {
+                    let actual =
+                        crate::resource::buffer_bytes(arguments).map(|(p, s)| (p as u64, s));
+                    if actual != Some((base, size)) {
+                        tracing::warn!(
+                            cached = ?(base, size),
+                            actual = ?actual,
+                            buf = arg_key,
+                            "vk: draw_fastpath verify arg_buf_cache mismatch"
+                        );
+                    }
+                }
+                (base, size, page)
+            } else {
+                let Some((base, size)) = crate::resource::buffer_bytes(arguments) else {
+                    bad(C::IndirectMisses, "the arguments are not in a buffer");
+                    return;
+                };
+                (base as u64, size, u64::MAX)
             };
             if offset.checked_add(len).is_none_or(|end| end > size) {
                 bad(C::IndirectMisses, "the arguments run past their buffer");
                 return;
             }
-            let args_at = base as u64 + offset;
+            let args_at = base + offset;
             let Ok((args_va, args_buf, args_off)) = resolve_indirect(b, snap, args_at, len) else {
                 bad(C::IndirectMisses, "the arguments are not known to the card");
                 return;
@@ -321,26 +368,46 @@ impl Side {
                 counted = Some(Range::new(at, 4));
             }
             // The ranges the clamp reads are named: the engine homes them.
-            rec.note_named_as(Range::new(args_at, len), "indirect-args");
+            // Skip redundant `note_named_as` when the exact same 4 KiB page was
+            // already noted on this open list with no intervening barrier/copy/reset.
+            let first_page = args_at >> 12;
+            let last_arg_page = args_at.saturating_add(len.saturating_sub(1)) >> 12;
+            let same_page = rec.is_quiet() && first_page == last_page && last_arg_page == last_page;
+            if !same_page {
+                rec.note_named_as(Range::new(args_at, len), "indirect-args");
+            }
+            let new_page = if first_page == last_arg_page {
+                first_page
+            } else {
+                u64::MAX
+            };
             if let Some(range) = counted {
                 rec.note_named_as(range, "indirect-count");
             }
-            Call {
-                kind,
-                args: args_va,
-                args_buf: (args_buf, args_off),
-                stride,
-                max,
-                count_at,
-                count_buf,
-                title_args: Range::new(args_at, len),
-                title_count: counted,
-                force_clamp: false,
-            }
+            (
+                Call {
+                    kind,
+                    args: args_va,
+                    args_buf: (args_buf, args_off),
+                    stride,
+                    max,
+                    count_at,
+                    count_buf,
+                    title_args: Range::new(args_at, len),
+                    title_count: counted,
+                    force_clamp: false,
+                },
+                arg_key,
+                base,
+                size,
+                new_page,
+            )
         };
+        self.draw_fp.put_arg_buf(arg_key, base, size, new_page);
         count(C::Indirects, 1);
         match kind {
             Indirect::Dispatch | Indirect::DispatchSingle => {
+                self.invalidate_draw_fastpath_why(crate::vklist::InvReason::Work);
                 // (With the recording's own: a shared add a call.)
                 self.pend.dispatches += 1;
                 self.dispatch_as(|rec| call.record(rec, false, None));
@@ -355,6 +422,7 @@ impl Side {
     /// reads only `src.w[0]` (4 bytes) and writes `(min(x, MOST), 1, 1)` into
     /// a 12-byte `VkDrawMeshTasksIndirectCommandEXT` slot.
     pub(crate) fn dispatch_mesh_indirect(&mut self, indirect: u64) {
+        self.invalidate_draw_fastpath();
         if indirect % 4 != 0 {
             bad(C::Unaligned, "DispatchMeshX indirect arguments");
             return;

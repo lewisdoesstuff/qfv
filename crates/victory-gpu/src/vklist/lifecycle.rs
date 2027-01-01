@@ -68,6 +68,8 @@ impl Side {
         self.twin_fresh.clear();
         self.rt_pending = None;
         self.held_clear = None;
+        self.invalidate_draw_fastpath();
+        self.clear_indirect_caches();
         if self.opt && self.holds.capacity() < self.holds_cap {
             self.holds.reserve(self.holds_cap);
         }
@@ -129,6 +131,8 @@ impl Side {
         self.twin_fresh.clear();
         self.rt_pending = None;
         self.held_clear = None;
+        self.invalidate_draw_fastpath();
+        self.clear_indirect_caches();
         // Nor the structures its builds made (a closed recording's went with
         // its `Executable`).
         self.rt = None;
@@ -257,6 +261,7 @@ impl Side {
     /// copies are recorded in title order, and what they make is kept by this
     /// recording until its list has run.
     pub(crate) fn record_rt_op(&mut self, op: crate::vkrt::VkRtOp) {
+        self.invalidate_draw_fastpath();
         // Wave 17A: a build call is kept and joined by the next ones while
         // nothing else is recorded (barriers aside: the batch keeps title
         // order inside, BLASes before the TLASes over them), then recorded
@@ -428,11 +433,15 @@ impl Side {
         self.last_gfx_bind = None;
         self.last_vb_bound = None;
         self.last_ib_bound = None;
+        self.invalidate_draw_fastpath();
+        self.clear_indirect_caches();
         self.begin();
     }
 
     /// `Close`: the recording becomes a `Recorded` (or the list's error).
     pub(crate) fn close(&mut self) {
+        self.invalidate_draw_fastpath();
+        self.clear_indirect_caches();
         crate::desc_ring_hook::flush_tls();
         let _t = RecTimer(1, std::time::Instant::now());
         if barrier_list_fast() && self.only_barriers() {

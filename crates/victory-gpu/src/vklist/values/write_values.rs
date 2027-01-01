@@ -34,6 +34,7 @@ impl Side {
 
     /// A value the card stores after the work before it.
     fn store(&mut self, address: u64, value: u64, wide: bool) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
         if address == 0 {
             return;
         }
@@ -68,6 +69,7 @@ impl Side {
 
     /// The card's timestamp, in ticks, into the 8 bytes at `address`.
     fn stamp(&mut self, address: u64) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
         if address == 0 {
             return;
         }
@@ -91,6 +93,7 @@ impl Side {
     /// `WaitValue` / `WaitValue64`: the segment ends here and the submitter holds
     /// the next until the memory value meets the comparison.
     pub(crate) fn wait_value(&mut self, address: u64, comparison: u32, reference: u64, wide: bool) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
         // Wave 17A: the segment ends here; nothing deferred crosses it.
         self.flush_deferred();
         let Some(Parts { b, snap, rec, .. }) = self.parts() else {

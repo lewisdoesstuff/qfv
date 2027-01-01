@@ -66,6 +66,7 @@ impl Side {
     /// `BeginQuery(heap, type, index)`: the query is reset (outside a pass) and
     /// begun. Pipeline statistics have nothing to run (zeros at the resolve).
     pub(crate) fn query_begin(&mut self, heap: This, kind: u32, index: u32) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
         if kind == STATISTICS {
             // Pipeline statistics: zeros at the resolve.
             return;
@@ -122,6 +123,7 @@ impl Side {
     /// `EndQuery(heap, type, index)`: ends an occlusion query; for a timestamp
     /// query it writes the card's timestamp into the heap.
     pub(crate) fn query_end(&mut self, heap: This, kind: u32, index: u32) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
         let Some(h) = crate::query::vk_heap(heap) else {
             bad(C::NoHeap, "EndQuery");
             return;
@@ -198,6 +200,7 @@ impl Side {
         buffer: This,
         offset: u64,
     ) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
         let Some((base, size)) = crate::resource::buffer_bytes(buffer) else {
             return;
         };

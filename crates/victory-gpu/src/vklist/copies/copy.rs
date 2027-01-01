@@ -12,6 +12,8 @@ impl Side {
         src_offset: u64,
         len: u64,
     ) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
+        self.clear_indirect_caches();
         if let Some(mut o) = self.open() {
             let r = (|| {
                 let to = title_range(dst, dst_offset, len)?;
@@ -24,6 +26,8 @@ impl Side {
 
     /// `CopyMemoryToMemoryX` (L14): both addresses are title memory.
     pub(crate) fn copy_memory(&mut self, dst: u64, src: u64, len: u64) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
+        self.clear_indirect_caches();
         if dst == 0 || src == 0 {
             return;
         }
@@ -35,6 +39,8 @@ impl Side {
     /// `CopyResource` (L09): two buffers (as many bytes as both have) or two
     /// textures (every subresource both have).
     pub(crate) fn copy_resource(&mut self, dst: This, src: This) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
+        self.clear_indirect_caches();
         if let Some(mut o) = self.open() {
             done(o.copy_resource(dst, src), "CopyResource");
         }
@@ -48,6 +54,8 @@ impl Side {
         src: Location,
         source_box: Option<[u32; 6]>,
     ) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
+        self.clear_indirect_caches();
         if let Some(mut o) = self.open() {
             done(
                 o.copy_texture_region(dst, xyz, src, source_box),
@@ -66,6 +74,8 @@ impl Side {
         src_sub: u32,
         _format: u32,
     ) {
+        self.invalidate_draw_fastpath_why(super::super::InvReason::Work);
+        self.clear_indirect_caches();
         if let Some(mut o) = self.open() {
             done(
                 o.resolve_subresource(dst, dst_sub, src, src_sub),

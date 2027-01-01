@@ -7,6 +7,9 @@ impl Side {
     /// `SetPipelineState`. The quad mask is whole again after it, which the title counts on: it
     /// sends only a mask that is not.
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        if pipeline as usize != self.pipeline || self.quad_mask != u64::MAX {
+            self.invalidate_draw_fastpath_why(InvReason::Pipe);
+        }
         self.pipeline = pipeline as usize;
         self.quad_mask = u64::MAX;
     }
@@ -14,6 +17,9 @@ impl Side {
     /// List method `0x470`, the console's `OMSetSampleMask` for a quad: sixteen bits for each of its
     /// pixels, from (0, 0) by x, then y. The title fades levels of detail with it.
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
+        if mask != self.quad_mask {
+            self.invalidate_draw_fastpath_why(InvReason::State);
+        }
         self.quad_mask = mask;
         self.pend.quads[QUAD_MASKS] += u64::from(mask != u64::MAX);
     }
@@ -39,6 +45,7 @@ impl Side {
         if self.opt && self.heaps == before {
             return;
         }
+        self.invalidate_draw_fastpath_why(InvReason::State);
         self.heaps_gen = self.heaps_gen.wrapping_add(1);
     }
 
@@ -52,6 +59,24 @@ impl Side {
 
     /// A table or view root ([`put_root`]).
     fn set_plain_root(&mut self, compute: bool, slot: u32, root: Root) {
+        if !compute && self.draw_fp.clean {
+            if self.roots[0].get(slot as usize) == Some(&root) {
+                // Exact same root value: no-op.
+            } else {
+                match &root {
+                    Root::Table(handle) => {
+                        self.draw_fp.on_gfx_table(
+                            self.heap_ranges,
+                            slot,
+                            *handle,
+                            &mut self.pend.draw_fp,
+                        );
+                    }
+                    Root::View(_) => self.draw_fp.on_gfx_view(slot, &mut self.pend.draw_fp),
+                    _ => self.invalidate_draw_fastpath_why(InvReason::State),
+                }
+            }
+        }
         let i = usize::from(compute);
         self.memo_dirty |= 1 << i;
         put_root(
@@ -69,6 +94,15 @@ impl Side {
 
     /// `SetXRoot32BitConstant(s)` ([`put_constants`]).
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        if !compute {
+            self.draw_fp.on_gfx_constants(
+                &self.roots[0],
+                slot,
+                offset,
+                values.len(),
+                &mut self.pend.draw_fp,
+            );
+        }
         let i = usize::from(compute);
         self.memo_dirty |= 1 << i;
         put_constants(
@@ -99,6 +133,9 @@ impl Side {
     /// `IASetPrimitiveTopology`: kept for the draws (the recorder is given
     /// it, as a Vulkan topology, at each draw).
     pub(crate) fn set_topology(&mut self, topology: u32) {
+        if topology != self.topology {
+            self.invalidate_draw_fastpath_why(InvReason::State);
+        }
         self.topology = topology;
     }
 
@@ -119,6 +156,7 @@ impl Side {
 
     /// `RSSetViewports`.
     pub(crate) fn set_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) {
+        self.invalidate_draw_fastpath_why(InvReason::State);
         if let Some(first) = viewports.first() {
             let now = (first.Width.round() as u32, first.Height.round() as u32);
             if now != self.res_viewport {
@@ -145,6 +183,7 @@ impl Side {
 
     /// `RSSetScissorRects`.
     pub(crate) fn set_scissors(&mut self, rects: &[RECT]) {
+        self.invalidate_draw_fastpath_why(InvReason::State);
         // H23: on the stack, as the viewports.
         let mut on_stack = [vk::Rect2D::default(); STATE_ON_STACK];
         let heap: Vec<vk::Rect2D>;
@@ -164,6 +203,7 @@ impl Side {
 
     /// `OMSetBlendFactor` (none given: unchanged).
     pub(crate) fn set_blend_factor(&mut self, factor: Option<&[f32; 4]>) {
+        self.invalidate_draw_fastpath_why(InvReason::State);
         if let (Some(f), Some(rec)) = (factor, self.recorder()) {
             rec.set_blend_factor(*f);
         }
@@ -171,6 +211,7 @@ impl Side {
 
     /// `OMSetStencilRef`.
     pub(crate) fn set_stencil_ref(&mut self, reference: u32) {
+        self.invalidate_draw_fastpath_why(InvReason::State);
         if let Some(rec) = self.recorder() {
             rec.set_stencil_ref(reference);
         }
@@ -178,6 +219,7 @@ impl Side {
 
     /// `OMSetDepthBounds`.
     pub(crate) fn set_depth_bounds(&mut self, min: f32, max: f32) {
+        self.invalidate_draw_fastpath_why(InvReason::State);
         if let Some(rec) = self.recorder() {
             rec.set_depth_bounds(min, max);
         }
@@ -191,11 +233,13 @@ impl Side {
         // H23: the same view set again changes nothing a draw resolves (the
         // address snapshot is the recording's): the generation, and with it
         // the bound index buffer, stay.
-        if self.rec_opt
-            && (old.address, old.size, old.format) == (new.address, new.size, new.format)
-        {
-            self.pend.split[SP_IB_SAME] += 1;
-            return;
+        if (old.address, old.size, old.format) == (new.address, new.size, new.format) {
+            if self.rec_opt {
+                self.pend.split[SP_IB_SAME] += 1;
+                return;
+            }
+        } else {
+            self.invalidate_draw_fastpath_why(InvReason::VbIb);
         }
         self.ib_gen = self.ib_gen.wrapping_add(1);
     }
@@ -213,6 +257,9 @@ impl Side {
             changed |= !same_vertex(slot, v);
             *slot = *v;
             self.vertex_set |= 1 << i;
+        }
+        if changed {
+            self.invalidate_draw_fastpath_why(InvReason::VbIb);
         }
         // H23: as the index buffer's.
         if self.rec_opt && !changed {
@@ -234,6 +281,9 @@ impl Side {
             changed |= !same_vertex(slot, &VertexView::default());
             *slot = VertexView::default();
         }
+        if changed {
+            self.invalidate_draw_fastpath_why(InvReason::VbIb);
+        }
         if self.rec_opt && !changed {
             self.pend.split[SP_VB_SAME] += 1;
             return;
@@ -248,6 +298,7 @@ impl Side {
     /// render to makes the draws into the set skip
     /// (`Skip::UnrenderableTarget`).
     pub(crate) fn set_targets(&mut self, handles: &[u64], depth: u64) {
+        self.invalidate_draw_fastpath_why(InvReason::State);
         self.res_flush();
         // Wave 17A: a twin's writes go back before its texture may be bound;
         // `rt_pending` waits for actual GPU work.

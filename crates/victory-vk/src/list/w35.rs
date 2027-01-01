@@ -66,11 +66,11 @@ pub const MEMO_BYTES: usize = 256;
 /// with the switch off).
 #[derive(Clone)]
 pub struct PushMemo {
-    layout: Option<vk::PipelineLayout>,
+    pub(super) layout: Option<vk::PipelineLayout>,
     /// How many prefix bytes of `self.bytes` are known to match what is
     /// currently on the command buffer for `self.layout`.
-    valid_len: u16,
-    bytes: [u8; MEMO_BYTES],
+    pub(super) valid_len: u16,
+    pub(super) bytes: [u8; MEMO_BYTES],
 }
 
 impl Default for PushMemo {

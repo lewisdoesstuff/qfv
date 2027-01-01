@@ -35,6 +35,10 @@ impl Side {
     /// waited for), each stage's user data and root views, the vertex and
     /// index buffers the draw reads, then the draw.
     pub(crate) fn draw(&mut self, draw: Draw) {
+        let (done, verify_edits) = self.try_draw_fastpath(draw);
+        if done {
+            return;
+        }
         // (With the facts of the pipeline at hand it is asked there.)
         if !self.draw_facts {
             mirror_cbv::check(self.pipeline as This, &self.roots[0], &self.heaps);
@@ -69,6 +73,9 @@ impl Side {
         }
         if self.targets.e5.is_empty() || self.targets.bad {
             self.draw_counted(draw);
+            if let Some((ref view_edits, n_views, ref edits, n)) = verify_edits {
+                self.verify_draw_fastpath(&view_edits[..n_views], &edits[..n]);
+            }
             if let Some((v, i, f, fi)) = fg_plain {
                 self.fg_after_hdr_output(v, i, f, fi);
             }
@@ -764,6 +771,10 @@ impl Side {
                 );
             }
         }
+        let draw_yz_fix = match known {
+            Some(k) => k.mesh_yz_fix,
+            None => false,
+        };
         match draw {
             Draw::Plain {
                 vertices,
@@ -794,6 +805,10 @@ impl Side {
                 call.record(rec, yz_fix, audit)
             }
         }
+        let indexed_ready = !mesh && *last_ib_bound == Some(*ib_gen);
+        let arm_has_table_uavs = known.is_none_or(|k| k.table_uavs);
+        let can_arm = quiet && !rect && faded.is_none();
+        let arm_pipeline = *pipeline;
         split_marks.mark(5);
         // (Wave 12B: with `opt`, the diagnostics below are asked once a
         // draw whether they are on at all, not per target or shader.)
@@ -892,6 +907,19 @@ impl Side {
             say_tables("draw", &ids, shaders_of(), &roots[0], heaps);
         }
         split_marks.mark(6);
+        if can_arm {
+            self.arm_draw_fastpath(
+                arm_pipeline,
+                n_stages,
+                mesh,
+                indexed_ready,
+                draw_yz_fix,
+                arm_has_table_uavs,
+                quiet,
+            );
+        } else {
+            self.invalidate_draw_fastpath();
+        }
     }
 }
 

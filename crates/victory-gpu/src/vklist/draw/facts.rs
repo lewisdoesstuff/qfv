@@ -456,7 +456,11 @@ impl FactsCache {
     /// The plan of stage `i` of `pipeline`, which [`FactsCache::get`] was just
     /// asked for.
     #[inline]
-    pub(super) fn plan(&self, pipeline: usize, i: usize) -> Option<(Stage, &'static StagePlan)> {
+    pub(in crate::vklist) fn plan(
+        &self,
+        pipeline: usize,
+        i: usize,
+    ) -> Option<(Stage, &'static StagePlan)> {
         let e = self.entries.get(self.at)?;
         debug_assert_eq!(e.pipeline, pipeline);
         *e.facts.plans.get(i).filter(|_| e.pipeline == pipeline)?
