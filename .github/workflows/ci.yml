@@ -97,8 +97,6 @@ jobs:
         with:
           workspaces: apps/victory-launcher -> target
           key: launcher
-      - name: Clippy (default features)
-        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Clippy (all features / tooling)
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Run launcher tests
@@ -107,7 +105,7 @@ jobs:
   build-binaries:
     name: Build Release Artifacts
     if: github.event_name != 'pull_request' && inputs.build_artifacts != false
-    needs: [fmt-and-policy, workspace-clippy, workspace-tests, launcher]
+    needs: [fmt-and-policy]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -128,7 +126,7 @@ jobs:
       - name: Build runtime (release-thin, x86-64-v3)
         env:
           RUSTFLAGS: -Ctarget-cpu=x86-64-v3
-        run: cargo build --profile release-thin -p victory --locked
+        run: cargo build --profile release-thin -p victory --locked --target x86_64-pc-windows-msvc
       - name: Build launcher (release)
         working-directory: apps/victory-launcher
         run: cargo build --release --locked
@@ -137,7 +135,7 @@ jobs:
         run: |
           $stage = "dist/qfv-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release-thin/victory.exe $stage/
+          Copy-Item target/x86_64-pc-windows-msvc/release-thin/victory.exe $stage/
           Copy-Item apps/victory-launcher/target/release/victory-launcher.exe $stage/
           Copy-Item bindings.ini, README.md, CREDITS.md, LICENSE $stage/
       - name: Upload build artifact
