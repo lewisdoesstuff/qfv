@@ -598,16 +598,28 @@ impl HelperDrain {
         tests::between_kernel_and_hub();
         let mut min_w = usize::MAX;
         let mut max_w = 0usize;
-        for &pa in &self.ww[..count] {
-            let p0 = pa.saturating_sub(base) / RING_OS_PAGE;
-            let p1 = (p0 + step).min(pages);
-            if p0 < p1 {
-                let w0 = p0 >> 6;
-                let w1 = (p1 - 1) >> 6;
-                min_w = min_w.min(w0);
-                max_w = max_w.max(w1);
-                for p in p0..p1 {
-                    self.dirty[p >> 6] |= 1 << (p & 63);
+        if step == 1 {
+            for &pa in &self.ww[..count] {
+                let p0 = pa.saturating_sub(base) / RING_OS_PAGE;
+                if p0 < pages {
+                    let w = p0 >> 6;
+                    min_w = min_w.min(w);
+                    max_w = max_w.max(w);
+                    self.dirty[w] |= 1u64 << (p0 & 63);
+                }
+            }
+        } else {
+            for &pa in &self.ww[..count] {
+                let p0 = pa.saturating_sub(base) / RING_OS_PAGE;
+                let p1 = (p0 + step).min(pages);
+                if p0 < p1 {
+                    let w0 = p0 >> 6;
+                    let w1 = (p1 - 1) >> 6;
+                    min_w = min_w.min(w0);
+                    max_w = max_w.max(w1);
+                    for p in p0..p1 {
+                        self.dirty[p >> 6] |= 1u64 << (p & 63);
+                    }
                 }
             }
         }
@@ -1095,10 +1107,11 @@ fn ring_ww_min_us() -> u64 {
     })
 }
 
-/// `VICTORY_VK_RING_WW_BURST_US` (default `250` µs; `=0` off): when the
+/// `VICTORY_VK_RING_WW_BURST_US` (default `600` µs; `=0` off): when the
 /// `vk-ring-ww` helper is actively executing a `GetWriteWatch` drain right now,
 /// coalesce overlapping `Early` kicks inside this window instead of queueing a
 /// guaranteed back-to-back second whole-ring syscall before `Release` arrives.
+/// Default 600 µs matches measured drain time (~279 µs) plus scheduler tail.
 /// `Release` always requests a drain covering its exact `need`, so zero pages
 /// can be missed.
 #[cfg(windows)]
@@ -1108,7 +1121,7 @@ fn ring_ww_burst_us() -> u64 {
         std::env::var("VICTORY_VK_RING_WW_BURST_US")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(250)
+            .unwrap_or(600)
     })
 }
 
@@ -1164,16 +1177,25 @@ fn leave_to_next() -> bool {
 }
 
 /// Asks the helper for a drain that covers every stamp up to the sequence
-/// now, unless one asked for since covers `need`. Whether it asked.
+/// now, unless one asked for since covers `need`. When a drain is already
+/// queued and has not started running (`!g.in_flight && g.req > g.done`), it
+/// will read `ring_ww_seq()` after this call and cover `need` automatically,
+/// so no extra `g.req` bump or condvar notify is needed. Whether it asked.
 #[cfg(windows)]
 fn prefetch_request(need: u64) -> bool {
     let mut g = prefetch_lock();
     if g.req_seq >= need {
         return false;
     }
+    let now_seq = victory_vk::submit::ring_ww_seq();
+    if !g.in_flight && g.req > g.done {
+        g.req_seq = g.req_seq.max(now_seq);
+        g.left = false;
+        return false;
+    }
     g.req += 1;
     // Read under the lock: a drain asked for later reads a later sequence.
-    g.req_seq = victory_vk::submit::ring_ww_seq();
+    g.req_seq = now_seq;
     // (What was left is covered too.)
     g.left = false;
     drop(g);
@@ -2710,5 +2732,48 @@ mod tests {
         assert!(!class_c(0x2404, 0x2040_2000));
         assert!(!class_c(0x2004, 0x2000_3000));
         assert!(!class_c(0x2404, 0x2000_2000));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn serial_prefetch_request_skips_bump_when_drain_queued_and_idle() {
+        let _lock = SERIAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let saved = {
+            let g = prefetch_lock();
+            (g.req, g.done, g.req_seq, g.done_seq, g.left, g.in_flight)
+        };
+        let s1 = victory_vk::submit::ring_ww_stamp();
+        let s2 = victory_vk::submit::ring_ww_stamp();
+        {
+            let mut g = prefetch_lock();
+            g.req = 10;
+            g.done = 9;
+            g.req_seq = s1 - 1;
+            g.done_seq = s1 - 1;
+            g.left = true;
+            g.in_flight = false;
+        }
+        // A drain is queued and not yet running: it will read ring_ww_seq()
+        // after this call, so req must not be bumped.
+        assert!(!prefetch_request(s2));
+        {
+            let g = prefetch_lock();
+            assert_eq!(g.req, 10);
+            assert!(g.req_seq >= s2);
+            assert!(!g.left);
+        }
+        // While a drain IS in flight, a newer need must queue the next drain.
+        {
+            let mut g = prefetch_lock();
+            g.in_flight = true;
+            g.req_seq = s1;
+        }
+        let s3 = victory_vk::submit::ring_ww_stamp();
+        assert!(prefetch_request(s3));
+        {
+            let mut g = prefetch_lock();
+            assert_eq!(g.req, 11);
+            (g.req, g.done, g.req_seq, g.done_seq, g.left, g.in_flight) = saved;
+        }
     }
 }

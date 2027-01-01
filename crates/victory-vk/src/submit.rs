@@ -5284,9 +5284,13 @@ impl Submitter {
                     // H29: adjacent submissions to one queue in one call.
                     crate::feed_prio::apply(crate::submit_thread_priority());
                     let regroup = crate::submit_qsub::regroup_on();
-                    crate::submit_qsub::run_regrouped(
+                    let batch_us = crate::submit_qsub::qsub_batch_us();
+                    crate::submit_qsub::run_regrouped_batched(
                         &q,
                         crate::submit_qsub::qsub_coalesce_max(),
+                        batch_us,
+                        |job| !matches!(job, QsubJob::Submit { .. }),
+                        card_far_ahead,
                         QsubJob::joins,
                         |next, over| regroup && QsubJob::passes(next, over),
                         |jobs| {

@@ -128,6 +128,22 @@ pub(crate) fn regroup_on() -> bool {
 /// The most jobs of other queues that one job passes.
 pub(crate) const PASS_MAX: usize = 8;
 
+/// Wave G (`VICTORY_VK_QSUB_BATCH_US`, default `100` µs; `=0` off): when
+/// `card_far_ahead()` is true and no drain waiter or flip is pending, `vk-qsub`
+/// waits up to this long after popping the first job so back-to-back DMA /
+/// graphics / compute submissions from the same release coalesce into fewer
+/// `vkQueueSubmit2` kernel transitions.
+pub(crate) fn qsub_batch_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("VICTORY_VK_QSUB_BATCH_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(100)
+            .min(2_000)
+    })
+}
+
 /// Jobs that passed another queue's (the 10 s line's `passed=`).
 static QSUB_PASSED: AtomicU64 = AtomicU64::new(0);
 
@@ -224,6 +240,9 @@ struct QState<T> {
     done: u64,
     /// Finished jobs that passed one which is not ([`regroup_on`]).
     early: Vec<u64>,
+    /// Threads currently waiting in `drain_at` / `drain_to` (forces any active
+    /// micro-batch window in `pop_run_batched` to flush immediately).
+    drainers: u32,
     stop: bool,
     /// The worker has exited (stopped or panicked): nobody waits on it.
     dead: bool,
@@ -251,6 +270,7 @@ impl<T> QsubQueue<T> {
                 pushed: 0,
                 done: 0,
                 early: Vec::new(),
+                drainers: 0,
                 stop: false,
                 dead: false,
                 failed: false,
@@ -326,9 +346,13 @@ impl<T> QsubQueue<T> {
             return 0;
         }
         let t0 = Instant::now();
+        g.drainers += 1;
+        // Wake vk-qsub immediately if it is sitting in a micro-batch wait.
+        self.cv.notify_all();
         while g.done < g.pushed && !g.dead {
             g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
         }
+        g.drainers = g.drainers.saturating_sub(1);
         drop(g);
         let ns = t0.elapsed().as_nanos() as u64;
         QSUB_DIAG[D_DRAINS].fetch_add(1, Ordering::Relaxed);
@@ -353,9 +377,13 @@ impl<T> QsubQueue<T> {
             return 0;
         }
         let t0 = Instant::now();
+        g.drainers += 1;
+        // Wake vk-qsub immediately if it is sitting in a micro-batch wait.
+        self.cv.notify_all();
         while g.done < seq && !g.dead {
             g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
         }
+        g.drainers = g.drainers.saturating_sub(1);
         drop(g);
         let ns = t0.elapsed().as_nanos() as u64;
         QSUB_DIAG[D_DRAINS].fetch_add(1, Ordering::Relaxed);
@@ -390,6 +418,7 @@ impl<T> QsubQueue<T> {
     /// One that `join` refuses is passed over if every later one taken may go
     /// ahead of it (`pass(later, it)`), else the run ends there. Never waits for
     /// a job beyond the first. `None` once stopped and empty.
+    #[cfg(test)]
     fn pop_run(
         &self,
         max: usize,
@@ -397,9 +426,54 @@ impl<T> QsubQueue<T> {
         pass: &impl Fn(&T, &T) -> bool,
         seqs: &mut Vec<u64>,
     ) -> Option<(Vec<T>, bool)> {
+        self.pop_run_batched(max, 0, &|_| true, &|| false, join, pass, seqs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pop_run_batched(
+        &self,
+        max: usize,
+        batch_us: u64,
+        urgent: &impl Fn(&T) -> bool,
+        allow_batch: &impl Fn() -> bool,
+        join: &impl Fn(&T, &T) -> bool,
+        pass: &impl Fn(&T, &T) -> bool,
+        seqs: &mut Vec<u64>,
+    ) -> Option<(Vec<T>, bool)> {
         seqs.clear();
         let mut g = lock(&self.st);
         loop {
+            if let Some((_, first_ref)) = g.items.front() {
+                if batch_us > 0
+                    && !g.failed
+                    && !g.stop
+                    && g.drainers == 0
+                    && g.items.len() < max
+                    && !urgent(first_ref)
+                    && allow_batch()
+                {
+                    let deadline = Instant::now() + std::time::Duration::from_micros(batch_us);
+                    while !g.failed
+                        && !g.stop
+                        && g.drainers == 0
+                        && g.items.len() < max
+                        && !g.items.iter().any(|(_, j)| urgent(j))
+                    {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        let (next_g, timeout) = self
+                            .cv
+                            .wait_timeout(g, left)
+                            .unwrap_or_else(|p| p.into_inner());
+                        g = next_g;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                }
+            }
             if let Some((seq, first)) = g.items.pop_front() {
                 // The run goes to the submitter whole: room at once for all
                 // that it can take.
@@ -506,9 +580,28 @@ pub(crate) fn run_coalesced<T>(
 
 /// [`run_coalesced`] with jobs that `pass` others ([`regroup_on`]):
 /// `pass(a, b)` says whether `a`, queued behind `b`, may go ahead of it.
+#[cfg(test)]
 pub(crate) fn run_regrouped<T>(
     q: &QsubQueue<T>,
     max: usize,
+    join: impl Fn(&T, &T) -> bool,
+    pass: impl Fn(&T, &T) -> bool,
+    submit_many: impl FnMut(Vec<T>) -> Result<(), String>,
+) {
+    run_regrouped_batched(q, max, 0, |_| true, || false, join, pass, submit_many)
+}
+
+/// [`run_regrouped`] with an optional micro-batch coalesce window (`batch_us`,
+/// [`qsub_batch_us`]). The window is skipped immediately whenever `urgent(job)`
+/// is true (flips/binds), a `drain()`/`drain_to()` waiter is waiting, or
+/// `allow_batch()` is false (`!card_far_ahead()`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_regrouped_batched<T>(
+    q: &QsubQueue<T>,
+    max: usize,
+    batch_us: u64,
+    urgent: impl Fn(&T) -> bool,
+    allow_batch: impl Fn() -> bool,
     join: impl Fn(&T, &T) -> bool,
     pass: impl Fn(&T, &T) -> bool,
     mut submit_many: impl FnMut(Vec<T>) -> Result<(), String>,
@@ -522,7 +615,15 @@ pub(crate) fn run_regrouped<T>(
     let _dead = Dead(q);
     let max = max.max(1);
     let mut seqs = Vec::with_capacity(max.min(COALESCE_MAX));
-    while let Some((jobs, failed)) = q.pop_run(max, &join, &pass, &mut seqs) {
+    while let Some((jobs, failed)) = q.pop_run_batched(
+        max,
+        batch_us,
+        &urgent,
+        &allow_batch,
+        &join,
+        &pass,
+        &mut seqs,
+    ) {
         let n = jobs.len() as u64;
         if failed {
             drop(jobs);
@@ -933,5 +1034,85 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), vec![1, 2, 3, 4]);
         assert_eq!(q.backlog(), 0);
         assert_eq!(q.take_failed(), None, "a clean stop parks nothing");
+    }
+
+    // Wave G: jobs pushed within `batch_us` coalesce into one run when
+    // `allow_batch()` is true, preserving exact FIFO order.
+    #[test]
+    fn vk_cpu_qsub_batch_coalesces_within_window() {
+        let q = Arc::new(QsubQueue::<(u8, u64)>::new());
+        let runs = Arc::new(Mutex::new(Vec::<Vec<u64>>::new()));
+        let w = {
+            let (q, runs) = (q.clone(), runs.clone());
+            std::thread::spawn(move || {
+                run_regrouped_batched(
+                    &q,
+                    COALESCE_MAX,
+                    50_000, // 50 ms generous test window
+                    |j| j.0 == 9,
+                    || true,
+                    |a, b| a.0 == b.0,
+                    |_, _| false,
+                    |jobs| {
+                        runs.lock()
+                            .unwrap()
+                            .push(jobs.iter().map(|j| j.1).collect());
+                        Ok(())
+                    },
+                );
+            })
+        };
+        q.push((0, 1));
+        std::thread::sleep(Duration::from_millis(5));
+        q.push((0, 2));
+        q.push((0, 3));
+        q.drain();
+        assert_eq!(*runs.lock().unwrap(), vec![vec![1, 2, 3]]);
+        q.stop();
+        w.join().unwrap();
+    }
+
+    // Wave G: an urgent job (flip) or a drain wakes the micro-batch window
+    // immediately instead of sleeping out the full window.
+    #[test]
+    fn vk_cpu_qsub_batch_wakes_immediately_on_urgent_and_drain() {
+        let q = Arc::new(QsubQueue::<(u8, u64)>::new());
+        let w = {
+            let q = q.clone();
+            std::thread::spawn(move || {
+                run_regrouped_batched(
+                    &q,
+                    COALESCE_MAX,
+                    500_000, // 500 ms so a missed wakeup would be unmistakable
+                    |j| j.0 == 9,
+                    || true,
+                    |a, b| a.0 == b.0,
+                    |_, _| false,
+                    |_| Ok(()),
+                );
+            })
+        };
+        let t0 = Instant::now();
+        q.push((0, 1));
+        std::thread::sleep(Duration::from_millis(5));
+        q.push((9, 2)); // urgent flip
+        q.wait_seq(2, Duration::from_secs(2));
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "urgent job waited for batch window: {:?}",
+            t0.elapsed()
+        );
+
+        let t1 = Instant::now();
+        q.push((0, 3));
+        std::thread::sleep(Duration::from_millis(5));
+        q.drain();
+        assert!(
+            t1.elapsed() < Duration::from_millis(200),
+            "drain waited for batch window: {:?}",
+            t1.elapsed()
+        );
+        q.stop();
+        w.join().unwrap();
     }
 }

@@ -1347,6 +1347,8 @@ pub struct CmdArena {
     rt_pool: Option<vk::CommandPool>,
     rt_bufs: Vec<vk::CommandBuffer>,
     rt_used: usize,
+    /// Wave G: true when `rt_pool` kept memory from a prior non-RELEASE reset.
+    rt_has_res: bool,
 }
 
 /// One buffer of set-2 records (D3): bump-allocated, aligned to
@@ -1437,6 +1439,7 @@ impl CmdArena {
             rt_pool: None,
             rt_bufs: Vec::new(),
             rt_used: 0,
+            rt_has_res: false,
         }
     }
 
@@ -1981,6 +1984,9 @@ struct Resets {
     /// Arenas the thread holds between `dirty` and `free` (changed under
     /// `dirty`'s lock going out and `free`'s coming back).
     inflight: AtomicUsize,
+    /// Wave G: set when a checkout observes `free` empty so `Resets::run` drops
+    /// back to batch size 1 for instant handoff.
+    free_empty: std::sync::atomic::AtomicBool,
     stop: std::sync::atomic::AtomicBool,
     /// `VICTORY_VK_CMD_POOL` (T1.3).
     mode: CmdPoolMode,
@@ -2056,8 +2062,18 @@ impl Resets {
         }
         reset.map_err(|r| Error::vk("vkResetCommandPool", r))?;
         if let Some(p) = a.rt_pool {
-            // SAFETY: same retirement guarantee as `a.pool`.
-            let _ = unsafe { d.reset_command_pool(p, flags) };
+            let skip_empty = {
+                static ON: OnceLock<bool> = OnceLock::new();
+                *ON.get_or_init(|| {
+                    std::env::var("VICTORY_VK_SKIP_EMPTY_RT_RESET")
+                        .map_or(true, |v| v.trim() != "0")
+                })
+            };
+            if should_reset_rt_pool(skip_empty, a.rt_used, a.rt_has_res, release) {
+                // SAFETY: same retirement guarantee as `a.pool`.
+                let _ = unsafe { d.reset_command_pool(p, flags) };
+                a.rt_has_res = !release;
+            }
         }
         a.used = 0;
         a.ts_used = 0;
@@ -2072,42 +2088,89 @@ impl Resets {
     }
 
     /// The reset thread: resets `dirty` arenas into `free` until stopped.
+    /// Wave G: drains up to `VICTORY_VK_ARENA_RESET_BATCH` (default 8) arenas
+    /// per lock pair when `free` is not empty, dropping to 1 whenever a
+    /// checkout saw `free` empty.
     fn run(&self) {
+        let max_batch = arena_reset_batch();
+        let mut batch = Vec::with_capacity(max_batch);
+        let mut ready_batch = Vec::with_capacity(max_batch);
         loop {
             // It holds the driver's locks (and `free`'s) that recordings want.
             crate::feed_prio::apply_shared(crate::feed_prio::NORMAL);
-            let mut a = {
+            batch.clear();
+            {
                 let mut dirty = lock(&self.dirty);
                 loop {
                     if self.stop.load(Ordering::Acquire) {
                         return;
                     }
-                    if let Some(a) = dirty.pop() {
+                    if !dirty.is_empty() {
+                        let want = if self.free_empty.load(Ordering::Relaxed) {
+                            1
+                        } else {
+                            max_batch.min(dirty.len())
+                        };
+                        for _ in 0..want {
+                            if let Some(a) = dirty.pop() {
+                                batch.push(a);
+                            }
+                        }
                         self.trim.waiting(dirty.len());
-                        self.inflight.fetch_add(1, Ordering::Relaxed);
-                        break a;
+                        self.inflight.fetch_add(batch.len(), Ordering::Relaxed);
+                        break;
                     }
                     self.trim.sleeps(true);
                     dirty = self.wake.wait(dirty).unwrap_or_else(|p| p.into_inner());
                     self.trim.sleeps(false);
                 }
-            };
-            if let Err(e) = self.reset(&mut a) {
-                static SAID: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !SAID.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(error = %e, "vk: an arena reset failed on the reset thread (the checkout tries again)");
-                }
             }
-            self.by_thread.fetch_add(1, Ordering::Relaxed);
+            ready_batch.clear();
+            for mut a in batch.drain(..) {
+                if let Err(e) = self.reset(&mut a) {
+                    static SAID: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(error = %e, "vk: an arena reset failed on the reset thread (the checkout tries again)");
+                    }
+                }
+                ready_batch.push(a);
+            }
+            let n = ready_batch.len();
+            self.by_thread.fetch_add(n as u64, Ordering::Relaxed);
             let mut free = lock(&self.free);
-            free.push(a);
+            free.append(&mut ready_batch);
+            self.free_empty.store(false, Ordering::Relaxed);
             self.trim.ready(free.len());
-            self.inflight.fetch_sub(1, Ordering::Relaxed);
+            self.inflight.fetch_sub(n, Ordering::Relaxed);
             drop(free);
             self.ready.notify_all();
         }
     }
+}
+
+/// Wave G: whether `rt_pool` needs a `vkResetCommandPool` call on reset.
+#[inline]
+fn should_reset_rt_pool(skip_empty: bool, rt_used: usize, rt_has_res: bool, release: bool) -> bool {
+    !skip_empty || rt_used > 0 || (release && rt_has_res)
+}
+
+/// Wave G (`VICTORY_VK_ARENA_RESET_BATCH`, default `8`; `=1` off): max dirty
+/// arenas drained per lock pair on `vk-arena-reset`.
+fn arena_reset_batch() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        parse_arena_reset_batch(
+            std::env::var("VICTORY_VK_ARENA_RESET_BATCH")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_arena_reset_batch(v: Option<&str>) -> usize {
+    v.and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(8, |n| n.clamp(1, 32))
 }
 
 /// A pool's reset thread, made at the first [`CmdArenaPool::give_back`];
@@ -2233,6 +2296,7 @@ impl CmdArenaPool {
                     trim: arena_wake::Wake::from_env(),
                     ready: std::sync::Condvar::new(),
                     inflight: AtomicUsize::new(0),
+                    free_empty: std::sync::atomic::AtomicBool::new(false),
                     stop: std::sync::atomic::AtomicBool::new(false),
                     mode: CmdPoolMode::from_env(),
                     release_resets: AtomicU64::new(0),
@@ -2411,9 +2475,13 @@ impl CmdArenaPool {
             let mut free = lock(&rs.free);
             loop {
                 if let Some(a) = free.pop() {
+                    if free.is_empty() {
+                        rs.free_empty.store(true, Ordering::Relaxed);
+                    }
                     rs.trim.ready(free.len());
                     break Some(a);
                 }
+                rs.free_empty.store(true, Ordering::Relaxed);
                 let mut dirty = lock(&rs.dirty);
                 if let Some(a) = dirty.pop() {
                     rs.trim.waiting(dirty.len());
@@ -2543,6 +2611,7 @@ impl CmdArenaPool {
             rt_pool: None,
             rt_bufs: Vec::new(),
             rt_used: 0,
+            rt_has_res: false,
         })
     }
 
@@ -10917,6 +10986,29 @@ mod tests {
         dev.free(&vals);
         w.end(dev);
         k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_cpu_wave_g_rt_pool_reset_and_batch_rules() {
+        // Empty rt_pool with no kept resources skips vkResetCommandPool.
+        assert!(!should_reset_rt_pool(true, 0, false, false));
+        assert!(!should_reset_rt_pool(true, 0, false, true));
+        // Empty rt_pool with kept resources resets only when releasing.
+        assert!(!should_reset_rt_pool(true, 0, true, false));
+        assert!(should_reset_rt_pool(true, 0, true, true));
+        // Used rt_pool always resets.
+        assert!(should_reset_rt_pool(true, 1, false, false));
+        assert!(should_reset_rt_pool(true, 2, true, true));
+        // Escape hatch disables skipping.
+        assert!(should_reset_rt_pool(false, 0, false, false));
+
+        // Batch parser defaults to 8 and clamps to [1, 32].
+        assert_eq!(parse_arena_reset_batch(None), 8);
+        assert_eq!(parse_arena_reset_batch(Some("0")), 1);
+        assert_eq!(parse_arena_reset_batch(Some("1")), 1);
+        assert_eq!(parse_arena_reset_batch(Some("12")), 12);
+        assert_eq!(parse_arena_reset_batch(Some("99")), 32);
+        assert_eq!(parse_arena_reset_batch(Some("bad")), 8);
     }
 }
 
