@@ -777,8 +777,142 @@ fn every_peng_cpu_site_matches_retail_title() {
                 &frustum_stlf_fix::SITE_BYTES,
             )
             .expect("frustum_stlf_fix site");
+
+            // Wave M title-binary CPU patches (5RT + Worker)
+            patch::check_bytes(
+                base,
+                size,
+                bone_prefetch::PARENT_PF_RVA,
+                &bone_prefetch::PARENT_PF_ORIGINAL,
+            )
+            .expect("bone_prefetch parent pf");
+            patch::check_bytes(
+                base,
+                size,
+                bone_prefetch::STLF2_RVA,
+                &bone_prefetch::STLF2_ORIGINAL,
+            )
+            .expect("bone_prefetch stlf2");
+            patch::check_bytes(
+                base,
+                size,
+                bone_prefetch::STLF2_GUARD_RVA,
+                &bone_prefetch::STLF2_GUARD_ORIGINAL,
+            )
+            .expect("bone_prefetch stlf2 guard");
+            patch::check_bytes(base, size, vhaddps_clamp::S1_RVA, &vhaddps_clamp::S1_BYTES)
+                .expect("vhaddps_clamp s1");
+            patch::check_bytes(base, size, vhaddps_clamp::S2_RVA, &vhaddps_clamp::S2_BYTES)
+                .expect("vhaddps_clamp s2");
+            patch::check_bytes(
+                base,
+                size,
+                vhaddps_clamp::CLAMP_RVA,
+                &vhaddps_clamp::CLAMP_BYTES,
+            )
+            .expect("vhaddps_clamp clamp");
+            patch::check_bytes(base, size, vhaddps_clamp::S3_RVA, &vhaddps_clamp::S3_BYTES)
+                .expect("vhaddps_clamp s3");
+            patch::check_bytes(
+                base,
+                size,
+                shrink_wrap_slot::FN_RVA,
+                &shrink_wrap_slot::FN_ENTRY_BYTES,
+            )
+            .expect("shrink_wrap_slot entry");
+            patch::check_bytes(
+                base,
+                size,
+                bit_scan_tzcnt::SITE_RVA,
+                &bit_scan_tzcnt::SITE_BYTES,
+            )
+            .expect("bit_scan_tzcnt site");
+            patch::check_bytes(
+                base,
+                size,
+                div_pow2_fast::CTX_RVA,
+                &div_pow2_fast::CTX_BYTES,
+            )
+            .expect("div_pow2_fast ctx");
+            patch::check_bytes(
+                base,
+                size,
+                div_pow2_fast::SITE_RVA,
+                &div_pow2_fast::SITE_BYTES,
+            )
+            .expect("div_pow2_fast site");
         }
     }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn wave_m_switches_and_branch_targets_match() {
+    let all_on = Enabled::from_lookup(|_| None).unwrap();
+    assert!(all_on.vhaddps_clamp);
+    assert!(all_on.shrink_wrap_slot);
+    assert!(all_on.bit_scan_tzcnt);
+    assert!(all_on.div_pow2_fast);
+
+    for (var, check) in [
+        (
+            "VICTORY_PENG_VHADDPS_CLAMP",
+            (|e: &Enabled| !e.vhaddps_clamp && e.shrink_wrap_slot) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_SHRINK_WRAP_SLOT",
+            (|e: &Enabled| !e.shrink_wrap_slot && e.bit_scan_tzcnt) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_BIT_SCAN_TZCNT",
+            (|e: &Enabled| !e.bit_scan_tzcnt && e.div_pow2_fast) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_DIV_POW2_FAST",
+            (|e: &Enabled| !e.div_pow2_fast && e.vhaddps_clamp) as fn(&Enabled) -> bool,
+        ),
+    ] {
+        let e = Enabled::from_lookup(|k| (k == var).then(|| "0".to_string())).unwrap();
+        assert!(check(&e), "{var}=0 did not isolate its switch");
+    }
+
+    // rt_prefetch extended RS_CALL_STUB_PREFIX double-deref null guards land at end (24).
+    let rs = &rt_prefetch::RS_CALL_STUB_PREFIX;
+    assert_eq!(rs[7], 0x74);
+    assert_eq!(9 + rs[8] as usize, rs.len());
+    assert_eq!(rs[18], 0x74);
+    assert_eq!(20 + rs[19] as usize, rs.len());
+
+    // rt_prefetch extended RT_STUB_PREFIX guards & jmp to .done (73).
+    let rt = &rt_prefetch::RT_STUB_PREFIX;
+    assert_eq!(rt[15], 0x74);
+    assert_eq!(17 + rt[16] as usize, 23); // je .rdi_null
+    assert_eq!(rt[21], 0xEB);
+    assert_eq!(23 + rt[22] as usize, 73); // jmp .done
+    assert_eq!(rt[36], 0x73);
+    assert_eq!(38 + rt[37] as usize, 73); // jae .done
+    assert_eq!(rt[45], 0x74);
+    assert_eq!(47 + rt[46] as usize, 73); // je .done
+    assert_eq!(rt[68], 0x74);
+    assert_eq!(70 + rt[69] as usize, 73); // je .done
+    assert_eq!(&rt[73..], &[0x42, 0x0F, 0xB7, 0x04, 0x60]);
+
+    // bit_scan_tzcnt branch target checks inside 90B stub.
+    let bs = &bit_scan_tzcnt::STUB_PREFIX;
+    assert_eq!(21 + bs[20] as usize, 76); // je .zero
+    assert_eq!(26 + bs[25] as usize, 90); // je .done
+    assert_eq!(36 + bs[35] as usize, 90); // jae .done
+    assert_eq!(51 + bs[50] as usize, 70); // jae .clear
+    assert_eq!((70i32 + (bs[69] as i8) as i32) as usize, 21); // jmp .loop
+    assert_eq!((76i32 + (bs[75] as i8) as i32) as usize, 21); // jmp .loop
+    assert_eq!(84 + bs[83] as usize, 90); // je .done
+    assert_eq!((90i32 + (bs[89] as i8) as i32) as usize, 41); // jmp .body
+
+    // div_pow2_fast branch targets inside 34B stub.
+    let dv = &div_pow2_fast::STUB_PREFIX;
+    assert_eq!(5 + dv[4] as usize, 29); // je .slow
+    assert_eq!(14 + dv[13] as usize, 29); // jne .slow
+    assert_eq!(29 + dv[28] as usize, 34); // jmp .done
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

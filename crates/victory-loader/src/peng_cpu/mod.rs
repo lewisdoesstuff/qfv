@@ -89,6 +89,14 @@
 //!   early-out + pointer prefetch for `0x000792D0` out.
 //! - `VICTORY_PENG_FRUSTUM_STLF_FIX=0` leaves the in-place STLF reload fix at
 //!   `0x04E944EF` inside `0x04E94350` out.
+//! - `VICTORY_PENG_VHADDPS_CLAMP=0` leaves the `vhaddps` replacement and
+//!   branchless `clamp(t, 0.0, 1.0)` inside `0x04D9C460` out.
+//! - `VICTORY_PENG_SHRINK_WRAP_SLOT=0` leaves the shrink-wrapped null fast path
+//!   for 5RT leaf `0x00004430` out.
+//! - `VICTORY_PENG_BIT_SCAN_TZCNT=0` leaves the `tzcnt`/`blsr` bit-scan loop
+//!   replacement inside 5RT `0x04E93BD0` out.
+//! - `VICTORY_PENG_DIV_POW2_FAST=0` leaves the power-of-2 fast path for
+//!   `div r9` inside 5RT `0x04D9DCE0` out.
 //!
 //! Existing `spin_fixes` (`+0x4B40` TTAS lock, `+0x4D9_DA60` MPMC pop pause) live
 //! in `crate::spin_fixes` and are NOT duplicated here.
@@ -99,6 +107,8 @@ pub mod aabb_prefetch;
 pub mod audio_iir;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod biquad_iir;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod bit_scan_tzcnt;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod bone_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -115,6 +125,8 @@ pub mod dead_shift_hoist;
 pub mod dead_ymm_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod dependencies;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod div_pow2_fast;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod dot_search;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -153,6 +165,8 @@ pub mod rt_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod shrink_wrap_leaf;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod shrink_wrap_slot;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod shrink_wrap_sphere_grid;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod shrink_wrap_xmm;
@@ -165,6 +179,8 @@ pub mod sse_loop_avx2;
 pub mod stream;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod tls_hoist;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod vhaddps_clamp;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod vis_lock_or;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -242,6 +258,10 @@ pub struct Enabled {
     pub shrink_wrap_sphere_grid: bool,
     pub entity_flag_early_out: bool,
     pub frustum_stlf_fix: bool,
+    pub vhaddps_clamp: bool,
+    pub shrink_wrap_slot: bool,
+    pub bit_scan_tzcnt: bool,
+    pub div_pow2_fast: bool,
 }
 
 impl Enabled {
@@ -312,6 +332,10 @@ impl Enabled {
                 true,
             ),
             frustum_stlf_fix: switch_on_lookup(&lookup, "VICTORY_PENG_FRUSTUM_STLF_FIX", true),
+            vhaddps_clamp: switch_on_lookup(&lookup, "VICTORY_PENG_VHADDPS_CLAMP", true),
+            shrink_wrap_slot: switch_on_lookup(&lookup, "VICTORY_PENG_SHRINK_WRAP_SLOT", true),
+            bit_scan_tzcnt: switch_on_lookup(&lookup, "VICTORY_PENG_BIT_SCAN_TZCNT", true),
+            div_pow2_fast: switch_on_lookup(&lookup, "VICTORY_PENG_DIV_POW2_FAST", true),
         })
     }
 }
@@ -632,7 +656,7 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
             }
         }
         if enabled.bone_prefetch {
-            match bone_prefetch::install(base, size) {
+            match bone_prefetch::install(base, size, &mut arena) {
                 Ok(()) => installed.push("bone_prefetch"),
                 Err(why) => {
                     tracing::warn!(why, "peng_cpu bone_prefetch: skipped");
@@ -736,6 +760,42 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "peng_cpu frustum_stlf_fix: skipped");
                     skipped.push("frustum_stlf_fix");
+                }
+            }
+        }
+        if enabled.vhaddps_clamp {
+            match vhaddps_clamp::install(base, size, &mut arena) {
+                Ok(()) => installed.push("vhaddps_clamp"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu vhaddps_clamp: skipped");
+                    skipped.push("vhaddps_clamp");
+                }
+            }
+        }
+        if enabled.shrink_wrap_slot {
+            match shrink_wrap_slot::install(base, size, &mut arena) {
+                Ok(()) => installed.push("shrink_wrap_slot"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu shrink_wrap_slot: skipped");
+                    skipped.push("shrink_wrap_slot");
+                }
+            }
+        }
+        if enabled.bit_scan_tzcnt {
+            match bit_scan_tzcnt::install(base, size, &mut arena) {
+                Ok(()) => installed.push("bit_scan_tzcnt"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu bit_scan_tzcnt: skipped");
+                    skipped.push("bit_scan_tzcnt");
+                }
+            }
+        }
+        if enabled.div_pow2_fast {
+            match div_pow2_fast::install(base, size, &mut arena) {
+                Ok(()) => installed.push("div_pow2_fast"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu div_pow2_fast: skipped");
+                    skipped.push("div_pow2_fast");
                 }
             }
         }
