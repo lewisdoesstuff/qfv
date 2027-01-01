@@ -183,7 +183,10 @@ fn fields(before: &Looks, b: &Look, after: &Looks, a: &Look, out: &mut Vec<&'sta
             differ! { out, b, a; "kind-9-place" => (index); "kind-9-place-list" => (second); "kind-9-place-rows" => (rows); }
         }
     }
-    differ! { out, b, a; "strands-merged" => (merged); "merged-body" => (body); }
+    differ! { out, b, a; "strands-merged" => (merged); }
+    if before.body_of(b) != after.body_of(a) {
+        once(out, "merged-body");
+    }
     let (sb, sa) = (before.strands_of(b), after.strands_of(a));
     if sb.len() != sa.len() {
         once(out, "strands-count");

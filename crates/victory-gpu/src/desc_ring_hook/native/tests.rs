@@ -362,6 +362,10 @@ fn plain_title(w: &World) -> Title {
         // (No upload memory with another name.)
         uploads: at + VARIABLES + 8,
         uploads_cached: [const { AtomicUsize::new(0) }; 3],
+        pool: 0,
+        pool_cached: [const { AtomicUsize::new(0) }; 3],
+        allow_inline_alloc: false,
+        allow_inline_hold: false,
         device: at + VARIABLES,
         device_ours: AtomicUsize::new(0),
         srv: FixedSrv::new(CONSOLE),
@@ -664,6 +668,404 @@ fn the_switch_is_on_unless_told_otherwise() {
     assert_eq!(asked(Some("0")), Mode::Original);
     assert_eq!(asked(Some("off")), Mode::Original);
     assert_eq!(asked(Some(" verify ")), Mode::Verify);
+}
+
+// ---- inline ALLOCATE / HOLD fast paths and fallbacks -----------------------------
+
+std::thread_local! {
+    /// Synthetic pool state for the inline-refresh tests:
+    /// `(pool_base, records_base, block_size, fresh_top, alloc_calls, hold_calls)`.
+    static MOCK_POOL: std::cell::Cell<(usize, usize, u32, usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0, 0, 0, 0)) };
+}
+
+extern "system" fn mock_allocate(context: usize, size: usize, align: u32) -> usize {
+    let (pool_base, records_base, block_size, fresh_top, alloc_calls, hold_calls) = MOCK_POOL.get();
+    MOCK_POOL.set((
+        pool_base,
+        records_base,
+        block_size,
+        fresh_top,
+        alloc_calls + 1,
+        hold_calls,
+    ));
+    let part = context + PART;
+    let mask = (align - 1) as usize;
+    // SAFETY: a `World`'s context and pool records.
+    unsafe {
+        let try_one = || {
+            let top: usize = get(part + BUMP_TOP);
+            let rest: u32 = get(part + BUMP_REST);
+            let at =
+                (top.wrapping_sub(pool_base.wrapping_add(size)) & !mask).wrapping_add(pool_base);
+            let taken = (top as u32).wrapping_sub(at as u32);
+            let (new_rest, borrow) = rest.overflowing_sub(taken);
+            if !borrow && at != 0 {
+                put(part + BUMP_TOP, at);
+                put(part + BUMP_REST, new_rest);
+                Some(at)
+            } else {
+                None
+            }
+        };
+        let upload = match try_one() {
+            Some(at) => at,
+            None => {
+                // Fresh block fallback (matches the title's slow path after
+                // taking a new pool page).
+                put(part + BUMP_TOP, fresh_top);
+                put(part + BUMP_REST, block_size);
+                try_one().expect("fresh block fits allocation")
+            }
+        };
+        inc_block_ref(upload, pool_base, records_base, block_size);
+        upload
+    }
+}
+
+extern "system" fn mock_hold(context: usize, slot: usize, upload: usize, wait: u32) {
+    assert_eq!(wait, 0);
+    let (pool_base, records_base, block_size, fresh_top, alloc_calls, hold_calls) = MOCK_POOL.get();
+    MOCK_POOL.set((
+        pool_base,
+        records_base,
+        block_size,
+        fresh_top,
+        alloc_calls,
+        hold_calls + 1,
+    ));
+    // SAFETY: a `World`'s context, block records, and free-list buffer.
+    unsafe {
+        let held_at = context + HELD + slot * 8;
+        let old: usize = get(held_at);
+        if old != 0 {
+            let rec =
+                records_base + block_index(old, pool_base, block_size) as usize * BLOCK_RECORD_SIZE;
+            let next = get::<u32>(rec + BLOCK_RECORD_REFCNT).wrapping_sub(1);
+            put(rec + BLOCK_RECORD_REFCNT, next);
+            if next == 0 {
+                put(rec + 0x40, 0u64);
+                let tail: usize = get(context + 0x1_2200);
+                put(tail, rec);
+                put(context + 0x1_2200, rec + 0x38);
+                let retired: u32 = get(context + 0x1_2208);
+                put(context + 0x1_2208, retired.wrapping_add(1));
+            }
+        }
+        put(held_at, upload);
+    }
+}
+
+/// Builds a [`Title`] wired to `mock_allocate` / `mock_hold` and synthetic pool
+/// globals in `w`'s shared memory.
+fn mock_pool_title(
+    w: &World,
+    block_size: u32,
+    publish_globals: bool,
+    allow_inline_alloc: bool,
+    allow_inline_hold: bool,
+) -> Title {
+    let at = w.mem.at;
+    let pool_globals = at + VARIABLES + 0x40;
+    // SAFETY: `VARIABLES + 0x40..0x60` lies inside `SHARED` before `BLOCK_RECORDS`.
+    unsafe {
+        put(pool_globals, if publish_globals { w.pool() } else { 0 });
+        put(
+            pool_globals + POOL_RECORDS_OFF,
+            if publish_globals {
+                at + BLOCK_RECORDS
+            } else {
+                0
+            },
+        );
+        put(
+            pool_globals + POOL_BLOCK_SIZE_OFF,
+            if publish_globals { block_size } else { 0 },
+        );
+    }
+    Title {
+        allocate: mock_allocate,
+        hold: mock_hold,
+        pool: pool_globals,
+        pool_cached: [const { AtomicUsize::new(0) }; 3],
+        allow_inline_alloc,
+        allow_inline_hold,
+        ..plain_title(w)
+    }
+}
+
+/// Runs `step` once with both inline paths disabled (reference) and once with
+/// `(allow_inline_alloc, allow_inline_hold)`, asserting byte-for-byte identical
+/// memory across the entire [`World`] and returning `(alloc_calls, hold_calls)`
+/// from the candidate run.
+fn check_inline_parity(
+    w: &World,
+    block_size: u32,
+    fresh_block_idx: usize,
+    publish_globals: bool,
+    allow_inline_alloc: bool,
+    allow_inline_hold: bool,
+    step: impl Fn(&Title),
+) -> (usize, usize) {
+    let fresh_top = w.pool() + (fresh_block_idx + 1) * block_size as usize;
+    let before = w.mem.bytes().to_vec();
+
+    // Reference: both inline fast paths off (title's allocate + hold).
+    let ref_title = mock_pool_title(w, block_size, publish_globals, false, false);
+    MOCK_POOL.set((
+        w.pool(),
+        w.mem.at + BLOCK_RECORDS,
+        block_size,
+        fresh_top,
+        0,
+        0,
+    ));
+    step(&ref_title);
+    let expected = w.mem.bytes().to_vec();
+
+    // Restore and run candidate.
+    w.mem.bytes().copy_from_slice(&before);
+    let cand_title = mock_pool_title(
+        w,
+        block_size,
+        publish_globals,
+        allow_inline_alloc,
+        allow_inline_hold,
+    );
+    MOCK_POOL.set((
+        w.pool(),
+        w.mem.at + BLOCK_RECORDS,
+        block_size,
+        fresh_top,
+        0,
+        0,
+    ));
+    step(&cand_title);
+    let got = w.mem.bytes();
+    if got != &expected[..] {
+        let diff = got.iter().zip(&expected).position(|(a, b)| a != b).unwrap();
+        panic!(
+            "inline ({allow_inline_alloc}, {allow_inline_hold}) differed from reference at {diff:#x}"
+        );
+    }
+    let (_, _, _, _, alloc_calls, hold_calls) = MOCK_POOL.get();
+    (alloc_calls, hold_calls)
+}
+
+#[test]
+fn inline_alloc_and_hold_fast_paths_and_fallbacks_match_title() {
+    if !avx() {
+        return;
+    }
+    let w = World::new(1);
+    let c = w.context(0);
+    let part = c + PART;
+    let pool = w.pool();
+    let rec = |idx: usize| w.mem.at + BLOCK_RECORDS + idx * BLOCK_RECORD_SIZE;
+    let refresh_one = |title: &Title, slot: usize, size: u16, src_off: usize| {
+        // SAFETY: `World`'s context and source memory; AVX checked above.
+        unsafe {
+            title.refresh(c, slot, c + SOURCE + src_off, size);
+        }
+    };
+
+    // 1. old == 0: both inline -> zero calls; heap_feed on (allow_inline_alloc=false)
+    //    -> 1 allocate call, 0 hold calls; inline_hold off -> 0 allocate, 1 hold.
+    // SAFETY: `World`'s context memory.
+    unsafe {
+        put(part + BUMP_TOP, pool + 2 * BLOCK);
+        put(part + BUMP_REST, BLOCK as u32);
+        put(c + HELD + 5 * 8, 0usize);
+    }
+    assert_eq!(
+        check_inline_parity(&w, BLOCK as u32, 3, true, true, true, |t| {
+            refresh_one(t, 5, 0x80, 0);
+        }),
+        (0, 0),
+        "old == 0 should elide both allocate and hold"
+    );
+    // SAFETY: `World`'s memory.
+    unsafe {
+        assert_eq!(get::<u32>(rec(1) + BLOCK_RECORD_REFCNT), 41);
+        put(part + BUMP_TOP, pool + 2 * BLOCK);
+        put(part + BUMP_REST, BLOCK as u32);
+        put(c + HELD + 5 * 8, 0usize);
+        put(rec(1) + BLOCK_RECORD_REFCNT, 40u32);
+    }
+    assert_eq!(
+        check_inline_parity(&w, BLOCK as u32, 3, true, false, true, |t| {
+            refresh_one(t, 5, 0x80, 0);
+        }),
+        (1, 0),
+        "heap_feed on must call allocate while still eliding old == 0 hold"
+    );
+    // SAFETY: `World`'s memory.
+    unsafe {
+        put(part + BUMP_TOP, pool + 2 * BLOCK);
+        put(part + BUMP_REST, BLOCK as u32);
+        put(c + HELD + 5 * 8, 0usize);
+        put(rec(1) + BLOCK_RECORD_REFCNT, 40u32);
+    }
+    assert_eq!(
+        check_inline_parity(&w, BLOCK as u32, 3, true, true, false, |t| {
+            refresh_one(t, 5, 0x80, 0);
+        }),
+        (0, 1),
+        "inline_hold off must bump inline and call hold"
+    );
+
+    // 2. old != 0 on the SAME block: both inline -> 0 calls and refcount untouched;
+    //    heap_feed on (allow_inline_alloc=false) -> 1 allocate call (inc), 0 hold
+    //    calls (inline hold STILL decrements so refcount matches).
+    // SAFETY: `World`'s memory.
+    unsafe {
+        put(part + BUMP_TOP, pool + 2 * BLOCK - 0x80);
+        put(part + BUMP_REST, (BLOCK - 0x80) as u32);
+        put(c + HELD + 5 * 8, pool + 2 * BLOCK - 0x80);
+        put(rec(1) + BLOCK_RECORD_REFCNT, 40u32);
+    }
+    assert_eq!(
+        check_inline_parity(&w, BLOCK as u32, 3, true, true, true, |t| {
+            refresh_one(t, 5, 0x80, 0x100);
+        }),
+        (0, 0),
+        "same-block replacement should elide both calls and refcount traffic"
+    );
+    // SAFETY: `World`'s memory.
+    unsafe {
+        assert_eq!(get::<u32>(rec(1) + BLOCK_RECORD_REFCNT), 40);
+        put(part + BUMP_TOP, pool + 2 * BLOCK - 0x80);
+        put(part + BUMP_REST, (BLOCK - 0x80) as u32);
+        put(c + HELD + 5 * 8, pool + 2 * BLOCK - 0x80);
+    }
+    assert_eq!(
+        check_inline_parity(&w, BLOCK as u32, 3, true, false, true, |t| {
+            refresh_one(t, 5, 0x80, 0x100);
+        }),
+        (1, 0),
+        "same-block with heap_feed on must still decrement after title allocate incremented"
+    );
+
+    // 3. old != 0 on a DIFFERENT block with old_ref > 1: both inline -> 0 calls,
+    //    new block +1 and old block -1.
+    // SAFETY: `World`'s memory.
+    unsafe {
+        put(part + BUMP_TOP, pool + 3 * BLOCK);
+        put(part + BUMP_REST, BLOCK as u32);
+        put(c + HELD + 7 * 8, pool + BLOCK + 0x100);
+        put(rec(1) + BLOCK_RECORD_REFCNT, 5u32);
+        put(rec(2) + BLOCK_RECORD_REFCNT, 2u32);
+    }
+    assert_eq!(
+        check_inline_parity(&w, BLOCK as u32, 4, true, true, true, |t| {
+            refresh_one(t, 7, 0x80, 0x200);
+        }),
+        (0, 0),
+        "cross-block with old_ref > 1 should elide both calls"
+    );
+    // SAFETY: `World`'s memory.
+    unsafe {
+        assert_eq!(get::<u32>(rec(1) + BLOCK_RECORD_REFCNT), 4);
+        assert_eq!(get::<u32>(rec(2) + BLOCK_RECORD_REFCNT), 3);
+    }
+
+    // 4. old != 0 on a DIFFERENT block with old_ref == 1: inline alloc succeeds,
+    //    inline hold falls back to title `hold` so the block retires to the free list.
+    // SAFETY: `World`'s memory.
+    unsafe {
+        put(part + BUMP_TOP, pool + 3 * BLOCK);
+        put(part + BUMP_REST, BLOCK as u32);
+        put(c + HELD + 9 * 8, pool + BLOCK + 0x200);
+        put(rec(1) + BLOCK_RECORD_REFCNT, 1u32);
+        put(rec(2) + BLOCK_RECORD_REFCNT, 2u32);
+        put(c + 0x1_2200, c + 0x5_0000);
+        put(c + 0x1_2208, 0u32);
+    }
+    assert_eq!(
+        check_inline_parity(&w, BLOCK as u32, 4, true, true, true, |t| {
+            refresh_one(t, 9, 0x80, 0x300);
+        }),
+        (0, 1),
+        "old_ref == 1 must fall back to title hold to retire the block"
+    );
+    // SAFETY: `World`'s memory.
+    unsafe {
+        assert_eq!(get::<u32>(rec(1) + BLOCK_RECORD_REFCNT), 0);
+        assert_eq!(get::<u32>(rec(2) + BLOCK_RECORD_REFCNT), 3);
+        assert_eq!(get::<u32>(c + 0x1_2208), 1);
+    }
+
+    // 5. Page exhaustion (`rest < taken`): falls back to title `allocate`, then
+    //    inline `hold` still runs on the new upload.
+    // SAFETY: `World`'s memory.
+    unsafe {
+        put(part + BUMP_TOP, pool + 2 * BLOCK + 0x40);
+        put(part + BUMP_REST, 0x40u32);
+        put(c + HELD + 11 * 8, pool + BLOCK + 0x400);
+        put(rec(1) + BLOCK_RECORD_REFCNT, 10u32);
+        put(rec(4) + BLOCK_RECORD_REFCNT, 1u32);
+    }
+    assert_eq!(
+        check_inline_parity(&w, BLOCK as u32, 4, true, true, true, |t| {
+            refresh_one(t, 11, 0x80, 0x400);
+        }),
+        (1, 0),
+        "page exhaustion must fall back to title allocate while inline hold still runs"
+    );
+
+    // 6. Unaligned top (like a fresh page after its 0x18 header) and non-16 sizes.
+    // SAFETY: `World`'s memory.
+    unsafe {
+        put(part + BUMP_TOP, pool + 5 * BLOCK - 0x18);
+        put(part + BUMP_REST, (BLOCK - 0x18) as u32);
+        put(c + HELD + 12 * 8, 0usize);
+        put(rec(4) + BLOCK_RECORD_REFCNT, 3u32);
+    }
+    assert_eq!(
+        check_inline_parity(&w, BLOCK as u32, 6, true, true, true, |t| {
+            refresh_one(t, 12, 17, 0x500);
+            refresh_one(t, 12, 4097, 0x600);
+        }),
+        (0, 0),
+        "unaligned top and odd sizes must match title bump arithmetic bit-for-bit"
+    );
+
+    // 7. Non-power-of-two block size exercises the division fallback in
+    //    `block_index` and `same_block`.
+    const ODD_BLOCK: usize = 0x1_2000;
+    // SAFETY: `World`'s memory.
+    unsafe {
+        put(part + BUMP_TOP, pool + 3 * ODD_BLOCK);
+        put(part + BUMP_REST, ODD_BLOCK as u32);
+        put(c + HELD + 13 * 8, pool + ODD_BLOCK + 0x100);
+        put(rec(1) + BLOCK_RECORD_REFCNT, 8u32);
+        put(rec(2) + BLOCK_RECORD_REFCNT, 3u32);
+    }
+    assert_eq!(
+        check_inline_parity(&w, ODD_BLOCK as u32, 4, true, true, true, |t| {
+            refresh_one(t, 13, 0x80, 0x700);
+            refresh_one(t, 13, 0x80, 0x800);
+        }),
+        (0, 0),
+        "non-power-of-two block_size must match title division bit-for-bit"
+    );
+
+    // 8. Uninitialized pool globals (zeros): falls back cleanly to title functions
+    //    for allocate and for non-zero old hold.
+    // SAFETY: `World`'s memory.
+    unsafe {
+        put(part + BUMP_TOP, pool + 2 * BLOCK);
+        put(part + BUMP_REST, BLOCK as u32);
+        put(c + HELD + 14 * 8, pool + BLOCK + 0x80);
+        put(rec(1) + BLOCK_RECORD_REFCNT, 6u32);
+    }
+    assert_eq!(
+        check_inline_parity(&w, BLOCK as u32, 3, false, true, true, |t| {
+            refresh_one(t, 14, 0x80, 0x900);
+        }),
+        (1, 1),
+        "uninitialized pool globals must fall back to both title functions"
+    );
 }
 
 // ---- how long it takes ----------------------------------------------------------------

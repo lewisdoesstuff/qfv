@@ -1570,8 +1570,8 @@ mod tests {
         let m = machine(6, 2, |_| 0, |_| 0, &[32 * MB]);
         let t = shape(&m, 0);
         assert_eq!(t, topo(12, 6, 6, 1, false, 12));
-        assert_eq!(compute(&t, Pool::Push), 6);
-        assert_eq!(compute(&t, Pool::Sync), 6);
+        assert_eq!(compute(&t, Pool::Push), 4);
+        assert_eq!(compute(&t, Pool::Sync), 4);
         // 4C/8T and 8C/16T (one cache): the kept core is not in the
         // background's 14 on the larger one.
         let m = machine(4, 2, |_| 0, |_| 0, &[8 * MB]);

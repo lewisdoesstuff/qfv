@@ -105,9 +105,9 @@ pub struct Ask {
     pub size: f32,
 }
 
-fn bit<M: Memory>(m: &M, ent: u64, set: (u64, u64), i: u32) -> bool {
-    let bits = m.u64(ent + set.0);
-    bits != 0 && i < m.u32(ent + set.1) && m.u32(bits + u64::from(i >> 5) * 4) >> (i & 31) & 1 != 0
+#[inline(always)]
+fn bit_in<M: Memory>(m: &M, bits: u64, len: u32, i: u32) -> bool {
+    bits != 0 && i < len && m.u32(bits + u64::from(i >> 5) * 4) >> (i & 31) & 1 != 0
 }
 
 /// The strand's three rows as its record holds them now. Something other
@@ -282,11 +282,47 @@ pub fn each<M: Memory, T: Title>(
     // The numbers of the strands' tests are made a batch of strands at a
     // time, before any test of the batch (`lanes`): every strand's, also
     // of those a test below passes over.
-    let reaches = st.body != 0 && m.f32(st.body + at::M_REACH) > 0.0;
+    let m_reach = if st.body != 0 {
+        m.f32(st.body + at::M_REACH)
+    } else {
+        0.0
+    };
+    let reaches = m_reach > 0.0;
+    let body_limit = if reaches {
+        m.f32(s + at::BODY_LIMIT)
+    } else {
+        0.0
+    };
+    let fades = !reaches && flags_33c & 6 != 0;
+    let hidden_bits = m.u64(ent + at::HIDDEN.0);
+    let hidden_len = if hidden_bits != 0 {
+        m.u32(ent + at::HIDDEN.1)
+    } else {
+        0
+    };
+    let tall_bits = if fades { m.u64(ent + at::TALL.0) } else { 0 };
+    let tall_len = if tall_bits != 0 {
+        m.u32(ent + at::TALL.1)
+    } else {
+        0
+    };
+    let big = if fades { m.f32(s + at::BIG) } else { 0.0 };
+    let can_mark_big = fades && m.u8(e.record + at::L_BYTE_F) & 2 != 0;
+    let want_cell = body.is_none() && h.v5a0 as u32 != 0 && e.high_125;
+    let (cell_inverse, cell_count) = if want_cell {
+        (1.0 / m.f32(s + at::CELL), m.u32(s + at::CELLS))
+    } else {
+        (0.0, 0)
+    };
+    let within_limit = sse::max(h.v4f8, if flags & 0x8000 != 0 { h.v580 } else { 0.0 });
+    let far = if e.high_125 { h.v4f0 } else { h.x7 };
+    let near_bits = flags >> 17 & ((1 << 35) - 1);
+    let own_mask = (flags & 0x3FC0 != 0).then_some((flags >> 6) as u8);
+    let marks = body.is_some() && m.u8(s + at::MARKS) == 1;
     let same = Same {
         camera: [camera[0], camera[1], camera[2]],
         width: m.f32(ent + at::WIDTH),
-        fades: !reaches && flags_33c & 6 != 0,
+        fades,
         v338: h.v338,
         v570: h.v570,
         v4f4: h.v4f4,
@@ -312,7 +348,7 @@ pub fn each<M: Memory, T: Title>(
                     (m.f32(r + 0x0C), m.f32(r + 0x1C), m.f32(r + 0x2C));
                 (batch.s0[k], batch.s1[k]) = (m.f32(r + at::S_SIZES.0), m.f32(r + at::S_SIZES.1));
                 if same.fades {
-                    batch.height[k] = if bit(m, ent, at::TALL, i) {
+                    batch.height[k] = if bit_in(m, tall_bits, tall_len, i) {
                         x::unhalf(m.u16(r + at::S_HEIGHT))
                     } else {
                         0.0
@@ -321,7 +357,7 @@ pub fn each<M: Memory, T: Title>(
             }
             form(&same, &mut batch);
         }
-        if bit(m, ent, at::HIDDEN, index) {
+        if bit_in(m, hidden_bits, hidden_len, index) {
             continue;
         }
         // Own parts: of the first 256 only the ones the first pass kept.
@@ -336,9 +372,12 @@ pub fn each<M: Memory, T: Title>(
 
         let mut mask = 0x60u8;
         if reaches {
-            let a = m.f32(st.body + at::M_REACH) * sse::max(1.0, widest);
-            let limit = m.f32(s + at::BODY_LIMIT);
-            let b = if 0.0 < limit && limit < a { limit } else { a };
+            let a = m_reach * sse::max(1.0, widest);
+            let b = if 0.0 < body_limit && body_limit < a {
+                body_limit
+            } else {
+                a
+            };
             let (a2, b2) = (a * a, b * b);
             if flags_2d0 & 8 != 0 && a2 >= d2 {
                 if b2 >= d2 {
@@ -355,27 +394,25 @@ pub fn each<M: Memory, T: Title>(
             if 1.0 > batch.fade[lane] {
                 continue;
             }
-            a11 = size >= m.f32(s + at::BIG) && m.u8(e.record + at::L_BYTE_F) & 2 != 0;
+            a11 = can_mark_big && size >= big;
         }
 
         let mut cell = u32::MAX;
-        if body.is_none() && h.v5a0 as u32 != 0 && e.high_125 {
-            let inverse = 1.0 / m.f32(s + at::CELL);
+        if want_cell {
             let lane = |k: usize| {
                 sse::trunc_i32(sse::round_up(
-                    ((centre[k] - camera[k]) + h.v378[k]) * inverse,
+                    ((centre[k] - camera[k]) + h.v378[k]) * cell_inverse,
                 ))
                 .wrapping_add(h.v348 as i32)
             };
             let i = lane(0).wrapping_mul(h.v5a0 as i32).wrapping_add(lane(1)) as u32;
-            if i < m.u32(s + at::CELLS) {
+            if i < cell_count {
                 cell = i;
             }
         }
 
         if near && body.is_none() {
-            let within = sse::max(h.v4f8, if flags & 0x8000 != 0 { h.v580 } else { 0.0 });
-            if within >= d2 {
+            if within_limit >= d2 {
                 if d2 * reach.v5b0 > size * size {
                     continue;
                 }
@@ -383,14 +420,13 @@ pub fn each<M: Memory, T: Title>(
             }
         }
 
-        let far = if e.high_125 { h.v4f0 } else { h.x7 };
         let bits = if d2 > far {
             if flags_33c & 6 == 0 || far_on != 1 {
                 continue;
             }
             far_mask
         } else {
-            flags >> 17 & ((1 << 35) - 1)
+            near_bits
         };
         if st.width > 0.0 {
             let t = widest * st.width;
@@ -416,11 +452,7 @@ pub fn each<M: Memory, T: Title>(
         };
         if body.is_none() {
             out.push(Strand {
-                mask: if flags & 0x3FC0 != 0 {
-                    (flags >> 6) as u8
-                } else {
-                    mask
-                },
+                mask: own_mask.unwrap_or(mask),
                 ..strand
             });
             continue;
@@ -444,7 +476,7 @@ pub fn each<M: Memory, T: Title>(
             });
         }
         let either = (mask & 0x20 != 0 && merge & 2 != 0) || (mask != 0x20 && merge & 5 != 0);
-        if !either && m.u8(s + at::MARKS) == 1 {
+        if !either && marks {
             out.push(Strand {
                 site: Site::Marked,
                 ..strand

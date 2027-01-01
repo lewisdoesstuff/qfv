@@ -370,8 +370,10 @@ fn file_handles_take_give_roundtrip_and_guards() {
 fn job_workers_count_and_lea_target() {
     assert_eq!(job_workers::worker_count(1, 5, 8), 5);
     assert_eq!(job_workers::worker_count(7, 5, 8), 5);
-    assert_eq!(job_workers::worker_count(8, 5, 8), 6);
-    assert_eq!(job_workers::worker_count(12, 5, 8), 8);
+    assert_eq!(job_workers::worker_count(8, 5, 8), 5);
+    assert_eq!(job_workers::worker_count(12, 5, 8), 5);
+    assert_eq!(job_workers::worker_count(14, 5, 8), 6);
+    assert_eq!(job_workers::worker_count(16, 5, 8), 8);
     assert_eq!(job_workers::worker_count(32, 5, 8), 8);
     assert_eq!(
         job_workers::lea_target(0x1000, &[0x48, 0x8D, 0x15, 0x09, 0x00, 0x00, 0x00]),

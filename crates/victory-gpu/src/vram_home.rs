@@ -425,6 +425,8 @@ struct HelperDrain {
     dirty: Vec<u64>,
     /// The pages that the last drain found.
     last: Vec<u64>,
+    /// Inclusive word range of nonzero words currently in `last`.
+    last_range: Option<std::ops::RangeInclusive<usize>>,
 }
 
 /// `[pages found by the helper's drains, of these the last drain's too]` since
@@ -440,7 +442,7 @@ static WW_PAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The pages of `dirty`, and those of them that are in `last`, which is `dirty`
 /// afterwards.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn count_again(dirty: &[u64], last: &mut Vec<u64>) -> (u64, u64) {
     last.resize(dirty.len(), 0);
     let mut n = (0, 0);
@@ -450,6 +452,119 @@ fn count_again(dirty: &[u64], last: &mut Vec<u64>) -> (u64, u64) {
         *l = *d;
     }
     n
+}
+
+/// Sparse equivalent of `count_again`: `dirty` has no nonzero words outside
+/// `dirty_range`, and `last` has no nonzero words outside `*last_range`.
+/// Updates `last` and `*last_range` to equal `dirty` and returns `(pages, again)`.
+#[cfg(any(windows, test))]
+fn count_again_sparse(
+    dirty: &[u64],
+    dirty_range: Option<std::ops::RangeInclusive<usize>>,
+    last: &mut Vec<u64>,
+    last_range: &mut Option<std::ops::RangeInclusive<usize>>,
+) -> (u64, u64) {
+    last.resize(dirty.len(), 0);
+    let prev = last_range.take();
+    let len = dirty.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let clear_prev = |last: &mut [u64], prev: Option<std::ops::RangeInclusive<usize>>| {
+        if let Some(p) = prev {
+            let lo = *p.start();
+            let hi = (*p.end()).min(len - 1);
+            if lo <= hi {
+                last[lo..=hi].fill(0);
+            }
+        }
+    };
+    let Some(curr) = dirty_range else {
+        clear_prev(last, prev);
+        return (0, 0);
+    };
+    let a0 = *curr.start();
+    let a1 = (*curr.end()).min(len - 1);
+    if a0 > a1 {
+        clear_prev(last, prev);
+        return (0, 0);
+    }
+    if let Some(p) = prev {
+        let b0 = *p.start();
+        let b1 = (*p.end()).min(len - 1);
+        if b0 <= b1 {
+            // Clear stale `last` words strictly below `a0`.
+            if b0 < a0 {
+                let hi = (a0 - 1).min(b1);
+                last[b0..=hi].fill(0);
+            }
+            // Clear stale `last` words strictly above `a1`.
+            if b1 > a1 {
+                let lo = (a1 + 1).max(b0);
+                last[lo..=b1].fill(0);
+            }
+        }
+    }
+    let mut n = (0u64, 0u64);
+    for w in a0..=a1 {
+        let d = dirty[w];
+        let l = &mut last[w];
+        if (d | *l) != 0 {
+            n.0 += u64::from(d.count_ones());
+            n.1 += u64::from((d & *l).count_ones());
+            *l = d;
+        }
+    }
+    *last_range = Some(a0..=a1);
+    n
+}
+
+/// Merges `dirty[dirty_range]` into `vram_dirty` (and `desc_dirty` when
+/// `update_desc` is true), clearing every nonzero word in `dirty[dirty_range]`.
+#[cfg(any(windows, test))]
+fn merge_dirty_sparse(
+    dirty: &mut [u64],
+    dirty_range: Option<std::ops::RangeInclusive<usize>>,
+    vram_dirty: &mut [u64],
+    desc_dirty: &mut [u64],
+    update_desc: bool,
+) {
+    let Some(range) = dirty_range else {
+        return;
+    };
+    if dirty.is_empty() || vram_dirty.is_empty() {
+        return;
+    }
+    let start = *range.start();
+    let end = (*range.end())
+        .min(dirty.len() - 1)
+        .min(vram_dirty.len() - 1);
+    if start > end {
+        return;
+    }
+    if update_desc {
+        if desc_dirty.is_empty() {
+            return;
+        }
+        let end = end.min(desc_dirty.len() - 1);
+        if start > end {
+            return;
+        }
+        for w in start..=end {
+            let new = std::mem::take(&mut dirty[w]);
+            if new != 0 {
+                desc_dirty[w] |= new;
+                vram_dirty[w] |= new;
+            }
+        }
+    } else {
+        for w in start..=end {
+            let new = std::mem::take(&mut dirty[w]);
+            if new != 0 {
+                vram_dirty[w] |= new;
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -480,26 +595,49 @@ impl HelperDrain {
         let (count, step) = unsafe { get_write_watch(base, base + len, &mut self.ww) };
         #[cfg(test)]
         tests::between_kernel_and_hub();
+        let mut min_w = usize::MAX;
+        let mut max_w = 0usize;
         for &pa in &self.ww[..count] {
             let p0 = pa.saturating_sub(base) / RING_OS_PAGE;
-            for p in p0..(p0 + step).min(pages) {
-                self.dirty[p >> 6] |= 1 << (p & 63);
+            let p1 = (p0 + step).min(pages);
+            if p0 < p1 {
+                let w0 = p0 >> 6;
+                let w1 = (p1 - 1) >> 6;
+                min_w = min_w.min(w0);
+                max_w = max_w.max(w1);
+                for p in p0..p1 {
+                    self.dirty[p >> 6] |= 1 << (p & 63);
+                }
             }
         }
-        let (pages, again) = count_again(&self.dirty, &mut self.last);
+        let dirty_range = (min_w <= max_w).then_some(min_w..=max_w);
+        let (pages, again) = count_again_sparse(
+            &self.dirty,
+            dirty_range.clone(),
+            &mut self.last,
+            &mut self.last_range,
+        );
         WW_PAGES[0].fetch_add(pages, Relaxed);
         WW_PAGES[1].fetch_add(again, Relaxed);
+        let update_desc = !crate::desc_ring_hook::no_ww_active();
         let mut h = VK_RING_DIRTY_HUB.lock();
         if let Some(hub) = h.as_mut() {
-            let to = hub.desc_dirty.iter_mut().zip(&mut hub.vram_dirty);
-            for ((d, v), new) in to.zip(&mut self.dirty) {
-                *d |= *new;
-                *v |= *new;
-                *new = 0;
-            }
+            merge_dirty_sparse(
+                &mut self.dirty,
+                dirty_range,
+                &mut hub.vram_dirty,
+                &mut hub.desc_dirty,
+                update_desc,
+            );
             hub.prefetched_seq = hub.prefetched_seq.max(seq);
-        } else {
-            self.dirty.fill(0);
+        } else if let Some(range) = dirty_range
+            && !self.dirty.is_empty()
+        {
+            let lo = *range.start();
+            let hi = (*range.end()).min(self.dirty.len() - 1);
+            if lo <= hi {
+                self.dirty[lo..=hi].fill(0);
+            }
         }
         seq
     }
@@ -789,6 +927,9 @@ struct Prefetch {
     done_seq: u64,
     /// A flush's early drain was left to the next one ([`ring_ww_coalesce`]).
     left: bool,
+    /// When the most recent helper drain started or finished
+    /// ([`ring_ww_min_us`]).
+    last_drain_at: Option<std::time::Instant>,
 }
 
 #[cfg(windows)]
@@ -798,6 +939,7 @@ static PREFETCH: std::sync::Mutex<Prefetch> = std::sync::Mutex::new(Prefetch {
     req_seq: 0,
     done_seq: 0,
     left: false,
+    last_drain_at: None,
 });
 #[cfg(windows)]
 static PREFETCH_CV: std::sync::Condvar = std::sync::Condvar::new();
@@ -870,23 +1012,26 @@ fn prefetch_loop() {
     loop {
         // The card-feeding priority (`VICTORY_VK_FEED_PRIO`, vk-record-idle).
         victory_vk::feed_prio::apply(victory_vk::submit_thread_priority());
-        let gen_ = {
+        let (gen_, t) = {
             let mut g = prefetch_lock();
             while g.req <= g.done {
                 g = PREFETCH_CV.wait(g).unwrap_or_else(|p| p.into_inner());
             }
-            g.req
+            let t = std::time::Instant::now();
+            g.last_drain_at = Some(t);
+            (g.req, t)
         };
-        let t = std::time::Instant::now();
         let unlocked = ring_ww_unlocked();
         let seq = drain.run(unlocked);
-        let ns = t.elapsed().as_nanos() as u64;
+        let finished = std::time::Instant::now();
+        let ns = finished.saturating_duration_since(t).as_nanos() as u64;
         PREFETCH_DIAG[1].fetch_add(1, Relaxed);
         PREFETCH_DIAG[2].fetch_add(ns, Relaxed);
         RING_WW[RW_VRAM_PREFETCH].fetch_add(1, Relaxed);
         RING_WW_NS[RW_VRAM_PREFETCH].fetch_add(ns, Relaxed);
         {
             let mut g = prefetch_lock();
+            g.last_drain_at = Some(finished);
             g.done_seq = g.done_seq.max(seq);
             // A drain asked for before this one read its sequence is this one.
             g.done = if unlocked && g.done_seq >= g.req_seq {
@@ -927,6 +1072,23 @@ fn ring_ww_coalesce() -> bool {
     })
 }
 
+/// `VICTORY_VK_RING_WW_MIN_US` (default `500` µs; `=0` off): minimum spacing
+/// between `Early` `GetWriteWatch` drains while `card_far_ahead()` is true.
+/// Rapid bursts of `Early` kicks inside this window are coalesced into a later
+/// `Early` kick or `RingPrefetch::Release`, cutting redundant whole-ring
+/// `GetWriteWatch(RESET)` syscalls and PTE re-arming faults without delaying
+/// latency-sensitive flushes (`!card_far_ahead()`) or releases.
+#[cfg(windows)]
+fn ring_ww_min_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("VICTORY_VK_RING_WW_MIN_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(500)
+    })
+}
+
 /// Whether a flush's early drain is left to the next one now, and notes it.
 #[cfg(windows)]
 fn leave_to_next() -> bool {
@@ -939,9 +1101,26 @@ fn leave_to_next() -> bool {
     if !far() {
         return false;
     }
+    let min_us = {
+        #[cfg(test)]
+        {
+            match tests::MIN_US_OVERRIDE.load(Relaxed) {
+                u64::MAX => ring_ww_min_us(),
+                v => v,
+            }
+        }
+        #[cfg(not(test))]
+        {
+            ring_ww_min_us()
+        }
+    };
     let mut g = prefetch_lock();
-    // This is the second flush.
-    if g.left {
+    // Skip the first flush of a pair (1-of-2 coalescing), and also coalesce
+    // further rapid Early kicks within `min_us` of the last drain.
+    let too_soon = min_us > 0
+        && g.last_drain_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_micros(min_us));
+    if g.left && !too_soon {
         return false;
     }
     g.left = true;
@@ -1935,6 +2114,339 @@ mod tests {
     /// Tests: `1` the card is near, `2` it is far ahead, `0` as it is.
     #[cfg(windows)]
     pub(super) static FAR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    /// Tests: `u64::MAX` uses `ring_ww_min_us()`, otherwise overrides it (in µs; `0` = off).
+    #[cfg(windows)]
+    pub(super) static MIN_US_OVERRIDE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    #[test]
+    fn sparse_count_again_and_merge_match_full_scan() {
+        // Basic sequence matching `a_page_found_twice_in_a_row_counts_as_again`.
+        let mut last_sp = Vec::new();
+        let mut last_range = None;
+        assert_eq!(
+            count_again_sparse(
+                &[0b1011, 1 << 63],
+                Some(0..=1),
+                &mut last_sp,
+                &mut last_range
+            ),
+            (4, 0)
+        );
+        assert_eq!(
+            count_again_sparse(
+                &[0b0110, 1 << 63],
+                Some(0..=1),
+                &mut last_sp,
+                &mut last_range
+            ),
+            (3, 2)
+        );
+        assert_eq!(
+            count_again_sparse(&[0, 0], None, &mut last_sp, &mut last_range),
+            (0, 0)
+        );
+        assert_eq!(
+            count_again_sparse(&[0b0110, 0], Some(0..=0), &mut last_sp, &mut last_range),
+            (2, 0)
+        );
+
+        // Randomized stress across 696 words (174 MiB ring): empty drains,
+        // disjoint low/high ranges, overlaps, nested ranges, shrinking length,
+        // and both `update_desc = true` and `update_desc = false`.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut last_ref = Vec::new();
+        let mut last_sp = Vec::new();
+        let mut last_range = None;
+        let mut vram_ref = vec![0u64; 696];
+        let mut desc_ref = vec![0u64; 696];
+        let mut vram_sp = vec![0u64; 696];
+        let mut desc_sp = vec![0u64; 696];
+        for round in 0..500usize {
+            let words = if round == 400 {
+                // Exercise shrinking dirty vector while `last_range` holds higher indices.
+                128
+            } else if round > 400 {
+                128
+            } else {
+                696
+            };
+            if vram_ref.len() != words {
+                vram_ref.resize(words, 0);
+                desc_ref.resize(words, 0);
+                vram_sp.resize(words, 0);
+                desc_sp.resize(words, 0);
+            }
+            let mut dirty = vec![0u64; words];
+            let (mut min_w, mut max_w) = (usize::MAX, 0usize);
+            match rnd() % 7 {
+                0 => {
+                    // Empty drain.
+                }
+                1 => {
+                    // Single word at 0.
+                    dirty[0] = rnd() | 1;
+                    min_w = 0;
+                    max_w = 0;
+                }
+                2 => {
+                    // Single word at the very end.
+                    let w = words - 1;
+                    dirty[w] = rnd() | 1;
+                    min_w = w;
+                    max_w = w;
+                }
+                _ => {
+                    let a = (rnd() as usize) % words;
+                    let span = ((rnd() as usize) % 48) + 1;
+                    let b = (a + span).min(words - 1);
+                    for w in a..=b {
+                        if rnd() % 3 != 0 {
+                            let val = rnd();
+                            if val != 0 {
+                                dirty[w] = val;
+                                min_w = min_w.min(w);
+                                max_w = max_w.max(w);
+                            }
+                        }
+                    }
+                }
+            }
+            let dirty_range = (min_w <= max_w).then_some(min_w..=max_w);
+            let got_ref = count_again(&dirty, &mut last_ref);
+            let got_sp =
+                count_again_sparse(&dirty, dirty_range.clone(), &mut last_sp, &mut last_range);
+            assert_eq!(got_sp, got_ref, "round {round}: count_again mismatch");
+            assert_eq!(last_sp, last_ref, "round {round}: last bitset mismatch");
+
+            let update_desc = round % 2 == 0;
+            let mut dirty_ref = dirty.clone();
+            let mut dirty_sp = dirty;
+            for ((d, v), new) in desc_ref.iter_mut().zip(&mut vram_ref).zip(&mut dirty_ref) {
+                if update_desc {
+                    *d |= *new;
+                }
+                *v |= *new;
+                *new = 0;
+            }
+            merge_dirty_sparse(
+                &mut dirty_sp,
+                dirty_range,
+                &mut vram_sp,
+                &mut desc_sp,
+                update_desc,
+            );
+            assert_eq!(vram_sp, vram_ref, "round {round}: vram_dirty mismatch");
+            assert_eq!(desc_sp, desc_ref, "round {round}: desc_dirty mismatch");
+            assert!(
+                dirty_sp.iter().all(|&w| w == 0),
+                "round {round}: dirty not cleared"
+            );
+        }
+    }
+
+    /// RAII guard for serial tests that override `FAR`, `MIN_US_OVERRIDE`, and `VK_RING`.
+    #[cfg(windows)]
+    struct PrefetchTestGuard;
+    #[cfg(windows)]
+    impl Drop for PrefetchTestGuard {
+        fn drop(&mut self) {
+            FAR.store(0, Relaxed);
+            MIN_US_OVERRIDE.store(u64::MAX, Relaxed);
+            VK_RING[0].store(0, Relaxed);
+            VK_RING[1].store(0, Relaxed);
+        }
+    }
+
+    /// `VICTORY_VK_RING_WW_MIN_US` coalesces multiple rapid `Early` kicks while
+    /// `card_far_ahead()` is true, and `Release` still drains every written page
+    /// with zero loss (`prefetched_seq >= need`); when `!card_far_ahead()`,
+    /// `Early` kicks are never delayed.
+    #[cfg(windows)]
+    #[test]
+    fn serial_min_us_coalesces_rapid_early_kicks_without_losing_pages() {
+        let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::collections::BTreeSet;
+        if !ring_ww_async() {
+            return;
+        }
+        const LEN: usize = 4 << 20;
+        let ring = WatchedRing::new(LEN);
+        let _guard = PrefetchTestGuard;
+        VK_RING[0].store(ring.base, Relaxed);
+        VK_RING[1].store(LEN, Relaxed);
+        FAR.store(2, Relaxed);
+        MIN_US_OVERRIDE.store(200_000, Relaxed);
+
+        // Prime `last_drain_at` with a completed drain.
+        let prime = victory_vk::submit::ring_ww_stamp();
+        ring_prefetch_kick(RingPrefetch::Release {
+            want: true,
+            need: prime,
+        });
+        let t = std::time::Instant::now();
+        while prefetch_lock().done_seq < prime {
+            assert!(t.elapsed().as_secs() < 5, "prime drain timed out");
+            std::thread::yield_now();
+        }
+        let _ = take_vk_ring_vram_dirty_spans_prefetched();
+        let _ = prefetch_report();
+
+        // Fire 6 rapid Early kicks inside the 200 ms floor: all 6 must coalesce.
+        let mut want = BTreeSet::new();
+        let mut last_stamp = 0;
+        for flush in 0..6usize {
+            for i in 0..4usize {
+                let p = (flush * 97 + i * 17) % (LEN / RING_OS_PAGE);
+                ring.write(p);
+                want.insert(p);
+            }
+            last_stamp = victory_vk::submit::ring_ww_stamp();
+            ring_prefetch_kick(RingPrefetch::Early { stamp: last_stamp });
+        }
+        assert_eq!(
+            PREFETCH_DIAG[6].load(Relaxed),
+            0,
+            "rapid Early kicks must be coalesced while card_far_ahead"
+        );
+        assert_eq!(
+            PREFETCH_DIAG[8].load(Relaxed),
+            6,
+            "all 6 rapid Early kicks should be counted as left"
+        );
+        assert_eq!(
+            PREFETCH_DIAG[1].load(Relaxed),
+            0,
+            "no Early drain should have run yet"
+        );
+
+        // Release MUST drain every written page in ONE GetWriteWatch with zero loss.
+        ring_prefetch_kick(RingPrefetch::Release {
+            want: true,
+            need: last_stamp,
+        });
+        let t = std::time::Instant::now();
+        while prefetch_lock().done_seq < last_stamp {
+            assert!(t.elapsed().as_secs() < 5, "release drain timed out");
+            std::thread::yield_now();
+        }
+        let (spans, _) = take_vk_ring_vram_dirty_spans_prefetched();
+        let got = WatchedRing::pages(&spans);
+        assert!(
+            VK_RING_DIRTY_HUB.lock().as_ref().unwrap().prefetched_seq >= last_stamp,
+            "prefetched_seq must cover release need"
+        );
+        assert!(
+            want.is_subset(&got),
+            "pages lost across coalesced Early kicks: {:?}",
+            &want - &got
+        );
+        assert_eq!(
+            PREFETCH_DIAG[1].load(Relaxed),
+            1,
+            "6 rapid flushes + Release should coalesce into 1 drain"
+        );
+
+        // When !card_far_ahead(), min_us never skips Early kicks.
+        FAR.store(1, Relaxed);
+        let _ = prefetch_report();
+        ring.write(11);
+        let near_stamp = victory_vk::submit::ring_ww_stamp();
+        ring_prefetch_kick(RingPrefetch::Early { stamp: near_stamp });
+        assert_eq!(
+            PREFETCH_DIAG[6].load(Relaxed),
+            1,
+            "Early kick must fire immediately when !card_far_ahead"
+        );
+        assert_eq!(PREFETCH_DIAG[8].load(Relaxed), 0);
+        ring_prefetch_kick(RingPrefetch::Release {
+            want: true,
+            need: near_stamp,
+        });
+        let (spans, _) = take_vk_ring_vram_dirty_spans_prefetched();
+        assert!(WatchedRing::pages(&spans).contains(&11));
+    }
+
+    /// `VICTORY_VK_RING_WW_MIN_US=0` disables the time floor and preserves the
+    /// exact 1-of-2 Early coalescing behavior even immediately after a drain.
+    #[cfg(windows)]
+    #[test]
+    fn serial_min_us_zero_preserves_one_of_two_coalescing() {
+        let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::collections::BTreeSet;
+        if !ring_ww_async() {
+            return;
+        }
+        const LEN: usize = 4 << 20;
+        let ring = WatchedRing::new(LEN);
+        let _guard = PrefetchTestGuard;
+        VK_RING[0].store(ring.base, Relaxed);
+        VK_RING[1].store(LEN, Relaxed);
+        FAR.store(2, Relaxed);
+        MIN_US_OVERRIDE.store(0, Relaxed);
+
+        // Prime `last_drain_at` so a non-zero time floor would suppress kick #2.
+        let prime = victory_vk::submit::ring_ww_stamp();
+        ring_prefetch_kick(RingPrefetch::Release {
+            want: true,
+            need: prime,
+        });
+        let t = std::time::Instant::now();
+        while prefetch_lock().done_seq < prime {
+            assert!(t.elapsed().as_secs() < 5, "prime drain timed out");
+            std::thread::yield_now();
+        }
+        let _ = take_vk_ring_vram_dirty_spans_prefetched();
+        let _ = prefetch_report();
+
+        let mut want = BTreeSet::new();
+        let mut last_stamp = 0;
+        for pair in 0..2usize {
+            // Kick 1 of pair: skipped (`left` becomes true).
+            let p1 = pair * 100 + 5;
+            ring.write(p1);
+            want.insert(p1);
+            let s1 = victory_vk::submit::ring_ww_stamp();
+            ring_prefetch_kick(RingPrefetch::Early { stamp: s1 });
+            assert_eq!(PREFETCH_DIAG[8].load(Relaxed), (pair + 1) as u64);
+            assert_eq!(PREFETCH_DIAG[6].load(Relaxed), pair as u64);
+
+            // Kick 2 of pair (immediately, 0 µs later): fires because min_us == 0.
+            let p2 = pair * 100 + 42;
+            ring.write(p2);
+            want.insert(p2);
+            last_stamp = victory_vk::submit::ring_ww_stamp();
+            ring_prefetch_kick(RingPrefetch::Early { stamp: last_stamp });
+            assert_eq!(PREFETCH_DIAG[8].load(Relaxed), (pair + 1) as u64);
+            assert_eq!(PREFETCH_DIAG[6].load(Relaxed), (pair + 1) as u64);
+
+            // Wait for the pair's drain to complete (refreshes `last_drain_at`).
+            let t = std::time::Instant::now();
+            while prefetch_lock().done_seq < last_stamp {
+                assert!(t.elapsed().as_secs() < 5, "pair {pair}: drain timed out");
+                std::thread::yield_now();
+            }
+        }
+
+        ring_prefetch_kick(RingPrefetch::Release {
+            want: true,
+            need: last_stamp,
+        });
+        assert_eq!(
+            PREFETCH_DIAG[0].load(Relaxed),
+            0,
+            "Release should need no extra kick after pair's 2nd Early drain"
+        );
+        let (spans, _) = take_vk_ring_vram_dirty_spans_prefetched();
+        let got = WatchedRing::pages(&spans);
+        assert!(want.is_subset(&got), "missing pages: {:?}", &want - &got);
+    }
 
     /// `VICTORY_VK_RING_WW_COALESCE`: flushes with the card far ahead, two by
     /// two in one release (as a held pump goes with the next), then one by one.

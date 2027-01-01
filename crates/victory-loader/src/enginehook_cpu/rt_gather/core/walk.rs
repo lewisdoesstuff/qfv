@@ -49,9 +49,9 @@ pub struct Seen {
     /// The strands the "near" function is asked for, in [`Looks::asks`].
     pub first_ask: u32,
     pub asks: u32,
-    /// The merged body, when the entity is taken as one and its strands
-    /// get instances.
-    pub body: Option<Body>,
+    /// Index of the merged body in [`Looks::bodies`], or `u32::MAX` when the
+    /// entity has no merged body.
+    pub body: u32,
     /// Its strands' rows made ahead, from here on in [`Looks::ready`].
     pub first_ready: u32,
 }
@@ -96,6 +96,8 @@ pub struct Looks {
     /// The rows of the merged bodies' strands, in the strands' order, one
     /// for each that gets an instance. Empty unless `afar`.
     pub ready: Vec<Ready>,
+    /// Merged bodies referenced by [`Seen::body`] (`u32::MAX` = none).
+    pub bodies: Vec<Body>,
 }
 
 /// One entity the walk asks the title's "near" function for.
@@ -127,6 +129,14 @@ impl Looks {
         self.asks.clear();
         self.held.clear();
         self.ready.clear();
+        self.bodies.clear();
+    }
+
+    /// The entity's merged body in [`Looks::bodies`], if any.
+    pub fn body_of(&self, seen: &Seen) -> Option<&Body> {
+        (seen.body != u32::MAX)
+            .then(|| self.bodies.get(seen.body as usize))
+            .flatten()
     }
 
     pub fn pieces_of(&self, seen: &Seen) -> &[Piece] {
@@ -303,6 +313,14 @@ fn after_entry<M: Memory, T: Title>(
                 .extend(strands.map(|strand| Ready::make(m, title, w, body, strand)));
         }
     }
+    let body = match body {
+        Some(b) => {
+            let idx = looks.bodies.len() as u32;
+            looks.bodies.push(b);
+            idx
+        }
+        None => u32::MAX,
+    };
     Look::Entity(Seen {
         entry: e,
         prep: pr,
@@ -682,5 +700,26 @@ mod tests {
             !asked.iter().any(|at| (0x40_2040..0x40_3000).contains(at)),
             "nothing more of an entity that is not of the frame"
         );
+    }
+
+    #[test]
+    fn look_excludes_inline_body_storage() {
+        // Storing `Body` in `Looks::bodies` behind a `u32` index shrinks
+        // every `Looks::entities` slot by ~size_of::<Body>() bytes.
+        let look_size = std::mem::size_of::<Look>();
+        let body_size = std::mem::size_of::<Body>();
+        let with_inline_body = std::mem::size_of::<Entry>()
+            + std::mem::size_of::<Prep>()
+            + std::mem::size_of::<Option<Body>>()
+            + 36;
+        assert!(
+            body_size >= 32,
+            "expected Body >= 32 bytes, got {body_size}"
+        );
+        assert!(
+            look_size <= 216 && look_size < with_inline_body,
+            "Look bloated to {look_size} bytes (expected <= 216 and < {with_inline_body} without inline Body)"
+        );
+        assert_eq!(look_size, std::mem::size_of::<Seen>());
     }
 }

@@ -742,7 +742,7 @@ impl<'a> Check<'a> {
         let Some((_, Look::Entity(seen))) = looks.entities.get(at) else {
             return;
         };
-        if seen.body.is_none() {
+        if looks.body_of(seen).is_none() {
             return;
         }
         let mut c = match self.body.take() {
@@ -821,7 +821,7 @@ impl<'a> Check<'a> {
                 return;
             };
             let seen = match &looks.entities[at].1 {
-                Look::Entity(seen) if seen.body.is_some() => seen,
+                Look::Entity(seen) if looks.body_of(seen).is_some() => seen,
                 _ => {
                     self.differ(
                         only,
@@ -944,14 +944,18 @@ impl<'a> Check<'a> {
         ];
         // As for a strand with pieces of its own: the rows are made of
         // what the strand's record holds at the title's call.
-        if let Some(b) = seen.body {
-            let rows = tail::body_rows_now(m, title, self.world, &b, ours);
+        if let Some(b) = looks.body_of(seen) {
+            let rows = tail::body_rows_now(m, title, self.world, b, ours);
             fields.extend((0..8).map(|k| (BODY_ROWS[k], half(&rows, k), half(&theirs.rows, k))));
         }
         let same = self.differ_all(seen, piece, theirs.a8, &fields);
         self.tally.same_body[usize::from(!within)] += u32::from(same);
-        self.tally.same_turned +=
-            u32::from(same && within && seen.body.is_some_and(|b| b.own_frame && b.turn == 1));
+        self.tally.same_turned += u32::from(
+            same && within
+                && looks
+                    .body_of(seen)
+                    .is_some_and(|b| b.own_frame && b.turn == 1),
+        );
     }
 
     /// The walk is about to call one of the title's functions for a

@@ -25,10 +25,16 @@
 //!   view by another way).
 //!
 //! **What is kept.** The title's memory after a table is byte for byte what the
-//! title's builder leaves there. The upload's memory comes from the title's
-//! allocator (which may be hooked itself, or wait for a fresh block), and the
-//! block an old upload lay in is let go by the title's function: only the copy and
-//! the view are ours. A device whose method is not
+//! title's builder leaves there. Constant uploads carve from the context's
+//! current pool block inline (`VICTORY_DESC_RING_NATIVE_INLINE_ALLOC`, on
+//! unless `=0`; disabled when `crate::heap_feed::wanted()` so the feed's bump
+//! hook sees every allocation) and fall back to the title's allocator whenever
+//! the block runs out or the pool is not ready. Slot ownership updates and
+//! non-retiring block refcount decrements run inline as well
+//! (`VICTORY_DESC_RING_NATIVE_INLINE_HOLD`, on unless `=0`), eliding the
+//! matching +1/-1 refcount update when the previous and new uploads lie in the
+//! same pool block and falling back to the title's function whenever a block's
+//! refcount would reach zero. A device whose method is not
 //! [`crate::descriptor::create_placed_srv`] is called as the title calls it.
 //!
 //! **The marks.** A page is marked after the table's last store to it, once. A
@@ -66,7 +72,7 @@ pub(super) struct Code {
 
 /// The constants' refresh and what it calls, with the refresh of section 3
 /// (each from its thunk). Builder 1 itself is `SITES[0]`.
-pub(super) const CODE: [Code; 6] = [
+pub(super) const CODE: [Code; 10] = [
     Code {
         name: "the constants' refresh",
         at: REFRESH,
@@ -92,10 +98,34 @@ pub(super) const CODE: [Code; 6] = [
         blake3: "9a564894922fb8faf603ccd439ffd87753a67860a53afaff308a84149c9a06ac",
     },
     Code {
+        name: "the upload allocator's chain",
+        at: 0x4d9_f400,
+        len: 0xe3,
+        blake3: "9f0b946f1adc967dfcd67f412c702e9ed5e2f36bc2cbb2cdf96efd5a8f5eda23",
+    },
+    Code {
+        name: "the bump allocator's thunk",
+        at: 0x49a0,
+        len: 0x5,
+        blake3: "b19ba9ffe4e096a4139675947daeec6c1d130eeba560a1a9522f2d04a35ac182",
+    },
+    Code {
+        name: "the bump allocator",
+        at: 0x4d9_d990,
+        len: 0x55,
+        blake3: "49a9bff7519cea595230d0dccb0265e00828f8940a5c970e37beaad72f74b424",
+    },
+    Code {
         name: "the upload's owner",
         at: HOLD,
         len: 0x91,
         blake3: "449533b891a15b06ed8076db3170b986531d56405bc6a33c91f2ae93f7b4ac4c",
+    },
+    Code {
+        name: "the upload's release",
+        at: 0x4da_9f50,
+        len: 0x65,
+        blake3: "d51f355646851894bdc396006cc949c7e39eb272514c8e0ba597791884ab5b37",
     },
     Code {
         name: "the small buffers' refresh",
@@ -123,11 +153,23 @@ const NULLS: [usize; 3] = [0x75e_7540, 0x75e_7570, 0x75e_7598];
 /// The upload memory as the CPU has it: base, length, and the base of the same
 /// memory as the card names it.
 const UPLOADS: usize = 0x9e1_dac0;
+/// The upload page pool's globals: CPU base (`+0x00`, `u64`), block record
+/// table (`+0x08`, `u64`), and block size in bytes (`+0x14`, `u32`).
+const POOL_BASE: usize = 0x75d_f1b8;
+const POOL_RECORDS_OFF: usize = 0x08;
+const POOL_BLOCK_SIZE_OFF: usize = 0x14;
 /// The title's device.
 const DEVICE: usize = 0x875_9d00;
 
 /// From the title's context to the part of it that the builder is given.
 const PART: usize = 0x1_2780;
+/// Per-context downward bump allocator fields inside `context + PART`: current
+/// top address (`u64`) and bytes remaining (`u32`).
+const BUMP_TOP: usize = 0x90;
+const BUMP_REST: usize = 0x98;
+/// Size of one upload-pool block record and offset of its `u32` refcount.
+const BLOCK_RECORD_SIZE: usize = 0x58;
+const BLOCK_RECORD_REFCNT: usize = 0x20;
 /// Offsets in the context, by slot: the constants' pending sizes (`u16`) and
 /// views (or new bytes), the same of the small buffers, the resources' views,
 /// the uploads held, and the constants' own view objects (32 bytes each).
@@ -157,6 +199,17 @@ pub(super) struct Title {
     nulls: [usize; 3],
     uploads: usize,
     uploads_cached: [AtomicUsize; 3],
+    /// Address of the title's upload-pool globals (`base + POOL_BASE`), or 0
+    /// when none exist (synthetic tests).
+    pool: usize,
+    /// Cached `[pool_base, records_base, block_size]`, latched once all three
+    /// are nonzero (`pool_cached[2]` with `Release`/`Acquire`).
+    pool_cached: [AtomicUsize; 3],
+    /// Whether the inline bump fast path is allowed (false when `heap_feed`
+    /// hooks the bump allocator, or in synthetic tests without pool records).
+    allow_inline_alloc: bool,
+    /// Whether the inline slot-hold fast path is allowed.
+    allow_inline_hold: bool,
     device: usize,
     device_ours: AtomicUsize,
     srv: FixedSrv,
@@ -248,6 +301,48 @@ fn null_of(entry: u32) -> usize {
     }
 }
 
+/// Pool block index for an address inside the upload pool (`block_size != 0`),
+/// matching the title's 64-bit unsigned division truncated to `u32`.
+#[inline(always)]
+fn block_index(ptr: usize, pool_base: usize, block_size: u32) -> u32 {
+    let off = ptr.wrapping_sub(pool_base) as u64;
+    let idx = if block_size.is_power_of_two() {
+        off >> block_size.trailing_zeros()
+    } else {
+        off / u64::from(block_size)
+    };
+    idx as u32
+}
+
+/// Whether `a` and `b` lie in the same pool block (`block_size != 0`).
+#[inline(always)]
+fn same_block(a: usize, b: usize, pool_base: usize, block_size: u32) -> bool {
+    let oa = a.wrapping_sub(pool_base) as u64;
+    let ob = b.wrapping_sub(pool_base) as u64;
+    if block_size.is_power_of_two() {
+        (oa ^ ob) < u64::from(block_size)
+    } else {
+        (oa / u64::from(block_size)) as u32 == (ob / u64::from(block_size)) as u32
+    }
+}
+
+/// Increments the non-atomic block refcount for `upload` in the pool record
+/// table.
+///
+/// # Safety
+/// `upload` lies inside the pool described by `(pool_base, records_base,
+/// block_size)` with `block_size != 0`.
+#[inline(always)]
+unsafe fn inc_block_ref(upload: usize, pool_base: usize, records_base: usize, block_size: u32) {
+    let rec =
+        records_base + block_index(upload, pool_base, block_size) as usize * BLOCK_RECORD_SIZE;
+    // SAFETY: the caller's pool record.
+    unsafe {
+        let count: u32 = get(rec + BLOCK_RECORD_REFCNT);
+        put(rec + BLOCK_RECORD_REFCNT, count.wrapping_add(1));
+    }
+}
+
 impl Title {
     /// The title's image at `base`, whose code [`check`] found as expected.
     ///
@@ -277,9 +372,72 @@ impl Title {
                 nulls: NULLS.map(|at| base + at),
                 uploads: base + UPLOADS,
                 uploads_cached: [const { AtomicUsize::new(0) }; 3],
+                pool: base + POOL_BASE,
+                pool_cached: [const { AtomicUsize::new(0) }; 3],
+                allow_inline_alloc: !crate::heap_feed::wanted(),
+                allow_inline_hold: true,
                 device: base + DEVICE,
                 device_ours: AtomicUsize::new(0),
                 srv: FixedSrv::new(get(base + FORMAT_CONSOLE + (FORMAT - 1) * 4)),
+            }
+        }
+    }
+
+    /// The upload pool's `(pool_base, records_base, block_size)`, cached once
+    /// the title initializes them.
+    #[inline(always)]
+    unsafe fn pool_params(&self) -> Option<(usize, usize, u32)> {
+        if self.pool == 0 {
+            return None;
+        }
+        let block_size = self.pool_cached[2].load(Acquire);
+        if block_size != 0 {
+            return Some((
+                self.pool_cached[0].load(Relaxed),
+                self.pool_cached[1].load(Relaxed),
+                block_size as u32,
+            ));
+        }
+        // SAFETY: the title's pool globals at `self.pool`.
+        unsafe {
+            let base: usize = get(self.pool);
+            let records: usize = get(self.pool + POOL_RECORDS_OFF);
+            let block_size: u32 = get(self.pool + POOL_BLOCK_SIZE_OFF);
+            if base != 0 && records != 0 && block_size != 0 {
+                self.pool_cached[0].store(base, Relaxed);
+                self.pool_cached[1].store(records, Relaxed);
+                self.pool_cached[2].store(block_size as usize, Release);
+                Some((base, records, block_size))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Carves `size` bytes aligned down to 16 from `context`'s active pool
+    /// block, updating `BUMP_TOP` and `BUMP_REST` only on success. Does not
+    /// touch the block's refcount (the caller either increments it or elides it
+    /// against a same-block release).
+    ///
+    /// # Safety
+    /// `context` is a live title context.
+    #[inline(always)]
+    unsafe fn try_bump(context: usize, size: u16, pool_base: usize) -> Option<usize> {
+        let part = context + PART;
+        // SAFETY: the caller's live context.
+        unsafe {
+            let top: usize = get(part + BUMP_TOP);
+            let rest: u32 = get(part + BUMP_REST);
+            let upload = (top.wrapping_sub(pool_base.wrapping_add(usize::from(size))) & !15usize)
+                .wrapping_add(pool_base);
+            let taken = (top as u32).wrapping_sub(upload as u32);
+            let (new_rest, borrow) = rest.overflowing_sub(taken);
+            if !borrow && upload != 0 {
+                put(part + BUMP_TOP, upload);
+                put(part + BUMP_REST, new_rest);
+                Some(upload)
+            } else {
+                None
             }
         }
     }
@@ -329,7 +487,26 @@ impl Title {
         // SAFETY: the caller's; the calls are the title's own, in its order.
         unsafe {
             let own = context + OWN_VIEWS + slot * 32;
-            let upload = (self.allocate)(context, usize::from(size), 16);
+            let inline_alloc = self.allow_inline_alloc
+                && crate::toggled!("VICTORY_DESC_RING_NATIVE_INLINE_ALLOC", on);
+            let inline_hold = self.allow_inline_hold
+                && crate::toggled!("VICTORY_DESC_RING_NATIVE_INLINE_HOLD", on);
+            let pool = if inline_alloc || inline_hold {
+                self.pool_params()
+            } else {
+                None
+            };
+
+            let (upload, bumped) = match pool {
+                Some((pool_base, _, _)) if inline_alloc => {
+                    match Self::try_bump(context, size, pool_base) {
+                        Some(upload) => (upload, true),
+                        None => ((self.allocate)(context, usize::from(size), 16), false),
+                    }
+                }
+                _ => ((self.allocate)(context, usize::from(size), 16), false),
+            };
+
             if size == 0x80 {
                 for i in 0..4 {
                     copy_descriptor(upload + i * 32, from + i * 32);
@@ -341,7 +518,50 @@ impl Title {
                     usize::from(size),
                 );
             }
-            (self.hold)(context, slot, upload, 0);
+
+            if inline_hold {
+                let held_at = context + HELD + slot * 8;
+                let old: usize = get(held_at);
+                if old == 0 {
+                    if bumped {
+                        // SAFETY: `bumped` is only set when `pool` is `Some`.
+                        let (pool_base, records_base, block_size) = pool.unwrap_unchecked();
+                        inc_block_ref(upload, pool_base, records_base, block_size);
+                    }
+                    put(held_at, upload);
+                } else if let Some((pool_base, records_base, block_size)) = pool {
+                    if bumped && same_block(old, upload, pool_base, block_size) {
+                        // Same pool block: the allocation's +1 and release's -1
+                        // cancel out (the active block with an existing held
+                        // slot has refcount >= 2, so release cannot reach 0).
+                        put(held_at, upload);
+                    } else {
+                        if bumped {
+                            inc_block_ref(upload, pool_base, records_base, block_size);
+                        }
+                        let old_rec = records_base
+                            + block_index(old, pool_base, block_size) as usize * BLOCK_RECORD_SIZE;
+                        let old_ref: u32 = get(old_rec + BLOCK_RECORD_REFCNT);
+                        if old_ref > 1 {
+                            put(old_rec + BLOCK_RECORD_REFCNT, old_ref - 1);
+                            put(held_at, upload);
+                        } else {
+                            (self.hold)(context, slot, upload, 0);
+                        }
+                    }
+                } else {
+                    // `pool` is `None`, so `bumped` is false.
+                    (self.hold)(context, slot, upload, 0);
+                }
+            } else {
+                if bumped {
+                    // SAFETY: `bumped` is only set when `pool` is `Some`.
+                    let (pool_base, records_base, block_size) = pool.unwrap_unchecked();
+                    inc_block_ref(upload, pool_base, records_base, block_size);
+                }
+                (self.hold)(context, slot, upload, 0);
+            }
+
             let address = self.named(upload);
             let handle: u64 = get(own + DESCRIPTOR);
             let device: usize = get(self.device);
@@ -745,10 +965,17 @@ pub(super) unsafe fn check(base: usize, size: usize) -> Result<(), String> {
             return Err(format!("{} differs (blake3 {got})", c.name));
         }
     }
-    let last = [FORMAT_BITS, FORMAT_CONSOLE, SAMPLES, UPLOADS, DEVICE]
-        .into_iter()
-        .chain(NULLS)
-        .max();
+    let last = [
+        FORMAT_BITS,
+        FORMAT_CONSOLE,
+        SAMPLES,
+        UPLOADS,
+        DEVICE,
+        POOL_BASE,
+    ]
+    .into_iter()
+    .chain(NULLS)
+    .max();
     if last.is_none_or(|at| at + FORMAT * 4 > size) {
         return Err("its constants lie outside the image".into());
     }

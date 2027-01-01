@@ -668,7 +668,7 @@ fn body_call(looks: &Looks, index: usize) -> (bool, SeenInstance) {
         &body_scene(),
         &Fake::default(),
         &World::test(),
-        &seen.body.expect("a body"),
+        looks.body_of(seen).expect("a body"),
         &s,
     );
     (
@@ -696,7 +696,7 @@ fn a_merged_bodys_strands_get_the_bodys_geometry_inside_its_reach_and_the_entity
     let Look::Entity(seen) = &looks.entities[0].1 else {
         panic!("not an entity: {:?}", looks.entities[0].1)
     };
-    assert!(seen.merged && seen.body.is_some());
+    assert!(seen.merged && looks.body_of(seen).is_some());
     let sites: Vec<_> = looks
         .strands_of(seen)
         .iter()

@@ -88,7 +88,7 @@ pub fn round<H: Hands, T: Title>(
     let e = &seen.entry;
     let merge = h.u8(s + at::MERGE);
     // Asked even when the round then does nothing.
-    let of = seen.body.map_or(0, |body| body.record);
+    let of = looks.body_of(seen).map_or(0, |body| body.record);
     let geometry = if merge & 0xFD != 0 {
         h.body_geometry(e.entity, of, merge & 4 != 0)
     } else {
@@ -99,7 +99,9 @@ pub fn round<H: Hands, T: Title>(
     if h.pool_room().wrapping_sub(1) <= u32::from(h.u16(w.build_word)) {
         return;
     }
-    let Some(body) = seen.body else { return };
+    let Some(&body) = looks.body_of(seen) else {
+        return;
+    };
     let fits =
         u32::from(h.u16(w.strand_count)) + u32::from(h.u32(e.entity + at::COUNT) as u16) <= STRANDS;
     let number = h.u16(e.entity + at::RECORD);

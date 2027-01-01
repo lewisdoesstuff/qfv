@@ -959,6 +959,20 @@ fn no_ww_allowed() -> bool {
     })
 }
 
+/// Whether the descriptor sync is exclusively using the hook bitset (`NoWw`)
+/// and never reads `vram_home::RingDirtyHub::desc_dirty`.
+/// False when `VICTORY_VK_DESC_RING_NO_WW` is an active A/B switch so a
+/// mid-run flip back to `WwDrain` never loses pages drained during `NoWw`.
+#[inline]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn no_ww_active() -> bool {
+    static STATIC_ON: OnceLock<bool> = OnceLock::new();
+    let static_on = *STATIC_ON.get_or_init(|| {
+        !verify_on() && no_ww_allowed() && crate::ab::bit(NO_WW).is_none() && flag_on(NO_WW)
+    });
+    static_on && installed() && REGION.get().is_some()
+}
+
 /// The mode for the take of the ring range `[from, to)`.
 pub(crate) fn ring_mode(from: usize, to: usize) -> RingMode {
     if !installed() {

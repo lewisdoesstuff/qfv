@@ -109,18 +109,37 @@ const LOCK_RECURSION: usize = 0x10;
 const LOCK_SPIN: usize = 0x1c;
 /// A free lock's owner word.
 const CS_FREE_OWNER: u64 = 0xFFFF_FFFF_0000_0000;
-/// Default cap on probes of a held lock (overridable via `VICTORY_TITLE_SPIN_CAP`, 0..=4096).
+/// Default cap on probes of a held lock for large CPUs (`> 16` LPs);
+/// overridable via `VICTORY_TITLE_SPIN_CAP` (0..=4096).
 const SPIN_CAP: u32 = 1024;
+/// Default spin cap on `<= 12` logical processors (6c/12t and smaller, #3243).
+const SPIN_CAP_SMALL: u32 = 64;
+/// Default spin cap on `13..=16` logical processors (8c/16t).
+const SPIN_CAP_MEDIUM: u32 = 256;
 
-fn default_spin_cap() -> u32 {
-    SPIN_CAP
+/// CPU-aware default cap on probes of a held lock before entering the title's
+/// slow waiter: `64` on `<= 12` LPs, `256` on `<= 16` LPs, `1024` above.
+pub fn default_spin_cap_for_lps(lps: usize) -> u32 {
+    if lps <= 12 {
+        SPIN_CAP_SMALL
+    } else if lps <= 16 {
+        SPIN_CAP_MEDIUM
+    } else {
+        SPIN_CAP
+    }
+}
+
+fn configured_spin_cap_with(lps: usize, env: Option<&str>) -> u32 {
+    env.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or_else(|| default_spin_cap_for_lps(lps), |n| n.min(4096))
 }
 
 fn configured_spin_cap() -> u32 {
-    std::env::var("VICTORY_TITLE_SPIN_CAP")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or_else(default_spin_cap, |n| n.min(4096))
+    let lps = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(8);
+    let env = std::env::var("VICTORY_TITLE_SPIN_CAP").ok();
+    configured_spin_cap_with(lps, env.as_deref())
 }
 
 /// FNV-1a, 64 bits.
@@ -629,5 +648,31 @@ mod tests {
         }
         assert_eq!(q.deq, 2);
         assert_eq!(q.seqs[0], 0x800, "slot 0 free for the next lap");
+    }
+
+    #[test]
+    fn default_spin_cap_scales_with_logical_processors() {
+        for lps in [1usize, 4, 6, 8, 12] {
+            assert_eq!(default_spin_cap_for_lps(lps), 64, "lps={lps}");
+        }
+        for lps in [13usize, 14, 16] {
+            assert_eq!(default_spin_cap_for_lps(lps), 256, "lps={lps}");
+        }
+        for lps in [17usize, 24, 32, 64] {
+            assert_eq!(default_spin_cap_for_lps(lps), 1024, "lps={lps}");
+        }
+    }
+
+    #[test]
+    fn configured_spin_cap_honors_env_override_and_falls_back_to_cpu_default() {
+        assert_eq!(configured_spin_cap_with(12, None), 64);
+        assert_eq!(configured_spin_cap_with(16, None), 256);
+        assert_eq!(configured_spin_cap_with(24, None), 1024);
+        assert_eq!(configured_spin_cap_with(12, Some("0")), 0);
+        assert_eq!(configured_spin_cap_with(12, Some(" 128 ")), 128);
+        assert_eq!(configured_spin_cap_with(12, Some("1024")), 1024);
+        assert_eq!(configured_spin_cap_with(12, Some("9999")), 4096);
+        assert_eq!(configured_spin_cap_with(12, Some("bogus")), 64);
+        assert_eq!(configured_spin_cap_with(24, Some("")), 1024);
     }
 }

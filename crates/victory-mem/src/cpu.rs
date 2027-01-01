@@ -2,10 +2,11 @@
 //! formula per scaled pool ([`Pool`]) from it.
 //!
 //! Every pool that used to be a constant sized for a 6-core/12-thread
-//! Ryzen 5 5600X (6 push threads, 6 sync threads, 3 mip stagers, ...) is
-//! sized here from the host's shape, and gives **exactly the old constant on
-//! that host** (`lps = 12`, `C = 6`, `H = 6`, one domain, symmetric): the
-//! tests assert every pool at 12T against the legacy value.
+//! Ryzen 5 5600X is sized here from the host's shape. On `L <= 12` (<= 6
+//! physical cores), high-priority fork-join burst pools ([`Pool::VkPar`],
+//! [`Pool::Sync`], [`Pool::TexPar`], [`Pool::Push`]) are capped at `4`
+//! threads so 6 workers cannot simultaneously preempt all 6 physical cores
+//! (`#3243`); `L >= 16` stays unchanged, and explicit env overrides always win.
 //!
 //! **Inputs** ([`Topology`]): `L` process-visible logical processors, `C`
 //! physical cores of the best class, `H` of those under the home cache
@@ -21,12 +22,12 @@
 //!
 //! | pool | formula |
 //! |---|---|
-//! | [`Pool::VkPar`] | `stream + 1` |
-//! | [`Pool::Sync`] | `home` |
+//! | [`Pool::VkPar`] | `(stream + 1).min(4)` on `L <= 12`, else `stream + 1` |
+//! | [`Pool::Sync`] | `home.min(4)` on `L <= 12`, else `home` |
 //! | [`Pool::SyncJoin`] | `(Sync - 1).clamp(1, 15)` |
 //! | [`Pool::HeapSync`] | `(Sync / 3).clamp(2, 4)` |
-//! | [`Pool::TexPar`] | `stream` |
-//! | [`Pool::Push`] | `stream` |
+//! | [`Pool::TexPar`] | `stream.min(4)` on `L <= 12`, else `stream` |
+//! | [`Pool::Push`] | `stream.min(4)` on `L <= 12`, else `stream` |
 //! | [`Pool::ReleaseHelpers`] | `(Push - 1).clamp(1, 31)` |
 //! | [`Pool::MipStage`] | `(stream / 2).clamp(2, 4)` |
 //! | [`Pool::Compile`] | `(BG - 2).clamp(4, 16)` |
@@ -298,13 +299,18 @@ fn stream(t: &Topology, b: (usize, usize)) -> usize {
 fn formula(t: &Topology, b: (usize, usize), pool: Pool, dep: &dyn Fn(Pool) -> usize) -> usize {
     let stream = stream(t, b);
     let home = stream.min(t.home_cores.max(1));
+    // On <= 12 LPs (6c/12t and smaller), cap high-priority fork-join burst
+    // pools to 4 threads so 6 workers cannot simultaneously preempt all 6
+    // physical cores (#3243). Larger CPUs (>= 16 LPs) stay unchanged, and
+    // explicit env overrides are applied before `formula` in `threads()`.
+    let cap_small = |n: usize| if t.lps <= 12 { n.min(4) } else { n };
     match pool {
-        Pool::VkPar => stream + 1,
-        Pool::Sync => home,
+        Pool::VkPar => cap_small(stream + 1),
+        Pool::Sync => cap_small(home),
         Pool::SyncJoin => dep(Pool::Sync).saturating_sub(1).clamp(1, 15),
         Pool::HeapSync => (dep(Pool::Sync) / 3).clamp(2, 4),
-        Pool::TexPar => stream,
-        Pool::Push => stream,
+        Pool::TexPar => cap_small(stream),
+        Pool::Push => cap_small(stream),
         Pool::ReleaseHelpers => dep(Pool::Push).saturating_sub(1).clamp(1, 31),
         Pool::MipStage => (stream / 2).clamp(2, 4),
         Pool::Compile => t.bg_lps.saturating_sub(2).clamp(4, 16),
@@ -515,22 +521,22 @@ mod tests {
     // MipStage, Compile, WarmCompile, DstorageWorkers, DstorageActiveMax.
 
     #[test]
-    fn every_pool_at_12t_is_the_legacy_constant() {
+    fn every_pool_at_12t_is_capped_for_six_cores() {
         let t = topo(12, 6, 6, 1, false, 12);
-        assert_eq!(compute(&t, Pool::VkPar), 7, "vk-par: 8 threads, 7 workers");
-        assert_eq!(compute(&t, Pool::Sync), 6, "VICTORY_VK_SYNC_THREADS 6");
-        assert_eq!(compute(&t, Pool::SyncJoin), 5, "sync-join: 6 - 1");
+        assert_eq!(compute(&t, Pool::VkPar), 4, "vk-par capped to 4 on <= 12T");
+        assert_eq!(compute(&t, Pool::Sync), 4, "VICTORY_VK_SYNC_THREADS 4");
+        assert_eq!(compute(&t, Pool::SyncJoin), 3, "sync-join: 4 - 1");
         assert_eq!(
             compute(&t, Pool::HeapSync),
             2,
             "VICTORY_VK_SYNC_BG_THREADS 2"
         );
-        assert_eq!(compute(&t, Pool::TexPar), 6, "VICTORY_VK_TEX_PAR_THREADS 6");
-        assert_eq!(compute(&t, Pool::Push), 6, "VICTORY_VK_PUSH_THREADS 6");
+        assert_eq!(compute(&t, Pool::TexPar), 4, "VICTORY_VK_TEX_PAR_THREADS 4");
+        assert_eq!(compute(&t, Pool::Push), 4, "VICTORY_VK_PUSH_THREADS 4");
         assert_eq!(
             compute(&t, Pool::ReleaseHelpers),
-            5,
-            "VICTORY_VK_W28B_HELPERS 5"
+            3,
+            "VICTORY_VK_W28B_HELPERS 3"
         );
         assert_eq!(compute(&t, Pool::MipStage), 3, "3 mip stage workers");
         assert_eq!(compute(&t, Pool::Compile), 10, "available - 2");
@@ -544,6 +550,40 @@ mod tests {
     }
 
     #[test]
+    fn fork_join_pools_capped_at_4_on_small_cpus_and_unchanged_above_12() {
+        // <= 12 LPs: VkPar, Sync, TexPar, Push capped at 4 (and home < 4 still respected).
+        let six_core = topo(12, 6, 6, 1, false, 12);
+        for p in [Pool::VkPar, Pool::Sync, Pool::TexPar, Pool::Push] {
+            assert_eq!(compute(&six_core, p), 4, "12T: {p:?}");
+        }
+        assert_eq!(compute(&six_core, Pool::SyncJoin), 3);
+        assert_eq!(compute(&six_core, Pool::ReleaseHelpers), 3);
+
+        // 2x3-core CCX (Ryzen 5 2600): Sync stays at home=3, Push/VkPar/TexPar cap at 4.
+        let ccx = topo(12, 6, 3, 2, false, 6);
+        assert_eq!(compute(&ccx, Pool::Sync), 3);
+        assert_eq!(compute(&ccx, Pool::SyncJoin), 2);
+        assert_eq!(compute(&ccx, Pool::Push), 4);
+        assert_eq!(compute(&ccx, Pool::VkPar), 4);
+        assert_eq!(compute(&ccx, Pool::TexPar), 4);
+
+        // >= 16 LPs: unchanged.
+        let eight_core = topo(16, 8, 8, 1, false, 14);
+        assert_eq!(compute(&eight_core, Pool::VkPar), 9);
+        assert_eq!(compute(&eight_core, Pool::Sync), 8);
+        assert_eq!(compute(&eight_core, Pool::SyncJoin), 7);
+        assert_eq!(compute(&eight_core, Pool::TexPar), 8);
+        assert_eq!(compute(&eight_core, Pool::Push), 8);
+        assert_eq!(compute(&eight_core, Pool::ReleaseHelpers), 7);
+
+        // Explicit env overrides above 4 remain accepted on all pools.
+        assert_eq!(Pool::VkPar.accept_env(7), Some(7));
+        assert_eq!(Pool::Sync.accept_env(6), Some(6));
+        assert_eq!(Pool::Push.accept_env(6), Some(6));
+        assert_eq!(Pool::TexPar.accept_env(6), Some(6));
+    }
+
+    #[test]
     fn the_tables() {
         let rows: [(&str, Topology, usize, usize, [usize; 12]); 8] = [
             // (name, topology, stream, home, widths)
@@ -552,14 +592,14 @@ mod tests {
                 topo(8, 4, 4, 1, false, 8),
                 4,
                 4,
-                [5, 4, 3, 2, 4, 4, 3, 2, 6, 8, 4, 3],
+                [4, 4, 3, 2, 4, 4, 3, 2, 6, 8, 4, 3],
             ),
             (
                 "12T",
                 topo(12, 6, 6, 1, false, 12),
                 6,
                 6,
-                [7, 6, 5, 2, 6, 6, 5, 3, 10, 12, 6, 4],
+                [4, 4, 3, 2, 4, 4, 3, 3, 10, 12, 6, 4],
             ),
             (
                 "16T",
@@ -597,14 +637,14 @@ mod tests {
                 topo(4, 4, 4, 1, false, 4),
                 4,
                 4,
-                [5, 4, 3, 2, 4, 4, 3, 2, 4, 4, 4, 3],
+                [4, 4, 3, 2, 4, 4, 3, 2, 4, 4, 4, 3],
             ),
             (
                 "6T",
                 topo(6, 6, 6, 1, false, 6),
                 6,
                 6,
-                [7, 6, 5, 2, 6, 6, 5, 3, 4, 6, 6, 4],
+                [4, 4, 3, 2, 4, 4, 3, 3, 4, 6, 6, 4],
             ),
         ];
         for (name, t, stream_w, home_w, want) in rows {
