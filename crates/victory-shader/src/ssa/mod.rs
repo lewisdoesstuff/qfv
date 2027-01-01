@@ -117,7 +117,7 @@ pub fn settings_key() -> String {
     if on == Passes::NONE {
         return String::new();
     }
-    let mut key = String::from(" ssa-ir=1");
+    let mut key = String::from(" ssa-ir=2");
     for p in Pass::ALL.into_iter().filter(|&p| !on.has(p)) {
         key.push_str(",-");
         key.push_str(p.name());
@@ -245,9 +245,9 @@ mod tests {
         TEST_PASSES.set(Some(Passes::NONE));
         assert_eq!(settings_key(), "");
         TEST_PASSES.set(Some(Passes::ALL));
-        assert_eq!(settings_key(), " ssa-ir=1");
+        assert_eq!(settings_key(), " ssa-ir=2");
         TEST_PASSES.set(Some(Passes::ALL.without(Pass::Number)));
-        assert_eq!(settings_key(), " ssa-ir=1,-number");
+        assert_eq!(settings_key(), " ssa-ir=2,-number");
         TEST_PASSES.set(None);
     }
 }

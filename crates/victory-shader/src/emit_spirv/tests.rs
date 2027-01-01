@@ -1817,3 +1817,76 @@ fn vec_ssbo_bda_room_skips_loop_header() {
     );
     spirv_val(&words);
 }
+
+#[test]
+fn vec_ssbo_bda_room_xyz_load_and_vec4_store() {
+    use super::options::TEST_VEC_SSBO;
+    let mut s = Shader::new(false);
+    s.threads = Some([64, 1, 1]);
+    let entry = s.entry;
+    let (void, i32t, res) = (s.t.void, s.t.i32, s.t.res_ret);
+    let src = s.root_srv_handle(0);
+    let dst = s.root_uav_handle(1);
+    let zero = s.m.i32(0);
+    let undef_i = s.m.undef(i32t);
+    let mask_xyz = s.m.i8(0x7);
+    let mask_xyzw = s.m.i8(0xF);
+    let align8 = s.m.i32(8);
+    let align16 = s.m.i32(16);
+
+    let loaded = s.op(
+        entry,
+        "rawBufferLoad.f32",
+        Attr::ReadOnly,
+        res,
+        139,
+        &[src, zero, undef_i, mask_xyz, align8],
+    );
+    let x = s.m.extract(entry, loaded, 0);
+    let y = s.m.extract(entry, loaded, 1);
+    let z = s.m.extract(entry, loaded, 2);
+    s.op(
+        entry,
+        "rawBufferStore.f32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[dst, zero, undef_i, x, y, z, x, mask_xyzw, align16],
+    );
+    s.m.terminate(entry, Term::Ret);
+
+    let layout = SpirvLayout {
+        root_views: vec![(0, SpirvRootViewKind::Srv), (1, SpirvRootViewKind::Uav)],
+        bda_rooms: 0b11, // both SRV 0 and UAV 1 are room-checked (`Access::BdaRoom`)
+        ..Default::default()
+    };
+
+    TEST_VEC_SSBO.set(Some(true));
+    let words = compile(&mut s, &layout);
+    TEST_VEC_SSBO.set(None);
+
+    let vec_len = |ty_id: u32| -> Option<u32> {
+        insts_of(&words)
+            .into_iter()
+            .find(|i| i.op == 23 /* OpTypeVector */ && i.words.get(1) == Some(&ty_id))
+            .and_then(|i| i.words.get(3).copied())
+    };
+    let has_uvec2_load = insts_of(&words).into_iter().any(|i| {
+        i.op == OP_LOAD
+            && i.words.get(4) == Some(&2 /* Aligned */)
+            && i.words.get(5) == Some(&8)
+            && vec_len(i.words[1]) == Some(2)
+    });
+    assert!(
+        has_uvec2_load,
+        "0x7 BdaRoom load must emit Aligned 8 uvec2 load"
+    );
+    let has_uvec4_store = insts_of(&words).into_iter().any(|i| {
+        i.op == OP_STORE && i.words.get(3) == Some(&2 /* Aligned */) && i.words.get(4) == Some(&16)
+    });
+    assert!(
+        has_uvec4_store,
+        "0xF BdaRoom store must emit Aligned 16 uvec4 store"
+    );
+    spirv_val(&words);
+}

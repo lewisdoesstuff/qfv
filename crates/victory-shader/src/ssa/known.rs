@@ -218,10 +218,18 @@ pub struct Knowledge {
     builtins: HashMap<Value, u32>,
     size: Option<u32>,
     local: Option<u64>,
+    local_size: Option<[u64; 3]>,
 }
 
 impl Knowledge {
     pub fn new(m: &Module) -> Knowledge {
+        // (`LocalSize`)
+        let local_size = m
+            .header
+            .modes
+            .iter()
+            .find(|w| w[0] == 17 && w.len() == 4)
+            .map(|w| [u64::from(w[1]), u64::from(w[2]), u64::from(w[3])]);
         Knowledge {
             builtins: m
                 .decorations
@@ -232,13 +240,8 @@ impl Knowledge {
                 })
                 .collect(),
             size: m.wave_size,
-            // (`LocalSize`)
-            local: m
-                .header
-                .modes
-                .iter()
-                .find(|w| w[0] == 17 && w.len() == 4)
-                .map(|w| w[1..].iter().map(|&n| u64::from(n)).product()),
+            local: local_size.map(|sz| sz.iter().copied().product()),
+            local_size,
             ..Knowledge::default()
         }
     }
@@ -548,9 +551,40 @@ impl Knowledge {
                 }
                 _ => any,
             },
+            CompositeExtract => {
+                let src = m.inst(i.args[0]);
+                if src.op == Load
+                    && i.lits.len() == 1
+                    && self.builtins.get(&m.base(src.args[0])) == Some(&27)
+                    && let Some(sz) = self.local_size
+                    && let k = i.lits[0] as usize
+                    && k < 3
+                {
+                    Known::up_to(sz[k].max(1) - 1)
+                } else {
+                    any
+                }
+            }
             Load => {
-                let base = m.base(i.args[0]);
+                let ptr = i.args[0];
+                let base = m.base(ptr);
                 match self.builtins.get(&base) {
+                    // LocalInvocationId (uvec3), bounded by LocalSize.
+                    Some(27) => match self.local_size {
+                        Some(sz) => {
+                            let pi = m.inst(ptr);
+                            let bound = if pi.op == AccessChain && pi.args.len() == 2 {
+                                match m.const_bits(pi.args[1]) {
+                                    Some(k) if k < 3 => sz[k as usize],
+                                    _ => sz[0].max(sz[1]).max(sz[2]),
+                                }
+                            } else {
+                                sz[0].max(sz[1]).max(sz[2])
+                            };
+                            Known::up_to(bound.max(1) - 1)
+                        }
+                        None => any,
+                    },
                     // SubgroupSize, SubgroupLocalInvocationId, LocalInvocationIndex.
                     Some(36) => self
                         .size
@@ -1074,6 +1108,39 @@ mod tests {
             glsl::ROUND_EVEN,
         ] {
             check(Op::Ext, &[n], 1);
+        }
+    }
+
+    #[test]
+    fn local_invocation_id_bounded_by_local_size() {
+        let mut m = Module::default();
+        m.header.modes.push(vec![17, 64, 4, 2]);
+        let u32_t = m.u32();
+        let v3_t = m.vector(u32_t, 3);
+        let p_v3 = m.intern(Type::Pointer(class::INPUT, v3_t));
+        let p_u32 = m.intern(Type::Pointer(class::INPUT, u32_t));
+        let var = m.make(Op::Variable, p_v3, &[], &[class::INPUT]);
+        m.decorations.push(Decoration {
+            target: Decl::Value(var),
+            member: None,
+            kind: deco::BUILTIN,
+            lits: vec![27],
+        });
+        let mut know = Knowledge::new(&m);
+        for (c, want_max) in [(0u64, 63u64), (1, 3), (2, 1)] {
+            let idx = m.scalar(u32_t, c);
+            let ptr = m.make(Op::AccessChain, p_u32, &[var, idx], &[]);
+            let ld = m.make(Op::Load, u32_t, &[ptr], &[]);
+            let k = know.int(&m, ld);
+            assert_eq!(k.min, 0);
+            assert_eq!(k.max, want_max);
+        }
+        let whole = m.make(Op::Load, v3_t, &[var], &[]);
+        for (c, want_max) in [(0u32, 63u64), (1, 3), (2, 1)] {
+            let ex = m.make(Op::CompositeExtract, u32_t, &[whole], &[c]);
+            let k = know.int(&m, ex);
+            assert_eq!(k.min, 0);
+            assert_eq!(k.max, want_max);
         }
     }
 }

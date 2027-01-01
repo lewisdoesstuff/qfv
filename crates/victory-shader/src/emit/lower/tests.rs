@@ -841,8 +841,39 @@ fn lds_bounds_dynamic_load_store_and_atomic_guarded() {
         0x0000_0100, // ds_add_u32 v0, v1
         S_ENDPGM,
     ];
-    let on = lower_lds_spirv(&words, 1 << 15, true);
-    let off = lower_lds_spirv(&words, 1 << 15, false);
+    // With a large LDS (32 KiB = 8192 dwords), `LocalInvocationId.x` (0..63) is statically
+    // proven in bounds by `ssa::known`, eliminating every bounds check, guard, and select.
+    let proven_on = lower_lds_spirv(&words, 1 << 15, true);
+    let proven_off = lower_lds_spirv(&words, 1 << 15, false);
+    assert_eq!(
+        count_spv_op(&proven_on, 176 /* OpULessThan */),
+        count_spv_op(&proven_off, 176)
+    );
+    assert_eq!(
+        count_spv_op(&proven_on, 247 /* OpSelectionMerge */),
+        count_spv_op(&proven_off, 247)
+    );
+    assert_eq!(
+        count_spv_op(&proven_on, 169 /* OpSelect */),
+        count_spv_op(&proven_off, 169)
+    );
+
+    // With an unbounded dynamic address (v1 = s0, WorkgroupId.x) and 32 KiB LDS, every
+    // dynamic load, store, and atomic keeps its exact bounds guard.
+    let unbounded = [
+        0x7E02_0200, // v_mov_b32 v1, s0
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        0xD8D8_0000,
+        0x0200_0001, // ds_read_b32 v2, v1
+        0xD834_0004,
+        0x0000_0201, // ds_write_b32 v1, v2 offset:4
+        0xD800_0000,
+        0x0000_0201, // ds_add_u32 v1, v2
+        S_ENDPGM,
+    ];
+    let on = lower_lds_spirv(&unbounded, (1 << 15) | (1 << 7), true);
+    let off = lower_lds_spirv(&unbounded, (1 << 15) | (1 << 7), false);
     // 4 dynamic LDS accesses at two offsets (v0+0 shared by write/read/atomic via GVN, plus v0+4).
     assert_eq!(
         count_spv_op(&on, 176 /* OpULessThan */),
@@ -889,10 +920,49 @@ fn lds_read_coalesce_b64_b128_and_read2() {
         0x0000_0B00, // ds_write_b32 v0, v11 offset:28
         S_ENDPGM,
     ];
+    // With a large LDS (32 KiB), `LocalInvocationId.x` (0..63) proves all three reads in bounds,
+    // so `ssa::passes` collapses every coalesced OpSelectionMerge diamond and OpPhi.
     crate::emit_spirv::options::TEST_LDS_READ_COALESCE.set(Some(true));
-    let on = lower_lds_spirv(&words, 1 << 15, true);
+    let proven_on = lower_lds_spirv(&words, 1 << 15, true);
     crate::emit_spirv::options::TEST_LDS_READ_COALESCE.set(Some(false));
-    let off = lower_lds_spirv(&words, 1 << 15, true);
+    let proven_off = lower_lds_spirv(&words, 1 << 15, true);
+    crate::emit_spirv::options::TEST_LDS_READ_COALESCE.set(None);
+    assert_eq!(count_spv_op(&proven_on, 247 /* OpSelectionMerge */), 0);
+    assert_eq!(count_spv_op(&proven_off, 247 /* OpSelectionMerge */), 0);
+    assert_eq!(count_spv_op(&proven_on, 245 /* OpPhi */), 0);
+
+    // With an unbounded dynamic address (v1 = s0, WorkgroupId.x) and 32 KiB LDS,
+    // coalesced reads retain their OpSelectionMerge fast/slow diamonds and OpPhi nodes.
+    let unbounded = [
+        0x7E02_0200, // v_mov_b32 v1, s0
+        0xDBFC_0000,
+        0x0400_0001, // ds_read_b128 v[4:7], v1
+        0xD9D8_0010,
+        0x0800_0001, // ds_read_b64 v[8:9], v1 offset:16
+        0xD8DC_0302,
+        0x0A00_0001, // ds_read2_b32 v[10:11], v1 offset0:2 offset1:3
+        0xD834_0000,
+        0x0000_0401, // ds_write_b32 v1, v4
+        0xD834_0004,
+        0x0000_0501, // ds_write_b32 v1, v5 offset:4
+        0xD834_0008,
+        0x0000_0601, // ds_write_b32 v1, v6 offset:8
+        0xD834_000C,
+        0x0000_0701, // ds_write_b32 v1, v7 offset:12
+        0xD834_0010,
+        0x0000_0801, // ds_write_b32 v1, v8 offset:16
+        0xD834_0014,
+        0x0000_0901, // ds_write_b32 v1, v9 offset:20
+        0xD834_0018,
+        0x0000_0A01, // ds_write_b32 v1, v10 offset:24
+        0xD834_001C,
+        0x0000_0B01, // ds_write_b32 v1, v11 offset:28
+        S_ENDPGM,
+    ];
+    crate::emit_spirv::options::TEST_LDS_READ_COALESCE.set(Some(true));
+    let on = lower_lds_spirv(&unbounded, (1 << 15) | (1 << 7), true);
+    crate::emit_spirv::options::TEST_LDS_READ_COALESCE.set(Some(false));
+    let off = lower_lds_spirv(&unbounded, (1 << 15) | (1 << 7), true);
     crate::emit_spirv::options::TEST_LDS_READ_COALESCE.set(None);
 
     // Coalesced reads emit 1 OpSelectionMerge diamond per multi-dword read (3 total)

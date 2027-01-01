@@ -1533,6 +1533,8 @@ fn buffer_load(
             0x3 => Some((0u32, 2u32, 0u32, 8u32)),
             0x6 => Some((1u32, 2u32, 4u32, 4u32)),
             0xC => Some((2u32, 2u32, 8u32, 8u32)),
+            0x7 => Some((0u32, 3u32, 0u32, 8u32)),
+            0xE => Some((1u32, 3u32, 4u32, 4u32)),
             _ => None,
         };
         if let Some((start, count, byte_off, max_align)) = shape {
@@ -1561,15 +1563,28 @@ fn buffer_load(
             ctx.w.label(then_lbl);
             let align = bda_align(ctx, raw_align, max_align);
             let addr = bda_addr_const(ctx, addr0, byte_off);
-            let vec = if count == 4 {
-                load_uvec4_at(ctx, addr, align)
-            } else {
-                load_uvec2_at(ctx, addr, align)
-            };
             let mut fast_words = [0u32; 4];
-            for k in 0..count {
-                fast_words[k as usize] =
-                    ctx.w.emit_res(spv::OP_COMPOSITE_EXTRACT, u32_ty, &[vec, k]);
+            if count == 4 {
+                let vec = load_uvec4_at(ctx, addr, align);
+                for k in 0..4 {
+                    fast_words[k as usize] =
+                        ctx.w.emit_res(spv::OP_COMPOSITE_EXTRACT, u32_ty, &[vec, k]);
+                }
+            } else if count == 3 {
+                let vec = load_uvec2_at(ctx, addr, align);
+                fast_words[0] = ctx.w.emit_res(spv::OP_COMPOSITE_EXTRACT, u32_ty, &[vec, 0]);
+                fast_words[1] = ctx.w.emit_res(spv::OP_COMPOSITE_EXTRACT, u32_ty, &[vec, 1]);
+                let tail_addr = bda_addr_const(ctx, addr0, byte_off + 8);
+                let tail_ptr = bda_ptr(ctx, tail_addr, false);
+                fast_words[2] =
+                    ctx.w
+                        .emit_res(spv::OP_LOAD, u32_ty, &[tail_ptr, spv::MEM_OP_ALIGNED, 4]);
+            } else {
+                let vec = load_uvec2_at(ctx, addr, align);
+                for k in 0..2 {
+                    fast_words[k as usize] =
+                        ctx.w.emit_res(spv::OP_COMPOSITE_EXTRACT, u32_ty, &[vec, k]);
+                }
             }
             ctx.w.emit_void(spv::OP_BRANCH, &[merge_lbl]);
 
@@ -1694,6 +1709,78 @@ fn buffer_store(ctx: &mut EmitCtx<'_>, fname: &str, args: &[V]) -> Result<(), St
                 return Ok(());
             }
             _ => {}
+        }
+    }
+    if super::options::vec_ssbo()
+        && wpe == 1
+        && !ctx.cur_blk_is_loop_header
+        && let Access::BdaRoom {
+            addr0,
+            idx0,
+            len,
+            wide: false,
+            ..
+        } = access
+    {
+        let raw_align = args.get(9).copied();
+        let shape = match mask {
+            0xF => Some((0u32, 4u32, 0u32, 16u32)),
+            0x3 => Some((0u32, 2u32, 0u32, 8u32)),
+            0x6 => Some((1u32, 2u32, 4u32, 4u32)),
+            0xC => Some((2u32, 2u32, 8u32, 8u32)),
+            _ => None,
+        };
+        if let Some((start, count, byte_off, max_align)) = shape {
+            let mut words = [0u32; 4];
+            for k in 0..count {
+                let v = ctx.val(vals[(start + k) as usize])?;
+                words[k as usize] = unpack_elem(ctx, elem, v)[0];
+            }
+            let u32_ty = ctx.w.ty_u32();
+            let bool_ty = ctx.w.ty_bool();
+            let need_c = ctx.w.const_u32(start + count);
+            let len_ok = ctx
+                .w
+                .emit_res(spv::OP_U_GREATER_THAN_EQUAL, bool_ty, &[len, need_c]);
+            let limit = ctx.w.emit_res(spv::OP_I_SUB, u32_ty, &[len, need_c]);
+            let idx_ok = ctx
+                .w
+                .emit_res(spv::OP_U_LESS_THAN_EQUAL, bool_ty, &[idx0, limit]);
+            let all_ok = ctx
+                .w
+                .emit_res(spv::OP_LOGICAL_AND, bool_ty, &[len_ok, idx_ok]);
+
+            let (then_lbl, else_lbl, merge_lbl) =
+                (ctx.w.alloc_id(), ctx.w.alloc_id(), ctx.w.alloc_id());
+            ctx.w.emit_void(spv::OP_SELECTION_MERGE, &[merge_lbl, 0]);
+            ctx.w
+                .emit_void(spv::OP_BRANCH_CONDITIONAL, &[all_ok, then_lbl, else_lbl]);
+
+            ctx.w.label(then_lbl);
+            let align = bda_align(ctx, raw_align, max_align);
+            let addr = bda_addr_const(ctx, addr0, byte_off);
+            if count == 4 {
+                let v4_ty = ctx.w.ty_vec(u32_ty, 4);
+                let vec = ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, v4_ty, &words);
+                store_uvec4_at(ctx, addr, align, vec);
+            } else {
+                let v2_ty = ctx.w.ty_vec(u32_ty, 2);
+                let vec = ctx
+                    .w
+                    .emit_res(spv::OP_COMPOSITE_CONSTRUCT, v2_ty, &words[..2]);
+                store_uvec2_at(ctx, addr, align, vec);
+            }
+            ctx.w.emit_void(spv::OP_BRANCH, &[merge_lbl]);
+
+            ctx.w.label(else_lbl);
+            for k in 0..count {
+                store_word(ctx, &access, start + k, words[k as usize]);
+            }
+            ctx.w.emit_void(spv::OP_BRANCH, &[merge_lbl]);
+
+            ctx.w.label(merge_lbl);
+            ctx.cur_label = merge_lbl;
+            return Ok(());
         }
     }
     for c in 0..4u32 {

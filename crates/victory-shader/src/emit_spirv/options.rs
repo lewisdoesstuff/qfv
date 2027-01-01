@@ -226,6 +226,9 @@ pub fn lds_guard_coalesce() -> bool {
 /// `ds_read` (`b64`/`b96`/`b128`/`read2`) bounds checks into a single wrap-free fast-path
 /// check with contiguous unchecked loads, falling back to per-dword clamped loads on
 /// partial-OOB or 32-bit address wrap.
+///
+/// Verified on RTX 5070 Ti (`#3344` vs `#3345` dense downtown 4K `city-dense-drive`):
+/// `9f017d90` runs faster at `0.252 ms/call` (`19.1%`) vs `0.277 ms/call` (`21.4%`) off.
 pub fn lds_read_coalesce() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_LDS_READ_COALESCE.get() {
@@ -257,7 +260,7 @@ pub fn options_key() -> String {
         k.push_str(" quad-swizzle-fast=1");
     }
     if vec_ssbo() {
-        k.push_str(" vec-ssbo=2");
+        k.push_str(" vec-ssbo=3");
     }
     if lds_guard_coalesce() {
         k.push_str(" lds-guard-coalesce=1");
