@@ -28,6 +28,7 @@ mod game_settings;
 mod graphics;
 mod launch;
 mod lock_pages;
+mod mods_scan;
 mod monitor;
 mod preset;
 mod process;

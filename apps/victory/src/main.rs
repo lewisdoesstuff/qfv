@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod mods;
 #[cfg(windows)]
 mod prewarm;
 #[cfg(windows)]

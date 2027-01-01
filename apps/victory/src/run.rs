@@ -43,6 +43,9 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    if execute {
+        crate::mods::load_pre_map();
+    }
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -778,6 +781,9 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Post-map, pre-entry mods: ScriptHookVI / ViceHook SDKs, *.asi plugins,
+    // and VictoryModInit / VertexModInit callbacks.
+    crate::mods::load_post_map(image.base(), hash.as_str());
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

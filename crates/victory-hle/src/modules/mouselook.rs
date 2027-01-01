@@ -362,7 +362,9 @@ mod hook {
     /// `base` is the mapped image of the title and no title thread runs yet.
     pub unsafe fn install(base: usize, blake3_hex: &str) -> bool {
         if !enabled() {
-            tracing::info!("mouselook: VICTORY_MOUSE_HOOK=0, using legacy stick look");
+            tracing::info!(
+                "mouselook: disabled (VICTORY_MOUSE_HOOK=0 or mod override), skipping direct look hook"
+            );
             return false;
         }
         if victory_gpu::bench::on() {

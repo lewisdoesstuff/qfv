@@ -17,6 +17,7 @@ use crate::dlss::{DlssFrameGen, DlssMode};
 use crate::game_settings;
 use crate::graphics::GraphicsPreset;
 use crate::lock_pages;
+use crate::mods_scan::{DiscoveredMod, ModKind, ModMeta};
 use crate::preset;
 use crate::progress;
 
@@ -37,6 +38,8 @@ pub const ALL: &[(&str, fn(&mut App))] = &[
     ("graphics", graphics),
     ("graphics-custom", graphics_custom),
     ("controls", controls),
+    ("mods", mods),
+    ("mods-empty", mods_empty),
     ("advanced", advanced),
     ("advanced-open", advanced_open),
     ("advanced-large-pages", advanced_large_pages),
@@ -85,6 +88,8 @@ pub fn ready() -> App {
         bindings_text: bindings::TEMPLATE.to_owned(),
         env_errors: Vec::new(),
         cache_dir: Some(cache),
+        mods: Vec::new(),
+        mods_dir: app.launcher_dir.join("mods"),
     };
     app
 }
@@ -291,6 +296,67 @@ fn graphics_custom(s: &mut App) {
 fn controls(s: &mut App) {
     *s = ready();
     s.tab = Tab::Controls;
+}
+
+fn mods(s: &mut App) {
+    *s = ready();
+    s.tab = Tab::Mods;
+    s.s.disabled_mods = vec!["kerosene.asi".into()];
+    let mods_dir = s.launcher_dir.join("mods");
+    s.facts.mods_dir = mods_dir.clone();
+    s.facts.mods = vec![
+        DiscoveredMod {
+            filename: "native_input.dll".into(),
+            filename_lower: "native_input.dll".into(),
+            path: mods_dir.join("native_input.dll"),
+            location: "mods/".into(),
+            kind: ModKind::PreMapDll,
+            size_bytes: 184_320,
+            meta: ModMeta {
+                name: Some("PC Native Controls".into()),
+                version: Some("1.4.2".into()),
+                author: Some("JF".into()),
+                description: Some("Native mouse look, keybinds, and dynamic KB/M glyphs.".into()),
+            },
+        },
+        DiscoveredMod {
+            filename: "ScriptHookVI.dll".into(),
+            filename_lower: "scripthookvi.dll".into(),
+            path: mods_dir.join("ScriptHookVI.dll"),
+            location: "mods/".into(),
+            kind: ModKind::RuntimeSdk,
+            size_bytes: 524_288,
+            meta: ModMeta {
+                name: Some("ScriptHookVI".into()),
+                version: Some("0.9.0".into()),
+                author: None,
+                description: Some("Native script runtime for .asi plugins.".into()),
+            },
+        },
+        DiscoveredMod {
+            filename: "Kerosene.asi".into(),
+            filename_lower: "kerosene.asi".into(),
+            path: s.launcher_dir.join("scripts").join("Kerosene.asi"),
+            location: "scripts/".into(),
+            kind: ModKind::AsiScript,
+            size_bytes: 96_256,
+            meta: ModMeta::default(),
+        },
+        DiscoveredMod {
+            filename: "dxgi.dll".into(),
+            filename_lower: "dxgi.dll".into(),
+            path: mods_dir.join("dxgi.dll"),
+            location: "mods/".into(),
+            kind: ModKind::ProxyBlocked,
+            size_bytes: 40_960,
+            meta: ModMeta::default(),
+        },
+    ];
+}
+
+fn mods_empty(s: &mut App) {
+    *s = ready();
+    s.tab = Tab::Mods;
 }
 
 fn advanced(s: &mut App) {

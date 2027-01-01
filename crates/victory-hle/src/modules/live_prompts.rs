@@ -43,6 +43,8 @@ pub const VALUE_RELEASE: [usize; 2] = [0x528_2af0, 0x1a1_bbd0];
 static LIVE: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static SITUATION: AtomicU8 = AtomicU8::new(0);
+/// 0 = unset (env/default), 1 = force off, 2 = force on.
+static ENABLED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
 /// Parses `VICTORY_LIVE_PROMPTS` (default `true`; `0`/`off`/`false` disables).
 #[must_use]
@@ -55,11 +57,53 @@ pub fn parse_enabled_env(value: Option<&str>) -> bool {
     })
 }
 
-/// Whether live prompt switching is enabled by `VICTORY_LIVE_PROMPTS` (default ON).
+/// Evaluates `VICTORY_LIVE_PROMPTS` together with `LARP_PROMPTS=xbox` (set by
+/// pre-map input mods such as `native_input.dll`).
+#[must_use]
+pub fn parse_enabled_with_larp(
+    victory_live_prompts: Option<&str>,
+    larp_prompts: Option<&str>,
+) -> bool {
+    if let Some(v) = victory_live_prompts
+        && !v.trim().is_empty()
+    {
+        return parse_enabled_env(Some(v));
+    }
+    if larp_prompts.is_some_and(|v| v.trim().eq_ignore_ascii_case("xbox")) {
+        return false;
+    }
+    true
+}
+
+/// Live override for the Scaleform live-prompt hook (for mod coexistence /
+/// launcher integration).
+pub fn set_enabled_override(on: Option<bool>) {
+    ENABLED_OVERRIDE.store(
+        match on {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether live prompt switching is enabled by `VICTORY_LIVE_PROMPTS` (default ON),
+/// respecting [`set_enabled_override`] and `LARP_PROMPTS=xbox`.
 #[must_use]
 pub fn enabled() -> bool {
+    match ENABLED_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_enabled_env(std::env::var("VICTORY_LIVE_PROMPTS").ok().as_deref()))
+    *ON.get_or_init(|| {
+        parse_enabled_with_larp(
+            std::env::var("VICTORY_LIVE_PROMPTS").ok().as_deref(),
+            std::env::var("LARP_PROMPTS").ok().as_deref(),
+        )
+    })
 }
 
 /// Whether the Scaleform live-prompt hook is currently installed and active.
@@ -603,7 +647,9 @@ mod hook {
     pub unsafe fn install(base: usize, image_size: usize, blake3_hex: &str) -> bool {
         sync_prompt_mode_from_env();
         if !enabled() {
-            tracing::info!("live_prompts: VICTORY_LIVE_PROMPTS=0, using static prompts");
+            tracing::info!(
+                "live_prompts: disabled (VICTORY_LIVE_PROMPTS=0 or mod override), skipping hook"
+            );
             return false;
         }
         if !blake3_hex.eq_ignore_ascii_case(BUILD_BLAKE3) {
@@ -712,6 +758,11 @@ mod tests {
         assert!(!parse_enabled_env(Some("0")));
         assert!(!parse_enabled_env(Some("off")));
         assert!(!parse_enabled_env(Some("false")));
+        assert!(parse_enabled_with_larp(None, None));
+        assert!(!parse_enabled_with_larp(None, Some("xbox")));
+        assert!(!parse_enabled_with_larp(None, Some(" Xbox ")));
+        assert!(parse_enabled_with_larp(Some("1"), Some("xbox")));
+        assert!(!parse_enabled_with_larp(Some("0"), None));
     }
 
     #[test]

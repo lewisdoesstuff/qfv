@@ -19,6 +19,7 @@ use crate::dlss::{self, DlssFrameGen};
 use crate::game_settings;
 use crate::launch;
 use crate::lock_pages;
+use crate::mods_scan;
 use crate::preset;
 use crate::process::{self, Output, Running};
 use crate::progress;
@@ -49,15 +50,17 @@ pub enum Tab {
     Display,
     Graphics,
     Controls,
+    Mods,
     Advanced,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Play,
         Tab::Display,
         Tab::Graphics,
         Tab::Controls,
+        Tab::Mods,
         Tab::Advanced,
     ];
 
@@ -67,6 +70,7 @@ impl Tab {
             Tab::Display => "Display",
             Tab::Graphics => "Graphics",
             Tab::Controls => "Controls",
+            Tab::Mods => "Mods",
             Tab::Advanced => "Advanced",
         }
     }
@@ -78,6 +82,7 @@ impl Tab {
             Tab::Display => "display",
             Tab::Graphics => "graphics",
             Tab::Controls => "controls",
+            Tab::Mods => "mods",
             Tab::Advanced => "advanced",
         }
     }
@@ -155,6 +160,10 @@ pub struct Facts {
     pub bindings_text: String,
     /// `extra_env` lines that are not `KEY=VALUE`.
     pub env_errors: Vec<String>,
+    /// Discovered mods under `<exe_dir>/mods/`, `mods/shvi/plugins/`, `scripts/`, and SDKs.
+    pub mods: Vec<mods_scan::DiscoveredMod>,
+    /// `<exe_dir>/mods` path shown on the Mods tab.
+    pub mods_dir: PathBuf,
 }
 
 /// The text fields' editors (Rune keeps a caret and an undo history in
@@ -481,6 +490,8 @@ impl App {
             bindings_path,
             bindings_text,
             env_errors: launch::parse_overrides(&self.s.extra_env).1,
+            mods: mods_scan::scan(&exe_dir),
+            mods_dir: exe_dir.join("mods"),
         };
         self.facts_for = Some((self.s.clone(), Instant::now()));
         let changed = facts != self.facts;
@@ -1517,6 +1528,37 @@ impl App {
         {
             open_path(dir);
         }
+    }
+
+    /// Creates `<exe_dir>/mods/` if missing and opens it in Explorer.
+    pub fn open_mods_folder(&mut self) {
+        if self.fixture {
+            return;
+        }
+        let dir = self.exe_dir().join("mods");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.say(
+                Tone::Error,
+                format!("Could not create {}: {e}", dir.display()),
+            );
+            return;
+        }
+        open_path(&dir);
+        self.refresh_mods();
+    }
+
+    /// Rescans mod directories on disk immediately.
+    pub fn refresh_mods(&mut self) {
+        if self.fixture {
+            return;
+        }
+        self.forget_facts();
+        self.refresh_facts();
+    }
+
+    /// Toggles an individual mod in `Settings::disabled_mods` (autosaves).
+    pub fn toggle_mod(&mut self, filename_lower: &str) {
+        self.s.toggle_mod_enabled(filename_lower);
     }
 
     // ---- what the window asks ----

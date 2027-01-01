@@ -43,6 +43,30 @@ pub(super) fn mnk_mode(value: Option<&str>) -> Mnk {
     }
 }
 
+/// Effective MNK mode combining `VICTORY_MNK` with pre-map mod coexistence
+/// signals (`LARP_MNK=0` / `LARP_CONTROLS=pad`). An explicit `VICTORY_MNK=1`
+/// still wins; under `Auto`, a pre-map mod disabling MNK stands QFV down.
+pub(super) fn effective_mnk_mode(
+    victory_mnk: Option<&str>,
+    larp_mnk: Option<&str>,
+    larp_controls: Option<&str>,
+) -> Mnk {
+    let mode = mnk_mode(victory_mnk);
+    if mode != Mnk::Auto {
+        return mode;
+    }
+    if larp_mnk.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "pad"
+        )
+    }) || larp_controls.is_some_and(|v| v.trim().eq_ignore_ascii_case("pad"))
+    {
+        return Mnk::Off;
+    }
+    Mnk::Auto
+}
+
 /// Whether mouse look runs: `auto` stays out of the way of a bench route.
 pub(super) fn mnk_wanted(mode: Mnk, bench: bool) -> bool {
     match mode {
@@ -206,13 +230,15 @@ pub(super) fn look_stick(
 }
 
 #[cfg(windows)]
-pub(super) use os::{Capture, Raw, release_now, take_key_event, take_raw_key_downs, wanted};
+pub(super) use os::{
+    Capture, Raw, release_now, set_enabled_override, take_key_event, take_raw_key_downs, wanted,
+};
 
 #[cfg(windows)]
 mod os {
     use std::sync::OnceLock;
     use std::sync::atomic::{
-        AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+        AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
     };
     use std::time::{Duration, Instant};
 
@@ -291,9 +317,33 @@ mod os {
         }
     }
 
+    /// 0 = unset, 1 = stood down by pre-map input mod, 2 = forced on.
+    static ENABLED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+    /// Overrides mouse look capture (used by the mod loader when a pre-map
+    /// input mod like `native_input.dll` owns raw mouse / `ClipCursor`).
+    pub(in super::super) fn set_enabled_override(on: Option<bool>) {
+        ENABLED_OVERRIDE.store(
+            match on {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            },
+            Relaxed,
+        );
+    }
+
     /// Whether mouse look runs (`VICTORY_MNK`, [`mnk_wanted`]), overridable
-    /// live from the in-game menu.
+    /// live from the in-game menu and automatically stood down when a pre-map
+    /// input mod sets `LARP_MNK=0` / `LARP_CONTROLS=pad` (unless `VICTORY_MNK`
+    /// was explicitly forced to `1`).
     pub(in super::super) fn wanted() -> bool {
+        let explicit = mnk_mode(std::env::var("VICTORY_MNK").ok().as_deref());
+        match ENABLED_OVERRIDE.load(Relaxed) {
+            1 if explicit != Mnk::On => return false,
+            2 => return true,
+            _ => {}
+        }
         if let Some(m) = victory_gpu::menu::live_mnk_mode() {
             let mode = match m {
                 0 => Mnk::Off,
@@ -304,7 +354,11 @@ mod os {
         }
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let mode = mnk_mode(std::env::var("VICTORY_MNK").ok().as_deref());
+            let mode = effective_mnk_mode(
+                std::env::var("VICTORY_MNK").ok().as_deref(),
+                std::env::var("LARP_MNK").ok().as_deref(),
+                std::env::var("LARP_CONTROLS").ok().as_deref(),
+            );
             let on = mnk_wanted(mode, victory_gpu::bench::on());
             if on {
                 victory_gpu::window_mode::on_toggle(request_release);
@@ -769,6 +823,15 @@ mod tests {
         );
         assert!(mnk_wanted(Mnk::On, true));
         assert!(!mnk_wanted(Mnk::Off, false));
+        // Pre-map input mod coexistence (`LARP_MNK=0` / `LARP_CONTROLS=pad`).
+        assert_eq!(effective_mnk_mode(None, Some("0"), None), Mnk::Off);
+        assert_eq!(effective_mnk_mode(Some("auto"), Some("0"), None), Mnk::Off);
+        assert_eq!(effective_mnk_mode(None, None, Some("pad")), Mnk::Off);
+        assert_eq!(
+            effective_mnk_mode(Some("1"), Some("0"), Some("pad")),
+            Mnk::On
+        );
+        assert_eq!(effective_mnk_mode(None, None, None), Mnk::Auto);
     }
 
     #[test]

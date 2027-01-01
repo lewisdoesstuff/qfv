@@ -241,3 +241,26 @@ fn large_pages_show_their_state_and_ask_only_on_a_press() {
     assert!(rt.find("lamp-bar").is_some());
     assert!(rt.find("lamp-large-pages").is_some());
 }
+
+#[test]
+fn mods_tab_toggles_master_and_individual_mods() {
+    let mut rt = tall_window("mods");
+    assert!(rt.state.s.mods_enabled);
+    assert!(rt.state.s.is_mod_disabled("kerosene.asi"));
+    assert!(!rt.state.s.is_mod_disabled("native_input.dll"));
+    // Blocked proxy has no toggle, only a Skipped badge.
+    assert!(rt.find("mod-blocked-3").is_some());
+    assert!(rt.find("mod-toggle-3").is_none());
+
+    // Toggle native_input.dll off, and re-enable kerosene.asi.
+    rt.click("mod-toggle-0");
+    rt.click("mod-toggle-2");
+    rest(&mut rt);
+    assert!(rt.state.s.is_mod_disabled("native_input.dll"));
+    assert!(!rt.state.s.is_mod_disabled("kerosene.asi"));
+
+    // Master toggle turns mods_enabled off.
+    rt.click("mods-enabled-switch");
+    rest(&mut rt);
+    assert!(!rt.state.s.mods_enabled);
+}

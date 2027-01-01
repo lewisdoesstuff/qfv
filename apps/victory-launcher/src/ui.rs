@@ -9,6 +9,7 @@ mod controls;
 mod display;
 mod graphics;
 pub mod icons;
+mod mods;
 mod play;
 pub mod widgets;
 
@@ -47,6 +48,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         Tab::Display => display::page(s, &l, &mut layer, ws_w),
         Tab::Graphics => graphics::page(s, &l, &mut layer, ws_w),
         Tab::Controls => controls::page(s, &l),
+        Tab::Mods => mods::page(s, &l),
         Tab::Advanced => advanced::page(s, &l, ws_w),
     };
 
@@ -110,6 +112,7 @@ fn tab_icon(t: Tab) -> &'static Icon {
         Tab::Display => &icons::TAB_DISPLAY,
         Tab::Graphics => &icons::TAB_GRAPHICS,
         Tab::Controls => &icons::TAB_CONTROLS,
+        Tab::Mods => &icons::TAB_MODS,
         Tab::Advanced => &icons::TAB_ADVANCED,
     }
 }
@@ -118,8 +121,8 @@ fn tab_icon(t: Tab) -> &'static Icon {
 fn tabs(s: &App, width: f32) -> El {
     let p = pal();
     let idx = Tab::ALL.iter().position(|t| *t == s.tab).unwrap_or(0);
-    let compact = width < 880.0;
-    let tab_w = if compact { 82.0 } else { 104.0 };
+    let compact = width < 940.0;
+    let tab_w = if compact { 72.0 } else { 94.0 };
     let gap = 4.0;
     let step = tab_w + gap;
     let total_w = step * Tab::ALL.len() as f32 - gap;

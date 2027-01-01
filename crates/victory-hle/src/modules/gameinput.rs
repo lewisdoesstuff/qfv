@@ -187,6 +187,15 @@ fn poll_interval() -> Duration {
 /// sweeps a key change wakes the poll; this catches one missed).
 const KEY_SWEEP: Duration = Duration::from_millis(8);
 
+/// Allows the mod loader to stand down QFV's built-in KB/M mouse capture when
+/// a pre-map input mod (such as `native_input.dll`) owns raw mouse / `ClipCursor`.
+pub fn set_mnk_enabled_override(on: Option<bool>) {
+    #[cfg(windows)]
+    mouse::set_enabled_override(on);
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
@@ -830,14 +839,17 @@ impl State {
         // which controls, and the keys of the stand-in pad.
         let bindings = bindings.filter(|_| route.is_none());
         let mut pads = pads;
-        // Without a `bindings.ini` (stock keyboard stand-in), keep keyboard
-        // controls (Enter=A, WASD, ...) working on the first connected pad so
-        // stray HID devices (sim wheels, analog keyboards) cannot eat Enter.
-        if bindings.is_none()
-            && !keys.is_empty()
+        // Keep keyboard controls working on the first connected pad so
+        // keyboard + controller coexist seamlessly (and stray HID devices
+        // such as sim wheels or analog keyboards cannot eat keyboard input).
+        if !keys.is_empty()
             && let Some(pad) = pads.iter_mut().flatten().next()
         {
-            overlay_pad(pad, fallback(&keys));
+            let kbd = match bindings {
+                Some(b) => b.stand_in(&keys, None),
+                None => fallback(&keys),
+            };
+            overlay_pad(pad, kbd);
         }
         if let Some(look) = look
             && let Some(pad) = pads.iter_mut().flatten().next()
@@ -2030,8 +2042,8 @@ mod tests {
         release(r);
     }
 
-    /// A real pad keeps its own state under the file: the mouse adds its
-    /// look and the buttons the file gives it, and the keyboard does nothing.
+    /// A real pad keeps its own state under the file when no keys are pressed,
+    /// while mouse look/buttons and bound keyboard keys overlay onto it cleanly.
     #[test]
     fn a_real_pad_keeps_its_state_under_a_bindings_file() {
         let (hub, host) = fake();
@@ -2041,7 +2053,7 @@ mod tests {
             left_x: -0.5,
             ..Default::default()
         });
-        host.lock().unwrap().keys = vec![key(b'F'), key(b'D')];
+        host.lock().unwrap().keys = Vec::new();
         host.lock().unwrap().look = Some(mouse::Look::new((0.1, 0.2), mouse::RIGHT));
         hub.poll();
         let r = current(hub, GAMEPAD_KIND, 0).unwrap();
@@ -2062,6 +2074,43 @@ mod tests {
             current(hub, GAMEPAD_KIND, FALLBACK),
             Err(DEVICE_DISCONNECTED)
         );
+    }
+
+    /// With a connected controller AND a parsed `bindings.ini`, keyboard movement
+    /// and button presses overlay onto the connected pad instead of being dropped.
+    #[test]
+    fn bindings_keyboard_overlays_onto_connected_pad() {
+        let (hub, host) = fake();
+        let parsed = mnk::parse("MoveUp = W\nX = Space\nLT = Mouse2\n").unwrap();
+        host.lock().unwrap().bindings = Some(Box::leak(Box::new(parsed)));
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: B,
+            left_x: -0.5,
+            ..Default::default()
+        });
+        host.lock().unwrap().keys = vec![key(b'W'), key(0x20)]; // W + Space
+        host.lock().unwrap().look = Some(mouse::Look::new((0.1, 0.2), mouse::RIGHT));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, 0).unwrap();
+        let p = pad(r);
+        assert!(
+            p.left_y > 0.0,
+            "expected W to overlay left_y > 0, got {}",
+            p.left_y
+        );
+        assert_ne!(p.buttons & X, 0, "expected Space to overlay button X");
+        assert_ne!(
+            p.buttons & B,
+            0,
+            "expected connected pad's own button B to remain"
+        );
+        assert_eq!(
+            p.left_x, -0.5,
+            "unpressed keyboard axes leave pad stick intact"
+        );
+        assert_eq!(p.left_trigger, 1.0, "mouse button binding still overlays");
+        assert_eq!((p.right_x, p.right_y), (0.1, 0.2));
+        release(r);
     }
 
     /// Without a `bindings.ini`, stock keyboard keys (e.g. Enter = A) still

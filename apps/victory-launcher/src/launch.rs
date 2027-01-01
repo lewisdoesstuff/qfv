@@ -269,6 +269,19 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     if !s.compile_banner {
         set(&mut env, "VICTORY_COMPILE_BANNER", "0");
     }
+    if !s.mods_enabled {
+        set(&mut env, "VICTORY_MODS", "0");
+    } else if !s.disabled_mods.is_empty() {
+        let list: Vec<String> = s
+            .disabled_mods
+            .iter()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty())
+            .collect();
+        if !list.is_empty() {
+            set(&mut env, "VICTORY_MODS_DISABLED", list.join(","));
+        }
+    }
     // The launcher prepares the shaders itself before Play (`prepare_args`);
     // with that off, the game's own pre-warm gate is off too. On, the game's
     // gate (if the launcher's was skipped) warms what the mode asks for:
@@ -1564,5 +1577,44 @@ mod tests {
         assert_eq!(get(&env, "VICTORY_MNK"), Some("1"));
         assert_eq!(get(&env, "VICTORY_MOUSE_SENS"), Some("1.35"));
         assert_eq!(get(&env, "VICTORY_MOUSE_INVERT_Y"), Some("1"));
+    }
+
+    #[test]
+    fn mods_environment_switches_follow_settings() {
+        // Default: mods enabled, nothing disabled -> neither switch is emitted.
+        let def = environment(&Settings::default(), 8);
+        assert_eq!(get(&def, "VICTORY_MODS"), None);
+        assert_eq!(get(&def, "VICTORY_MODS_DISABLED"), None);
+
+        // Master off -> VICTORY_MODS=0, no VICTORY_MODS_DISABLED.
+        let off = Settings {
+            mods_enabled: false,
+            disabled_mods: vec!["kerosene.asi".into()],
+            ..Settings::default()
+        };
+        let env_off = environment(&off, 8);
+        assert_eq!(get(&env_off, "VICTORY_MODS"), Some("0"));
+        assert_eq!(get(&env_off, "VICTORY_MODS_DISABLED"), None);
+
+        // Master on + disabled list -> VICTORY_MODS_DISABLED comma-separated.
+        let partial = Settings {
+            mods_enabled: true,
+            disabled_mods: vec!["Native_Input.DLL".into(), "kerosene.asi".into()],
+            ..Settings::default()
+        };
+        let env_partial = environment(&partial, 8);
+        assert_eq!(get(&env_partial, "VICTORY_MODS"), None);
+        assert_eq!(
+            get(&env_partial, "VICTORY_MODS_DISABLED"),
+            Some("native_input.dll,kerosene.asi")
+        );
+
+        // Extra environment override still wins.
+        let overridden = Settings {
+            mods_enabled: false,
+            extra_env: "VICTORY_MODS=1".into(),
+            ..Settings::default()
+        };
+        assert_eq!(get(&environment(&overridden, 8), "VICTORY_MODS"), Some("1"));
     }
 }

@@ -85,6 +85,11 @@ stroke!(
     r#"<path d="M8 2.25v8M4.75 7.25 8 10.5l3.25-3.25M2.75 13.25h10.5"/>"#
 );
 stroke!(
+    REFRESH,
+    "qfv-refresh",
+    r#"<path d="M13.25 8a5.25 5.25 0 1 1-1.3-3.45M13.25 2.5v2.75H10.5"/>"#
+);
+stroke!(
     TAB_PLAY,
     "qfv-tab-play",
     r#"<path d="M5 3.2 12.8 8 5 12.8V3.2Z"/>"#
@@ -103,6 +108,11 @@ stroke!(
     TAB_CONTROLS,
     "qfv-tab-controls",
     r#"<rect x="1.75" y="4.25" width="12.5" height="7.5" rx="3"/><path d="M5 6.75v2.5M3.75 8h2.5"/><circle cx="10.2" cy="7.3" r=".6" fill="currentColor" stroke="none"/><circle cx="11.7" cy="8.7" r=".6" fill="currentColor" stroke="none"/>"#
+);
+stroke!(
+    TAB_MODS,
+    "qfv-tab-mods",
+    r#"<path d="M8 2 13.25 5v6L8 14 2.75 11V5L8 2Z"/><path d="M2.75 5 8 8l5.25-3M8 8v6"/>"#
 );
 stroke!(
     TAB_ADVANCED,

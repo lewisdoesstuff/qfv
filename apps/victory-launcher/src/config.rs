@@ -574,6 +574,12 @@ pub struct Settings {
     pub custom_list: String,
     /// Warm pipelines, or pre-translate `shaders.rpf`.
     pub shader_mode: ShaderMode,
+    /// Enable native DLL (`mods/*.dll`) and `.asi` script mods (`VICTORY_MODS=0` when false).
+    #[serde(default = "yes")]
+    pub mods_enabled: bool,
+    /// Lowercase filenames of individual mods skipped via `VICTORY_MODS_DISABLED`.
+    #[serde(default)]
+    pub disabled_mods: Vec<String>,
     /// The game's own graphics switches (`settings.xml`). Last: a TOML table.
     pub graphics: Graphics,
 }
@@ -631,6 +637,8 @@ impl Default for Settings {
             preset: Preset::default(),
             custom_list: String::new(),
             shader_mode: ShaderMode::default(),
+            mods_enabled: true,
+            disabled_mods: Vec::new(),
             graphics: Graphics::default(),
         };
         GraphicsPreset::SeriesX.apply(&mut s);
@@ -653,6 +661,35 @@ impl Settings {
         self.stats_level
             .map(|v| v.min(3))
             .unwrap_or(if self.fps_overlay { 3 } else { 0 })
+    }
+
+    /// Whether `filename` (case-insensitive) is in [`Self::disabled_mods`].
+    pub fn is_mod_disabled(&self, filename: &str) -> bool {
+        let lower = filename.trim().to_ascii_lowercase();
+        self.disabled_mods
+            .iter()
+            .any(|d| d.trim().eq_ignore_ascii_case(&lower))
+    }
+
+    /// Toggles `filename` in [`Self::disabled_mods`], keeping entries lowercase,
+    /// sorted, and deduplicated.
+    pub fn toggle_mod_enabled(&mut self, filename: &str) {
+        let lower = filename.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return;
+        }
+        if self.is_mod_disabled(&lower) {
+            self.disabled_mods
+                .retain(|d| !d.trim().eq_ignore_ascii_case(&lower));
+        } else {
+            self.disabled_mods.push(lower);
+            for d in &mut self.disabled_mods {
+                *d = d.trim().to_ascii_lowercase();
+            }
+            self.disabled_mods.retain(|d| !d.is_empty());
+            self.disabled_mods.sort();
+            self.disabled_mods.dedup();
+        }
     }
 
     /// The display size `VICTORY_DISPLAY_MODE` gets, kept in victory's range.
@@ -958,6 +995,8 @@ mod tests {
             preset: Preset::Custom,
             custom_list: r"C:\lists\mine.txt.gz".into(),
             shader_mode: ShaderMode::Translate,
+            mods_enabled: false,
+            disabled_mods: vec!["kerosene.asi".into()],
             graphics: Graphics {
                 grass_lod: 0.85,
                 manual_mip_bias: -0.75,
@@ -1529,5 +1568,32 @@ mod tests {
                 rpf: true
             }
         );
+    }
+
+    #[test]
+    fn mods_settings_default_and_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+
+        // Older config files without mods keys deserialize cleanly with defaults.
+        std::fs::write(&path, "game_dir = 'D:\\Games\\Title'\n").unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert!(loaded.mods_enabled);
+        assert!(loaded.disabled_mods.is_empty());
+
+        // Toggle helpers keep disabled_mods lowercase, sorted, and deduplicated.
+        let mut s = loaded;
+        s.toggle_mod_enabled("Kerosene.asi");
+        s.toggle_mod_enabled("Native_Input.DLL");
+        assert_eq!(s.disabled_mods, vec!["kerosene.asi", "native_input.dll"]);
+        assert!(s.is_mod_disabled("NATIVE_INPUT.dll"));
+        s.toggle_mod_enabled("kerosene.asi");
+        assert_eq!(s.disabled_mods, vec!["native_input.dll"]);
+
+        s.mods_enabled = false;
+        s.save(&path).unwrap();
+        let reloaded = Settings::load(&path).unwrap();
+        assert!(!reloaded.mods_enabled);
+        assert_eq!(reloaded.disabled_mods, vec!["native_input.dll"]);
     }
 }
