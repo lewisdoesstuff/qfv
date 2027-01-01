@@ -2351,6 +2351,16 @@ impl Resets {
         } else {
             vk::CommandPoolResetFlags::empty()
         };
+        if reset_batch_opt() && a.used == 0 && a.rt_used == 0 && !release && a.marks.is_none() {
+            a.ts_used = 0;
+            let cb = a.next_cb(d)?;
+            if let Err(e) = begin_cb(d, cb) {
+                a.used = 0;
+                return Err(e);
+            }
+            a.begun = Some(cb);
+            return Ok(());
+        }
         let t = std::time::Instant::now();
         // SAFETY: the arena's lists have finished on the card (or were never
         // submitted) and only this thread holds it.
@@ -2455,8 +2465,22 @@ fn should_reset_rt_pool(skip_empty: bool, rt_used: usize, rt_has_res: bool, rele
     !skip_empty || rt_used > 0 || (release && rt_has_res)
 }
 
-/// Wave G (`VICTORY_VK_ARENA_RESET_BATCH`, default `8`; `=1` off): max dirty
-/// arenas drained per lock pair on `vk-arena-reset`.
+/// Wave L6 (`VICTORY_VK_RESET_BATCH_OPT`, default ON; `=0` off):
+/// raises default `vk-arena-reset` drain/wake batch size (8 -> 16) and skips
+/// redundant `vkResetCommandPool` calls on empty non-release arenas.
+pub(super) fn reset_batch_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_RESET_BATCH_OPT").map_or(true, |v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+        })
+    })
+}
+
+/// Wave G (`VICTORY_VK_ARENA_RESET_BATCH`, default `16` with L6 opt, `8` when
+/// `VICTORY_VK_RESET_BATCH_OPT=0`; `=1` off): max dirty arenas drained per lock
+/// pair on `vk-arena-reset`.
 fn arena_reset_batch() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -2464,13 +2488,15 @@ fn arena_reset_batch() -> usize {
             std::env::var("VICTORY_VK_ARENA_RESET_BATCH")
                 .ok()
                 .as_deref(),
+            reset_batch_opt(),
         )
     })
 }
 
-fn parse_arena_reset_batch(v: Option<&str>) -> usize {
+fn parse_arena_reset_batch(v: Option<&str>, opt: bool) -> usize {
+    let default = if opt { 16 } else { 8 };
     v.and_then(|s| s.trim().parse::<usize>().ok())
-        .map_or(8, |n| n.clamp(1, 32))
+        .map_or(default, |n| n.clamp(1, 64))
 }
 
 /// A pool's reset thread, made at the first [`CmdArenaPool::give_back`];
@@ -4260,6 +4286,8 @@ pub struct Recorder {
     compute_list: bool,
     /// Pending DGC draw batch accumulated while `!self.pass_open`.
     dgc_batch: dgc_rec::DgcBatch,
+    /// Pending DGC same-PSO compute dispatch batch accumulated without intervening barriers.
+    dgc_compute: dgc_rec::DgcComputeBatch,
     /// Wave 17B: `cb` is of the compute-only family (`async_compute`):
     /// graphics-only commands fail the list ([`Recorder::gfx_refused`]).
     compute_only: bool,
@@ -4672,6 +4700,7 @@ impl Recorder {
             record_opt: record_opt_default(),
             heap_binds: [0; 2],
             dgc_batch: dgc_rec::DgcBatch::new(),
+            dgc_compute: dgc_rec::DgcComputeBatch::new(),
             w28a: w28a_default(),
             rv_fast: w28a_default() && rv_fast_ok(&heaps.root_views),
             w28a_counts: [0; W28A_N],
@@ -6881,6 +6910,9 @@ impl Recorder {
         if !self.hoist_ranges {
             self.may_write = true;
         }
+        if self.dgc_try_dispatch(x, y, z) {
+            return;
+        }
         if self.flush_compute() {
             self.crumb();
             self.card_groups(u64::from(x) * u64::from(y) * u64::from(z));
@@ -7090,6 +7122,14 @@ impl Recorder {
                     count.is_none(),
                     "indirect_direct dispatch requires no count buffer"
                 );
+                if count.is_none()
+                    && self.dgc_try_dispatch_indirect_batch(args_buf, args_off, stride, max_count)
+                {
+                    if !self.hoist_ranges {
+                        self.may_write = true;
+                    }
+                    return;
+                }
                 if self.flush_compute() {
                     for i in 0..u64::from(max_count) {
                         unsafe {
@@ -12147,12 +12187,14 @@ mod tests {
         assert!(should_reset_rt_pool(false, 0, false, false));
 
         // Batch parser defaults to 8 and clamps to [1, 32].
-        assert_eq!(parse_arena_reset_batch(None), 8);
-        assert_eq!(parse_arena_reset_batch(Some("0")), 1);
-        assert_eq!(parse_arena_reset_batch(Some("1")), 1);
-        assert_eq!(parse_arena_reset_batch(Some("12")), 12);
-        assert_eq!(parse_arena_reset_batch(Some("99")), 32);
-        assert_eq!(parse_arena_reset_batch(Some("bad")), 8);
+        assert_eq!(parse_arena_reset_batch(None, false), 8);
+        assert_eq!(parse_arena_reset_batch(None, true), 16);
+        assert_eq!(parse_arena_reset_batch(Some("0"), true), 1);
+        assert_eq!(parse_arena_reset_batch(Some("1"), true), 1);
+        assert_eq!(parse_arena_reset_batch(Some("12"), true), 12);
+        assert_eq!(parse_arena_reset_batch(Some("99"), true), 64);
+        assert_eq!(parse_arena_reset_batch(Some("bad"), false), 8);
+        assert_eq!(parse_arena_reset_batch(Some("bad"), true), 16);
     }
 }
 

@@ -2998,11 +2998,20 @@ fn compute_pipeline(sh: &Shared, j: &CsJob, fail_on_compile: bool) -> Result<Opt
     if fail_on_compile {
         flags |= vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
     }
-    let ci = [vk::ComputePipelineCreateInfo::default()
+    let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(
+        vk::PipelineCreateFlags2KHR::from_raw(
+            u64::from(flags.as_raw()) | crate::dgc::PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT,
+        ),
+    );
+    let mut ci = [vk::ComputePipelineCreateInfo::default()
         .flags(flags)
         .stage(stage)
         .layout(j.layout)];
-    // SAFETY: a valid create info; `module`, `size` and `rob` live past the
+    if sh.dgc_bindable && crate::dgc::compute_enabled() {
+        flags2.p_next = ci[0].p_next as *mut std::ffi::c_void;
+        ci[0].p_next = (&raw const flags2).cast();
+    }
+    // SAFETY: a valid create info; `module`, `size`, `rob`, and `flags2` live past the
     // call.
     let t = times::Began::now();
     let made = unsafe {

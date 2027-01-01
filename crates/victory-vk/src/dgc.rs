@@ -781,6 +781,7 @@ pub enum DrawKind {
     Draw,
     DrawIndexed,
     Mesh,
+    Dispatch,
 }
 
 /// Cache key for a reusable `VkIndirectCommandsLayoutEXT`.
@@ -1144,7 +1145,7 @@ impl DgcRuntime {
         };
 
         // 4. VERTEX_BUFFER tokens (ascending slot order, aligned to 8).
-        if key.kind != DrawKind::Mesh {
+        if !matches!(key.kind, DrawKind::Mesh | DrawKind::Dispatch) {
             let mut m = key.vb_mask & 0xFFFF;
             while m != 0 {
                 let slot = m.trailing_zeros();
@@ -1175,6 +1176,7 @@ impl DgcRuntime {
             DrawKind::Draw => (IndirectCommandsTokenTypeEXT::Draw, 4u32),
             DrawKind::DrawIndexed => (IndirectCommandsTokenTypeEXT::DrawIndexed, 5u32),
             DrawKind::Mesh => (IndirectCommandsTokenTypeEXT::DrawMeshTasksExt, 3u32),
+            DrawKind::Dispatch => (IndirectCommandsTokenTypeEXT::Dispatch, 3u32),
         };
         tokens.push(IndirectCommandsLayoutTokenEXT::new(
             action_ty,
@@ -1261,6 +1263,65 @@ pub fn pipeline_stages(pipeline: vk::Pipeline) -> Option<u32> {
         .unwrap_or_else(|e| e.into_inner())
         .get(&raw)
         .copied()
+}
+
+/// Whether same-PSO compute dispatch DGC is enabled (`VICTORY_VK_DGC_COMPUTE`,
+/// default ON; `0`/`off`/`false` disables).
+#[inline]
+pub fn compute_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_DGC_COMPUTE").ok();
+        parse_compute_enabled(v.as_deref())
+    })
+}
+
+fn parse_compute_enabled(raw: Option<&str>) -> bool {
+    !matches!(
+        raw,
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+    )
+}
+
+/// Minimum draws required to emit a graphics DGC batch (`VICTORY_VK_DGC_MIN_BATCH`,
+/// default `4`, clamped to `1..=64`).
+#[inline]
+pub fn min_batch() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_DGC_MIN_BATCH").ok();
+        parse_batch_threshold(v.as_deref(), 4)
+    })
+}
+
+/// Minimum dispatches required to emit a compute DGC batch (`VICTORY_VK_DGC_COMPUTE_MIN_BATCH`,
+/// default `3`, clamped to `1..=64`).
+#[inline]
+pub fn compute_min_batch() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_DGC_COMPUTE_MIN_BATCH").ok();
+        parse_batch_threshold(v.as_deref(), 3)
+    })
+}
+
+fn parse_batch_threshold(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(default, |n| n.clamp(1, 64))
+}
+
+/// Pure-Rust computation of `(push_off, action_off, stride)` for a same-PSO
+/// compute DGC layout (`[PUSH_CONSTANT?] + DISPATCH`).
+#[inline]
+pub fn compute_layout_offsets(push_bytes: u32) -> (u32, u32, u32) {
+    let push_bytes = (push_bytes + 3) & !3;
+    let push_off = 0u32;
+    let action_off = (push_bytes + 3) & !3;
+    let stride = (action_off + 12 + 7) & !7;
+    (push_off, action_off, stride)
 }
 
 /// Diagnostic opt-out toggles (default OFF, i.e., feature enabled).
@@ -1355,6 +1416,7 @@ pub fn format_recent_batches() -> String {
             0 => "Draw",
             1 => "DrawIndexed",
             2 => "Mesh",
+            3 => "Dispatch",
             _ => "?",
         };
         let _ = writeln!(
@@ -1388,6 +1450,13 @@ pub struct DgcCounters {
     pub same_pso_batches: std::sync::atomic::AtomicU64,
     pub in_pass_batches: std::sync::atomic::AtomicU64,
     pub in_pass_draws: std::sync::atomic::AtomicU64,
+    pub compute_batches: std::sync::atomic::AtomicU64,
+    pub compute_dispatches: std::sync::atomic::AtomicU64,
+    pub compute_fallback_small: std::sync::atomic::AtomicU64,
+    pub fb_pass_open: std::sync::atomic::AtomicU64,
+    pub fb_robust: std::sync::atomic::AtomicU64,
+    pub fb_stages: std::sync::atomic::AtomicU64,
+    pub fb_zero_len: std::sync::atomic::AtomicU64,
 }
 
 pub static COUNTERS: DgcCounters = DgcCounters {
@@ -1399,6 +1468,13 @@ pub static COUNTERS: DgcCounters = DgcCounters {
     same_pso_batches: std::sync::atomic::AtomicU64::new(0),
     in_pass_batches: std::sync::atomic::AtomicU64::new(0),
     in_pass_draws: std::sync::atomic::AtomicU64::new(0),
+    compute_batches: std::sync::atomic::AtomicU64::new(0),
+    compute_dispatches: std::sync::atomic::AtomicU64::new(0),
+    compute_fallback_small: std::sync::atomic::AtomicU64::new(0),
+    fb_pass_open: std::sync::atomic::AtomicU64::new(0),
+    fb_robust: std::sync::atomic::AtomicU64::new(0),
+    fb_stages: std::sync::atomic::AtomicU64::new(0),
+    fb_zero_len: std::sync::atomic::AtomicU64::new(0),
 };
 
 /// Periodically logs DGC batching statistics every 10 seconds.
@@ -1428,7 +1504,14 @@ pub fn maybe_log_counters() {
     let same_pso_batches = COUNTERS.same_pso_batches.swap(0, Ordering::Relaxed);
     let in_pass_batches = COUNTERS.in_pass_batches.swap(0, Ordering::Relaxed);
     let in_pass_draws = COUNTERS.in_pass_draws.swap(0, Ordering::Relaxed);
-    if batches > 0 || fallback_small > 0 {
+    let compute_batches = COUNTERS.compute_batches.swap(0, Ordering::Relaxed);
+    let compute_dispatches = COUNTERS.compute_dispatches.swap(0, Ordering::Relaxed);
+    let compute_fallback_small = COUNTERS.compute_fallback_small.swap(0, Ordering::Relaxed);
+    let fb_pass_open = COUNTERS.fb_pass_open.swap(0, Ordering::Relaxed);
+    let fb_robust = COUNTERS.fb_robust.swap(0, Ordering::Relaxed);
+    let fb_stages = COUNTERS.fb_stages.swap(0, Ordering::Relaxed);
+    let fb_zero_len = COUNTERS.fb_zero_len.swap(0, Ordering::Relaxed);
+    if batches > 0 || fallback_small > 0 || compute_batches > 0 || compute_fallback_small > 0 {
         tracing::info!(
             batches,
             draws,
@@ -1438,7 +1521,14 @@ pub fn maybe_log_counters() {
             same_pso_batches,
             in_pass_batches,
             in_pass_draws,
-            "dgc: batches={batches} draws={draws} fallback_small={fallback_small} gather_draws={gather_draws} exec_set_switches={exec_set_switches} same_pso_batches={same_pso_batches} in_pass_batches={in_pass_batches} in_pass_draws={in_pass_draws}"
+            compute_batches,
+            compute_dispatches,
+            compute_fallback_small,
+            fb_pass_open,
+            fb_robust,
+            fb_stages,
+            fb_zero_len,
+            "dgc: batches={batches} draws={draws} fallback_small={fallback_small} gather_draws={gather_draws} exec_set_switches={exec_set_switches} same_pso_batches={same_pso_batches} in_pass_batches={in_pass_batches} in_pass_draws={in_pass_draws} compute_batches={compute_batches} compute_dispatches={compute_dispatches} compute_fallback_small={compute_fallback_small} fb_pass_open={fb_pass_open} fb_robust={fb_robust} fb_stages={fb_stages} fb_zero_len={fb_zero_len}"
         );
     }
 }
@@ -5797,5 +5887,27 @@ mod tests {
         assert_eq!(parse_dgc_mode(Some("full")), DgcMode::Full);
         assert_eq!(parse_dgc_mode(Some("FULL")), DgcMode::Full);
         assert_eq!(parse_dgc_mode(Some("exec_set")), DgcMode::Full);
+    }
+
+    #[test]
+    fn dgc_compute_helpers_and_layout() {
+        assert!(parse_compute_enabled(None));
+        assert!(parse_compute_enabled(Some("1")));
+        assert!(parse_compute_enabled(Some("on")));
+        assert!(!parse_compute_enabled(Some("0")));
+        assert!(!parse_compute_enabled(Some("off")));
+        assert!(!parse_compute_enabled(Some("FALSE")));
+
+        assert_eq!(parse_batch_threshold(None, 4), 4);
+        assert_eq!(parse_batch_threshold(Some("0"), 4), 1);
+        assert_eq!(parse_batch_threshold(Some("2"), 4), 2);
+        assert_eq!(parse_batch_threshold(Some("999"), 3), 64);
+
+        assert_eq!(IndirectCommandsTokenTypeEXT::Dispatch as i32, 9);
+        assert_eq!(compute_layout_offsets(0), (0, 0, 16));
+        assert_eq!(compute_layout_offsets(16), (0, 16, 32));
+        assert_eq!(compute_layout_offsets(18), (0, 20, 32));
+        assert_eq!(compute_layout_offsets(64), (0, 64, 80));
+        assert_eq!(compute_layout_offsets(128), (0, 128, 144));
     }
 }

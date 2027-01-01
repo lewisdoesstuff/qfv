@@ -30,6 +30,7 @@ pub(super) const BATCH: usize = 8;
 /// What decides a wake.
 pub(super) struct Wake {
     trim: bool,
+    batch: usize,
     ready: AtomicUsize,
     waiting: AtomicUsize,
     /// The thread is in its wait, or about to be. Under the waiting arenas' lock.
@@ -38,12 +39,21 @@ pub(super) struct Wake {
 
 impl Wake {
     pub(super) fn from_env() -> Wake {
-        Wake::new(super::env_on("VICTORY_VK_ARENA_WAKE_TRIM"))
+        let batch = if super::reset_batch_opt() { 16 } else { BATCH };
+        Wake {
+            trim: super::env_on("VICTORY_VK_ARENA_WAKE_TRIM"),
+            batch,
+            ready: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
+            asleep: AtomicBool::new(false),
+        }
     }
 
+    #[cfg(test)]
     pub(super) fn new(trim: bool) -> Wake {
         Wake {
             trim,
+            batch: BATCH,
             ready: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
             asleep: AtomicBool::new(false),
@@ -62,7 +72,7 @@ impl Wake {
 
     fn cause(&self) -> bool {
         let n = self.waiting.load(SeqCst);
-        n >= BATCH || (n != 0 && self.ready.load(SeqCst) < LOW)
+        n >= self.batch || (n != 0 && self.ready.load(SeqCst) < LOW)
     }
 
     /// An arena came back (under the waiting ones' lock, [`Wake::waiting`]

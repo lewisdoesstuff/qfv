@@ -26,8 +26,6 @@ use crate::dgc::{
     PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT,
 };
 
-/// Minimum draws required to use DGC preprocess+execute instead of direct `vkCmd*`.
-pub(super) const DGC_MIN_BATCH: usize = 4;
 /// Maximum draws accumulated in a single DGC batch before flushing.
 pub(super) const DGC_MAX_BATCH: usize = 512;
 /// Initial per-arena host-visible DGC upload buffer size (256 KiB).
@@ -379,12 +377,14 @@ impl Recorder {
             fallback!();
         };
         let mode = dgc::dgc_mode();
-        if mode == DgcMode::Off
-            || (self.pass_open && !dgc::in_pass())
-            || self.crumbs.is_some()
-            || !self.quiet
-            || !self.w30
-        {
+        if mode == DgcMode::Off || kind == DrawKind::Dispatch {
+            fallback!();
+        }
+        if self.pass_open && !dgc::in_pass() {
+            dgc::COUNTERS.fb_pass_open.fetch_add(1, Ordering::Relaxed);
+            fallback!();
+        }
+        if self.crumbs.is_some() || !self.quiet || !self.w30 {
             fallback!();
         }
         if self.pass_open
@@ -392,6 +392,7 @@ impl Recorder {
                 || self.pending_barrier.is_some()
                 || !self.pending_clears.is_empty())
         {
+            dgc::COUNTERS.fb_pass_open.fetch_add(1, Ordering::Relaxed);
             fallback!();
         }
         if self.gfx_refused("draw") {
@@ -403,6 +404,7 @@ impl Recorder {
         // Pipelines with bounded set-2 root views fall back to direct draws so
         // set-2 descriptor buffer offsets can never mismatch inside a DGC batch.
         if p.robust || p.push.iter().any(|s| s.bounded != 0) {
+            dgc::COUNTERS.fb_robust.fetch_add(1, Ordering::Relaxed);
             fallback!();
         }
         if kind == DrawKind::Mesh && dgc::no_mesh() {
@@ -457,6 +459,7 @@ impl Recorder {
                 .as_raw()
         };
         if (shader_stages & !supported) != 0 {
+            dgc::COUNTERS.fb_stages.fetch_add(1, Ordering::Relaxed);
             fallback!();
         }
 
@@ -474,7 +477,10 @@ impl Recorder {
             match self.st.index {
                 Some((_, _, len, _)) if len > 0 => {}
                 // `len == 0` means VK_WHOLE_SIZE in Recorder; DGC requires explicit byte size.
-                _ => fallback!(),
+                _ => {
+                    dgc::COUNTERS.fb_zero_len.fetch_add(1, Ordering::Relaxed);
+                    fallback!();
+                }
             }
         }
         if kind != DrawKind::Mesh {
@@ -485,7 +491,10 @@ impl Recorder {
                 match self.st.vertex[slot_i] {
                     Some((_, _, len, _)) if len > 0 => {}
                     // `len == 0` means VK_WHOLE_SIZE in Recorder; DGC requires explicit byte size.
-                    _ => fallback!(),
+                    _ => {
+                        dgc::COUNTERS.fb_zero_len.fetch_add(1, Ordering::Relaxed);
+                        fallback!();
+                    }
                 }
             }
         }
@@ -626,8 +635,9 @@ impl Recorder {
         true
     }
 
-    /// Flushes any queued DGC draws.
+    /// Flushes any queued DGC graphics draws and compute dispatches.
     pub(super) fn flush_dgc(&mut self) {
+        self.flush_dgc_compute();
         if self.dgc_batch.entries.is_empty() {
             return;
         }
@@ -645,7 +655,7 @@ impl Recorder {
 
         dgc::maybe_log_counters();
 
-        if entries.len() < DGC_MIN_BATCH {
+        if entries.len() < dgc::min_batch() {
             dgc::COUNTERS
                 .fallback_small
                 .fetch_add(entries.len() as u64, Ordering::Relaxed);
@@ -938,6 +948,7 @@ impl Recorder {
                 DrawKind::Draw => 0,
                 DrawKind::DrawIndexed => 1,
                 DrawKind::Mesh => 2,
+                DrawKind::Dispatch => 3,
             },
             cross_pso,
             any_uav,
@@ -1305,5 +1316,608 @@ impl Recorder {
         self.st.vertex_args.forget();
         self.st.args_dirty_stages[GFX] = u8::MAX;
         self.st.dirty |= D_INDEX | D_VERTEX;
+    }
+}
+
+/// Action encoded inside a same-PSO compute DGC batch entry.
+#[derive(Clone, Copy)]
+pub(super) enum DgcComputeAction {
+    Direct {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    Indirect {
+        buf: vk::Buffer,
+        offset: u64,
+        src_va: vk::DeviceAddress,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct DgcComputeEntry {
+    pub(super) pipe: Pipeline,
+    pub(super) push: [u8; PUSH_BLOCK],
+    pub(super) action: DgcComputeAction,
+}
+
+/// Pending batch of consecutive same-PSO compute dispatches (no intervening barriers).
+pub(super) struct DgcComputeBatch {
+    entries: Vec<DgcComputeEntry>,
+    same_pipe: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    push_bytes: u32,
+    addr_cache: Vec<(vk::Buffer, vk::DeviceAddress)>,
+}
+
+impl DgcComputeBatch {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            same_pipe: vk::Pipeline::null(),
+            layout: vk::PipelineLayout::null(),
+            push_bytes: 0,
+            addr_cache: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_pending(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    pub(super) fn reset_for_recording(&mut self) {
+        self.entries.clear();
+        self.same_pipe = vk::Pipeline::null();
+        self.layout = vk::PipelineLayout::null();
+        self.push_bytes = 0;
+        self.addr_cache.clear();
+    }
+
+    fn clear_open(&mut self) {
+        self.same_pipe = vk::Pipeline::null();
+        self.layout = vk::PipelineLayout::null();
+        self.push_bytes = 0;
+        self.addr_cache.clear();
+    }
+
+    fn buf_addr(&mut self, dev: &ash::Device, buf: vk::Buffer) -> vk::DeviceAddress {
+        for &(b, a) in &self.addr_cache {
+            if b == buf {
+                return a;
+            }
+        }
+        // SAFETY: all title and arena buffers in `victory-vk` carry `SHADER_DEVICE_ADDRESS`.
+        let a = unsafe {
+            dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf))
+        };
+        if self.addr_cache.len() < 64 {
+            self.addr_cache.push((buf, a));
+        }
+        a
+    }
+}
+
+impl Recorder {
+    fn snapshot_compute_push(&self, p: &Pipeline, push_bytes: u32) -> [u8; PUSH_BLOCK] {
+        let mut push = [0u8; PUSH_BLOCK];
+        let size = push_bytes as usize;
+        for (s, sp) in p.push.iter().enumerate() {
+            let views = usize::from(sp.root_views).min(MAX_VIEWS);
+            let words = usize::from(sp.user_words).min(MAX_WORDS);
+            let base = usize::from(sp.base);
+            let user = base + views * 8;
+            if user + words * 4 > size {
+                continue;
+            }
+            let part = &self.st.args[CMP][s];
+            for (i, &v) in part.views[..views].iter().enumerate() {
+                let at = base + i * 8;
+                push[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            for (i, &w) in part.words[..words].iter().enumerate() {
+                let at = user + i * 4;
+                push[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            if sp.rooms != 0 {
+                let sink = self.heaps.root_views.sink;
+                put_rooms(&mut push[..size], part, sp, self.rv_limit, sink);
+            }
+        }
+        push
+    }
+
+    fn compute_dgc_eligible(&self) -> Option<(Pipeline, u32)> {
+        let rt = self.pool.dgc_rt.as_ref()?;
+        if dgc::dgc_mode() == DgcMode::Off || !dgc::compute_enabled() {
+            return None;
+        }
+        if self.crumbs.is_some() || !self.quiet || !self.w30 || self.read_next {
+            return None;
+        }
+        let supported = rt
+            .dgc
+            .props
+            .supported_indirect_commands_shader_stages
+            .as_raw();
+        if (vk::ShaderStageFlags::COMPUTE.as_raw() & !supported) != 0 {
+            return None;
+        }
+        let p = self.st.pipeline[CMP]?;
+        if p.pipeline == vk::Pipeline::null()
+            || p.uses_ray_query
+            || p.robust
+            || p.push.iter().any(|s| s.bounded != 0)
+        {
+            return None;
+        }
+        let push_bytes = ((p.push_bytes as usize).min(PUSH_BLOCK) as u32 + 3) & !3;
+        Some((p, push_bytes))
+    }
+
+    /// Attempts to queue a direct compute dispatch `(x, y, z)` into the
+    /// same-PSO compute DGC batch. Returns `false` if caller should emit normally
+    /// (guaranteeing any prior pending DGC batch has been flushed first).
+    pub(super) fn dgc_try_dispatch(&mut self, x: u32, y: u32, z: u32) -> bool {
+        let Some((p, push_bytes)) = self.compute_dgc_eligible() else {
+            self.flush_dgc();
+            return false;
+        };
+        if self.dgc_batch.is_pending() {
+            self.flush_dgc();
+        }
+        if !self.dgc_compute.entries.is_empty() {
+            let compat = self.dgc_compute.same_pipe == p.pipeline
+                && self.dgc_compute.layout == p.layout
+                && self.dgc_compute.push_bytes == push_bytes;
+            if !compat {
+                self.flush_dgc_compute();
+            }
+        }
+        if self.dgc_compute.entries.is_empty() {
+            self.dgc_compute.same_pipe = p.pipeline;
+            self.dgc_compute.layout = p.layout;
+            self.dgc_compute.push_bytes = push_bytes;
+        }
+        let push = self.snapshot_compute_push(&p, push_bytes);
+        self.dgc_compute.entries.push(DgcComputeEntry {
+            pipe: p,
+            push,
+            action: DgcComputeAction::Direct { x, y, z },
+        });
+        if self.dgc_compute.entries.len() >= DGC_MAX_BATCH {
+            self.flush_dgc_compute();
+        }
+        true
+    }
+
+    /// Attempts to queue `max_count` consecutive indirect compute dispatches
+    /// (`count == None`) into the same-PSO compute DGC batch. All-or-nothing:
+    /// returns `false` if ineligible (after flushing any prior pending batch).
+    pub(super) fn dgc_try_dispatch_indirect_batch(
+        &mut self,
+        buf: vk::Buffer,
+        offset: u64,
+        stride: u32,
+        max_count: u32,
+    ) -> bool {
+        if max_count == 0 || max_count > 64 || dgc::no_gather() {
+            self.flush_dgc();
+            return false;
+        }
+        let Some((p, push_bytes)) = self.compute_dgc_eligible() else {
+            self.flush_dgc();
+            return false;
+        };
+        let va = self.dgc_compute.buf_addr(&self.dev, buf);
+        if va == 0 {
+            self.flush_dgc();
+            return false;
+        }
+        if self.dgc_batch.is_pending() {
+            self.flush_dgc();
+        }
+        if !self.dgc_compute.entries.is_empty() {
+            let compat = self.dgc_compute.same_pipe == p.pipeline
+                && self.dgc_compute.layout == p.layout
+                && self.dgc_compute.push_bytes == push_bytes
+                && self.dgc_compute.entries.len() + max_count as usize <= DGC_MAX_BATCH;
+            if !compat {
+                self.flush_dgc_compute();
+            }
+        }
+        if self.dgc_compute.entries.is_empty() {
+            self.dgc_compute.same_pipe = p.pipeline;
+            self.dgc_compute.layout = p.layout;
+            self.dgc_compute.push_bytes = push_bytes;
+        }
+        let push = self.snapshot_compute_push(&p, push_bytes);
+        for i in 0..u64::from(max_count) {
+            let off = offset + i * u64::from(stride);
+            self.dgc_compute.entries.push(DgcComputeEntry {
+                pipe: p,
+                push,
+                action: DgcComputeAction::Indirect {
+                    buf,
+                    offset: off,
+                    src_va: va + off,
+                },
+            });
+        }
+        if self.dgc_compute.entries.len() >= DGC_MAX_BATCH {
+            self.flush_dgc_compute();
+        }
+        true
+    }
+
+    /// Flushes any queued same-PSO compute DGC dispatches.
+    pub(super) fn flush_dgc_compute(&mut self) {
+        if self.dgc_compute.entries.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.dgc_compute.entries);
+        let same_pipe = self.dgc_compute.same_pipe;
+        let layout = self.dgc_compute.layout;
+        let push_bytes = self.dgc_compute.push_bytes;
+        self.dgc_compute.clear_open();
+
+        dgc::maybe_log_counters();
+
+        if entries.len() < dgc::compute_min_batch() {
+            dgc::COUNTERS
+                .compute_fallback_small
+                .fetch_add(entries.len() as u64, Ordering::Relaxed);
+            self.replay_dgc_compute_direct(entries);
+            return;
+        }
+
+        let ok = self.emit_dgc_compute_batch(&entries, same_pipe, layout, push_bytes);
+        if ok {
+            self.dgc_compute.entries = {
+                let mut v = entries;
+                v.clear();
+                v
+            };
+        } else {
+            dgc::COUNTERS
+                .compute_fallback_small
+                .fetch_add(entries.len() as u64, Ordering::Relaxed);
+            self.replay_dgc_compute_direct(entries);
+        }
+    }
+
+    fn emit_dgc_compute_batch(
+        &mut self,
+        entries: &[DgcComputeEntry],
+        same_pipe: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        push_bytes: u32,
+    ) -> bool {
+        let explicit_preprocess = !dgc::no_preprocess();
+        let Some(rt) = self.pool.dgc_rt.as_ref().map(Arc::clone) else {
+            return false;
+        };
+        let key = LayoutKey {
+            kind: DrawKind::Dispatch,
+            cross_pso: false,
+            explicit_preprocess,
+            push_bytes,
+            vb_mask: 0,
+            shader_stages: vk::ShaderStageFlags::COMPUTE.as_raw(),
+            layout_raw: vk::Handle::as_raw(layout),
+        };
+        let Some(li) = rt.layout(key) else {
+            return false;
+        };
+
+        let count = entries.len() as u32;
+        let seq_bytes = u64::from(li.stride) * u64::from(count);
+        let Some(arena) = self.arena.as_mut() else {
+            return false;
+        };
+        let Some((seq_va, seq_ptr)) =
+            arena
+                .dgc
+                .alloc_upload(&self.dev_ref, seq_bytes, 16, &mut arena.dgc_retired_uploads)
+        else {
+            return false;
+        };
+
+        // SAFETY: `seq_ptr` is valid for `seq_bytes` bytes.
+        unsafe { std::ptr::write_bytes(seq_ptr, 0, seq_bytes as usize) };
+
+        let mut gather: Vec<GatherEntry> = Vec::new();
+        let mut has_indirect = false;
+
+        for (idx, e) in entries.iter().enumerate() {
+            let base = (idx as u64) * u64::from(li.stride);
+            // SAFETY: `base + li.stride <= seq_bytes`.
+            let dst = unsafe { seq_ptr.add(base as usize) };
+            if push_bytes > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        e.push.as_ptr(),
+                        dst.add(li.push_off as usize),
+                        push_bytes as usize,
+                    );
+                }
+            }
+            let action_dst = unsafe { dst.add(li.action_off as usize) };
+            match e.action {
+                DgcComputeAction::Direct { x, y, z } => {
+                    let cmd = [x, y, z];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(cmd.as_ptr().cast::<u8>(), action_dst, 12);
+                    }
+                }
+                DgcComputeAction::Indirect { src_va, .. } => {
+                    has_indirect = true;
+                    gather.push(GatherEntry {
+                        src_va,
+                        dst_offset: (base as u32) + li.action_off,
+                        dwords: 3,
+                    });
+                }
+            }
+        }
+
+        let mut pipe_info_req = GeneratedCommandsPipelineInfoEXT::new(same_pipe);
+        let mut mr_info = GeneratedCommandsMemoryRequirementsInfoEXT {
+            indirect_execution_set: IndirectExecutionSetEXT::null(),
+            indirect_commands_layout: li.layout,
+            max_sequence_count: count,
+            max_draw_count: count,
+            ..Default::default()
+        };
+        mr_info.p_next = (&raw mut pipe_info_req).cast();
+        // SAFETY: valid memory requirements query.
+        let mr = unsafe { rt.dgc.get_generated_commands_memory_requirements(&mr_info) };
+        let Some(arena) = self.arena.as_mut() else {
+            return false;
+        };
+        let need_pp = mr.size.max(1);
+        let Some((pp_va, pp_size)) = arena.dgc.alloc_preprocess(
+            &self.dev_ref,
+            need_pp,
+            mr.alignment,
+            &mut arena.dgc_retired_preprocess,
+        ) else {
+            return false;
+        };
+
+        let gather_upload = if !gather.is_empty() {
+            let gbytes = (gather.len() * std::mem::size_of::<GatherEntry>()) as u64;
+            let Some((gva, gptr)) =
+                arena
+                    .dgc
+                    .alloc_upload(&self.dev_ref, gbytes, 16, &mut arena.dgc_retired_uploads)
+            else {
+                return false;
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(gather.as_ptr().cast::<u8>(), gptr, gbytes as usize);
+            }
+            Some((gva, gather.len() as u32))
+        } else {
+            None
+        };
+
+        let gather_count = gather_upload.as_ref().map_or(0, |&(_, c)| c);
+        dgc::record_recent_batch(dgc::RecentBatch {
+            batch_idx: 0,
+            count,
+            kind: 3,
+            cross_pso: false,
+            any_uav: true,
+            push_bytes,
+            vb_mask: 0,
+            shader_stages: vk::ShaderStageFlags::COMPUTE.as_raw(),
+            gather_count,
+            seq_va,
+            pp_va,
+            pp_size,
+        });
+
+        self.retain_non_uav_discarded();
+        self.end_pass(PassEnd::Compute);
+        self.emit_barrier();
+        let first_pipe = entries[0].pipe;
+        if !self.root_views_ready(CMP, &first_pipe) || !self.bind_heaps(CMP, &first_pipe) {
+            return false;
+        }
+        if has_indirect {
+            self.reads_indirect();
+            self.pay_indirect();
+        }
+
+        if let Some((entries_va, gcount)) = gather_upload {
+            let pre_mb = vk::MemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::TRANSFER
+                        | vk::PipelineStageFlags2::ALL_GRAPHICS,
+                )
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ);
+            let pre_dep =
+                vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&pre_mb));
+            unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &pre_dep) };
+            let (gp, gl) = rt.gather_pipeline();
+            let push = GatherPush {
+                entries_va,
+                seq_base_va: seq_va,
+                count: gcount,
+                _pad: 0,
+            };
+            let groups = gcount.div_ceil(64);
+            unsafe {
+                self.dev
+                    .cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, gp);
+                let bytes = std::slice::from_raw_parts(
+                    (&raw const push).cast::<u8>(),
+                    std::mem::size_of::<GatherPush>(),
+                );
+                self.dev
+                    .cmd_push_constants(self.cb, gl, vk::ShaderStageFlags::COMPUTE, 0, bytes);
+                self.dev.cmd_dispatch(self.cb, groups, 1, 1);
+            }
+            let mb = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::from_raw(
+                    PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT,
+                ))
+                .dst_access_mask(vk::AccessFlags2::from_raw(
+                    ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT,
+                ));
+            let dep = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mb));
+            unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
+            dgc::COUNTERS
+                .gather_draws
+                .fetch_add(u64::from(gcount), Ordering::Relaxed);
+        }
+
+        // Bind target compute pipeline and preprocess/execute generated dispatches.
+        unsafe {
+            self.dev
+                .cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, same_pipe);
+        }
+        let mut pipe_info_cmd = GeneratedCommandsPipelineInfoEXT::new(same_pipe);
+        let mut gen_info = GeneratedCommandsInfoEXT {
+            shader_stages: li.shader_stages,
+            indirect_execution_set: IndirectExecutionSetEXT::null(),
+            indirect_commands_layout: li.layout,
+            indirect_address: seq_va,
+            indirect_address_size: seq_bytes,
+            preprocess_address: pp_va,
+            preprocess_size: pp_size,
+            max_sequence_count: count,
+            sequence_count_address: 0,
+            max_draw_count: count,
+            ..Default::default()
+        };
+        gen_info.p_next = (&raw mut pipe_info_cmd).cast();
+
+        if explicit_preprocess {
+            unsafe {
+                rt.dgc
+                    .cmd_preprocess_generated_commands(self.cb, &gen_info, self.cb);
+            }
+            let mb = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::from_raw(
+                    PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT,
+                ))
+                .src_access_mask(vk::AccessFlags2::from_raw(
+                    ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT,
+                ))
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::DRAW_INDIRECT
+                        | vk::PipelineStageFlags2::from_raw(
+                            PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT,
+                        ),
+                )
+                .dst_access_mask(
+                    vk::AccessFlags2::INDIRECT_COMMAND_READ
+                        | vk::AccessFlags2::from_raw(ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT),
+                );
+            let dep = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mb));
+            unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
+        }
+        unsafe {
+            rt.dgc
+                .cmd_execute_generated_commands(self.cb, explicit_preprocess, &gen_info);
+        }
+        if has_indirect {
+            self.read_done();
+        }
+
+        self.shader_dirty |= crate::sync::DIRTY_COMPUTE;
+        self.part_dirty = true;
+        if !self.hoist_ranges {
+            self.may_write = true;
+        }
+        self.seg_work += 1;
+        self.w4.note(stage_track::W_C);
+        self.st.bound_pipeline[CMP] = vk::Pipeline::null();
+        self.st.pipe_dirty[CMP] = true;
+        self.st.args_dirty[CMP] = true;
+        self.st.args_dirty_stages[CMP] = u8::MAX;
+        self.st.push_owner = None;
+        self.st.push_whole[CMP] = true;
+        self.st.push_memo.forget();
+
+        dgc::COUNTERS
+            .compute_batches
+            .fetch_add(1, Ordering::Relaxed);
+        dgc::COUNTERS
+            .compute_dispatches
+            .fetch_add(u64::from(count), Ordering::Relaxed);
+        true
+    }
+
+    fn replay_dgc_compute_direct(&mut self, entries: Vec<DgcComputeEntry>) {
+        let has_indirect = entries
+            .iter()
+            .any(|e| matches!(e.action, DgcComputeAction::Indirect { .. }));
+        self.retain_non_uav_discarded();
+        self.end_pass(PassEnd::Compute);
+        self.emit_barrier();
+        if has_indirect {
+            self.reads_indirect();
+            self.pay_indirect();
+        }
+        for e in entries {
+            unsafe {
+                self.dev.cmd_bind_pipeline(
+                    self.cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    e.pipe.pipeline,
+                );
+            }
+            self.st.bound_pipeline[CMP] = e.pipe.pipeline;
+            self.st.pipe_dirty[CMP] = false;
+            if !self.root_views_ready(CMP, &e.pipe) || !self.bind_heaps(CMP, &e.pipe) {
+                continue;
+            }
+            let size = (e.pipe.push_bytes as usize).min(PUSH_BLOCK);
+            if size > 0 {
+                unsafe {
+                    self.dev.cmd_push_constants(
+                        self.cb,
+                        e.pipe.layout,
+                        vk::ShaderStageFlags::ALL,
+                        0,
+                        &e.push[..size],
+                    );
+                }
+            }
+            self.crumb();
+            match e.action {
+                DgcComputeAction::Direct { x, y, z } => {
+                    self.card_groups(u64::from(x) * u64::from(y) * u64::from(z));
+                    unsafe { self.dev.cmd_dispatch(self.cb, x, y, z) };
+                }
+                DgcComputeAction::Indirect { buf, offset, .. } => unsafe {
+                    self.dev.cmd_dispatch_indirect(self.cb, buf, offset);
+                },
+            }
+            self.shader_dirty |= crate::sync::DIRTY_COMPUTE;
+            self.part_dirty = true;
+            if !self.hoist_ranges {
+                self.may_write = true;
+            }
+            self.w4.note(stage_track::W_C);
+        }
+        if has_indirect {
+            self.read_done();
+        }
+        self.st.bound_pipeline[CMP] = vk::Pipeline::null();
+        self.st.pipe_dirty[CMP] = true;
+        self.st.push_owner = None;
+        self.st.push_memo.forget();
+        self.st.push_whole[CMP] = true;
+        self.st.args_dirty[CMP] = true;
+        self.st.args_dirty_stages[CMP] = u8::MAX;
     }
 }
