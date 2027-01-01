@@ -274,6 +274,7 @@ impl Recorder {
         self.staged.clear();
         self.deferred_values.clear();
         self.pending_clears.clear();
+        self.dgc_batch.reset_for_recording();
         self.written.clear();
         self.writes_seen.clear();
         self.named_pages.renew();

@@ -619,7 +619,7 @@ pub struct Device {
     messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     /// r1k: the address binding report's messenger.
     addr_messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
-    pool: vk::CommandPool,
+    pub(crate) pool: vk::CommandPool,
     pub dbuf: Option<ash::ext::descriptor_buffer::Device>,
     /// The reads its stages can make (`list::indirect_vis`).
     pub read_feats: crate::list::indirect_vis::Feats,
@@ -646,6 +646,13 @@ pub struct Device {
     /// `VK_EXT_present_timing` where the card has it: when each flip
     /// reached the screen.
     pub present_timing: Option<crate::present_timing::Timing>,
+    /// `VK_EXT_device_generated_commands` (enabled by default when supported
+    /// and `VICTORY_VK_DGC` is not `0`/`off`, or via [`Device::new_with_dgc`]);
+    /// `None` when disabled or unsupported.
+    pub dgc: Option<crate::dgc::Dgc>,
+    /// Shared `VkIndirectExecutionSetEXT` registry for `Full` DGC mode;
+    /// `None` when DGC is disabled, unsupported, or `same_pso`.
+    pub dgc_exec_sets: Option<std::sync::Arc<crate::dgc::DgcExecSets>>,
     /// What [`Options::extra`] asked for and got (empty by default), and
     /// where its queues are.
     pub extra: extra::Extra,
@@ -911,6 +918,17 @@ pub struct Options {
 impl Device {
     /// The first discrete card, with the validation layer if `VICTORY_VK_VVL=1`.
     pub fn new(o: Options) -> Result<Device, String> {
+        Self::new_inner(o, false)
+    }
+
+    /// Like [`Device::new`], but also enables `VK_EXT_device_generated_commands`
+    /// if the physical device supports it (without touching [`WANTED`] or
+    /// production shader caches).
+    pub fn new_with_dgc(o: Options) -> Result<Device, String> {
+        Self::new_inner(o, true)
+    }
+
+    fn new_inner(o: Options, force_dgc: bool) -> Result<Device, String> {
         let entry = loader()?.clone();
         let vvl = std::env::var("VICTORY_VK_VVL").is_ok_and(|v| v == "1");
         let layer = c"VK_LAYER_KHRONOS_validation";
@@ -1213,6 +1231,26 @@ impl Device {
         if pipe_stats {
             enabled.push("VK_KHR_pipeline_executable_properties".into());
         }
+        // `VK_EXT_device_generated_commands` (gated behind `VICTORY_VK_DGC=1`
+        // or `Device::new_with_dgc`; outside `WANTED` so production cache stays
+        // untouched until Kill-Test 3 passes).
+        let want_dgc = (force_dgc || crate::dgc::env_requested()) && has(crate::dgc::EXT_NAME);
+        let mut dgc_feat = crate::dgc::DeviceGeneratedCommandsFeaturesEXT::default();
+        let dgc_on = if want_dgc {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default();
+            f2.p_next = (&raw mut dgc_feat).cast();
+            // SAFETY: plain query into a valid chain.
+            unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+            dgc_feat.p_next = std::ptr::null_mut();
+            if dgc_feat.device_generated_commands == vk::TRUE {
+                enabled.push(crate::dgc::EXT_NAME.into());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         // H28: the card's timestamps against the host clock, for the card
         // timeline's gap attribution (`list::card_gap`): only with card time
         // on and a timeline asked for (outside `WANTED`).
@@ -1446,6 +1484,10 @@ impl Device {
             timing_feat.p_next = (&raw mut id2_feat).cast();
             dci.p_next = (&raw const timing_feat).cast();
         }
+        if dgc_on {
+            dgc_feat.p_next = dci.p_next as *mut c_void;
+            dci.p_next = (&raw const dgc_feat).cast();
+        }
         // SAFETY: valid create info; the feature chain lives in `feats`, the
         // diagnostics config in `dcfg`, both alive for the call.
         let device = unsafe { instance.create_device(pdev, &dci, None) }.map_err(|e| {
@@ -1480,6 +1522,22 @@ impl Device {
             None
         } else {
             crate::present_timing::Timing::load(&entry, &instance, &device)
+        };
+        let dgc = if dgc_on {
+            crate::dgc::Dgc::load(
+                &instance,
+                pdev,
+                &device,
+                dgc_feat.dynamic_generated_pipeline_layout == vk::TRUE,
+            )
+        } else {
+            None
+        };
+        let dgc_exec_sets = match dgc {
+            Some(d) if crate::dgc::dgc_mode() == crate::dgc::DgcMode::Full => {
+                Some(std::sync::Arc::new(crate::dgc::DgcExecSets::new(d)))
+            }
+            _ => None,
         };
         let queues = queues::Queues::get(&device, &plan);
         let queue = queues.graphics;
@@ -1600,6 +1658,8 @@ impl Device {
             swapchain_colorspace,
             hdr_metadata,
             present_timing,
+            dgc,
+            dgc_exec_sets,
             extra: o.extra,
             extra_queues,
         })
@@ -2171,6 +2231,9 @@ impl Drop for Device {
             crate::mem::cardbase::drain_stock(&self.device);
             // The class B detile pipeline of this device, if one was made.
             crate::tex::destroy_gpu_detiler(&self.device);
+            if let Some(sets) = self.dgc_exec_sets.take() {
+                sets.destroy();
+            }
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             if let Some((du, m)) = self.messenger.take() {

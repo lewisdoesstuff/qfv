@@ -1694,6 +1694,7 @@ pub fn describe_fault(
 ) -> String {
     use std::fmt::Write;
     let mut out = format!("victory-vk: device fault: {description}\n");
+    out.push_str(&crate::dgc::format_recent_batches());
     for a in addresses {
         let kind = match a.kind {
             1 => "read invalid",

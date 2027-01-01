@@ -41,6 +41,7 @@ pub mod card_time;
 pub mod chain_trace;
 /// Wave D: the arenas' clamp rings and tables as chunks of two buffers.
 pub mod clamp_pool;
+mod dgc_rec;
 pub mod indirect;
 pub mod indirect_vis;
 mod lean;
@@ -1580,6 +1581,10 @@ pub struct CmdArena {
     /// Wave 18A: image views the recording made for its own programs
     /// (`twin_copy`); the pool destroys them once the list has run.
     views: Vec<vk::ImageView>,
+    /// DGC per-arena scratch buffers (lazily allocated only when a batch fires).
+    dgc: dgc_rec::DgcArenaState,
+    dgc_retired_uploads: Vec<crate::device::Buf>,
+    dgc_retired_preprocess: Vec<dgc_rec::PreprocessBuf>,
     /// GPU Wave 1B (`VICTORY_VK_RT_ASYNC`): lazily created compute-family
     /// command pool & buffers for offloaded `vkrt` builds on graphics lists.
     rt_pool: Option<vk::CommandPool>,
@@ -1674,6 +1679,9 @@ impl CmdArena {
             begun: None,
             trips: Vec::new(),
             views: Vec::new(),
+            dgc: dgc_rec::DgcArenaState::default(),
+            dgc_retired_uploads: Vec::new(),
+            dgc_retired_preprocess: Vec::new(),
             rt_pool: None,
             rt_bufs: Vec::new(),
             rt_used: 0,
@@ -2186,6 +2194,16 @@ fn destroy_arena(dev: &crate::device::Device, mut a: CmdArena) {
     if let Some(m) = a.marks {
         m.destroy(&dev.device);
     }
+    for b in a.dgc_retired_uploads.drain(..) {
+        dev.free(&b);
+    }
+    for p in a.dgc_retired_preprocess.drain(..) {
+        unsafe {
+            dev.device.destroy_buffer(p.buf, None);
+            dev.device.free_memory(p.mem, None);
+        }
+    }
+    a.dgc.destroy(&dev.device);
     // SAFETY: idle (it came back from the retire queue, or the caller
     // waited); the pool owns its buffers.
     unsafe {
@@ -2496,6 +2514,10 @@ pub struct CmdArenaPool {
     compute: OnceLock<Arc<CmdArenaPool>>,
     /// The global set-2 ring is the parent's (not destroyed by this pool).
     rv_shared: bool,
+    /// Shared DGC runtime (cached layouts + batched BDA arg-gather CS).
+    dgc_rt: Option<Arc<crate::dgc::DgcRuntime>>,
+    /// Shared DGC execution sets registry (`Full` mode only).
+    dgc_exec_sets: Option<Arc<crate::dgc::DgcExecSets>>,
 }
 
 /// Wave 17B: `[graphics-only commands on title compute lists (refused under
@@ -2524,6 +2546,13 @@ impl CmdArenaPool {
     ) -> CmdArenaPool {
         let mesh = (dev.has("VK_EXT_mesh_shader") && dev.feats.mesh.mesh_shader == vk::TRUE)
             .then(|| ash::ext::mesh_shader::Device::new(&dev.instance, &dev.device));
+        let dgc_rt = match dev.dgc {
+            Some(d) if crate::dgc::dgc_mode() != crate::dgc::DgcMode::Off => {
+                crate::dgc::DgcRuntime::new(&dev.device, d).map(Arc::new)
+            }
+            _ => None,
+        };
+        let dgc_exec_sets = dev.dgc_exec_sets.clone();
         let rv_shared = rv.is_some();
         CmdArenaPool {
             resets: ResetThread {
@@ -2570,6 +2599,8 @@ impl CmdArenaPool {
             family,
             compute: OnceLock::new(),
             rv_shared,
+            dgc_rt,
+            dgc_exec_sets,
         }
     }
 
@@ -2764,6 +2795,16 @@ impl CmdArenaPool {
                     }
                     a.ring_at = 0;
                     a.table_rows = 0;
+                    a.dgc.reset();
+                    for b in a.dgc_retired_uploads.drain(..) {
+                        dev.free(&b);
+                    }
+                    for p in a.dgc_retired_preprocess.drain(..) {
+                        unsafe {
+                            dev.device.destroy_buffer(p.buf, None);
+                            dev.device.free_memory(p.mem, None);
+                        }
+                    }
                     // The previous list has run: its mesh audit is read.
                     a.audit_drain();
                     // The previous list has run: its set-2 records are free.
@@ -2846,6 +2887,9 @@ impl CmdArenaPool {
             begun: None,
             trips: Vec::new(),
             views: Vec::new(),
+            dgc: dgc_rec::DgcArenaState::default(),
+            dgc_retired_uploads: Vec::new(),
+            dgc_retired_preprocess: Vec::new(),
             rt_pool: None,
             rt_bufs: Vec::new(),
             rt_used: 0,
@@ -3050,6 +3094,11 @@ impl CmdArenaPool {
         // Every arena is gone (their chunks came back with them).
         if let Some(p) = self.clamp_slot.take() {
             p.destroy(dev);
+        }
+        if let Some(rt) = self.dgc_rt.take()
+            && let Ok(rt) = Arc::try_unwrap(rt)
+        {
+            rt.destroy(&dev.device);
         }
     }
 }
@@ -4161,6 +4210,8 @@ pub struct Recorder {
     /// Wave 17B: a list of the title's compute queue ([`Recorder::begin_on`]
     /// with `Compute`).
     compute_list: bool,
+    /// Pending DGC draw batch accumulated while `!self.pass_open`.
+    dgc_batch: dgc_rec::DgcBatch,
     /// Wave 17B: `cb` is of the compute-only family (`async_compute`):
     /// graphics-only commands fail the list ([`Recorder::gfx_refused`]).
     compute_only: bool,
@@ -4569,6 +4620,7 @@ impl Recorder {
             quiet: lean::quiet(),
             record_opt: record_opt_default(),
             heap_binds: [0; 2],
+            dgc_batch: dgc_rec::DgcBatch::new(),
             w28a: w28a_default(),
             rv_fast: w28a_default() && rv_fast_ok(&heaps.root_views),
             w28a_counts: [0; W28A_N],
@@ -4767,6 +4819,7 @@ impl Recorder {
 
     /// Ends the open render pass, if any, counted under `why`.
     fn end_pass(&mut self, why: PassEnd) {
+        self.flush_dgc();
         if self.pass_open {
             debug_assert_eq!(
                 self.open_queries, 0,
@@ -4799,6 +4852,7 @@ impl Recorder {
     ) {
         // Wave 19A: a deferred clear comes before this barrier in title
         // order (the barrier may order its writes for what follows).
+        self.flush_dgc();
         self.flush_clears();
         // Objective 1: the shader writes this barrier makes available (it
         // is emitted before the next draw or dispatch).
@@ -4849,6 +4903,7 @@ impl Recorder {
     /// the command after this waits for them.
     #[inline]
     fn emit_barrier(&mut self) {
+        self.flush_dgc();
         self.flush_clears();
         self.emit_pending_barrier();
     }
@@ -5238,7 +5293,15 @@ impl Recorder {
     /// the last pass that began with this pipeline had to end for one.
     #[inline]
     fn ensure_pass(&mut self) {
-        self.open_pass(false);
+        self.open_pass(false, true);
+    }
+
+    /// Opens the render pass without ever splitting `self.cb` into a new part
+    /// (required between `vkCmdPreprocessGeneratedCommandsEXT` and
+    /// `vkCmdExecuteGeneratedCommandsEXT`!).
+    #[inline]
+    fn open_pass_no_split(&mut self) {
+        self.open_pass(false, false);
     }
 
     /// Wave 38: [`Self::ensure_pass`] for a clamped indirect call
@@ -5248,20 +5311,28 @@ impl Recorder {
     /// clamped call was a command buffer, `StageTrack::START` and
     /// `reemit_all` for nothing.
     fn ensure_pass_split(&mut self) {
-        self.open_pass(true);
+        self.open_pass(true, true);
     }
 
-    fn open_pass(&mut self, split: bool) {
+    fn open_pass(&mut self, split: bool, allow_split: bool) {
         if self.pass_open {
             return;
         }
+        debug_assert!(
+            !self.dgc_batch.is_pending(),
+            "open_pass reached with pending DGC batch"
+        );
+        self.flush_dgc();
         // The pass's clears are taken as load ops before the split's
         // `emit_barrier` records the others in the old part (as in Wave 37).
         let loads = self.take_load_clears();
         let dont_care = self.take_dont_care_ops(&loads);
         self.pass_first = self.st.pipeline[GFX].map_or(0, |p| vk::Handle::as_raw(p.pipeline));
         let hints = indirect_vis::on();
-        if (split || (hints && indirect_vis::SPLITS.has(self.pass_first))) && self.split_due() {
+        if allow_split
+            && (split || (hints && indirect_vis::SPLITS.has(self.pass_first)))
+            && self.split_due()
+        {
             self.split_part();
         }
         let read_next = self.read_next;
@@ -5315,6 +5386,7 @@ impl Recorder {
     /// clamp before the new part sees them. Nothing changes if no command
     /// buffer can be had (the calls' clamps are then inline).
     fn split_part(&mut self) {
+        self.flush_dgc();
         debug_assert!(!self.pass_open, "a part split with a pass open");
         let Some(arena) = self.arena.as_mut() else {
             return;
@@ -5981,6 +6053,7 @@ impl Recorder {
     /// Everything a draw needs on the command buffer: the pass, pipeline,
     /// heaps, push block, dynamic state and vertex/index buffers.
     fn flush_graphics(&mut self, indexed: bool) -> bool {
+        self.flush_dgc();
         if self.gfx_refused("draw") {
             return false;
         }
@@ -6140,6 +6213,7 @@ impl Recorder {
 
     /// Everything a dispatch needs: no pass, the pipeline, heaps and push block.
     fn flush_compute(&mut self) -> bool {
+        self.flush_dgc();
         if self.rt_async_pending.is_some()
             && self.st.pipeline[CMP]
                 .as_ref()
@@ -6338,6 +6412,7 @@ impl Recorder {
         if self.st.colors == colors && self.st.depth == depth {
             return;
         }
+        self.flush_dgc();
         self.end_pass(PassEnd::Targets);
         self.st.colors.clear();
         self.st.colors.extend_from_slice(colors);
@@ -6352,6 +6427,7 @@ impl Recorder {
         if self.st.viewports.len() != v.len()
             || !self.st.viewports.iter().zip(v).all(|(a, b)| same(a, b))
         {
+            self.flush_dgc();
             self.st.viewports.clear();
             self.st.viewports.extend_from_slice(v);
             self.st.dirty |= D_VIEWPORT;
@@ -6360,6 +6436,7 @@ impl Recorder {
 
     pub fn set_scissors(&mut self, r: &[vk::Rect2D]) {
         if self.st.scissors != r {
+            self.flush_dgc();
             self.st.scissors.clear();
             self.st.scissors.extend_from_slice(r);
             self.st.dirty |= D_SCISSOR;
@@ -6368,6 +6445,7 @@ impl Recorder {
 
     pub fn set_topology(&mut self, t: vk::PrimitiveTopology) {
         if self.st.topology != t {
+            self.flush_dgc();
             self.st.topology = t;
             self.st.dirty |= D_TOPOLOGY;
         }
@@ -6375,6 +6453,7 @@ impl Recorder {
 
     pub fn set_blend_factor(&mut self, f: [f32; 4]) {
         if self.st.blend != f {
+            self.flush_dgc();
             self.st.blend = f;
             self.st.dirty |= D_BLEND;
         }
@@ -6382,6 +6461,7 @@ impl Recorder {
 
     pub fn set_stencil_ref(&mut self, r: u32) {
         if self.st.stencil_ref != r {
+            self.flush_dgc();
             self.st.stencil_ref = r;
             self.st.dirty |= D_STENCIL;
         }
@@ -6504,6 +6584,7 @@ impl Recorder {
 
     pub fn set_depth_bounds(&mut self, min: f32, max: f32) {
         if self.st.depth_bounds != (min, max) {
+            self.flush_dgc();
             self.st.depth_bounds = (min, max);
             self.st.dirty |= D_BOUNDS;
         }
@@ -6677,6 +6758,17 @@ impl Recorder {
 
     pub fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
         live!(self);
+        if self.dgc_try_draw(
+            crate::dgc::DrawKind::Draw,
+            dgc_rec::DgcAction::Draw {
+                vertices,
+                instances,
+                first_vertex,
+                first_instance,
+            },
+        ) {
+            return;
+        }
         if self.flush_graphics(false) {
             self.crumb();
             // SAFETY: recording inside the pass with the state emitted above.
@@ -6696,6 +6788,18 @@ impl Recorder {
         first_instance: u32,
     ) {
         live!(self);
+        if self.dgc_try_draw(
+            crate::dgc::DrawKind::DrawIndexed,
+            dgc_rec::DgcAction::DrawIndexed {
+                indices,
+                instances,
+                first_index,
+                vertex_offset,
+                first_instance,
+            },
+        ) {
+            return;
+        }
         if self.flush_graphics(true) {
             self.crumb();
             // SAFETY: recording inside the pass with the state emitted above.
@@ -6737,6 +6841,12 @@ impl Recorder {
         }
         if self.pool.mesh.is_none() {
             debug_assert!(false, "dispatch_mesh on a card without mesh shaders");
+            return;
+        }
+        if self.dgc_try_draw(
+            crate::dgc::DrawKind::Mesh,
+            dgc_rec::DgcAction::Mesh { x, y, z },
+        ) {
             return;
         }
         if self.flush_graphics(false) {
@@ -6849,8 +6959,34 @@ impl Recorder {
         // (Counts of 10 s lines, added when the recording ends.)
         self.counts.direct += 1;
         self.crumb();
-        self.reads_indirect();
         let (args_buf, args_off) = args;
+        if max_count == 1
+            && count.is_none()
+            && matches!(
+                kind,
+                Indirect::Draw | Indirect::DrawIndexed | Indirect::DispatchMesh
+            )
+        {
+            let (dk, dwords) = match kind {
+                Indirect::Draw => (crate::dgc::DrawKind::Draw, 4u32),
+                Indirect::DrawIndexed => (crate::dgc::DrawKind::DrawIndexed, 5u32),
+                Indirect::DispatchMesh => (crate::dgc::DrawKind::Mesh, 3u32),
+                _ => unreachable!(),
+            };
+            if self.dgc_try_draw(
+                dk,
+                dgc_rec::DgcAction::Indirect {
+                    buf: args_buf,
+                    offset: args_off,
+                    src_va: 0,
+                    stride,
+                    dwords,
+                },
+            ) {
+                return;
+            }
+        }
+        self.reads_indirect();
         match kind {
             Indirect::Draw | Indirect::DrawIndexed => {
                 let indexed = kind == Indirect::DrawIndexed;
@@ -6941,6 +7077,7 @@ impl Recorder {
         audit: Option<u64>,
     ) {
         live!(self);
+        self.flush_dgc();
         if max_count == 0 {
             return;
         }
@@ -8229,6 +8366,7 @@ impl Recorder {
     /// An open render pass is ended and later begun again with `LOAD`.
     pub fn write_value(&mut self, w: ValueWrite) {
         live!(self);
+        self.flush_dgc();
         // Stores to one address stay in title order.
         self.flush_values(FlushWhy::Other);
         self.counts.drain[4] += 1;
@@ -8302,6 +8440,7 @@ impl Recorder {
             return;
         }
         live!(self);
+        self.flush_dgc();
         self.counts.drain[4] += 1;
         self.may_write = true;
         if value_defer_on() {
@@ -8813,6 +8952,7 @@ impl Recorder {
     /// Ends the segment; the next waits for `w` and re-emits the state.
     pub fn wait_value(&mut self, w: ValueWait) {
         live!(self);
+        self.flush_dgc();
         self.may_write = true;
         self.counts.pass[PC_WAITS] += 1;
         // Nothing recorded in this command buffer yet (no command, no queued
@@ -8907,6 +9047,7 @@ impl Recorder {
     /// vk-lead follow-up, not WP-09 (`debug_assert!` it doesn't happen).
     pub fn query_begin(&mut self, heap: &crate::query::QueryHeap, index: u32, precise: bool) {
         live!(self);
+        self.flush_dgc();
         // Occlusion and pipeline-statistics queries are graphics-queue ones.
         if heap.kind != crate::query::QueryKind::Timestamp && self.gfx_refused("query_begin") {
             return;
@@ -8943,6 +9084,7 @@ impl Recorder {
 
     pub fn query_end(&mut self, heap: &crate::query::QueryHeap, index: u32) {
         live!(self);
+        self.flush_dgc();
         self.seg_work += 1;
         self.w4
             .note(if heap.kind == crate::query::QueryKind::Timestamp {
@@ -8965,6 +9107,7 @@ impl Recorder {
     }
 
     fn finish_inner(&mut self) -> Result<Recorded> {
+        self.flush_dgc();
         if let Some(e) = self.fail.take() {
             return Err(e);
         }

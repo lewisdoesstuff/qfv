@@ -673,6 +673,15 @@ impl Side {
     /// `Verify` mode, callers inspect the returned `Option` shadow check).
     #[inline]
     pub(super) fn try_draw_fastpath(&mut self, draw: Draw) -> (bool, Option<VerifyEdits>) {
+        // When in-pass DGC batching is active, let consecutive draws reach
+        // `Recorder::draw` -> `dgc_try_draw` so they coalesce into one
+        // `vkCmdExecuteGeneratedCommandsEXT` instead of single-draw fast-path calls.
+        if victory_vk::dgc::dgc_mode() != victory_vk::dgc::DgcMode::Off
+            && victory_vk::dgc::in_pass()
+        {
+            self.pend.draw_fp[FP_SLOW] += 1;
+            return (false, None);
+        }
         let m = mode();
         if m == Mode::Off || !self.draw_fp.clean {
             self.pend.draw_fp[FP_SLOW] += 1;

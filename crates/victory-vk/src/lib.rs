@@ -33,6 +33,8 @@ pub(crate) mod bench_cbv;
 pub mod cadence;
 pub mod desc;
 pub mod device;
+/// `VK_EXT_device_generated_commands` (Vulkan 1.3.296+) bindings and wrapper.
+pub mod dgc;
 pub mod error;
 /// The card-feeding threads above the title's job threads (`VICTORY_VK_FEED_PRIO`).
 pub mod feed_prio;

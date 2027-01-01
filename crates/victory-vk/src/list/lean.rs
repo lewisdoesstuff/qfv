@@ -643,6 +643,7 @@ impl Recorder {
     pub fn draw_fast_state_ok(&self) -> bool {
         self.fail.is_none()
             && self.pass_open
+            && !self.dgc_batch.is_pending()
             && self.st.push_owner == Some(GFX)
             && !self.st.push_whole[GFX]
             && !self.st.pipe_dirty[GFX]

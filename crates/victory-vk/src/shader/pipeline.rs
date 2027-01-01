@@ -1316,6 +1316,8 @@ struct OptJob {
     uav_writes: bool,
     /// `Pipeline::has_dynamic_stride` of the job.
     has_dynamic_stride: bool,
+    /// Raw `VkShaderStageFlags` for DGC execution-set registration.
+    dgc_stages: u32,
     /// `Pipeline::uses_ray_query` of the job.
     uses_ray_query: bool,
 }
@@ -1386,6 +1388,10 @@ struct Shared {
     gpl: bool,
     divisor: bool,
     conservative: bool,
+    /// True when `dev.dgc.is_some()` (adds `VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT`).
+    dgc_bindable: bool,
+    /// Optional `VkIndirectExecutionSetEXT` registry for `Full` DGC mode.
+    dgc_exec_sets: Option<Arc<crate::dgc::DgcExecSets>>,
     next: AtomicU64,
     /// Apart from the queues and counters that the workers write: every `get`
     /// reads these.
@@ -1863,6 +1869,8 @@ impl CompilePool {
             gpl: dev.feats.gpl.graphics_pipeline_library == vk::TRUE,
             divisor: enabled("VK_EXT_vertex_attribute_divisor"),
             conservative: enabled("VK_EXT_conservative_rasterization"),
+            dgc_bindable: dev.dgc.is_some(),
+            dgc_exec_sets: dev.dgc_exec_sets.clone(),
             next: AtomicU64::new(0),
             chunks: Apart((0..CHUNKS).map(|_| OnceLock::new()).collect()),
             seen: Mutex::new(Seen::default()),
@@ -2757,6 +2765,13 @@ fn run(sh: &Shared, job: Job) {
             );
             match built {
                 Ok((fast, libs)) => {
+                    let dgc_stages = j
+                        .programs
+                        .iter()
+                        .fold(vk::ShaderStageFlags::empty(), |acc, (s, _)| {
+                            acc | stage_flag(*s)
+                        })
+                        .as_raw();
                     sh.publish(j.ticket, Ok(fast));
                     sh.handoff_to_opt(
                         OptJob {
@@ -2769,6 +2784,7 @@ fn run(sh: &Shared, job: Job) {
                             robust: gfx_robust(&j),
                             uav_writes: fast.uav_writes,
                             has_dynamic_stride: fast.has_dynamic_stride,
+                            dgc_stages,
                             uses_ray_query: fast.uses_ray_query,
                         },
                         guard,
@@ -2791,23 +2807,36 @@ fn run(sh: &Shared, job: Job) {
                 );
             }
             match linked {
-                Ok((pipeline, _)) => sh.publish_live(
-                    j.ticket,
-                    Pipeline {
-                        pipeline,
-                        layout: j.layout,
-                        bind_point: vk::PipelineBindPoint::GRAPHICS,
-                        optimised: true,
-                        push: j.push,
-                        push_bytes: j.push_bytes,
-                        robust: j.robust,
-                        strip_cut: j.strip_cut,
-                        uav_writes: j.uav_writes,
-                        has_dynamic_stride: j.has_dynamic_stride,
-                        uses_ray_query: j.uses_ray_query,
-                    },
-                    None,
-                ),
+                Ok((pipeline, _)) => {
+                    if sh.dgc_bindable {
+                        crate::dgc::note_pipeline_stages(pipeline, j.dgc_stages);
+                    }
+                    if let Some(sets) = &sh.dgc_exec_sets {
+                        let key = crate::dgc::DgcExecSetKey {
+                            layout_raw: vk::Handle::as_raw(j.layout),
+                            stage_flags: j.dgc_stages,
+                            has_dynamic_stride: j.has_dynamic_stride,
+                        };
+                        sets.register(key, pipeline);
+                    }
+                    sh.publish_live(
+                        j.ticket,
+                        Pipeline {
+                            pipeline,
+                            layout: j.layout,
+                            bind_point: vk::PipelineBindPoint::GRAPHICS,
+                            optimised: true,
+                            push: j.push,
+                            push_bytes: j.push_bytes,
+                            robust: j.robust,
+                            strip_cut: j.strip_cut,
+                            uav_writes: j.uav_writes,
+                            has_dynamic_stride: j.has_dynamic_stride,
+                            uses_ray_query: j.uses_ray_query,
+                        },
+                        None,
+                    );
+                }
                 // The fast-linked pipeline stays the best one.
                 Err(e) => eprintln!("victory-vk: optimised pipeline link failed: {e}"),
             }
@@ -3671,9 +3700,25 @@ fn build_graphics_monolithic(
     }
     let t = times::Began::now();
     // SAFETY: valid create info whose chained structures outlive the call.
-    let made = unsafe {
-        sh.device
-            .create_graphics_pipelines(sh.made_through(), std::slice::from_ref(&ci), None)
+    let made = if sh.dgc_bindable {
+        let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(
+            vk::PipelineCreateFlags2KHR::from_raw(
+                u64::from(ci.flags.as_raw())
+                    | crate::dgc::PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT,
+            ),
+        );
+        flags2.p_next = ci.p_next as *mut std::ffi::c_void;
+        let mut ci2 = ci;
+        ci2.p_next = (&raw const flags2).cast();
+        unsafe {
+            sh.device
+                .create_graphics_pipelines(sh.made_through(), std::slice::from_ref(&ci2), None)
+        }
+    } else {
+        unsafe {
+            sh.device
+                .create_graphics_pipelines(sh.made_through(), std::slice::from_ref(&ci), None)
+        }
     };
     times::note(
         Work::Graphics,
@@ -3692,19 +3737,39 @@ fn build_graphics_monolithic(
     }
     match made {
         Ok(v) if v[0] == vk::Pipeline::null() && fail_on_compile => Ok(None),
-        Ok(v) => Ok(Some(Pipeline {
-            pipeline: v[0],
-            layout: j.layout,
-            bind_point: vk::PipelineBindPoint::GRAPHICS,
-            optimised: true,
-            push: j.push,
-            push_bytes: j.push_bytes,
-            robust: gfx_robust(j),
-            strip_cut: key.strip_cut,
-            uav_writes: gfx_uav_writes(j),
-            has_dynamic_stride: !mesh && strides,
-            uses_ray_query: gfx_uses_ray_query(j),
-        })),
+        Ok(v) => {
+            if sh.dgc_bindable {
+                let dgc_stages = j
+                    .programs
+                    .iter()
+                    .fold(vk::ShaderStageFlags::empty(), |acc, (s, _)| {
+                        acc | stage_flag(*s)
+                    })
+                    .as_raw();
+                crate::dgc::note_pipeline_stages(v[0], dgc_stages);
+                if let Some(sets) = &sh.dgc_exec_sets {
+                    let key = crate::dgc::DgcExecSetKey {
+                        layout_raw: vk::Handle::as_raw(j.layout),
+                        stage_flags: dgc_stages,
+                        has_dynamic_stride: !mesh && strides,
+                    };
+                    sets.register(key, v[0]);
+                }
+            }
+            Ok(Some(Pipeline {
+                pipeline: v[0],
+                layout: j.layout,
+                bind_point: vk::PipelineBindPoint::GRAPHICS,
+                optimised: true,
+                push: j.push,
+                push_bytes: j.push_bytes,
+                robust: gfx_robust(j),
+                strip_cut: key.strip_cut,
+                uav_writes: gfx_uav_writes(j),
+                has_dynamic_stride: !mesh && strides,
+                uses_ray_query: gfx_uses_ray_query(j),
+            }))
+        }
         Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) if fail_on_compile => Ok(None),
         Err((_, e)) => Err(Error::vk("vkCreateGraphicsPipelines (monolithic)", e)),
     }
@@ -3783,6 +3848,24 @@ fn build_graphics(
     let t = Instant::now();
     let (pipeline, fb) = link(sh, &libs, j.layout, false, How::default())?;
     phases.link = Phase::since(t, Some(fb));
+    if sh.dgc_bindable {
+        let dgc_stages = j
+            .programs
+            .iter()
+            .fold(vk::ShaderStageFlags::empty(), |acc, (s, _)| {
+                acc | stage_flag(*s)
+            })
+            .as_raw();
+        crate::dgc::note_pipeline_stages(pipeline, dgc_stages);
+        if let Some(sets) = &sh.dgc_exec_sets {
+            let key = crate::dgc::DgcExecSetKey {
+                layout_raw: vk::Handle::as_raw(j.layout),
+                stage_flags: dgc_stages,
+                has_dynamic_stride: !mesh && strides,
+            };
+            sets.register(key, pipeline);
+        }
+    }
     let fast = Pipeline {
         pipeline,
         layout: j.layout,
@@ -3835,9 +3918,25 @@ fn dynamic_states(strides: bool, mesh: bool) -> Vec<vk::DynamicState> {
 /// asks for it) that would compile gives a null pipeline.
 fn create_graphics(sh: &Shared, ci: &vk::GraphicsPipelineCreateInfo<'_>) -> Result<vk::Pipeline> {
     // SAFETY: a valid create info whose chained structures outlive the call.
-    let made = unsafe {
-        sh.device
-            .create_graphics_pipelines(sh.made_through(), std::slice::from_ref(ci), None)
+    let made = if sh.dgc_bindable {
+        let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(
+            vk::PipelineCreateFlags2KHR::from_raw(
+                u64::from(ci.flags.as_raw())
+                    | crate::dgc::PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT,
+            ),
+        );
+        flags2.p_next = ci.p_next as *mut std::ffi::c_void;
+        let mut ci2 = *ci;
+        ci2.p_next = (&raw const flags2).cast();
+        unsafe {
+            sh.device
+                .create_graphics_pipelines(sh.made_through(), std::slice::from_ref(&ci2), None)
+        }
+    } else {
+        unsafe {
+            sh.device
+                .create_graphics_pipelines(sh.made_through(), std::slice::from_ref(ci), None)
+        }
     };
     match made {
         Ok(v) => Ok(v[0]),
