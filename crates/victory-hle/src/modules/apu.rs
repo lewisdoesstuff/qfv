@@ -220,7 +220,7 @@ fn lock_decoder(c: &Shared, stream: usize) -> std::sync::MutexGuard<'_, Option<S
 struct Stream {
     channels: usize,
     /// None until a packet needs it, with [`quick`].
-    decoder: Option<Box<OpusDecoder>>,
+    decoder: Option<OpusDecoder>,
     /// The decoder is to be reset before it decodes.
     stale: bool,
     follow: Follow,
@@ -234,9 +234,9 @@ fn quick() -> bool {
 
 /// Decoders ended streams left, for mono and stereo ones: this many of each.
 const SPARE_MAX: usize = 8;
-static SPARE: [Mutex<Vec<Box<OpusDecoder>>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+static SPARE: [Mutex<Vec<OpusDecoder>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
 
-fn spare(channels: usize) -> std::sync::MutexGuard<'static, Vec<Box<OpusDecoder>>> {
+fn spare(channels: usize) -> std::sync::MutexGuard<'static, Vec<OpusDecoder>> {
     SPARE[channels - 1]
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -252,7 +252,7 @@ impl Stream {
             follow: Follow::default(),
         };
         if !lazy {
-            stream.decoder = Some(Box::new(OpusDecoder::new(48_000, channels).ok()?));
+            stream.decoder = Some(OpusDecoder::new(48_000, channels).ok()?);
         }
         stream.follow.restart(opus_seed(channels), on);
         Some(stream)
@@ -283,7 +283,7 @@ impl Stream {
                     self.stale = false;
                 }
             }
-            none => *none = OpusDecoder::new(48_000, self.channels).ok().map(Box::new),
+            none => *none = OpusDecoder::new(48_000, self.channels).ok(),
         }
         self.decoder.is_some()
     }
