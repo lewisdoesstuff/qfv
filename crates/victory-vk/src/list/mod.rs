@@ -159,7 +159,21 @@ const DC_RT_OVERLAPPED: usize = 28;
 const DC_RT_NO_OVERLAP: usize = 29;
 const DC_NON_ATT_DEFERRED: usize = 30;
 const DC_DISCARD_LOAD_DC: usize = 31;
-const DC_LEN: usize = 32;
+/// GPU Wave 8: breakdown of `all_cmd_value`, non-deferred mid-pass barriers,
+/// and discarded images kept/wiped across compute dispatches.
+const DC_ALL_VAL_PRE: usize = 32;
+const DC_ALL_VAL_HELD: usize = 33;
+const DC_NON_ATT_IND_DEFERRED: usize = 34;
+const DC_NAB_TRANS_UAV: usize = 35;
+const DC_NAB_TRANS_SRV: usize = 36;
+const DC_NAB_TRANS_ATT: usize = 37;
+const DC_NAB_UAV: usize = 38;
+const DC_NAB_GLOBAL_GFX: usize = 39;
+const DC_NAB_VALUES: usize = 40;
+const DC_NAB_OTHER: usize = 41;
+const DC_DISCARD_KEPT_CMP: usize = 42;
+const DC_DISCARD_WIPED_CMP: usize = 43;
+const DC_LEN: usize = 44;
 
 /// Deferred value writes held at most before they are flushed anyway.
 const MAX_DEFERRED_VALUES: usize = 256;
@@ -366,12 +380,26 @@ fn pass_binds_image(colors: &[ColorTarget], depth: Option<&DepthTarget>, img: vk
     colors.iter().any(|c| c.image == img) || depth.is_some_and(|d| d.image == img)
 }
 
+/// Classification of whether a title barrier can be deferred past an open
+/// render pass without ending it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassBarrierDefer {
+    /// Must end the open pass immediately.
+    No,
+    /// Strictly non-graphics destination; safe to defer until the pass ends.
+    Always,
+    /// Non-graphics plus `DRAW_INDIRECT` / `INDIRECT_ARGUMENT`; safe to defer
+    /// across direct draws, flushed only if an indirect call runs before the
+    /// pass ends (`Recorder::reads_indirect`).
+    BeforeIndirect,
+}
+
 #[inline]
-fn is_non_att_deferrable_for_pass(
+fn classify_non_att_deferrable_for_pass(
     b: &[ConsoleBarrier],
     colors: &[ColorTarget],
     depth: Option<&DepthTarget>,
-) -> bool {
+) -> PassBarrierDefer {
     use crate::sync::{barrier_sync as BS, state};
     const NON_GFX_SYNC: u32 = BS::COMPUTE_SHADING
         | BS::COPY
@@ -379,23 +407,94 @@ fn is_non_att_deferrable_for_pass(
         | BS::BUILD_RAYTRACING_ACCELERATION_STRUCTURE
         | BS::COPY_RAYTRACING_ACCELERATION_STRUCTURE
         | BS::EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO;
+    const NON_GFX_OR_IND_SYNC: u32 = NON_GFX_SYNC | BS::EXECUTE_INDIRECT;
     const NON_GFX_DEST_STATE: u32 = state::COPY_DEST
         | state::COPY_SOURCE
         | state::RESOLVE_DEST
         | state::RESOLVE_SOURCE
         | state::RAYTRACING_ACCELERATION_STRUCTURE;
-    !b.is_empty()
-        && b.iter().all(|x| match x {
+    const NON_GFX_OR_IND_DEST_STATE: u32 = NON_GFX_DEST_STATE | state::INDIRECT_ARGUMENT;
+    if b.is_empty() {
+        return PassBarrierDefer::No;
+    }
+    let mut needs_indirect_flush = false;
+    for x in b {
+        match x {
             ConsoleBarrier::Global { sync_after, .. } => {
-                *sync_after != 0 && (*sync_after & !NON_GFX_SYNC) == 0
+                if *sync_after == 0 {
+                    return PassBarrierDefer::No;
+                }
+                if (*sync_after & !NON_GFX_SYNC) == 0 {
+                    continue;
+                }
+                if (*sync_after & !NON_GFX_OR_IND_SYNC) == 0 {
+                    needs_indirect_flush = true;
+                    continue;
+                }
+                return PassBarrierDefer::No;
             }
             ConsoleBarrier::Transition { image, after, .. } => {
-                *after != 0
-                    && (*after & !NON_GFX_DEST_STATE) == 0
-                    && image.is_none_or(|img| !pass_binds_image(colors, depth, img))
+                if *after == 0 || image.is_some_and(|img| pass_binds_image(colors, depth, img)) {
+                    return PassBarrierDefer::No;
+                }
+                if (*after & !NON_GFX_DEST_STATE) == 0 {
+                    continue;
+                }
+                if (*after & !NON_GFX_OR_IND_DEST_STATE) == 0 {
+                    needs_indirect_flush = true;
+                    continue;
+                }
+                return PassBarrierDefer::No;
             }
-            _ => false,
-        })
+            _ => return PassBarrierDefer::No,
+        }
+    }
+    if needs_indirect_flush {
+        PassBarrierDefer::BeforeIndirect
+    } else {
+        PassBarrierDefer::Always
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn is_non_att_deferrable_for_pass(
+    b: &[ConsoleBarrier],
+    colors: &[ColorTarget],
+    depth: Option<&DepthTarget>,
+) -> bool {
+    classify_non_att_deferrable_for_pass(b, colors, depth) == PassBarrierDefer::Always
+}
+
+/// Diagnostic counter index explaining why a mid-pass barrier was not
+/// deferred (`DC_NAB_*`).
+#[inline]
+fn non_att_reject_counter(
+    b: &[ConsoleBarrier],
+    colors: &[ColorTarget],
+    depth: Option<&DepthTarget>,
+) -> usize {
+    use crate::sync::state;
+    for x in b {
+        match x {
+            ConsoleBarrier::Transition { image, after, .. } => {
+                if image.is_some_and(|img| pass_binds_image(colors, depth, img)) {
+                    return DC_NAB_TRANS_ATT;
+                }
+                if (*after & state::UNORDERED_ACCESS) != 0 {
+                    return DC_NAB_TRANS_UAV;
+                }
+                if (*after & (state::NON_PIXEL_SHADER_RESOURCE | state::PIXEL_SHADER_RESOURCE)) != 0
+                {
+                    return DC_NAB_TRANS_SRV;
+                }
+            }
+            ConsoleBarrier::Uav { .. } => return DC_NAB_UAV,
+            ConsoleBarrier::Global { .. } => return DC_NAB_GLOBAL_GFX,
+            ConsoleBarrier::Aliasing { .. } => return DC_NAB_OTHER,
+        }
+    }
+    DC_NAB_OTHER
 }
 
 /// Whether `b` explicitly names ray-tracing acceleration structures or
@@ -466,6 +565,29 @@ const VALUE_BUFFER_STAGES: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::fr
         | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw(),
 );
 
+/// GPU Wave 8 (`VICTORY_VK_VALUE_POST_NARROW`, on unless `=0`):
+/// - Narrow `flush_values`'s pre-barrier even when `VICTORY_VK_VALUE_BARRIER_OPT`
+///   is off whenever a title barrier is held right behind the value write
+///   (`value_order::on()`) OR no render pass ran since the last cover
+///   (`!stages.unknown && !stages.gfx`), preserving every cross-pass ROP flush
+///   that `c76da32c0` protected.
+/// - Narrow the compute-fallback `write_value` post-barrier from
+///   `ALL_COMMANDS | HOST` to `VALUE_READERS`.
+#[inline]
+pub fn value_post_narrow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = env_on("VICTORY_VK_VALUE_POST_NARROW");
+        if !cfg!(test) {
+            tracing::info!(
+                on,
+                "vk VICTORY_VK_VALUE_POST_NARROW (narrow flush_values pre-barrier when safe & write_value post-barrier)"
+            );
+        }
+        on
+    })
+}
+
 /// Pre-barrier source scope for [`Recorder::flush_values`]: buffer value
 /// writes (`vkCmdUpdateBuffer`) cannot race with color/depth attachment writes
 /// (images only), so when `stages.unknown` is false we avoid `ALL_COMMANDS`
@@ -473,14 +595,26 @@ const VALUE_BUFFER_STAGES: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::fr
 /// for WAR when a render pass ran since the last cover. When
 /// [`value_barrier_narrow_on`] is true, even `stages.unknown` narrows to
 /// [`VALUE_BUFFER_STAGES`] + `SHADER_WRITE | TRANSFER_WRITE`.
+#[cfg(test)]
 #[inline]
 fn flush_values_pre_src(
     stages: StageTrack,
     opt: bool,
 ) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    flush_values_pre_src_for(stages, opt, false)
+}
+
+#[inline]
+fn flush_values_pre_src_for(
+    stages: StageTrack,
+    opt: bool,
+    has_held_dep: bool,
+) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
-    if !opt {
+    let safe_without_opt =
+        value_post_narrow_on() && (has_held_dep || (!stages.unknown && !stages.gfx));
+    if !opt && !safe_without_opt {
         return (S::ALL_COMMANDS, A::MEMORY_WRITE);
     }
     if stages.unknown {
@@ -871,7 +1005,19 @@ fn report_drain_counters() {
             rt_async_overlapped = c[DC_RT_OVERLAPPED],
             rt_async_skipped_no_overlap = c[DC_RT_NO_OVERLAP],
             non_att_deferred = c[DC_NON_ATT_DEFERRED],
+            non_att_ind_deferred = c[DC_NON_ATT_IND_DEFERRED],
+            all_val_pre = c[DC_ALL_VAL_PRE],
+            all_val_held = c[DC_ALL_VAL_HELD],
+            nab_trans_uav = c[DC_NAB_TRANS_UAV],
+            nab_trans_srv = c[DC_NAB_TRANS_SRV],
+            nab_trans_att = c[DC_NAB_TRANS_ATT],
+            nab_uav = c[DC_NAB_UAV],
+            nab_global_gfx = c[DC_NAB_GLOBAL_GFX],
+            nab_values = c[DC_NAB_VALUES],
+            nab_other = c[DC_NAB_OTHER],
             discard_load_dc = c[DC_DISCARD_LOAD_DC],
+            discard_kept_cmp = c[DC_DISCARD_KEPT_CMP],
+            discard_wiped_cmp = c[DC_DISCARD_WIPED_CMP],
             opt = barrier_opt_on(),
             value_defer = value_defer_on(),
             narrow = barrier_narrow_on(),
@@ -4032,7 +4178,11 @@ pub struct Recorder {
     rt_async_edges: Vec<RtAsyncEdge>,
     /// Images invalidated by `alias_discard_images` and not yet written,
     /// cleared, or rendered to (for `VK_ATTACHMENT_LOAD_OP_DONT_CARE`).
-    discarded_images: Vec<(vk::Image, vk::ImageAspectFlags)>,
+    /// Third tuple element is `may_uav_write`: `false` for depth/stencil and
+    /// non-`STORAGE` color images so compute dispatches do not clear them.
+    discarded_images: Vec<(vk::Image, vk::ImageAspectFlags, bool)>,
+    /// True if a `BeforeIndirect` barrier was deferred while `pass_open`.
+    deferred_indirect_barrier: bool,
     /// Wave 19A: whole-target clears not yet recorded, in title order (no
     /// two overlap); only while no pass is open ([`PendingClear`]).
     pending_clears: Vec<PendingClear>,
@@ -4436,6 +4586,7 @@ impl Recorder {
             rt_async_post_mark: (0, 0),
             rt_async_edges: Vec::new(),
             discarded_images: Vec::new(),
+            deferred_indirect_barrier: false,
             pending_clears: Vec::new(),
             clear_fence: crate::sync::clear_fence_on(),
             hoist_ranges: hoist_ranges_on(),
@@ -4625,6 +4776,7 @@ impl Recorder {
             unsafe { self.dev.cmd_end_rendering(self.cb) };
             chain_trace::note(|| format!("pass end ({why:?}) work={}", self.pass_work));
             self.pass_open = false;
+            self.deferred_indirect_barrier = false;
             // Wave 37: the pass's storage writes come before what follows.
             self.part_dirty |= std::mem::take(&mut self.pass_dirty);
             self.counts.drain[0] += 1;
@@ -5015,6 +5167,9 @@ impl Recorder {
             if src == 0 {
                 self.counts.drain[DC_ALL_TITLE + 3] += 1;
             }
+            if (src & SRC_VALUE != 0) && (src & SRC_TITLE != 0) {
+                self.counts.drain[DC_ALL_VAL_HELD] += 1;
+            }
         }
     }
 
@@ -5061,9 +5216,11 @@ impl Recorder {
     #[inline]
     fn reads_indirect(&mut self) {
         self.read_next = true;
-        if self.pass_open && self.owed.any() {
-            indirect_vis::count(indirect_vis::Count::MidPass);
-            indirect_vis::HINTS.learn(self.pass_first);
+        if self.pass_open && (self.owed.any() || self.deferred_indirect_barrier) {
+            if self.owed.any() {
+                indirect_vis::count(indirect_vis::Count::MidPass);
+                indirect_vis::HINTS.learn(self.pass_first);
+            }
             self.end_pass(PassEnd::Indirect);
         }
     }
@@ -5199,7 +5356,7 @@ impl Recorder {
     /// present.
     #[inline]
     fn take_discarded_aspect(&mut self, img: vk::Image, aspect: vk::ImageAspectFlags) -> bool {
-        if let Some(pos) = self.discarded_images.iter().position(|(i, _)| *i == img) {
+        if let Some(pos) = self.discarded_images.iter().position(|(i, _, _)| *i == img) {
             let entry = &mut self.discarded_images[pos];
             let had = entry.1.contains(aspect);
             entry.1 &= !aspect;
@@ -5213,15 +5370,36 @@ impl Recorder {
     }
 
     #[inline]
-    fn note_discarded_image(&mut self, img: vk::Image, aspect: vk::ImageAspectFlags) {
+    fn note_discarded_image(
+        &mut self,
+        img: vk::Image,
+        aspect: vk::ImageAspectFlags,
+        may_uav_write: bool,
+    ) {
         if aspect.is_empty() {
             return;
         }
-        if let Some(entry) = self.discarded_images.iter_mut().find(|(i, _)| *i == img) {
+        let uav = may_uav_write && aspect.contains(vk::ImageAspectFlags::COLOR);
+        if let Some(entry) = self.discarded_images.iter_mut().find(|(i, _, _)| *i == img) {
             entry.1 |= aspect;
+            entry.2 |= uav;
         } else {
-            self.discarded_images.push((img, aspect));
+            self.discarded_images.push((img, aspect, uav));
         }
+    }
+
+    /// Drops discarded images that a compute dispatch may write via UAV,
+    /// keeping depth/stencil and non-`STORAGE` color render targets.
+    #[inline]
+    fn retain_non_uav_discarded(&mut self) {
+        if self.discarded_images.is_empty() {
+            return;
+        }
+        let before = self.discarded_images.len();
+        self.discarded_images.retain(|&(_, _, may_uav)| !may_uav);
+        let after = self.discarded_images.len();
+        self.counts.drain[DC_DISCARD_KEPT_CMP] += after as u32;
+        self.counts.drain[DC_DISCARD_WIPED_CMP] += (before - after) as u32;
     }
 
     #[inline]
@@ -5969,7 +6147,7 @@ impl Recorder {
         {
             self.rt_async_join();
         }
-        self.discarded_images.clear();
+        self.retain_non_uav_discarded();
         if self.lean && self.st.pipeline[CMP].is_some() {
             return self.flush_compute_lean();
         }
@@ -7738,17 +7916,46 @@ impl Recorder {
             // globals or non-attachment transfer transitions) into
             // `pending_barrier` while a render pass is open, avoiding
             // unnecessary `vkCmdEndRendering` + `vkCmdBeginRendering`.
-            if self.pass_open
-                && self.pending_clears.is_empty()
-                && values_ok
-                && stage_track::defer_non_att_barrier_on()
-                && is_non_att_deferrable_for_pass(b, &self.st.colors, self.st.depth.as_ref())
-            {
-                self.shader_dirty &= !crate::sync::shader_writes_covered(ss, sa);
-                self.merge_pending((ss, sa, ds, da));
-                self.pending_src |= SRC_TITLE;
-                self.counts.drain[DC_NON_ATT_DEFERRED] += 1;
-                return;
+            if self.pass_open {
+                if self.pending_clears.is_empty() && stage_track::defer_non_att_barrier_on() {
+                    if !values_ok {
+                        self.counts.drain[DC_NAB_VALUES] += 1;
+                    } else {
+                        match classify_non_att_deferrable_for_pass(
+                            b,
+                            &self.st.colors,
+                            self.st.depth.as_ref(),
+                        ) {
+                            PassBarrierDefer::Always => {
+                                self.shader_dirty &= !crate::sync::shader_writes_covered(ss, sa);
+                                self.merge_pending((ss, sa, ds, da));
+                                self.pending_src |= SRC_TITLE;
+                                self.counts.drain[DC_NON_ATT_DEFERRED] += 1;
+                                return;
+                            }
+                            PassBarrierDefer::BeforeIndirect => {
+                                self.shader_dirty &= !crate::sync::shader_writes_covered(ss, sa);
+                                self.merge_pending((ss, sa, ds, da));
+                                self.pending_src |= SRC_TITLE;
+                                self.deferred_indirect_barrier = true;
+                                self.counts.drain[DC_NON_ATT_DEFERRED] += 1;
+                                self.counts.drain[DC_NON_ATT_IND_DEFERRED] += 1;
+                                return;
+                            }
+                            PassBarrierDefer::No => {
+                                let idx = non_att_reject_counter(
+                                    b,
+                                    &self.st.colors,
+                                    self.st.depth.as_ref(),
+                                );
+                                self.counts.drain[idx] += 1;
+                            }
+                        }
+                    }
+                } else {
+                    let idx = non_att_reject_counter(b, &self.st.colors, self.st.depth.as_ref());
+                    self.counts.drain[idx] += 1;
+                }
             }
             if self.rt_async_pending.is_some() && barrier_mentions_rt(b) {
                 self.rt_async_join();
@@ -7828,10 +8035,29 @@ impl Recorder {
     /// pending memory barrier, in place of a barrier of its own just before;
     /// queued value writes stay queued then (images only: T2.6c).
     pub fn alias_discard_images(&mut self, imgs: &[(vk::Image, vk::ImageAspectFlags)]) {
+        self.alias_discard_images_inner(
+            imgs.iter()
+                .map(|&(i, a)| (i, a, a.contains(vk::ImageAspectFlags::COLOR))),
+        );
+    }
+
+    /// [`Self::alias_discard_images`] with an explicit `may_uav_write` flag per
+    /// image so non-`STORAGE` color targets can retain their `LOAD_OP_DONT_CARE`
+    /// eligibility across compute dispatches.
+    pub fn alias_discard_images_typed(&mut self, imgs: &[(vk::Image, vk::ImageAspectFlags, bool)]) {
+        self.alias_discard_images_inner(imgs.iter().copied());
+    }
+
+    fn alias_discard_images_inner(
+        &mut self,
+        imgs: impl IntoIterator<Item = (vk::Image, vk::ImageAspectFlags, bool)> + Clone,
+    ) {
         live!(self);
-        if imgs.is_empty() {
+        let list: Vec<(vk::Image, vk::ImageAspectFlags, bool)> = imgs.into_iter().collect();
+        if list.is_empty() {
             return;
         }
+        let imgs = &list;
         self.end_pass(PassEnd::Barrier);
         chain_trace::note(|| {
             format!(
@@ -7882,7 +8108,7 @@ impl Recorder {
         }
         let barriers: Vec<vk::ImageMemoryBarrier2<'_>> = imgs
             .iter()
-            .map(|&(image, aspect_mask)| {
+            .map(|&(image, aspect_mask, _)| {
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(S::ALL_COMMANDS)
                     .src_access_mask(A::MEMORY_WRITE)
@@ -7930,8 +8156,8 @@ impl Recorder {
         self.stages = StageTrack::COVERED;
         self.shader_dirty = 0;
         if discard_load_dont_care_on() {
-            for &(image, aspect_mask) in imgs {
-                self.note_discarded_image(image, aspect_mask);
+            for &(image, aspect_mask, may_uav_write) in imgs {
+                self.note_discarded_image(image, aspect_mask, may_uav_write);
             }
         }
     }
@@ -8027,12 +8253,21 @@ impl Recorder {
             .record(&self.dev, self.cb, w.gpu, w.value, w.wide);
         // Also to the host: the submitter's watcher reads written values in
         // memory to release held waits (submit.rs).
-        self.queue_barrier(
-            S::COMPUTE_SHADER,
-            A::SHADER_WRITE,
-            S::ALL_COMMANDS | S::HOST,
-            A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ,
-        );
+        if value_post_narrow_on() {
+            self.queue_barrier(
+                S::COMPUTE_SHADER,
+                A::SHADER_WRITE,
+                VALUE_READERS.0,
+                VALUE_READERS.1,
+            );
+        } else {
+            self.queue_barrier(
+                S::COMPUTE_SHADER,
+                A::SHADER_WRITE,
+                S::ALL_COMMANDS | S::HOST,
+                A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ,
+            );
+        }
         self.pending_src |= SRC_VALUE;
         // The helper bound its compute pipeline and layout and pushed its own
         // block: the title's compute state and push constants are gone.
@@ -8149,7 +8384,11 @@ impl Recorder {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let opt = value_barrier_opt_on();
-        let (pss, psa) = flush_values_pre_src(self.stages, opt);
+        let has_held_dep = matches!(held, Some((Some(_), _)));
+        let (pss, psa) = flush_values_pre_src_for(self.stages, opt, has_held_dep);
+        if pss.contains(S::ALL_COMMANDS) {
+            self.counts.drain[DC_ALL_VAL_PRE] += 1;
+        }
         self.queue_barrier(pss, psa, S::TRANSFER, A::TRANSFER_WRITE);
         self.pending_src |= SRC_VALUE;
         let mut vals = std::mem::take(&mut self.deferred_values);
@@ -11027,9 +11266,17 @@ mod tests {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
 
-        // Opt off: always ALL_COMMANDS / MEMORY_WRITE.
+        // Opt off: narrowed to NON_GFX_STAGES when `VICTORY_VK_VALUE_POST_NARROW`
+        // is on (no render pass ran since the last cover), else ALL_COMMANDS.
         let (ss, sa) = flush_values_pre_src(StageTrack::COVERED, false);
-        assert_eq!((ss, sa), (S::ALL_COMMANDS, A::MEMORY_WRITE));
+        if value_post_narrow_on() {
+            assert_eq!(
+                (ss, sa),
+                (NON_GFX_STAGES, A::SHADER_WRITE | A::TRANSFER_WRITE)
+            );
+        } else {
+            assert_eq!((ss, sa), (S::ALL_COMMANDS, A::MEMORY_WRITE));
+        }
 
         // Unknown stages (start of CB / after external): narrowed to
         // `VALUE_BUFFER_STAGES` when `VICTORY_VK_VALUE_BARRIER_NARROW` is on,
@@ -11275,6 +11522,178 @@ mod tests {
         assert_eq!(
             flush_values_pre_src(StageTrack::START, false),
             (S::ALL_COMMANDS, A::MEMORY_WRITE)
+        );
+    }
+
+    #[test]
+    fn vk_cpu_wave8_flush_values_pre_src_held_dep_and_non_gfx() {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+
+        // With `opt = false` and NO held title barrier, unknown/gfx stages
+        // keep ALL_COMMANDS / MEMORY_WRITE (preserving c76da32c0 ROP flushes).
+        assert_eq!(
+            flush_values_pre_src_for(StageTrack::START, false, false),
+            (S::ALL_COMMANDS, A::MEMORY_WRITE)
+        );
+        let mut gfx = StageTrack::COVERED;
+        gfx.pass_began(false);
+        assert_eq!(
+            flush_values_pre_src_for(gfx, false, false),
+            (S::ALL_COMMANDS, A::MEMORY_WRITE)
+        );
+
+        // With a held title barrier right behind the value write, or when no
+        // graphics pass ran since the last cover, `VICTORY_VK_VALUE_POST_NARROW`
+        // narrows the pre-barrier without ALL_COMMANDS or ROP flushes.
+        let (ss, sa) = flush_values_pre_src_for(StageTrack::START, false, true);
+        if value_post_narrow_on() && value_barrier_narrow_on() {
+            assert_eq!(ss, VALUE_BUFFER_STAGES);
+            assert!(!ss.contains(S::ALL_COMMANDS));
+            assert!(!ss.contains(S::COLOR_ATTACHMENT_OUTPUT));
+            assert_eq!(sa, A::SHADER_WRITE | A::TRANSFER_WRITE);
+        }
+        let (ss, sa) = flush_values_pre_src_for(StageTrack::COVERED, false, false);
+        if value_post_narrow_on() {
+            assert_eq!(ss, NON_GFX_STAGES);
+            assert!(!ss.contains(S::ALL_COMMANDS));
+            assert_eq!(sa, A::SHADER_WRITE | A::TRANSFER_WRITE);
+        }
+    }
+
+    #[test]
+    fn vk_cpu_wave8_classify_non_att_deferrable_indirect_and_reject_reasons() {
+        use crate::sync::{ConsoleBarrier as B, barrier_sync as BS, state};
+
+        let att_img: vk::Image = vk::Handle::from_raw(0x101);
+        let other_img: vk::Image = vk::Handle::from_raw(0x202);
+        let colors = [ColorTarget {
+            view: vk::Handle::from_raw(1),
+            image: att_img,
+            format: vk::Format::R8G8B8A8_UNORM,
+            extent: vk::Extent2D {
+                width: 64,
+                height: 64,
+            },
+            mip: 0,
+            first_layer: 0,
+            layers: 1,
+        }];
+
+        // Strictly non-graphics -> Always.
+        assert_eq!(
+            classify_non_att_deferrable_for_pass(
+                &[B::Transition {
+                    image: Some(other_img),
+                    buffer: None,
+                    subresource: 0,
+                    before: state::RENDER_TARGET,
+                    after: state::COPY_SOURCE,
+                }],
+                &colors,
+                None,
+            ),
+            PassBarrierDefer::Always
+        );
+
+        // Indirect-argument transition on a non-attachment -> BeforeIndirect.
+        assert_eq!(
+            classify_non_att_deferrable_for_pass(
+                &[B::Transition {
+                    image: None,
+                    buffer: Some(vk::Handle::from_raw(0x303)),
+                    subresource: 0,
+                    before: state::UNORDERED_ACCESS,
+                    after: state::INDIRECT_ARGUMENT,
+                }],
+                &colors,
+                None,
+            ),
+            PassBarrierDefer::BeforeIndirect
+        );
+        assert_eq!(
+            classify_non_att_deferrable_for_pass(
+                &[B::Global {
+                    sync_before: BS::COMPUTE_SHADING,
+                    sync_after: BS::EXECUTE_INDIRECT | BS::COMPUTE_SHADING,
+                    access_before: 0,
+                    access_after: 0,
+                }],
+                &colors,
+                None,
+            ),
+            PassBarrierDefer::BeforeIndirect
+        );
+
+        // Transition on a bound attachment -> No, classified as DC_NAB_TRANS_ATT.
+        let att_b = [B::Transition {
+            image: Some(att_img),
+            buffer: None,
+            subresource: 0,
+            before: state::RENDER_TARGET,
+            after: state::INDIRECT_ARGUMENT,
+        }];
+        assert_eq!(
+            classify_non_att_deferrable_for_pass(&att_b, &colors, None),
+            PassBarrierDefer::No
+        );
+        assert_eq!(
+            non_att_reject_counter(&att_b, &colors, None),
+            DC_NAB_TRANS_ATT
+        );
+
+        // Reject reason classification.
+        assert_eq!(
+            non_att_reject_counter(
+                &[B::Transition {
+                    image: Some(other_img),
+                    buffer: None,
+                    subresource: 0,
+                    before: state::COPY_DEST,
+                    after: state::UNORDERED_ACCESS,
+                }],
+                &colors,
+                None,
+            ),
+            DC_NAB_TRANS_UAV
+        );
+        assert_eq!(
+            non_att_reject_counter(
+                &[B::Transition {
+                    image: Some(other_img),
+                    buffer: None,
+                    subresource: 0,
+                    before: state::RENDER_TARGET,
+                    after: state::PIXEL_SHADER_RESOURCE,
+                }],
+                &colors,
+                None,
+            ),
+            DC_NAB_TRANS_SRV
+        );
+        assert_eq!(
+            non_att_reject_counter(
+                &[B::Uav {
+                    image: Some(other_img),
+                    buffer: None,
+                }],
+                &colors,
+                None,
+            ),
+            DC_NAB_UAV
+        );
+        assert_eq!(
+            non_att_reject_counter(
+                &[B::Global {
+                    sync_before: BS::COMPUTE_SHADING,
+                    sync_after: BS::PIXEL_SHADING,
+                    access_before: 0,
+                    access_after: 0,
+                }],
+                &colors,
+                None,
+            ),
+            DC_NAB_GLOBAL_GFX
         );
     }
 

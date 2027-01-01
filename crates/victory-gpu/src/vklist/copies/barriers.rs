@@ -223,7 +223,7 @@ impl Open<'_> {
         use super::super::{alias_note, alias_title_discard};
         use crate::vk_alias_own as own;
         let mut looked = Looked::new();
-        let mut images: Vec<(vk::Image, vk::ImageAspectFlags)> = Vec::new();
+        let mut images: Vec<(vk::Image, vk::ImageAspectFlags, bool)> = Vec::new();
         let mut discarded: Vec<Arc<TexImage>> = Vec::new();
         for &r in plan.discards.iter() {
             if let Some(p) = looked.at(r) {
@@ -234,13 +234,15 @@ impl Open<'_> {
                         None => continue,
                     },
                 };
-                images.push((p.snap.image, aspect));
+                let may_uav = aspect.contains(vk::ImageAspectFlags::COLOR)
+                    && p.snap.desc.usage.contains(vk::ImageUsageFlags::STORAGE);
+                images.push((p.snap.image, aspect, may_uav));
                 discarded.push(p.snap.clone());
                 p.hold_again(self.holds);
             }
         }
         if !images.is_empty() {
-            self.rec.alias_discard_images(&images);
+            self.rec.alias_discard_images_typed(&images);
         }
         // Reads first: a barrier out of a read state into a write is both.
         if own::readers_on() {
@@ -256,7 +258,7 @@ impl Open<'_> {
         }
         // The title's discards just recorded are those images' uses, before the
         // writes below ([`Open::barriers`]).
-        for (snap, &(image, _)) in discarded.iter().zip(&images) {
+        for (snap, &(image, _, _)) in discarded.iter().zip(&images) {
             alias_title_discard(self.alias, snap, image);
         }
         if own::on() {
@@ -307,17 +309,19 @@ impl Open<'_> {
         use super::super::{Held, alias_barrier_note, alias_read_note, alias_title_discard};
         // Wave 10B: the pooled images discarded, each held by the list.
         let mut discarded: Vec<Arc<TexImage>> = Vec::new();
-        let mut images: Vec<(vk::Image, vk::ImageAspectFlags)> = Vec::new();
+        let mut images: Vec<(vk::Image, vk::ImageAspectFlags, bool)> = Vec::new();
         for &r in plan.discards.iter() {
             if let Some((tex, image, aspect)) = crate::vk_tex::global().aliased_target(r) {
                 let held = Held::new(&tex);
+                let may_uav = aspect.contains(vk::ImageAspectFlags::COLOR)
+                    && held.snap.desc.usage.contains(vk::ImageUsageFlags::STORAGE);
                 discarded.push(held.snap.clone());
                 self.holds.push(held);
-                images.push((image, aspect));
+                images.push((image, aspect, may_uav));
             }
         }
         if !images.is_empty() {
-            self.rec.alias_discard_images(&images);
+            self.rec.alias_discard_images_typed(&images);
         }
         // Reads first: a barrier out of a read state into a write is both.
         for &r in plan.reads.iter() {
@@ -326,7 +330,7 @@ impl Open<'_> {
         // Wave 10B: the title's discards just recorded are those images'
         // uses with their discard done (before the writes below, which then
         // find them their own and discard nothing more).
-        for (snap, &(image, _)) in discarded.iter().zip(&images) {
+        for (snap, &(image, _, _)) in discarded.iter().zip(&images) {
             alias_title_discard(self.alias, snap, image);
         }
         // These record nothing but more alias discards (full barriers).

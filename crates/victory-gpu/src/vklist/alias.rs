@@ -61,7 +61,9 @@ pub(crate) fn alias_note(
     }
     if alias.used(a.slot, kind, || snap.clone()) {
         if ahead {
-            rec.alias_discard_images(&[(snap.image, a.aspect)]);
+            let may_uav = a.aspect.contains(vk::ImageAspectFlags::COLOR)
+                && snap.desc.usage.contains(vk::ImageUsageFlags::STORAGE);
+            rec.alias_discard_images_typed(&[(snap.image, a.aspect, may_uav)]);
             if crate::vk_alias_own::hdr_zero_clear_format(snap.desc.dxgi) {
                 rec.alias_clear_color_images(&[snap.image]);
             }

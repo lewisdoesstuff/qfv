@@ -429,7 +429,7 @@ impl Recorder {
 
     /// [`Self::flush_compute`], once a pipeline is known to be set.
     pub(super) fn flush_compute_lean(&mut self) -> bool {
-        self.discarded_images.clear();
+        self.retain_non_uav_discarded();
         self.end_pass(PassEnd::Compute);
         self.emit_barrier();
         if self.read_next {
@@ -558,7 +558,7 @@ impl Recorder {
         {
             return false;
         }
-        self.discarded_images.clear();
+        self.retain_non_uav_discarded();
         self.shader_dirty |= crate::sync::DIRTY_COMPUTE;
         self.part_dirty = true;
         #[cfg(test)]
