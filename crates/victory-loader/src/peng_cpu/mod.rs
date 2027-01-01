@@ -65,6 +65,12 @@
 //!   `0x04EFE29A` (`0x04EFE190`) out.
 //! - `VICTORY_PENG_BONE_PREFETCH=0` leaves the store-forwarding stall fix and
 //!   bone `prefetcht0` patch at `0x04E33532` (`0x04E333F0`) out.
+//! - `VICTORY_PENG_DSP_VM_AVX2=0` leaves the in-place 256-bit AVX2 upgrade
+//!   for the three `0x400`-byte audio DSP VM loops (`0x00044038`/`0x00044D3D`/
+//!   `0x000445BC` in `0x00040EC0`) out.
+//! - `VICTORY_PENG_DRAW_SLOT_PREFETCH=0` leaves the 5RT `prefetcht0`
+//!   trampolines inside `0x00040120` (`0x00040140`, `0x000401C6`, `0x00040227`)
+//!   out.
 //!
 //! Existing `spin_fixes` (`+0x4B40` TTAS lock, `+0x4D9_DA60` MPMC pop pause) live
 //! in `crate::spin_fixes` and are NOT duplicated here.
@@ -91,6 +97,10 @@ pub mod dead_ymm_prefetch;
 pub mod dependencies;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod dot_search;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod draw_slot_prefetch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod dsp_vm_avx2;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod entity_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -185,6 +195,8 @@ pub struct Enabled {
     pub dead_shift_hoist: bool,
     pub sse_loop_avx2: bool,
     pub bone_prefetch: bool,
+    pub dsp_vm_avx2: bool,
+    pub draw_slot_prefetch: bool,
 }
 
 impl Enabled {
@@ -236,6 +248,8 @@ impl Enabled {
             dead_shift_hoist: switch_on_lookup(&lookup, "VICTORY_PENG_DEAD_SHIFT_HOIST", true),
             sse_loop_avx2: switch_on_lookup(&lookup, "VICTORY_PENG_SSE_LOOP_AVX2", true),
             bone_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_BONE_PREFETCH", true),
+            dsp_vm_avx2: switch_on_lookup(&lookup, "VICTORY_PENG_DSP_VM_AVX2", true),
+            draw_slot_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_DRAW_SLOT_PREFETCH", true),
         })
     }
 }
@@ -561,6 +575,24 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "peng_cpu bone_prefetch: skipped");
                     skipped.push("bone_prefetch");
+                }
+            }
+        }
+        if enabled.dsp_vm_avx2 {
+            match dsp_vm_avx2::install(base, size) {
+                Ok(()) => installed.push("dsp_vm_avx2"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu dsp_vm_avx2: skipped");
+                    skipped.push("dsp_vm_avx2");
+                }
+            }
+        }
+        if enabled.draw_slot_prefetch {
+            match draw_slot_prefetch::install(base, size, &mut arena) {
+                Ok(()) => installed.push("draw_slot_prefetch"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu draw_slot_prefetch: skipped");
+                    skipped.push("draw_slot_prefetch");
                 }
             }
         }

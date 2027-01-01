@@ -51,6 +51,8 @@ fn enabled_switches_default_on_and_disable_individually() {
     assert!(all_on.dead_shift_hoist);
     assert!(all_on.sse_loop_avx2);
     assert!(all_on.bone_prefetch);
+    assert!(all_on.dsp_vm_avx2);
+    assert!(all_on.draw_slot_prefetch);
 
     for (var, check) in [
         (
@@ -99,7 +101,15 @@ fn enabled_switches_default_on_and_disable_individually() {
         ),
         (
             "VICTORY_PENG_BONE_PREFETCH",
-            (|e: &Enabled| !e.bone_prefetch && e.zero_scan) as fn(&Enabled) -> bool,
+            (|e: &Enabled| !e.bone_prefetch && e.dsp_vm_avx2) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_DSP_VM_AVX2",
+            (|e: &Enabled| !e.dsp_vm_avx2 && e.draw_slot_prefetch) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_DRAW_SLOT_PREFETCH",
+            (|e: &Enabled| !e.draw_slot_prefetch && e.zero_scan) as fn(&Enabled) -> bool,
         ),
     ] {
         let e = Enabled::from_lookup(|k| (k == var).then(|| "0".into())).unwrap();
@@ -584,6 +594,36 @@ fn every_peng_cpu_site_matches_retail_title() {
                 &bone_prefetch::PATCH_ORIGINAL,
             )
             .expect("bone_prefetch site");
+
+            // Wave F6: Audio DSP VM AVX2 + 5RT draw slot prefetch
+            patch::check_bytes(base, size, dsp_vm_avx2::MUL_RVA, &dsp_vm_avx2::MUL_ORIGINAL)
+                .expect("dsp_vm_avx2 mul");
+            patch::check_bytes(base, size, dsp_vm_avx2::ADD_RVA, &dsp_vm_avx2::ADD_ORIGINAL)
+                .expect("dsp_vm_avx2 add");
+            patch::check_bytes(base, size, dsp_vm_avx2::SUB_RVA, &dsp_vm_avx2::SUB_ORIGINAL)
+                .expect("dsp_vm_avx2 sub");
+
+            patch::check_bytes(
+                base,
+                size,
+                draw_slot_prefetch::S1_RVA,
+                &draw_slot_prefetch::S1_BYTES,
+            )
+            .expect("draw_slot_prefetch s1");
+            patch::check_bytes(
+                base,
+                size,
+                draw_slot_prefetch::S2_RVA,
+                &draw_slot_prefetch::S2_BYTES,
+            )
+            .expect("draw_slot_prefetch s2");
+            patch::check_bytes(
+                base,
+                size,
+                draw_slot_prefetch::S3_RVA,
+                &draw_slot_prefetch::S3_BYTES,
+            )
+            .expect("draw_slot_prefetch s3");
         }
     }
 }
