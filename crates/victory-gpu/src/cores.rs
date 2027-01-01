@@ -1193,18 +1193,19 @@ mod sys {
             || lower.contains("audio")
     }
 
-    /// `VICTORY_JOB_PRIORITY_SEPARATE` (default ON; `=0` / `off` disables):
+    /// `VICTORY_JOB_PRIORITY_SEPARATE` (default OFF; `=1` / `on` opts in):
     /// lowers non-render title job workers from `THREAD_PRIORITY_HIGHEST` (+2)
-    /// to `THREAD_PRIORITY_ABOVE_NORMAL` (+1), keeping the 5RT recording
-    /// threads, render thread, and `vk-pipe-submit`/`vk-qsub` at +2.
+    /// to `THREAD_PRIORITY_ABOVE_NORMAL` (+1). Defaulted OFF after #3314 proved
+    /// unnamed Windows title threads (19 threads with `name=""`) were all
+    /// lowered to +1, starving main/update/visibility threads.
     fn separate_job_priorities(seen: &[u32]) {
         static ON: OnceLock<bool> = OnceLock::new();
         static NAMED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
         let on = *ON.get_or_init(|| {
-            std::env::var_os("VICTORY_JOB_PRIORITY_SEPARATE").is_none_or(|v| {
+            std::env::var_os("VICTORY_JOB_PRIORITY_SEPARATE").is_some_and(|v| {
                 let v = v.to_string_lossy();
                 let v = v.trim();
-                v != "0" && !v.eq_ignore_ascii_case("off")
+                v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
             })
         });
         if !on {

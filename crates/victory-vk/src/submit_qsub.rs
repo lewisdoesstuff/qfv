@@ -160,17 +160,18 @@ pub(crate) fn qsub_batch_us() -> u64 {
     qsub_batch_us_explicit().unwrap_or(BASE_BATCH_US)
 }
 
-/// Wave I (`VICTORY_VK_QSUB_ADAPTIVE_BATCH`, default on; `=0`/`off` off):
+/// Wave I (`VICTORY_VK_QSUB_ADAPTIVE_BATCH`, default off; `=1`/`on` opts in):
 /// widen the coalesce window to [`DEEP_BATCH_US`] (250 µs) when the card is
-/// far ahead and `in_flight >= DEEP_IN_FLIGHT`.
+/// far ahead and `in_flight >= DEEP_IN_FLIGHT`. Defaulted off after #3314/#3316
+/// showed the 100 µs base window keeps submits smoother without GPU idle spikes.
 pub(crate) fn qsub_adaptive_batch_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
+        matches!(
             std::env::var("VICTORY_VK_QSUB_ADAPTIVE_BATCH")
                 .as_deref()
                 .map(str::trim),
-            Ok("0") | Ok("off")
+            Ok("1") | Ok("on") | Ok("true")
         )
     })
 }

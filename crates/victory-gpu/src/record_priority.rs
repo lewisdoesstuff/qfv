@@ -62,6 +62,13 @@ pub(crate) fn note_protected_tid(tid: u32) {
 
 #[allow(dead_code)]
 pub(crate) fn note_protected_current() {
+    thread_local! {
+        static NOTED: Cell<bool> = const { Cell::new(false) };
+    }
+    if NOTED.with(Cell::get) {
+        return;
+    }
+    NOTED.with(|c| c.set(true));
     // SAFETY: returns the calling thread's ID.
     note_protected_tid(unsafe { GetCurrentThreadId() });
 }

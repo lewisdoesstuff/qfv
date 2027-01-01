@@ -4994,17 +4994,19 @@ const IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 /// next values (any), or on the condition variable when nothing is in
 /// flight; while anything is held or waited for it looks every
 /// [`BUSY_POLL`].
-/// `VICTORY_VK_SUBMIT_WATCH_COALESCE_US` (default `300` us; `=0` disables):
+/// `VICTORY_VK_SUBMIT_WATCH_COALESCE_US` (default `0` = off; `>0` opts in):
 /// when `st.waiters.is_empty()` and nothing is held, coalesce timeline
-/// completion wakes in `vk-submit-watch` via `cv.wait_timeout` so a blocked
-/// waiter or kick still wakes immediately.
+/// completion wakes in `vk-submit-watch` via `cv.wait_timeout`. Defaulted off
+/// after live bisect (#3314 vs #3316) proved Windows `wait_timeout(300us)`
+/// sleeps ~0.5-1.5 ms, inflating compute `us_per_item` 4x (116 -> 502 us) and
+/// triggering 2.3x more `pump_hold`s (+2-3 ms GPU exec/idle).
 fn watch_coalesce() -> std::time::Duration {
     static D: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *D.get_or_init(|| {
         let us = std::env::var("VICTORY_VK_SUBMIT_WATCH_COALESCE_US")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(300);
+            .unwrap_or(0);
         std::time::Duration::from_micros(us)
     })
 }
