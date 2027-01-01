@@ -1009,18 +1009,26 @@ impl XCore {
                     // regions, and the coherent mapping is published by the
                     // following submit.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            self.stage.add(off),
-                            self.card_stage.add(off),
-                            RUN_HDR,
-                        );
-                        if hi > lo {
-                            let r = off + RUN_HDR + lo * 32;
-                            std::ptr::copy_nonoverlapping(
-                                self.stage.add(r),
-                                self.card_stage.add(r),
-                                (hi - lo) * 32,
+                        if lo == 0 && hi > 0 {
+                            victory_mem::fast_copy::copy_fast_wc_nt(
+                                self.card_stage.add(off),
+                                self.stage.add(off),
+                                RUN_HDR + hi * 32,
                             );
+                        } else {
+                            std::ptr::copy_nonoverlapping(
+                                self.stage.add(off),
+                                self.card_stage.add(off),
+                                RUN_HDR,
+                            );
+                            if hi > lo {
+                                let r = off + RUN_HDR + lo * 32;
+                                victory_mem::fast_copy::copy_fast_wc_nt(
+                                    self.card_stage.add(r),
+                                    self.stage.add(r),
+                                    (hi - lo) * 32,
+                                );
+                            }
                         }
                     }
                 }

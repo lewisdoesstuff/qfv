@@ -179,10 +179,12 @@ pub(super) fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOv
             s.card.resize(size, 0);
             s.card_held = None;
         }
+        let prev_card_held = s.card_held;
         let text_ns = v
             .overlay
-            .fill(&crate::stats::SOURCE, &mut s.card[..size], s.card_held);
-        s.card_held = Some(v.overlay.version());
+            .fill(&crate::stats::SOURCE, &mut s.card[..size], prev_card_held);
+        let new_version = v.overlay.version();
+        s.card_held = Some(new_version);
         crate::stats_draw::Overlay::count(&crate::stats::SOURCE, &frame, text_ns);
         if s.pq.as_ref().is_none_or(|p| p.size() < need) {
             s.pq = Some(b.overlay_buffer(need).ok()?);
@@ -195,16 +197,24 @@ pub(super) fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOv
             // (Taken: a write that fails leaves nothing to rely on.)
             let how = (pitch, w, h, format, conv.paper_nits().to_bits());
             let all = s.shown_as.take() != Some(how) || s.shown.len() != size;
-            s.shown.resize(size, 0);
-            pq.with_bytes(|to| {
-                conv.convert_changed(
-                    &s.card[..size],
-                    &mut s.shown,
-                    all,
-                    (pitch, w, h),
-                    |at, texels| to[at..at + texels.len()].copy_from_slice(texels),
-                );
-            })?;
+            let row_range = if all || prev_card_held != Some(new_version) {
+                Some(0..h)
+            } else {
+                v.overlay.graph_rows()
+            };
+            if let Some(rows) = row_range {
+                s.shown.resize(size, 0);
+                pq.with_bytes(|to| {
+                    conv.convert_changed_rows(
+                        &s.card[..size],
+                        &mut s.shown,
+                        all,
+                        (pitch, w, h),
+                        rows,
+                        |at, texels| to[at..at + texels.len()].copy_from_slice(texels),
+                    );
+                })?;
+            }
             s.shown_as = Some(how);
         } else {
             if v.scratch.len() < size {

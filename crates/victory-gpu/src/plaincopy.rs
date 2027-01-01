@@ -145,17 +145,27 @@ fn blocks(from: usize, len: usize) -> (usize, usize) {
 
 /// Whether a copy from there faulted lately.
 fn faulted_lately(from: usize, len: usize) -> bool {
-    let now = now_ms();
-    let emptied = EMPTIED.load(Relaxed);
-    if now.saturating_sub(emptied) >= 2_000
-        && EMPTIED
-            .compare_exchange(emptied, now, Relaxed, Relaxed)
-            .is_ok()
-    {
-        for place in &RECENT {
-            place.store(0, Relaxed);
+    thread_local! {
+        static CHECK_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let tick = CHECK_TICK.with(|c| {
+        let v = c.get();
+        c.set(v.wrapping_add(1));
+        v
+    });
+    if tick & 255 == 0 {
+        let now = now_ms();
+        let emptied = EMPTIED.load(Relaxed);
+        if now.saturating_sub(emptied) >= 2_000
+            && EMPTIED
+                .compare_exchange(emptied, now, Relaxed, Relaxed)
+                .is_ok()
+        {
+            for place in &RECENT {
+                place.store(0, Relaxed);
+            }
+            return false;
         }
-        return false;
     }
     let (first, last) = blocks(from, len);
     RECENT[first & 1023].load(Relaxed) == first || RECENT[last & 1023].load(Relaxed) == last

@@ -382,13 +382,33 @@ impl OverlayPq {
         held: &mut [u8],
         all: bool,
         (pitch, width, rows): (usize, usize, usize),
+        put: impl FnMut(usize, &[u8]),
+    ) {
+        self.convert_changed_rows(src, held, all, (pitch, width, rows), 0..rows, put);
+    }
+
+    /// Like [`OverlayPq::convert_changed`], but only inspects and converts rows
+    /// inside `row_range` (clamped to `0..rows`). Callers that know only the
+    /// graph band changed avoid comparing every unchanged text row.
+    pub fn convert_changed_rows(
+        &mut self,
+        src: &[u8],
+        held: &mut [u8],
+        all: bool,
+        (pitch, width, rows): (usize, usize, usize),
+        row_range: std::ops::Range<usize>,
         mut put: impl FnMut(usize, &[u8]),
     ) {
+        let lo = row_range.start.min(rows);
+        let hi = row_range.end.min(rows);
+        if lo >= hi {
+            return;
+        }
         let mut last = (u64::MAX, 0);
         let mut texels = std::mem::take(&mut self.texels);
         texels.resize(width * 4, 0);
         let mut above: &[u8] = &[];
-        for at in (0..rows).map(|row| row * pitch) {
+        for at in (lo..hi).map(|row| row * pitch) {
             let place = at..at + width * 4;
             let (Some(src), Some(held)) = (src.get(place.clone()), held.get_mut(place)) else {
                 break;
@@ -825,5 +845,31 @@ mod tests {
         ));
         assert!(shoulder(100.0) <= 1.0 && shoulder(100.0) > 0.99);
         assert_eq!(shoulder(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn convert_changed_rows_only_touches_requested_band() {
+        let mut c = OverlayPq::new(ash::vk::Format::A2B10G10R10_UNORM_PACK32, 200.0).unwrap();
+        let (pitch, w, rows) = (16usize, 4usize, 4usize);
+        let mut src = vec![0u8; pitch * rows];
+        let mut held = vec![0u8; pitch * rows];
+        // Change row 0 (outside band 2..4) and row 2 (inside band 2..4).
+        src[0..16].fill(0x11);
+        src[2 * pitch..2 * pitch + 16].fill(0x22);
+
+        let mut touched = Vec::new();
+        c.convert_changed_rows(&src, &mut held, false, (pitch, w, rows), 2..4, |at, _| {
+            touched.push(at / pitch);
+        });
+        assert_eq!(touched, vec![2]);
+        assert_eq!(&held[0..16], &[0u8; 16]);
+        assert_eq!(&held[2 * pitch..2 * pitch + 16], &[0x22; 16]);
+
+        // Empty range is a no-op.
+        touched.clear();
+        c.convert_changed_rows(&src, &mut held, true, (pitch, w, rows), 2..2, |at, _| {
+            touched.push(at / pitch);
+        });
+        assert!(touched.is_empty());
     }
 }

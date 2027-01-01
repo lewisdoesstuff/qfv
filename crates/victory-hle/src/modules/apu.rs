@@ -574,7 +574,7 @@ struct Job {
     stream: usize,
     command: Command,
     result: ApuResult,
-    queued: Instant,
+    queued: Option<Instant>,
 }
 
 /// The worker pool, started on first use: one FIFO per worker.
@@ -606,14 +606,20 @@ fn workers() -> &'static [Sender<Job>] {
 
 fn work(mut job: Job) {
     let shared = &*job.shared;
-    let began = Instant::now();
+    let began = job.queued.map(|_| Instant::now());
     run(
         &mut lock_decoder(shared, job.stream),
         shared.options,
         &job.command,
         &mut job.result,
     );
-    let ended = Instant::now();
+    let times = match (job.queued, began) {
+        (Some(queued), Some(began)) => {
+            let ended = Instant::now();
+            Some((ended.duration_since(queued), ended.duration_since(began)))
+        }
+        _ => None,
+    };
     let mut state = lock(shared);
     let index = (job.ticket - state.front) as usize;
     let slot = &mut state.results[index];
@@ -627,11 +633,11 @@ fn work(mut job: Job) {
     }
     shared.jobs_done.notify_all();
     drop(state);
-    meter_job(
-        ended.duration_since(job.queued),
-        ended.duration_since(began),
-    );
+    meter_job(times);
 }
+
+const TELEMETRY_SAMPLE_MASK: u32 = 63;
+const TELEMETRY_SAMPLE_STRIDE: u64 = (TELEMETRY_SAMPLE_MASK + 1) as u64;
 
 /// The async line (`apu: …`, every ~5 s, info): jobs, the longest a result
 /// was pending (queued to done), dequeues that found the front not done yet,
@@ -640,11 +646,14 @@ fn work(mut job: Job) {
 static ASYNC_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static ASYNC_LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
-fn meter_job(pending: std::time::Duration, ran: std::time::Duration) {
+fn meter_job(times: Option<(std::time::Duration, std::time::Duration)>) {
     let c = &ASYNC_COUNTS;
     c[0].fetch_add(1, Relaxed);
+    let Some((pending, ran)) = times else {
+        return;
+    };
     c[1].fetch_max(pending.as_micros() as u64, Relaxed);
-    c[3].fetch_add(ran.as_micros() as u64, Relaxed);
+    c[3].fetch_add((ran.as_micros() as u64) * TELEMETRY_SAMPLE_STRIDE, Relaxed);
     let now = Instant::now();
     let mut last = ASYNC_LAST.lock().unwrap_or_else(|e| e.into_inner());
     let since = *last.get_or_insert(now);
@@ -745,13 +754,21 @@ pub extern "system" fn XApuEnqueueCommand(
         state.pending[stream] += 1;
         drop(state);
         let pool = workers();
+        thread_local! {
+            static QUEUE_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let sample = QUEUE_TICK.with(|t| {
+            let v = t.get();
+            t.set(v.wrapping_add(1));
+            v & TELEMETRY_SAMPLE_MASK == 0
+        });
         let job = Job {
             shared: Arc::clone(shared),
             ticket,
             stream,
             command: parsed,
             result,
-            queued: Instant::now(),
+            queued: sample.then(Instant::now),
         };
         if let Err(e) = pool[stream % pool.len()].send(job) {
             // The workers never exit, so this does not happen; run it here.
@@ -794,7 +811,7 @@ fn count(
     decoded: usize,
     kept: usize,
     pitch: bool,
-    us: u64,
+    us: Option<u64>,
     cycles: u64,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -817,8 +834,11 @@ fn count(
     if pitch {
         c[8].fetch_add(1, Relaxed);
     }
-    c[9].fetch_add(us, Relaxed);
     c[10].fetch_add(cycles, Relaxed);
+    let Some(us) = us else {
+        return;
+    };
+    c[9].fetch_add(us * TELEMETRY_SAMPLE_STRIDE, Relaxed);
     let now = std::time::Instant::now();
     let mut last = LAST_LINE.lock().unwrap_or_else(|e| e.into_inner());
     let since = *last.get_or_insert(now);
@@ -890,6 +910,19 @@ fn packet_of<'a>(command: &Process, result: &mut ApuResult) -> Option<&'a [u8]> 
 
 /// [`process`], if the packet is in the cache; else its key there, if it has
 /// one, and nothing done.
+#[inline]
+fn sample_decode_clock() -> Option<Instant> {
+    thread_local! {
+        static DECODE_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let hit = DECODE_TICK.with(|t| {
+        let v = t.get();
+        t.set(v.wrapping_add(1));
+        v & TELEMETRY_SAMPLE_MASK == 0
+    });
+    hit.then(Instant::now)
+}
+
 fn process_hit(
     stream: &mut Stream,
     on: bool,
@@ -897,7 +930,6 @@ fn process_hit(
     command: &Process,
     result: &mut ApuResult,
 ) -> Result<(), Option<u128>> {
-    let began = Instant::now();
     let mut started = *result;
     let Some(packet) = packet_of(command, &mut started) else {
         *result = started;
@@ -911,6 +943,7 @@ fn process_hit(
     else {
         return Err(next);
     };
+    let began = sample_decode_clock();
     *result = started;
     stream.follow.owe(packet, 0, key);
     let meter = chain::Meter::start();
@@ -939,7 +972,7 @@ fn process_with(
     };
     let channels = stream.channels;
     let pcm = &mut pcm[..MAX_FRAMES * channels];
-    let began = Instant::now();
+    let began = sample_decode_clock();
     let meter = chain::Meter::start();
     if !stream.ready() {
         result.error = E_OUTOFMEMORY;
@@ -993,7 +1026,7 @@ fn hand_out(
     options: u32,
     command: &Process,
     result: &mut ApuResult,
-    began: Instant,
+    began: Option<Instant>,
     meter: chain::Meter,
 ) {
     let (output, output_length) = (command.output, command.output_length);
@@ -1010,7 +1043,7 @@ fn hand_out(
         decoded,
         frames,
         target_pitch != 1.0 || pitch_ramp != 0.0,
-        began.elapsed().as_micros() as u64,
+        began.map(|t| t.elapsed().as_micros() as u64),
         meter.cycles(),
     );
     // SAFETY: the title's output buffer holds `output_length` bytes.

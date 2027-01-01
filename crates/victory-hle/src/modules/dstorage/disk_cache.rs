@@ -16,6 +16,9 @@
 //! - `VICTORY_DSTORAGE_DISK_CACHE_VERIFY` (`1` re-hashes every read payload
 //!   with XXH3; default OFF because `index.bin` + shard header + LZ4 block
 //!   decoding already validate integrity on hot reads)
+//! - `VICTORY_DSTORAGE_DISK_CACHE_UNBUFFERED` (`0` falls back from
+//!   `FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING` to
+//!   `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS`; default ON)
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -233,6 +236,189 @@ fn index_path(dir: &Path) -> PathBuf {
     dir.join("index.bin")
 }
 
+/// Whether shard read handles open with `FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING`
+/// (`VICTORY_DSTORAGE_DISK_CACHE_UNBUFFERED`, default ON; `=0` falls back to
+/// `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS`).
+#[inline]
+fn unbuffered_reads_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_DISK_CACHE_UNBUFFERED")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// 4 KiB-aligned reusable per-thread scratch buffer for unbuffered overlapped
+/// reads (`FILE_FLAG_NO_BUFFERING` requires sector-aligned addresses, offsets,
+/// and lengths).
+struct AlignedBuf {
+    ptr: *mut u8,
+    cap: usize,
+}
+
+impl AlignedBuf {
+    const ALIGN: usize = 4096;
+
+    const fn new() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            cap: 0,
+        }
+    }
+
+    fn ensure(&mut self, min_len: usize) {
+        let need = min_len.next_multiple_of(Self::ALIGN);
+        if need <= self.cap {
+            return;
+        }
+        self.dealloc();
+        let layout =
+            std::alloc::Layout::from_size_align(need, Self::ALIGN).expect("valid aligned layout");
+        // SAFETY: `need > 0` and `layout` has power-of-two alignment 4096.
+        let ptr = unsafe { std::alloc::alloc(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        self.ptr = ptr;
+        self.cap = need;
+    }
+
+    fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+        if len == 0 {
+            return &mut [];
+        }
+        debug_assert!(len <= self.cap);
+        // SAFETY: `self.ptr` is non-null and valid for `self.cap` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, len) }
+    }
+
+    fn as_slice(&self, len: usize) -> &[u8] {
+        if len == 0 {
+            return &[];
+        }
+        debug_assert!(len <= self.cap);
+        // SAFETY: `self.ptr` is non-null and valid for `self.cap` bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr, len) }
+    }
+
+    fn dealloc(&mut self) {
+        if !self.ptr.is_null() && self.cap > 0 {
+            let layout = std::alloc::Layout::from_size_align(self.cap, Self::ALIGN)
+                .expect("valid aligned layout");
+            // SAFETY: allocated with the exact same `layout`.
+            unsafe { std::alloc::dealloc(self.ptr, layout) };
+            self.ptr = std::ptr::null_mut();
+            self.cap = 0;
+        }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        self.dealloc();
+    }
+}
+
+/// Cap per `ReadFile` call to 256 KiB (matching `dstorage/io.rs`) to avoid
+/// NVMe controller latency cliffs at 1 MiB.
+const READ_CHUNK: usize = 256 << 10;
+
+fn read_exact_aligned<'a>(
+    file: &File,
+    offset: u64,
+    len: usize,
+    scratch: &'a mut AlignedBuf,
+    unbuffered: bool,
+) -> io::Result<&'a [u8]> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let handle = file.as_raw_handle();
+        if unbuffered {
+            const SECTOR: usize = AlignedBuf::ALIGN;
+            let aligned_off = offset & !(SECTOR as u64 - 1);
+            let lead = (offset - aligned_off) as usize;
+            let want_end = lead + len;
+            let aligned_len = want_end.next_multiple_of(SECTOR);
+            scratch.ensure(aligned_len);
+            let buf = scratch.as_mut_slice(aligned_len);
+            let mut done = 0usize;
+            while done < want_end {
+                let chunk = (aligned_len - done).min(READ_CHUNK);
+                let n = super::io::read_at(
+                    handle,
+                    aligned_off + done as u64,
+                    &mut buf[done..done + chunk],
+                )
+                .map_err(|hr| {
+                    io::Error::other(format!("disk_cache overlapped read failed: 0x{hr:08x}"))
+                })?;
+                if n == 0 || (n % SECTOR != 0 && done + n < want_end) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short unbuffered read",
+                    ));
+                }
+                done += n;
+            }
+            Ok(&scratch.as_slice(done)[lead..want_end])
+        } else {
+            scratch.ensure(len);
+            let buf = scratch.as_mut_slice(len);
+            let mut done = 0usize;
+            while done < len {
+                let chunk = (len - done).min(READ_CHUNK);
+                let n =
+                    super::io::read_at(handle, offset + done as u64, &mut buf[done..done + chunk])
+                        .map_err(|hr| {
+                            io::Error::other(format!(
+                                "disk_cache overlapped read failed: 0x{hr:08x}"
+                            ))
+                        })?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short overlapped read",
+                    ));
+                }
+                done += n;
+            }
+            Ok(scratch.as_slice(len))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = unbuffered;
+        scratch.ensure(len);
+        read_exact_at(file, offset, scratch.as_mut_slice(len))?;
+        Ok(scratch.as_slice(len))
+    }
+}
+
+fn open_shard_reader(path: &Path, unbuffered: bool) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_FLAG_RANDOM_ACCESS,
+        };
+        let flags = if unbuffered {
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING
+        } else {
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS
+        };
+        OpenOptions::new().read(true).custom_flags(flags).open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = unbuffered;
+        OpenOptions::new().read(true).open(path)
+    }
+}
+
 fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
     while !buf.is_empty() {
         let n = file.seek_read(buf, offset)?;
@@ -438,7 +624,7 @@ fn scan_shard_records(
 impl Inner {
     fn open_read_handle(&self, shard_idx: usize) -> Option<Arc<File>> {
         let path = shard_path(&self.dir, shard_idx);
-        let file = OpenOptions::new().read(true).open(&path).ok()?;
+        let file = open_shard_reader(&path, unbuffered_reads_on()).ok()?;
         let arc = Arc::new(file);
         *self.read_handles[shard_idx]
             .write()
@@ -511,18 +697,17 @@ impl Inner {
         };
 
         thread_local! {
-            static READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+            static READ_SCRATCH: RefCell<AlignedBuf> = const { RefCell::new(AlignedBuf::new()) };
         }
 
         let verify = verify_reads_on();
+        let unbuffered = unbuffered_reads_on();
         let ok = READ_SCRATCH.with_borrow_mut(|scratch| {
-            if scratch.len() < stored_len {
-                scratch.resize(stored_len, 0);
-            }
-            let buf = &mut scratch[..stored_len];
-            if read_exact_at(&file, entry.file_pos, buf).is_err() {
+            let Ok(buf) =
+                read_exact_aligned(&file, entry.file_pos, stored_len, scratch, unbuffered)
+            else {
                 return false;
-            }
+            };
             if verify && checksum32(buf) != entry.checksum {
                 return false;
             }
@@ -1448,5 +1633,70 @@ mod tests {
         let f2 = File::open(&p).unwrap();
         let id2 = file_id(p.to_str().unwrap(), &f2);
         assert_ne!(id1, id2);
+    }
+
+    #[test]
+    fn unbuffered_overlapped_reads_handle_unaligned_large_eof_and_concurrency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shard-test.bin");
+        // Non-4 KiB total length (700 KiB + 123 bytes) to exercise both
+        // multi-chunk (> 256 KiB) reads and near-EOF tail reads.
+        let file_len: usize = 700 * 1024 + 123;
+        let data: Vec<u8> = (0..file_len)
+            .map(|i: usize| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &data).unwrap();
+
+        for unbuffered in [true, false] {
+            let file = open_shard_reader(&path, unbuffered).unwrap();
+            let mut scratch = AlignedBuf::new();
+
+            // Small unaligned read inside first sector.
+            let s = read_exact_aligned(&file, 40, 1234, &mut scratch, unbuffered).unwrap();
+            assert_eq!(s, &data[40..40 + 1234]);
+
+            // Cross-sector unaligned read.
+            let s = read_exact_aligned(&file, 4090, 8200, &mut scratch, unbuffered).unwrap();
+            assert_eq!(s, &data[4090..4090 + 8200]);
+
+            // Large multi-chunk (> 256 KiB) unaligned read.
+            let large_off = 12345;
+            let large_len = 600 * 1024 + 77;
+            let s =
+                read_exact_aligned(&file, large_off, large_len, &mut scratch, unbuffered).unwrap();
+            assert_eq!(s, &data[large_off as usize..large_off as usize + large_len]);
+
+            // Near-EOF tail read where aligned_off + aligned_len > file_len.
+            let tail_off = (file_len - 513) as u64;
+            let s = read_exact_aligned(&file, tail_off, 513, &mut scratch, unbuffered).unwrap();
+            assert_eq!(s, &data[tail_off as usize..file_len]);
+
+            // Reading past EOF returns UnexpectedEof.
+            assert!(read_exact_aligned(&file, tail_off, 514, &mut scratch, unbuffered).is_err());
+
+            // 8-thread concurrent overlapped reads against the single shared handle.
+            let file = Arc::new(file);
+            let data = &data;
+            std::thread::scope(|scope| {
+                for t in 0..8usize {
+                    let f = Arc::clone(&file);
+                    scope.spawn(move || {
+                        let mut local = AlignedBuf::new();
+                        for i in 0..16usize {
+                            let off = (t * 4099 + i * 31_337) % (file_len - 5000);
+                            let len = 300 + ((t * 977 + i * 1999) % 4500);
+                            let got =
+                                read_exact_aligned(&f, off as u64, len, &mut local, unbuffered)
+                                    .unwrap();
+                            assert_eq!(
+                                got,
+                                &data[off..off + len],
+                                "unbuffered={unbuffered} t={t} i={i} off={off} len={len}"
+                            );
+                        }
+                    });
+                }
+            });
+        }
     }
 }

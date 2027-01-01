@@ -195,6 +195,12 @@ impl Overlay {
         })
     }
 
+    /// Row range `y0..y1` redrawn on every frame for the graph, if present.
+    pub(crate) fn graph_rows(&self) -> Option<std::ops::Range<usize>> {
+        let g = self.shape.as_ref()?.layout.graph()?;
+        Some(g.y as usize..(g.y + g.h) as usize)
+    }
+
     /// Writes the card `place` made into `out` (at least `Placed::size`
     /// bytes; none are written if it is shorter): the graph's rows, every
     /// frame; the rest too unless the bytes already hold this version

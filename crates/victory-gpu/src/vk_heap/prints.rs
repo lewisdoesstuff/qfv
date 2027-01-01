@@ -173,12 +173,19 @@ impl Prints {
 pub(super) unsafe fn print_of(at: u64) -> u128 {
     // The title may be writing: copied first, so the hash reads bytes that
     // hold still. A torn copy differs from what the store leaves, and the
-    // next pass sees that.
-    let mut bytes = [0u8; GRAIN as usize];
-    // SAFETY: the caller's contract.
-    unsafe {
-        std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), bytes.len());
-    }
+    // next pass sees that. Use `MaybeUninit` to skip a redundant 4 KiB memset
+    // immediately before overwriting every byte.
+    let mut bytes = std::mem::MaybeUninit::<[u8; GRAIN as usize]>::uninit();
+    // SAFETY: the caller's contract guarantees `[at, at + GRAIN)` is readable,
+    // and `copy_nonoverlapping` initializes all `GRAIN` bytes before `assume_init`.
+    let bytes = unsafe {
+        std::ptr::copy_nonoverlapping(
+            at as *const u8,
+            bytes.as_mut_ptr().cast::<u8>(),
+            GRAIN as usize,
+        );
+        bytes.assume_init()
+    };
     twox_hash::XxHash3_128::oneshot(&bytes)
 }
 

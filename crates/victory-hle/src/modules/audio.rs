@@ -327,14 +327,20 @@ use victory_formats::xma;
 static XMA_COUNTS: [std::sync::atomic::AtomicU64; 6] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+const XMA_SAMPLE_MASK: u32 = 63;
+const XMA_SAMPLE_STRIDE: u64 = (XMA_SAMPLE_MASK + 1) as u64;
+
 /// `cycles`: the decoder thread's CPU cycles in the decode (Wave 20B).
-fn xma_count(channels: usize, samples: usize, took: std::time::Duration, cycles: u64) {
+fn xma_count(channels: usize, samples: usize, took: Option<std::time::Duration>, cycles: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     XMA_COUNTS[if channels > 1 { 1 } else { 0 }].fetch_add(1, Relaxed);
     XMA_COUNTS[2].fetch_add(samples as u64 * channels.max(1) as u64, Relaxed);
-    XMA_COUNTS[3].fetch_add(took.as_micros() as u64, Relaxed);
     XMA_COUNTS[4].fetch_add(cycles, Relaxed);
+    let Some(took) = took else {
+        return;
+    };
+    XMA_COUNTS[3].fetch_add((took.as_micros() as u64) * XMA_SAMPLE_STRIDE, Relaxed);
     let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
     let start = *since.get_or_insert_with(std::time::Instant::now);
     let secs = start.elapsed().as_secs_f64();
@@ -707,16 +713,18 @@ impl Xma {
 
     fn pump_with(&self, split: bool) {
         let _pass = lock(&PASS);
-        let start = Instant::now();
+        let start = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
         let mut active = 0;
         for index in 0..self.voices.len() as u32 {
             if let Some(context) = self.context(index) {
                 active += u32::from(pump(context, &self.voices[index as usize], split));
             }
         }
-        let took = start.elapsed();
-        if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+        if let Some(start) = start {
+            let took = start.elapsed();
+            if took.as_millis() >= 4 {
+                tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            }
         }
     }
 }
@@ -939,7 +947,16 @@ impl Job {
         });
         pcm.reserve(xma::FRAME_SAMPLES * self.channels);
         decoder.set_tables(victory_gpu::xma_tables());
-        let decoding = std::time::Instant::now();
+        thread_local! {
+            static XMA_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let decoding = XMA_TICK
+            .with(|t| {
+                let v = t.get();
+                t.set(v.wrapping_add(1));
+                v & XMA_SAMPLE_MASK == 0
+            })
+            .then(std::time::Instant::now);
         let meter = chain::Meter::start();
         // Wave 20B: the frame's samples from the cache when its chain was
         // decoded before; else the decoder catches up, then decodes it.
@@ -969,7 +986,7 @@ impl Job {
         xma_count(
             self.channels,
             pcm.len() / self.channels.max(1),
-            decoding.elapsed(),
+            decoding.map(|t| t.elapsed()),
             meter.cycles(),
         );
         self.failed = decoded.err();
