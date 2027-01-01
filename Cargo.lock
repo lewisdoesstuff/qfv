@@ -820,6 +820,7 @@ dependencies = [
  "victory-gpu",
  "victory-loader",
  "victory-mem",
+ "victory-opus",
  "victory-pe",
  "windows",
  "windows-core",
@@ -847,6 +848,13 @@ version = "0.0.0"
 dependencies = [
  "loom",
  "windows-sys",
+]
+
+[[package]]
+name = "victory-opus"
+version = "0.5.1"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

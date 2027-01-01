@@ -505,6 +505,91 @@ impl Words<'_> {
     }
 }
 
+/// `VICTORY_VK_ARCH_A_IMG_FASTSKIP` (on; `=0` off): check the plain-image
+/// bitmap inline before entering [`let_images_go`] (97.6% of dirty pages have
+/// no CPU-owned plain-image slots).
+#[inline]
+pub(super) fn img_fastskip_on() -> bool {
+    crate::toggled!("VICTORY_VK_ARCH_A_IMG_FASTSKIP", on)
+}
+
+#[inline(always)]
+fn has_cpu_plain_img(t: &Table, x: &XCore, first: u32, m: u32) -> bool {
+    let mut k = 0u32;
+    while k < m {
+        let s = first + k;
+        let lo = s & 63;
+        let take = (64 - lo).min(m - k);
+        let mask = if take == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << take) - 1) << lo
+        };
+        if (t.plain_img_word(s) & mask) & !x.gpu.word(s) != 0 {
+            return true;
+        }
+        k += take;
+    }
+    false
+}
+
+/// `VICTORY_VK_ARCH_A_LOCK_BATCH` (on; `=0` off): hold `g.core.writer()`
+/// across up to [`LOCK_BATCH_PAGES`] consecutive dirty pages inside a single
+/// `sync_pages_from` run instead of acquiring/releasing per page.
+pub(super) const LOCK_BATCH_PAGES: u32 = 8;
+
+#[inline]
+pub(super) fn lock_batch_on() -> bool {
+    crate::toggled!("VICTORY_VK_ARCH_A_LOCK_BATCH", on)
+}
+
+struct HeldWriter {
+    ptr: usize,
+    writer: Writer<'static>,
+    uses: u32,
+    seq: u64,
+}
+
+std::thread_local! {
+    static LOCK_BATCH_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static HELD_WRITER: std::cell::RefCell<Option<HeldWriter>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Scoped guard allowing `arch_a::stage` to reuse `g.core.writer()` across up
+/// to [`LOCK_BATCH_PAGES`] consecutive dirty pages. Drops any held guard on
+/// exit (including unwind).
+pub(crate) struct LockBatchScope;
+
+impl LockBatchScope {
+    pub(crate) fn enter() -> Self {
+        if lock_batch_on() {
+            LOCK_BATCH_DEPTH.with(|d| d.set(d.get() + 1));
+        }
+        LockBatchScope
+    }
+}
+
+impl Drop for LockBatchScope {
+    fn drop(&mut self) {
+        LOCK_BATCH_DEPTH.with(|d| {
+            let v = d.get();
+            if v > 0 {
+                d.set(v - 1);
+                if v == 1 {
+                    release_held_writer();
+                }
+            }
+        });
+    }
+}
+
+#[inline(always)]
+pub(super) fn release_held_writer() {
+    HELD_WRITER.with(|h| {
+        drop(h.borrow_mut().take());
+    });
+}
+
 /// Stages slots `first..first + n` (`rec(i)`: slot `first + i`'s 32 record
 /// bytes), group by group; `hand`: CPU slots may be handed to the card;
 /// `top`: the CPU path's top is done here for CPU slots (a page's sync: the
@@ -515,6 +600,7 @@ impl Words<'_> {
 pub(super) fn stage(
     b: &Backend,
     g: &GpuDesc,
+    static_g: Option<&'static GpuDesc>,
     xg: &XlatGpu,
     x: &XCore,
     snap: &victory_vk::addr::AddrTable,
@@ -550,17 +636,14 @@ pub(super) fn stage(
     // takes the reverse map's lock, then those: `leave_image` here would
     // invert the order).
     let torn = if hand {
-        let_images_go(
-            cx,
-            g,
-            xg,
-            x,
-            first,
-            n.min(slots.saturating_sub(first)),
-            rec,
-            bulk,
-            top,
-        )
+        let m = n.min(slots.saturating_sub(first));
+        if img_fastskip_on() && !has_cpu_plain_img(t, x, first, m) {
+            Vec::new()
+        } else {
+            // `let_images_go` takes the reverse map's lock before `g.core.writer()`.
+            release_held_writer();
+            let_images_go(cx, g, xg, x, first, m, rec, bulk, top)
+        }
     } else {
         Vec::new()
     };
@@ -572,358 +655,419 @@ pub(super) fn stage(
     let mut torn_at = 0usize;
     let serial;
     {
-        let w = g.core.writer();
-        serial = w.serial();
-        let ok = xg.set_arenas(snap.seq(), snap, &|s| w.done(s));
-        add(C_PF_LOCK_NS, timed.since(t_lock));
-        if !ok {
-            // The CPU path takes the page whole (those let go of too).
-            for &(ts, _) in &torn {
-                t.slots[ts as usize].seen.store(0, Relaxed);
-            }
-            return None;
-        }
-        let mut known = None;
-        while i < n {
-            let slot = first + i;
-            let grp = slot / GROUP_SLOTS;
-            let lane0 = slot % GROUP_SLOTS;
-            let take = (GROUP_SLOTS - lane0).min(n - i);
-            if slot >= slots {
-                for k in 0..take {
-                    cpu.push(slot + k, None);
-                }
-                i += take;
-                continue;
-            }
-            let take = take.min(slots - slot);
-            let t_st = timed.now();
-            let staged = w.stage(grp, lane0, lane0 + take);
-            stage_ns += timed.since(t_st);
-            let Some(mut run) = staged else {
-                // No room: the CPU path, the card's slots taken back.
-                for k in 0..take {
-                    let s = slot + k;
-                    if w.release(s) {
-                        x.take_slot(s, w.serial(), |ser| w.done(ser));
-                        take_back(t, x, s);
-                        tally.releases += 1;
+        let batch_active =
+            torn.is_empty() && static_g.is_some() && LOCK_BATCH_DEPTH.with(|d| d.get() > 0);
+        let mut stage_loop = |w: &Writer<'_>| {
+            let mut known = None;
+            while i < n {
+                let slot = first + i;
+                let grp = slot / GROUP_SLOTS;
+                let lane0 = slot % GROUP_SLOTS;
+                let take = (GROUP_SLOTS - lane0).min(n - i);
+                if slot >= slots {
+                    for k in 0..take {
+                        cpu.push(slot + k, None);
                     }
-                    // One let go of already: the CPU path writes it whole.
-                    while let Some(&(ts, _)) = torn.get(torn_at)
+                    i += take;
+                    continue;
+                }
+                let take = take.min(slots - slot);
+                let t_st = timed.now();
+                let staged = w.stage(grp, lane0, lane0 + take);
+                stage_ns += timed.since(t_st);
+                let Some(mut run) = staged else {
+                    // No room: the CPU path, the card's slots taken back.
+                    for k in 0..take {
+                        let s = slot + k;
+                        if w.release(s) {
+                            x.take_slot(s, w.serial(), |ser| w.done(ser));
+                            take_back(t, x, s);
+                            tally.releases += 1;
+                        }
+                        // One let go of already: the CPU path writes it whole.
+                        while let Some(&(ts, _)) = torn.get(torn_at)
+                            && ts <= s
+                        {
+                            torn_at += 1;
+                            t.slots[ts as usize].seen.store(0, Relaxed);
+                        }
+                        // Decoded here (the list's slots below `slots` are); a
+                        // record past the page the CPU path skips too.
+                        if let Some(r) = rec(i + k) {
+                            let wd = words32(&r);
+                            cpu.push(s, Some((wd, fingerprint(wd))));
+                        }
+                    }
+                    add(C_FALLBACK, u64::from(take));
+                    i += take;
+                    continue;
+                };
+                let tc = timed.now();
+                let mut decoded;
+                // Lanes carrying the CPU's writes from an earlier run of the
+                // batch: their bytes stay unless the slot is handed over.
+                let lit: [u32; 4] = std::array::from_fn(|w| run.lit_word(w));
+                let is_lit = |lane: u32| lit[(lane >> 5) as usize] >> (lane & 31) & 1 != 0;
+                // V4 part 3: no lane carries the CPU's writes and the records are
+                // one run of bytes: one copy (a page: 4 KiB).
+                let src = bulk
+                    .filter(|_| lit == [0; 4])
+                    .and_then(|b| b.get(i as usize * 32..(i + take) as usize * 32));
+                let mut sorted = None;
+                let words = if let Some(src) = src.filter(|_| lean) {
+                    let r = &mut run.records()[lane0 as usize * 32..(lane0 + take) as usize * 32];
+                    if lanes_on {
+                        sorted = Some(copy_sorted(r, src));
+                    } else {
+                        r.copy_from_slice(src);
+                    }
+                    Words::Run(src.as_chunks().0, lane0)
+                } else if let Some(src) = src {
+                    decoded = [[0u32; 3]; GROUP_SLOTS as usize];
+                    let r = run.records();
+                    r[lane0 as usize * 32..(lane0 + take) as usize * 32].copy_from_slice(src);
+                    for k in 0..take as usize {
+                        let at = k * 32;
+                        decoded[lane0 as usize + k] = [
+                            u32::from_le_bytes(src[at..at + 4].try_into().unwrap()),
+                            u32::from_le_bytes(src[at + 4..at + 8].try_into().unwrap()),
+                            u32::from_le_bytes(src[at + 8..at + 12].try_into().unwrap()),
+                        ];
+                    }
+                    Words::All(&decoded)
+                } else {
+                    decoded = [[0u32; 3]; GROUP_SLOTS as usize];
+                    let r = run.records();
+                    for k in 0..take {
+                        let lane = lane0 + k;
+                        let at = lane as usize * 32;
+                        match rec(i + k) {
+                            Some(bytes) => {
+                                if !is_lit(lane) {
+                                    r[at..at + 32].copy_from_slice(&bytes);
+                                }
+                                decoded[lane as usize] = [
+                                    u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+                                    u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                                    u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+                                ];
+                            }
+                            None => {
+                                if !is_lit(lane) {
+                                    r[at..at + 32].fill(0);
+                                }
+                                decoded[lane as usize] = [u32::MAX; 3];
+                            }
+                        }
+                    }
+                    Words::All(&decoded)
+                };
+                copy_ns += timed.since(tc);
+                let mut gpu_word = 0u64;
+                let mut gpu_word_at = u32::MAX;
+                // Hands `lane`'s slot to the card (its CPU state plain now):
+                // `kind` whether binding 0 holds a buffer descriptor, `texel`
+                // whether binding 1 may hold a texel descriptor (V3: and the
+                // record's a typed view: the card writes binding 1 from here).
+                let give = |run: &mut xl::Run<'_>,
+                            lane: u32,
+                            s: u32,
+                            kind: bool,
+                            texel: bool,
+                            texel_rec: bool,
+                            k: u32| {
+                    if is_lit(lane) {
+                        // The CPU's writes the lane carried are older than this
+                        // record: the card translates it instead.
+                        run.unlit(lane);
+                        if let Some(bytes) = rec(i + k) {
+                            let at = lane as usize * 32;
+                            run.records()[at..at + 32].copy_from_slice(&bytes);
+                        }
+                    }
+                    // A CPU write of binding 1 this batch cancelled: binding 1
+                    // may hold anything the card must null.
+                    let texel = w.claim(s) || texel;
+                    run.seed(lane, kind, texel);
+                    if texel || texel_rec {
+                        x.tx.set(s);
+                    }
+                    // Forgotten while the card has the slot: whatever takes it
+                    // back syncs its record again.
+                    t.slots[s as usize].seen.store(0, Relaxed);
+                };
+                // The card's slots whose record it takes as it is: nothing to do
+                // (about five in six of a page).
+                let group = grp * GROUP_SLOTS;
+                let plain = match (&words, &sorted) {
+                    (Words::All(w), _) => plain_lanes(x, w, lane0, take),
+                    (_, Some(m)) => m.plain_lanes(x, src.unwrap_or_default(), lane0),
+                    _ => plain_run(x, src.unwrap_or_default(), lane0),
+                };
+                let owned_words = [x.gpu.word(group), x.gpu.word(group + 64)];
+                let mut todo = lane_mask(lane0, take);
+                for (half, todo) in todo.iter_mut().enumerate() {
+                    let done = *todo & plain[half] & owned_words[half];
+                    tally.gpu += u64::from(done.count_ones());
+                    *todo &= !done;
+                }
+                // Its slots with entries that it has: as good as nothing. (Not while
+                // the pre-pass's slots wait to be met in their order.)
+                if let (Some(m), Words::Run(recs, _), true) = (&sorted, &words, torn.is_empty()) {
+                    let textures = by_lane(m.textures, lane0);
+                    let named = by_lane(m.textures | m.entries, lane0);
+                    for half in 0..2 {
+                        let lanes = todo[half] & named[half] & owned_words[half];
+                        if lanes != 0 {
+                            let known =
+                                known.get_or_insert_with(|| Known::new(cx, w, x, (rlo, rhi)));
+                            todo[half] &= !known.owned(
+                                w,
+                                &mut run,
+                                recs,
+                                lane0,
+                                group,
+                                half as u32,
+                                lanes,
+                                textures[half],
+                                tally,
+                            );
+                        }
+                    }
+                }
+                while let Some(lane) = next_lane(&mut todo) {
+                    let k = lane - lane0;
+                    let s = slot + k;
+                    let wd = words.at(lane);
+                    // The pre-pass's slot here, if any (one it listed but that is
+                    // not met here is the CPU path's, written whole).
+                    let mut torn_words = None;
+                    while let Some(&(ts, tw)) = torn.get(torn_at)
                         && ts <= s
                     {
                         torn_at += 1;
-                        t.slots[ts as usize].seen.store(0, Relaxed);
-                    }
-                    // Decoded here (the list's slots below `slots` are); a
-                    // record past the page the CPU path skips too.
-                    if let Some(r) = rec(i + k) {
-                        let wd = words32(&r);
-                        cpu.push(s, Some((wd, fingerprint(wd))));
-                    }
-                }
-                add(C_FALLBACK, u64::from(take));
-                i += take;
-                continue;
-            };
-            let tc = timed.now();
-            let mut decoded;
-            // Lanes carrying the CPU's writes from an earlier run of the
-            // batch: their bytes stay unless the slot is handed over.
-            let lit: [u32; 4] = std::array::from_fn(|w| run.lit_word(w));
-            let is_lit = |lane: u32| lit[(lane >> 5) as usize] >> (lane & 31) & 1 != 0;
-            // V4 part 3: no lane carries the CPU's writes and the records are
-            // one run of bytes: one copy (a page: 4 KiB).
-            let src = bulk
-                .filter(|_| lit == [0; 4])
-                .and_then(|b| b.get(i as usize * 32..(i + take) as usize * 32));
-            let mut sorted = None;
-            let words = if let Some(src) = src.filter(|_| lean) {
-                let r = &mut run.records()[lane0 as usize * 32..(lane0 + take) as usize * 32];
-                if lanes_on {
-                    sorted = Some(copy_sorted(r, src));
-                } else {
-                    r.copy_from_slice(src);
-                }
-                Words::Run(src.as_chunks().0, lane0)
-            } else if let Some(src) = src {
-                decoded = [[0u32; 3]; GROUP_SLOTS as usize];
-                let r = run.records();
-                r[lane0 as usize * 32..(lane0 + take) as usize * 32].copy_from_slice(src);
-                for k in 0..take as usize {
-                    let at = k * 32;
-                    decoded[lane0 as usize + k] = [
-                        u32::from_le_bytes(src[at..at + 4].try_into().unwrap()),
-                        u32::from_le_bytes(src[at + 4..at + 8].try_into().unwrap()),
-                        u32::from_le_bytes(src[at + 8..at + 12].try_into().unwrap()),
-                    ];
-                }
-                Words::All(&decoded)
-            } else {
-                decoded = [[0u32; 3]; GROUP_SLOTS as usize];
-                let r = run.records();
-                for k in 0..take {
-                    let lane = lane0 + k;
-                    let at = lane as usize * 32;
-                    match rec(i + k) {
-                        Some(bytes) => {
-                            if !is_lit(lane) {
-                                r[at..at + 32].copy_from_slice(&bytes);
-                            }
-                            decoded[lane as usize] = [
-                                u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-                                u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-                                u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-                            ];
-                        }
-                        None => {
-                            if !is_lit(lane) {
-                                r[at..at + 32].fill(0);
-                            }
-                            decoded[lane as usize] = [u32::MAX; 3];
+                        if ts == s {
+                            torn_words = Some(tw);
+                        } else {
+                            t.slots[ts as usize].seen.store(0, Relaxed);
                         }
                     }
-                }
-                Words::All(&decoded)
-            };
-            copy_ns += timed.since(tc);
-            let mut gpu_word = 0u64;
-            let mut gpu_word_at = u32::MAX;
-            // Hands `lane`'s slot to the card (its CPU state plain now):
-            // `kind` whether binding 0 holds a buffer descriptor, `texel`
-            // whether binding 1 may hold a texel descriptor (V3: and the
-            // record's a typed view: the card writes binding 1 from here).
-            let give = |run: &mut xl::Run<'_>,
-                        lane: u32,
-                        s: u32,
-                        kind: bool,
-                        texel: bool,
-                        texel_rec: bool,
-                        k: u32| {
-                if is_lit(lane) {
-                    // The CPU's writes the lane carried are older than this
-                    // record: the card translates it instead.
-                    run.unlit(lane);
-                    if let Some(bytes) = rec(i + k) {
-                        let at = lane as usize * 32;
-                        run.records()[at..at + 32].copy_from_slice(&bytes);
-                    }
-                }
-                // A CPU write of binding 1 this batch cancelled: binding 1
-                // may hold anything the card must null.
-                let texel = w.claim(s) || texel;
-                run.seed(lane, kind, texel);
-                if texel || texel_rec {
-                    x.tx.set(s);
-                }
-                // Forgotten while the card has the slot: whatever takes it
-                // back syncs its record again.
-                t.slots[s as usize].seen.store(0, Relaxed);
-            };
-            // The card's slots whose record it takes as it is: nothing to do
-            // (about five in six of a page).
-            let group = grp * GROUP_SLOTS;
-            let plain = match (&words, &sorted) {
-                (Words::All(w), _) => plain_lanes(x, w, lane0, take),
-                (_, Some(m)) => m.plain_lanes(x, src.unwrap_or_default(), lane0),
-                _ => plain_run(x, src.unwrap_or_default(), lane0),
-            };
-            let owned_words = [x.gpu.word(group), x.gpu.word(group + 64)];
-            let mut todo = lane_mask(lane0, take);
-            for (half, todo) in todo.iter_mut().enumerate() {
-                let done = *todo & plain[half] & owned_words[half];
-                tally.gpu += u64::from(done.count_ones());
-                *todo &= !done;
-            }
-            // Its slots with entries that it has: as good as nothing. (Not while
-            // the pre-pass's slots wait to be met in their order.)
-            if let (Some(m), Words::Run(recs, _), true) = (&sorted, &words, torn.is_empty()) {
-                let textures = by_lane(m.textures, lane0);
-                let named = by_lane(m.textures | m.entries, lane0);
-                for half in 0..2 {
-                    let lanes = todo[half] & named[half] & owned_words[half];
-                    if lanes != 0 {
-                        let known = known.get_or_insert_with(|| Known::new(cx, &w, x, (rlo, rhi)));
-                        todo[half] &= !known.owned(
-                            &w,
-                            &mut run,
-                            recs,
-                            lane0,
-                            group,
-                            half as u32,
-                            lanes,
-                            textures[half],
-                            tally,
-                        );
-                    }
-                }
-            }
-            while let Some(lane) = next_lane(&mut todo) {
-                let k = lane - lane0;
-                let s = slot + k;
-                let wd = words.at(lane);
-                // The pre-pass's slot here, if any (one it listed but that is
-                // not met here is the CPU path's, written whole).
-                let mut torn_words = None;
-                while let Some(&(ts, tw)) = torn.get(torn_at)
-                    && ts <= s
-                {
-                    torn_at += 1;
-                    if ts == s {
-                        torn_words = Some(tw);
-                    } else {
-                        t.slots[ts as usize].seen.store(0, Relaxed);
-                    }
-                }
-                if wd == [u32::MAX; 3] {
-                    // A record past the page: the CPU path skips it too.
-                    if torn_words.is_some() {
-                        t.slots[s as usize].seen.store(0, Relaxed);
-                    }
-                    run.mask(lane);
-                    if w.release(s) {
-                        take_back(t, x, s);
-                        tally.releases += 1;
-                    }
-                    continue;
-                }
-                if s >> 6 != gpu_word_at {
-                    gpu_word_at = s >> 6;
-                    gpu_word = x.gpu.word(s);
-                }
-                let owned = gpu_word >> (s & 63) & 1 != 0;
-                let fp = fingerprint(wd);
-                if let Some(tw) = torn_words {
-                    // Classified again for this batch (a dictionary way is
-                    // stamped with the serial its run goes into).
-                    if tw == wd
-                        && let Some((texel, ci, under)) =
-                            classify(cx, &w, xg, x, wd, s >= rlo && s < rhi).taken()
-                        && !(ci && x.img_busy(s, |ser| w.done(ser)))
-                    {
-                        // A buffer view (V4: or a texture view) over the
-                        // image let go of: the card's (binding 0 holds the
-                        // image's descriptor until then: seeded as holding
-                        // one).
-                        give(&mut run, lane, s, true, false, texel, k);
-                        stage_under(&mut run, lane, under);
-                        if ci {
-                            w.give_img(s);
-                            tally.img += 1;
+                    if wd == [u32::MAX; 3] {
+                        // A record past the page: the CPU path skips it too.
+                        if torn_words.is_some() {
+                            t.slots[s as usize].seen.store(0, Relaxed);
                         }
-                        gpu_word |= 1 << (s & 63);
-                        tally.img_claims += 1;
-                        tally.gpu += 1;
-                        tally.texel += u64::from(texel);
+                        run.mask(lane);
+                        if w.release(s) {
+                            take_back(t, x, s);
+                            tally.releases += 1;
+                        }
                         continue;
                     }
-                    // The record changed since (a copy's live bytes): the CPU
-                    // path writes it whole.
-                    t.slots[s as usize].seen.store(0, Relaxed);
+                    if s >> 6 != gpu_word_at {
+                        gpu_word_at = s >> 6;
+                        gpu_word = x.gpu.word(s);
+                    }
+                    let owned = gpu_word >> (s & 63) & 1 != 0;
+                    let fp = fingerprint(wd);
+                    if let Some(tw) = torn_words {
+                        // Classified again for this batch (a dictionary way is
+                        // stamped with the serial its run goes into).
+                        if tw == wd
+                            && let Some((texel, ci, under)) =
+                                classify(cx, w, xg, x, wd, s >= rlo && s < rhi).taken()
+                            && !(ci && x.img_busy(s, |ser| w.done(ser)))
+                        {
+                            // A buffer view (V4: or a texture view) over the
+                            // image let go of: the card's (binding 0 holds the
+                            // image's descriptor until then: seeded as holding
+                            // one).
+                            give(&mut run, lane, s, true, false, texel, k);
+                            stage_under(&mut run, lane, under);
+                            if ci {
+                                w.give_img(s);
+                                tally.img += 1;
+                            }
+                            gpu_word |= 1 << (s & 63);
+                            tally.img_claims += 1;
+                            tally.gpu += 1;
+                            tally.texel += u64::from(texel);
+                            continue;
+                        }
+                        // The record changed since (a copy's live bytes): the CPU
+                        // path writes it whole.
+                        t.slots[s as usize].seen.store(0, Relaxed);
+                        run.mask(lane);
+                        cpu.push(s, Some((wd, fp)));
+                        tally.state += 1;
+                        continue;
+                    }
+                    if !owned && let Some(top) = top {
+                        // The CPU path's top: nothing to write for these.
+                        let meta = &t.slots[s as usize];
+                        if meta.seen.load(Relaxed) == fp {
+                            // A slot left lazily under words not of ours stamps
+                            // nothing.
+                            if top.resid && wd[0] == tag {
+                                let id = meta.tex.load(Relaxed);
+                                if id != 0 && id != last_use {
+                                    crate::vk_tex::note_use(victory_mem::TextureId(id), top.frame);
+                                    last_use = id;
+                                }
+                            }
+                            run.mask(lane);
+                            tally.unch += 1;
+                            continue;
+                        }
+                        if wd[0] != tag
+                            && (meta.kind.load(Relaxed) == 0 || (top.lazy && wd != [0; 3]))
+                        {
+                            meta.seen.store(fp, Relaxed);
+                            run.mask(lane);
+                            tally.lazy += 1;
+                            continue;
+                        }
+                    }
+                    let class = classify(cx, w, xg, x, wd, s >= rlo && s < rhi);
+                    if let Some((texel, ci, under)) = class.taken() {
+                        if owned {
+                            stage_under(&mut run, lane, under);
+                            // The card writes binding 1 from here (a typed view).
+                            if texel && !x.tx.get(s) {
+                                x.tx.set(s);
+                            }
+                            // V4: and binding 2 (a texture view).
+                            if ci && !x.img.get(s) {
+                                w.give_img(s);
+                            }
+                            tally.gpu += 1;
+                            tally.texel += u64::from(texel);
+                            tally.img += u64::from(ci);
+                            continue;
+                        }
+                        let meta = &t.slots[s as usize];
+                        let k8 = meta.kind.load(std::sync::atomic::Ordering::Acquire);
+                        // V4: a texture view is not handed over while a write of
+                        // the slot's binding 2 (an IMG op, run after the batch's
+                        // translate) or its drop is pending.
+                        let busy = ci && x.img_busy(s, |ser| w.done(ser));
+                        tally.img_busy += u64::from(busy);
+                        if hand && !busy && handable(k8, meta.tex.load(Relaxed), texel_ok) {
+                            if k8 & HAS_TITLE != 0 {
+                                b.heap.clear_title(s);
+                            }
+                            let had_texel = k8 & HAS_TEXEL != 0;
+                            give(
+                                &mut run,
+                                lane,
+                                s,
+                                kind_from(k8).is_some(),
+                                had_texel,
+                                texel,
+                                k,
+                            );
+                            stage_under(&mut run, lane, under);
+                            if ci {
+                                w.give_img(s);
+                                tally.img += 1;
+                            }
+                            gpu_word |= 1 << (s & 63);
+                            tally.claims += 1;
+                            tally.gpu += 1;
+                            tally.texel += u64::from(texel);
+                            tally.tx_seeds += u64::from(had_texel);
+                            continue;
+                        }
+                        tally.state += 1;
+                    } else {
+                        match class {
+                            Class::Tex => tally.tex += 1,
+                            Class::Dict(why) => tally.dict(why),
+                            _ => tally.other += 1,
+                        }
+                        if owned && w.release(s) {
+                            take_back(t, x, s);
+                            gpu_word &= !(1 << (s & 63));
+                            tally.releases += 1;
+                        }
+                    }
                     run.mask(lane);
                     cpu.push(s, Some((wd, fp)));
-                    tally.state += 1;
-                    continue;
                 }
-                if !owned && let Some(top) = top {
-                    // The CPU path's top: nothing to write for these.
-                    let meta = &t.slots[s as usize];
-                    if meta.seen.load(Relaxed) == fp {
-                        // A slot left lazily under words not of ours stamps
-                        // nothing.
-                        if top.resid && wd[0] == tag {
-                            let id = meta.tex.load(Relaxed);
-                            if id != 0 && id != last_use {
-                                crate::vk_tex::note_use(victory_mem::TextureId(id), top.frame);
-                                last_use = id;
-                            }
-                        }
-                        run.mask(lane);
-                        tally.unch += 1;
-                        continue;
-                    }
-                    if wd[0] != tag && (meta.kind.load(Relaxed) == 0 || (top.lazy && wd != [0; 3]))
-                    {
-                        meta.seen.store(fp, Relaxed);
-                        run.mask(lane);
-                        tally.lazy += 1;
-                        continue;
-                    }
-                }
-                let class = classify(cx, &w, xg, x, wd, s >= rlo && s < rhi);
-                if let Some((texel, ci, under)) = class.taken() {
-                    if owned {
-                        stage_under(&mut run, lane, under);
-                        // The card writes binding 1 from here (a typed view).
-                        if texel && !x.tx.get(s) {
-                            x.tx.set(s);
-                        }
-                        // V4: and binding 2 (a texture view).
-                        if ci && !x.img.get(s) {
-                            w.give_img(s);
-                        }
-                        tally.gpu += 1;
-                        tally.texel += u64::from(texel);
-                        tally.img += u64::from(ci);
-                        continue;
-                    }
-                    let meta = &t.slots[s as usize];
-                    let k8 = meta.kind.load(std::sync::atomic::Ordering::Acquire);
-                    // V4: a texture view is not handed over while a write of
-                    // the slot's binding 2 (an IMG op, run after the batch's
-                    // translate) or its drop is pending.
-                    let busy = ci && x.img_busy(s, |ser| w.done(ser));
-                    tally.img_busy += u64::from(busy);
-                    if hand && !busy && handable(k8, meta.tex.load(Relaxed), texel_ok) {
-                        if k8 & HAS_TITLE != 0 {
-                            b.heap.clear_title(s);
-                        }
-                        let had_texel = k8 & HAS_TEXEL != 0;
-                        give(
-                            &mut run,
-                            lane,
-                            s,
-                            kind_from(k8).is_some(),
-                            had_texel,
-                            texel,
-                            k,
-                        );
-                        stage_under(&mut run, lane, under);
-                        if ci {
-                            w.give_img(s);
-                            tally.img += 1;
-                        }
-                        gpu_word |= 1 << (s & 63);
-                        tally.claims += 1;
-                        tally.gpu += 1;
-                        tally.texel += u64::from(texel);
-                        tally.tx_seeds += u64::from(had_texel);
-                        continue;
-                    }
-                    tally.state += 1;
-                } else {
-                    match class {
-                        Class::Tex => tally.tex += 1,
-                        Class::Dict(why) => tally.dict(why),
-                        _ => tally.other += 1,
-                    }
-                    if owned && w.release(s) {
-                        take_back(t, x, s);
-                        gpu_word &= !(1 << (s & 63));
-                        tally.releases += 1;
-                    }
-                }
-                run.mask(lane);
-                cpu.push(s, Some((wd, fp)));
+                drop(run);
+                add(C_STAGE_BYTES, u64::from(take) * 32 + xl::RUN_HDR as u64);
+                i += take;
             }
-            drop(run);
-            add(C_STAGE_BYTES, u64::from(take) * 32 + xl::RUN_HDR as u64);
-            i += take;
+        };
+        if let (true, Some(gs)) = (batch_active, static_g) {
+            let gs_ptr = std::ptr::from_ref(gs) as usize;
+            let snap_seq = snap.seq();
+            let (ser, arenas_ok) = HELD_WRITER.with(|h| {
+                let mut slot = h.borrow_mut();
+                let reuse = slot
+                    .as_ref()
+                    .is_some_and(|hw| hw.ptr == gs_ptr && hw.uses < LOCK_BATCH_PAGES);
+                let (ser, ok) = if !reuse {
+                    drop(slot.take());
+                    let w = gs.core.writer();
+                    let ok = xg.set_arenas(snap_seq, snap, &|s| w.done(s));
+                    let ser = w.serial();
+                    *slot = Some(HeldWriter {
+                        ptr: gs_ptr,
+                        writer: w,
+                        uses: 1,
+                        seq: if ok { snap_seq } else { u64::MAX },
+                    });
+                    (ser, ok)
+                } else {
+                    let hw = slot.as_mut().unwrap();
+                    hw.uses += 1;
+                    let ok = if hw.seq == snap_seq {
+                        true
+                    } else {
+                        let ok = xg.set_arenas(snap_seq, snap, &|s| hw.writer.done(s));
+                        if ok {
+                            hw.seq = snap_seq;
+                        }
+                        ok
+                    };
+                    (hw.writer.serial(), ok)
+                };
+                add(C_PF_LOCK_NS, timed.since(t_lock));
+                if ok {
+                    stage_loop(&slot.as_ref().unwrap().writer);
+                }
+                (ser, ok)
+            });
+            serial = ser;
+            if !arenas_ok {
+                release_held_writer();
+                for &(ts, _) in &torn {
+                    t.slots[ts as usize].seen.store(0, Relaxed);
+                }
+                return None;
+            }
+        } else {
+            release_held_writer();
+            let w = g.core.writer();
+            serial = w.serial();
+            let ok = xg.set_arenas(snap.seq(), snap, &|s| w.done(s));
+            add(C_PF_LOCK_NS, timed.since(t_lock));
+            if !ok {
+                // The CPU path takes the page whole (those let go of too).
+                for &(ts, _) in &torn {
+                    t.slots[ts as usize].seen.store(0, Relaxed);
+                }
+                return None;
+            }
+            stage_loop(&w);
         }
     }
     // V4: the `on_named` calls the batch's lock held back.
-    img::flush_named();
+    if img::has_named() {
+        release_held_writer();
+        img::flush_named();
+    }
     // Any the pre-pass let go of but no lane met: the CPU path's, whole.
     for &(ts, _) in torn.get(torn_at..).unwrap_or_default() {
         t.slots[ts as usize].seen.store(0, Relaxed);
@@ -948,6 +1092,7 @@ pub(super) fn stage_under(run: &mut xl::Run<'_>, lane: u32, under: Option<[u32; 
 
 /// Card slots in `slots` go back to the CPU (a page the card cannot take).
 pub(super) fn release_all(g: &GpuDesc, x: &XCore, slots: impl Iterator<Item = u32>) {
+    release_held_writer();
     let t = table(false);
     let w = g.core.writer();
     for s in slots {

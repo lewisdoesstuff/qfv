@@ -1113,9 +1113,23 @@ static IDLE_SINCE_NS: AtomicU64 = AtomicU64::new(0);
 /// When the card will have run what it had at the watcher's last look
 /// ([`clock_ns`]; 0: not known).
 static BUSY_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
+/// Approximate maximum in-flight submissions across the 3 queues, updated by
+/// the submit path and watcher thread (Wave I adaptive `vk-qsub` batching).
+static LAST_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// Approximate maximum in-flight submissions across queues.
+#[inline]
+pub(crate) fn max_in_flight() -> u64 {
+    LAST_IN_FLIGHT.load(Ordering::Relaxed)
+}
 
 /// The watcher's look, for [`card_far_ahead`].
 fn note_backlog(handed: &[u64; 3], done: &[u64; 3]) {
+    let ahead = (0..3)
+        .map(|i| handed[i].saturating_sub(done[i]))
+        .max()
+        .unwrap_or(0);
+    LAST_IN_FLIGHT.store(ahead, Ordering::Relaxed);
     let until = match crate::submit_hold::backlog_ns(handed, done) {
         Some(ns) if ns > 0 => clock_ns() + ns,
         _ => 0,
@@ -2249,6 +2263,45 @@ struct Shared {
     busy: Option<crate::submit_busy::Stamps>,
 }
 
+/// Fold adjacent `sig_only` timeline-signal submit infos (empty waits and
+/// command buffers, all timeline values > 0, no duplicate semaphore in the
+/// preceding info) into the preceding submit info on the same queue.
+/// Returns the number of folded infos and pushes recycled empties to `spare`.
+fn fold_sig_only_infos(infos: &mut Vec<QsubInfo>, spare: &mut Vec<QsubInfo>) -> u64 {
+    if infos.len() < 2 {
+        return 0;
+    }
+    let mut folded = 0u64;
+    let mut write = 1usize;
+    for read in 1..infos.len() {
+        let can_fold = {
+            let next = &infos[read];
+            let prev = &infos[write - 1];
+            next.waits.is_empty()
+                && next.cbs.is_empty()
+                && !next.signals.is_empty()
+                && next.signals.iter().all(|s| {
+                    s.value > 0 && !prev.signals.iter().any(|p| p.semaphore == s.semaphore)
+                })
+        };
+        if can_fold {
+            let mut sigs = std::mem::take(&mut infos[read].signals);
+            infos[write - 1].signals.append(&mut sigs);
+            folded += 1;
+        } else {
+            if write != read {
+                infos.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    spare.extend(infos.drain(write..));
+    folded
+}
+
+/// Number of `sig_only` submit infos folded into preceding infos on `vk-qsub`.
+static QSUB_SIG_FOLDED: AtomicU64 = AtomicU64::new(0);
+
 impl Shared {
     /// `submit_busy`: the `(timeline, value)` `info` signals on a title
     /// timeline, if any.
@@ -2594,9 +2647,18 @@ impl Shared {
             }
         }
         match lane {
-            Some(lane) => self
-                .submit_and_give(&lane, infos, what, title)
-                .map_err(|e| e.to_string()),
+            Some(lane) => {
+                if crate::submit_qsub::qsub_sig_fold_on() && infos.len() > 1 {
+                    let mut spare = Vec::new();
+                    let folded = fold_sig_only_infos(&mut infos, &mut spare);
+                    if folded > 0 {
+                        QSUB_SIG_FOLDED.fetch_add(folded, Ordering::Relaxed);
+                        self.infos.give(spare);
+                    }
+                }
+                self.submit_and_give(&lane, infos, what, title)
+                    .map_err(|e| e.to_string())
+            }
             None => Ok(()),
         }
     }
@@ -4684,10 +4746,9 @@ impl Shared {
             }
             let v = b.items[gs[gs.len() - 1].1].item.value;
             st.sent[qi] = v;
-            note_ahead(
-                &AHEAD_DIAG[qi],
-                v.saturating_sub(self.done[qi].load(Ordering::Acquire)),
-            );
+            let ahead = v.saturating_sub(self.done[qi].load(Ordering::Acquire));
+            LAST_IN_FLIGHT.store(ahead, Ordering::Relaxed);
+            note_ahead(&AHEAD_DIAG[qi], ahead);
             if c + 2 < chunk_at.len() {
                 // The next part carries a command buffer this one does.
                 let mut w = [0; 3];
@@ -5325,11 +5386,23 @@ impl Submitter {
                     // H29: adjacent submissions to one queue in one call.
                     crate::feed_prio::apply(crate::submit_thread_priority());
                     let regroup = crate::submit_qsub::regroup_on();
-                    let batch_us = crate::submit_qsub::qsub_batch_us();
-                    crate::submit_qsub::run_regrouped_batched(
+                    let batch_us_explicit = crate::submit_qsub::qsub_batch_us_explicit();
+                    let adaptive_batch = crate::submit_qsub::qsub_adaptive_batch_on();
+                    crate::submit_qsub::run_regrouped_batched_adaptive(
                         &q,
                         crate::submit_qsub::qsub_coalesce_max(),
-                        batch_us,
+                        move || {
+                            if let Some(us) = batch_us_explicit {
+                                return us;
+                            }
+                            if adaptive_batch
+                                && max_in_flight() >= crate::submit_qsub::DEEP_IN_FLIGHT
+                            {
+                                crate::submit_qsub::DEEP_BATCH_US
+                            } else {
+                                crate::submit_qsub::BASE_BATCH_US
+                            }
+                        },
                         |job| !matches!(job, QsubJob::Submit { .. }),
                         card_far_ahead,
                         QsubJob::joins,
@@ -10339,6 +10412,60 @@ mod tests {
         r.end(dev);
         Arc::into_inner(ring).unwrap().destroy(dev);
         k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn fold_sig_only_infos_preserves_order_and_skips_dups_or_binary() {
+        use ash::vk::Handle;
+        let sem_a = vk::Semaphore::from_raw(1);
+        let sem_b = vk::Semaphore::from_raw(2);
+        let sem_c = vk::Semaphore::from_raw(3);
+        let cb = vk::CommandBuffer::from_raw(10);
+
+        let mut infos = vec![
+            // Info 0: work CB signalling sem_a=1
+            QsubInfo {
+                waits: vec![],
+                cbs: vec![vk::CommandBufferSubmitInfo::default().command_buffer(cb)],
+                signals: vec![sem(sem_a, 1)],
+            },
+            // Info 1: sig_only for distinct timeline sem_b=5 -> folds into Info 0
+            QsubInfo {
+                waits: vec![],
+                cbs: vec![],
+                signals: vec![sem(sem_b, 5)],
+            },
+            // Info 2: sig_only for duplicate sem_a=2 -> does NOT fold (keeps order)
+            QsubInfo {
+                waits: vec![],
+                cbs: vec![],
+                signals: vec![sem(sem_a, 2)],
+            },
+            // Info 3: binary signal (value 0) -> does NOT fold
+            QsubInfo {
+                waits: vec![],
+                cbs: vec![],
+                signals: vec![sem(sem_c, 0)],
+            },
+            // Info 4: sig_only with a wait -> does NOT fold
+            QsubInfo {
+                waits: vec![sem(sem_a, 2)],
+                cbs: vec![],
+                signals: vec![sem(sem_c, 7)],
+            },
+        ];
+        let mut spare = Vec::new();
+        let folded = fold_sig_only_infos(&mut infos, &mut spare);
+        assert_eq!(folded, 1);
+        assert_eq!(spare.len(), 1);
+        assert_eq!(infos.len(), 4);
+        assert_eq!(infos[0].signals.len(), 2);
+        assert_eq!(infos[0].signals[0].semaphore, sem_a);
+        assert_eq!(infos[0].signals[1].semaphore, sem_b);
+        assert_eq!(infos[1].signals[0].semaphore, sem_a);
+        assert_eq!(infos[1].signals[0].value, 2);
+        assert_eq!(infos[2].signals[0].value, 0);
+        assert_eq!(infos[3].waits.len(), 1);
     }
 }
 

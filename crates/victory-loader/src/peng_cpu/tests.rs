@@ -624,6 +624,29 @@ fn every_peng_cpu_site_matches_retail_title() {
                 &draw_slot_prefetch::S3_BYTES,
             )
             .expect("draw_slot_prefetch s3");
+
+            // Wave I: shrink-wrapped XMM early-out + 5RT r9==0 early-out
+            patch::check_bytes(
+                base,
+                size,
+                shrink_wrap_xmm::FN_START,
+                &shrink_wrap_xmm::PROLOGUE_ORIGINAL,
+            )
+            .expect("shrink_wrap_xmm prologue");
+            patch::check_bytes(
+                base,
+                size,
+                shrink_wrap_xmm::CHECK_RVA,
+                &shrink_wrap_xmm::CHECK_ORIGINAL,
+            )
+            .expect("shrink_wrap_xmm check");
+            patch::check_bytes(
+                base,
+                size,
+                early_out_r9::FN_START,
+                &early_out_r9::ENTRY_ORIGINAL,
+            )
+            .expect("early_out_r9 entry");
         }
     }
 }

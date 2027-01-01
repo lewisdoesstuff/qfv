@@ -128,19 +128,66 @@ pub(crate) fn regroup_on() -> bool {
 /// The most jobs of other queues that one job passes.
 pub(crate) const PASS_MAX: usize = 8;
 
+/// Base micro-batch coalesce window (µs) when `card_far_ahead()`.
+pub(crate) const BASE_BATCH_US: u64 = 100;
+/// Adaptive deep micro-batch coalesce window (µs) when `card_far_ahead()` and
+/// `in_flight >= DEEP_IN_FLIGHT`.
+pub(crate) const DEEP_BATCH_US: u64 = 250;
+/// Queue depth threshold for switching from [`BASE_BATCH_US`] to
+/// [`DEEP_BATCH_US`].
+pub(crate) const DEEP_IN_FLIGHT: u64 = 48;
+
+/// Explicit `VICTORY_VK_QSUB_BATCH_US` override, if set (`None` = use adaptive
+/// [`BASE_BATCH_US`] / [`DEEP_BATCH_US`]).
+pub(crate) fn qsub_batch_us_explicit() -> Option<u64> {
+    static US: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("VICTORY_VK_QSUB_BATCH_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.min(2_000))
+    })
+}
+
 /// Wave G (`VICTORY_VK_QSUB_BATCH_US`, default `100` µs; `=0` off): when
 /// `card_far_ahead()` is true and no drain waiter or flip is pending, `vk-qsub`
 /// waits up to this long after popping the first job so back-to-back DMA /
 /// graphics / compute submissions from the same release coalesce into fewer
 /// `vkQueueSubmit2` kernel transitions.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn qsub_batch_us() -> u64 {
-    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *US.get_or_init(|| {
-        std::env::var("VICTORY_VK_QSUB_BATCH_US")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(100)
-            .min(2_000)
+    qsub_batch_us_explicit().unwrap_or(BASE_BATCH_US)
+}
+
+/// Wave I (`VICTORY_VK_QSUB_ADAPTIVE_BATCH`, default on; `=0`/`off` off):
+/// widen the coalesce window to [`DEEP_BATCH_US`] (250 µs) when the card is
+/// far ahead and `in_flight >= DEEP_IN_FLIGHT`.
+pub(crate) fn qsub_adaptive_batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_QSUB_ADAPTIVE_BATCH")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
+/// Wave I (`VICTORY_VK_QSUB_SIG_FOLD`, default on; `=0`/`off` off): fold
+/// adjacent `sig_only` timeline-signal submit infos (empty waits & CBs,
+/// distinct timeline semaphores) into the preceding submit info on the same
+/// queue inside a coalesced `vkQueueSubmit2`.
+pub(crate) fn qsub_sig_fold_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_QSUB_SIG_FOLD")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off")
+        )
     })
 }
 
@@ -429,6 +476,7 @@ impl<T> QsubQueue<T> {
         self.pop_run_batched(max, 0, &|_| true, &|| false, join, pass, seqs)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn pop_run_batched(
         &self,
@@ -440,10 +488,25 @@ impl<T> QsubQueue<T> {
         pass: &impl Fn(&T, &T) -> bool,
         seqs: &mut Vec<u64>,
     ) -> Option<(Vec<T>, bool)> {
+        self.pop_run_batched_adaptive(max, &|| batch_us, urgent, allow_batch, join, pass, seqs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pop_run_batched_adaptive(
+        &self,
+        max: usize,
+        batch_us_fn: &impl Fn() -> u64,
+        urgent: &impl Fn(&T) -> bool,
+        allow_batch: &impl Fn() -> bool,
+        join: &impl Fn(&T, &T) -> bool,
+        pass: &impl Fn(&T, &T) -> bool,
+        seqs: &mut Vec<u64>,
+    ) -> Option<(Vec<T>, bool)> {
         seqs.clear();
         let mut g = lock(&self.st);
         loop {
             if let Some((_, first_ref)) = g.items.front() {
+                let batch_us = batch_us_fn();
                 if batch_us > 0
                     && !g.failed
                     && !g.stop
@@ -592,14 +655,41 @@ pub(crate) fn run_regrouped<T>(
 }
 
 /// [`run_regrouped`] with an optional micro-batch coalesce window (`batch_us`,
-/// [`qsub_batch_us`]). The window is skipped immediately whenever `urgent(job)`
+/// [`BASE_BATCH_US`]). The window is skipped immediately whenever `urgent(job)`
 /// is true (flips/binds), a `drain()`/`drain_to()` waiter is waiting, or
 /// `allow_batch()` is false (`!card_far_ahead()`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_regrouped_batched<T>(
     q: &QsubQueue<T>,
     max: usize,
     batch_us: u64,
+    urgent: impl Fn(&T) -> bool,
+    allow_batch: impl Fn() -> bool,
+    join: impl Fn(&T, &T) -> bool,
+    pass: impl Fn(&T, &T) -> bool,
+    submit_many: impl FnMut(Vec<T>) -> Result<(), String>,
+) {
+    run_regrouped_batched_adaptive(
+        q,
+        max,
+        move || batch_us,
+        urgent,
+        allow_batch,
+        join,
+        pass,
+        submit_many,
+    );
+}
+
+/// [`run_regrouped_batched`] with a dynamic coalesce window callback so
+/// `vk-qsub` can widen from [`BASE_BATCH_US`] to [`DEEP_BATCH_US`] when
+/// `in_flight >= DEEP_IN_FLIGHT`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_regrouped_batched_adaptive<T>(
+    q: &QsubQueue<T>,
+    max: usize,
+    batch_us_fn: impl Fn() -> u64,
     urgent: impl Fn(&T) -> bool,
     allow_batch: impl Fn() -> bool,
     join: impl Fn(&T, &T) -> bool,
@@ -615,9 +705,9 @@ pub(crate) fn run_regrouped_batched<T>(
     let _dead = Dead(q);
     let max = max.max(1);
     let mut seqs = Vec::with_capacity(max.min(COALESCE_MAX));
-    while let Some((jobs, failed)) = q.pop_run_batched(
+    while let Some((jobs, failed)) = q.pop_run_batched_adaptive(
         max,
-        batch_us,
+        &batch_us_fn,
         &urgent,
         &allow_batch,
         &join,

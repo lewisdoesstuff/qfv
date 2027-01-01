@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering::Acquire;
 #[inline]
 pub(super) fn avx2_on() -> bool {
     #[cfg(test)]
-    if let Some(old) = tests::OLD_WAY.get() {
+    if let Some(old) = super::tests::OLD_WAY.get() {
         return !old;
     }
     crate::toggled!("VICTORY_VK_ARCH_A_AVX2", on)
@@ -199,6 +199,63 @@ pub(super) fn prefetch_on() -> bool {
     crate::toggled!("VICTORY_VK_ARCH_A_PREFETCH", on)
 }
 
+/// `VICTORY_VK_ARCH_A_STAMP_DEDUPE` (on; `=0` off): skip redundant `dict_use`
+/// and `hot()` atomic loads/stores on repeat hits to the same descriptor/image
+/// index within the same batch `serial` and `frame` using a 256-entry
+/// direct-mapped thread-local stamp cache (4 KiB, stays hot in L1D).
+#[inline]
+pub(super) fn stamp_dedupe_on() -> bool {
+    crate::toggled!("VICTORY_VK_ARCH_A_STAMP_DEDUPE", on)
+}
+
+const STAMP_CACHE_LEN: usize = 256;
+
+struct StampCache {
+    serial: u64,
+    frame: u32,
+    slots: [u64; STAMP_CACHE_LEN],
+}
+
+impl StampCache {
+    const fn new() -> Self {
+        Self {
+            serial: u64::MAX,
+            frame: u32::MAX,
+            slots: [0; STAMP_CACHE_LEN],
+        }
+    }
+
+    #[inline(always)]
+    fn already_stamped(
+        &mut self,
+        serial: u64,
+        frame: u32,
+        i: u32,
+        generation: u32,
+        image: bool,
+    ) -> bool {
+        if self.serial != serial || self.frame != frame {
+            self.serial = serial;
+            self.frame = frame;
+            self.slots.fill(0);
+        }
+        let tag = (1u64 << 63)
+            | (u64::from(i) << 2)
+            | (u64::from(generation & 1) << 1)
+            | u64::from(image);
+        let idx = (i as usize) & (STAMP_CACHE_LEN - 1);
+        if self.slots[idx] == tag {
+            return true;
+        }
+        self.slots[idx] = tag;
+        false
+    }
+}
+
+std::thread_local! {
+    static STAMP_CACHE: std::cell::RefCell<StampCache> = const { std::cell::RefCell::new(StampCache::new()) };
+}
+
 impl<'a> Known<'a> {
     pub(super) fn new(cx: Cx<'_>, w: &Writer<'_>, x: &'a XCore, ring: (u32, u32)) -> Self {
         Known {
@@ -337,6 +394,20 @@ impl<'a> Known<'a> {
     /// The entry is met, and its way named by the open batch.
     #[inline(always)]
     fn stamp(&self, i: u32, generation: u32, image: bool) {
+        if stamp_dedupe_on() {
+            let skip = STAMP_CACHE.with(|c| {
+                c.borrow_mut().already_stamped(
+                    self.serial,
+                    self.marks.frame(),
+                    i,
+                    generation,
+                    image,
+                )
+            });
+            if skip {
+                return;
+            }
+        }
         if image {
             self.marks.met(i);
         }
@@ -344,5 +415,31 @@ impl<'a> Known<'a> {
         if use_.load(Relaxed) != self.serial {
             use_.store(self.serial, Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamp_cache_dedupes_within_epoch_and_invalidates_on_change() {
+        let mut c = StampCache::new();
+        // First hit for (serial=1, frame=10, i=42, gen=0, image=false) misses.
+        assert!(!c.already_stamped(1, 10, 42, 0, false));
+        // Repeat hit is deduped.
+        assert!(c.already_stamped(1, 10, 42, 0, false));
+        // Same index as image is NOT deduped (different tag bit).
+        assert!(!c.already_stamped(1, 10, 42, 0, true));
+        assert!(c.already_stamped(1, 10, 42, 0, true));
+        // Same index with flipped generation parity is NOT deduped.
+        assert!(!c.already_stamped(1, 10, 42, 1, true));
+        // Index 0 works (high bit distinguishes from empty 0).
+        assert!(!c.already_stamped(1, 10, 0, 0, false));
+        assert!(c.already_stamped(1, 10, 0, 0, false));
+        // New serial invalidates cache.
+        assert!(!c.already_stamped(2, 10, 0, 0, false));
+        // New frame invalidates cache.
+        assert!(!c.already_stamped(2, 11, 0, 0, false));
     }
 }

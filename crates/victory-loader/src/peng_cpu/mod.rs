@@ -71,6 +71,10 @@
 //! - `VICTORY_PENG_DRAW_SLOT_PREFETCH=0` leaves the 5RT `prefetcht0`
 //!   trampolines inside `0x00040120` (`0x00040140`, `0x000401C6`, `0x00040227`)
 //!   out.
+//! - `VICTORY_PENG_SHRINK_WRAP_XMM=0` leaves the shrink-wrapped XMM prologue
+//!   early-out fast path for `0x04DE98B0` out.
+//! - `VICTORY_PENG_EARLY_OUT_R9=0` leaves the shrink-wrapped `r9 == 0`
+//!   early-out fast path for 5RT leaf `0x04E4AF00` out.
 //!
 //! Existing `spin_fixes` (`+0x4B40` TTAS lock, `+0x4D9_DA60` MPMC pop pause) live
 //! in `crate::spin_fixes` and are NOT duplicated here.
@@ -102,6 +106,8 @@ pub mod draw_slot_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod dsp_vm_avx2;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod early_out_r9;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod entity_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod entry_prefetch;
@@ -124,6 +130,8 @@ pub mod patch;
 pub mod rt_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod shrink_wrap_leaf;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod shrink_wrap_xmm;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod simulation;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -197,6 +205,8 @@ pub struct Enabled {
     pub bone_prefetch: bool,
     pub dsp_vm_avx2: bool,
     pub draw_slot_prefetch: bool,
+    pub shrink_wrap_xmm: bool,
+    pub early_out_r9: bool,
 }
 
 impl Enabled {
@@ -250,6 +260,8 @@ impl Enabled {
             bone_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_BONE_PREFETCH", true),
             dsp_vm_avx2: switch_on_lookup(&lookup, "VICTORY_PENG_DSP_VM_AVX2", true),
             draw_slot_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_DRAW_SLOT_PREFETCH", true),
+            shrink_wrap_xmm: switch_on_lookup(&lookup, "VICTORY_PENG_SHRINK_WRAP_XMM", true),
+            early_out_r9: switch_on_lookup(&lookup, "VICTORY_PENG_EARLY_OUT_R9", true),
         })
     }
 }
@@ -593,6 +605,24 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "peng_cpu draw_slot_prefetch: skipped");
                     skipped.push("draw_slot_prefetch");
+                }
+            }
+        }
+        if enabled.shrink_wrap_xmm {
+            match shrink_wrap_xmm::install(base, size, &mut arena) {
+                Ok(()) => installed.push("shrink_wrap_xmm"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu shrink_wrap_xmm: skipped");
+                    skipped.push("shrink_wrap_xmm");
+                }
+            }
+        }
+        if enabled.early_out_r9 {
+            match early_out_r9::install(base, size, &mut arena) {
+                Ok(()) => installed.push("early_out_r9"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu early_out_r9: skipped");
+                    skipped.push("early_out_r9");
                 }
             }
         }

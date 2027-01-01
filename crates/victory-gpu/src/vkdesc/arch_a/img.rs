@@ -537,6 +537,11 @@ impl Marks {
     }
 
     #[inline(always)]
+    pub(super) fn frame(&self) -> u32 {
+        self.frame
+    }
+
+    #[inline(always)]
     pub(super) fn met(&self, i: u32) {
         let at = self.hot.get(i as usize);
         // Nearly always: met in this frame already.
@@ -573,6 +578,12 @@ pub(crate) fn met_lately(i: u32) -> bool {
     };
     let f = (cell.load(Relaxed) >> 32) as u32;
     f != 0 && stamp(crate::frame::current() as u32).wrapping_sub(f) <= NAMING_FRAMES
+}
+
+/// Whether this thread has queued `on_named` calls waiting for [`flush_named`].
+#[inline(always)]
+pub(super) fn has_named() -> bool {
+    NAMED.with(|n| !n.borrow().is_empty())
 }
 
 /// The `on_named` calls [`met`] queued on this thread (outside the batch's

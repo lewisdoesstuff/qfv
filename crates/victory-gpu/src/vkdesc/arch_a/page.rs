@@ -51,6 +51,7 @@ pub(in crate::vkdesc) fn page(
     let Some(serial) = stage(
         b,
         g,
+        Some(g),
         xg,
         x,
         s,
@@ -79,6 +80,7 @@ pub(in crate::vkdesc) fn page(
     // the page, their words decoded already.
     let (mut unch, mut chg) = (tally.gpu + tally.unch + tally.lazy, 0u64);
     if !cpu.items.is_empty() {
+        release_held_writer();
         let tc = std::time::Instant::now();
         let hi = x.slots.min(table(false).slots.len() as u32);
         inner(|| {
@@ -136,7 +138,7 @@ pub(in crate::vkdesc) fn copy(
     let mut cpu = Cpu::new();
     let mut tally = Tally::default();
     let Some(serial) = stage(
-        b, g, xg, x, &snap, to, count_, &rec, None, true, None, &mut cpu, &mut tally,
+        b, g, None, xg, x, &snap, to, count_, &rec, None, true, None, &mut cpu, &mut tally,
     ) else {
         release_all(g, x, to..to + count_);
         return false;
@@ -186,7 +188,7 @@ pub(in crate::vkdesc) fn single(
     let mut cpu = Cpu::new();
     let mut tally = Tally::default();
     let Some(serial) = stage(
-        b, g, xg, x, &snap, index, 1, &rec, None, false, None, &mut cpu, &mut tally,
+        b, g, None, xg, x, &snap, index, 1, &rec, None, false, None, &mut cpu, &mut tally,
     ) else {
         release_all(g, x, std::iter::once(index));
         return false;

@@ -81,6 +81,7 @@ use counters::COUNTS;
 use lanes::*;
 pub(in crate::vkdesc) use page::*;
 pub(crate) use report::*;
+pub(crate) use stage::LockBatchScope;
 use stage::*;
 use verify::*;
 

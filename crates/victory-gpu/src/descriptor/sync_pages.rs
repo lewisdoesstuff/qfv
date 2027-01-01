@@ -192,6 +192,7 @@ pub(super) fn sync_pages_from<'a>(next: &mut dyn FnMut() -> Option<&'a SyncPage>
         .try_with(std::cell::Cell::take)
         .unwrap_or_default();
     let batch = sync_slow::Batch::begin();
+    let _arch_a_lock_batch = crate::vkdesc::arch_a::LockBatchScope::enter();
     let (mut done, mut longest, mut piece) = (
         0u64,
         sync_slow::Piece::default(),
