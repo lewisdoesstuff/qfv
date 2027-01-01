@@ -253,6 +253,83 @@ impl Draw {
     }
 }
 impl Side {
+    /// Single command, no count buffer. Reject before any recorder changes.
+    pub(crate) fn rage9_indirect(
+        &mut self,
+        signature: This,
+        arguments: This,
+        offset: u64,
+        compute: bool,
+    ) -> bool {
+        let sig_key = signature as usize;
+        let arg_key = arguments as usize;
+        let (kind, stride) = if let Some(hit) = self.draw_fp.get_sig(sig_key) {
+            hit
+        } else {
+            let Some((stride, args)) = crate::signature::layout(signature) else {
+                return false;
+            };
+            let Some(kind) = indirect_kind(stride, args) else {
+                return false;
+            };
+            (kind, stride)
+        };
+        if !matches!(
+            (compute, kind),
+            (true, Indirect::Dispatch | Indirect::DispatchSingle) | (false, Indirect::DispatchMesh)
+        ) {
+            return false;
+        }
+        let (base, size, last_page) = if let Some(hit) = self.draw_fp.get_arg_buf(arg_key) {
+            hit
+        } else {
+            let Some((ptr, size)) = crate::resource::buffer_bytes(arguments) else {
+                return false;
+            };
+            (ptr as u64, size, u64::MAX)
+        };
+        let len = u64::from(kind.arg_bytes());
+        if offset.checked_add(len).is_none_or(|end| end > size) {
+            return false;
+        }
+        let Some(at) = base.checked_add(offset) else {
+            return false;
+        };
+        if at % 4 != 0 {
+            return false;
+        }
+        let Some(Parts { b, snap, rec, .. }) = self.parts() else {
+            return false;
+        };
+        let Ok((args, buffer, off)) = resolve_indirect(b, snap, at, len) else {
+            return false;
+        };
+        let title_args = Range::new(at, len);
+        let page = if at >> 12 == (at + len - 1) >> 12 {
+            at >> 12
+        } else {
+            u64::MAX
+        };
+        if page == u64::MAX || last_page != page || !rec.is_quiet() {
+            rec.note_named_as(title_args, "indirect-args");
+        }
+        self.draw_fp.put_sig(sig_key, kind, stride);
+        self.draw_fp.put_arg_buf(arg_key, base, size, page);
+        self.record_indirect(Call {
+            kind,
+            args,
+            args_buf: (buffer, off),
+            stride,
+            max: 1,
+            count_at: None,
+            count_buf: None,
+            title_args,
+            title_count: None,
+            force_clamp: false,
+        });
+        true
+    }
+
     // ---- ExecuteIndirect ---------------------------------------------------
 
     /// `ExecuteIndirect(signature, max, arguments, offset, count, count offset)`.
@@ -404,8 +481,13 @@ impl Side {
             )
         };
         self.draw_fp.put_arg_buf(arg_key, base, size, new_page);
+        self.record_indirect(call);
+    }
+
+    // Preserve list invalidation, residency, clamp and in-pass DGC routing.
+    fn record_indirect(&mut self, call: Call) {
         count(C::Indirects, 1);
-        match kind {
+        match call.kind {
             Indirect::Dispatch | Indirect::DispatchSingle => {
                 self.invalidate_draw_fastpath_why(crate::vklist::InvReason::Work);
                 // (With the recording's own: a shared add a call.)
