@@ -33,7 +33,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-use opus_pure::OpusDecoder;
+use victory_opus::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
@@ -509,15 +509,14 @@ fn run_with(
     }
 }
 
-/// `VICTORY_AUDIO_PRIORITY` (default `highest`; `above`/`above_normal`,
+/// `VICTORY_AUDIO_PRIORITY` (default `above_normal`; `highest`/`high`,
 /// `0`/`normal`, `below`/`low`): our audio decoding threads (the "victory apu"
 /// workers here, the "victory XMA decoder" in `audio.rs`, and the DSP convolver
-/// in `dsp.rs`) default to `THREAD_PRIORITY_HIGHEST` (+2, matching the title's
-/// job threads, strictly above `dstorage late` at +1, and strictly below
-/// `vk-pipe-submit`/`vk-qsub`/`vk-present` and the title's audio mixer at 15).
-/// At `ABOVE_NORMAL` (+1), dense outdoor driving on a 6-core CPU starved the 4
-/// Opus workers behind 13 prio-10 title threads (46% of 5 s windows >= 20 ms
-/// pending age, 96 windows >= 40 ms, max 248 ms), causing crackly audio.
+/// in `dsp.rs`) default to `THREAD_PRIORITY_ABOVE_NORMAL` (+1) now that native
+/// AVX2/SSE4.1 C `libopus` decodes 2.5–3.5× faster than pure-Rust `opus-pure`
+/// with 2 default APU workers instead of 4. This keeps audio decoding strictly
+/// above `normal` (0) while never tying/preempting GTA 6's 5 Render Threads at
+/// `THREAD_PRIORITY_HIGHEST` (+2).
 /// Applied once, at each thread's start, like `VICTORY_DSTORAGE_PRIORITY`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AudioPriority {
@@ -529,11 +528,11 @@ enum AudioPriority {
 
 fn parse_audio_priority(raw: Option<&str>) -> AudioPriority {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "1" | "2" | "highest" | "high" | "on") => AudioPriority::Highest,
-        Some("above" | "above_normal") => AudioPriority::AboveNormal,
+        None | Some("" | "above" | "above_normal") => AudioPriority::AboveNormal,
+        Some("1" | "2" | "highest" | "high" | "on") => AudioPriority::Highest,
         Some("0" | "off" | "normal") => AudioPriority::Normal,
         Some("below" | "low" | "below_normal") => AudioPriority::BelowNormal,
-        Some(_) => AudioPriority::Highest,
+        Some(_) => AudioPriority::AboveNormal,
     }
 }
 
@@ -585,7 +584,7 @@ fn workers() -> &'static [Sender<Job>] {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|n| (1..=16).contains(n))
-            .unwrap_or(4);
+            .unwrap_or(2);
         (0..n)
             .map(|i| {
                 let (send, receive) = channel::<Job>();
@@ -1708,5 +1707,185 @@ mod tests {
         let error = unsafe { result.assume_init() }.error;
         assert_eq!(error, INVALID_STREAM);
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    fn snr_db(reference: &[f32], candidate: &[f32]) -> f64 {
+        assert_eq!(reference.len(), candidate.len());
+        let mut sig = 0.0f64;
+        let mut err = 0.0f64;
+        for (&r, &c) in reference.iter().zip(candidate.iter()) {
+            let rf = r as f64;
+            let diff = rf - c as f64;
+            sig += rf * rf;
+            err += diff * diff;
+        }
+        if err == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (sig / err).log10()
+        }
+    }
+
+    fn packets_ch(channels: usize, hz: f32, count: usize) -> Vec<Vec<u8>> {
+        let mut encoder = OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+        (0..count)
+            .map(|p| {
+                let tone: Vec<f32> = (0..960 * channels)
+                    .map(|i| {
+                        let t = (p * 960 + i / channels) as f32 / 48_000.0;
+                        let ch_scale = if channels == 2 && i % 2 == 1 {
+                            0.7
+                        } else {
+                            1.0
+                        };
+                        (t * hz * std::f32::consts::TAU).sin() * 0.5 * ch_scale
+                    })
+                    .collect();
+                let mut packet = [0u8; 1500];
+                let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+                packet[..n].to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn audio_priority_defaults_to_above_normal() {
+        assert_eq!(parse_audio_priority(None), AudioPriority::AboveNormal);
+        assert_eq!(parse_audio_priority(Some("")), AudioPriority::AboveNormal);
+        assert_eq!(
+            parse_audio_priority(Some("above_normal")),
+            AudioPriority::AboveNormal
+        );
+        assert_eq!(
+            parse_audio_priority(Some("highest")),
+            AudioPriority::Highest
+        );
+        assert_eq!(parse_audio_priority(Some("normal")), AudioPriority::Normal);
+        assert_eq!(
+            parse_audio_priority(Some("below_normal")),
+            AudioPriority::BelowNormal
+        );
+    }
+
+    #[test]
+    fn libopus_matches_opus_pure_mono_and_stereo() {
+        for channels in [1usize, 2] {
+            let pkts = packets_ch(channels, 440.0, 20);
+            let mut dec_c = OpusDecoder::new(48_000, channels).unwrap();
+            let mut dec_rs = opus_pure::OpusDecoder::new(48_000, channels).unwrap();
+            let mut pcm_c = vec![0.0f32; MAX_FRAMES * channels];
+            let mut pcm_rs = vec![0.0f32; MAX_FRAMES * channels];
+
+            let mut all_c = Vec::new();
+            let mut all_rs = Vec::new();
+            for pkt in &pkts {
+                let nc = dec_c.decode(pkt, MAX_FRAMES, &mut pcm_c).unwrap();
+                let nr = dec_rs.decode(pkt, MAX_FRAMES, &mut pcm_rs).unwrap();
+                assert_eq!(nc, nr, "channels={channels} frame count mismatch");
+                all_c.extend_from_slice(&pcm_c[..nc * channels]);
+                all_rs.extend_from_slice(&pcm_rs[..nr * channels]);
+            }
+            let snr = snr_db(&all_rs, &all_c);
+            eprintln!("parity ch={channels}: SNR={snr:.2} dB");
+            assert!(snr > 60.0, "channels={channels} SNR too low: {snr:.2} dB");
+
+            // PLC produces valid finite samples and reset restores initial output.
+            let plc_n = dec_c.decode_plc(960, &mut pcm_c).unwrap();
+            assert_eq!(plc_n, 960);
+            assert!(pcm_c[..960 * channels].iter().all(|s| s.is_finite()));
+
+            dec_c.reset_state().unwrap();
+            let nc_after_reset = dec_c.decode(&pkts[0], MAX_FRAMES, &mut pcm_c).unwrap();
+            let mut fresh = OpusDecoder::new(48_000, channels).unwrap();
+            let mut pcm_fresh = vec![0.0f32; MAX_FRAMES * channels];
+            let nc_fresh = fresh.decode(&pkts[0], MAX_FRAMES, &mut pcm_fresh).unwrap();
+            assert_eq!(nc_after_reset, nc_fresh);
+            assert_eq!(
+                &pcm_c[..nc_after_reset * channels],
+                &pcm_fresh[..nc_fresh * channels]
+            );
+        }
+    }
+
+    fn packets_complex(channels: usize, count: usize) -> Vec<Vec<u8>> {
+        let mut encoder = OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+        let mut lfsr = 0x1234_5678u32;
+        (0..count)
+            .map(|p| {
+                let buf: Vec<f32> = (0..960 * channels)
+                    .map(|i| {
+                        let t = (p * 960 + i / channels) as f32 / 48_000.0;
+                        lfsr = lfsr.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let noise = ((lfsr >> 8) as f32 / 16_777_216.0 - 0.5) * 0.25;
+                        let s = (t * 220.0 * std::f32::consts::TAU).sin() * 0.2
+                            + (t * 659.25 * std::f32::consts::TAU).sin() * 0.15
+                            + (t * 1760.0 * std::f32::consts::TAU).sin() * 0.1
+                            + noise;
+                        s.clamp(-0.99, 0.99)
+                    })
+                    .collect();
+                let mut packet = [0u8; 1500];
+                let n = encoder.encode(&buf, 960, &mut packet).unwrap();
+                packet[..n].to_vec()
+            })
+            .collect()
+    }
+
+    fn packets_voip(channels: usize, count: usize) -> Vec<Vec<u8>> {
+        let mut encoder = OpusEncoder::new(48_000, channels, Application::Voip).unwrap();
+        (0..count)
+            .map(|p| {
+                let buf: Vec<f32> = (0..960 * channels)
+                    .map(|i| {
+                        let t = (p * 960 + i / channels) as f32 / 48_000.0;
+                        let env = (t * 4.0 * std::f32::consts::TAU).sin().abs();
+                        ((t * 160.0 * std::f32::consts::TAU).sin() * 0.35
+                            + (t * 480.0 * std::f32::consts::TAU).sin() * 0.2)
+                            * env
+                    })
+                    .collect();
+                let mut packet = [0u8; 1500];
+                let n = encoder.encode(&buf, 960, &mut packet).unwrap();
+                packet[..n].to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn libopus_vs_opus_pure_speed_bench() {
+        let cases: [(&str, usize, Vec<Vec<u8>>); 3] = [
+            ("tone_2ch", 2, packets_ch(2, 440.0, 64)),
+            ("complex_2ch", 2, packets_complex(2, 64)),
+            ("voip_1ch", 1, packets_voip(1, 64)),
+        ];
+        let iters = 2_000usize;
+        for (name, ch, pkts) in cases {
+            let mut pcm = vec![0.0f32; MAX_FRAMES * ch];
+            let avg_bytes: f64 =
+                pkts.iter().map(|p| p.len() as f64).sum::<f64>() / pkts.len() as f64;
+
+            let mut dec_rs = opus_pure::OpusDecoder::new(48_000, ch).unwrap();
+            let t0 = Instant::now();
+            for i in 0..iters {
+                let _ = dec_rs
+                    .decode(&pkts[i % pkts.len()], MAX_FRAMES, &mut pcm)
+                    .unwrap();
+            }
+            let rs_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let mut dec_c = OpusDecoder::new(48_000, ch).unwrap();
+            let t1 = Instant::now();
+            for i in 0..iters {
+                let _ = dec_c
+                    .decode(&pkts[i % pkts.len()], MAX_FRAMES, &mut pcm)
+                    .unwrap();
+            }
+            let c_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            eprintln!(
+                "opus bench [{name}] ({avg_bytes:.0}B/pkt, {iters}f): opus-pure={rs_us:.2} us/f, libopus={c_us:.2} us/f, speedup={:.2}x",
+                rs_us / c_us.max(1e-6)
+            );
+        }
     }
 }

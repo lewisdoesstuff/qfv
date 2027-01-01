@@ -33,6 +33,7 @@ victory-game = { path = "crates/victory-game" }
 victory-mem = { path = "crates/victory-mem" }
 victory-vk = { path = "crates/victory-vk" }
 victory-decode = { path = "crates/victory-decode" }
+victory-opus = { path = "crates/victory-opus" }
 
 # External crates
 anyhow = "1.0.104"

@@ -1,0 +1,14 @@
+[package]
+name = "victory-opus"
+description = "Minimal safe Rust wrapper around vendored Xiph.Org libopus 1.5.2 float decoder (BSD-3-Clause) with x86-64 SSE/SSE2/SSE4.1/AVX2 RTCD."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+
+[build-dependencies]
+cc = "1.11.3"
+
+[lints]
+workspace = true
