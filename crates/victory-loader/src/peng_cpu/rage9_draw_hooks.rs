@@ -57,6 +57,10 @@ pub(super) unsafe fn verify(base: usize, size: usize) -> Result<(), &'static str
     Ok(())
 }
 
+static PATHS: [[AtomicU64; 4]; 4] = [const { [const { AtomicU64::new(0) }; 4] }; 4];
+static BITS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static CALLBACKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 fn tally(site: usize, fast: bool) {
     static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
     static START: OnceLock<Instant> = OnceLock::new();
@@ -72,8 +76,19 @@ fn tally(site: usize, fast: bool) {
             FB.each_ref().map(|x| x.swap(0, Relaxed));
         let [gfx, cmp] = DIRTY.each_ref().map(|x| x.swap(0, Relaxed));
         let union = gfx | cmp;
+        let [clean, root, post, fallback] = PATHS
+            .each_ref()
+            .map(|row| row.each_ref().map(|v| v.swap(0, Relaxed)));
+        let callbacks = CALLBACKS.each_ref().map(|v| v.swap(0, Relaxed));
+        let mut bits: Vec<_> = BITS
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (i, n.swap(0, Relaxed)))
+            .filter(|&(_, n)| n != 0)
+            .collect();
+        bits.sort_unstable_by_key(|&(_, n)| std::cmp::Reverse(n));
         tracing::info!(
-            "rage9_draw_hooks: e33e10={a}/{b} 55e800={c}/{d} 55e640={e}/{f} 248ca90={g}/{h} root32={i}/{j} fb_list0={list} fb_cb={cb} fb_ref={refs} fb_act0={act} fb_dirty={dirty} dirty_or={union:#018x} gfx_or={gfx:#018x} compute_or={cmp:#018x} fb_table={table} fb_state={state} fb_bridge={bridge}"
+            "rage9_draw_hooks: e33e10={a}/{b} 55e800={c}/{d} 55e640={e}/{f} 248ca90={g}/{h} root32={i}/{j} fb_list0={list} fb_cb={cb} fb_ref={refs} fb_act0={act} fb_dirty={dirty} dirty_or={union:#018x} gfx_or={gfx:#018x} compute_or={cmp:#018x} fb_table={table} fb_state={state} fb_bridge={bridge} fast_no_flush={clean:?} fast_bit38={root:?} fast_post_flush={post:?} fallback={fallback:?} cb_by_site={callbacks:?} fb_dirty_bits={bits:?}"
         );
     }
 }
@@ -97,7 +112,9 @@ unsafe extern "system" fn probe(
             *EMIT.get().unwrap(),
         )
     };
-    tally(site, fast);
+    if site == 4 || fast {
+        tally(site, fast);
+    }
     fast
 }
 
@@ -144,8 +161,18 @@ unsafe fn attempt(
             word(ctx + 0x12528) | (pending & LANES[1]),
         ];
         let dirty = lanes[lane];
+        // Include callback traffic in the per-bit distribution. A callback can
+        // rewrite either dirty lane before the title selects a flush helper.
+        if dirty & !ROOT != 0 {
+            let mut bits = dirty;
+            while bits != 0 {
+                BITS[bits.trailing_zeros() as usize].fetch_add(1, Relaxed);
+                bits &= bits - 1;
+            }
+        }
         // The refcount pointer is touched only by the callback.
         if dirty & 0x30000000000 != 0 && word(ctx + 0x122c0) != 0 {
+            CALLBACKS[site].fetch_add(1, Relaxed);
             return reject(if word(ctx + 0x12198) == 0 { 2 } else { 1 });
         }
         if dirty & !ROOT != 0 {
@@ -191,6 +218,7 @@ unsafe fn attempt(
             if !emit(site, list, sig, buffer, offset, slot, values) {
                 return reject(7);
             }
+            PATHS[usize::from(dirty != 0)][site].fetch_add(1, Relaxed);
             if pending != 0 || dirty != 0 {
                 ((ctx + 0x12520) as *mut [usize; 2]).write_unaligned(lanes);
                 ((ctx + 0x20) as *mut usize).write_unaligned(0);
@@ -251,6 +279,90 @@ fn stub(site: usize, probe: usize, prefix: &[u8]) -> Vec<u8> {
     v
 }
 
+// Rejoin after the title's callback, table builders, pipeline changes and
+// active-list check. At these points the original COM arguments are final.
+// Never replay the entry after this point, even if the bridge declines.
+const POST: [(usize, usize); 4] = [
+    (0x4e33f91, 7),
+    (0x555e976, 6),
+    (0x555e789, 7),
+    (0x248cbba, 7),
+];
+
+unsafe fn post(
+    site: usize,
+    list: usize,
+    sig: usize,
+    buffer: usize,
+    offset: u64,
+    eligible: bool,
+) -> bool {
+    // SAFETY: these are the final arguments of a verified list call.
+    let fast = eligible
+        && list != 0
+        && EMIT
+            .get()
+            .is_some_and(|emit| unsafe { emit(site, list, sig, buffer, offset, 0, &[]) });
+    PATHS[if fast { 2 } else { 3 }][site].fetch_add(1, Relaxed);
+    tally(site, fast);
+    fast
+}
+
+unsafe extern "system" fn indirect<const SITE: usize>(
+    list: usize,
+    sig: usize,
+    max: u32,
+    buffer: usize,
+    offset: u64,
+    count: usize,
+    count_offset: u64,
+) {
+    type Method = unsafe extern "system" fn(usize, usize, u32, usize, u64, usize, u64);
+    // SAFETY: the verified call loaded the live list vtable before reaching us.
+    unsafe {
+        if !post(
+            SITE,
+            list,
+            sig,
+            buffer,
+            offset,
+            max == 1 && count == 0 && count_offset == 0,
+        ) {
+            let table = *(list as *const usize);
+            let method = *((table + 0x1e8) as *const Method);
+            method(list, sig, max, buffer, offset, count, count_offset);
+        }
+    }
+}
+
+unsafe extern "system" fn mesh(list: usize, x: u32, y: u32, z: u32) {
+    type Method = unsafe extern "system" fn(usize, u32, u32, u32);
+    // SAFETY: the original tail jump supplies the list and mesh dimensions.
+    unsafe {
+        if !post(2, list, 0, 0, u64::from(x), y == 1 && z == 1) {
+            let table = *(list as *const usize);
+            let method = *((table + 0x408) as *const Method);
+            method(list, x, y, z);
+        }
+    }
+}
+
+fn post_code(site: usize, from: usize, target: usize) -> Result<Vec<u8>, &'static str> {
+    let len = POST[site].1;
+    let call = patch::rel_call(from + len - 5, target)?;
+    if site == 2 {
+        // lea rax,[rip+disp32] keeps the existing epilogue and jmp rax.
+        let mut code = vec![0x48, 0x8d, 0x05];
+        code.extend_from_slice(&call[1..]);
+        Ok(code)
+    } else {
+        // Pad before CALL so the return address remains unchanged.
+        let mut code = vec![0x90; len - 5];
+        code.extend(call);
+        Ok(code)
+    }
+}
+
 pub(super) unsafe fn install(
     base: usize,
     size: usize,
@@ -271,7 +383,23 @@ pub(super) unsafe fn install(
         let back = patch::rel_jump(addr + end, base + at + len)?;
         // SAFETY: final five bytes in the just-reserved writable stub.
         unsafe { std::ptr::copy_nonoverlapping(back.as_ptr(), (addr + end) as *mut u8, 5) };
-        plans.push((at, prefix, patch::rel_jump(base + at, addr)?));
+        plans.push((at, prefix, patch::rel_jump(base + at, addr)?.to_vec()));
+    }
+    let targets = [
+        indirect::<0> as *const (),
+        indirect::<1> as *const (),
+        mesh as *const (),
+        indirect::<3> as *const (),
+    ];
+    for (site, (at, len)) in POST.into_iter().enumerate() {
+        let mut thunk = vec![0x48, 0xb8];
+        thunk.extend((targets[site] as usize).to_le_bytes());
+        thunk.extend([0xff, 0xe0]);
+        let addr = arena.emit_bytes(&thunk)?;
+        // SAFETY: each instruction is inside its fingerprinted emitter.
+        let original =
+            unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec();
+        plans.push((at, original, post_code(site, base + at, addr)?));
     }
     for (at, prefix, jump) in plans {
         // SAFETY: checked entry and no running title threads.
@@ -372,6 +500,59 @@ mod tests {
             assert_ne!(VirtualFree(page, 0, 0x8000), 0);
         }
     }
+    #[test]
+    fn post_calls_preserve_return_addresses_and_mesh_tail_target() {
+        for (site, (at, len)) in POST.into_iter().enumerate() {
+            let (start, size, _, _) = SITES[site];
+            assert!(at >= start && at + len <= start + size);
+            for target in [at - 1000, at + 1000] {
+                let code = post_code(site, at, target).unwrap();
+                assert_eq!(code.len(), len);
+                if site == 2 {
+                    assert_eq!(&code[..3], &[0x48, 0x8d, 0x05]);
+                } else {
+                    assert_eq!(code[len - 5], 0xe8);
+                }
+                let rel = i32::from_le_bytes(code[len - 4..].try_into().unwrap());
+                assert_eq!((at + len).wrapping_add_signed(rel as isize), target);
+            }
+        }
+    }
+
+    #[test]
+    fn post_rejection_forwards_original_arguments_once() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        extern "system" fn original(
+            _: usize,
+            sig: usize,
+            max: u32,
+            buf: usize,
+            off: u64,
+            count: usize,
+            end: u64,
+        ) {
+            if (sig, max, buf, off, count, end) == (11, 2, 33, 1 << 40, 55, 66) {
+                CALLS.fetch_add(1, Relaxed);
+            }
+        }
+        extern "system" fn original_mesh(_: usize, x: u32, y: u32, z: u32) {
+            if (x, y, z) == (7, 8, 9) {
+                CALLS.fetch_add(10, Relaxed);
+            }
+        }
+        let mut table = [0usize; 130];
+        table[0x1e8 / 8] = original as *const () as usize;
+        table[0x408 / 8] = original_mesh as *const () as usize;
+        let ptr = table.as_ptr();
+        let list = &ptr as *const _ as usize;
+        // SAFETY: fake list contains ABI-compatible methods at both offsets.
+        unsafe {
+            indirect::<0>(list, 11, 2, 33, 1 << 40, 55, 66);
+            mesh(list, 7, 8, 9);
+        }
+        assert_eq!(CALLS.load(Relaxed), 11);
+    }
+
     #[test]
     fn guard_and_shadow_parity() {
         unsafe fn fake(
