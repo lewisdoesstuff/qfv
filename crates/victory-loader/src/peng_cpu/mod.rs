@@ -161,6 +161,8 @@ pub mod list_prefetch;
 pub mod occ_loop_hoist;
 pub mod patch;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod rage9_draw_hooks;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod rt_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod shrink_wrap_leaf;
@@ -261,6 +263,7 @@ pub struct Enabled {
     pub vhaddps_clamp: bool,
     pub shrink_wrap_slot: bool,
     pub bit_scan_tzcnt: bool,
+    pub rage9_draw_hooks: bool,
     pub div_pow2_fast: bool,
 }
 
@@ -334,6 +337,7 @@ impl Enabled {
             frustum_stlf_fix: switch_on_lookup(&lookup, "VICTORY_PENG_FRUSTUM_STLF_FIX", true),
             vhaddps_clamp: switch_on_lookup(&lookup, "VICTORY_PENG_VHADDPS_CLAMP", true),
             shrink_wrap_slot: switch_on_lookup(&lookup, "VICTORY_PENG_SHRINK_WRAP_SLOT", true),
+            rage9_draw_hooks: switch_on_lookup(&lookup, "VICTORY_RAGE9_DRAW_HOOKS", true),
             bit_scan_tzcnt: switch_on_lookup(&lookup, "VICTORY_PENG_BIT_SCAN_TZCNT", true),
             div_pow2_fast: switch_on_lookup(&lookup, "VICTORY_PENG_DIV_POW2_FAST", true),
         })
@@ -778,6 +782,15 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "peng_cpu shrink_wrap_slot: skipped");
                     skipped.push("shrink_wrap_slot");
+                }
+            }
+        }
+        if enabled.rage9_draw_hooks {
+            match rage9_draw_hooks::install(base, size, &mut arena) {
+                Ok(()) => installed.push("rage9_draw_hooks"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu rage9_draw_hooks: skipped");
+                    skipped.push("rage9_draw_hooks");
                 }
             }
         }

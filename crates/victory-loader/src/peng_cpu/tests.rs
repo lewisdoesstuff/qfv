@@ -166,6 +166,7 @@ fn every_peng_cpu_site_matches_retail_title() {
 
     // SAFETY: `image` is a valid heap buffer of `size` bytes.
     unsafe {
+        rage9_draw_hooks::verify(base, size).expect("RAGE9 emitters");
         // stream
         patch::check_bytes(
             base,
@@ -851,7 +852,7 @@ fn wave_m_switches_and_branch_targets_match() {
     let all_on = Enabled::from_lookup(|_| None).unwrap();
     assert!(all_on.vhaddps_clamp);
     assert!(all_on.shrink_wrap_slot);
-    assert!(all_on.bit_scan_tzcnt);
+    assert!(all_on.bit_scan_tzcnt && all_on.rage9_draw_hooks);
     assert!(all_on.div_pow2_fast);
 
     for (var, check) in [

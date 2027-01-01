@@ -1165,6 +1165,57 @@ pub(crate) extern "system" fn execute_indirect(
     }
 }
 
+/// Native entry for verified RAGE9 emitters. Site 2 carries the mesh X
+/// dimension in offset. The other sites issue one uncounted indirect command.
+///
+/// # Safety
+/// The caller owns the live QFV list and its argument objects for this call.
+#[cfg(windows)]
+pub unsafe fn rage9_emit(
+    site: usize,
+    list: usize,
+    sig: usize,
+    buffer: usize,
+    offset: u64,
+    root_slot: u32,
+    values: &[u32],
+) -> bool {
+    if list == 0
+        || crate::backend::vk_if_made().is_none()
+        || (site != 2 && (sig == 0 || buffer == 0))
+        || site > 3
+    {
+        return false;
+    }
+    // SAFETY: same ownership contract as vk_side, without a COM dispatch.
+    let list = unsafe { &*(list as *const List) };
+    let Some(slot) = list.vk.as_ref() else {
+        return false;
+    };
+    let mut side = slot.lock();
+    if site == 2 {
+        if !values.is_empty() {
+            side.set_constants(false, root_slot, values, 0);
+        }
+        side.draw(crate::vklist::Draw::Mesh {
+            x: offset as u32,
+            y: 1,
+            z: 1,
+        });
+    } else if !side.rage9_indirect(
+        sig as This,
+        buffer as This,
+        offset,
+        site == 3,
+        root_slot,
+        values,
+    ) {
+        return false;
+    }
+    count_draw();
+    true
+}
+
 fn count_dispatch() {
     std::thread_local! {
         static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
