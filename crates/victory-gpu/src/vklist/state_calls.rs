@@ -7,7 +7,11 @@ impl Side {
     /// `SetPipelineState`. The quad mask is whole again after it, which the title counts on: it
     /// sends only a mask that is not.
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        if pipeline as usize != self.pipeline || self.quad_mask != u64::MAX {
+        if pipeline as usize != self.pipeline {
+            crate::pipeline::bound(pipeline);
+            self.invalidate_draw_fastpath_why(InvReason::Pipe);
+            self.last_twin_key = None;
+        } else if self.quad_mask != u64::MAX {
             self.invalidate_draw_fastpath_why(InvReason::Pipe);
         }
         self.pipeline = pipeline as usize;
@@ -76,6 +80,15 @@ impl Side {
                     _ => self.invalidate_draw_fastpath_why(InvReason::State),
                 }
             }
+        } else if compute {
+            let old = self.roots[1].get(slot as usize);
+            if old != Some(&root) {
+                self.dispatch_fp.invalidate();
+                if matches!(root, Root::Table(_)) || matches!(old, Some(Root::Table(_))) {
+                    self.compute_table_gen = self.compute_table_gen.wrapping_add(1);
+                    self.last_twin_key = None;
+                }
+            }
         }
         let i = usize::from(compute);
         self.memo_dirty |= 1 << i;
@@ -102,6 +115,9 @@ impl Side {
                 values.len(),
                 &mut self.pend.draw_fp,
             );
+        } else {
+            self.dispatch_fp
+                .on_cmp_constants(&self.roots[1], slot, offset, values.len());
         }
         let i = usize::from(compute);
         self.memo_dirty |= 1 << i;

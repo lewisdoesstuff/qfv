@@ -23,12 +23,50 @@ pub(super) fn rec_time_every() -> u32 {
     })
 }
 
-pub(super) struct RecTimer(pub(super) usize, pub(super) std::time::Instant);
+/// `VICTORY_REC_TIMER_SAMPLE` (default ON; `=0` / `off` times every reset
+/// and close): sample 1-in-64 `Reset`/`Close` calls with a thread-local
+/// counter (zero QPC syscalls and zero atomics on the 63/64 fast path).
+pub(super) fn rec_timer_sample() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_REC_TIMER_SAMPLE").is_none_or(|v| {
+            let v = v.to_string_lossy();
+            let v = v.trim();
+            v != "0" && !v.eq_ignore_ascii_case("off")
+        })
+    })
+}
+
+pub(super) struct RecTimer(
+    pub(super) usize,
+    pub(super) std::time::Instant,
+    pub(super) u64,
+);
+
+impl RecTimer {
+    #[inline]
+    pub(super) fn start(slot: usize) -> Option<Self> {
+        if !rec_timer_sample() {
+            return Some(Self(slot, std::time::Instant::now(), 1));
+        }
+        std::thread_local! {
+            static TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let sample = TICK
+            .try_with(|c| {
+                let n = c.get();
+                c.set(n.wrapping_add(1));
+                n & 63 == 0
+            })
+            .unwrap_or(false);
+        sample.then(|| Self(slot, std::time::Instant::now(), 64))
+    }
+}
 
 impl Drop for RecTimer {
     fn drop(&mut self) {
         REC_CPU_NS[self.0].fetch_add(
-            self.1.elapsed().as_nanos() as u64,
+            self.1.elapsed().as_nanos() as u64 * self.2,
             std::sync::atomic::Ordering::Relaxed,
         );
     }

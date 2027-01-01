@@ -11,6 +11,8 @@ use super::*;
 pub(crate) fn take_for_execute(lists: &[This]) -> (Vec<Executable>, Vec<Arc<ListKeep>>) {
     let mut recs = Vec::with_capacity(lists.len());
     let mut holds: Vec<Arc<ListKeep>> = Vec::with_capacity(lists.len());
+    // Observe recording writes published by the recording thread at Close.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
     for &list in lists {
         if list.is_null() {
             continue;

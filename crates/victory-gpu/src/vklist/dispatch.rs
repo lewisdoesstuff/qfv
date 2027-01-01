@@ -67,11 +67,35 @@ fn pipe_of(b: &Backend, ticket: Ticket, failed: &mut Option<String>) -> Option<P
     None
 }
 
+/// `VICTORY_VK_TWINS_MEMO` (default ON; `=0` / `off` disables): reuse the
+/// last `twin_uses_into` result across dispatches whose `(pipeline, heaps_gen,
+/// compute_table_gen)` has not changed and no barrier/copy/clear intervened.
+pub(super) fn twins_memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_VK_TWINS_MEMO").is_none_or(|v| {
+            let v = v.to_string_lossy();
+            let v = v.trim();
+            v != "0" && !v.eq_ignore_ascii_case("off")
+        })
+    })
+}
+
+/// Pure key check for [`twins_memo_on`].
+#[inline]
+pub(super) fn twin_memo_hit(last: Option<(usize, u64, u64)>, key: (usize, u64, u64)) -> bool {
+    last == Some(key)
+}
+
 impl Side {
     /// `Dispatch` / `DispatchX`.
     pub(crate) fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         self.invalidate_draw_fastpath_why(InvReason::Work);
         self.pend.dispatches += 1;
+        let (done, verify) = self.try_dispatch_fastpath(x, y, z);
+        if done {
+            return;
+        }
         let every = self.time_this();
         if every == 0 {
             match self.split_this() {
@@ -102,10 +126,16 @@ impl Side {
                 }
                 Sampling::Cpu => self.on_cpu_sample(|s| s.dispatch_as(|rec| rec.dispatch(x, y, z))),
             }
+            if let Some(v) = verify {
+                self.verify_dispatch_fastpath(v);
+            }
             return;
         }
         let t = std::time::Instant::now();
         self.dispatch_as(|rec| rec.dispatch(x, y, z));
+        if let Some(v) = verify {
+            self.verify_dispatch_fastpath(v);
+        }
         self.pend.ns += t.elapsed().as_nanos() as u64 * u64::from(every);
     }
 
@@ -250,6 +280,9 @@ impl Side {
             home_cache,
             root_homes,
             rr_keep,
+            dispatch_fp,
+            compute_table_gen,
+            last_twin_key,
             ..
         } = self;
         let w17a = *w17a;
@@ -375,12 +408,19 @@ impl Side {
         // Main 12-04: depth textures written through UAVs go through their
         // colour twins (`vk_tex::twin`); the copies (and the D24 conversion
         // program) come before the title's state is bound.
+        let twin_memo_key = (*pipeline, *heaps_gen, *compute_table_gen);
+        let use_twins_memo = opt && twins_memo_on();
         let (mut twins, mut pooled) = if opt {
-            // Wave 12B: into the side's lists (no allocation a dispatch).
+            // Wave 12B / I1b: reuse the side's lists; skip the scan when
+            // `(pipeline, heaps_gen, compute_table_gen)` is unchanged.
             let mut uses = std::mem::take(scratch_twin);
-            twin_uses_into(&roots[1], uavs, back, &mut uses);
+            if !(use_twins_memo && twin_memo_hit(*last_twin_key, twin_memo_key)) {
+                twin_uses_into(&roots[1], uavs, back, &mut uses);
+                *last_twin_key = use_twins_memo.then_some(twin_memo_key);
+            }
             uses
         } else {
+            *last_twin_key = None;
             twin_uses(&roots[1], std::slice::from_ref(shader()), back)
         };
         // Main 12-07: pooled images it writes take their tiles (a handover
@@ -575,10 +615,13 @@ impl Side {
         } else {
             twins_after(b, rec, &twins);
         }
+        let arm_twins_empty = twins.is_empty() && pooled.is_empty();
         if opt {
-            // Wave 12B: emptied (no texture held past its call), room kept.
-            twins.clear();
-            pooled.clear();
+            if !use_twins_memo {
+                // Wave 12B: emptied (no texture held past its call), room kept.
+                twins.clear();
+                pooled.clear();
+            }
             *scratch_twin = (twins, pooled);
         }
         if slow & DISP_SLOW_AMBIENT != 0 {
@@ -657,6 +700,20 @@ impl Side {
                 Some(f) => f.reflections,
                 None => is_reflections(&shader().hash),
             };
+        // Wave I-A (I1a): arm `dispatch_fp` after a clean known compute dispatch.
+        if dispatch_fastpath::mode() != dispatch_fastpath::Mode::Off
+            && !*tagged
+            && failed.is_none()
+            && slow == 0
+            && arm_twins_empty
+            && mist_step == mist::MIST_NONE
+            && !reflections
+            && let Some(f) = known
+        {
+            dispatch_fp.arm(rec, f.plan);
+        } else {
+            dispatch_fp.invalidate();
+        }
         if reflections {
             if rr {
                 self.rr_on_reflections();
@@ -746,3 +803,18 @@ fn ambient_after(rec: &mut Recorder, roots: &[Root], shader: &Shader) {
 
 /// Ambient fills recorded (diagnostics).
 pub(crate) static AMBIENT_FILLS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod wave_i_a_tests {
+    use super::twin_memo_hit;
+
+    #[test]
+    fn twin_memo_key_matches_only_exact_tuple() {
+        let key = (0x1000, 3, 7);
+        assert!(twin_memo_hit(Some(key), key));
+        assert!(!twin_memo_hit(None, key));
+        assert!(!twin_memo_hit(Some((0x2000, 3, 7)), key));
+        assert!(!twin_memo_hit(Some((0x1000, 4, 7)), key));
+        assert!(!twin_memo_hit(Some((0x1000, 3, 8)), key));
+    }
+}

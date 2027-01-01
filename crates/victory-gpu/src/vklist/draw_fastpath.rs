@@ -643,12 +643,20 @@ impl Side {
     #[inline]
     pub(super) fn invalidate_draw_fastpath(&mut self) {
         self.draw_fp.invalidate();
+        self.dispatch_fp.invalidate();
+        self.last_twin_key = None;
     }
 
     /// Clears `draw_state_clean` and records `reason` if it was previously clean.
     #[inline]
     pub(super) fn invalidate_draw_fastpath_why(&mut self, reason: InvReason) {
         self.draw_fp.invalidate_why(reason, &mut self.pend.draw_fp);
+        if matches!(reason, InvReason::Pipe | InvReason::State | InvReason::Work) {
+            self.dispatch_fp.invalidate();
+        }
+        if matches!(reason, InvReason::Work) {
+            self.last_twin_key = None;
+        }
     }
 
     /// Clears the 1-slot signature and indirect-argument buffer caches

@@ -242,6 +242,13 @@ pub(crate) struct Side {
     /// Zero-rewarm `draw_state_clean` fast-path state and 1-slot indirect
     /// signature / argument-buffer caches.
     pub(super) draw_fp: DrawFastPath,
+    /// Zero-rewarm compute `dispatch_fastpath` state (Wave I-A, I1a).
+    pub(super) dispatch_fp: dispatch_fastpath::DispatchFastPath,
+    /// Generation bumped only when a compute root table slot changes (I1b).
+    pub(super) compute_table_gen: u64,
+    /// Cached `twin_uses_into` key `(pipeline, heaps_gen, compute_table_gen)`
+    /// for the entries currently stored in `scratch_twin` (I1b).
+    pub(super) last_twin_key: Option<(usize, u64, u64)>,
 }
 
 /// Wave 17A: whether an enhanced texture barrier's subresource range
@@ -376,6 +383,9 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         rr_pending: None,
         rr_keep: Vec::new(),
         draw_fp: DrawFastPath::new(),
+        dispatch_fp: dispatch_fastpath::DispatchFastPath::new(),
+        compute_table_gen: 0,
+        last_twin_key: None,
     };
     side.begin();
     Some(side)

@@ -384,7 +384,7 @@ impl Side {
     /// `Reset[X]`: the old recording is dropped, a new one begins with
     /// `pipeline` bound and nothing else.
     pub(crate) fn reset(&mut self, pipeline: This) {
-        let _t = RecTimer(0, std::time::Instant::now());
+        let _t = RecTimer::start(0);
         self.discard();
         self.res_viewport = (0, 0);
         // Emptied, not replaced: the next recording reuses the allocations
@@ -434,6 +434,8 @@ impl Side {
         self.last_vb_bound = None;
         self.last_ib_bound = None;
         self.invalidate_draw_fastpath();
+        self.scratch_twin.0.clear();
+        self.scratch_twin.1.clear();
         self.clear_indirect_caches();
         self.begin();
     }
@@ -441,9 +443,11 @@ impl Side {
     /// `Close`: the recording becomes a `Recorded` (or the list's error).
     pub(crate) fn close(&mut self) {
         self.invalidate_draw_fastpath();
+        self.scratch_twin.0.clear();
+        self.scratch_twin.1.clear();
         self.clear_indirect_caches();
         crate::desc_ring_hook::flush_tls();
-        let _t = RecTimer(1, std::time::Instant::now());
+        let _t = RecTimer::start(1);
         if barrier_list_fast() && self.only_barriers() {
             return self.close_barriers();
         }

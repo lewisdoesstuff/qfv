@@ -84,6 +84,7 @@ mod calls;
 mod counters;
 mod describe;
 mod dispatch;
+pub(crate) mod dispatch_fastpath;
 mod draw;
 pub(crate) mod draw_fastpath;
 mod execute;

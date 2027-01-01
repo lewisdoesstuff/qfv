@@ -144,7 +144,10 @@ pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This
     };
     // T3.6: the submitting thread and the core it runs on (placement).
     #[cfg(windows)]
-    crate::placement::note_submit();
+    {
+        crate::placement::note_submit();
+        crate::record_priority::note_protected_current();
+    }
     // The lists' recordings are taken now and parked, and go to the submitter
     // with the next ones (`vkq::coalesce`, which also feeds `ecl_meter`: its
     // calls are flushes).

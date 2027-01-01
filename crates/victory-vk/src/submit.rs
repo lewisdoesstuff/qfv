@@ -4933,6 +4933,31 @@ const IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 /// next values (any), or on the condition variable when nothing is in
 /// flight; while anything is held or waited for it looks every
 /// [`BUSY_POLL`].
+/// `VICTORY_VK_SUBMIT_WATCH_COALESCE_US` (default `300` us; `=0` disables):
+/// when `st.waiters.is_empty()` and nothing is held, coalesce timeline
+/// completion wakes in `vk-submit-watch` via `cv.wait_timeout` so a blocked
+/// waiter or kick still wakes immediately.
+fn watch_coalesce() -> std::time::Duration {
+    static D: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *D.get_or_init(|| {
+        let us = std::env::var("VICTORY_VK_SUBMIT_WATCH_COALESCE_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(300);
+        std::time::Duration::from_micros(us)
+    })
+}
+
+/// Pure helper used by `vk-submit-watch` and its unit test.
+#[inline]
+pub(crate) fn should_coalesce_watch(
+    waiters_empty: bool,
+    any_held: bool,
+    coalesce: std::time::Duration,
+) -> bool {
+    waiters_empty && !any_held && !coalesce.is_zero()
+}
+
 fn watch(sh: Arc<Shared>) {
     // W39-3: each queue's dryness at the last look (all dry at the start).
     let mut was_dry = [true; 3];
@@ -5069,6 +5094,8 @@ fn watch(sh: Arc<Shared>) {
             (sems[n], values[n]) = (sh.tl[i].semaphore, done.0[i] + 1);
             n += 1;
         }
+        let coalesce = watch_coalesce();
+        let mut waited_ok = false;
         if n > 0 {
             let info = vk::SemaphoreWaitInfo::default()
                 .flags(vk::SemaphoreWaitFlags::ANY)
@@ -5080,7 +5107,8 @@ fn watch(sh: Arc<Shared>) {
                     .device
                     .wait_semaphores(&info, timeout.as_nanos() as u64)
             } {
-                Ok(()) | Err(vk::Result::TIMEOUT) => {}
+                Ok(()) => waited_ok = true,
+                Err(vk::Result::TIMEOUT) => {}
                 Err(r) => {
                     let e = Error::vk("vkWaitSemaphores (watcher)", r);
                     lock(&sh.st).failed.get_or_insert_with(|| e.to_string());
@@ -5090,6 +5118,15 @@ fn watch(sh: Arc<Shared>) {
             let st = lock(&sh.st);
             if !st.kick && !sh.stop.load(Ordering::Acquire) {
                 let _ = st.wait_timeout(&sh.cv, timeout);
+            }
+        }
+        if waited_ok && !busy && !coalesce.is_zero() {
+            let st = lock(&sh.st);
+            if should_coalesce_watch(st.waiters.is_empty(), st.core.any_held(), coalesce)
+                && !st.kick
+                && !sh.stop.load(Ordering::Acquire)
+            {
+                let _ = st.wait_timeout(&sh.cv, coalesce);
             }
         }
     }
@@ -10302,5 +10339,20 @@ mod tests {
         r.end(dev);
         Arc::into_inner(ring).unwrap().destroy(dev);
         k.vvl_check().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod wave_i_a_tests {
+    use super::should_coalesce_watch;
+    use std::time::Duration;
+
+    #[test]
+    fn submit_watch_coalesces_only_without_waiters_or_held() {
+        let d = Duration::from_micros(300);
+        assert!(should_coalesce_watch(true, false, d));
+        assert!(!should_coalesce_watch(false, false, d));
+        assert!(!should_coalesce_watch(true, true, d));
+        assert!(!should_coalesce_watch(true, false, Duration::ZERO));
     }
 }

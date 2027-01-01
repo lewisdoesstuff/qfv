@@ -446,6 +446,186 @@ impl Recorder {
         true
     }
 
+    /// Whether the recorder's compute pipeline, descriptor heaps, push block,
+    /// and barriers are already bound and flushed so a consecutive direct
+    /// dispatch that only changed 32-bit root constants can skip
+    /// `call_state(CMP)` / `flush_compute_lean`.
+    #[inline]
+    pub fn compute_fast_state_ok(&self) -> bool {
+        self.fail.is_none()
+            && !self.pass_open
+            && !self.read_next
+            && self.pending_barrier.is_none()
+            && self.st.push_owner == Some(CMP)
+            && !self.st.push_whole[CMP]
+            && !self.st.pipe_dirty[CMP]
+            && !self.st.args_dirty[CMP]
+            && self.st.pipeline[CMP].is_some()
+    }
+
+    /// Returns `(bound_pipeline, layout, push_bytes)` when the compute
+    /// pipeline is bound and `push_memo` holds its full prefix under the
+    /// current layout.
+    #[inline]
+    pub fn cmp_push_layout_info(&self) -> Option<(vk::Pipeline, vk::PipelineLayout, u16)> {
+        let p = self.st.pipeline[CMP].as_ref()?;
+        let size = (p.push_bytes as usize).min(PUSH_BLOCK);
+        if p.pipeline == vk::Pipeline::null()
+            || self.st.bound_pipeline[CMP] != p.pipeline
+            || self.st.push_memo.layout != Some(p.layout)
+            || usize::from(self.st.push_memo.valid_len) < size
+        {
+            return None;
+        }
+        Some((p.pipeline, p.layout, size as u16))
+    }
+
+    /// Byte offset inside the compute push block for `Stage::Compute`
+    /// `word_idx`, validated against the active pipeline's `push_bytes`.
+    #[inline]
+    pub fn cmp_push_word_offset(&self, word_idx: usize) -> Option<u16> {
+        let p = self.st.pipeline[CMP].as_ref()?;
+        let sp = p.push.get(Stage::Compute as usize)?;
+        let words = usize::from(sp.user_words).min(MAX_WORDS);
+        if word_idx >= words {
+            return None;
+        }
+        let views = usize::from(sp.root_views).min(MAX_VIEWS);
+        let at = usize::from(sp.base) + views * 8 + word_idx * 4;
+        let size = (p.push_bytes as usize).min(PUSH_BLOCK);
+        (at + 4 <= size).then_some(at as u16)
+    }
+
+    /// Applies updated compute 32-bit root-constant words directly to both
+    /// `Shadow::args` and `push_memo` and emits at most one
+    /// `vkCmdPushConstants` covering `[lo, hi)`.
+    ///
+    /// Each entry in `edits` is `(user_word_idx, push_byte_off, value)`.
+    #[inline]
+    pub fn cmp_push_consts_fast(&mut self, edits: &[(u8, u16, u32)]) {
+        if edits.is_empty() {
+            return;
+        }
+        let Some(p) = &self.st.pipeline[CMP] else {
+            return;
+        };
+        let layout = p.layout;
+        let size = (p.push_bytes as usize).min(PUSH_BLOCK);
+        let Some(held) = self.st.push_memo.held(layout, size) else {
+            return;
+        };
+        let s = Stage::Compute as usize;
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for &(word_idx, push_off, val) in edits {
+            let w = word_idx as usize;
+            let at = push_off as usize;
+            if s < self.st.args[CMP].len() && w < MAX_WORDS {
+                self.st.args.stage(CMP, s).words[w] = val;
+            }
+            if at + 4 <= size {
+                let bytes = val.to_le_bytes();
+                let dst = &mut held[at..at + 4];
+                if dst != bytes {
+                    dst.copy_from_slice(&bytes);
+                    lo = lo.min(at);
+                    hi = hi.max(at + 4);
+                }
+            }
+        }
+        if hi == 0 {
+            self.w35_counts[w35::PUSH_SKIPPED] += 1;
+            return;
+        }
+        // SAFETY: `compute_fast_state_ok` guarantees `layout` matches the
+        // bound compute pipeline and `[lo, hi)` lies within its `ALL` range.
+        unsafe {
+            self.dev.cmd_push_constants(
+                self.cb,
+                layout,
+                vk::ShaderStageFlags::ALL,
+                lo as u32,
+                &held[lo..hi],
+            );
+        }
+        self.w30_counts[W30_VK_CMDS] += 1;
+        self.w35_counts[w35::PUSHED] += 1;
+    }
+
+    /// Fast path for a direct `Dispatch(x, y, z)` when `compute_fast_state_ok`.
+    #[inline]
+    pub fn dispatch_fast(&mut self, x: u32, y: u32, z: u32) -> bool {
+        if self.fail.is_some() || self.pass_open || self.read_next || self.pending_barrier.is_some()
+        {
+            return false;
+        }
+        self.discarded_images.clear();
+        self.shader_dirty |= crate::sync::DIRTY_COMPUTE;
+        self.part_dirty = true;
+        #[cfg(test)]
+        self.fence_log.push(FenceEv::Dispatch);
+        self.count_call(CMP, W30_DISPATCHES);
+        self.crumb();
+        // SAFETY: recording outside any render pass with compute state bound.
+        unsafe { self.dev.cmd_dispatch(self.cb, x, y, z) };
+        true
+    }
+
+    /// Shadow parity check for `VICTORY_DISPATCH_FASTPATH=verify`.
+    pub fn verify_compute_fast_state(
+        &self,
+        expected_pipe: vk::Pipeline,
+        expected_layout: vk::PipelineLayout,
+        word_edits: &[(u8, u16, u32)],
+    ) -> std::result::Result<(), String> {
+        let p = self.st.pipeline[CMP]
+            .as_ref()
+            .ok_or_else(|| "no compute pipeline bound after slow path".to_string())?;
+        if p.pipeline != expected_pipe || self.st.bound_pipeline[CMP] != expected_pipe {
+            return Err(format!(
+                "compute pipeline mismatch: fast={expected_pipe:?} slow={:?} bound={:?}",
+                p.pipeline, self.st.bound_pipeline[CMP]
+            ));
+        }
+        if p.layout != expected_layout || self.st.push_memo.layout != Some(expected_layout) {
+            return Err(format!(
+                "compute layout mismatch: fast={expected_layout:?} slow={:?} memo={:?}",
+                p.layout, self.st.push_memo.layout
+            ));
+        }
+        if self.st.push_owner != Some(CMP) {
+            return Err(format!(
+                "compute push_owner mismatch: {:?}",
+                self.st.push_owner
+            ));
+        }
+        let s = Stage::Compute as usize;
+        for &(word_idx, push_off, expected_val) in word_edits {
+            let actual = self.st.args[CMP]
+                .get(s)
+                .and_then(|sa| sa.words.get(word_idx as usize))
+                .copied();
+            if actual != Some(expected_val) {
+                return Err(format!(
+                    "compute word mismatch at word={word_idx}: fast={expected_val:#x} slow={actual:?}"
+                ));
+            }
+            let at = push_off as usize;
+            let memo_val = self
+                .st
+                .push_memo
+                .bytes
+                .get(at..at + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes);
+            if memo_val != Some(expected_val) {
+                return Err(format!(
+                    "compute push bytes mismatch at off={at}: fast={expected_val:#x} slow={memo_val:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// As `w30_call`.
     #[inline]
     fn count_call(&mut self, b: usize, kind: usize) {

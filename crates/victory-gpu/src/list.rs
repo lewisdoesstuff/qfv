@@ -116,13 +116,132 @@ struct List {
     /// The list's recording (`crate::vklist`, P5); none when there is no
     /// Vulkan backend.
     #[cfg(windows)]
-    vk: Option<std::sync::Mutex<crate::vklist::Side>>,
+    vk: Option<ListVkSlot<crate::vklist::Side>>,
 }
 
-/// The vk recording of list `this` (locked), when it has one: every list
-/// method begins with this.
+/// Whether `List::vk` skips per-call mutex locking (`VICTORY_LIST_VK_LOCKFREE`,
+/// default ON; `=0` / `off` falls back to a `std::sync::Mutex`).
 #[cfg(windows)]
-pub(crate) fn vk_side<'a>(this: This) -> Option<std::sync::MutexGuard<'a, crate::vklist::Side>> {
+pub(crate) fn list_vk_lockfree() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_LIST_VK_LOCKFREE").is_none_or(|v| {
+            let v = v.to_string_lossy();
+            let v = v.trim();
+            v != "0" && !v.eq_ignore_ascii_case("off")
+        })
+    })
+}
+
+/// Single-owner slot for [`List`]'s Vulkan recording state.
+///
+/// Per the D3D12 spec, recording on a single `ID3D12GraphicsCommandList` is
+/// strictly single-threaded; `Close` -> `ExecuteCommandLists` -> `Reset`
+/// happen sequentially. When `VICTORY_LIST_VK_LOCKFREE` is on (default),
+/// every recording call takes zero atomics. Cross-thread handoff uses
+/// `Release` on `close` and `Acquire` on `reset`/`take_for_execute`.
+#[cfg(windows)]
+pub(crate) struct ListVkSlot<T> {
+    inner: std::cell::UnsafeCell<T>,
+    fallback: Option<std::sync::Mutex<()>>,
+    #[cfg(debug_assertions)]
+    owner: std::sync::atomic::AtomicU32,
+}
+
+// SAFETY: Access is serialized either by the D3D12 single-list-per-thread
+// recording contract (with Release/Acquire fences on Close/Execute/Reset) or
+// by `fallback` when `VICTORY_LIST_VK_LOCKFREE=0`.
+#[cfg(windows)]
+unsafe impl<T: Send> Send for ListVkSlot<T> {}
+#[cfg(windows)]
+unsafe impl<T: Send> Sync for ListVkSlot<T> {}
+
+#[cfg(windows)]
+impl<T> ListVkSlot<T> {
+    pub(crate) fn new(side: T) -> Self {
+        Self::with_lockfree(side, list_vk_lockfree())
+    }
+
+    pub(crate) fn with_lockfree(side: T, lockfree: bool) -> Self {
+        Self {
+            inner: std::cell::UnsafeCell::new(side),
+            fallback: (!lockfree).then(|| std::sync::Mutex::new(())),
+            #[cfg(debug_assertions)]
+            owner: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> VkSideGuard<'_, T> {
+        let fallback = self
+            .fallback
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        #[cfg(debug_assertions)]
+        {
+            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            let prev = self.owner.compare_exchange(
+                0,
+                tid,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            debug_assert!(
+                prev.is_ok(),
+                "ListVkSlot accessed concurrently by tid {tid} while owned by tid {}",
+                prev.unwrap_err()
+            );
+        }
+        // SAFETY: exclusive access guaranteed by D3D12 contract (or `fallback`).
+        let side = unsafe { &mut *self.inner.get() };
+        VkSideGuard {
+            side,
+            _fallback: fallback,
+            #[cfg(debug_assertions)]
+            owner: &self.owner,
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct VkSideGuard<'a, T> {
+    side: &'a mut T,
+    _fallback: Option<std::sync::MutexGuard<'a, ()>>,
+    #[cfg(debug_assertions)]
+    owner: &'a std::sync::atomic::AtomicU32,
+}
+
+#[cfg(windows)]
+impl<T> std::ops::Deref for VkSideGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.side
+    }
+}
+
+#[cfg(windows)]
+impl<T> std::ops::DerefMut for VkSideGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.side
+    }
+}
+
+#[cfg(windows)]
+impl<T> Drop for VkSideGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        self.owner.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The vk recording of list `this`, when it has one: every list method begins
+/// with this.
+#[cfg(windows)]
+#[inline]
+pub(crate) fn vk_side<'a>(this: This) -> Option<VkSideGuard<'a, crate::vklist::Side>> {
     if this.is_null() {
         return None;
     }
@@ -130,9 +249,7 @@ pub(crate) fn vk_side<'a>(this: This) -> Option<std::sync::MutexGuard<'a, crate:
     crate::profile::seen(crate::profile::Seen::Record);
     // SAFETY: the title passes one of our lists, alive for the call.
     let list = unsafe { &*this.cast::<List>() };
-    list.vk
-        .as_ref()
-        .map(|side| side.lock().unwrap_or_else(|e| e.into_inner()))
+    list.vk.as_ref().map(ListVkSlot::lock)
 }
 
 /// Whether `this`, a pointer a title module handed us as a command list
@@ -256,7 +373,7 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        vk: crate::vklist::new_side(pipeline, kind).map(std::sync::Mutex::new),
+        vk: crate::vklist::new_side(pipeline, kind).map(ListVkSlot::new),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -292,6 +409,9 @@ pub(crate) extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.close();
+        drop(side);
+        // Publish recording writes before another thread executes this list.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
     }
     #[cfg(not(windows))]
     let _ = this;
@@ -310,7 +430,11 @@ pub(crate) extern "system" fn reset(this: This, allocator: This, pipeline: This)
     // one begins (P5); the upload memory of the old one goes as it does
     // below.
     #[cfg(windows)]
-    if let Some(mut side) = vk_side(this) {
+    if let Some(mut side) = {
+        // Observe any handoff writes from ExecuteCommandLists on another thread.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        vk_side(this)
+    } {
         side.reset(pipeline);
         // SAFETY: the title passes one of our lists.
         let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -600,7 +724,6 @@ pub(crate) static ALLOCATOR_FUNCTIONS: Table<24> = {
 pub(crate) extern "system" fn set_pipeline(this: This, pipeline: This) {
     #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
-        crate::pipeline::bound(pipeline);
         side.set_pipeline(pipeline);
     }
 }
@@ -1324,5 +1447,45 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod wave_i_a_tests {
+    use super::ListVkSlot;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn list_vk_slot_single_owner_and_cross_thread_handoff() {
+        for lockfree in [true, false] {
+            let slot = Arc::new(ListVkSlot::with_lockfree(0u64, lockfree));
+            let ready = Arc::new(AtomicBool::new(false));
+            // Simulate sequential recording on thread 1, Close Release fence,
+            // then ExecuteCommandLists Acquire fence on thread 2.
+            {
+                let mut g = slot.lock();
+                for _ in 0..1000 {
+                    *g += 1;
+                }
+            }
+            std::sync::atomic::fence(Ordering::Release);
+            ready.store(true, Ordering::Release);
+
+            let slot2 = Arc::clone(&slot);
+            let ready2 = Arc::clone(&ready);
+            let seen = std::thread::spawn(move || {
+                assert!(ready2.load(Ordering::Acquire));
+                std::sync::atomic::fence(Ordering::Acquire);
+                let mut g = slot2.lock();
+                let v = *g;
+                *g += 1;
+                v
+            })
+            .join()
+            .unwrap();
+            assert_eq!(seen, 1000);
+            assert_eq!(*slot.lock(), 1001);
+        }
     }
 }

@@ -24,7 +24,8 @@
 #![cfg_attr(test, allow(dead_code))]
 
 use std::cell::Cell;
-use std::sync::OnceLock;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
@@ -42,6 +43,35 @@ const ERROR_RETURN: i32 = i32::MAX;
 
 /// Recording threads raised (said for the first few).
 static RAISED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Thread IDs that must remain at `THREAD_PRIORITY_HIGHEST` (`+2`) when
+/// `VICTORY_JOB_PRIORITY_SEPARATE` lowers non-render job workers to `+1`
+/// (the 5RT recording threads and the render thread calling ExecuteCommandLists).
+fn protected_tids() -> &'static Mutex<HashSet<u32>> {
+    static TIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    TIDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub(crate) fn note_protected_tid(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut set = protected_tids().lock().unwrap_or_else(|e| e.into_inner());
+    set.insert(tid);
+}
+
+#[allow(dead_code)]
+pub(crate) fn note_protected_current() {
+    // SAFETY: returns the calling thread's ID.
+    note_protected_tid(unsafe { GetCurrentThreadId() });
+}
+
+pub(crate) fn is_protected_tid(tid: u32) -> bool {
+    protected_tids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&tid)
+}
 
 thread_local! {
     /// This thread's resets since its last look.
@@ -131,6 +161,8 @@ pub(crate) fn on_reset() {
     if n != 0 {
         return;
     }
+    // SAFETY: returns the calling thread's ID.
+    note_protected_tid(unsafe { GetCurrentThreadId() });
     if on_now() {
         raise(target());
     } else {

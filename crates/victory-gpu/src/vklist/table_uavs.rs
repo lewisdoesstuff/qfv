@@ -297,6 +297,13 @@ pub(super) enum PlacedKind {
 /// find that it was of the other kind.)
 #[inline]
 pub(super) fn placed(handle: u64) -> Option<PlacedKind> {
+    placed_words(handle).map(|(kind, _)| kind)
+}
+
+/// [`placed`] returning the already-read `[u32; 3]` record words so callers
+/// do not invoke `record_words(handle)` a second time.
+#[inline]
+pub(super) fn placed_words(handle: u64) -> Option<(PlacedKind, [u32; 3])> {
     use crate::descriptor::{RecordKind, VIEW_TAG, is_placed_texture, record_kind, record_words};
     if handle == 0 {
         return None;
@@ -305,11 +312,12 @@ pub(super) fn placed(handle: u64) -> Option<PlacedKind> {
     if words[0] != VIEW_TAG || record_kind(words) != RecordKind::Placed {
         return None;
     }
-    Some(if is_placed_texture(words) {
+    let kind = if is_placed_texture(words) {
         PlacedKind::Texture
     } else {
         PlacedKind::Buffer
-    })
+    };
+    Some((kind, words))
 }
 
 /// What [`table_uav_texture`] found: the view, or the record that names it whole.
@@ -340,12 +348,13 @@ pub(super) fn table_uav_texture(
         return None;
     };
     let at = table + u64::from(offset) * 4;
-    let kind = placed(at);
-    if kind == Some(PlacedKind::Buffer) {
+    let pw = placed_words(at);
+    if matches!(pw, Some((PlacedKind::Buffer, _))) {
         return None;
     }
-    if kind.is_some() && memo::on() {
-        let words = crate::descriptor::record_words(at);
+    if let Some((_, words)) = pw
+        && memo::on()
+    {
         let tex = crate::vk_tex::global().lookup(&memo::texture(words)?)?;
         return Some((Found::Record(words), tex));
     }

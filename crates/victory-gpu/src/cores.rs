@@ -1171,11 +1171,81 @@ mod sys {
         }
     }
 
+    /// Pure decision for `VICTORY_JOB_PRIORITY_SEPARATE`: lowers non-protected
+    /// threads running at `THREAD_PRIORITY_HIGHEST` (`2`) to
+    /// `THREAD_PRIORITY_ABOVE_NORMAL` (`1`), leaving `5RT` / submit / render
+    /// threads at `+2` and leaving higher/lower priorities untouched.
+    pub(crate) fn job_priority_target(own: i32, protected: bool, separate_on: bool) -> Option<i32> {
+        if !separate_on || protected {
+            return None;
+        }
+        (own == 2).then_some(1)
+    }
+
+    /// Whether `name` identifies a protected host/render/audio thread that
+    /// `VICTORY_JOB_PRIORITY_SEPARATE` should not lower from `+2` to `+1`.
+    pub(crate) fn is_protected_thread_name(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        lower.starts_with("vk-")
+            || lower.starts_with("rt-")
+            || lower.starts_with("dstorage")
+            || lower.contains("render")
+            || lower.contains("audio")
+    }
+
+    /// `VICTORY_JOB_PRIORITY_SEPARATE` (default ON; `=0` / `off` disables):
+    /// lowers non-render title job workers from `THREAD_PRIORITY_HIGHEST` (+2)
+    /// to `THREAD_PRIORITY_ABOVE_NORMAL` (+1), keeping the 5RT recording
+    /// threads, render thread, and `vk-pipe-submit`/`vk-qsub` at +2.
+    fn separate_job_priorities(seen: &[u32]) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        static NAMED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+        let on = *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_JOB_PRIORITY_SEPARATE").is_none_or(|v| {
+                let v = v.to_string_lossy();
+                let v = v.trim();
+                v != "0" && !v.eq_ignore_ascii_case("off")
+            })
+        });
+        if !on {
+            return;
+        }
+        let ours: HashSet<u32> = with(|st| st.placed.keys().copied().collect());
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        let named = named.get_or_insert_with(HashSet::new);
+        for &id in seen {
+            if ours.contains(&id) || crate::record_priority::is_protected_tid(id) {
+                continue;
+            }
+            let Some(h) = open(id) else { continue };
+            // SAFETY: an open handle with THREAD_QUERY_INFORMATION.
+            let was = unsafe { GetThreadPriority(h) };
+            let name = name_of(h);
+            let protected = is_protected_thread_name(&name);
+            if let Some(to) = job_priority_target(was, protected, on) {
+                // SAFETY: an open handle with THREAD_SET_INFORMATION.
+                let ok = unsafe { SetThreadPriority(h, to) } != 0;
+                if named.insert(id) {
+                    tracing::info!(
+                        id,
+                        name = %name,
+                        was,
+                        to,
+                        ok,
+                        "job worker lowered for 5RT priority separation (VICTORY_JOB_PRIORITY_SEPARATE)"
+                    );
+                }
+            }
+            close(h);
+        }
+    }
+
     /// From `cpu_groups::line` (every ~2 s): `seen` is the process's
     /// threads (a list at most 30 s old, the same `Arc` until renewed).
     pub(crate) fn tick(seen: &Arc<Vec<u32>>) {
         start_poll();
         raise_low(seen);
+        separate_job_priorities(seen);
         with(|st| {
             let mode = mode_now();
             if !active(st) {
@@ -1753,5 +1823,28 @@ mod tests {
         })
         .join()
         .expect("the thread");
+    }
+}
+
+#[cfg(test)]
+mod wave_i_a_tests {
+    use super::sys::{is_protected_thread_name, job_priority_target};
+
+    #[test]
+    fn job_priority_separation_lowers_only_unprotected_highest() {
+        assert_eq!(job_priority_target(2, false, true), Some(1));
+        assert_eq!(job_priority_target(2, true, true), None);
+        assert_eq!(job_priority_target(2, false, false), None);
+        assert_eq!(job_priority_target(1, false, true), None);
+        assert_eq!(job_priority_target(0, false, true), None);
+        assert_eq!(job_priority_target(15, false, true), None);
+        assert!(is_protected_thread_name("vk-pipe-submit"));
+        assert!(is_protected_thread_name("vk-qsub"));
+        assert!(is_protected_thread_name("rt-gather-0"));
+        assert!(is_protected_thread_name("dstorage-batch"));
+        assert!(is_protected_thread_name("RenderThread"));
+        assert!(is_protected_thread_name("AudioMixer"));
+        assert!(!is_protected_thread_name("JobWorker3"));
+        assert!(!is_protected_thread_name(""));
     }
 }
