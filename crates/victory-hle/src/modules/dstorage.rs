@@ -34,10 +34,12 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 mod batch;
+mod disk_cache;
 mod inflate_cache;
 mod io;
 mod late;
 mod latency;
+mod lz4;
 pub(crate) mod prof;
 mod reuse;
 mod w27b;
@@ -174,6 +176,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
             "dstorage: reads issued ahead go through an unbuffered handle of the file (VICTORY_DSTORAGE_IO_DIRECT=0: the buffered one)"
         );
     }
+    let disk_id = disk_cache::file_id(&name, &file);
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
         File {
@@ -182,6 +185,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
             iocp,
             direct,
             generation: next_file_generation(),
+            disk_id,
         },
     );
     WALLS_FILES
@@ -316,6 +320,8 @@ struct File {
     direct: Option<std::os::windows::io::OwnedHandle>,
     /// Unique per-open generation for [`inflate_cache`] invalidation on close.
     generation: u64,
+    /// Stable cross-session file identifier for [`disk_cache`] (0 if uncacheable).
+    disk_id: u64,
 }
 
 impl Drop for File {
@@ -361,16 +367,28 @@ fn prefetch_want(
     // SAFETY: a file source names our file object, which the title holds
     // until the request completes.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    if options & (ZLIB | BCPACK) == ZLIB
-        && inflate_cache::qualifies(request.source_size, request.destination_size)
-        && inflate_cache::contains(&inflate_cache::Key {
-            generation: file.generation,
-            offset: request.offset,
-            source_size: request.source_size,
-            dest_size: request.destination_size,
-        })
-    {
-        return None;
+    if options & (ZLIB | BCPACK) == ZLIB {
+        if inflate_cache::qualifies(request.source_size, request.destination_size)
+            && inflate_cache::contains(&inflate_cache::Key {
+                generation: file.generation,
+                offset: request.offset,
+                source_size: request.source_size,
+                dest_size: request.destination_size,
+            })
+        {
+            return None;
+        }
+        if file.disk_id != 0
+            && disk_cache::qualifies(request.source_size, request.destination_size)
+            && disk_cache::contains(&disk_cache::DiskKey {
+                file_id: file.disk_id,
+                offset: request.offset,
+                src_size: request.source_size,
+                dst_size: request.destination_size,
+            })
+        {
+            return None;
+        }
     }
     if !file.iocp {
         return None;
@@ -2183,7 +2201,7 @@ impl Lanes {
             // Wave 18B: the bound now (0: none) and the starts it left to
             // the running workers.
             let bound = format!(
-                " active_max={} capped={} wake_trim={} wakes_saved={} io_unbound={} io_waits={} ring_fifo={} late={}{}",
+                " active_max={} capped={} wake_trim={} wakes_saved={} io_unbound={} io_waits={} ring_fifo={} late={}{}{}",
                 active_max().unwrap_or(0),
                 std::mem::take(&mut self.capped),
                 u8::from(wake_trim()),
@@ -2192,7 +2210,8 @@ impl Lanes {
                 IO_WAITS.swap(0, Ordering::Relaxed),
                 u8::from(self.ring_fifo),
                 late::taken(),
-                inflate_cache::line()
+                inflate_cache::line(),
+                disk_cache::line()
             );
             tracing::info!(
                 "dstorage: last {:.1} s reqs={} mb={:.0} {}{}{}{}{}{}",
@@ -2905,23 +2924,31 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
         }
         return Ok(None);
     }
-    // Fast path: file-source zlib-only hit in the in-memory inflated cache
-    // skips both the unbuffered NVMe read and libdeflate decompression.
-    let cache_key = if options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB
-        && inflate_cache::qualifies(request.source_size, request.destination_size)
-    {
+    // Fast paths: file-source zlib-only hits in L1 RAM (`inflate_cache`) or
+    // L2 LZ4 on-disk (`disk_cache`) skip both the unbuffered NVMe read and
+    // libdeflate decompression.
+    let (cache_key, disk_key) = if options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB {
         // SAFETY: a file source names our file object, held until completion.
-        let generation = unsafe { &*request.source.cast::<Instance<File>>() }
-            .state
-            .generation;
-        Some(inflate_cache::Key {
-            generation,
+        let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+        let l1 = inflate_cache::qualifies(request.source_size, request.destination_size).then_some(
+            inflate_cache::Key {
+                generation: file.generation,
+                offset: request.offset,
+                source_size: request.source_size,
+                dest_size: request.destination_size,
+            },
+        );
+        let l2 = (file.disk_id != 0
+            && disk_cache::qualifies(request.source_size, request.destination_size))
+        .then_some(disk_cache::DiskKey {
+            file_id: file.disk_id,
             offset: request.offset,
-            source_size: request.source_size,
-            dest_size: request.destination_size,
-        })
+            src_size: request.source_size,
+            dst_size: request.destination_size,
+        });
+        (l1, l2)
     } else {
-        None
+        (None, None)
     };
     if let Some(key) = cache_key
         && let Some(cached) = inflate_cache::get(&key)
@@ -2945,6 +2972,47 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
             victory_gpu::bcpack_census_note_write(request.destination as usize, size, 0);
         }
         return Ok(None);
+    }
+    if let Some(dkey) = disk_key {
+        thread_local! {
+            static DISK_STAGE: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let hit = DISK_STAGE.with_borrow_mut(|stage| -> Result<bool, HRESULT> {
+            if stage.len() < size {
+                stage.resize(size, 0);
+            }
+            if !disk_cache::get_into(&dkey, &mut stage[..size]) {
+                return Ok(false);
+            }
+            reuse::note(
+                request.source as usize,
+                request.offset,
+                request.source_size,
+                size as u64,
+            );
+            if let Some(l1_key) = cache_key {
+                inflate_cache::insert(l1_key, &stage[..size]);
+            }
+            into_destination(request, size, |out| {
+                prof::timed(Phase::Copy, size, || {
+                    victory_mem::fast_copy::copy_slice_avx2(&mut out[..size], &stage[..size])
+                });
+                super::prompts::at_read(&mut out[..size]);
+                Ok(size)
+            })
+            .map_err(|hr| fail(hr, "copying disk-cached inflate"))?;
+            if options & PAGE_DESTINATION == 0 {
+                victory_gpu::bcpack_census_note_write(request.destination as usize, size, 0);
+            }
+            if stage.capacity() > STAGE_KEPT_BYTES {
+                *stage = Vec::new();
+            }
+            Ok(true)
+        })?;
+        if hit {
+            return Ok(None);
+        }
     }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
@@ -2997,7 +3065,7 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
             .map_err(|e| fail(INVALID_DATA, &e.to_string()))
         }
         None => {
-            let n = inflate_to_destination_cached(source, out, cache_key)
+            let n = inflate_to_destination_cached(source, out, cache_key, disk_key)
                 .map_err(|hr| fail(hr, "zlib"))?;
             // A zlib-only read of a file may be the title's button prompt
             // movie (`VICTORY_PROMPTS`): `prompts::at_read` looks at what
@@ -3068,18 +3136,22 @@ const STAGE_KEPT_BYTES: usize = 1 << 20;
 /// in place ([`in_place`]).
 #[cfg(test)]
 fn inflate_to_destination(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    inflate_to_destination_cached(source, out, None)
+    inflate_to_destination_cached(source, out, None, None)
 }
 
 fn inflate_to_destination_cached(
     source: &[u8],
     out: &mut [u8],
     cache_key: Option<inflate_cache::Key>,
+    disk_key: Option<disk_cache::DiskKey>,
 ) -> Result<usize, HRESULT> {
     if !inflate_stage() || (in_place() && INFLATE_SHORT.load(Ordering::Relaxed) == 0) {
         let n = inflate(source, out)?;
         if let Some(key) = cache_key {
             inflate_cache::insert(key, &out[..n]);
+        }
+        if let Some(dkey) = disk_key {
+            disk_cache::enqueue(dkey, &out[..n]);
         }
         return Ok(n);
     }
@@ -3092,6 +3164,9 @@ fn inflate_to_destination_cached(
         inflate_engine(source, scratch).inspect(|&n| {
             if let Some(key) = cache_key {
                 inflate_cache::insert(key, &scratch[..n]);
+            }
+            if let Some(dkey) = disk_key {
+                disk_cache::enqueue(dkey, &scratch[..n]);
             }
             victory_mem::fast_copy::copy_slice_avx2(&mut out[..n], &scratch[..n]);
         })
