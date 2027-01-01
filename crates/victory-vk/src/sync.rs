@@ -334,6 +334,46 @@ pub fn set_console_block(on: bool) {
     CONSOLE_BLOCK.store(u8::from(on), Ordering::Relaxed);
 }
 
+/// [`console_block_narrow_on`]'s state: not read yet, off, on.
+static CONSOLE_BLOCK_NARROW: AtomicU8 = AtomicU8::new(CONSOLE_BLOCK_UNREAD);
+
+/// On unless `VICTORY_VK_CONSOLE_BLOCK_NARROW=0`: with [`console_block_on`],
+/// keep `CONSOLE_FLUSH` and `dst = ALL_COMMANDS` for release halves
+/// (`SyncAfter == NONE`), `COMMON`/`ALL`, and `Aliasing`, while honoring
+/// explicit narrow `dst` stages on `Global` and `Transition` barriers.
+#[inline]
+pub fn console_block_narrow_on() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    match CONSOLE_BLOCK_NARROW.load(Ordering::Relaxed) {
+        CONSOLE_BLOCK_UNREAD => {
+            let on = std::env::var("VICTORY_VK_CONSOLE_BLOCK_NARROW").as_deref() != Ok("0");
+            if CONSOLE_BLOCK_NARROW
+                .compare_exchange(
+                    CONSOLE_BLOCK_UNREAD,
+                    u8::from(on),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                tracing::info!(
+                    on,
+                    "vk VICTORY_VK_CONSOLE_BLOCK_NARROW (narrow dst on explicit Global/Transition barriers)"
+                );
+            }
+            CONSOLE_BLOCK_NARROW.load(Ordering::Relaxed) == 1
+        }
+        v => v == 1,
+    }
+}
+
+/// The bench A/B's value for [`console_block_narrow_on`].
+pub fn set_console_block_narrow(on: bool) {
+    CONSOLE_BLOCK_NARROW.store(u8::from(on), Ordering::Relaxed);
+}
+
 /// [`console_flush_on`]'s state: not read yet, off, on.
 static CONSOLE_FLUSH: AtomicU8 = AtomicU8::new(CONSOLE_BLOCK_UNREAD);
 
@@ -802,6 +842,29 @@ impl Tracker {
         vk::PipelineStageFlags2,
         vk::AccessFlags2,
     )> {
+        Tracker::dependency_fenced_narrow(b, block, flush, dirty, fence, console_block_narrow_on())
+    }
+
+    /// [`Self::dependency_fenced`] with [`console_block_narrow_on`] given
+    /// (`narrow`): when `block && narrow`, explicit `Transition` and `Global`
+    /// barriers with a specific `after` / `sync_after` (not `COMMON`, `ALL`,
+    /// or `NONE`) honor their narrow `dst_stage_mask` (unioned with
+    /// `DRAW_INDIRECT` for indirect-arg safety) instead of forcing
+    /// `ALL_COMMANDS`. Release halves, `COMMON`/`ALL`, and `Aliasing` keep
+    /// `dst = ALL_COMMANDS`.
+    pub fn dependency_fenced_narrow(
+        b: &[ConsoleBarrier],
+        block: bool,
+        flush: bool,
+        dirty: u8,
+        fence: bool,
+        narrow: bool,
+    ) -> Option<(
+        vk::PipelineStageFlags2,
+        vk::AccessFlags2,
+        vk::PipelineStageFlags2,
+        vk::AccessFlags2,
+    )> {
         use vk::AccessFlags2 as A;
         // The console's shader-cache flush on a barrier with a source scope.
         let flush_dirty = block && flush && dirty != 0;
@@ -844,7 +907,16 @@ impl Tracker {
                         } else {
                             A::MEMORY_READ | A::MEMORY_WRITE
                         };
-                        (s0, a0, S::ALL_COMMANDS, a1x, a1)
+                        let dst = if narrow
+                            && after != state::COMMON
+                            && !s1.is_empty()
+                            && !s1.contains(S::ALL_COMMANDS)
+                        {
+                            s1 | S::DRAW_INDIRECT
+                        } else {
+                            S::ALL_COMMANDS
+                        };
+                        (s0, a0, dst, a1x, a1)
                     } else {
                         (s0, a0, s1, a1, a1)
                     }
@@ -967,7 +1039,18 @@ impl Tracker {
                         } else {
                             A::MEMORY_READ | A::MEMORY_WRITE
                         };
-                        (s0, w0, S::ALL_COMMANDS, a1x, a1)
+                        let s1_title = support(sync_scope(sync_after), a1);
+                        let dst = if narrow
+                            && sync_after != barrier_sync::NONE
+                            && sync_after != barrier_sync::ALL
+                            && !s1_title.is_empty()
+                            && !s1_title.contains(S::ALL_COMMANDS)
+                        {
+                            s1_title | S::DRAW_INDIRECT
+                        } else {
+                            S::ALL_COMMANDS
+                        };
+                        (s0, w0, dst, a1x, a1)
                     } else {
                         (s0, w0, support(sync_scope(sync_after), a1), a1, a1)
                     }
@@ -3273,5 +3356,84 @@ mod tests {
                 "{b:?}"
             );
         }
+    }
+
+    #[test]
+    fn vk_cpu_console_block_narrow_keeps_release_aliasing_common_all_commands() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        use vk::PipelineStageFlags2 as S;
+        let dep_narrow = |b: ConsoleBarrier| {
+            Tracker::dependency_fenced_narrow(&[b], true, true, DIRTY_COMPUTE, true, true).unwrap()
+        };
+        let dep_wide = |b: ConsoleBarrier| {
+            Tracker::dependency_fenced_narrow(&[b], true, true, DIRTY_COMPUTE, true, false).unwrap()
+        };
+        // Release half (sync_after == NONE) stays ALL_COMMANDS.
+        let rel = ConsoleBarrier::Global {
+            sync_before: BS::COMPUTE_SHADING,
+            sync_after: BS::NONE,
+            access_before: BA::UNORDERED_ACCESS,
+            access_after: BA::NO_ACCESS,
+        };
+        assert_eq!(dep_narrow(rel).2, S::ALL_COMMANDS);
+        // Aliasing stays ALL_COMMANDS.
+        let alias = ConsoleBarrier::Aliasing {
+            before: None,
+            after: None,
+        };
+        assert_eq!(dep_narrow(alias).2, S::ALL_COMMANDS);
+        // Global sync_after == ALL stays ALL_COMMANDS.
+        let g_all = ConsoleBarrier::Global {
+            sync_before: BS::COMPUTE_SHADING,
+            sync_after: BS::ALL,
+            access_before: BA::UNORDERED_ACCESS,
+            access_after: BA::SHADER_RESOURCE,
+        };
+        assert_eq!(dep_narrow(g_all).2, S::ALL_COMMANDS);
+        // Transition to COMMON stays ALL_COMMANDS.
+        let t_common = ConsoleBarrier::Transition {
+            image: None,
+            buffer: None,
+            subresource: 0,
+            before: state::RENDER_TARGET,
+            after: state::COMMON,
+        };
+        assert_eq!(dep_narrow(t_common).2, S::ALL_COMMANDS);
+        // Explicit narrow Global (COMPUTE -> COMPUTE) narrows dst (keeps DRAW_INDIRECT).
+        let g_narrow = ConsoleBarrier::Global {
+            sync_before: BS::COMPUTE_SHADING,
+            sync_after: BS::COMPUTE_SHADING,
+            access_before: BA::UNORDERED_ACCESS,
+            access_after: BA::SHADER_RESOURCE,
+        };
+        assert_eq!(dep_wide(g_narrow).2, S::ALL_COMMANDS);
+        let d_g = dep_narrow(g_narrow).2;
+        assert!(!d_g.contains(S::ALL_COMMANDS), "{d_g:?}");
+        assert!(
+            d_g.contains(S::COMPUTE_SHADER | S::DRAW_INDIRECT),
+            "{d_g:?}"
+        );
+        // Explicit narrow Transition (RENDER_TARGET -> PIXEL_SHADER_RESOURCE) narrows dst.
+        let t_narrow = ConsoleBarrier::Transition {
+            image: None,
+            buffer: None,
+            subresource: 0,
+            before: state::RENDER_TARGET,
+            after: state::PIXEL_SHADER_RESOURCE,
+        };
+        assert_eq!(dep_wide(t_narrow).2, S::ALL_COMMANDS);
+        let d_t = dep_narrow(t_narrow).2;
+        assert!(!d_t.contains(S::ALL_COMMANDS), "{d_t:?}");
+        assert!(
+            d_t.contains(S::FRAGMENT_SHADER | S::DRAW_INDIRECT),
+            "{d_t:?}"
+        );
+        // Console flush (src SHADER_WRITE) is still preserved.
+        assert!(
+            dep_narrow(g_narrow)
+                .1
+                .contains(vk::AccessFlags2::SHADER_WRITE)
+        );
     }
 }

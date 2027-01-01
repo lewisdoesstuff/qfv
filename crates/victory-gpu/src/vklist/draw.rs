@@ -80,6 +80,7 @@ impl Side {
         let bound = std::mem::take(&mut self.targets.e5);
         let b: &'static Backend = self.b;
         let dev = &b.dev;
+        self.flush_deferred_keep_held();
         if let Some(rec) = self.recorder() {
             rec.external_foreign(|cb| e5_targets::record_before(dev, cb, &bound));
             self.draw_counted(draw);

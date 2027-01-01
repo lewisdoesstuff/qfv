@@ -322,7 +322,7 @@ fn run_keep(
         super::alias_read_note(alias, holds, two.resource);
     }
     let imgs = [one.snap.image, two.snap.image];
-    rec.external(|cb| {
+    rec.external_rt(|cb| {
         vk_mist::record_keep(&b.dev, cb, &mist, imgs);
     })?;
 

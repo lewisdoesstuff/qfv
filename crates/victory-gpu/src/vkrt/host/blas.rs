@@ -295,7 +295,7 @@ impl VkRtManager {
         let mut new_entries: Vec<(u64, Entry)> = Vec::new();
         let mut compact_cands: Vec<(u64, Arc<Owned>, vk::AccelerationStructureKHR)> = Vec::new();
         const COMPACT_MIN_BYTES: u64 = 16 * 1024;
-        let do_compact = rt::compact_on();
+        let do_compact = upkeep::allow_compact(&self.b.dev);
         for (out, ((b, named), p)) in outs.into_iter().zip(to_build) {
             let Some(BlasOut { made, refit }) = out else {
                 lost.push((b, p.shape));

@@ -28,6 +28,50 @@ pub(super) fn on() -> bool {
     crate::toggled!("VICTORY_VK_RT_UPKEEP", on)
 }
 
+/// `VICTORY_VK_RT_PRESSURE_GATE` (default ON; `=0` off): when VRAM pressure is
+/// `Normal` AND total live BLAS footprint is under 512 MiB, skip inline
+/// compaction queries/copies and defrag clones. Explicit
+/// `VICTORY_VK_RT_COMPACT=1` or `VICTORY_VK_RT_DEFRAG=1` overrides this gate.
+pub(super) fn pressure_gate_on() -> bool {
+    crate::toggled!("VICTORY_VK_RT_PRESSURE_GATE", on)
+}
+
+const PRESSURE_GATE_BLAS_BYTES: u64 = 512 << 20;
+
+fn blas_used_bytes(dev: &victory_vk::device::Device) -> u64 {
+    victory_vk::rt::slab_fills(dev).iter().map(|s| s.used).sum()
+}
+
+pub(super) fn allow_compact(dev: &victory_vk::device::Device) -> bool {
+    if !victory_vk::rt::compact_on() {
+        return false;
+    }
+    if !pressure_gate_on() {
+        return true;
+    }
+    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FORCE.get_or_init(|| std::env::var("VICTORY_VK_RT_COMPACT").as_deref() == Ok("1")) {
+        return true;
+    }
+    victory_vk::mem::vram_pressure() != VramPressure::Normal
+        || blas_used_bytes(dev) >= PRESSURE_GATE_BLAS_BYTES
+}
+
+pub(super) fn allow_defrag(dev: &victory_vk::device::Device) -> bool {
+    if !victory_vk::rt::defrag_on() {
+        return false;
+    }
+    if !pressure_gate_on() {
+        return true;
+    }
+    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FORCE.get_or_init(|| std::env::var("VICTORY_VK_RT_DEFRAG").as_deref() == Ok("1")) {
+        return true;
+    }
+    victory_vk::mem::vram_pressure() != VramPressure::Normal
+        || blas_used_bytes(dev) >= PRESSURE_GATE_BLAS_BYTES
+}
+
 /// This many new BLASes in a frame, or triangles in them, make it a busy one.
 const BUSY_BUILDS: u64 = 16;
 const BUSY_TRIANGLES: u64 = 128 << 10;

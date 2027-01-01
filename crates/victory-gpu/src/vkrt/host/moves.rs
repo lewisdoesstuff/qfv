@@ -231,7 +231,7 @@ impl VkRtManager {
     pub(super) fn defrag_due(&self, now: u64) -> bool {
         let last = self.last_defrag_frame.load(Ordering::Relaxed);
         let least = (rt::defrag_base().every / rt::BURST).max(1);
-        rt::defrag_on() && now.saturating_sub(last) >= least
+        upkeep::allow_defrag(&self.b.dev) && now.saturating_sub(last) >= least
     }
 
     /// The kept remap table pins every BLAS it ever named since it was last

@@ -168,6 +168,16 @@ impl Side {
         self.held_clear = held;
     }
 
+    /// Flushes only pending twin copies (leaves `rt_pending` and `held_clear`
+    /// untouched): for pure state-setting calls that do not record GPU work.
+    #[inline]
+    pub(super) fn flush_twins_keep_held(&mut self) {
+        if self.twin_pending.is_empty() && self.twin_fresh.is_empty() {
+            return;
+        }
+        self.flush_twins();
+    }
+
     /// Wave 17A: the pending structure builds ([`Side::record_rt_op`]) as
     /// one batch.
     pub(super) fn flush_rt(&mut self) {

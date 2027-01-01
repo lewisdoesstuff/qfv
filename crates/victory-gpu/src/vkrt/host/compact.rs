@@ -140,7 +140,7 @@ impl VkRtManager {
             copies: COMPACT_PER_OP,
             bytes: u64::MAX,
         });
-        if !rt::compact_on() {
+        if !upkeep::allow_compact(&self.b.dev) {
             return false;
         }
         let now = crate::frame::current();

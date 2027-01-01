@@ -85,11 +85,11 @@ impl Side {
         );
     }
 
-    /// The recorder, while the recording is open (Wave 17A: what the
-    /// recording deferred goes in first, [`Side::flush_deferred`]).
+    /// The recorder, while the recording is open (pure state setters only
+    /// flush twin copies; `rt_pending` and `held_clear` stay deferred until
+    /// actual GPU work).
     pub(super) fn recorder(&mut self) -> Option<&mut Recorder> {
-        // State alone: a held clear waits for a call that records work.
-        self.flush_deferred_keep_held();
+        self.flush_twins_keep_held();
         match &mut self.phase {
             Phase::Open(rec) => Some(rec.as_mut()),
             _ => None,
@@ -249,8 +249,9 @@ impl Side {
     /// (`Skip::UnrenderableTarget`).
     pub(crate) fn set_targets(&mut self, handles: &[u64], depth: u64) {
         self.res_flush();
-        // Wave 17A: a twin's writes go back before its texture may be bound.
-        self.flush_deferred_keep_held();
+        // Wave 17A: a twin's writes go back before its texture may be bound;
+        // `rt_pending` waits for actual GPU work.
+        self.flush_twins_keep_held();
         let b = self.b;
         // The set before this one stays bound until this one is whole; both
         // lists keep their room from call to call.

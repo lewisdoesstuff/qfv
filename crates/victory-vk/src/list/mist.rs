@@ -411,7 +411,7 @@ fn to_general(b: &Backend, images: &[vk::Image]) -> Result<(), &'static str> {
             vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(S::NONE)
                 .src_access_mask(A::NONE)
-                .dst_stage_mask(S::ALL_COMMANDS)
+                .dst_stage_mask(S::TRANSFER | S::COMPUTE_SHADER)
                 .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::GENERAL)
@@ -451,14 +451,16 @@ pub fn record_keep(dev: &Device, cb: vk::CommandBuffer, mist: &MistImages, light
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
     let pre = [vk::MemoryBarrier2::default()
-        .src_stage_mask(S::ALL_COMMANDS)
+        .src_stage_mask(
+            S::COLOR_ATTACHMENT_OUTPUT | S::FRAGMENT_SHADER | S::COMPUTE_SHADER | S::TRANSFER,
+        )
         .src_access_mask(A::MEMORY_WRITE)
         .dst_stage_mask(S::TRANSFER)
         .dst_access_mask(A::TRANSFER_READ | A::TRANSFER_WRITE)];
     let post = [vk::MemoryBarrier2::default()
         .src_stage_mask(S::TRANSFER)
         .src_access_mask(A::TRANSFER_WRITE)
-        .dst_stage_mask(S::ALL_COMMANDS)
+        .dst_stage_mask(S::COMPUTE_SHADER | S::FRAGMENT_SHADER | S::TRANSFER)
         .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
     let layer = vk::ImageSubresourceLayers::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -574,7 +576,9 @@ pub fn record_even(
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
     let pre_dispatch = [vk::MemoryBarrier2::default()
-        .src_stage_mask(S::ALL_COMMANDS)
+        .src_stage_mask(
+            S::COLOR_ATTACHMENT_OUTPUT | S::FRAGMENT_SHADER | S::COMPUTE_SHADER | S::TRANSFER,
+        )
         .src_access_mask(A::MEMORY_WRITE)
         .dst_stage_mask(S::COMPUTE_SHADER)
         .dst_access_mask(A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_WRITE)];

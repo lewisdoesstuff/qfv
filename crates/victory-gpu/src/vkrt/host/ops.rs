@@ -139,7 +139,7 @@ impl VkRtManager {
                     b.record(dev, cb);
                     card_stamp(dev, cb, "blas", take_blas_counts());
                 }
-                if !deferred_compact.is_empty() {
+                if !deferred_compact.is_empty() && upkeep::allow_compact(&self.b.dev) {
                     self.flush_compact_queries(cb, scratch, keep, deferred_compact);
                 }
                 if upkeep {
@@ -349,7 +349,7 @@ pub(crate) fn record(
     if *keep.last_mark.lock().unwrap_or_else(|e| e.into_inner()) == Some(rec.work_mark()) {
         rt10(R_OPS_ADJ, 1);
     }
-    let done = rec.external(|cb| m.execute_op(snap, cb, keep, op));
+    let done = rec.external_rt(|cb| m.execute_op(snap, cb, keep, op));
     rt10(R_OPS, 1);
     rt10(R_OPS_NS, t0.elapsed().as_nanos() as u64);
     let Some(done) = done else {

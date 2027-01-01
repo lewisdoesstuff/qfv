@@ -394,6 +394,25 @@ const READS: A = A::from_raw(
         | A::ACCELERATION_STRUCTURE_READ_KHR.as_raw(),
 );
 
+/// W4 drop (`VICTORY_VK_W4_DROP`, on unless `0` / `off`): when
+/// `!stages.unknown && idle.droppable`, actually skip emitting the barrier
+/// (and avoid ending the render pass for it in `barrier_scoped`). Read once.
+#[inline]
+pub(crate) fn w4_drop_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::env_on("VICTORY_VK_W4_DROP");
+        if !cfg!(test) {
+            tracing::info!(
+                on,
+                "vk VICTORY_VK_W4_DROP (drop barriers proven covered by the previous emitted barrier)"
+            );
+        }
+        on
+    })
+}
+
 /// H27A's part of [`super::barrier_opt_on`] (`VICTORY_VK_BARRIER_OPT_GFX`,
 /// on unless `0` / `off`): graphics stages dropped from any barrier's
 /// source after a cover, not only from `ALL_COMMANDS` ones. Read once.
@@ -703,5 +722,43 @@ mod tests {
             assert!(!sa.intersects(G_ONLY_ACCESS), "{want:?} -> {b:?}");
         }
         assert!(narrowed > 10, "{narrowed}");
+    }
+
+    #[test]
+    fn vk_cpu_w4_droppable_requires_full_coverage_and_no_unexplained_work() {
+        let mut p = IdleProbe::default();
+        p.reset(0);
+        let prev = (
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            S::COMPUTE_SHADER | S::ALL_TRANSFER,
+            A::MEMORY_READ | A::MEMORY_WRITE,
+        );
+        p.emitted(prev, 1);
+        let covered = (
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            S::COMPUTE_SHADER,
+            A::SHADER_READ,
+        );
+        // No work at all since prev -> droppable.
+        assert!(p.judge(covered, 1).droppable);
+        // Transfer work only -> src_idle & droppable for compute-src barrier.
+        p.note(W_X);
+        assert!(p.judge(covered, 2).src_idle);
+        assert!(p.judge(covered, 2).droppable);
+        // A broader destination (FRAGMENT_SHADER) is NOT covered by prev -> not droppable.
+        let wider_dst = (
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            S::FRAGMENT_SHADER,
+            A::SHADER_READ,
+        );
+        assert!(p.judge(wider_dst, 2).src_idle);
+        assert!(!p.judge(wider_dst, 2).droppable);
+        // Compute work ran -> not src_idle, not droppable.
+        p.note(W_C);
+        assert!(!p.judge(covered, 3).src_idle);
+        assert!(!p.judge(covered, 3).droppable);
     }
 }

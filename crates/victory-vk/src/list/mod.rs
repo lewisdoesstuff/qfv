@@ -4063,7 +4063,16 @@ impl Recorder {
             open_queries: 0,
             pending_barrier: None,
             pending_src: 0,
-            stages: StageTrack::START,
+            stages: if compute_only {
+                StageTrack {
+                    unknown: true,
+                    gfx: false,
+                    g_writes: vk::AccessFlags2::NONE,
+                    cover_ds: vk::PipelineStageFlags2::NONE,
+                }
+            } else {
+                StageTrack::START
+            },
             owed: indirect_vis::Owed::start(),
             read_next: false,
             pass_first: 0,
@@ -4557,14 +4566,33 @@ impl Recorder {
         };
         let src = std::mem::take(&mut self.pending_src);
         debug_assert!(!self.pass_open, "flush_barrier called inside an open pass");
+        let saved_stages = self.stages;
         let (dep, narrowed) = self.stages.emit(barrier_opt_on(), want);
-        self.count_narrow(narrowed);
-        let (ss, sa, ds, da) = self.exact(dep);
+        let saved_owed = self.owed;
+        let (ss, sa, mut ds, da) = self.exact(dep);
+        if self.compute_only && crate::sync::console_block_narrow_on() {
+            const COMPUTE_QUEUE_DST: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
+                NON_GFX_STAGES.as_raw()
+                    | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw(),
+            );
+            let all = ds.contains(vk::PipelineStageFlags2::ALL_COMMANDS);
+            ds = (ds & !vk::PipelineStageFlags2::ALL_COMMANDS & !stage_track::G_ONLY)
+                | if all {
+                    COMPUTE_QUEUE_DST
+                } else {
+                    vk::PipelineStageFlags2::NONE
+                };
+            if ds.is_empty() {
+                ds = COMPUTE_QUEUE_DST;
+            }
+        }
         if value_barrier_opt_on()
             && let Some((prev, mark)) = self.last_emitted_barrier
             && mark == self.work_mark()
             && stage_track::covers(prev, (ss, sa, ds, da))
         {
+            self.stages = saved_stages;
+            self.owed = saved_owed;
             self.counts.drain[DC_W4_DROPPABLE] += 1;
             chain_trace::note(|| {
                 format!(
@@ -4584,6 +4612,19 @@ impl Recorder {
                 self.counts.drain[i] += 1;
             }
         }
+        if stage_track::w4_drop_on() && !saved_stages.unknown && idle.droppable {
+            self.stages = saved_stages;
+            self.owed = saved_owed;
+            self.counts.drain[DC_DROPPED] += 1;
+            chain_trace::note(|| {
+                format!(
+                    "DROP w4-droppable barrier cb={:?} src={ss:?}/{sa:?} dst={ds:?}/{da:?}",
+                    self.cb
+                )
+            });
+            return;
+        }
+        self.count_narrow(narrowed);
         chain_trace::note(|| {
             format!(
                 "EMIT barrier cb={:?} src={ss:?}/{sa:?} dst={ds:?}/{da:?} narrowed={narrowed:?} (wanted {want:?}) from={src:#x}",
@@ -6163,6 +6204,10 @@ impl Recorder {
             chain_trace::note(|| format!("indirect {kind:?} max {max_count} (direct)"));
         }
         self.seg_work += 1;
+        self.w4.note(match kind {
+            Indirect::Dispatch | Indirect::DispatchSingle => stage_track::W_C,
+            Indirect::Draw | Indirect::DrawIndexed | Indirect::DispatchMesh => stage_track::W_G,
+        });
         // T2.6b: arguments may come from a value write just before (the
         // console's command processor runs both in order).
         if !self.deferred_values.is_empty() {
@@ -6272,6 +6317,10 @@ impl Recorder {
         }
         chain_trace::note(|| format!("indirect {kind:?} max {max_count}"));
         self.seg_work += 1;
+        self.w4.note(match kind {
+            Indirect::Dispatch | Indirect::DispatchSingle => stage_track::W_C,
+            Indirect::Draw | Indirect::DrawIndexed | Indirect::DispatchMesh => stage_track::W_G,
+        });
         // T2.6b: as in `indirect_direct`.
         self.flush_values(FlushWhy::Indirect);
         let mesh = if kind == Indirect::DispatchMesh {
@@ -7049,6 +7098,7 @@ impl Recorder {
         self.end_pass(PassEnd::Copy);
         self.flush_barrier();
         self.seg_work += 1;
+        self.w4.note(stage_track::W_C);
         let groups = pairs.div_ceil(64).max(1);
         let (x, y) = (groups.min(65_535), groups.div_ceil(65_535));
         let mut push = [0u8; DEPTH24_PUSH as usize];
@@ -7184,7 +7234,42 @@ impl Recorder {
         let keep_values =
             textures_only && barrier_narrow_on() && !(flush && Tracker::has_source(b));
         // A read-to-read barrier records nothing: the pass stays open.
-        if let Some((ss, sa, ds, da)) = dep {
+        if let Some((ss, sa, mut ds, da)) = dep {
+            if crate::sync::console_block_narrow_on()
+                && !self.stages.unknown
+                && !self.stages.gfx
+                && ds.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+                && !b.is_empty()
+                && b.iter().all(|x| matches!(x, ConsoleBarrier::Uav { .. }))
+            {
+                ds = vk::PipelineStageFlags2::COMPUTE_SHADER
+                    | vk::PipelineStageFlags2::ALL_TRANSFER
+                    | vk::PipelineStageFlags2::DRAW_INDIRECT;
+            }
+            let values_ok = self.deferred_values.is_empty() || keep_values;
+            if stage_track::w4_drop_on()
+                && !self.stages.unknown
+                && self.pending_barrier.is_none()
+                && values_ok
+            {
+                let mut st = self.stages;
+                let (emit_dep, _) = st.emit(barrier_opt_on(), (ss, sa, ds, da));
+                let mut owed = self.owed;
+                let actual = owed.barrier(
+                    indirect_vis::on(),
+                    emit_dep,
+                    self.read_next,
+                    self.read_feats,
+                );
+                if self.w4.judge(actual, self.seg_work).droppable {
+                    self.counts.drain[DC_W4_DROPPABLE] += 1;
+                    self.counts.drain[DC_DROPPED] += 1;
+                    chain_trace::note(|| {
+                        format!("DROP w4-droppable title barrier before pass end: {actual:?}")
+                    });
+                    return;
+                }
+            }
             self.end_pass(PassEnd::Barrier);
             self.queue_barrier(ss, sa, ds, da);
             self.pending_src |= SRC_TITLE;
@@ -7414,6 +7499,7 @@ impl Recorder {
         unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
         self.card_step();
         self.seg_work += 1;
+        self.w4.emitted((ss, sa, ds, da), self.seg_work);
         self.stages = StageTrack::COVERED;
         self.shader_dirty = 0;
         self.last_emitted_barrier = None;
@@ -7667,6 +7753,21 @@ impl Recorder {
     }
 
     pub fn external<R>(&mut self, f: impl FnOnce(vk::CommandBuffer) -> R) -> Option<R> {
+        self.external_inner(true, f)
+    }
+
+    /// [`Self::external`] for callers that only execute `AS_BUILD | COMPUTE |
+    /// TRANSFER` work and emit their own closing barrier (such as `vkrt` and
+    /// `mist`): does NOT poison [`StageTrack`] with `unknown_work()`.
+    pub fn external_rt<R>(&mut self, f: impl FnOnce(vk::CommandBuffer) -> R) -> Option<R> {
+        self.external_inner(false, f)
+    }
+
+    fn external_inner<R>(
+        &mut self,
+        poison: bool,
+        f: impl FnOnce(vk::CommandBuffer) -> R,
+    ) -> Option<R> {
         if self.fail.is_some() {
             return None;
         }
@@ -7690,10 +7791,17 @@ impl Recorder {
         self.card_mark(card_time::RT);
         let out = f(self.cb);
         self.seg_work += 1;
+        self.w4.note(if poison {
+            stage_track::W_ALL
+        } else {
+            stage_track::W_C | stage_track::W_X
+        });
         self.card_mark(card_time::OWN_AFTER_RT);
-        // `f`'s stages are not known (structure builds): later barriers wait
-        // for everything until one covers it.
-        self.stages.unknown_work();
+        if poison {
+            // `f`'s stages are not known: later barriers wait for everything
+            // until one covers it.
+            self.stages.unknown_work();
+        }
         // `vkrt::execute_op` emits its own `rt::barrier` / `refresh_slots`
         // barrier at the end of BLAS/TLAS builds, so no redundant full-GPU
         // `ALL_COMMANDS -> ALL_COMMANDS` stall is needed here.
@@ -7867,6 +7975,12 @@ impl Recorder {
             return;
         }
         self.seg_work += 1;
+        self.w4
+            .note(if heap.kind == crate::query::QueryKind::Timestamp {
+                stage_track::W_X
+            } else {
+                stage_track::W_G
+            });
         // A pass can't be broken while a query is open: what a later
         // indirect draw in it would need is paid now.
         self.reads_indirect();
@@ -7893,6 +8007,12 @@ impl Recorder {
     pub fn query_end(&mut self, heap: &crate::query::QueryHeap, index: u32) {
         live!(self);
         self.seg_work += 1;
+        self.w4
+            .note(if heap.kind == crate::query::QueryKind::Timestamp {
+                stage_track::W_X
+            } else {
+                stage_track::W_G
+            });
         debug_assert!(self.open_queries > 0, "query_end without query_begin");
         // SAFETY: recording; the query was begun on this command buffer.
         unsafe { self.dev.cmd_end_query(self.cb, heap.pool, index) };
