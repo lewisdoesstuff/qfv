@@ -39,6 +39,37 @@ fn enabled_switches_default_on_and_disable_individually() {
     let all_on = Enabled::from_lookup(|_| None).unwrap();
     assert!(all_on.key_scan);
     assert!(all_on.wc_bar_copy);
+    assert!(all_on.dot_search);
+    assert!(all_on.biquad_iir);
+    assert!(all_on.audio_iir);
+    assert!(all_on.rt_prefetch);
+    assert!(all_on.refresh_prefetch);
+
+    for (var, check) in [
+        (
+            "VICTORY_PENG_DOT_SEARCH",
+            (|e: &Enabled| !e.dot_search && e.biquad_iir) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_BIQUAD_IIR",
+            (|e: &Enabled| !e.biquad_iir && e.audio_iir) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_AUDIO_IIR",
+            (|e: &Enabled| !e.audio_iir && e.rt_prefetch) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_RT_PREFETCH",
+            (|e: &Enabled| !e.rt_prefetch && e.refresh_prefetch) as fn(&Enabled) -> bool,
+        ),
+        (
+            "VICTORY_PENG_REFRESH_PREFETCH",
+            (|e: &Enabled| !e.refresh_prefetch && e.dot_search) as fn(&Enabled) -> bool,
+        ),
+    ] {
+        let e = Enabled::from_lookup(|k| (k == var).then(|| "0".into())).unwrap();
+        assert!(check(&e), "env var {var}=0 did not isolate its flag");
+    }
     assert!(all_on.list_prefetch);
     assert!(all_on.stream);
 
@@ -317,6 +348,94 @@ fn every_peng_cpu_site_matches_retail_title() {
                 patch::check_bytes(base, size, site.ctx_rva, site.ctx_bytes)
                     .unwrap_or_else(|e| panic!("wc_bar_copy {}: {e}", site.name));
             }
+
+            // Wave C title-binary CPU patches (BLAKE3 + entry/site byte verification)
+            patch::check_blake3(
+                base,
+                size,
+                dot_search::FN_START,
+                dot_search::FN_END,
+                dot_search::FN_BLAKE3,
+            )
+            .expect("dot_search blake3");
+            patch::check_bytes(base, size, dot_search::FN_START, &dot_search::FN_ENTRY)
+                .expect("dot_search entry");
+
+            patch::check_blake3(
+                base,
+                size,
+                biquad_iir::FN_START,
+                biquad_iir::FN_END,
+                biquad_iir::FN_BLAKE3,
+            )
+            .expect("biquad_iir blake3");
+            patch::check_bytes(base, size, biquad_iir::FN_START, &biquad_iir::FN_ENTRY)
+                .expect("biquad_iir entry");
+
+            patch::check_blake3(
+                base,
+                size,
+                audio_iir::FN_START,
+                audio_iir::FN_END,
+                audio_iir::FN_BLAKE3,
+            )
+            .expect("audio_iir fn blake3");
+            patch::check_blake3(
+                base,
+                size,
+                audio_iir::LOOP_RVA,
+                audio_iir::RESUME_RVA,
+                audio_iir::LOOP_BLAKE3,
+            )
+            .expect("audio_iir loop blake3");
+            patch::check_bytes(base, size, audio_iir::LOOP_RVA, &audio_iir::LOOP_ENTRY)
+                .expect("audio_iir loop entry");
+
+            patch::check_blake3(
+                base,
+                size,
+                rt_prefetch::RT_FN_START,
+                rt_prefetch::RT_FN_END,
+                rt_prefetch::RT_FN_BLAKE3,
+            )
+            .expect("rt_prefetch fn blake3");
+            patch::check_bytes(
+                base,
+                size,
+                rt_prefetch::RT_SITE_RVA,
+                &rt_prefetch::RT_SITE_BYTES,
+            )
+            .expect("rt_prefetch site");
+            patch::check_bytes(
+                base,
+                size,
+                rt_prefetch::RT_CHECK_RVA,
+                &rt_prefetch::RT_CHECK_BYTES,
+            )
+            .expect("rt_prefetch check");
+
+            patch::check_blake3(
+                base,
+                size,
+                rt_prefetch::RS_FN_START,
+                rt_prefetch::RS_FN_END,
+                rt_prefetch::RS_FN_BLAKE3,
+            )
+            .expect("refresh_prefetch fn blake3");
+            patch::check_bytes(
+                base,
+                size,
+                rt_prefetch::RS_ENTRY_RVA,
+                &rt_prefetch::RS_ENTRY_BYTES,
+            )
+            .expect("refresh_prefetch entry");
+            patch::check_bytes(
+                base,
+                size,
+                rt_prefetch::RS_CALL_RVA,
+                &rt_prefetch::RS_CALL_BYTES,
+            )
+            .expect("refresh_prefetch call");
         }
     }
 }

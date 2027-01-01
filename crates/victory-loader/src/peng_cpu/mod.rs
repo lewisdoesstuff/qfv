@@ -41,12 +41,26 @@
 //!   `0x4F42240` out.
 //! - `VICTORY_PENG_WC_BAR_COPY=0` leaves the AVX2 `vmovntdqa` streaming-load
 //!   `memcpy` replacement for the 5 PCIe-BAR WC readback sites out.
+//! - `VICTORY_PENG_DOT_SEARCH=0` leaves the transpose-free AVX2/FMA replacement
+//!   for `0x04DA09D0` out.
+//! - `VICTORY_PENG_BIQUAD_IIR=0` leaves the pipelined 2-lane FMA cascaded
+//!   biquad IIR replacement for `0x04DCCDD0` out.
+//! - `VICTORY_PENG_AUDIO_IIR=0` leaves the in-lane 128-bit FMA inner-loop
+//!   replacement for `0x04DCDF00` (`0x04DCD7D0`) out.
+//! - `VICTORY_PENG_RT_PREFETCH=0` leaves the render-thread draw-loop
+//!   `prefetcht0` patch at `0x04EBD743` (`0x04EBD630`) out.
+//! - `VICTORY_PENG_REFRESH_PREFETCH=0` leaves the `refresh_small` entry and
+//!   double-deref `prefetcht0` patch at `0x00033CD0`/`0x00033DB0` out.
 //!
 //! Existing `spin_fixes` (`+0x4B40` TTAS lock, `+0x4D9_DA60` MPMC pop pause) live
 //! in `crate::spin_fixes` and are NOT duplicated here.
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod aabb_prefetch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod audio_iir;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod biquad_iir;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod branchless_dist;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -57,6 +71,8 @@ pub mod comp_find;
 pub mod dead_ymm_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod dependencies;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod dot_search;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod entity_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -74,6 +90,8 @@ pub mod key_scan;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod list_prefetch;
 pub mod patch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod rt_prefetch;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod simulation;
 pub mod stream;
@@ -127,6 +145,11 @@ pub struct Enabled {
     pub list_prefetch: bool,
     pub key_scan: bool,
     pub wc_bar_copy: bool,
+    pub dot_search: bool,
+    pub biquad_iir: bool,
+    pub audio_iir: bool,
+    pub rt_prefetch: bool,
+    pub refresh_prefetch: bool,
 }
 
 impl Enabled {
@@ -166,6 +189,11 @@ impl Enabled {
             list_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_LIST_PREFETCH", true),
             key_scan: switch_on_lookup(&lookup, "VICTORY_PENG_KEY_SCAN", true),
             wc_bar_copy: switch_on_lookup(&lookup, "VICTORY_PENG_WC_BAR_COPY", true),
+            dot_search: switch_on_lookup(&lookup, "VICTORY_PENG_DOT_SEARCH", true),
+            biquad_iir: switch_on_lookup(&lookup, "VICTORY_PENG_BIQUAD_IIR", true),
+            audio_iir: switch_on_lookup(&lookup, "VICTORY_PENG_AUDIO_IIR", true),
+            rt_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_RT_PREFETCH", true),
+            refresh_prefetch: switch_on_lookup(&lookup, "VICTORY_PENG_REFRESH_PREFETCH", true),
         })
     }
 }
@@ -383,6 +411,51 @@ pub unsafe fn install_asked(base: usize, size: usize, hash: &str) {
                 Err(why) => {
                     tracing::warn!(why, "peng_cpu wc_bar_copy: skipped");
                     skipped.push("wc_bar_copy");
+                }
+            }
+        }
+        if enabled.dot_search {
+            match dot_search::install(base, size, &mut arena) {
+                Ok(()) => installed.push("dot_search"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu dot_search: skipped");
+                    skipped.push("dot_search");
+                }
+            }
+        }
+        if enabled.biquad_iir {
+            match biquad_iir::install(base, size, &mut arena) {
+                Ok(()) => installed.push("biquad_iir"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu biquad_iir: skipped");
+                    skipped.push("biquad_iir");
+                }
+            }
+        }
+        if enabled.audio_iir {
+            match audio_iir::install(base, size, &mut arena) {
+                Ok(()) => installed.push("audio_iir"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu audio_iir: skipped");
+                    skipped.push("audio_iir");
+                }
+            }
+        }
+        if enabled.rt_prefetch {
+            match rt_prefetch::install_rt_draw(base, size, &mut arena) {
+                Ok(()) => installed.push("rt_prefetch"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu rt_prefetch: skipped");
+                    skipped.push("rt_prefetch");
+                }
+            }
+        }
+        if enabled.refresh_prefetch {
+            match rt_prefetch::install_refresh_small(base, size, &mut arena) {
+                Ok(()) => installed.push("refresh_prefetch"),
+                Err(why) => {
+                    tracing::warn!(why, "peng_cpu refresh_prefetch: skipped");
+                    skipped.push("refresh_prefetch");
                 }
             }
         }
