@@ -284,6 +284,7 @@ mod os {
     /// Lets the cursor go now, from any thread (the title is ending).
     pub(in super::super) fn release_now() {
         if CAPTURED.swap(false, Relaxed) {
+            super::super::super::mouselook::set_captured(false);
             // SAFETY: plain calls; a null rectangle frees the cursor.
             unsafe { wm::ClipCursor(std::ptr::null()) };
             victory_gpu::window_mode::set_cursor_hidden(false);
@@ -394,14 +395,25 @@ mod os {
                 let m = unsafe { raw.data.mouse };
                 // Relative counts only (a tablet's absolute ones are not look).
                 if m.usFlags & windows_sys::Win32::UI::Input::MOUSE_MOVE_ABSOLUTE == 0 {
-                    RAW_DX.fetch_add(m.lLastX, Relaxed);
-                    RAW_DY.fetch_add(m.lLastY, Relaxed);
+                    let lx = m.lLastX;
+                    let ly = m.lLastY;
+                    RAW_DX.fetch_add(lx, Relaxed);
+                    RAW_DY.fetch_add(ly, Relaxed);
+                    // Deliberate mouse motion (>= 48 raw counts) switches active
+                    // device back to KB/M without desk vibration stealing focus.
+                    static MOTION_SUM: AtomicI32 = AtomicI32::new(0);
+                    let step = lx.abs().saturating_add(ly.abs());
+                    if step > 0 && MOTION_SUM.fetch_add(step, Relaxed) + step >= 48 {
+                        MOTION_SUM.store(0, Relaxed);
+                        victory_core::pad::note_keyboard_mouse();
+                    }
                 }
                 // SAFETY: the button half of the union, as the system fills it.
                 let flags = unsafe { m.Anonymous.Anonymous.usButtonFlags };
                 if flags != 0 {
                     let held = RAW_BUTTONS.load(Relaxed);
                     RAW_BUTTONS.store(fold_buttons(held, flags), Relaxed);
+                    victory_core::pad::note_keyboard_mouse();
                 }
                 if flags & RI_MOUSE_WHEEL != 0 {
                     // SAFETY: the button half of the union, as above; the
@@ -655,7 +667,15 @@ mod os {
                     .last
                     .replace(now)
                     .map_or(0.001, |t| now.duration_since(t).as_secs_f32());
-                let stick = look_stick(&mut self.filter, dx, dy, dt, sens(), invert_y());
+                let direct = super::super::super::mouselook::hook_installed()
+                    && super::super::super::mouselook::enabled()
+                    && !victory_gpu::bench::on();
+                let stick = if direct {
+                    super::super::super::mouselook::feed_raw_delta(dx, dy);
+                    super::super::super::mouselook::take_wheel_stick().unwrap_or((0.0, 0.0))
+                } else {
+                    look_stick(&mut self.filter, dx, dy, dt, sens(), invert_y())
+                };
                 let notches = RAW_WHEEL.swap(0, Relaxed);
                 if notches != 0 {
                     self.wheel.scroll(notches);
@@ -695,6 +715,7 @@ mod os {
             // a trigger pull.
             RAW_BUTTONS.store(0, Relaxed);
             CAPTURED.store(true, Relaxed);
+            super::super::super::mouselook::set_captured(true);
             pin(c);
             victory_gpu::window_mode::set_cursor_hidden(true);
             *self = Capture {
@@ -712,6 +733,7 @@ mod os {
 
         fn release(&mut self, why: &str) {
             CAPTURED.store(false, Relaxed);
+            super::super::super::mouselook::set_captured(false);
             register(1, 2, RIDEV_REMOVE, std::ptr::null_mut());
             // SAFETY: a null rectangle frees the cursor.
             unsafe { wm::ClipCursor(std::ptr::null()) };

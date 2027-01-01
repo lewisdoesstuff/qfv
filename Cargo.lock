@@ -776,6 +776,7 @@ name = "victory-game"
 version = "0.0.0"
 dependencies = [
  "memchr",
+ "victory-core",
  "victory-formats",
  "zlib-rs",
 ]
@@ -812,6 +813,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "twox-hash",
+ "victory-core",
  "victory-formats",
  "victory-game",
  "victory-gpu",

@@ -120,6 +120,7 @@ const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
 /// `bindings.ini`: customizable mouse and keyboard controls (optional).
+pub mod menumouse;
 #[path = "mnk.rs"]
 mod mnk;
 mod mouse;
@@ -866,6 +867,14 @@ impl State {
             bench_overlay(&mut pad, route);
             Value::Pad(pad)
         });
+        let wheel_lb = if let Some(pad) = pads.iter().flatten().next() {
+            (pad.buttons & LEFT_SHOULDER) != 0
+        } else if let Some(Value::Pad(pad)) = &fallback {
+            (pad.buttons & LEFT_SHOULDER) != 0
+        } else {
+            false
+        };
+        super::mouselook::set_wheel_held(wheel_lb && route.is_none());
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1569,6 +1578,8 @@ mod host {
         scans: [u32; 256],
         /// A real pad was used this poll (mouse look hands back to it).
         pad_used: bool,
+        /// Previous per-slot reduced pad state for edge-triggered device switching.
+        prev_pad_use: [victory_core::pad::PadUse; PADS],
         look: super::mouse::Capture,
     }
 
@@ -1585,6 +1596,7 @@ mod host {
                 taps: super::TapLatch::default(),
                 scans: [0; 256],
                 pad_used: false,
+                prev_pad_use: [victory_core::pad::PadUse::default(); PADS],
                 look: Default::default(),
             }
         }
@@ -1686,6 +1698,32 @@ mod host {
                 *free = Some(stadia);
             }
             self.pad_used = self.pads.iter().flatten().any(super::mouse::deliberate);
+            // Update active input device & pad family on deliberate new pad activity.
+            for (slot, pad) in self.pads.iter().enumerate() {
+                let now = match pad {
+                    Some(p) => victory_core::pad::PadUse {
+                        buttons: p.buttons,
+                        triggers: (p.left_trigger, p.right_trigger),
+                        left: (p.left_x, p.left_y),
+                        right: (p.right_x, p.right_y),
+                    },
+                    None => victory_core::pad::PadUse::default(),
+                };
+                if victory_core::pad::pad_became_active(self.prev_pad_use[slot], now) {
+                    let family = if let Some(id) = self.hid_slots[slot] {
+                        // HID slots occupied by PlayStation pads vs generic HID pads.
+                        if id & super::generic::ID == 0 {
+                            victory_core::pad::PadFamily::PlayStation
+                        } else {
+                            victory_core::pad::PadFamily::Xbox
+                        }
+                    } else {
+                        victory_core::pad::PadFamily::Xbox
+                    };
+                    victory_core::pad::note_gamepad_family(family);
+                }
+                self.prev_pad_use[slot] = now;
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1738,6 +1776,9 @@ mod host {
                     .collect();
                 down.extend(held);
                 self.taps.merge_into(now, &mut down);
+                if raw_downs != [0; 4] {
+                    victory_core::pad::note_keyboard_mouse();
+                }
             } else {
                 // Swept afresh when focus comes back; discard background taps.
                 self.swept.clear();

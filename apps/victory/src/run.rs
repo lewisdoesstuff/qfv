@@ -749,6 +749,14 @@ pub fn run(
                 victory_loader::hybrid_streamed_chunks::decommit_range,
             );
         }
+        // True 1:1 direct mouse look hook (`VICTORY_MOUSE_HOOK=0` falls back to
+        // legacy stick emulation; skipped automatically in bench mode).
+        // SAFETY: as above; build hash and exact prologue checked before writing.
+        unsafe { victory_hle::modules::mouselook::install(image.base(), hash.as_str()) };
+        // Live auto-switching KB/M <-> Xbox <-> PlayStation button prompts
+        // (`VICTORY_LIVE_PROMPTS=0` falls back to static `VICTORY_PROMPTS`).
+        // SAFETY: as above; build hash, bounds, and exact prologue checked before writing.
+        unsafe { victory_hle::modules::live_prompts::install(image.base(), size, hash.as_str()) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

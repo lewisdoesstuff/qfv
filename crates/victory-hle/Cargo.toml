@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+victory-core.workspace = true
 victory-gpu.workspace = true
 # The vk backend's memory engine: xmem feeds it and guards for it (WP-M7).
 victory-mem.workspace = true

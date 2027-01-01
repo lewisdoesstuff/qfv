@@ -27,6 +27,9 @@ pub mod after_scripts;
 /// Beer RR raw RT reflections (`VICTORY_DLSS_RR_RAW`, default off).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod beer;
+/// Minimal exact-prologue x86-64 entry hooks and detours (`mouselook`, `live_prompts`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod callhook;
 #[cfg(windows)]
 mod console_insn;
 #[cfg(windows)]

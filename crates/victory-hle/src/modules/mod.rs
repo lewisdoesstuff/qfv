@@ -26,10 +26,12 @@ pub mod gameinput;
 pub mod kernel;
 #[cfg(windows)]
 pub mod lifecycle;
+pub mod live_prompts;
 #[cfg(windows)]
 pub mod media;
 #[cfg(windows)]
 pub(crate) mod memory;
+pub mod mouselook;
 #[cfg(windows)]
 pub mod net;
 mod prompts;

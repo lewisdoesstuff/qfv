@@ -173,6 +173,11 @@ static MOVIE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 /// every other read (thousands) it costs the switch's compare, a length
 /// compare and a 3-byte check; with `xbox`, the first compare only.
 pub(crate) fn at_read(out: &mut [u8]) {
+    // When the live 3-style prompt hook is active, it needs the title's
+    // untouched original Xbox icon movie so it can embed all 3 styles.
+    if super::live_prompts::installed() {
+        return;
+    }
     hook(out, choice(), &FAMILY, pads, &MOVIE, rebuild);
 }
 
