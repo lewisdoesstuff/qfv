@@ -237,6 +237,49 @@ impl<T> Drop for VkSideGuard<'_, T> {
     }
 }
 
+#[cfg(windows)]
+pub type Rage9Apply = unsafe fn(*mut (), bool, &[(u32, u64)], usize, u32, &[u32]);
+
+#[cfg(windows)]
+pub type Rage9Drain = unsafe fn(usize, *mut (), Rage9Apply);
+
+#[cfg(windows)]
+static RAGE9_DRAIN: std::sync::OnceLock<Rage9Drain> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+std::thread_local! {
+    static RAGE9_PENDING_LIST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Registers the RAGE9 native root-flush drain callback invoked from [`vk_side`].
+#[cfg(windows)]
+pub fn register_rage9_drain(drain: Rage9Drain) {
+    let _ = RAGE9_DRAIN.set(drain);
+}
+
+/// Updates the current thread's pending RAGE9 batched root-flush list pointer
+/// (`0` when no batch is pending). Keeps [`vk_side`]'s fast path to one TLS load.
+#[cfg(windows)]
+#[inline]
+pub fn set_rage9_pending_list(list: usize) {
+    RAGE9_PENDING_LIST.with(|c| c.set(list));
+}
+
+#[cfg(windows)]
+unsafe fn rage9_apply_roots(
+    side: *mut (),
+    compute: bool,
+    roots: &[(u32, u64)],
+    tables: usize,
+    slot: u32,
+    values: &[u32],
+) {
+    // SAFETY: `vk_side` passes `&mut *guard` while holding `this`'s exclusive lock.
+    unsafe {
+        (&mut *side.cast::<crate::vklist::Side>()).rage9_roots(compute, roots, tables, slot, values)
+    };
+}
+
 /// The vk recording of list `this`, when it has one: every list method begins
 /// with this.
 #[cfg(windows)]
@@ -247,9 +290,24 @@ pub(crate) fn vk_side<'a>(this: This) -> Option<VkSideGuard<'a, crate::vklist::S
     }
     #[cfg(feature = "diagnostics")]
     crate::profile::seen(crate::profile::Seen::Record);
+    let pending = RAGE9_PENDING_LIST.with(std::cell::Cell::get);
+    if pending != 0
+        && pending != this as usize
+        && let Some(drain) = RAGE9_DRAIN.get()
+    {
+        // SAFETY: no list lock is held; drain replays the batch for `pending` first.
+        unsafe { drain(0, std::ptr::null_mut(), rage9_apply_roots) };
+    }
     // SAFETY: the title passes one of our lists, alive for the call.
     let list = unsafe { &*this.cast::<List>() };
-    list.vk.as_ref().map(ListVkSlot::lock)
+    let mut guard = list.vk.as_ref().map(ListVkSlot::lock)?;
+    if pending == this as usize
+        && let Some(drain) = RAGE9_DRAIN.get()
+    {
+        // SAFETY: `guard` exclusively owns `Side` for `this`.
+        unsafe { drain(this as usize, (&raw mut *guard).cast(), rage9_apply_roots) };
+    }
+    Some(guard)
 }
 
 /// Whether `this`, a pointer a title module handed us as a command list

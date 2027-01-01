@@ -22,6 +22,8 @@ fn reject(reason: usize) -> bool {
 static EMIT: OnceLock<Emit> = OnceLock::new();
 static BASE: OnceLock<usize> = OnceLock::new();
 
+pub use native::{Apply, drain as rage9_drain, register_pending_flag as register_drain_flag};
+
 /// Called before title installation by the host.
 pub fn register(emit: Emit) {
     let _ = EMIT.set(emit);
@@ -93,10 +95,11 @@ fn tally(site: usize, fast: bool) {
             .collect();
         bits.sort_unstable_by_key(|&(_, n)| std::cmp::Reverse(n));
         let native = native::NATIVE.each_ref().map(|v| v.swap(0, Relaxed));
+        let drained = native::DRAINED.each_ref().map(|v| v.swap(0, Relaxed));
         let saved = native::SAVED.swap(0, Relaxed);
         let unhandled = native::OTHER.each_ref().map(|v| v.swap(0, Relaxed));
         tracing::info!(
-            "rage9_draw_hooks: e33e10={a}/{b} 55e800={c}/{d} 55e640={e}/{f} 248ca90={g}/{h} root32={i}/{j} fb_list0={list} fb_cb={cb} fb_ref={refs} fb_act0={act} fb_dirty={dirty} dirty_or={union:#018x} gfx_or={gfx:#018x} compute_or={cmp:#018x} fb_table={table} fb_state={state} fb_bridge={bridge} fast_no_flush={clean:?} fast_bit38={root:?} fast_native_flush={native:?} root_calls_saved={saved} unhandled={unhandled:x?} fast_post_flush={post:?} fallback={fallback:?} cb_by_site={callbacks:?} fb_dirty_bits={bits:?}"
+            "rage9_draw_hooks: e33e10={a}/{b} 55e800={c}/{d} 55e640={e}/{f} 248ca90={g}/{h} root32={i}/{j} fb_list0={list} fb_cb={cb} fb_ref={refs} fb_act0={act} fb_dirty={dirty} dirty_or={union:#018x} gfx_or={gfx:#018x} compute_or={cmp:#018x} fb_table={table} fb_state={state} fb_bridge={bridge} fast_no_flush={clean:?} fast_bit38={root:?} fast_native_flush={native:?} drained_native={drained:?} root_calls_saved={saved} unhandled={unhandled:x?} fast_post_flush={post:?} fallback={fallback:?} cb_by_site={callbacks:?} fb_dirty_bits={bits:?}"
         );
     }
 }

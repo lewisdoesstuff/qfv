@@ -728,6 +728,12 @@ pub fn run(
         // PengVIn 0.3.1 / Bedrock title binary CPU patches
         // (VICTORY_PENG_CPU=0 turns all off; individual VICTORY_PENG_*=0 toggles).
         victory_loader::peng_cpu::rage9_draw_hooks::register(victory_gpu::list::rage9_emit);
+        victory_loader::peng_cpu::rage9_draw_hooks::register_drain_flag(
+            victory_gpu::list::set_rage9_pending_list,
+        );
+        victory_gpu::list::register_rage9_drain(
+            victory_loader::peng_cpu::rage9_draw_hooks::rage9_drain,
+        );
         // SAFETY: as above; non-overlapping with spin_fixes and title_hooks.
         unsafe { victory_loader::peng_cpu::install_asked(image.base(), size, hash.as_str()) };
         // EngineHook v3.3.0 CPU/GPU hooks (SavageCore/EngineHook a0f91fcef, GPL-3.0-or-later).
