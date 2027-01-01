@@ -1179,6 +1179,8 @@ pub unsafe fn rage9_emit(
     offset: u64,
     root_slot: u32,
     values: &[u32],
+    roots: &[(u32, u64)],
+    tables: usize,
 ) -> bool {
     if list == 0
         || crate::backend::vk_if_made().is_none()
@@ -1194,9 +1196,7 @@ pub unsafe fn rage9_emit(
     };
     let mut side = slot.lock();
     if site == 2 {
-        if !values.is_empty() {
-            side.set_constants(false, root_slot, values, 0);
-        }
+        side.rage9_roots(false, roots, tables, root_slot, values);
         side.draw(crate::vklist::Draw::Mesh {
             x: offset as u32,
             y: 1,
@@ -1209,6 +1209,8 @@ pub unsafe fn rage9_emit(
         site == 3,
         root_slot,
         values,
+        roots,
+        tables,
     ) {
         return false;
     }
