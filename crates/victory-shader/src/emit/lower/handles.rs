@@ -3,6 +3,31 @@
 
 use super::*;
 
+/// Whether `VICTORY_SHADER_SLOT_BASE_PUSH` is enabled (default ON unless `=0`/`off`):
+/// hoists `table_base >> shift` into the entry block for aligned `RootType::Table`,
+/// `ResourceHeap`, and `SamplerHeap` descriptor loads so `(base + k) >> shift` becomes
+/// `base_slot + (k >> shift)` (or just `base_slot` when `k == 0`) with zero CPU ABI change.
+pub(crate) fn slot_base_push() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SLOT_BASE_PUSH.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_SHADER_SLOT_BASE_PUSH").map_or(true, |v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("off"))
+        })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`slot_base_push`], for its thread only.
+    pub(crate) static TEST_SLOT_BASE_PUSH: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl<'a> Lower<'a> {
     /// The byte offset a buffer descriptor built around a root descriptor adds
     /// (constant and computed parts); none for other descriptors.
@@ -555,10 +580,17 @@ impl<'a> Lower<'a> {
     }
 
     fn heap_index_here(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
-        let (addr, root) = self.descriptor_byte(load, first)?;
-        let c = self.cur;
-        let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        let slot = self.s.m.bin(c, Bin::LShr, addr, shift);
+        let shift_bits = if sampler { 4u32 } else { 5u32 };
+        let (slot, root) =
+            if let Some(hoisted) = self.descriptor_slot_hoisted(load, first, shift_bits)? {
+                hoisted
+            } else {
+                let (addr, root) = self.descriptor_byte(load, first)?;
+                let c = self.cur;
+                let shift = self.s.m.i32(shift_bits);
+                let slot = self.s.m.bin(c, Bin::LShr, addr, shift);
+                (slot, root)
+            };
         // `VICTORY_VK_BINDLESS_VIEWS` (T3.1): a view read through a table or
         // picked from the heap is found through the view table
         // (`lower/bindless.rs`).
@@ -638,5 +670,105 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         Ok((addr, root))
+    }
+
+    /// When [`slot_base_push`] is enabled and `load` indexes an aligned descriptor slot
+    /// directly from a `RootType::Table`, `ResourceHeap`, or `SamplerHeap` push word with
+    /// no dynamic `soffset` and a non-negative offset divisible by `1 << shift_bits`,
+    /// hoists `base_bytes >> shift_bits` once into `self.s.entry` and returns
+    /// `(base_slot + (k_bytes >> shift_bits), root)` (or just `(base_slot, root)` when
+    /// `k_bytes == 0`), avoiding a redundant `LShr` at every descriptor access.
+    fn descriptor_slot_hoisted(
+        &mut self,
+        load: Site,
+        first: u8,
+        shift_bits: u32,
+    ) -> Result<Option<(V, Option<RootType>)>, Why> {
+        if !slot_base_push() {
+            return Ok(None);
+        }
+        let a = *self
+            .scalar
+            .get(&load)
+            .ok_or("an untracked descriptor load")?;
+        let root = self.x.native.layout.get(a.param).map(|p| p.root);
+        match root {
+            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+            _ => return Ok(None),
+        }
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem {
+            base: Operand::Scalar { code, .. },
+            offset,
+            soffset: Operand::Scalar { code: NULL, .. },
+            ..
+        } = &li.fields
+        else {
+            return Ok(None);
+        };
+        let k_bytes = (*offset as u32).wrapping_add(4 * u32::from(first));
+        let align_mask = (1u32 << shift_bits) - 1;
+        // Require non-negative aligned byte offset so `(base + k) >> shift` equals
+        // `(base >> shift) + (k >> shift)` without sign/wraparound discrepancy.
+        if (k_bytes & align_mask) != 0 || (k_bytes as i32) < 0 {
+            return Ok(None);
+        }
+        let Some(base_val) = li.read(Reg::S(*code)) else {
+            return Ok(None);
+        };
+        let Some(&(param, dword)) = self.params.get(&base_val) else {
+            return Ok(None);
+        };
+        let param_root = self.x.native.layout.get(param).map(|p| p.root);
+        if !matches!(
+            param_root,
+            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)
+        ) {
+            return Ok(None);
+        }
+        let key = (param, dword, shift_bits);
+        let base_slot = if let Some(&cached) = self.slot_bases.get(&key) {
+            cached
+        } else {
+            let computed = if matches!(
+                param_root,
+                Some(RootType::ResourceHeap | RootType::SamplerHeap)
+            ) {
+                self.s.m.i32(0)
+            } else {
+                let base_v = match self.user(param, dword) {
+                    Val::I32(v) => v,
+                    _ => return Ok(None),
+                };
+                let e = self.s.entry;
+                let shift_v = self.s.m.i32(shift_bits);
+                self.s.m.bin(e, Bin::LShr, base_v, shift_v)
+            };
+            self.slot_bases.insert(key, computed);
+            computed
+        };
+        let slot = if k_bytes == 0 {
+            base_slot
+        } else {
+            let c = self.cur;
+            let k_slot = self.s.m.i32(k_bytes >> shift_bits);
+            self.s.m.bin(c, Bin::Add, base_slot, k_slot)
+        };
+        Ok(Some((slot, root)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_base_push_switch_respects_test_override() {
+        assert!(slot_base_push());
+        TEST_SLOT_BASE_PUSH.set(Some(false));
+        assert!(!slot_base_push());
+        TEST_SLOT_BASE_PUSH.set(Some(true));
+        assert!(slot_base_push());
+        TEST_SLOT_BASE_PUSH.set(None);
     }
 }

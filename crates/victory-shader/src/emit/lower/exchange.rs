@@ -27,8 +27,36 @@ pub(in crate::emit) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_EXCHANGE_OPT").is_none_or(|v| v != "0"))
 }
 
+/// Whether `VICTORY_SHADER_WAVE64_PER_LANE` is enabled (default ON unless `=0`/`off`):
+/// allows per-lane wave64 lowering to emulate cross-half `ds_bpermute_b32` via a
+/// workgroup-shared LDS staging buffer when every lane of the workgroup reaches the block,
+/// falling back cleanly to `pairs` on divergent control flow or LDS budget exhaustion.
+pub(crate) fn wave64_per_lane() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WAVE64_PER_LANE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_SHADER_WAVE64_PER_LANE").map_or(true, |v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("off"))
+        })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`wave64_per_lane`], for its thread only.
+    pub(crate) static TEST_WAVE64_PER_LANE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Dwords of each exchange array per console wave: two values, one for each half.
 pub(super) const WORDS: u32 = 4;
+
+/// Dwords of each `ds_bpermute_b32` staging array per console wave: one slot per console lane.
+const BPERM_WORDS: u32 = 64;
 
 /// Whether a program with `lds_dwords` of its own (and `wave_base`'s counter) and groups of
 /// `group` threads takes its exchanges in the two arrays: with the switch, where the whole
@@ -38,10 +66,13 @@ pub(super) fn fits(lds_dwords: u32, group: u32) -> bool {
 }
 
 /// The two exchange arrays, made on first use, and which one the next exchange takes.
+/// Also tracks lazy `ds_bpermute_b32` staging arrays for per-lane wave64 lowering.
 pub(super) struct Sets {
     on: bool,
     next: usize,
     arrays: [Option<V>; 2],
+    bperm_next: usize,
+    bperm_arrays: [Option<V>; 2],
 }
 
 impl Sets {
@@ -51,6 +82,8 @@ impl Sets {
             on,
             next: 0,
             arrays: [None; 2],
+            bperm_next: 0,
+            bperm_arrays: [None; 2],
         }
     }
 
@@ -125,5 +158,96 @@ impl Lower<'_> {
         // (the barrier pass drops this one where the next exchange uses the other array)
         self.group_sync(at);
         ((got[0], got[1]), (got[2], got[3]))
+    }
+
+    /// Emulates `ds_bpermute_b32` across two 32-lane host waves representing one 64-lane
+    /// console wave by staging each lane's guarded value `x` into a per-console-wave 64-dword
+    /// workgroup-shared array (`bperm0`/`bperm1`), synchronizing, and reading `src` (`0..63`).
+    ///
+    /// Strictly requires uniform workgroup convergence (`all_lanes` and `group_all`) and
+    /// enough remaining LDS inside D3D12's 32 KiB budget; otherwise calls `need(self.cur_ir)`
+    /// and returns `Err("a lane permute across two host waves")` so the shader falls back
+    /// cleanly to `pairs`.
+    pub(super) fn bperm_halves(&mut self, at: usize, src: V, x: V) -> Result<V, Why> {
+        const WHY: Why = "a lane permute across two host waves";
+        if !wave64_per_lane() || self.local {
+            return Err(WHY);
+        }
+        if !self.all_lanes(self.cur_ir) {
+            need(self.cur_ir);
+            return Err(WHY);
+        }
+        if self
+            .group_all
+            .as_ref()
+            .is_some_and(|all| !all.get(self.cur_ir).copied().unwrap_or(false))
+        {
+            need(self.cur_ir);
+            return Err(WHY);
+        }
+        let waves = match self.x.native.io {
+            StageIo::Cs(cs) => cs.threads.iter().product::<u32>().div_ceil(64).max(1),
+            _ => return Err(WHY),
+        };
+        let xchg_dwords = if self.xsets.on() {
+            2 * WORDS * waves
+        } else {
+            2 * waves
+        };
+        let base_dwords = self.s.lds_dwords + 1 + xchg_dwords;
+        let single_bytes = (base_dwords + BPERM_WORDS * waves) * 4;
+        if single_bytes > 32 * 1024 {
+            return Err(WHY);
+        }
+        let double = (base_dwords + 2 * BPERM_WORDS * waves) * 4 <= 32 * 1024;
+        let k = if double {
+            let k = self.xsets.bperm_next;
+            self.xsets.bperm_next ^= 1;
+            k
+        } else {
+            0
+        };
+        let array = match self.xsets.bperm_arrays[k] {
+            Some(a) => a,
+            None => {
+                let i32t = self.s.t.i32;
+                let ty = self.s.m.array(BPERM_WORDS * waves, i32t);
+                let g = self
+                    .s
+                    .m
+                    .global(if k == 0 { "bperm0" } else { "bperm1" }, ty, 3);
+                self.xsets.bperm_arrays[k] = Some(g);
+                g
+            }
+        };
+        let cl = self.console_lane();
+        let thread = self.console_thread();
+        let six = self.s.m.i32(6);
+        let wave = self.s.m.bin(at, Bin::LShr, thread, six);
+        let wave_off = self.s.m.bin(at, Bin::Shl, wave, six);
+        let w_idx = self.s.m.bin(at, Bin::Add, wave_off, cl);
+        let w_ptr = self.s.m.element(at, array, w_idx);
+        self.s.m.store(at, w_ptr, x);
+        self.group_sync(at);
+        let r_idx = self.s.m.bin(at, Bin::Add, wave_off, src);
+        let r_ptr = self.s.m.element(at, array, r_idx);
+        let r = self.s.m.load(at, r_ptr);
+        self.group_sync(at);
+        Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave64_per_lane_switch_respects_test_override() {
+        assert!(wave64_per_lane());
+        TEST_WAVE64_PER_LANE.set(Some(false));
+        assert!(!wave64_per_lane());
+        TEST_WAVE64_PER_LANE.set(Some(true));
+        assert!(wave64_per_lane());
+        TEST_WAVE64_PER_LANE.set(None);
     }
 }

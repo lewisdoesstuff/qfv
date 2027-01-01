@@ -243,6 +243,8 @@ pub use sampler::StaticSampler;
 pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 // T3.1's view table ABI (`lower/bindless.rs`; `victory-vk` `desc/view_table.rs` mirrors it).
 pub(crate) use lower::bindless;
+pub(crate) use lower::exchange::wave64_per_lane;
+pub(crate) use lower::handles::slot_base_push;
 pub use shader::{
     BINDLESS_VERIFY_AT, BINDLESS_VERIFY_CLASSES, BINDLESS_VERIFY_COPIES, BindlessRoute,
     BindlessVerify, GEN_MASK, RECORD_KIND_SHIFT, VT_BANK_SHIFT, VT_CAP, VT_DESC_BASE, VT_DESC_END,

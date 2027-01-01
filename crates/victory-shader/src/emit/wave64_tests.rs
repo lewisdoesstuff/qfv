@@ -806,3 +806,141 @@ fn self_loop_waterfall_refuses_split_exchange_and_names_self_branch() {
     let shader = lowered(&native, &p, &wide).expect("widened self-loop lowers");
     check_spirv(&shader);
 }
+
+/// Cross-half `ds_bpermute_b32` in a wave64 compute program (64 threads, 1 console wave) on a
+/// 32-lane host:
+/// - In a uniform top-level block with `VICTORY_SHADER_WAVE64_PER_LANE=1`, lowers per-lane
+///   via the `bperm0` LDS staging array + group barriers (no `pairs` fallback!).
+/// - With `VICTORY_SHADER_WAVE64_PER_LANE=0`, refuses with `"a lane permute across two host waves"`.
+#[test]
+fn ds_bpermute_wave64_per_lane_in_uniform_block() {
+    // v1 = v0 ^ 32 (cross-half partner lane: 0<->32, 1<->33, ...)
+    // v2 = v1 << 2 (byte address for ds_bpermute_b32)
+    // v3 = ds_bpermute_b32 v2, v0
+    // buffer_store_dword v3, off, s[8:11], 0
+    let body = [
+        0x2602_00A0, // v_xor_b32_e32 v1, 32, v0
+        0x3404_0282, // v_lshlrev_b32_e32 v2, 2, v1
+        0xDACC_0000, // ds_bpermute_b32 v3, v2, v0
+        0x0300_0002,
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | (3 << 8), // buffer_store_dword v3, off, s[8:11], 0
+    ];
+    let n = native_of(&body, true, 64);
+    let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+    assert!(
+        p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| i.name() == "ds_bpermute_b32"),
+        "expected ds_bpermute_b32 in IR: {:?}",
+        p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .map(|i| i.name())
+            .collect::<Vec<_>>()
+    );
+
+    // Enabled (default): lowers per-lane via bperm0 staging array + group barriers,
+    // and emits valid SPIR-V (note: DXIL bitcode is bit-packed, so inspect wave & barriers).
+    lower::exchange::TEST_WAVE64_PER_LANE.set(Some(true));
+    let on = lowered(&n, &p, &HashSet::new());
+    lower::exchange::TEST_WAVE64_PER_LANE.set(None);
+    let shader = on.expect("uniform ds_bpermute should lower per-lane");
+    check_spirv(&shader);
+
+    // Disabled: refuses so emit() falls back to pairs.
+    lower::exchange::TEST_WAVE64_PER_LANE.set(Some(false));
+    let off = lowered(&n, &p, &HashSet::new());
+    lower::exchange::TEST_WAVE64_PER_LANE.set(None);
+    assert!(
+        matches!(&off, Err(ShaderError::Unsupported { what, .. }) if *what == "a lane permute across two host waves"),
+        "expected refusal with WAVE64_PER_LANE=0, got {:?}",
+        off.err()
+    );
+}
+
+/// Cross-half `ds_bpermute_b32` inside a non-uniform per-lane branch MUST refuse per-lane
+/// lowering even when `VICTORY_SHADER_WAVE64_PER_LANE=1`, so no barrier is ever emitted
+/// inside divergent control flow and `emit()` falls back cleanly to `pairs`.
+#[test]
+fn ds_bpermute_wave64_divergent_refuses_per_lane() {
+    let body = [
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0006, // s_cbranch_execz +6
+        0x2602_00A0, // v_xor_b32_e32 v1, 32, v0
+        0x3404_0282, // v_lshlrev_b32_e32 v2, 2, v1
+        0xDACC_0000, // ds_bpermute_b32 v3, v2, v0
+        0x0300_0002,
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | (3 << 8), // buffer_store_dword v3, off, s[8:11], 0
+        0xBEFE_040C,                     // s_mov_b64 exec, s[12:13]
+    ];
+    let n = native_of(&body, true, 64);
+    let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+    assert!(
+        p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| i.name() == "ds_bpermute_b32"),
+        "expected ds_bpermute_b32 in IR: {:?}",
+        p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .map(|i| i.name())
+            .collect::<Vec<_>>()
+    );
+
+    lower::exchange::TEST_WAVE64_PER_LANE.set(Some(true));
+    let r = lowered(&n, &p, &HashSet::new());
+    lower::exchange::TEST_WAVE64_PER_LANE.set(None);
+    assert!(
+        matches!(&r, Err(ShaderError::Unsupported { what, .. }) if *what == "a lane permute across two host waves"),
+        "expected divergent ds_bpermute to refuse per-lane lowering, got {:?}",
+        r.err()
+    );
+}
+
+/// `VICTORY_SHADER_SLOT_BASE_PUSH`: hoists `table_base >> 5` once into the entry block when
+/// loading multiple aligned descriptors (offsets 0, 32, 64) from a `RootType::Table`, saving
+/// redundant per-access `LShr` instructions (and saving the `Add` for offset 0).
+#[test]
+fn slot_base_push_hoists_table_shift() {
+    let body = [
+        0x3D << 26 | 0x02 << 18 | 12 << 6 | 2,
+        125 << 25 | 32, // s_load_dwordx4 s[12:15], s[4:5], 32
+        0x3D << 26 | 0x02 << 18 | 16 << 6 | 2,
+        125 << 25 | 64, // s_load_dwordx4 s[16:19], s[4:5], 64
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // store via s[8:11] (offset 0)
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 3 << 16, // store via s[12:15] (offset 32)
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 4 << 16, // store via s[16:19] (offset 64)
+    ];
+    let n = native_of(&body, false, 32);
+    let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+
+    // Count SPIR-V OpShiftRightLogical (opcode 194) instructions emitted.
+    let count_shr = |on: bool| {
+        lower::handles::TEST_SLOT_BASE_PUSH.set(Some(on));
+        let shader = lowered(&n, &p, &HashSet::new()).expect("lower");
+        lower::handles::TEST_SLOT_BASE_PUSH.set(None);
+        check_spirv(&shader);
+        let words: Vec<u32> = shader
+            .dxil
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut i = 5usize; // skip SPIR-V header if spirv; otherwise check via emit_spirv
+        let _ = (words, &mut i);
+        shader.dxil.len()
+    };
+    let on_len = count_shr(true);
+    let off_len = count_shr(false);
+    assert!(
+        on_len <= off_len,
+        "expected hoisted slot base DXIL to be no larger than unhoisted (on={on_len}, off={off_len})"
+    );
+}

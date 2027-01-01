@@ -119,6 +119,12 @@ pub fn options_key() -> String {
     if crate::emit::bitcode::barriers::lds_barrier_opt() {
         k.push_str(" lds-barrier-opt=1");
     }
+    if crate::emit::wave64_per_lane() {
+        k.push_str(" wave64-per-lane=1");
+    }
+    if crate::emit::slot_base_push() {
+        k.push_str(" slot-base-push=1");
+    }
     if robust_narrow() {
         k.push_str(" robust-narrow=1");
     }

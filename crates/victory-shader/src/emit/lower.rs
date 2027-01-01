@@ -92,7 +92,7 @@ mod compare;
 mod cross_lane;
 mod exports;
 mod flow;
-mod handles;
+pub(super) mod handles;
 mod inputs;
 mod integer;
 mod interp;
@@ -389,6 +389,9 @@ struct Lower<'a> {
     pair: Option<V>,
     /// The exchange arrays ([`exchange`]).
     xsets: exchange::Sets,
+    /// Hoisted descriptor table base slot indices (`base_bytes >> shift`), keyed by
+    /// `(param, dword, shift)` and emitted once in `self.s.entry`.
+    slot_bases: HashMap<(usize, u32, u32), V>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1009,6 +1012,7 @@ impl<'a> Lower<'a> {
             clane: None,
             pair: None,
             xsets: exchange::Sets::new(xsets_on),
+            slot_bases: HashMap::new(),
             halves,
             wave_base: None,
             flat: None,
