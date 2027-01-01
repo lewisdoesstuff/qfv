@@ -2459,7 +2459,11 @@ impl Shared {
             tail[0].waits = cur_waits;
             tail[0].cbs = cur_cbs;
             tail[0].signals = final_sigs;
-            self.submit_or_queue(gfx_lane, tail, "vkQueueSubmit2", true)?;
+            if !tail[0].cbs.is_empty() || !tail[0].waits.is_empty() || !tail[0].signals.is_empty() {
+                self.submit_or_queue(gfx_lane, tail, "vkQueueSubmit2", true)?;
+            } else {
+                self.infos.give(tail);
+            }
         }
         Ok(())
     }
