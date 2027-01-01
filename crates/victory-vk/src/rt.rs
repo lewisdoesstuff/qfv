@@ -161,13 +161,20 @@ pub fn compact_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_RT_COMPACT").map_or(true, |v| v != "0"))
 }
 
-/// `VICTORY_VK_RT_ASYNC` (on unless `0` / `off`): offload `vkrt` BLAS refits
-/// and TLAS builds onto the async compute queue `(2,0)` when
-/// `VICTORY_VK_QUEUE_MODE=async_compute`, joining lazily before the first
-/// ray-query/UAV consumer on graphics `(0,0)`.
+/// `VICTORY_VK_RT_ASYNC` (opt-in `=1` / `on`; default OFF until cross-list
+/// async overlap lands): offload `vkrt` BLAS refits and TLAS builds onto the
+/// async compute queue `(2,0)` when `VICTORY_VK_QUEUE_MODE=async_compute`.
+/// Live A/B (#3295/#3296, #3311/#3313) proved intra-list offload adds
+/// +0.8..1.0 ms `queued_not_exec` bubble because GTA 6 puts RT builds in
+/// dedicated lists with zero trailing graphics work.
 pub fn async_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::list::env_on("VICTORY_VK_RT_ASYNC"))
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("VICTORY_VK_RT_ASYNC").as_deref(),
+            Ok("1" | "on" | "true")
+        )
+    })
 }
 
 /// The flags of a non-refitted BLAS built now (see [`set_static_fast_trace`]).
