@@ -1090,7 +1090,7 @@ fn ring_ww_coalesce() -> bool {
     })
 }
 
-/// `VICTORY_VK_RING_WW_MIN_US` (default `500` µs; `=0` off): minimum spacing
+/// `VICTORY_VK_RING_WW_MIN_US` (default `1500` µs; `=0` off): minimum spacing
 /// between `Early` `GetWriteWatch` drains while `card_far_ahead()` is true.
 /// Rapid bursts of `Early` kicks inside this window are coalesced into a later
 /// `Early` kick or `RingPrefetch::Release`, cutting redundant whole-ring
@@ -1103,7 +1103,7 @@ fn ring_ww_min_us() -> u64 {
         std::env::var("VICTORY_VK_RING_WW_MIN_US")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(500)
+            .unwrap_or(1500)
     })
 }
 

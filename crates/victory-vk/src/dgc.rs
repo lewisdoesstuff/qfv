@@ -1298,14 +1298,31 @@ pub fn min_batch() -> usize {
     })
 }
 
+/// Whether compute DGC skips explicit `vkCmdPreprocessGeneratedCommandsEXT`
+/// and runs `vkCmdExecuteGeneratedCommandsEXT` with `isPreprocessed = VK_FALSE`
+/// (`VICTORY_VK_DGC_COMPUTE_NO_PREPROCESS`, default ON; `0`/`off`/`false`
+/// reverts to explicit preprocess).
+///
+/// The layout is created without `EXPLICIT_PREPROCESS_BIT_EXT`, while
+/// `preprocess_address` / `preprocess_size` remain populated from
+/// `getGeneratedCommandsMemoryRequirementsEXT` as required by Vulkan/NVIDIA.
+#[inline]
+pub fn compute_no_preprocess() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_DGC_COMPUTE_NO_PREPROCESS").ok();
+        parse_compute_enabled(v.as_deref())
+    })
+}
+
 /// Minimum dispatches required to emit a compute DGC batch (`VICTORY_VK_DGC_COMPUTE_MIN_BATCH`,
-/// default `3`, clamped to `1..=64`).
+/// default `8`, clamped to `1..=64`).
 #[inline]
 pub fn compute_min_batch() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         let v = std::env::var("VICTORY_VK_DGC_COMPUTE_MIN_BATCH").ok();
-        parse_batch_threshold(v.as_deref(), 3)
+        parse_batch_threshold(v.as_deref(), 8)
     })
 }
 
@@ -5901,9 +5918,10 @@ mod tests {
         assert!(!parse_compute_enabled(Some("FALSE")));
 
         assert_eq!(parse_batch_threshold(None, 4), 4);
+        assert_eq!(parse_batch_threshold(None, 8), 8);
         assert_eq!(parse_batch_threshold(Some("0"), 4), 1);
         assert_eq!(parse_batch_threshold(Some("2"), 4), 2);
-        assert_eq!(parse_batch_threshold(Some("999"), 3), 64);
+        assert_eq!(parse_batch_threshold(Some("999"), 8), 64);
 
         assert_eq!(IndirectCommandsTokenTypeEXT::Dispatch as i32, 9);
         assert_eq!(compute_layout_offsets(0), (0, 0, 16));

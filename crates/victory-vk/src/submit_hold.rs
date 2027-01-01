@@ -97,12 +97,35 @@ pub(crate) fn wait() -> Duration {
 /// measured yet).
 static NS_PER_ITEM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// `VICTORY_VK_PUMP_HOLD_RATE_FIX` (default ON; `=0` / `off`: old per-wake
+/// EWMA): accumulate `(busy_dt, busy_k)` over a [`RATE_WINDOW_NS`] window
+/// before updating [`NS_PER_ITEM`], so short wakes completing bursts of tiny
+/// command buffers don't under-measure the GPU's real item time and cause
+/// false `deny=backlog` decisions.
+pub(crate) fn rate_fix_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_PUMP_HOLD_RATE_FIX")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
+/// Minimum busy time (ns) accumulated per queue before [`RateMeter`] updates
+/// [`NS_PER_ITEM`] when [`rate_fix_on`] is true (20 ms).
+const RATE_WINDOW_NS: u64 = 20_000_000;
+
 /// The watcher's meter: a sample is the time between two looks over the
 /// items completed in it, taken only when the queue was busy at both looks.
 pub(crate) struct RateMeter {
     t: Instant,
     done: [u64; 3],
     busy: [bool; 3],
+    win_dt: [u64; 3],
+    win_k: [u64; 3],
 }
 
 impl RateMeter {
@@ -111,6 +134,8 @@ impl RateMeter {
             t: Instant::now(),
             done: [0; 3],
             busy: [false; 3],
+            win_dt: [0; 3],
+            win_k: [0; 3],
         }
     }
 
@@ -118,16 +143,33 @@ impl RateMeter {
     pub(crate) fn note(&mut self, handed: &[u64; 3], done: &[u64; 3]) {
         let now = Instant::now();
         let dt = now.duration_since(self.t).as_nanos() as u64;
+        let windowed = rate_fix_on();
+        self.note_dt(handed, done, dt, windowed);
+        self.t = now;
+    }
+
+    fn note_dt(&mut self, handed: &[u64; 3], done: &[u64; 3], dt: u64, windowed: bool) {
         for q in 0..3 {
             let busy = handed[q] > done[q];
             let k = done[q].saturating_sub(self.done[q]);
-            if self.busy[q] && busy && k > 0 {
-                ewma(&NS_PER_ITEM[q], (dt / k).min(50_000_000));
+            if self.busy[q] && busy {
+                if windowed {
+                    self.win_dt[q] = self.win_dt[q].saturating_add(dt);
+                    self.win_k[q] = self.win_k[q].saturating_add(k);
+                    let unset = NS_PER_ITEM[q].load(Relaxed) == 0;
+                    if self.win_k[q] > 0 && (self.win_dt[q] >= RATE_WINDOW_NS || unset) {
+                        let sample = (self.win_dt[q] / self.win_k[q]).min(50_000_000);
+                        ewma(&NS_PER_ITEM[q], sample);
+                        self.win_dt[q] = 0;
+                        self.win_k[q] = 0;
+                    }
+                } else if k > 0 {
+                    ewma(&NS_PER_ITEM[q], (dt / k).min(50_000_000));
+                }
             }
             self.busy[q] = busy;
             self.done[q] = done[q];
         }
-        self.t = now;
     }
 }
 
@@ -298,8 +340,9 @@ pub(crate) fn report() -> String {
     let lat: Vec<u64> = LAT.iter().map(|c| c.swap(0, Relaxed)).collect();
     let (p50, p90, n) = quantiles(&lat);
     format!(
-        "on={} h_ms={} t_ms={} holds={} carried={} nudged={} timeouts={} held_ms={:.1} deny=off:{}/backlog:{}/present:{}/waited:{}/deadline:{} watch_skips={} us_per_item={:.0}/{:.0} flush_to_release_ms=p50:{p50:.2}/p90:{p90:.2}/n:{n}",
+        "on={} rate_fix={} h_ms={} t_ms={} holds={} carried={} nudged={} timeouts={} held_ms={:.1} deny=off:{}/backlog:{}/present:{}/waited:{}/deadline:{} watch_skips={} us_per_item={:.0}/{:.0} flush_to_release_ms=p50:{p50:.2}/p90:{p90:.2}/n:{n}",
         on(),
+        rate_fix_on(),
         hold_ns() / 1_000_000,
         wait().as_millis(),
         d[D_HOLDS],
@@ -385,5 +428,30 @@ mod tests {
         assert_eq!(n, 10);
         assert!((p50 - 0.25).abs() < 1e-9, "{p50}");
         assert!((p90 - 1.0).abs() < 1e-9, "{p90}");
+    }
+
+    #[test]
+    fn windowed_rate_meter_avoids_burst_underestimation() {
+        // Use queue 2 (transfer) so we don't race with `backlog_needs_rates_where_work_is`.
+        NS_PER_ITEM[2].store(0, Relaxed);
+        let mut m = RateMeter::new();
+        // Prime busy state.
+        m.note_dt(&[0, 0, 1000], &[0, 0, 0], 1_000_000, true);
+        // 10 ms window with 100 items completed -> seeds at 100 us/item.
+        m.note_dt(&[0, 0, 1000], &[0, 0, 100], 10_000_000, true);
+        assert_eq!(NS_PER_ITEM[2].load(Relaxed), 100_000);
+        // Mix of fast burst wakes (50 us/item for 1 ms) and slower real work
+        // (150 us/item for 1 ms) totaling 20 ms -> true avg = 100 us/item.
+        let mut done = 100u64;
+        for _ in 0..10 {
+            done += 20; // 1 ms / 20 = 50 us/item
+            m.note_dt(&[0, 0, 1000], &[0, 0, done], 1_000_000, true);
+            done += 6; // ~167 us/item
+            m.note_dt(&[0, 0, 1000], &[0, 0, done], 1_000_000, true);
+        }
+        // Total = 20 ms / 260 items = 76_923 ns/item (first update after 20 ms).
+        let got = NS_PER_ITEM[2].load(Relaxed);
+        assert!((95_000..=100_000).contains(&got), "got={got}");
+        NS_PER_ITEM[2].store(0, Relaxed);
     }
 }

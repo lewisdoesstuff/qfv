@@ -1593,7 +1593,7 @@ impl Recorder {
         layout: vk::PipelineLayout,
         push_bytes: u32,
     ) -> bool {
-        let explicit_preprocess = !dgc::no_preprocess();
+        let explicit_preprocess = !dgc::no_preprocess() && !dgc::compute_no_preprocess();
         let Some(rt) = self.pool.dgc_rt.as_ref().map(Arc::clone) else {
             return false;
         };

@@ -15,7 +15,7 @@
 //! overlapped reads in flight on an I/O completion port and harvests their
 //! completions in batches (`GetQueuedCompletionStatusEx`). Pending reads of
 //! one file whose ranges lie within [`Config::gap`] of each other (default
-//! 32 KiB) are read as one span of at most [`Config::span`] (default 1 MiB;
+//! 64 KiB) are read as one span of at most [`Config::span`] (default 256 KiB;
 //! `VICTORY_DSTORAGE_IO_COALESCE=0`: one read a request). A worker that
 //! starts the request takes its bytes ([`Engine::take`]): at once if the
 //! read is done, after a wait if it is in flight, and if it was not issued
@@ -98,7 +98,7 @@ pub(super) struct Config {
     /// on unless `0`) ...
     pub(super) coalesce: bool,
     /// ... when at most this far apart (`VICTORY_DSTORAGE_IO_GAP_KB`, 0-1024,
-    /// default 32 KiB) ...
+    /// default 64 KiB) ...
     pub(super) gap: u64,
     /// ... into one read of at most this many bytes
     /// (`VICTORY_DSTORAGE_IO_SPAN_KB`, 64-16384, default 1 MiB). Requests
@@ -139,7 +139,7 @@ impl Config {
             ) as usize,
             cap,
             coalesce: env_flag("VICTORY_DSTORAGE_IO_COALESCE"),
-            gap: env_num("VICTORY_DSTORAGE_IO_GAP_KB", 32, 0..=1024) << 10,
+            gap: env_num("VICTORY_DSTORAGE_IO_GAP_KB", 64, 0..=1024) << 10,
             span: span.min(cap as u64),
             pool: read_pool(),
             wake_own: wake_own(),
