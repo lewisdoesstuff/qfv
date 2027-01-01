@@ -253,6 +253,27 @@ impl Draw {
     }
 }
 impl Side {
+    /// Apply in retail order through the same tracking as the list methods.
+    pub(crate) fn rage9_roots(
+        &mut self,
+        compute: bool,
+        roots: &[(u32, u64)],
+        tables: usize,
+        slot: u32,
+        values: &[u32],
+    ) {
+        let (handles, views) = roots.split_at(tables);
+        for &(slot, handle) in handles {
+            self.set_table(compute, slot, handle);
+        }
+        for &(slot, address) in views {
+            self.set_view(compute, slot, address);
+        }
+        if !values.is_empty() {
+            self.set_constants(compute, slot, values, 0);
+        }
+    }
+
     /// Single command, no count buffer. Reject before any recorder changes.
     pub(crate) fn rage9_indirect(
         &mut self,
@@ -262,6 +283,8 @@ impl Side {
         compute: bool,
         root_slot: u32,
         values: &[u32],
+        roots: &[(u32, u64)],
+        tables: usize,
     ) -> bool {
         let sig_key = signature as usize;
         let arg_key = arguments as usize;
@@ -316,9 +339,7 @@ impl Side {
             rec.note_named_as(title_args, "indirect-args");
         }
         // All fallible checks precede root changes so a rejected call can replay.
-        if !values.is_empty() {
-            self.set_constants(compute, root_slot, values, 0);
-        }
+        self.rage9_roots(compute, roots, tables, root_slot, values);
         self.draw_fp.put_sig(sig_key, kind, stride);
         if page != last_page || page == u64::MAX {
             self.draw_fp.put_arg_buf(arg_key, base, size, page);

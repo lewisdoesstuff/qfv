@@ -2,13 +2,14 @@
 //! The three graphics functions consume the low lane, compute the high one.
 //! Commit lane changes only after the bridge accepts the command.
 use super::patch;
+mod native;
 use std::sync::{
     OnceLock,
     atomic::{AtomicU64, Ordering::Relaxed},
 };
 use std::time::Instant;
 
-type Emit = unsafe fn(usize, usize, usize, usize, u64, u32, &[u32]) -> bool;
+type Emit = unsafe fn(usize, usize, usize, usize, u64, u32, &[u32], &[(u32, u64)], usize) -> bool;
 const LANES: [usize; 2] = [0x3fffffdffff, 0x3720002f0ff];
 const ROOT: usize = 1 << 38;
 const SHARED: usize = 0x700000f0ff;
@@ -44,7 +45,11 @@ pub(super) unsafe fn verify(base: usize, size: usize) -> Result<(), &'static str
     if unsafe { ((base + 0x615c3a0) as *const [usize; 2]).read_unaligned() } != LANES {
         return Err("RAGE9 lane filters differ");
     }
-    for (at, len, _, hash) in SITES {
+    for (at, len, hash) in SITES
+        .map(|(a, b, _, h)| (a, b, h))
+        .into_iter()
+        .chain(native::HELPERS)
+    {
         // SAFETY: all spans end before the final signature slot checked above.
         let bytes = unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) };
         if bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| {
@@ -87,8 +92,11 @@ fn tally(site: usize, fast: bool) {
             .filter(|&(_, n)| n != 0)
             .collect();
         bits.sort_unstable_by_key(|&(_, n)| std::cmp::Reverse(n));
+        let native = native::NATIVE.each_ref().map(|v| v.swap(0, Relaxed));
+        let saved = native::SAVED.swap(0, Relaxed);
+        let unhandled = native::OTHER.each_ref().map(|v| v.swap(0, Relaxed));
         tracing::info!(
-            "rage9_draw_hooks: e33e10={a}/{b} 55e800={c}/{d} 55e640={e}/{f} 248ca90={g}/{h} root32={i}/{j} fb_list0={list} fb_cb={cb} fb_ref={refs} fb_act0={act} fb_dirty={dirty} dirty_or={union:#018x} gfx_or={gfx:#018x} compute_or={cmp:#018x} fb_table={table} fb_state={state} fb_bridge={bridge} fast_no_flush={clean:?} fast_bit38={root:?} fast_post_flush={post:?} fallback={fallback:?} cb_by_site={callbacks:?} fb_dirty_bits={bits:?}"
+            "rage9_draw_hooks: e33e10={a}/{b} 55e800={c}/{d} 55e640={e}/{f} 248ca90={g}/{h} root32={i}/{j} fb_list0={list} fb_cb={cb} fb_ref={refs} fb_act0={act} fb_dirty={dirty} dirty_or={union:#018x} gfx_or={gfx:#018x} compute_or={cmp:#018x} fb_table={table} fb_state={state} fb_bridge={bridge} fast_no_flush={clean:?} fast_bit38={root:?} fast_native_flush={native:?} root_calls_saved={saved} unhandled={unhandled:x?} fast_post_flush={post:?} fallback={fallback:?} cb_by_site={callbacks:?} fb_dirty_bits={bits:?}"
         );
     }
 }
@@ -215,7 +223,7 @@ unsafe fn attempt(
             lanes[1 - lane] |= SHARED;
         }
         let submit = |sig, buffer, offset| {
-            if !emit(site, list, sig, buffer, offset, slot, values) {
+            if !emit(site, list, sig, buffer, offset, slot, values, &[], 0) {
                 return reject(7);
             }
             PATHS[usize::from(dirty != 0)][site].fetch_add(1, Relaxed);
@@ -298,11 +306,18 @@ unsafe fn post(
     eligible: bool,
 ) -> bool {
     // SAFETY: these are the final arguments of a verified list call.
+    if let Some(ok) = unsafe { native::submit(site, list, sig, buffer, offset, eligible) } {
+        if !ok {
+            PATHS[3][site].fetch_add(1, Relaxed);
+        }
+        tally(site, ok);
+        return ok;
+    }
     let fast = eligible
         && list != 0
         && EMIT
             .get()
-            .is_some_and(|emit| unsafe { emit(site, list, sig, buffer, offset, 0, &[]) });
+            .is_some_and(|emit| unsafe { emit(site, list, sig, buffer, offset, 0, &[], &[], 0) });
     PATHS[if fast { 2 } else { 3 }][site].fetch_add(1, Relaxed);
     tally(site, fast);
     fast
@@ -401,6 +416,28 @@ pub(super) unsafe fn install(
             unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec();
         plans.push((at, original, post_code(site, base + at, addr)?));
     }
+    if super::switch_on_lookup(
+        &|key| std::env::var(key).ok(),
+        "VICTORY_RAGE9_NATIVE_FLUSH",
+        true,
+    ) {
+        for (at, original, target) in native::calls() {
+            let mut thunk = vec![0x48, 0xb8];
+            thunk.extend((target as usize).to_le_bytes());
+            thunk.extend([0xff, 0xe0]);
+            let addr = arena.emit_bytes(&thunk)?;
+            let expected = patch::rel_call(base + at, base + original)?;
+            // SAFETY: checked image; validate every call before publishing any patch.
+            unsafe {
+                patch::check_bytes(base, size, at, &expected)?;
+            }
+            plans.push((
+                at,
+                expected.to_vec(),
+                patch::rel_call(base + at, addr)?.to_vec(),
+            ));
+        }
+    }
     for (at, prefix, jump) in plans {
         // SAFETY: checked entry and no running title threads.
         unsafe { patch::write_in_place(base, size, at, &prefix, &jump)? }
@@ -468,6 +505,8 @@ mod tests {
                     x: u64,
                     slot: u32,
                     values: &[u32],
+                    _: &[(u32, u64)],
+                    _: usize,
                 ) -> bool {
                     x == 8 && slot == 3 && values == [42]
                 }
@@ -563,6 +602,8 @@ mod tests {
             off: u64,
             slot: u32,
             values: &[u32],
+            _: &[(u32, u64)],
+            _: usize,
         ) -> bool {
             if !values.is_empty() {
                 assert_eq!(slot, 5);
